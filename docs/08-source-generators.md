@@ -120,7 +120,10 @@ reads the package's inputs, §8.3), Sable.Syntax's `@syntax`,
 Sable.Testing's `@mockable`, and Sable.Web's `@controller` (and the verbs,
 binding sources, filters and versions on its methods and their parameters)
 and `@openApiClient` (a typed client of an OpenAPI document, which may be
-one of the package's inputs).
+one of the package's inputs: a type for each schema of its components, for an
+object or an enum written where it is used, named after that place
+(`OrderAddress`, `CreateOrderBody`), and for the objects of an `allOf`
+together).
 
 So writing `@json` in your package takes one thing: depending on the package
 whose generator answers to `json`. A transitive dependency's generators do not

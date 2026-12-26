@@ -13,7 +13,8 @@ import Sable.Text
 // may not be null is left out where it is none) and, where the schema says
 // 'additionalProperties', a dictionary of the other keys (where it does
 // not, they are dropped); an object without properties a dictionary, or a
-// `JsonValue` if it does not say of what; a string's enum an enum, anything
+// `JsonValue` if it does not say of what; an enum of strings an enum, a value
+// that is no name a case made of it (`in-progress` is `inProgress`); anything
 // else a `JsonValue` — and a
 // `Client` over an `HttpClient`, whose methods are the operations, named by
 // their `operationId` (else their method and path): the path's parameters
@@ -50,11 +51,23 @@ import Sable.Text
 // the same place, or one the code written needs for itself, is numbered from
 // 2 (a schema `Client` is `Client2`), and its key stays as it was.
 //
-// 'allOf' of one schema is that one, as a reference that may be null is
-// written in OpenAPI 3.0.
+// An object or an enum written where it is used, not among the components,
+// has a type of its own there too, named by where it is: the property
+// `address` of `Order` is an `OrderAddress`, an array's items `OrderLinesItem`,
+// a map's values `OrderPricesValue`, and what `createOrder` sends and answers
+// `CreateOrderBody` and `CreateOrderResponse`; one of a body or response that
+// several operations refer to is named after that. A parameter, or a form's
+// field, that is an enum is text.
 //
-// What the document says that has no type here (a schema of several, any
-// other parameter that is an object) is a `JsonValue`, or text.
+// 'allOf' of one schema is that one, as a reference that may be null is
+// written in OpenAPI 3.0. That of several objects is a struct of the
+// properties of all: one that two of them have is of the type both give it,
+// the enum's where one says a string and one an enum of them, and a
+// `JsonValue` where they differ. That of any others is a `JsonValue`.
+//
+// What the document says that has no type here ('oneOf' and 'anyOf' of more
+// than a schema and null, any other parameter that is an object) is a
+// `JsonValue`, or text.
 @generator("openApiClient")
 fn openApiClient(_ pkg: Package, into output: inout Output) {
     for declaration in pkg.declarations {
@@ -349,7 +362,7 @@ struct ApiJsonScanner {
     // Whether the word is here, which is then read.
     mutating fn expect(_ word: String) -> Bool {
         let end = at + word.utf8.count
-        if end > count || String.fromUtf8Lossy(bytes[at..<end]) != word {
+        if end > count || .fromUtf8Lossy(bytes[at..<end]) != word {
             return false
         }
 
@@ -978,7 +991,7 @@ fn apiReached(_ start: Int, _ edges: Int[][], _ seen: inout Bool[], _ finished: 
 
 // What a schema says, read once.
 struct ApiShape {
-    let json: ApiJson
+    var json: ApiJson
 
     // Whether it is a reference, and the place of the component's schema that
     // it is to, or -1.
@@ -1005,20 +1018,31 @@ struct ApiShape {
     var one: ApiJson[] = []
     var description: String? = none
 
+    // Whether it says anything of its values, as a description does not.
+    var isTelling: Bool => isReference || !kind.isEmpty || !properties.isEmpty || !required.isEmpty || items != none || others != none || !values.isEmpty || !all.isEmpty || !any.isEmpty || !one.isEmpty
+
+    // Whether it is written as an enum: one of strings alone.
+    var isEnum: Bool => !values.isEmpty && (kind == "string" || kind.isEmpty) && !isReference && values.allSatisfy { apiString($0) != none }
+
     // Whether it is written as a struct: an object of properties, or one that
     // has none and allows no other either.
     var isStruct: Bool => !properties.isEmpty || kind == "object" && apiFalse(others)
 }
 
-// A schema of the components.
+// A schema that has a type of its own: one of the components, or one that is
+// written where it is used.
 struct ApiComponent {
-    let shape: ApiShape
+    var shape: ApiShape
 
     // The name of its type, as it is written.
     var name: String = ""
 
     // Its properties', where it is a struct.
     var properties: ApiShape[] = []
+
+    // Whether the schemas in it are being given their types, and were.
+    var isSettling: Bool = false
+    var isSettled: Bool = false
 
     // The ring of those that hold each other by value it is in, or -1.
     var ring: Int = -1
@@ -1095,10 +1119,18 @@ struct ApiWriter {
 
     let document: ApiJson
 
-    // The components' schemas, in order, and the place of each by a reference
-    // to it.
+    // The components' schemas, in order, then those written where they are
+    // used that have a type of their own, and the place of each by a
+    // reference to it.
     var components: ApiComponent[] = []
     var places: Dictionary<String, Int> = Dictionary()
+
+    // The names of the types.
+    var types: ApiNames = ApiNames(apiTypes)
+
+    // The schemas of the bodies and responses that several operations refer
+    // to, by the reference.
+    var kept: Dictionary<String, ApiJson> = Dictionary()
 
     // What each reference followed leads to.
     var followed: Dictionary<String, ApiJson> = Dictionary()
@@ -1129,7 +1161,14 @@ struct ApiWriter {
             writeSchema(i)
         }
 
+        // The types an operation's body and response need are known once it
+        // is written.
+        let known = components.count
         writeClient()
+        for i in known..<components.count {
+            writeSchema(i)
+        }
+
         put("}")
     }
 
@@ -1139,25 +1178,259 @@ struct ApiWriter {
             places["#/components/schemas/\(apiPointed(given[i].key))"] = i
         }
 
-        var names = ApiNames(apiTypes)
         for part in namespace.split('.') {
-            names.reserve(part.toString())
+            types.reserve(part.toString())
         }
 
-        let written = names.give(given.map((m) => m.key), (key) => camel(key, upper: true))
+        let written = types.give(given.map((m) => m.key), (key) => camel(key, upper: true))
         for i in 0..<given.count {
-            let shape = self.shape(given[i].value)
-            var component = ApiComponent(shape: shape, name: written[i])
-            if shape.isStruct {
-                for property in shape.properties {
-                    component.properties.append(self.shape(property.value))
-                }
-            }
+            components.append(ApiComponent(shape: self.shape(given[i].value), name: written[i]))
+        }
 
-            components.append(component)
+        for i in 0..<given.count {
+            settle(i)
         }
 
         findRings()
+    }
+
+    // Gives the schemas written in the component's their types, once.
+    mutating fn settle(_ place: Int) {
+        if components[place].isSettled || components[place].isSettling {
+            return
+        }
+
+        components[place].isSettling = true
+        let name = components[place].name
+        var shape = opened(components[place].shape, name)
+        if shape.isEnum {
+            shape.kind = "string"
+        } else if shape.isStruct {
+            var made: ApiShape[] = []
+            for i in 0..<shape.properties.count {
+                let property = self.shape(shape.properties[i].value)
+                if let given = settled(property, name, shape.properties[i].key) {
+                    shape.properties[i].value = given
+                    made.append(self.shape(given))
+                } else {
+                    made.append(property)
+                }
+            }
+
+            components[place].properties = made
+        }
+
+        if !shape.isReference {
+            if let items = shape.items, let given = settled(self.shape(items), name, "Item") {
+                shape.items = given
+            }
+
+            if let others = shape.others, case .Object(_) = others, let given = settled(self.shape(others), name, "Value") {
+                shape.others = given
+            }
+        }
+
+        components[place].shape = shape
+        components[place].isSettling = false
+        components[place].isSettled = true
+    }
+
+    // The schema of a property, an array's items or a body, where it is one
+    // that has a type of its own or one in it: with a reference in its place
+    // to the type made of it, named after the owner and what it is there.
+    // None where it stays as it is.
+    mutating fn settled(_ given: ApiShape, _ owner: String, _ part: String) -> ApiJson? {
+        if given.isReference {
+            return none
+        }
+
+        let isPlain = given.all.isEmpty && given.any.isEmpty && given.one.isEmpty
+        if isPlain && given.values.isEmpty && given.properties.isEmpty && given.items == none && given.others == none {
+            return none
+        }
+
+        let name = owner + camel(part, upper: true)
+        let shape = opened(given, name)
+        var members: ApiMember[] = []
+        if shape.isStruct || shape.isEnum {
+            let place = components.count
+            let reference = "a schema of its own, \(place)"
+            places[reference] = place
+            var own = shape
+            own.hasNull = false
+            components.append(ApiComponent(shape: own, name: types.give(name)))
+            settle(place)
+            members.append(ApiMember(key: "$ref", value: .Text(reference)))
+        } else {
+            members = apiMembers(shape.json)
+            var isChanged = !isPlain
+            if let items = shape.items, let made = settled(self.shape(items), name, "Item") {
+                members.append(ApiMember(key: "items", value: made))
+                isChanged = true
+            }
+
+            if let others = shape.others, case .Object(_) = others, let made = settled(self.shape(others), name, "Value") {
+                members.append(ApiMember(key: "additionalProperties", value: made))
+                isChanged = true
+            }
+
+            if !isChanged {
+                return none
+            }
+        }
+
+        // The last of a key is the one.
+        if isNullable(shape) {
+            members.append(ApiMember(key: "nullable", value: .Flag(true)))
+        }
+
+        if let said = shape.description {
+            members.append(ApiMember(key: "description", value: .Text(said)))
+        }
+
+        return .Object(members)
+    }
+
+    // The schema that one of 'allOf', or of itself or null, comes to: the one
+    // in it, or the object of all of them; as it is where that is a reference.
+    mutating fn opened(_ given: ApiShape, _ name: String) -> ApiShape {
+        var shape = given
+        for _ in 0..<32 {
+            if shape.isReference {
+                return shape
+            }
+
+            guard var next = besideNull(shape) ?? only(shape) else {
+                break
+            }
+
+            if next.isReference {
+                return shape
+            }
+
+            next.hasNull = isNullable(shape)
+            next.description = shape.description ?? next.description
+            shape = next
+        }
+
+        if shape.all.isEmpty {
+            return shape
+        }
+
+        var made = ApiShape(json: .Object([]))
+        if let joined = joined(shape, name) {
+            made = joined
+        }
+
+        made.hasNull = shape.hasNull
+        made.description = shape.description ?? made.description
+        return made
+    }
+
+    // The object of all that 'allOf' has and what the schema says beside it;
+    // none where one of them is no object, is one of several, or is the
+    // schema itself.
+    mutating fn joined(_ given: ApiShape, _ name: String) -> ApiShape? {
+        var own = given
+        own.all = []
+        var parts = given.all.map { self.shape($0) }
+        parts.append(own)
+        var made = ApiShape(json: .Object([]))
+        made.kind = "object"
+        for (i, part) in parts.enumerated() {
+            var shape = part
+            for _ in 0..<32 {
+                if !shape.isReference {
+                    break
+                }
+
+                let place = shape.component
+                if place < 0 || components[place].isSettling {
+                    return none
+                }
+
+                settle(place)
+                shape = components[place].shape
+                if !shape.isReference, let next = only(shape) {
+                    shape = next
+                }
+
+                if !shape.isTelling {
+                    return none
+                }
+            }
+
+            if shape.isReference {
+                return none
+            }
+
+            if !shape.all.isEmpty {
+                guard let inner = joined(shape, name) else {
+                    return none
+                }
+
+                shape = inner
+            }
+
+            if !(shape.kind == "object" || shape.kind.isEmpty) || !shape.values.isEmpty || !shape.any.isEmpty || !shape.one.isEmpty || shape.items != none {
+                return none
+            }
+
+            for property in shape.properties {
+                if let known = made.properties.firstIndex(where: { $0.key == property.key }) {
+                    made.properties[known].value = both(made.properties[known].value, property.value)
+                } else {
+                    made.properties.append(property)
+                }
+            }
+
+            made.required.append(contentsOf: shape.required)
+            if let others = shape.others, !apiFalse(others) {
+                made.others = made.others == none ? others : .Flag(true)
+            }
+
+            // What a part written here says of itself; not a base's.
+            if i + 1 < parts.count && !part.isReference {
+                made.description = made.description ?? part.description
+            }
+        }
+
+        made.json = .Object([ApiMember(key: "type", value: .Text("object")), ApiMember(key: "additionalProperties", value: made.others ?? .Null)])
+        return made
+    }
+
+    // A property that two of an 'allOf' have: the one where the other says
+    // nothing of it, or no more than that it is a string of an enum's; any
+    // value where their types differ.
+    fn both(_ first: ApiJson, _ second: ApiJson) -> ApiJson {
+        let a = shape(first)
+        let b = shape(second)
+        if !b.isTelling {
+            return first
+        }
+
+        if !a.isTelling {
+            return second
+        }
+
+        let type = valueType(of: a)
+        let isEnumOfB = target(b).map({ $0.isEnum }) ?? false
+        if type == valueType(of: b) && !type.contains("JsonValue") {
+            // Null is one of both's, or none; an enum is less than a string.
+            let isEnumOfA = target(a).map({ $0.isEnum }) ?? false
+            return isEnumOfA && !isEnumOfB || !isEnumOfB && !isNullable(a) && isNullable(b) ? first : second
+        }
+
+        if type == "String" && isEnumOfB {
+            return second
+        }
+
+        if valueType(of: b) == "String" && (target(a).map({ $0.isEnum }) ?? false) {
+            return first
+        }
+
+        let said = b.description ?? a.description
+        return .Object(said.map({ [ApiMember(key: "description", value: .Text($0))] }) ?? [])
     }
 
     // What a schema says, in one reading of its members.
@@ -1276,14 +1549,27 @@ struct ApiWriter {
         return (besideNull(shape) ?? only(shape)).map({ held(by: $0) }) ?? -1
     }
 
-    // The one schema 'allOf' has, of a schema that says nothing else of its
-    // values: what a reference is written in to say more beside it.
+    // The one schema 'allOf' has, but for those that only describe, of a
+    // schema that says nothing else of its values: what a reference is written
+    // in to say more beside it.
     fn only(_ shape: ApiShape) -> ApiShape? {
-        if shape.all.count != 1 || shape.isReference || !shape.properties.isEmpty || !shape.values.isEmpty || !shape.any.isEmpty || !shape.one.isEmpty {
+        if shape.all.isEmpty || shape.isReference || !shape.properties.isEmpty || !shape.required.isEmpty || !shape.values.isEmpty || !shape.any.isEmpty || !shape.one.isEmpty || shape.others != none || shape.items != none {
             return none
         }
 
-        return shape.others == none && shape.items == none ? self.shape(shape.all[0]) : none
+        var found: ApiShape? = none
+        for each in shape.all {
+            let part = self.shape(each)
+            if part.isTelling {
+                if found != none {
+                    return none
+                }
+
+                found = part
+            }
+        }
+
+        return found
     }
 
     // The other of a schema of two of which one is null.
@@ -1491,23 +1777,21 @@ struct ApiWriter {
             return
         }
 
-        var values: String[] = []
-        for item in shape.values {
-            if let value = apiString(item) {
-                if isIdentifier(value) && !apiKeywords.contains(value) {
+        if shape.isEnum {
+            var values: String[] = []
+            for item in shape.values {
+                if let value = apiString(item), !values.contains(value) {
                     values.append(value)
                 }
             }
-        }
 
-        if shape.kind == "string" && !values.isEmpty && values.count == shape.values.count {
             writeDescription(shape, "    ")
             put("    @derive(Serializable, Equatable, Debug)")
             put("    \(access)enum \(typeName) {")
             var given = ApiNames(apiMembersMade)
-            let names = given.give(values, (value) => value)
+            let names = given.give(values, (value) => memberName(value))
             for (i, value) in values.enumerated() {
-                if names[i] != value {
+                if names[i] != value && names[i] != "`\(value)`" {
                     put("        @serialize(rename: \(apiLiteral(value)))")
                 }
 
@@ -1670,7 +1954,7 @@ struct ApiWriter {
 
         var body: ApiBody? = none
         if let asked = apiField(operation, "requestBody"), let given = resolved(asked, "the body of \(at)") {
-            body = self.body(given)
+            body = self.body(given, name, apiString(apiField(asked, "$ref")))
         }
 
         // The arguments keep the names the document gives them; what the
@@ -1710,7 +1994,8 @@ struct ApiWriter {
         } else if let response = success(operation), let answer = resolved(response.value, "the response \(response.key) of \(at)") {
             for content in apiMembers(apiField(answer, "content")) {
                 if reads.isEmpty && isJson(content.key) {
-                    returned = type(of: apiField(content.value, "schema"))
+                    let given = schema(content.value, name, "Response", apiString(apiField(response.value, "$ref")))
+                    returned = type(of: given)
                     reads = "json"
                 } else if reads.isEmpty && content.key.hasPrefix("text/") {
                     returned = "String"
@@ -1788,13 +2073,40 @@ struct ApiWriter {
         put("        }")
     }
 
+    // The schema of a body's content, its own types made: named after the
+    // operation, or after the body or response of the components it refers to,
+    // whose types are the same for each that does.
+    mutating fn schema(_ content: ApiJson, _ operation: String, _ part: String, _ reference: String?) -> ApiJson? {
+        guard let given = apiField(content, "schema") else {
+            return none
+        }
+
+        if let known = reference.flatMap({ kept[$0] }) {
+            return known
+        }
+
+        let made = settled(shape(given), owner(operation, reference), part) ?? given
+        if let to = reference {
+            kept[to] = made
+        }
+
+        return made
+    }
+
+    // What the types of an operation's body or response are named after.
+    fn owner(_ operation: String, _ reference: String?) -> String {
+        let name = reference.flatMap({ $0.split('/').last }).map({ $0.toString() }) ?? operation.replacing("`", with: "")
+        return camel(name, upper: true)
+    }
+
     // What a request carries of its content: JSON, else a form, else a form
     // of several parts, else the first there is.
-    fn body(_ given: ApiJson) -> ApiBody {
+    mutating fn body(_ given: ApiJson, _ operation: String, _ reference: String?) -> ApiBody {
         let isRequired = apiTrue(apiField(given, "required"))
         let contents = apiMembers(apiField(given, "content"))
         if let json = contents.first(where: { mediaBase($0.key) == "application/json" }) ?? contents.first(where: { isJson($0.key) }) {
-            return ApiBody(kind: "json", media: json.key, type: type(of: apiField(json.value, "schema")), isRequired: isRequired)
+            let made = schema(json.value, operation, "Body", reference)
+            return ApiBody(kind: "json", media: json.key, type: type(of: made), isRequired: isRequired)
         }
 
         let forms = [("application/x-www-form-urlencoded", "form", "QueryItem[]"), ("multipart/form-data", "multipart", "MultipartBody")]
@@ -1803,7 +2115,7 @@ struct ApiWriter {
                 continue
             }
 
-            let fields = self.fields(form.value, isRequired, kind == "multipart")
+            let fields = self.fields(form.value, isRequired, kind == "multipart", owner(operation, reference) + "Body")
             return ApiBody(kind: kind, media: form.key, type: fields.isEmpty ? type : "", isRequired: isRequired, fields: fields)
         }
 
@@ -1812,8 +2124,13 @@ struct ApiWriter {
 
     // The fields of a form, of its schema's properties; none where these are
     // not all it may have, or not known.
-    fn fields(_ content: ApiJson, _ isRequired: Bool, _ isMultipart: Bool) -> ApiParameter[] {
-        guard let schema = target(apiField(content, "schema").map({ shape($0) })), mapType(schema) == none else {
+    mutating fn fields(_ content: ApiJson, _ isRequired: Bool, _ isMultipart: Bool, _ name: String) -> ApiParameter[] {
+        guard let asked = target(apiField(content, "schema").map({ shape($0) })) else {
+            return []
+        }
+
+        let schema = opened(asked, name)
+        if mapType(schema) != none {
             return []
         }
 
@@ -1827,10 +2144,10 @@ struct ApiWriter {
             let needed = isRequired && required.contains(where: { apiString($0) == property.key })
             let encoding = apiField(apiField(content, "encoding"), property.key)
             var field = ApiParameter(name: property.key, location: "field", type: "String", isRequired: needed)
-            let own = shape(property.value)
-            let given = target(own)
+            var own = shape(property.value)
+            var given = target(own)
             let isList = given?.kind == "array"
-            let named = isList ? given?.items.map({ shape($0) }) : own
+            var named = isList ? given?.items.map({ shape($0) }) : own
             let element = target(named)
             field.isList = isList
             let media = mediaBase(apiString(apiField(encoding, "contentType")) ?? "")
@@ -1840,6 +2157,12 @@ struct ApiWriter {
             } else if isJson(media) || !["string", "integer", "number", "boolean"].contains(element?.kind ?? "") {
                 field.location = "json"
                 field.media = isJson(media) && !media.contains("*") ? media : field.media
+                if let made = settled(own, name, property.key) {
+                    own = shape(made)
+                    given = target(own)
+                    named = isList ? given?.items.map({ shape($0) }) : own
+                }
+
                 field.type = named.map((e) => valueType(of: e)) ?? "JsonValue"
                 field.type += isList ? "[]" : ""
             } else {

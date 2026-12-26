@@ -1,0 +1,248 @@
+module OpenApiClientTests
+
+// The types '@openApiClient' makes of the schemas a document writes where they
+// are used, of its enums and of 'allOf'.
+
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Testing
+import Sable.Web
+
+// The value, which is an error where it is not of the type: its own, not one it
+// can be made.
+fn typed<T>(_ value: T, _ _type: T.Type) -> T {
+    return value
+}
+
+// ---- Types of what is written where it is used ------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/orders": {
+          "post": {
+            "operationId": "createOrder",
+            "parameters": [{ "name": "sort", "in": "query", "schema": { "type": "string", "enum": ["newest-first", "oldest"] } }],
+            "requestBody": { "required": true, "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["lines"],
+              "properties": { "lines": { "type": "array", "items": { "type": "object", "required": ["sku"], "properties": { "sku": { "type": "string" }, "count": { "type": "integer" } } } } }
+            } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["id", "order"],
+              "properties": { "id": { "type": "integer" }, "order": { "$ref": "#/components/schemas/Order" } }
+            } } } } }
+          },
+          "get": { "operationId": "listOrders", "responses": { "200": { "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } } } } } } } }
+        },
+        "/a": { "get": { "operationId": "readA", "responses": { "200": { "$ref": "#/components/responses/Shared" } } } },
+        "/b": { "get": { "operationId": "readB", "responses": { "200": { "$ref": "#/components/responses/Shared" } } } },
+        "/form": { "post": {
+          "operationId": "sendForm",
+          "requestBody": { "required": true, "content": { "multipart/form-data": { "schema": {
+            "type": "object",
+            "required": ["kind", "where"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["a-b", "c"] },
+              "where": { "type": "object", "required": ["city"], "properties": { "city": { "type": "string" } } },
+              "stops": { "type": "array", "items": { "type": "object", "required": ["at"], "properties": { "at": { "type": "integer" } } } }
+            }
+          } } } },
+          "responses": { "204": {} }
+        } }
+      },
+      "components": {
+        "responses": {
+          "Shared": { "content": { "application/json": { "schema": { "type": "object", "required": ["on"], "properties": { "on": { "type": "boolean" } } } } } }
+        },
+        "schemas": {
+          "Order": {
+            "type": "object",
+            "required": ["address", "state", "note"],
+            "properties": {
+              "address": {
+                "description": "Where it goes.",
+                "type": "object",
+                "required": ["city"],
+                "properties": { "city": { "type": "string" }, "geo": { "type": "object", "required": ["lat"], "properties": { "lat": { "type": "number" } } } }
+              },
+              "state": { "type": "string", "enum": ["in-progress", "done"] },
+              "note": { "type": ["object", "null"], "required": ["text"], "properties": { "text": { "type": "string" } } },
+              "prices": { "type": "object", "additionalProperties": { "type": "object", "required": ["net"], "properties": { "net": { "type": "number" } } } },
+              "gift": { "oneOf": [{ "type": "object", "required": ["to"], "properties": { "to": { "type": "string" } } }, { "type": "null" }] },
+              "next": { "type": "object", "properties": { "order": { "$ref": "#/components/schemas/Order" } } }
+            }
+          },
+          "OrderState": { "enum": ["in-progress", "2d", "default", "in progress", "InProgress", "", "+1", "-1", "in-progress"] },
+          "Rows": { "type": "array", "items": { "type": "object", "required": ["n"], "properties": { "n": { "type": "integer" } } } },
+          "Levels": { "type": "integer", "enum": [1, 2] }
+        }
+      }
+    }
+    """)
+enum InlineApi { }
+
+@test
+fn anObjectWrittenWhereItIsUsedHasATypeOfItsOwn() async throws {
+    let (fake, http) = answered(#"{"id":5,"order":{"address":{"city":"Oslo","geo":{"lat":1.5}},"state":"in-progress","note":null,"prices":{"x":{"net":2.0}},"next":{"order":{"address":{"city":"Rome"},"state":"done","note":{"text":"n"}}}}}"#)
+    let api = InlineApi.Client(http)
+    let sent = InlineApi.CreateOrderBody(lines: [InlineApi.CreateOrderBodyLinesItem(sku: "tea", count: 2), InlineApi.CreateOrderBodyLinesItem(sku: "jam")])
+    let made = try await typed(api.createOrder(sort: "newest-first", body: sent), InlineApi.CreateOrderResponse.self)
+    expect(fake.requests[0].url.query == "sort=newest-first")
+    expect(try await sentBody(fake) == #"{"lines":[{"sku":"tea","count":2},{"sku":"jam"}]}"#)
+    let address = typed(made.order.address, InlineApi.OrderAddress.self)
+    let geo = typed(address.geo, (InlineApi.OrderAddressGeo?).self)
+    expect(made.id == 5 && address.city == "Oslo" && geo?.lat == 1.5)
+    let note = typed(made.order.note, (InlineApi.OrderNote?).self)
+    let prices = typed(made.order.prices, ([String: InlineApi.OrderPricesValue]?).self)
+    let gift = typed(made.order.gift, (InlineApi.OrderGift?).self)
+    expect(note == none && prices?["x"]?.net == 2.0 && gift == none)
+    // It holds the one that holds it.
+    let next = made.order.next!.order!
+    expect(next.address.city == "Rome" && next.note?.text == "n")
+    let rows = typed([InlineApi.RowsItem(n: 1)], InlineApi.Rows.self)
+    expect(rows[0].n == 1)
+}
+
+@test
+fn theItemsOfAnAnswerAndASharedOneHaveATypeOfTheirOwn() async throws {
+    let (_, http) = answered(#"[{"id":3}]"#)
+    let all = try await typed(InlineApi.Client(http).listOrders(), (InlineApi.ListOrdersResponseItem[]).self)
+    expect(all[0].id == 3)
+    let (_, other) = answered(#"{"on":true}"#)
+    let a = try await typed(InlineApi.Client(other).readA(), InlineApi.SharedResponse.self)
+    let b = try await typed(InlineApi.Client(other).readB(), InlineApi.SharedResponse.self)
+    expect(a.on && b.on)
+}
+
+@test
+fn aFormsObjectsHaveATypeOfTheirOwn() async throws {
+    let (fake, http) = answered("")
+    try await InlineApi.Client(http).sendForm(kind: "a-b", where: InlineApi.SendFormBodyWhere(city: "Oslo"), stops: [InlineApi.SendFormBodyStopsItem(at: 4)])
+    let sent = try await sentBody(fake)
+    expect(sent.contains("a-b") && sent.contains(#"{"city":"Oslo"}"#) && sent.contains(#"{"at":4}"#))
+}
+
+// Its values are cases by names made of them; the type of `Order`'s property
+// is numbered, as the document has an `OrderState` of its own.
+@test
+fn anEnumsValuesThatAreNoNamesAreCasesOfNamesMadeOfThem() throws {
+    alias State = InlineApi.OrderState
+    let all = typed([(.inProgress, "in-progress"), (._2d, "2d"), (.`default`, "default"), (.inProgress2, "in progress"), (.InProgress, "InProgress"), (.unnamed, ""), (._1, "+1"), (._12, "-1")], ((State, String)[]).self)
+    for (state, text) in all {
+        expect(try Json.encode(state) == "\"\(text)\"")
+        expect(try Json.decode(State.self, from: "\"\(text)\"") == state)
+    }
+
+    expectThrows { _ = try Json.decode(State.self, from: "\"inProgress\"") }
+    let own: InlineApi.OrderState2 = .inProgress
+    expect(try Json.encode(own) == "\"in-progress\"")
+    let level = typed(2, InlineApi.Levels.self)
+    expect(level == 2)
+}
+
+// ---- 'allOf' of several ---------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.0.3",
+      "paths": {
+        "/dogs": { "post": {
+          "operationId": "addDog",
+          "requestBody": { "required": true, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Pet" }, { "type": "object", "required": ["tag"], "properties": { "tag": { "type": "string" } } }] } } } },
+          "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Puppy" } } } } }
+        } },
+        "/walk": { "post": {
+          "operationId": "walk",
+          "requestBody": { "required": true, "content": { "application/x-www-form-urlencoded": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Named" }, { "properties": { "km": { "type": "integer" } } }] } } } },
+          "responses": { "204": {} }
+        } }
+      },
+      "components": {
+        "schemas": {
+          "Puppy": { "description": "A young dog.", "allOf": [{ "$ref": "#/components/schemas/Dog" }, { "properties": { "weeks": { "type": "integer" } } }], "required": ["weeks"] },
+          "Dog": {
+            "allOf": [
+              { "$ref": "#/components/schemas/Pet" },
+              { "type": "object", "required": ["bark"], "properties": {
+                "bark": { "type": "object", "required": ["loud"], "properties": { "loud": { "type": "boolean" } } },
+                "kind": { "type": "string", "enum": ["guide-dog", "pet"] },
+                "name": { "description": "What it hears to." },
+                "age": { "type": "string" },
+                "mate": { "$ref": "#/components/schemas/Dog" }
+              } }
+            ]
+          },
+          "Pet": {
+            "type": "object",
+            "required": ["name", "home"],
+            "properties": {
+              "name": { "type": "string" },
+              "kind": { "type": "string" },
+              "age": { "type": "integer" },
+              "home": { "type": "object", "required": ["street"], "properties": { "street": { "type": "string" } } }
+            },
+            "additionalProperties": { "type": "integer" }
+          },
+          "Named": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } },
+          "Strict": { "allOf": [{ "$ref": "#/components/schemas/Loose" }], "required": ["id"] },
+          "Loose": { "type": "object", "properties": { "id": { "type": "integer" } } },
+          "Holder": { "type": "object", "required": ["described", "maybe"], "properties": {
+            "described": { "allOf": [{ "$ref": "#/components/schemas/Named" }, { "description": "Whose it is." }] },
+            "maybe": { "nullable": true, "allOf": [{ "$ref": "#/components/schemas/Named" }, { "$ref": "#/components/schemas/Loose" }] }
+          } },
+          "Either": { "allOf": [{ "$ref": "#/components/schemas/Named" }, { "oneOf": [{ "$ref": "#/components/schemas/Named" }, { "$ref": "#/components/schemas/Loose" }] }] },
+          "Scalar": { "allOf": [{ "$ref": "#/components/schemas/Named" }, { "type": "string" }] },
+          "Egg": { "allOf": [{ "$ref": "#/components/schemas/Hen" }, { "properties": { "white": { "type": "boolean" } } }] },
+          "Hen": { "allOf": [{ "$ref": "#/components/schemas/Egg" }, { "properties": { "red": { "type": "boolean" } } }] }
+        }
+      }
+    }
+    """)
+enum JoinedApi { }
+
+@test
+fn allOfObjectsIsAStructOfTheirProperties() async throws {
+    let (fake, http) = answered(#"{"name":"Rex","home":{"street":"A"},"kind":"guide-dog","age":"old","bark":{"loud":true},"weeks":9,"legs":4,"mate":{"name":"Kim","home":{"street":"B"},"bark":{"loud":false}}}"#)
+    let api = JoinedApi.Client(http)
+    let puppy = try await typed(api.addDog(body: JoinedApi.AddDogBody(name: "Rex", home: JoinedApi.PetHome(street: "A"), tag: "t", additionalProperties: ["legs": 4])), JoinedApi.Puppy.self)
+    expect(try await sentBody(fake) == #"{"name":"Rex","home":{"street":"A"},"tag":"t","legs":4}"#)
+    // The base's own types, and those of what is said beside it.
+    let home = typed(puppy.home, JoinedApi.PetHome.self)
+    let kind = typed(puppy.kind, (JoinedApi.DogKind?).self)
+    let bark = typed(puppy.bark, JoinedApi.DogBark.self)
+    let weeks = typed(puppy.weeks, Int.self)
+    expect(puppy.name == "Rex" && home.street == "A" && kind == .guideDog && bark.loud && weeks == 9)
+    // Two types for one property: any value.
+    let age = typed(puppy.age, (JsonValue?).self)
+    expect(age?.string == "old" && puppy.additionalProperties == ["legs": 4])
+    expect(puppy.mate?.name == "Kim" && puppy.mate?.bark.loud == false)
+}
+
+@test
+fn allOfWithNoMoreThanADescriptionIsTheOne() throws {
+    let holder = JoinedApi.Holder(described: JoinedApi.Named(name: "n"), maybe: none)
+    let maybe: JoinedApi.HolderMaybe? = JoinedApi.HolderMaybe(name: "m", id: 1)
+    expect(try Json.encode(holder) == #"{"described":{"name":"n"},"maybe":null}"#)
+    expect(maybe?.name == "m" && maybe?.id == 1)
+    // One schema and what more of it is required.
+    let id = typed(JoinedApi.Strict(id: 3).id, Int.self)
+    expect(id == 3)
+}
+
+@test
+fn allOfWhatAreNoObjectsIsAnyValue() throws {
+    let values: (JoinedApi.Either, JoinedApi.Scalar, JoinedApi.Egg) = (.Text(value: "a"), .Text(value: "b"), .Text(value: "c"))
+    expect(values.0.string == "a" && values.1.string == "b" && values.2.string == "c")
+}
+
+@test
+fn aFormOfAllOfHasTheFieldsOfAll() async throws {
+    let (fake, http) = answered("")
+    try await JoinedApi.Client(http).walk(name: "Rex", km: 3)
+    expect(try await sentBody(fake) == "name=Rex&km=3")
+}

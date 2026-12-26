@@ -120,23 +120,13 @@ extension LanguageServer {
             }
 
             let lintNamed = String(lintGroup)
-            if let (title, edits) = LanguageServer.fixOf(document, code, span, message), !edits.isEmpty {
-                actions.append(LanguageServer.action(document, title, diagnostic, edits, true))
-            } else {
-                if lints == none {
-                    lints = try analysisOf(snapshot, document).lintsOf(document.file)
-                }
+            if lints == none {
+                lints = try analysisOf(snapshot, document).lintsOf(document.file)
+            }
 
-                var taken = false
-                for found in lints! {
-                    if taken || found.id != code || found.span != span || found.message != message || found.fixes.isEmpty {
-                        continue
-                    }
-
-                    let fix = found.fixes[0]
-                    actions.append(LanguageServer.action(document, fix.title, diagnostic, fix.changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) }), true))
-                    taken = true
-                }
+            if let found = lints!.first(where: { $0.id == code && $0.span == span && $0.message == message && !$0.fixes.isEmpty }) {
+                let fix = found.fixes[0]
+                actions.append(LanguageServer.action(document, fix.title, diagnostic, fix.changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) }), true))
             }
 
             // Suppressed here (#1216): on the line, in the declaration, in the file.
@@ -234,90 +224,6 @@ extension LanguageServer {
 
     static fn textEdit(_ document: LspDocument, _ span: TextSpan, _ newText: String) -> JsonValue {
         return .Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("newText", .Text(value: newText))])
-    }
-
-    /// What a lint's message says to do, as edits; none for a lint whose
-    /// fix is not mechanical.
-    static fn fixOf(_ document: LspDocument, _ code: String, _ span: TextSpan, _ message: String) -> (title: String, edits: JsonValue[])? {
-        let tokens = LanguageServer.tokensIn(document, span)
-        var name: String? = none
-        if let quoted = LanguageServer.quotedIdentifier.captures(in: message), let found = quoted[1] {
-            name = String(found)
-        }
-
-        // unused_local: '_' before the name says nobody reads it.
-        if code == "S3300", let named = name {
-            if let local = tokens.first(where: { SyntaxFacts.canName($0.kind as SableKind) && $0.text == named }) {
-                return (title: "Prefix '\(named)' with '_'", edits: [LanguageServer.textEdit(document, TextSpan(start: local.span.start, length: 0), "_")])
-            }
-
-            return none
-        }
-
-        // unused_parameter: the name, not the label callers write.
-        if code == "S3301" && name != none {
-            for token in tokens {
-                guard let parent = token.parent, let parameter = ParameterSyntax.cast(parent) else {
-                    continue
-                }
-
-                let identifier = parameter.identifier
-                let renamed = "_" + identifier.text
-                if let label = parameter.label, !label.isMissing {
-                    return (title: "Name the parameter '\(renamed)'", edits: [LanguageServer.textEdit(document, identifier.span, renamed)])
-                }
-
-                return (title: "Name the parameter '\(renamed)', keeping its label", edits: [LanguageServer.textEdit(document, identifier.span, "\(identifier.text) \(renamed)")])
-            }
-
-            return none
-        }
-
-        // unused_import: the whole line goes.
-        if code == "S3302" {
-            for token in tokens {
-                guard let parent = token.parent, let importing = ImportDeclarationSyntax.cast(parent) else {
-                    continue
-                }
-
-                let lines = document.lines
-                let first = lines.positionOf(importing.node.span.start).line
-                let last = lines.positionOf(importing.node.span.end).line
-                let whole = TextSpan(from: lines.offsetOf(LspPosition(first, 0)), to: lines.offsetOf(LspPosition(last + 1, 0)))
-                return (title: "Remove the import", edits: [LanguageServer.textEdit(document, whole, "")])
-            }
-
-            return none
-        }
-
-        // var_never_mutated: 'let'.
-        if code == "S3303" {
-            if let keyword = tokens.first(where: { $0.kind == SableKind.VarKeyword.raw }) {
-                return (title: "Declare it with 'let'", edits: [LanguageServer.textEdit(document, keyword.span, "let")])
-            }
-
-            return none
-        }
-
-        return none
-    }
-
-    /// The tokens a span covers, or the one it starts at.
-    static fn tokensIn(_ document: LspDocument, _ span: TextSpan) -> SyntaxToken[] {
-        var found: SyntaxToken[] = []
-        for token in document.file.root.descendantTokens() {
-            if token.span.start >= span.start && token.span.end <= span.end && token.span.length > 0 {
-                found.append(token)
-            } else if token.span.start > span.end {
-                break
-            }
-        }
-
-        if found.isEmpty, let at = SemanticModel.findToken(document.file.root, span.start) {
-            found.append(at)
-        }
-
-        return found
     }
 
     /// '// sable:allow lint' at the end of the line a span starts on; none

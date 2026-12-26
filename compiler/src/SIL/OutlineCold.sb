@@ -34,6 +34,12 @@ import Sable.Collections
 /// path then escapes at the call, where PromoteToStack moves it to the
 /// heap, as it did where the path let it escape.
 ///
+/// What the path starts with that only ends a hold of the function's — the
+/// 'destroy_value' or 'end_borrow' of a call's arguments, where a 'try!'
+/// failed — stays where it is, before the call. Moved, it would have the
+/// value handed over, and a value handed on is no borrow: the function
+/// would retain it each time, also where nothing fails (#4312).
+///
 /// Each instruction keeps its source position and the place a trap there
 /// reports (trapSite), as the new function has the source file and the
 /// scopes of the one it came from. The message and the line a trap names
@@ -161,16 +167,32 @@ public struct OutlineCold {
         return ordered == blocks.count ? blocks : none
     }
 
-    /// What the path's instructions cost, as the inliner counts them.
+    /// What the path's instructions that would be moved cost, as the
+    /// inliner counts them.
     static fn cost(_ path: SilBlock[]) -> Int {
         var cost = 0
         for block in path {
-            for instruction in block.instructions {
+            for instruction in OutlineCold.moved(block, path[0]) {
                 cost += Inliner.instructionCost(instruction)
             }
         }
 
         return cost
+    }
+
+    /// The block's instructions that move with the path: all but, of its
+    /// entry, the ends of the function's holds it starts with. They run
+    /// first either way, so what a 'deinit' does there comes before the
+    /// path's own effects as it did.
+    static fn moved(_ block: SilBlock, _ entry: SilBlock) -> SilInstruction[:] {
+        var start = 0
+        if block === entry {
+            while block.instructions[start] is DestroyValueInst || block.instructions[start] is EndBorrowInst {
+                start += 1
+            }
+        }
+
+        return block.instructions[start...]
     }
 
     /// Moves the path into a function of its own, which its entry then
@@ -188,7 +210,7 @@ public struct OutlineCold {
                 }
             }
 
-            for instruction in block.instructions {
+            for instruction in OutlineCold.moved(block, entry) {
                 inside.insert(instruction)
             }
         }
@@ -223,7 +245,7 @@ public struct OutlineCold {
         }
 
         for block in path {
-            for instruction in block.instructions {
+            for instruction in OutlineCold.moved(block, entry) {
                 for operand in instruction.operands {
                     if inside.contains(operand) {
                         continue
@@ -303,7 +325,8 @@ public struct OutlineCold {
         }
 
         let start = blocks[entry]!
-        let location = entry.instructions[0].location
+        let first = OutlineCold.moved(entry, entry)[0]
+        let location = first.location
         for value in passed {
             values[value] = start.addArgument(value.type)
         }
@@ -326,7 +349,7 @@ public struct OutlineCold {
         var borrows = Set<SilValue>()
         for block in path {
             let into = blocks[block]!
-            for instruction in block.instructions {
+            for instruction in OutlineCold.moved(block, entry) {
                 if let borrow = instruction as? LoadBorrowInst, let value = loaded[borrow.address] {
                     values[instruction] = value
                     borrows.insert(instruction)
@@ -369,10 +392,9 @@ public struct OutlineCold {
 
         _ = silModule.add(outlined)
 
-        // The path's entry is now the call, at the place it started, given
-        // what each slot holds there.
-        let first = entry.instructions[0]
-        entry.instructions = []
+        // The path's entry is now the ends it started with and the call, at
+        // the place the rest started, given what each slot holds there.
+        entry.instructions.removeLast(OutlineCold.moved(entry, entry).count)
         var arguments: SilValue[] = []
         for value in passed {
             if kept.contains(value) && SilVerifier.ownershipOf(value) != .Owned {

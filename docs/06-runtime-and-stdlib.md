@@ -7766,7 +7766,8 @@ never reads what it was moved from (#3131):
   and its children, so it does not invert; one waiting for its group's next
   child, or for the group to end, escalates the group's children, and those
   it adds to the group afterwards; one waiting for an actor escalates the
-  task holding it.
+  task holding it. One escalated as it waits for an actor escalates the
+  holder too, and is handed the actor before those of its old band.
 
 - **A library's own executor** (runtime/executors.c, Sable.Core's
   `LocalExecutor`) runs the tasks started on it where and when the code that

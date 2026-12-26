@@ -472,6 +472,129 @@ fn main() async {
     }
     print(total >= 0)
 }
+//=== an-escalated-task-moves-up-in-an-actors-queue
+//@ stderr: grep -o \d+ actor holders escalated|fatal error: .*
+//@ env: SABLE_DIAGNOSTICS=1 SABLE_WORKERS=4 SABLE_STATS=1
+//@ timeout: 120
+// #6320: a task that waits for an actor, escalated while it is in the actor's
+// inbox or in its queue, is handed the actor before those it is above now,
+// and the task that holds the actor is escalated with it. What each task
+// waits for is asked of the program's own endpoint ('sable diag tasks'), so
+// that every step is taken after the one before it.
+module Test
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    #if os(windows)
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    #else
+    let stream = try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+    #endif
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+// Once so many tasks wait so: twice in turn, as a task is said to wait for
+// its actor just before it is in the inbox. One that waits for a task has
+// escalated it once that task is named.
+fn until(_ count: Int, _ state: String) async throws {
+    var seen = 0
+    while seen < 2 {
+        let tasks = try await ask("tasks")
+        seen = tasks.lines().filter({ $0.contains("\t\(state)\t") && ($0.contains("actor") || !$0.contains("\t-2\t0")) }).count == count ? seen + 1 : 0
+    }
+}
+
+@immutable
+final class Gate {
+    let started = Atomic<Bool>(false)
+    let open = Atomic<Bool>(false)
+}
+
+actor Shop {
+    var order: String[] = []
+
+    fn serve(_ who: String, _ gate: Gate?) {
+        if let gate = gate {
+            gate.started.store(true)
+            while !gate.open.load() {
+                Thread.yield()
+            }
+        }
+
+        order.append(who)
+    }
+
+    fn served() -> String[] => order
+}
+
+fn started(_ gate: Gate) async {
+    while !gate.started.load() {
+        await Task.yield()
+    }
+}
+
+fn round(queued: Bool) async throws {
+    let shop = Shop()
+    let first = Gate()
+    let second = Gate()
+    let a = Task.detached(priority: .medium) { await shop.serve("holder 1", first) }
+    await started(first)
+    let b = Task.detached(priority: .medium) { await shop.serve("holder 2", second) }
+    try await until(1, "waiting for its actor")
+    var mediums: Task<()>[] = []
+    for i in 0..<5 {
+        mediums.append(Task.detached(priority: .medium) { await shop.serve("medium", none) })
+        try await until(2 + i, "waiting for its actor")
+    }
+
+    let low = Task.detached(priority: .low) { await shop.serve("low", none) }
+    try await until(7, "waiting for its actor")
+    if queued {
+        first.open.store(true)
+        await started(second)
+    }
+
+    // Shown to wait for the task once that is escalated.
+    let high = Task.detached(priority: .high) { await low.value }
+    try await until(1, "waiting for a task")
+    first.open.store(true)
+    second.open.store(true)
+    await high.value
+    await a.value
+    await b.value
+    for medium in mediums {
+        await medium.value
+    }
+
+    print("\(queued ? "raised in the queue" : "raised in the inbox"): \(await shop.served())")
+}
+
+fn holder() async throws {
+    let shop = Shop()
+    let gate = Gate()
+    let holds = Task.detached(priority: .background) { await shop.serve("holder", gate) }
+    await started(gate)
+    let waits = Task.detached(priority: .background) { await shop.serve("waiter", none) }
+    try await until(1, "waiting for its actor")
+    let high = Task.detached(priority: .high) { await waits.value }
+    try await until(1, "waiting for a task")
+    gate.open.store(true)
+    await holds.value
+    await high.value
+}
+
+@main
+fn main() async throws {
+    try await round(queued: false)
+    try await round(queued: true)
+    try await holder()
+}
 //=== what-once-slots-keep-is-shared-only-with-them--sil
 //@ run: dump sil -O0
 //@ view: grep -o builtin "array_init_once"

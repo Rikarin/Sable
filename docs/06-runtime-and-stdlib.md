@@ -8029,7 +8029,8 @@ actor or the task that started them may start or run any.
   combined in order, so a sum of floats is the same for a degree.
   `array.parallelModify`, `parallelModifyChunks(of:)` and `parallelSort` change
   the elements where they are, with no copy of an array that is no one else's;
-  a chunk is a class whose every access is checked, and which is empty once
+  a chunk is a class whose every access is checked, a sequence of its
+  elements that can be filled, copied into and sorted, and which is empty once
   its body returns. `parallelModifyChunks(of:in:)` gives the same chunk of
   two to four arrays as parameters; of more (a bake's row of fifteen
   channels, a struct's fields), each array is held by a Sendable

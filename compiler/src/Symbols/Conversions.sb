@@ -689,10 +689,12 @@ public struct Conversions {
 
         var visited: Dictionary<Int, NamedTypeSymbol[]> = [:]
         var queue = [named]
+        var selves: TypeSymbol?[] = [conformer]
         var conditional: (from: NamedTypeSymbol, written: TypeSymbol, given: TypeSymbol)[] = []
         var next = 0
         while next < queue.count {
             let current = queue[next]
+            let own = current.typeKind == .Protocol ? selves[next] : current
             next += 1
             let definition = current.originalDefinition
             var same = visited[definition.serial] ?? []
@@ -707,7 +709,7 @@ public struct Conversions {
             // Asked of every type there is, most of which have none.
             let hasConditions = definition.extensions.contains(where: { $0.isConstrained && !$0.conformances.isEmpty })
             for written in definition.baseTypes {
-                let baseType = arguments.apply(written)
+                let baseType = Conversions.refined(written, by: current, arguments, of: own)
                 if Conversions.isRepresentation(current, baseType) {
                     continue
                 }
@@ -723,6 +725,7 @@ public struct Conversions {
 
                 if let baseNamed = baseType as? NamedTypeSymbol {
                     queue.append(baseNamed)
+                    selves.append(own)
                 }
             }
         }
@@ -731,7 +734,7 @@ public struct Conversions {
         // what is looked for.
         for step in conditional {
             let isIt = matches(step.given)
-            if !isIt && !Conversions.supertypes(step.given).contains(where: { matches($0) }) {
+            if !isIt && !Conversions.supertypes(step.given, of: conformer).contains(where: { matches($0) }) {
                 continue
             }
 
@@ -831,7 +834,7 @@ public struct Conversions {
         var found: TypeSymbol[] = []
         for conformance in written {
             found.append(conformance)
-            found.append(contentsOf: Conversions.supertypes(conformance))
+            found.append(contentsOf: Conversions.supertypes(conformance, of: source))
         }
 
         return found
@@ -881,7 +884,9 @@ public struct Conversions {
     /// with a construction's arguments read into them: a 'Rep<Int>' declared
     /// 'Rep<E>: Source<E>' is a 'Source<Int>'. What it has only where a
     /// condition is met is among them, met or not ('reaches' asks).
-    public static fn supertypes(_ source: TypeSymbol) -> TypeSymbol[] {
+    /// 'conformer' is the type that conforms, where 'source' is a protocol it
+    /// does by ('refined').
+    public static fn supertypes(_ source: TypeSymbol, of conformer: TypeSymbol? = none) -> TypeSymbol[] {
         var found: TypeSymbol[] = []
         guard let named = source as? NamedTypeSymbol else {
             return found
@@ -894,9 +899,11 @@ public struct Conversions {
         // (#706).
         var visited: Dictionary<Int, NamedTypeSymbol[]> = [:]
         var queue = [named]
+        var selves = [conformer]
         var next = 0
         while next < queue.count {
             let current = queue[next]
+            let own = current.typeKind == .Protocol ? selves[next] : current
             next += 1
             let definition = current.originalDefinition.serial
             var same = visited[definition] ?? []
@@ -908,7 +915,7 @@ public struct Conversions {
             visited[definition] = same
             let arguments = TypeSubstitution.forType(current)
             for written in current.originalDefinition.baseTypes {
-                let baseType = arguments.apply(written)
+                let baseType = Conversions.refined(written, by: current, arguments, of: own)
 
                 if Conversions.isRepresentation(current, baseType) {
                     continue
@@ -918,11 +925,32 @@ public struct Conversions {
 
                 if let baseNamed = baseType as? NamedTypeSymbol {
                     queue.append(baseNamed)
+                    selves.append(own)
                 }
             }
         }
 
         return found
+    }
+
+    /// What a type's base type is of it, with its arguments read in; and
+    /// where the type is a protocol, with the conforming type for its own
+    /// 'Self': of 'protocol Cannibal: Eats<Self>', a Dog is an Eats<Dog>
+    /// (#2724). An existential is no one type, so its Self stays one.
+    static fn refined(_ written: TypeSymbol, by type: NamedTypeSymbol, _ arguments: TypeSubstitution, of conformer: TypeSymbol?) -> TypeSymbol {
+        let read = arguments.apply(written)
+        guard type.typeKind == .Protocol, let own = conformer, !(own is ExistentialTypeSymbol), own.typeKind != .Protocol, let named = written as? NamedTypeSymbol, !named.typeArguments.isEmpty,
+            let selfParameter = type.originalDefinition.selfTypeParameter, own !== selfParameter, TypeSubstitution.mentions(written, selfParameter) else {
+            return read
+        }
+
+        return TypeSubstitution([selfParameter: own]).apply(read)
+    }
+
+    /// Whether a type is made of the Self of some protocol, as the 'Eats<Self>'
+    /// that one refines is.
+    public static fn isOfProtocolSelf(_ type: TypeSymbol) -> Bool {
+        return AssociatedTypes.isProtocolSelf(type) || type.componentTypes.contains(where: { Conversions.isOfProtocolSelf($0) })
     }
 
     /// True when 'constructed' is 'definition' applied to its own type

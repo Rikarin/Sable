@@ -287,7 +287,12 @@ value. It is not one where `P` has
 - a requirement that gives a type made of `Self`, a `(Self) -> Int`, a
   `Box<Self>` or a `(Self, Int)`, as a value of it is of one value's own type. A
   `Self`, a `Self?` and a `Self[]` are given, each `Self` as an existential;
-- an associated type a member is of, as each value has its own.
+- an associated type a member is of, as each value has its own;
+- a protocol it refines of its own `Self`, as `protocol Cannibal: Eats<Self>`
+  does: what `Eats<T>` says of `T` is said of the conforming type. A `Dog:
+  Cannibal` is an `Eats<Dog>`, and an `any Cannibal` is an `Eats` of a type
+  only the value knows. A class that conforms to such a protocol is `final`:
+  a subclass has its class's conformance, which is of the class.
 
 So an `any Shape` with `fn area() -> Int` is a `Shape`, and `total(shapes)` for
 `fn total<T: Shape>(_ all: T[])` runs with `T` the existential. An `any

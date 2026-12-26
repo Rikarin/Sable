@@ -5500,7 +5500,8 @@ same rules.
   with no rule before it, `filter` on a rule that is not of each element,
   `message` after `custom` (its closure says it), `message`, `code` or
   `severity` after `use` or `validated` (the rules used say them), and
-  `precisionScale`, `exclusiveBetween` and lengths no value can meet.
+  `precisionScale`, `exclusiveBetween`, lengths, an empty range (`5..<5`) and
+  a `oneOf` of nothing, which no value can meet.
 - **As FluentValidation has it**: `when` after several checks is of all of
   them (`for: .LastOnly` of one), and of the `dependentRules` before it, which
   are run where no check of the field fails: one skipped has not failed. A

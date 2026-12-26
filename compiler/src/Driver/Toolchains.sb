@@ -412,7 +412,8 @@ struct Toolchains {
 
         var found: InstalledToolchain[] = []
         for directory in Toolchains.subdirectories(root) {
-            if Toolchains.entry(directory) != none {
+            // Not one being installed or deleted.
+            if !Path.fileName(directory).hasPrefix("."), Toolchains.entry(directory) != none {
                 found.append(InstalledToolchain(version: Path.fileName(directory), directory: directory))
             }
         }
@@ -491,7 +492,7 @@ struct Toolchains {
             throw PackageError("toolchain \(version) is already installed at \(target); 'sable toolchain uninstall \(version)' first to replace it")
         }
 
-        let temporary = target + ".tmp-" + "\(UUID.random())".replacing("-", with: "")
+        let temporary = Path.join(Toolchains.directory(home), ".\(version).tmp-") + "\(UUID.random())".replacing("-", with: "")
         defer {
             if Directory.exists(temporary) {
                 _ = try? Directory.remove(temporary, recursive: true)
@@ -560,12 +561,59 @@ struct Toolchains {
             throw PackageError("toolchain \(version) is the default, which \(entry) runs, so it was not removed: make another the default first with 'sable toolchain default <version>', or remove \(entry)")
         }
 
-        do {
-            try Directory.remove(target, recursive: true)
-        } catch {
-            throw PackageError("\(error)")
+        // Renamed first, so that it is there whole or not at all (#3024).
+        // Windows deletes no program that runs, and may rename its directory:
+        // the program goes first, and where it does not, all is put back.
+        let removed = Path.join(Toolchains.directory(home), Toolchains.removedPrefix + "\(UUID.random())".replacing("-", with: ""))
+        var failure = Toolchains.failure { () throws(IoError) in try File.rename(from: target, to: removed, overwrite: false) }
+        if failure == none, let program = Toolchains.entry(removed) {
+            failure = Toolchains.failure { () throws(IoError) in try File.remove(program) }
+            if failure != none, let error = Toolchains.failure({ () throws(IoError) in try File.rename(from: removed, to: target, overwrite: false) }) {
+                throw PackageError("toolchain \(version) was not removed, and is now at \(removed): \(error.description())")
+            }
+        }
+
+        if let error = failure {
+            #if os(windows)
+            _ = error
+            throw PackageError("toolchain \(version) is in use, so it was not removed: end what runs from \(target), such as an editor's language server or a build, and try again")
+            #else
+            throw PackageError("toolchain \(version) was not removed: \(error.description())")
+            #endif
+        }
+
+        // With it, what an uninstall that was interrupted left.
+        for directory in Toolchains.subdirectories(Toolchains.directory(home)) where Path.fileName(directory).hasPrefix(Toolchains.removedPrefix) {
+            Scratch.retried { (try? Directory.remove(directory, recursive: true)) != none || !Directory.exists(directory) }
+        }
+
+        if Directory.exists(removed) {
+            Lines.error("warning: toolchain \(version) is uninstalled, but not all of it could be deleted: \(removed) is left")
         }
     }
+
+    /// Why 'body' could not be done, tried as Scratch.retried does; none when
+    /// it was.
+    static fn failure(_ body: () throws(IoError) -> Void) -> IoError? {
+        var failed: IoError? = none
+        Scratch.retried {
+            do {
+                try body()
+                failed = none
+            } catch {
+                failed = error
+            }
+
+            return failed == none
+        }
+
+        return failed
+    }
+
+    /// What the directory of a toolchain being deleted is named with: a dot,
+    /// which no version starts with ('checkVersion'), so that it is no
+    /// installed one.
+    static let removedPrefix: String = ".removed-"
 
     /// On Windows, the file naming the default toolchain, which
     /// 'bin\sable.cmd' reads (see 'setDefault').

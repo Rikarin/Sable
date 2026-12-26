@@ -1116,7 +1116,9 @@ Windows, where a link needs developer mode or an administrator, it is
 `bin/sable` beside it does the same in `sh`, for Git Bash, MSYS2 and
 Cygwin, which run no `.cmd` by its bare name.
 `uninstall` refuses the default, which would leave `bin/sable` running
-nothing. `list --available` (#1178) lists, after what is installed, each
+nothing, and on Windows one that is in use, whose program cannot be deleted;
+it renames the toolchain before it deletes it, so that one is there whole or
+not at all. `list --available` (#1178) lists, after what is installed, each
 toolchain released where `install` downloads from, the newest first: its
 date, whether it has a build for this platform, and its notes' address, so
 that an editor can offer them. Where `$SABLE_RELEASES` is GitHub's (the

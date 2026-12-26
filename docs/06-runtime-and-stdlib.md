@@ -6235,7 +6235,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   the first of the formats (`ResponseFormat`: JSON, XML) the request's
   `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415. A
   `@produces` of a media type no format writes is an error of the build, and
-  one a convention says of `mapActions` (`ControllerError.UnknownFormat`).
+  one a convention says of `mapActions` (`ControllerError.UnknownFormat`);
+  so is a `@consumes` of a type the action does not read (a value is read of
+  JSON and XML, a `JsonBody` of JSON, a `FormData` of a form's two types, and
+  a `Body` of any; `ControllerAction.reads`, `UnreadBody`), of a controller's
+  `consumes:` where the action reads none of them, and options without a
+  format are `NoFormats`.
   Asp.Versioning's API versions: a controller's `versions:` and an
   action's `@apiVersion`; the actions of one route and methods are one
   endpoint, whatever each names the route's parameters, which answers by the version the request asks for in its query,

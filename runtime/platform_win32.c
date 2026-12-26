@@ -1120,7 +1120,7 @@ static void platform_at_thread_exit(void *value) {
 // application.', is said better here.
 static char *windows_error(DWORD code) {
     if (code == ERROR_BAD_EXE_FORMAT) {
-        return strdup("it is not a library for this processor");
+        return copy_text("it is not a library for this processor");
     }
 
     wchar_t *text = NULL;
@@ -1133,7 +1133,7 @@ static char *windows_error(DWORD code) {
     if (length == 0) {
         char number[48];
         snprintf(number, sizeof number, "the system's error %lu", (unsigned long)code);
-        return strdup(number);
+        return copy_text(number);
     }
 
     // 'the file' for each place, four times as long as it.
@@ -2267,6 +2267,10 @@ static char **platform_arguments(int argc, char **argv, int *count) {
     wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &found);
     *count = wide == NULL ? 0 : found;
     char **arguments = calloc((size_t)*count + 1, sizeof(char *));
+    if (arguments == NULL) {
+        sable_trap("out of memory");
+    }
+
     for (int i = 0; i < *count; i++) {
         arguments[i] = from_wide(wide[i]);
     }
@@ -3036,7 +3040,7 @@ static char *system_time_zone(void) {
         length += time_zone_change(rule + length, sizeof rule - length, &zone.StandardDate);
     }
 
-    return strdup(rule);
+    return copy_text(rule);
 }
 
 static char *system_time_zone_id(void) {
@@ -3171,7 +3175,7 @@ static char *os_version(void) {
         snprintf(text + length, sizeof text - length, ".%lu", revision);
     }
 
-    return strdup(text);
+    return copy_text(text);
 }
 
 static int64_t page_size(void) {

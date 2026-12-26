@@ -1311,7 +1311,7 @@ static void *thread_main(void *pointer) {
 static _Thread_local int thread_start_failure;
 
 static int thread_start_error(char **text) {
-    *text = strdup(strerror(thread_start_failure));
+    *text = copy_text(strerror(thread_start_failure));
     return thread_start_failure;
 }
 
@@ -2026,7 +2026,7 @@ static void platform_at_thread_exit(void *value) {
 
 static char *dynamic_error(void) {
     const char *message = dlerror();
-    return strdup(message != NULL ? message : "the system does not say why");
+    return copy_text(message != NULL ? message : "the system does not say why");
 }
 
 static void *library_open(const char *path, int flags, char **message) {
@@ -2049,7 +2049,7 @@ static bool library_symbol(void *library, const char *name, void **address, char
     *address = dlsym(library, name);
     const char *why = *address == NULL ? dlerror() : NULL;
     if (why != NULL) {
-        *message = strdup(why);
+        *message = copy_text(why);
     }
 
     return why == NULL;
@@ -3627,7 +3627,7 @@ static bool list_directory(const char *name, NameList *list) {
 
 static char *environment_variable(const char *name) {
     const char *value = getenv(name);
-    return value == NULL ? NULL : strdup(value);
+    return value == NULL ? NULL : copy_text(value);
 }
 
 // ---- Processes (Sable.Process's floor) ----------------------------------
@@ -3692,7 +3692,7 @@ static char *executable_path(int argc, char **argv) {
     }
 
 #if SABLE_IOS
-    char *found = strdup(argv[0]);
+    char *found = copy_text(argv[0]);
 #else
     char *found = find_program(argv[0]);
 #endif
@@ -3704,7 +3704,7 @@ static char *executable_path(int argc, char **argv) {
         }
     }
 
-    return strdup(argv[0]);
+    return copy_text(argv[0]);
 }
 
 // ---- Randomness ----------------------------------------------------------

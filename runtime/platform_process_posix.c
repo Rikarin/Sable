@@ -163,7 +163,7 @@ static void pipes_wait(const PlatformPipe pipes[3]) {
 // everywhere (under emulation, the child just exits 127).
 static char *find_program(const char *name) {
     if (strchr(name, '/') != NULL) {
-        return access(name, X_OK) == 0 ? strdup(name) : NULL;
+        return access(name, X_OK) == 0 ? copy_text(name) : NULL;
     }
 
     const char *path = getenv("PATH");
@@ -176,6 +176,10 @@ static char *find_program(const char *name) {
         const char *end = strchr(path, ':');
         size_t length = end == NULL ? strlen(path) : (size_t)(end - path);
         char *candidate = malloc(length + name_length + 2);
+        if (candidate == NULL) {
+            sable_trap("out of memory");
+        }
+
         if (length == 0) {
             memcpy(candidate, ".", 1);
             length = 1;

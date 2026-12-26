@@ -1089,6 +1089,10 @@ static void *watch_open(void *watch, const char *name, bool recursive, FileError
         wchar_t *last = wcsrchr(path, L'\\');
         if (last != NULL) {
             state->only = _wcsdup(last + 1);
+            if (state->only == NULL) {
+                sable_trap("out of memory");
+            }
+
             // A drive's root keeps its separator: path_inside adds no second.
             last[1] = L'\0';
         }

@@ -639,6 +639,16 @@ static bool is_directory(const char *name);
 // A file, or an empty directory.
 static bool remove_file(const char *name);
 static bool make_directory(const char *name);
+// A copy of the text, in memory the caller frees.
+static inline char *copy_text(const char *text) {
+    char *copy = strdup(text);
+    if (copy == NULL) {
+        sable_trap("out of memory");
+    }
+
+    return copy;
+}
+
 // Names as they are found, each in memory of its own: what is added is the
 // list's, and the caller of what filled it frees them and the array.
 typedef struct NameList {

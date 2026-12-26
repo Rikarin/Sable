@@ -277,6 +277,9 @@ void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *valu
         if (region->cleanup_count == region->cleanup_capacity) {
             region->cleanup_capacity = region->cleanup_capacity == 0 ? 16 : region->cleanup_capacity * 2;
             region->cleanups = realloc(region->cleanups, (size_t)region->cleanup_capacity * sizeof(SableCleanup));
+            if (region->cleanups == NULL) {
+                sable_trap("out of memory");
+            }
         }
 
         region->cleanups[region->cleanup_count++] = (SableCleanup){ value, destroy };

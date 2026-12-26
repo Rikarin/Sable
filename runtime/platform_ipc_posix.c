@@ -108,7 +108,7 @@ static bool is_own_directory(const char *path) {
 // find each other's.
 static char *local_directory(bool any) {
     if (any) {
-        return strdup("/tmp");
+        return copy_text("/tmp");
     }
 
     char path[64];
@@ -124,7 +124,7 @@ static char *local_directory(bool any) {
         return NULL;
     }
 
-    return strdup(path);
+    return copy_text(path);
 }
 
 // The number of the group of the name, or IO_FAILED. Its record names every

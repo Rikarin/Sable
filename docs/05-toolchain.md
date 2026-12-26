@@ -214,7 +214,8 @@ standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
 events, as `--json -` does (below); `dump`, `interpret`, `lsp` and
 `debug` write what is theirs, as their help says, and `repl` as "A session for
-an editor" below. Each object has a `type`; a
+an editor" below. The tool of a package run by its name (`sable <name>`) is built
+as any command builds, and what it writes then is its own. Each object has a `type`; a
 reader passes over a type, and a member, it does not know. What is added —
 a type, a member — is not a breaking change; what is renamed, removed or
 given another meaning is, and is said in the release's notes. The types:

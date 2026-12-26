@@ -137,3 +137,102 @@ fn aLimiterOfTheProgramsOwnMakesItsLeases() {
     assertEqual(refused.reason, "busy")
     expect(RateLimitLease().isAcquired)
 }
+
+// The limiter a closure asks for another partition, held where the closure can
+// reach it.
+struct SharedLimits {
+    static let limits: Mutex<PartitionedRateLimiter<String, String>?> = Mutex(none)
+}
+
+@test
+fn aPartitionsLimiterMayBeMadeOfWhatAnotherHasLeft() {
+    let limits = PartitionedRateLimiter<String, String>(partition: { $0 }, limiter: { user in
+        if user == "tenant" {
+            return ConcurrencyLimiter(permitLimit: 4)
+        }
+
+        let all = SharedLimits.limits.withLock { $0! }
+        return ConcurrencyLimiter(permitLimit: all.statistics(for: "tenant").availablePermits)
+    })
+
+    SharedLimits.limits.withLock { $0 = limits }
+    let held = limits.tryAcquire("tenant")
+    expect(held.isAcquired)
+    assertEqual(limits.statistics(for: "ada").availablePermits, 3)
+    assertEqual(limits.partitionCount, 2)
+    SharedLimits.limits.withLock { $0 = none }
+}
+
+@test
+fn aPartitionWhoseLimiterIsBeingMadeHoldsUpNoOther() {
+    let begun = CountdownLatch(count: 1)
+    let go = CountdownLatch(count: 1)
+    let limits = PartitionedRateLimiter<String, String>(partition: { $0 }, limiter: { user in
+        if user == "slow" {
+            begun.countDown()
+            go.wait()
+        }
+
+        return ConcurrencyLimiter(permitLimit: 1)
+    })
+
+    let slow = Thread.spawn { limits.tryAcquire("slow").isAcquired }
+    begun.wait()
+    // Its closure waits for this thread, which would wait for it.
+    let quick = Thread.spawn { limits.tryAcquire("quick").isAcquired }
+    let came = quick.join(atMost: .seconds(20))
+    go.countDown()
+    expect(came == true, "another partition waited for the closure")
+    expect(slow.join())
+    assertEqual(limits.partitionCount, 2)
+}
+
+@test
+fn twoRequestsThatComeFirstAtOnceHaveOneLimiter() {
+    let making = Barrier(count: 2)
+    let made = Atomic(0)
+    let limits = PartitionedRateLimiter<String, String>(partition: { $0 }, limiter: { _user in
+        // Both are here before either limiter is there.
+        _ = making.wait()
+        made.add(1)
+        return FixedWindowRateLimiter(permitLimit: 1, window: .seconds(1), clock: TestClock())
+    }, clock: TestClock())
+
+    let one = Thread.spawn { limits.tryAcquire("ada").isAcquired }
+    let two = Thread.spawn { limits.tryAcquire("ada").isAcquired }
+    let first = one.join()
+    let second = two.join()
+    expect(first != second, "each request had a limiter of its own")
+    assertEqual(made.load(), 2)
+    assertEqual(limits.partitionCount, 1)
+}
+
+// A limiter of the program's own, which asks how many partitions there are to
+// say how long it has been idle.
+struct AskingLimiter: RateLimiter {
+    fn tryAcquire(permits: Int) -> RateLimitLease => RateLimitLease()
+
+    fn acquire(permits: Int, cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease => RateLimitLease()
+
+    var statistics: RateLimiterStatistics => RateLimiterStatistics(availablePermits: 1, queuedPermits: 0, successfulLeases: 0, failedLeases: 0)
+
+    var idleDuration: Duration? {
+        get {
+            let count = SharedLimits.limits.withLock { $0 }?.partitionCount ?? 0
+            return count > 1 ? .seconds(60) : .zero
+        }
+    }
+}
+
+@test
+fn aLimiterAskedWhetherItIsIdleMayAskAboutTheOthers() {
+    let limits = PartitionedRateLimiter<String, String>(partition: { $0 }, limiter: { _user in AskingLimiter() }, clock: TestClock())
+    expect(limits.tryAcquire("ada").isAcquired)
+    SharedLimits.limits.withLock { $0 = limits }
+    limits.removeIdle()
+    assertEqual(limits.partitionCount, 1)
+    expect(limits.tryAcquire("grace").isAcquired)
+    limits.removeIdle()
+    assertEqual(limits.partitionCount, 0)
+    SharedLimits.limits.withLock { $0 = none }
+}

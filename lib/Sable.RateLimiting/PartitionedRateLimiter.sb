@@ -10,6 +10,12 @@ import Sable.Time
 /// resource is of, and `limiter` makes a partition's limiter, which may be
 /// of any kind, and differ between partitions.
 ///
+/// While `limiter` runs, the other partitions are not held up, and it may ask
+/// this same limiter about them, though not about the partition it is asked
+/// for, which has none yet. Where several requests of a new partition come at
+/// once it may be run for each of them: the first limiter made is the
+/// partition's, and the others are let go unused.
+///
 /// A partition whose limiter has been idle (`RateLimiter.idleDuration`) for
 /// `idleTimeout` or longer is let go; they are looked over at most once a
 /// second (or `idleTimeout`, if that is shorter) as requests come, and when
@@ -66,50 +72,113 @@ public final class PartitionedRateLimiter<Resource, Key: Hashable & Sendable>: S
     }
 
     /// How many partitions have a limiter now.
-    public var partitionCount: Int => table.withLock { $0.limiters.count }
+    public var partitionCount: Int => table.withLock { $0.entries.count }
 
     /// Lets go the limiters idle for `idleTimeout` or longer.
     public fn removeIdle() {
-        let now = timeline.elapsed()
-        table.withLock { (t: inout PartitionTable<Key>) in
-            t.sweep(idleTimeout, at: now)
+        // The limiters are asked with the lock let go: one may be the
+        // program's own, and take its time.
+        let kept = table.withLock { (t: inout PartitionTable<Key>) in
+            t.lastSweep = timeline.elapsed()
+            return t.entries
         }
+
+        var idle: (key: Key, uses: Int)[] = []
+        for (key, entry) in kept {
+            if let time = entry.limiter.idleDuration {
+                if time >= idleTimeout {
+                    idle.append((key: key, uses: entry.uses))
+                }
+            }
+        }
+
+        if idle.isEmpty {
+            return
+        }
+
+        // Given out of the lock, to be let go of there: a limiter's 'deinit'
+        // may ask this one.
+        _ = table.withLock { (t: inout PartitionTable<Key>) in t.remove(idle) }
     }
 
     fn limiter(for resource: Resource) -> any RateLimiter {
         let key = partition(resource)
         let now = timeline.elapsed()
         let every = idleTimeout < Duration.seconds(1) ? idleTimeout : .seconds(1)
+        let isDue = table.withLock { (t: inout PartitionTable<Key>) in
+            if now - t.lastSweep < every {
+                return false
+            }
+
+            // By this request, and no other that comes meanwhile.
+            t.lastSweep = now
+            return true
+        }
+
+        if isDue {
+            removeIdle()
+        }
+
+        if let found = table.withLock({ (t: inout PartitionTable<Key>) in t.use(key) }) {
+            return found
+        }
+
+        // Made with the lock let go: it is the program's code, which may
+        // ask this limiter, and take its time.
+        let made = create(key)
         return table.withLock { (t: inout PartitionTable<Key>) in
-            if now - t.lastSweep >= every {
-                t.sweep(idleTimeout, at: now)
+            if let first = t.use(key) {
+                return first
             }
 
-            if let found = t.limiters[key] {
-                return found
-            }
-
-            let made = create(key)
-            t.limiters[key] = made
+            t.uses += 1
+            t.entries[key] = PartitionEntry { limiter: made, uses: t.uses }
             return made
         }
     }
 }
 
 struct PartitionTable<Key: Hashable & Sendable> {
-    var limiters: [Key: (any RateLimiter)] = [:]
+    var entries: [Key: PartitionEntry] = [:]
     var lastSweep: Duration = .zero
+
+    // How often a limiter was asked for, any partition's.
+    var uses: Int = 0
 
     init() { }
 
-    mutating fn sweep(_ timeout: Duration, at now: Duration) {
-        lastSweep = now
-        limiters.retain { _key, limiter in
-            if let idle = limiter.idleDuration {
-                return idle < timeout
-            }
-
-            return true
+    // The partition's limiter, if it has one, asked for once more.
+    mutating fn use(_ key: Key) -> (any RateLimiter)? {
+        uses += 1
+        let use = uses
+        var found: (any RateLimiter)? = none
+        entries.modify(key) { entry in
+            entry.uses = use
+            found = entry.limiter
         }
+
+        return found
     }
+
+    // The partitions let go of whose limiter was not asked for since it was
+    // found idle, and what was let go of.
+    mutating fn remove(_ idle: (key: Key, uses: Int)[]) -> PartitionEntry[] {
+        var gone: PartitionEntry[] = []
+        for (key, uses) in idle {
+            if let entry = entries[key] {
+                if entry.uses == uses {
+                    entries.remove(key)
+                    gone.append(entry)
+                }
+            }
+        }
+
+        return gone
+    }
+}
+
+// A partition's limiter, and which asking for a limiter was the last for it.
+struct PartitionEntry: Sendable {
+    let limiter: any RateLimiter
+    var uses: Int
 }

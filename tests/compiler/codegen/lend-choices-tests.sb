@@ -1,0 +1,324 @@
+//@ run: run
+// A choice between places in objects is lent where it is (LendChoices).
+//=== a-choice-of-a-let-field-and-one-of-an-object-it-holds
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'path ?? name', where 'name' is a 'let' of an object that a 'let' of the
+// same object holds: the address was passed on after the borrow of the
+// object it is in had ended (#6309).
+module Test
+
+public final class Library {
+    public let name: String
+    public init(_ name: String) { self.name = name }
+}
+
+public final class Reference: Formattable {
+    let library: Library
+    public let path: String?
+    init(_ library: Library, _ path: String?) { self.library = library; self.path = path }
+    public var name: String => library.name
+
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(path ?? name)
+    }
+}
+
+fn main() {
+    print("\(Reference(Library("a"), none)) \(Reference(Library("a"), "b"))")
+}
+//=== a-choice-of-a-let-field-and-one-of-an-object-it-holds-optimized
+//@ source: a-choice-of-a-let-field-and-one-of-an-object-it-holds
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ env: SABLE_VERIFY_PASSES=1
+//=== a-choice-of-a-let-field-and-one-of-an-object-it-holds-in-optimized-sil
+//@ source: a-choice-of-a-let-field-and-one-of-an-object-it-holds
+//@ run: dump sil -O2 --function Test.Reference.format
+//@ view: grep ^sil @|^bb|load \[copy|load_borrow|copy_value|destroy_value|end_borrow|_addr |object_kept|  br 
+//=== choices-of-text-objects-deep
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The same for 'c ? a : b', '??' in both orders, 'if' and 'match' as an
+// expression, three ways and nested ones, objects two and three deep, a
+// field of a struct, an element of an array and a union's payload between;
+// a 'var' on the way, and what holds the object let go before the text is
+// read, by a call or here, which must not be lent.
+module Test
+
+
+final class Leaf {
+    let name: String
+    let maybe: String?
+    var changing: String
+    init(_ name: String, _ maybe: String?) { self.name = name; self.maybe = maybe; changing = "changing \(name)" }
+    deinit { print("bye \(name)") }
+}
+
+struct Pair { let first: Leaf; let second: Leaf; let count: Int }
+union Kind {
+    none_
+    leaf(Leaf)
+    pair(Leaf, Int)
+}
+class Base { let leaf: Leaf; init(_ leaf: Leaf) { self.leaf = leaf } }
+final class Derived: Base { let own: Leaf; init(_ a: Leaf, _ b: Leaf) { own = b; super.init(a) } }
+
+final class Mid {
+    let leaf: Leaf
+    let pair: Pair
+    let other: Leaf?
+    let list: Leaf[]
+    let kind: Kind
+    let derived: Derived
+    var moving: Leaf
+    init(_ n: Int) {
+        leaf = Leaf("leaf \(n)", n == 1 ? "maybe" : none)
+        pair = Pair(first: Leaf("first \(n)", none), second: Leaf("second \(n)", "s"), count: n)
+        other = n == 1 ? Leaf("other", "o") : none
+        list = [Leaf("zero \(n)", none), Leaf("one \(n)", "x")]
+        kind = n == 1 ? .leaf(Leaf("kind", none)) : .none_
+        derived = Derived(Leaf("base \(n)", none), Leaf("own \(n)", none))
+        moving = Leaf("moving \(n)", none)
+    }
+}
+
+final class Top {
+    let mid: Mid
+    let path: String?
+    let title: String
+    var now: Mid
+    init(_ n: Int, _ path: String?) { mid = Mid(n); self.path = path; title = "title \(n)"; now = Mid(n + 10) }
+
+    @inline(never) fn first() -> Int => use(path ?? mid.leaf.name)
+    @inline(never) fn turned() -> Int => use(mid.leaf.maybe ?? path ?? title)
+    @inline(never) fn swapped() -> Int => use(mid.leaf.maybe ?? title)
+    @inline(never) fn ternary(_ c: Bool) -> Int => use(c ? mid.leaf.name : title)
+    @inline(never) fn both(_ c: Bool) -> Int => use(c ? mid.leaf.name : mid.pair.second.name)
+    @inline(never) fn ifs(_ n: Int) -> Int {
+        let s = if n == 0 { mid.leaf.name } else if n == 1 { title } else { mid.pair.first.name }
+        return use(s)
+    }
+    @inline(never) fn matched(_ n: Int) -> Int {
+        let s = match n {
+            case 0 => mid.leaf.name
+            case 1 => title
+            case 2 => mid.derived.leaf.name
+            case _ => mid.derived.own.name
+        }
+        return use(s)
+    }
+    @inline(never) fn nested(_ a: Bool, _ b: Bool) -> Int => use(a ? (b ? mid.leaf.name : path ?? mid.pair.first.name) : (b ? title : mid.derived.own.name))
+    @inline(never) fn three(_ c: Bool) -> Int => use(c ? mid.derived.own.name : path ?? title)
+    @inline(never) fn optionalMid() -> Int => use(mid.other?.name ?? title)
+    @inline(never) fn optionalDeep() -> Int => use(mid.other?.maybe ?? mid.leaf.maybe ?? title)
+    @inline(never) fn element(_ c: Bool) -> Int => use(c ? mid.list[1].name : title)
+    @inline(never) fn kinds() -> Int {
+        let s = match mid.kind {
+            case .none_ => title
+            case .leaf(let l) => l.name
+            case .pair(let l, _) => l.name
+        }
+        return use(s)
+    }
+    // A 'var' on the way: another may take its place while the text is read.
+    @inline(never) fn moving(_ c: Bool) -> Int => c ? useAnd(c ? mid.moving.name : title, { mid.moving = Leaf("new", none) }) : 0
+    @inline(never) fn nowMid(_ c: Bool) -> Int => useAnd(c ? now.leaf.name : title, { now = Mid(20) })
+    @inline(never) fn changing(_ c: Bool) -> Int => useAnd(c ? mid.leaf.changing : title, { mid.leaf.changing = "changed" })
+    // The object of a class, chosen itself.
+    @inline(never) fn object(_ c: Bool) -> Int => look(c ? mid.leaf : mid.pair.second)
+    @inline(never) fn objects(_ c: Bool) -> Int => look(mid.other ?? mid.derived.own)
+    @inline(never) fn kept(_ c: Bool) -> String => c ? mid.leaf.name : title
+}
+
+@inline(never) fn use(_ s: String) -> Int { return s.count }
+@inline(never) fn useAnd(_ s: String, _ then: () -> ()) -> Int { then(); print("read \(s)"); return s.count }
+@inline(never) fn look(_ l: Leaf) -> Int => l.name.count
+
+// What the object is held by goes before the text is read.
+@inline(never) fn letGo(_ c: Bool) -> Int {
+    var top: Top? = Top(1, none)
+    let s = c ? top!.mid.leaf.name : top!.title
+    top = none
+    print("gone")
+    return use(s)
+}
+@inline(never) fn letGoBetween(_ holder: Holder, _ c: Bool) -> Int {
+    let s = c ? holder.top!.mid.leaf.name : holder.top!.title
+    holder.clear()
+    return use(s)
+}
+@inline(never) fn local(_ n: Int) -> Int {
+    let top = Top(n, none)
+    return use(top.path ?? top.mid.leaf.name)
+}
+final class Holder { var top: Top?; init(_ t: Top) { top = t } 
+    @inline(never) fn clear() { top = none; print("cleared") } }
+
+@inline(never)
+fn round(_ top: Top, _ k: Int) -> Int {
+    var n = 0
+    let c = (k & 1) == 0
+    n += top.first() + top.turned() + top.swapped() + top.ternary(c) + top.both(c) + top.ifs(k % 3) + top.matched(k % 4)
+    n += top.nested(c, (k & 2) == 0) + top.three(c) + top.optionalMid() + top.optionalDeep() + top.element(c) + top.kinds() + top.object(c) + top.objects(c)
+    return n
+}
+
+fn main() {
+    for n in 1..<3 {
+        for path in [none, "path"] as String?[] {
+            let top = Top(n, path)
+            print("\(top.first()) \(top.turned()) \(top.swapped()) \(top.ternary(true)) \(top.ternary(false)) \(top.both(true)) \(top.both(false))")
+            print("\((0..<3).map({ top.ifs($0) })) \((0..<4).map({ top.matched($0) })) \(top.nested(true, true)) \(top.nested(true, false)) \(top.nested(false, true)) \(top.nested(false, false))")
+            print("\(top.three(true)) \(top.three(false)) \(top.optionalMid()) \(top.optionalDeep()) \(top.element(true)) \(top.element(false)) \(top.kinds()) \(top.object(true)) \(top.object(false)) \(top.objects(true)) \(top.kept(true))")
+            print("\(top.moving(true)) \(top.nowMid(true)) \(top.changing(true)) \(top.nowMid(false))")
+        }
+    }
+    print(letGo(true) + letGo(false))
+    print(letGoBetween(Holder(Top(1, none)), true) + letGoBetween(Holder(Top(2, none)), false))
+    print(local(1) + local(2))
+}
+//=== choices-of-text-objects-deep-optimized
+//@ source: choices-of-text-objects-deep
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ env: SABLE_VERIFY_PASSES=1
+//=== choices-of-text-objects-deep-counted
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ env: SABLE_VERIFY_PASSES=1
+//@ view: grep allocations
+// A choice between two places retains nothing, a thousand times over; what
+// is left is of choices of three ways and more, of a union's payload and
+// through an optional chain, which are not lent. At -O0 it is 22282.
+module Test
+
+
+final class Leaf {
+    let name: String
+    let maybe: String?
+    var changing: String
+    init(_ name: String, _ maybe: String?) { self.name = name; self.maybe = maybe; changing = "changing \(name)" }
+}
+
+struct Pair { let first: Leaf; let second: Leaf; let count: Int }
+union Kind {
+    none_
+    leaf(Leaf)
+    pair(Leaf, Int)
+}
+class Base { let leaf: Leaf; init(_ leaf: Leaf) { self.leaf = leaf } }
+final class Derived: Base { let own: Leaf; init(_ a: Leaf, _ b: Leaf) { own = b; super.init(a) } }
+
+final class Mid {
+    let leaf: Leaf
+    let pair: Pair
+    let other: Leaf?
+    let list: Leaf[]
+    let kind: Kind
+    let derived: Derived
+    var moving: Leaf
+    init(_ n: Int) {
+        leaf = Leaf("leaf \(n)", n == 1 ? "maybe" : none)
+        pair = Pair(first: Leaf("first \(n)", none), second: Leaf("second \(n)", "s"), count: n)
+        other = n == 1 ? Leaf("other", "o") : none
+        list = [Leaf("zero \(n)", none), Leaf("one \(n)", "x")]
+        kind = n == 1 ? .leaf(Leaf("kind", none)) : .none_
+        derived = Derived(Leaf("base \(n)", none), Leaf("own \(n)", none))
+        moving = Leaf("moving \(n)", none)
+    }
+}
+
+final class Top {
+    let mid: Mid
+    let path: String?
+    let title: String
+    var now: Mid
+    init(_ n: Int, _ path: String?) { mid = Mid(n); self.path = path; title = "title \(n)"; now = Mid(n + 10) }
+
+    @inline(never) fn first() -> Int => use(path ?? mid.leaf.name)
+    @inline(never) fn turned() -> Int => use(mid.leaf.maybe ?? path ?? title)
+    @inline(never) fn swapped() -> Int => use(mid.leaf.maybe ?? title)
+    @inline(never) fn ternary(_ c: Bool) -> Int => use(c ? mid.leaf.name : title)
+    @inline(never) fn both(_ c: Bool) -> Int => use(c ? mid.leaf.name : mid.pair.second.name)
+    @inline(never) fn ifs(_ n: Int) -> Int {
+        let s = if n == 0 { mid.leaf.name } else if n == 1 { title } else { mid.pair.first.name }
+        return use(s)
+    }
+    @inline(never) fn matched(_ n: Int) -> Int {
+        let s = match n {
+            case 0 => mid.leaf.name
+            case 1 => title
+            case 2 => mid.derived.leaf.name
+            case _ => mid.derived.own.name
+        }
+        return use(s)
+    }
+    @inline(never) fn nested(_ a: Bool, _ b: Bool) -> Int => use(a ? (b ? mid.leaf.name : path ?? mid.pair.first.name) : (b ? title : mid.derived.own.name))
+    @inline(never) fn three(_ c: Bool) -> Int => use(c ? mid.derived.own.name : path ?? title)
+    @inline(never) fn optionalMid() -> Int => use(mid.other?.name ?? title)
+    @inline(never) fn optionalDeep() -> Int => use(mid.other?.maybe ?? mid.leaf.maybe ?? title)
+    @inline(never) fn element(_ c: Bool) -> Int => use(c ? mid.list[1].name : title)
+    @inline(never) fn kinds() -> Int {
+        let s = match mid.kind {
+            case .none_ => title
+            case .leaf(let l) => l.name
+            case .pair(let l, _) => l.name
+        }
+        return use(s)
+    }
+    // A 'var' on the way: another may take its place while the text is read.
+    @inline(never) fn moving(_ c: Bool) -> Int => c ? useAnd(c ? mid.moving.name : title, { mid.moving = Leaf("new", none) }) : 0
+    @inline(never) fn nowMid(_ c: Bool) -> Int => useAnd(c ? now.leaf.name : title, { now = Mid(20) })
+    @inline(never) fn changing(_ c: Bool) -> Int => useAnd(c ? mid.leaf.changing : title, { mid.leaf.changing = "changed" })
+    // The object of a class, chosen itself.
+    @inline(never) fn object(_ c: Bool) -> Int => look(c ? mid.leaf : mid.pair.second)
+    @inline(never) fn objects(_ c: Bool) -> Int => look(mid.other ?? mid.derived.own)
+    @inline(never) fn kept(_ c: Bool) -> String => c ? mid.leaf.name : title
+}
+
+@inline(never) fn use(_ s: String) -> Int { return s.count }
+@inline(never) fn useAnd(_ s: String, _ then: () -> ()) -> Int { then(); print("read \(s)"); return s.count }
+@inline(never) fn look(_ l: Leaf) -> Int => l.name.count
+
+// What the object is held by goes before the text is read.
+@inline(never) fn letGo(_ c: Bool) -> Int {
+    var top: Top? = Top(1, none)
+    let s = c ? top!.mid.leaf.name : top!.title
+    top = none
+    print("gone")
+    return use(s)
+}
+@inline(never) fn letGoBetween(_ holder: Holder, _ c: Bool) -> Int {
+    let s = c ? holder.top!.mid.leaf.name : holder.top!.title
+    holder.clear()
+    return use(s)
+}
+@inline(never) fn local(_ n: Int) -> Int {
+    let top = Top(n, none)
+    return use(top.path ?? top.mid.leaf.name)
+}
+final class Holder { var top: Top?; init(_ t: Top) { top = t } 
+    @inline(never) fn clear() { top = none; print("cleared") } }
+
+@inline(never)
+fn round(_ top: Top, _ k: Int) -> Int {
+    var n = 0
+    let c = (k & 1) == 0
+    n += top.first() + top.turned() + top.swapped() + top.ternary(c) + top.both(c) + top.ifs(k % 3) + top.matched(k % 4)
+    n += top.nested(c, (k & 2) == 0) + top.three(c) + top.optionalMid() + top.optionalDeep() + top.element(c) + top.kinds() + top.object(c) + top.objects(c)
+    return n
+}
+
+fn main() {
+    let a = Top(1, none)
+    let b = Top(2, "path")
+    var n = 0
+    for k in 0..<1000 {
+        n += round(a, k) + round(b, k)
+    }
+
+    print(n)
+}

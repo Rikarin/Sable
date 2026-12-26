@@ -3,6 +3,7 @@ module FileMatcherTests
 // FileMatcher (include and exclude globs) and CompositeFileSystem, over
 // file systems in memory and the disk.
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Testing
@@ -357,4 +358,76 @@ fn theDiskIsAFileSystem(temp: TemporaryFiles) throws {
     try files.removeDirectory(at("a/b"), recursive: false)
     try files.removeDirectory(at("a"), recursive: true)
     expect(try files.list(temp.path) == ["mine"])
+}
+
+// A tree of the disk's, with the paths asked about counted.
+@immutable
+final class Asked: FileSystem {
+    let files: any FileSystem
+    let asked: Mutex<String[]> = Mutex([])
+
+    init(_ files: any FileSystem) {
+        self.files = files
+    }
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] => try files.readBytes(path)
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
+        asked.withLock { $0.append(path.filePath.fileName ?? "") }
+        return try files.metadata(path, followLinks: followLinks)
+    }
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try files.list(path)
+
+    fn entries(_ path: some PathLike) throws(IoError) -> (name: String, kind: FileKind)[] => try files.entries(path)
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken => try files.watch(filter)
+}
+
+// The directory says what each entry is (#3337): the system is asked only of
+// a link whose names are taken. Each entry was asked about.
+@test
+async fn onlyALinkThatIsTakenIsAskedAbout(temp: TemporaryFiles) throws {
+    let tree = temp.path.appending("tree")
+    try Directory.create(tree.appending("sub/deep"), recursive: true)
+    for name in ["a.sb", "b.txt", "sub/c.sb", "sub/deep/d.sb"] {
+        try File.write(tree.appending(name), name)
+    }
+
+    try await linkDirectory(tree.appending("link.sb"), tree.appending("sub"))
+    try await linkDirectory(tree.appending("link.txt"), tree.appending("sub"))
+    let files = Asked(DiskFileSystem())
+    let matcher = try FileMatcher(include: ["**/*.sb"])
+    assertEqual(try matcher.files(in: files, tree), ["a.sb", "sub/c.sb", "sub/deep/d.sb"])
+    assertEqual(files.asked.withLock { $0 }, ["link.sb"])
+    let kinds = (try DiskFileSystem().entries(tree)).map { "\($0.name) \($0.kind)" }
+    assertEqual(kinds, ["a.sb File", "b.txt File", "link.sb SymbolicLink", "link.txt SymbolicLink", "sub Directory"])
 }

@@ -489,6 +489,12 @@ static bool serial_set_rate(int fd, uint32_t baud) {
     mode.c_ospeed = baud;
     return ioctl(fd, _IOW('T', 0x2B, SerialTermios2), &mode) == 0;
 }
+
+// The rate the port has, or 0 where the system does not say.
+static int64_t serial_rate(int fd) {
+    SerialTermios2 mode;
+    return ioctl(fd, _IOR('T', 0x2A, SerialTermios2), &mode) == 0 ? (int64_t)mode.c_ospeed : 0;
+}
 #else
 #define SERIAL_TERMIOS2 0
 static bool serial_set_rate(int fd, uint32_t baud) {
@@ -497,8 +503,44 @@ static bool serial_set_rate(int fd, uint32_t baud) {
     errno = EINVAL;
     return false;
 }
+
+static int64_t serial_rate(int fd) {
+    (void)fd;
+    return 0;
+}
 #endif
 #endif
+
+// Whether the port took the settings asked for: tcsetattr succeeds where any
+// of them could be made, and a driver leaves those it lacks as they were.
+static bool serial_took(int fd, const struct termios *asked) {
+    struct termios now;
+    if (tcgetattr(fd, &now) != 0) {
+        return false;
+    }
+
+    tcflag_t frame = CSIZE | PARENB | CSTOPB | CRTSCTS;
+    if (asked->c_cflag & PARENB) {
+        frame |= PARODD;
+#ifdef CMSPAR
+        frame |= CMSPAR;
+#endif
+    }
+
+    if (((now.c_cflag ^ asked->c_cflag) & frame) != 0 || ((now.c_iflag ^ asked->c_iflag) & (IXON | IXOFF)) != 0) {
+        errno = EINVAL;
+        return false;
+    }
+
+    return true;
+}
+
+// Whether a rate is as good as the one asked for: a driver makes the nearest
+// its clock divides to, and a frame is still read right 3 % off.
+static bool serial_rate_near(int64_t rate, int64_t asked) {
+    int64_t off = rate < asked ? asked - rate : rate - asked;
+    return off * 100 <= asked * 3;
+}
 
 static bool serial_configure(PlatformPipe port, const SerialSettings *settings) {
     int fd = (int)port;
@@ -560,8 +602,15 @@ static bool serial_configure(PlatformPipe port, const SerialSettings *settings) 
 
     cfsetispeed(&mode, speed == 0 ? B38400 : speed);
     cfsetospeed(&mode, speed == 0 ? B38400 : speed);
-    if (tcsetattr(fd, TCSANOW, &mode) != 0 || (speed == 0 && !serial_set_rate(fd, (uint32_t)settings->baud))) {
+    if (tcsetattr(fd, TCSANOW, &mode) != 0 || (speed == 0 && !serial_set_rate(fd, (uint32_t)settings->baud))
+        || !serial_took(fd, &mode)) {
         ipc_fail();
+        return false;
+    }
+
+    int64_t rate = serial_rate(fd);
+    if (rate != 0 ? !serial_rate_near(rate, settings->baud) : tcgetattr(fd, &mode) != 0 || cfgetospeed(&mode) != speed) {
+        ipc_fail_with(EINVAL);
         return false;
     }
 #else
@@ -573,13 +622,25 @@ static bool serial_configure(PlatformPipe port, const SerialSettings *settings) 
     }
 
     cfsetspeed(&mode, (speed_t)settings->baud);
-    if (tcsetattr(fd, TCSANOW, &mode) != 0) {
+    bool tabled = tcsetattr(fd, TCSANOW, &mode) == 0;
+    if (!tabled) {
         speed_t speed = (speed_t)settings->baud;
         cfsetspeed(&mode, 9600);
         if (tcsetattr(fd, TCSANOW, &mode) != 0 || ioctl(fd, IOSSIOSPEED, &speed) != 0) {
             ipc_fail();
             return false;
         }
+    }
+
+    if (!serial_took(fd, &mode)) {
+        ipc_fail();
+        return false;
+    }
+
+    // One set by IOSSIOSPEED is not among what is read back.
+    if (tabled && (tcgetattr(fd, &mode) != 0 || !serial_rate_near((int64_t)cfgetospeed(&mode), settings->baud))) {
+        ipc_fail_with(EINVAL);
+        return false;
     }
 #endif
     return true;

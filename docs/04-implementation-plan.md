@@ -3214,7 +3214,9 @@ member at a time.
 - The workspace is every folder the editor has open, kept as folders are added
   and removed (`didChangeWorkspaceFolders`); a manifest saved, changed on disk
   or the lock file changing reads the packages again. A client that allows it
-  is asked to watch `*.sb` and `sable.lock`; one that shows
+  is asked to watch `*.sb` and `sable.lock`, and to say what is made or goes:
+  of a folder deleted, renamed or put there it may say that alone, and the
+  files in it are forgotten or read. One that shows
   progress is shown the loading. The setting `sable.diagnostics.workspace`
   (initialization options or `didChangeConfiguration`) turns off the files
   nobody opened.

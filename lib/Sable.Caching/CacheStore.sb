@@ -16,12 +16,15 @@ import Sable.Time
 // (`head`), with its thread pinned (Runtime.epochPin), so that the old table
 // is retired, and freed only once no reader can still be reading it.
 //
-// A node taken out is not destroyed at once either: a reader may have found
-// it a moment before and be copying its value. The store keeps it, and once
-// the runtime's epoch has moved on twice since (Runtime.epochAdvance), no
-// thread pinned when it was taken out is pinned still: it is emptied, and
-// kept for an entry to come, so that a full cache, which lets one entry go
-// for each it takes, allocates nothing.
+// A node taken out is not emptied by the store either: a reader may have
+// found it a moment before and be copying its value, and the `deinit` of
+// what is in it is a program's code, which may take long, or use the cache.
+// It waits in a chain, which whoever took it out has once the lock is let go
+// of (`leaving`), and empties as soon as no thread is seen pinned since
+// (`letGo`); its nodes are then kept for entries to come, so that a full
+// cache, which lets one entry go for each it takes, allocates nothing. Where
+// a reader stays pinned, one put to sleep in the middle of a read, the chain
+// is given back, for the next who has the lock.
 //
 // Which entry goes for room is a CLOCK cache's choice: each list — the
 // window, of W-TinyLFU's new entries, and the main one, of the rest and of
@@ -64,10 +67,15 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     let windowCapacity: Int
     let eviction: CacheEviction
 
+    // Whether letting go of a key and a value does nothing: then it may wait
+    // until there are more of them.
+    let plain: Bool
+
     init(capacity: Int?, eviction: CacheEviction, head: Int) {
         self.capacity = capacity
         self.eviction = eviction
         self.head = head
+        plain = (Key.self).isTrivial && (Value.self).isTrivial
         words = head + headWriters * 8
         var window = 0
         if let capacity = capacity {
@@ -150,6 +158,10 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // A node of the entry: a kept one, if there is one.
     fn makeNode(_ key: Key, _ value: Value, _ hash: Int, _ size: Int, _ deadline: Int, _ sliding: Int, _ now: Int) -> Int {
+        if at(wordSpare) == 0 && Int.atomicLoad(words + wordEmptied * 8, relaxed) != 0 {
+            keep()
+        }
+
         var node = at(wordSpare)
         if node == 0 {
             let alignment = MemoryLayout<Key>.alignment > MemoryLayout<Value>.alignment ? MemoryLayout<Key>.alignment : MemoryLayout<Value>.alignment
@@ -668,60 +680,102 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    // A node taken out, emptied once no reader can be reading it: each so
-    // many, the epoch is asked for, those taken out two epochs before are
-    // emptied, and the rest kept in a batch with the epoch.
+    // A node taken out, to be emptied once the lock is let go of.
     fn retire(_ node: Int) {
         CacheStore.setWord(node, nodeNext, at(wordFresh))
         put(wordFresh, node)
         add(wordFreshCount, 1)
-        if at(wordFreshCount) < reclaimEvery {
+    }
+
+    // The nodes taken out, for the holder of the lock to let go of once it
+    // has let go of that; 0 for none, or, unless `all`, where nothing is
+    // lost by waiting for more of them.
+    fn leaving(_ all: Bool) -> Int {
+        let fresh = at(wordFresh)
+        let returned = Int.atomicLoad(words + wordReturned * 8, relaxed)
+        if fresh == 0 && returned == 0 || plain && !all && at(wordFreshCount) < reclaimEvery {
+            return 0
+        }
+
+        if Int.atomicLoad(words + wordEmptied * 8, relaxed) != 0 {
+            keep()
+        }
+
+        put(wordFresh, 0)
+        put(wordFreshCount, 0)
+        if returned == 0 {
+            return fresh
+        }
+
+        let back = Int.atomicExchange(words + wordReturned * 8, 0, acquiring)
+        if fresh == 0 {
+            return back
+        }
+
+        CacheStore.setWord(CacheStore.last(fresh), nodeNext, back)
+        return fresh
+    }
+
+    static fn last(_ chain: Int) -> Int {
+        var node = chain
+        while CacheStore.word(node, nodeNext) != 0 {
+            node = CacheStore.word(node, nodeNext)
+        }
+
+        return node
+    }
+
+    // A chain on top of the one at the address, which others put theirs on
+    // too, and one who has the lock takes whole.
+    static fn push(_ chain: Int, _ to: Int) {
+        let last = CacheStore.last(chain)
+        var top = Int.atomicLoad(to, relaxed)
+        while true {
+            CacheStore.setWord(last, nodeNext, top)
+            let (found, done) = Int.atomicCompareExchange(to, top, chain, releasing)
+            if done {
+                return
+            }
+
+            top = found
+        }
+    }
+
+    // A chain `leaving` gave emptied, with no lock held, if no reader can be
+    // reading it; its nodes given back, but for more than a few, which are
+    // freed.
+    static fn letGo(_ chain: Int, _ words: Int) {
+        if !epochQuiet() {
+            push(chain, words + wordReturned * 8)
             return
         }
 
-        let epoch = Runtime.epochAdvance()
-        var newest = -1
-        var into = -1
-        for b in 0..<batches {
-            let chain = at(wordBatches + 2 * b)
-            if chain != 0 && at(wordBatches + 2 * b + 1) + 2 <= epoch {
-                spare(chain)
-                put(wordBatches + 2 * b, 0)
-            }
-
-            if at(wordBatches + 2 * b) == 0 {
-                into = into < 0 ? b : into
-            } else if newest < 0 || at(wordBatches + 2 * b + 1) > at(wordBatches + 2 * newest + 1) {
-                newest = b
-            }
-        }
-
-        // With no batch free, the newest takes these too, and their epoch,
-        // the later: what is in it waits a little longer.
-        let chain = at(wordFresh)
-        if into < 0 {
-            into = newest
-            var last = chain
-            while CacheStore.word(last, nodeNext) != 0 {
-                last = CacheStore.word(last, nodeNext)
-            }
-
-            CacheStore.setWord(last, nodeNext, at(wordBatches + 2 * into))
-        }
-
-        put(wordBatches + 2 * into, chain)
-        put(wordBatches + 2 * into + 1, epoch)
-        put(wordFresh, 0)
-        put(wordFreshCount, 0)
-    }
-
-    // A chain of nodes no reader can reach, emptied and kept for entries to
-    // come, as many as it holds and a few more; the rest freed.
-    fn spare(_ chain: Int) {
         var node = chain
+        var emptied = 0
+        var count = 0
         while node != 0 {
             let next = CacheStore.word(node, nodeNext)
             CacheStore.empty(node)
+            if count < reclaimEvery {
+                CacheStore.setWord(node, nodeNext, emptied)
+                emptied = node
+                count += 1
+            } else {
+                CacheStore.free(node)
+            }
+
+            node = next
+        }
+
+        push(emptied, words + wordEmptied * 8)
+    }
+
+    // The nodes given back kept for entries to come, as many as it holds and
+    // a few more; the rest freed.
+    fn keep() {
+        var node = Int.atomicExchange(words + wordEmptied * 8, 0, acquiring)
+        while node != 0 {
+            let next = CacheStore.word(node, nodeNext)
             if at(wordSpares) < at(wordCount) + reclaimEvery {
                 CacheStore.setWord(node, nodeNext, at(wordSpare))
                 put(wordSpare, node)
@@ -936,12 +990,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             CacheStore.free(node)
         }
 
-        var chains = [at(wordFresh)]
-        for b in 0..<batches {
-            chains.append(at(wordBatches + 2 * b))
-        }
-
-        for chain in chains {
+        for chain in [at(wordFresh), at(wordReturned)] {
             var node = chain
             while node != 0 {
                 let next = CacheStore.word(node, nodeNext)
@@ -951,11 +1000,13 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             }
         }
 
-        var node = at(wordSpare)
-        while node != 0 {
-            let next = CacheStore.word(node, nodeNext)
-            CacheStore.free(node)
-            node = next
+        for chain in [at(wordSpare), at(wordEmptied)] {
+            var node = chain
+            while node != 0 {
+                let next = CacheStore.word(node, nodeNext)
+                CacheStore.free(node)
+                node = next
+            }
         }
 
         CacheStore.free(ring(0, ringAddress))
@@ -1003,10 +1054,10 @@ const stripes = 16
 
 // The writers' words. On the first line, what a write uses: the table and
 // its tombstones; how many entries, their sizes, and how many were evicted;
-// the chain of nodes taken out since the epoch was last asked for, and how
-// many; the chain of nodes kept for entries to come, and how many; the main
-// list's ring. On the second, the batches waiting for the epoch, each a
-// chain and the epoch, and the window's ring.
+// the chain of nodes taken out and not let go of, and how many; the chain
+// of nodes kept for entries to come, and how many; the main list's ring. On
+// the second, the chains of nodes given back, emptied and not, which are
+// written without the lock, and the window's ring.
 const wordTable = 0
 const wordTombstones = 1
 const wordCount = 2
@@ -1017,8 +1068,8 @@ const wordFreshCount = 6
 const wordSpare = 7
 const wordSpares = 8
 const wordMainRing = 9
-const wordBatches = 16
-const batches = 4
+const wordEmptied = 16
+const wordReturned = 17
 const wordWindowRing = 24
 const wordWrites = 31
 
@@ -1036,8 +1087,14 @@ const ringUsed = 4
 const ringFreed = 5
 const ringHoles = 6
 
-// How many nodes taken out are kept before the epoch is asked for.
+// How many nodes are kept beyond what the entries use, and how many taken
+// out wait where letting go of them does nothing.
 const reclaimEvery = 32
+
+// Whether no thread is reading what was taken out before this
+// (runtime/epochs.c).
+@extern("c", "sable_epoch_quiet")
+fn epochQuiet() -> Bool
 
 fn aligned(_ offset: Int, _ alignment: Int) -> Int {
     let to = alignment < 1 ? 1 : alignment

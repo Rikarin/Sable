@@ -518,3 +518,98 @@ async fn aMakingThatSetsOrRemovesItsOwnKeyIsNotKept() {
     assertEqual([set, removed, other], [1, 1, 1])
     expect(cache.get("a") == 2 && cache.get("b") == none && cache.get("c") == 1)
 }
+
+// ---- What left is let go of ------------------------------------------------
+
+// Counts itself out as it is let go of.
+@immutable
+final class Held {
+    let gone: Atomic<Int>
+    let then: @Sendable () -> Void
+
+    init(_ gone: Atomic<Int>, then: @escaping @Sendable () -> Void = { }) {
+        self.gone = gone
+        self.then = then
+    }
+
+    deinit {
+        gone.add(1)
+        then()
+    }
+}
+
+// Each value is let go of before the call it left for returns, not once more
+// have left (#3849): no reader is there to wait for.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
+async fn whatLeavesIsLetGoOfBeforeTheCallReturns(eviction: CacheEviction) {
+    let gone = Atomic(0)
+    let clock = TestClock()
+    let cache = MemoryCache<Int, Held>(capacity: 10, eviction: eviction, clock: clock)
+    cache.set(1, Held(gone))
+    _ = cache.remove(1)
+    assertEqual(gone.load(), 1)
+    cache.set(1, Held(gone))
+    cache.set(1, Held(gone))
+    assertEqual(gone.load(), 2)
+    cache.set(2, Held(gone), options: CacheEntryOptions(expiresAfter: .seconds(1)))
+    await clock.advance(by: .seconds(2))
+    assertEqual(cache.removeExpired(), 1)
+    assertEqual(gone.load(), 3)
+    for i in 10..<1010 {
+        cache.set(i, Held(gone))
+        // None but those it holds is alive.
+        assertEqual(gone.load(), 3 + 1 + (i - 9) - cache.count)
+    }
+
+    cache.clear()
+    assertEqual(gone.load(), 1004)
+}
+
+// A value's `deinit` runs under no lock of the cache's, which it may use: it
+// used to wait for its own thread for ever (#3848).
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
+fn aValuesDeinitMayUseItsCache(eviction: CacheEviction) {
+    let gone = Atomic(0)
+    let cache = MemoryCache<Int, Held>(capacity: 100, eviction: eviction)
+    for i in 1...1100 {
+        cache.set(i, Held(gone, then: [weak cache] {
+            _ = cache?.get(i - 1)
+            cache?.remove(-i)
+            cache?.set(-i - 1, Held(Atomic(0)))
+        }))
+    }
+
+    expect(gone.load() >= 1000 && cache.count <= 100)
+    cache.clear()
+    assertEqual(gone.load(), 1100)
+}
+
+// What is taken out while another thread reads is let go of all the same,
+// once: at the end none is left, and none was let go of twice.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
+async fn whatLeavesWhileOthersReadIsLetGoOfOnce(eviction: CacheEviction) {
+    let gone = Atomic(0)
+    let made = Atomic(0)
+    let cache = MemoryCache<Int, Held>(capacity: 64, eviction: eviction)
+    await withTaskGroup(of: Int.self) { group in
+        for worker in 0..<4 {
+            group.spawn {
+                var x = worker * 7919 + 1
+                for _ in 0..<5000 {
+                    x = (x * 1103515245 + 12345) % 2147483648
+                    if cache.get(x % 200) == none || x % 8 == 0 {
+                        made.add(1)
+                        cache.set(x % 200, Held(gone))
+                    }
+                }
+
+                return 0
+            }
+        }
+
+        await group.waitForAll()
+    }
+
+    cache.clear()
+    assertEqual(gone.load(), made.load())
+}

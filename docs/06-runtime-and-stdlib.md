@@ -5330,9 +5330,12 @@ known only as `any Request`.
   node as read; LRU is CLOCK's, the entry set least lately going unless it
   was read since. Writers set, remove and evict under the part's lock (a
   large cache is in parts, each of a share of the keys and the capacity),
-  put a new node in the old one's place, and keep what they took out until
-  the runtime's epoch has moved on twice (`Runtime.epochAdvance`), when no
-  reader can still be copying from it, and then reuse it for a new entry.
+  put a new node in the old one's place, and let go of what they took out
+  once they have let go of the lock, so that a value's `deinit` may use the
+  cache: at once, as soon as no other thread is seen pinned since
+  (`sable_epoch_quiet`), when no reader can still be copying from it. Where
+  one stays pinned, the next writer of the part does it. The node is reused
+  for a new entry.
   A write touches the entries it sets and evicts, a slot of the table and
   of the ring, and its part's words on one cache line; reads count their
   hits and misses on their thread's line (`Runtime.threadIndex`).

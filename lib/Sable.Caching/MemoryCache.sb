@@ -24,6 +24,12 @@ import Sable.Time
 /// a new key out unless it is asked for more often than what it would
 /// crowd out, as .NET's keeps out what does not fit (`CacheEviction`).
 ///
+/// The cache lets go of a value as it leaves: before `remove`, `clear`,
+/// `removeExpired`, or the `set` it left for returns, outside the cache's
+/// lock, so that its `deinit` may use the cache. Only where another thread
+/// stands still in the middle of a read of the same moment is it kept until
+/// the next such call for a key of its part.
+///
 /// An entry set with tokens (`CacheEntryOptions.expiresWhen`) goes as one
 /// of them is canceled; one that has left, for whatever reason, leaves
 /// nothing with its tokens, however long they live. With `linksEntries`, what `getOrCreate` makes
@@ -460,7 +466,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let time = self.time()
         var removed = 0
         for i in 0...mask {
-            let (part, left) = withShard(i) { (held: inout CacheStore<Key, Value>) in
+            let (part, left) = withShard(i, all: true) { (held: inout CacheStore<Key, Value>) in
                 let part = held.removeExpired(time)
                 return (part, held.taken())
             }
@@ -475,7 +481,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Lets go of every entry.
     public fn clear() {
         for i in 0...mask {
-            let left = withShard(i) { (held: inout CacheStore<Key, Value>) in
+            let left = withShard(i, all: true) { (held: inout CacheStore<Key, Value>) in
                 held.clear()
                 return held.taken()
             }
@@ -502,8 +508,9 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     // The closure's result for a part's store, its lock held. The part is
     // moved out of the lock's room and back, which retains nothing, and its
     // store changed where it is; shared again only where it may hold
-    // something new.
-    fn withShard<R>(_ i: Int, _ body: (inout CacheStore<Key, Value>) -> R) -> R {
+    // something new. What it took out is let go of after the lock is: a
+    // value's `deinit` may use the cache.
+    fn withShard<R>(_ i: Int, all: Bool = false, _ body: (inout CacheStore<Key, Value>) -> R) -> R {
         unsafe {
             let lock = locks.load(at: i)
             Runtime.lockAcquire(lock)
@@ -514,8 +521,14 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
                 Runtime.share(part.store)
             }
 
+            let words = part.store.words
+            let leaving = part.store.leaving(all)
             MemoryCache.shard(lock).initialize(to: move part)
             Runtime.lockRelease(lock)
+            if leaving != 0 {
+                CacheStore<Key, Value>.letGo(leaving, words)
+            }
+
             return result
         }
     }

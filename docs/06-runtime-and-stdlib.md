@@ -2890,6 +2890,10 @@ bound.
   stream that decodes is bit-exact. The IETF CELLAR testbench's subset (54
   files, tools/conformance/audio) all decode with their MD5s matching.
   Ogg FLAC is not read; nothing is encoded but WAV.
+- **How long a file is.** Silence is next to nothing in a file, so a few KB
+  of FLAC, Opus, Vorbis or MP3 may be gigabytes decoded. `decode(limit:)` of
+  each file takes the most frames there may be, and throws
+  `AudioError.LimitExceeded` before it has made more.
 - **Opus.** `OpusDecoder` decodes packets (RFC 6716 with RFC 8251's
   corrections) into floats at 8, 12, 16, 24 or 48 kHz, in one channel or
   two whatever the packets were coded in: every framing code, SILK (in the

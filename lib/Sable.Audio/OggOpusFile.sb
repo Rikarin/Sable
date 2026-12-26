@@ -90,27 +90,37 @@ public struct OggOpusFile {
         return true
     }
 
-    /// The stream decoded, at 48 kHz.
-    public fn decode() throws(AudioError) -> AudioBuffer {
+    /// The stream decoded, at 48 kHz, as far as its last granule position.
+    /// A packet of two bytes may be 120 ms, 5,760 frames, so a small file
+    /// may be long audio (10 KB, five minutes): with more frames than the
+    /// limit it throws AudioError.LimitExceeded, as soon as they are
+    /// decoded.
+    public fn decode(limit: Int = Int.max) throws(AudioError) -> AudioBuffer {
         var decoder = try OpusDecoder(sampleRate: 48000, channels: channels)
         var samples: F32[] = []
+        let end = lastGranule >= 0 ? lastGranule : .max
+        var decoded = 0
         for packet in packets {
-            _ = try decoder.decode(packet, into: &samples)
+            if decoded >= end {
+                break
+            }
+
+            decoded += try decoder.decode(packet, into: &samples)
+            if decoded.min(other: end) - preSkip > limit {
+                throw .LimitExceeded(limit)
+            }
         }
 
-        var frames = samples.count / channels - preSkip
-        if lastGranule >= 0 {
-            frames = frames.min(other: lastGranule - preSkip)
-        }
-
-        frames = frames.max(other: 0)
-        var output = F32[](repeating: 0, count: frames * channels)
+        // The output is made where the samples are: they may be all the
+        // memory there is.
+        let frames = (decoded.min(other: end) - preSkip).max(other: 0)
         let gain = outputGain == 0 ? 1 : F32(F64.pow(10, F64(outputGain) / (20 * 256)))
-        for i in 0..<output.count {
-            output[i] = samples[preSkip * channels + i] * gain
+        for i in 0..<frames * channels {
+            samples[i] = samples[preSkip * channels + i] * gain
         }
 
-        return AudioBuffer(samples: output, channels: channels, sampleRate: 48000)
+        samples.removeLast(samples.count - frames * channels)
+        return AudioBuffer(samples: samples, channels: channels, sampleRate: 48000)
     }
 }
 

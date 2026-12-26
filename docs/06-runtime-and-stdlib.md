@@ -4895,8 +4895,12 @@ the query layer, `sable-db`, which no driver is part of.
   no `DataError`, the connection is broken.
 - **Errors are typed.** `DataError` carries the database's `SqlState` and
   a `DataErrorKind` read from its class (08 and 28 `Connection`, 22
-  `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`, 57014
-  `Canceled`), and `isTransient` for what Sable.Resilience retries; one of
+  `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`), but for the states
+  that say otherwise than their class: 57014 `Canceled`, 40002
+  `Constraint`, and what a server says as it closes a connection or refuses
+  one, `Connection` (57P01 to 57P05, 25P03, 53300). `isTransient` is what
+  Sable.Resilience retries, a `Connection` or a `Conflict`, but no refused
+  credentials (28) and no dropped database (57P04); an error of
   kind `Connection` leaves the connection broken. Canceling a task throws
   `CancellationError` and a closed `DataSource` `PoolClosedError`, as the
   rest of Sable.Concurrency's do.

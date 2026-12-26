@@ -1,0 +1,195 @@
+module Main
+
+// The copy of a loop that writes an array in some turns alone
+// (VersionWrites): how many of its writes still ask whether the array is
+// shared, counted in the SIL. What the programs do is in
+// tests/compiler/codegen/shared-write-tests.sb.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Testing
+
+/// The function 'M.f' of the source, optimized.
+fn optimizedForWrites(_ source: String) -> SilFunction {
+    let silModule = lowered(source)
+    runPasses(silModule, SilPassManager.optimizingPasses)
+    return require(silModule.find("M.f"))
+}
+
+/// How many of the function's builtins have the name.
+fn builtins(_ function: SilFunction, _ name: String) -> Int {
+    var found = 0
+    for block in function.blocks {
+        for instruction in block.instructions {
+            if let builtin = instruction as? BuiltinInst, builtin.name == name {
+                found += 1
+            }
+        }
+    }
+
+    return found
+}
+
+/// A function that writes two places in a loop of 'n' conditions, and
+/// throws from it: what a decoder's loop looks like. The places are arrays or slices.
+fn decoder(_ n: Int, _ place: String) -> String {
+    var text = """
+        union E: Error {
+            Bad(Int)
+        }
+
+        @inline(never)
+        fn f(_ bytes: U8[:], _ output: inout \(place), _ table: inout \(place)) throws(E) -> Int {
+            var made = 0
+            for i in 0..<bytes.count {
+                let code = Int(bytes[i])
+                if code > 250 {
+                    throw .Bad(code)
+                }
+
+
+        """
+    for k in 0..<n {
+        text += "        if code == \(k) { output[made] = \(k); table[code] = made + \(k); made += 1 }\n"
+    }
+
+    return text + """
+                if code == 249 { return made }
+            }
+
+            return made
+        }
+
+        fn main() {
+            var output = Int[](repeating: 0, count: 300)
+            var table = Int[](repeating: 0, count: 300)
+            print("\\((try? f([1, 2, 3], &output, &table)) == none)")
+        }
+        """
+}
+
+/// A loop of hundreds of instructions gets its copy, with the errors it
+/// throws and the value it returns: only the loop for arrays that others
+/// hold asks at its writes.
+@test(arguments: ["Int[]", "Int[:]"])
+fn aLargeLoopIsCopiedForArraysNoOneElseHolds(_ place: String) {
+    let function = optimizedForWrites(decoder(20, place))
+    expect(function.blocks.map({ $0.instructions.count }).reduce(0, { $0 + $1 }) > 400)
+    expect(builtins(function, "array_set") == 40)
+    expect(builtins(function, "array_set_unique") == 40)
+    // Two before the loop, and two after a turn of the other that wrote.
+    expect(builtins(function, "ref_is_unique") == 4)
+}
+
+/// Not one of thousands.
+@test
+fn aVeryLargeLoopIsNotCopied() {
+    let function = optimizedForWrites(decoder(400, "Int[]"))
+    expect(builtins(function, "array_set") == 800)
+    expect(builtins(function, "array_set_unique") == 0)
+    expect(builtins(function, "ref_is_unique") == 0)
+}
+
+/// The loop for an array that others hold goes on in the copy after a turn
+/// that wrote, without asking, as there is one array.
+@test
+fn aLoopThatWroteGoesOnInTheCopy() {
+    let function = optimizedForWrites("""
+        @inline(never)
+        fn f(_ v: inout Int[]) {
+            for i in 0..<v.count {
+                if v[i] < 0 { v[i] = 0 }
+            }
+        }
+
+        fn main() {
+            var v = [1, -2]
+            f(&v)
+            print("\\(v)")
+        }
+        """)
+    expect(builtins(function, "array_set") == 1)
+    expect(builtins(function, "ref_is_unique") == 1)
+    // The block the write is in, and the end of the turn, which reads the flag.
+    let flags = function.blocks[0].instructions.filter({ ($0 as? AllocStackInst)?.elementType.isTrivial == true })
+    expect(flags.count == 1)
+    let asked = function.blocks.filter({ block in
+        block.instructions.contains(where: { ($0 as? LoadInst)?.address === flags[0] })
+    })
+
+    expect(asked.count == 1)
+    let onward = require(asked[0].terminator as? CondBranchInst).whenTrue
+    var seen: Set<SilBlock> = Set([onward])
+    var pending = [onward]
+    var checked = 0
+    var unchecked = 0
+    while !pending.isEmpty {
+        let block = pending.removeLast()
+        checked += block.instructions.filter({ ($0 as? BuiltinInst)?.name == "array_set" }).count
+        unchecked += block.instructions.filter({ ($0 as? BuiltinInst)?.name == "array_set_unique" }).count
+        for next in block.successors where seen.insert(next) {
+            pending.append(next)
+        }
+    }
+
+    expect(checked == 0)
+    expect(unchecked > 0)
+}
+
+/// What the loop writes past its end may be given to another there: it asks
+/// in the copy too.
+@test
+fn aWritePastTheLoopAsksInTheCopyToo() {
+    let function = optimizedForWrites("""
+        enum Stop: Error { Here }
+        final class Keep { var kept: Int[] = [] }
+
+        @inline(never)
+        fn f(_ v: inout Int[], _ keep: Keep) throws(Stop) {
+            for i in 0..<v.count {
+                if v[i] < 0 { v[i] = 0 }
+                if i == 2 {
+                    keep.kept = v
+                    v[0] = 9
+                    throw .Here
+                }
+            }
+        }
+
+        fn main() {
+            var v = [1, -2, 3]
+            print("\\((try? f(&v, Keep())) == none)")
+        }
+        """)
+    expect(builtins(function, "ref_is_unique") == 1)
+    // The loop's own, and the one past it in each of the two.
+    expect(builtins(function, "array_set") == 3)
+}
+
+/// A loop left by its test and by a 'break', whose place in the array the
+/// code after both goes on from, as a decoder of blocks does.
+@test
+fn aLoopLeftInTwoPlacesIsCopied() {
+    let function = optimizedForWrites("""
+        @inline(never)
+        fn f(_ v: inout Int[], _ stop: Int) -> Int {
+            var i = 0
+            while i < v.count {
+                let x = v[i]
+                if x == stop { break }
+                v[i] = x + 1
+                i += 1
+            }
+
+            return i * 2
+        }
+
+        fn main() {
+            var v = [1, 2, 3]
+            print("\\(f(&v, 3)) \\(v)")
+        }
+        """)
+    expect(builtins(function, "array_set") == 1)
+    expect(builtins(function, "array_set_unique") > 0)
+    expect(builtins(function, "ref_is_unique") == 1)
+}

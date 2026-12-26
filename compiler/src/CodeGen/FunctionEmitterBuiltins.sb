@@ -520,7 +520,9 @@ extension FunctionEmitter {
             case "object_kept" => define(builtin, builder.load(.pointer, given(0), facts: LoadFacts.reference))
             case "ref_is_unique" => {
                 if let address = builtin.operands[0].type as? AddressType, let arrayType = address.pointee as? ArrayType {
-                    define(builtin, refIsUniqueArray(given(0), arrayType))
+                    define(builtin, refIsUniqueArray(given(0), arrayType, lent: false))
+                } else if let view = FunctionEmitter.viewAt(builtin.operands[0]) {
+                    define(builtin, refIsUniqueArray(given(0), ArrayType(view.element), lent: true))
                 } else {
                     define(builtin, refIsUnique(builtin.operands[0]))
                 }
@@ -1000,8 +1002,9 @@ extension FunctionEmitter {
     /// it: the empty array, which has none, is. An immortal one is not, as
     /// its count is never 1; nor is one of another kind than the array's own,
     /// a mapped file's bytes, which are read and never the array's to write
-    /// (makeUnique).
-    fn refIsUniqueArray(_ slot: LlvmValue, _ arrayType: ArrayType) -> LlvmValue {
+    /// (makeUnique). Of a slice in a place, whose buffer comes first in it,
+    /// elements 'lent' from the frame are as good (changedRunAddress).
+    fn refIsUniqueArray(_ slot: LlvmValue, _ arrayType: ArrayType, lent: Bool) -> LlvmValue {
         let builder = self.builder
         let metadata = arrayMetadataOf(arrayType)
         let empty = builder.block("unique.empty")
@@ -1014,7 +1017,12 @@ extension FunctionEmitter {
         builder.start(check)
         let strong = builder.load(.i32, builder.partAddress(array, RuntimeRecord.objectHeader, [1]), align: 4, ordering: .Acquire)
         let type = builder.load(.pointer, builder.partAddress(array, RuntimeRecord.objectHeader, [0]), facts: LoadFacts.header)
-        let sole = builder.binary(.And, builder.compare(.Equal, strong, builder.integer(.i32, 1)), builder.compare(.Equal, type, metadata))
+        var own = builder.compare(.Equal, type, metadata)
+        if lent {
+            own = builder.binary(.Or, own, builder.compare(.Equal, type, builder.named("sable_lent_array_metadata")))
+        }
+
+        let sole = builder.binary(.And, builder.compare(.Equal, strong, builder.integer(.i32, 1)), own)
         builder.branch(done)
         builder.start(done)
         return builder.phi(.i1, [(value: builder.boolean(true), from: empty), (value: sole, from: check)])

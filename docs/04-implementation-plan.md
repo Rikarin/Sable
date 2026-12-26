@@ -2039,7 +2039,12 @@ call and no trap in the body.
   does not write: before it, each array it writes is asked for its count of
   references, changing nothing; where no one else holds any of them a copy
   of the loop runs whose writes ask nothing, and else the loop as it is
-  written, each write copying the buffer when it is reached and shared.
+  written, each write copying the buffer when it is reached and shared. A
+  turn that wrote has made the array its own, so the loop goes on in the
+  copy after it. The copy is of up to 2000 instructions, 3000 in a function,
+  which takes in a decoder's whole loop; an array written through a slice
+  counts, and so do loops left in several places, by an error too. What
+  the loop works out and later code uses must be trivial.
 - **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
   bounds check before the loop, the unchecked copy run when it passes, and
   integer overflow checked after the loop, as above (#179). The body may be

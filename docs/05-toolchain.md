@@ -1807,7 +1807,11 @@ they link. Devirtualization needs every class an object may be of: a unit
 makes direct, or guesses at, the calls through a class whose subclasses are
 all its own (#2066) — one that is not `open`, nor has an `open` class or a
 generic one below it, of a module compiled whole in the unit — and leaves
-those through any other to the vtable. A dev build with debug information, compiled so, runs
+those through any other to the vtable. A program built with `--plugin-host`
+leaves to it every call through a class that is `open`, or has an `open` one
+below it, which a plugin may derive from. The types a generic function's body
+declares are made by each unit that makes an instance of the function, with
+all their members (#6305). A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
 `-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
 

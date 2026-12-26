@@ -346,6 +346,11 @@ public final class SilGen {
     /// class declared outside a body, and those in the bodies it lowers.
     var inherited = LayeredSet<NamedTypeSymbol>()
 
+    /// Of a unit, the classes a generic one it can see inherits from, or one
+    /// declared in a generic body: another unit makes instances of that one
+    /// this unit never sees ('seenElsewhere').
+    var madeElsewhere = Set<NamedTypeSymbol>()
+
     /// Of a unit, the classes it can see that inherit from another
     /// ('noteKnownSubclasses').
     var subclasses: NamedTypeSymbol[] = []
@@ -361,6 +366,10 @@ public final class SilGen {
     /// Whether every file of a module is this lowering's unit's, by the
     /// module's name, once asked ('ownsModule').
     var modulesOwned: Dictionary<String, Bool> = [:]
+
+    /// The bodies of other units whose types' members have their names
+    /// ('nameBody').
+    var bodiesNamed = Set<SyntaxNode>()
 
     /// The classes whose vtables are built: building one may lower more
     /// code, which may lower more classes.
@@ -1136,12 +1145,13 @@ public final class SilGen {
     /// a small program then binds and lowers a few of its files, not all of
     /// them. Everything else is lowered, reached or not, so that what
     /// lowering says of the program's own code is said. None for none.
-    public static fn lowerByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
+    public static fn lowerByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false, loadsImages: Bool = false)
         -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
         let generator = SilGen(compilation)
         generator.denyReflection = denyReflection
         generator.silModule.debugged = debugged
         generator.onDemand = onDemand
+        generator.silModule.loadsImages = loadsImages
         generator.silModule.denyReflection = denyReflection
         generator.lowerAll()
         return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
@@ -1704,7 +1714,20 @@ public final class SilGen {
             return
         }
 
-        let declared = declarations(tree, owned: owned)
+        gather(declarations(tree, owned: owned), model, &functions, &classes, &globals)
+
+        // The entry file's top-level statements: its 'main''s body.
+        if let main = compilation.topLevelMain(of: tree.root) {
+            functions.append(FunctionSource(main, tree.root, model))
+        }
+    }
+
+    /// The functions, classes and globals of a file's declarations.
+    fn gather(
+        _ declared: SyntaxNode[], _ model: SemanticModel, _ functions: inout FunctionSource[], _ classes: inout NamedTypeSymbol[],
+        _ globals: inout (field: FieldSymbol, model: SemanticModel)[]
+    ) {
+        let tree = model.tree
         for declaration in declared {
             if ClassDeclarationSyntax.cast(declaration) != none, let type = compilation.getDeclaredSymbol(declaration) as? NamedTypeSymbol {
                 classes.append(type)
@@ -1729,11 +1752,6 @@ public final class SilGen {
             }
 
             functions.append(FunctionSource(symbol, declaration, model))
-        }
-
-        // The entry file's top-level statements: its 'main''s body.
-        if let main = compilation.topLevelMain(of: tree.root) {
-            functions.append(FunctionSource(main, tree.root, model))
         }
 
         // A computed property's getter and setter: methods of the type,
@@ -1843,6 +1861,64 @@ public final class SilGen {
         }
     }
 
+    /// Names what the types a generic body of another unit declares have, as
+    /// that unit does ('gather'), which names its own files' bodies alone:
+    /// an instance of the body made here makes instances of those types and
+    /// of their members too, and one with no name had no slot in its
+    /// class's vtable, and no deinit (#6305). All of the body's at once, as
+    /// the first of them is laid out or asked for.
+    ///
+    /// A class of the body may be the first this unit sees inherit from a
+    /// class declared outside one. The calls lowered already took that one
+    /// to be inherited from by none (isInherited), so the unit cannot be
+    /// lowered on its own.
+    fn nameBody(around type: NamedTypeSymbol) {
+        let definition = type.originalDefinition
+        guard unit != none, SilGen.declaredInBody(definition), let declaration = definition.declarations.first, let tree = compilation.fileOf(definition), !ownsOrWhole(tree),
+            SilGen.isGenericHere(definition) else {
+            return
+        }
+
+        var body = declaration
+        var at = declaration.parent
+        while let parent = at {
+            if BlockSyntax.cast(parent) != none || ExpressionSyntax.cast(parent) != none {
+                body = parent
+            }
+
+            at = parent.parent
+        }
+
+        if !bodiesNamed.insert(body) {
+            return
+        }
+
+        var functions: FunctionSource[] = []
+        var classes: NamedTypeSymbol[] = []
+        var globals: (field: FieldSymbol, model: SemanticModel)[] = []
+        let declared = body.descendantNodes().filter { SilProgram.isDeclaration($0) }
+        gather(declared, compilation.getSemanticModel(tree), &functions, &classes, &globals)
+        addWritten(&functions)
+        functions = functions.filter { self.names[$0.symbol] == none }
+        nameAll(functions)
+        for function in functions {
+            declarationsBySymbol[function.symbol] = function
+        }
+
+        for local in classes {
+            var ancestor = local.superclassDefinition
+            while let above = ancestor {
+                if !isInherited(above) && !SilGen.declaredInBody(above) {
+                    unsupported(declaration, "'\(local.name)', the first class seen here to inherit from '\(above.name)',")
+                }
+
+                ancestor = above.superclassDefinition
+            }
+        }
+
+        noteInherited(classes)
+    }
+
     /// The functions the compilation wrote.
     fn addWritten(_ functions: inout FunctionSource[]) {
         addDerived(&functions)
@@ -1929,6 +2005,13 @@ public final class SilGen {
 
             if unit != none && !checking {
                 subclasses.append(type)
+            }
+
+            if unit != none && SilGen.isGenericHere(type) {
+                var above: NamedTypeSymbol? = superclass
+                while let at = above, madeElsewhere.insert(at) {
+                    above = at.superclassDefinition
+                }
             }
 
             var ancestor: NamedTypeSymbol? = superclass

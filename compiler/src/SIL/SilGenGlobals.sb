@@ -1361,6 +1361,10 @@ extension SilGen {
     /// function compiled once ('growsWithoutEnd') and does not come here
     /// unless it cannot be: S7003.
     public fn instance(_ symbol: FunctionSymbol, _ given: TypeSubstitution, _ at: SyntaxNode, polymorphic: Bool = false) -> (name: String, type: FunctionType)? {
+        if names[symbol] == none, let owner = SilGen.owner(symbol) {
+            nameBody(around: owner)
+        }
+
         guard let baseName = names[symbol], declarationsBySymbol[symbol] != none || localGenerics[symbol] != none else {
             return none
         }
@@ -1812,20 +1816,21 @@ extension SilGen {
     /// Whether a class's methods are called through its vtable: whether
     /// anything may inherit from it.
     ///
-    /// Compiled whole, that is exactly whether something does. A unit must
-    /// not depend on what the units that depend on it declare — each unit's
-    /// object is kept until the units it depends on change (docs/05 §5.4) —
-    /// so separately, an 'open' class is taken to be inherited from: any
-    /// module may subclass it, and another unit's subclass, added or
-    /// removed, then leaves this unit's code as it was. A class that is not
-    /// open can be subclassed only in its own module, which is the unit's
-    /// own or one it shares with the units it is keyed by, so what is seen
-    /// of it is all there is. An abstract class is always taken to be
-    /// inherited from: its abstract members have no body to call directly,
-    /// and no object is of it alone (#647).
+    /// Compiled whole, that is exactly whether something does. A unit must not
+    /// depend on what the units that depend on it declare — each unit's object
+    /// is kept until the units it depends on change (docs/05 §5.4) — so
+    /// separately, an 'open' class is taken to be inherited from: any module
+    /// may subclass it, and another unit's subclass, added or removed, then
+    /// leaves this unit's code as it was. So is it in a program that loads
+    /// plugins, one of which may subclass it. A class that is not open can be
+    /// subclassed only in its own module, which is the unit's own or one it
+    /// shares with the units it is keyed by, so what is seen of it is all there
+    /// is. An abstract class is always taken to be inherited from: its abstract
+    /// members have no body to call directly, and no object is of it alone
+    /// (#647).
     fn isInherited(_ type: NamedTypeSymbol) -> Bool {
         let definition = type.originalDefinition
-        return inherited.contains(definition) || definition.isAbstract || unit != none && definition.isOpen && !definition.isFinal
+        return inherited.contains(definition) || definition.isAbstract || (unit != none || silModule.loadsImages) && definition.isOpen && !definition.isFinal
     }
 
     /// Whether a type is written with an array, whose kinds are one type
@@ -2015,12 +2020,11 @@ extension SilGen {
 
     /// Says of a unit's classes which have every subclass in its module
     /// (ClassType.subclassesKnown): those the unit alone may inherit from
-    /// (seenElsewhere), where each class that does, in a body too, was
-    /// lowered here. One of a generic class, or declared in a generic
-    /// function, is not such: another unit makes instances of it that this
-    /// one never sees. Nor is one no code here needed, whose vtable it would
-    /// have to make to know. A unit of which parts are kept from its last
-    /// build does not see the classes in their bodies, and says nothing.
+    /// (seenElsewhere), where each class that does, in a body too, was lowered
+    /// here. One with a generic subclass is not such, as that has instances
+    /// elsewhere. Nor is one with a subclass no code here needed, whose vtable
+    /// it would have to make to know. A unit of which parts are kept from its
+    /// last build does not see the classes in their bodies, and says nothing.
     fn noteKnownSubclasses() {
         guard let unit = unit, !checking, unit.keeps == none, unit.keepsBody == none else {
             return
@@ -2032,7 +2036,7 @@ extension SilGen {
         }
 
         var hidden = Set<NamedTypeSymbol>()
-        for type in subclasses where !lowered.contains(type.originalDefinition) || SilGen.isGenericHere(type) {
+        for type in subclasses where !lowered.contains(type.originalDefinition) {
             var at = type.superclassDefinition
             while let ancestor = at, hidden.insert(ancestor.originalDefinition) {
                 at = ancestor.superclassDefinition
@@ -2079,7 +2083,17 @@ extension SilGen {
                 abstractStub(method)
             }
 
-            guard SilGen.isVirtual(method), var name = names[method] else {
+            guard SilGen.isVirtual(method) else {
+                continue
+            }
+
+            guard var name = names[method] else {
+                // A class in a body of another unit's, copied here: its slot
+                // is not left out without a word (nameBody).
+                if unit != none, SilGen.declaredInBody(symbol), let at = method.declarations.first {
+                    unsupported(at, "the vtable's entry for '\(method.name)' of '\(symbol.name)'")
+                }
+
                 continue
             }
 

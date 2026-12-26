@@ -3179,7 +3179,8 @@ Markers are touched as they are used; past `max(1024, 4 × parts in use)`
 the least recently used parts go.
 
 A unit compiled for the first time in a cache is compiled whole, as one
-object, and split from its next compile on (`<hash of its name>.unit` in
+object, or a large one of a program's own in a few groups (below), and in
+parts of a file each from its next compile on (`<hash of its name>.unit` in
 `cache/objects/parts/` says it was compiled before): with nothing of its
 parts to keep, the whole costs less, as each part writes its own copies of
 the metadata, witness tables and helpers it uses (a build of compiler/ from
@@ -3187,6 +3188,18 @@ nothing in parts took 3 min 41 s rather than 2 min 49 s: emit 36 s rather
 than 30 s, LLVM 270 s of processor time rather than 242 s, the link 1.65 s
 rather than 0.8 s for 1,186 objects rather than 16). The first change to a
 unit after that compiles all its parts, side by side.
+
+LLVM generates a module on one thread, so a unit of more than some 40,000
+SIL instructions is compiled the first time in groups of its files of about
+that size, at most 8 (`UnitParts.firstGroups`, #4329). How it is split hangs
+on its code alone: `-j` says only how many are compiled at once, so the
+objects are the same bytes. `SABLE_FIRST_PART_SIZE` sets the size, a test's
+(`a-large-unit-is-compiled-in-groups-the-first-time`). A package of 300 files
+and 2,400 functions takes 5.8 s rather than 9.8 s from nothing with `-j 24`,
+waiting 0.9 s for LLVM and not 5.1 s, and 8.2 s rather than 10.1 s with
+`-j 1`, as the IR of one is let go of before the next is written (a peak of
+476 MB, not 829). An optimized unit is
+whole the first time however large, as its groups cost more in all (below).
 
 Each part of a unit is compiled as soon as it is written (#4326), whether of a
 library, a program or a test harness: the parts are written one after another
@@ -3286,8 +3299,8 @@ with nothing changed):
 | the first build in parts, once | 18.8 s, every part | 13.0 s, every part |
 
 **The memory of a large harness** (#5896). The first build of a harness of
-more than some 40,000 SIL instructions (`UnitParts.harnessSize`; a test's
-`SABLE_HARNESS_PART_SIZE` sets another) is written in groups of files of about
+more than some 40,000 SIL instructions (`UnitParts.firstSize`; a test's
+`SABLE_FIRST_PART_SIZE` sets another) is written in groups of files of about
 that size, one after another, each compiled as soon as it is written
 (`PartsCompiler`) and let go of then: as one module, its IR and what LLVM
 makes of it were most of what a build of thousands of tests held. No more

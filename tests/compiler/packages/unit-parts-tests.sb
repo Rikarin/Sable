@@ -835,9 +835,9 @@ public fn look(_ h: Holder, _ last: consuming Part) -> String {
 }
 //=== a-large-harness-is-compiled-in-groups-the-first-time
 //@ steps
-//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1 SABLE_CHECK_PARTS=1 SABLE_HARNESS_PART_SIZE=8000
+//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1 SABLE_CHECK_PARTS=1 SABLE_FIRST_PART_SIZE=8000
 //@ timeout: 900
-// #5896: the first build of a harness larger than SABLE_HARNESS_PART_SIZE
+// #5896: the first build of a harness larger than SABLE_FIRST_PART_SIZE
 // is a few groups of files, each compiled as it is written and let go of,
 // so that LLVM never has the whole of it at once. The next is in parts of a
 // file each, as after a first one compiled whole, and the one after that
@@ -897,3 +897,85 @@ print("all" if len(made) > 40 else "a few" if len(made) > 1 else len(made), "par
 time.sleep(1.1)
 with open(stamp, "w") as f:
     f.write("")
+//=== a-large-unit-is-compiled-in-groups-the-first-time
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_PARTS=1 SABLE_FIRST_PART_SIZE=100
+//@ timeout: 900
+// #4329: a unit of a program larger than SABLE_FIRST_PART_SIZE is a few
+// groups of its files the first time, which LLVM compiles side by side, the
+// same bytes whatever '-j' is; as a small one stays whole. Built again with
+// nothing changed, they are what is linked; then it is in parts of a file
+// each, as after a first compile of it whole.
+$ {python} -I groups.py {sable}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    let shelf = Shelf()
+    for word in ["pear", "fig", "apple"] {
+        shelf.add(word)
+    }
+
+    print("\(largest(shelf.items.map { $0.count })) \(largest(shelf.items)) \(shelf.counted) \(name)")
+}
+//--- src/shelf.sb
+module App
+
+let name = "shelf \(largest([1, 3, 2]))"
+
+final class Shelf {
+    var items: String[] = []
+    var counted = 0
+
+    fn add(_ item: String) {
+        items.append(item)
+        counted += 1
+    }
+}
+//--- src/largest.sb
+module App
+
+fn largest<T: Comparable>(_ xs: T[]) -> T {
+    var best = xs[0]
+    for x in xs where x > best {
+        best = x
+    }
+
+    return best
+}
+//--- src/words.sb
+module App
+
+public fn words(_ text: String) -> String[] => text.split(separator: ' ')
+//--- groups.py
+import os, shutil, subprocess, sys
+
+def build(*options, **settings):
+    done = subprocess.run([sys.argv[1], "build", "--timings", *options], env={**os.environ, **settings}, capture_output=True, text=True, encoding="utf-8")
+    if done.returncode != 0:
+        print(done.stdout + done.stderr)
+    said = {line.split()[1]: int(line.split()[2]) for line in (done.stdout + done.stderr).splitlines() if line.split()[:1] == ["parts"] and line.split()[1:2] in (["emitted"], ["reused"])}
+    ran = subprocess.run([os.path.join("target", "dev", "app")], capture_output=True, text=True, encoding="utf-8")
+    print(ran.stdout.strip(), "|", said)
+
+def objects():
+    directory = os.path.join("target", "dev", "cache", "objects", "parts")
+    return {name: open(os.path.join(directory, name), "rb").read() for name in os.listdir(directory) if name.endswith(".o")}
+
+build("-j", "1")
+one = objects()
+build("-j", "1")
+shutil.rmtree("target")
+build("-j", "4")
+print("groups:", 1 < len(one) <= 8, "the same bytes:", one == objects())
+for name in ("words", "largest"):
+    with open(os.path.join("src", name + ".sb"), "a", encoding="utf-8", newline="") as file:
+        file.write("\npublic fn more_" + name + "() -> Int => 1\n")
+    build("-j", "4")
+shutil.rmtree("target")
+build("-j", "4", SABLE_FIRST_PART_SIZE="1000000")
+print("whole:", len(objects()) == 0)

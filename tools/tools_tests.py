@@ -6,7 +6,8 @@ what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
-a branch's commits; and what tools/conformance/grpc/run.py makes of a client that ends early.
+a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; and what
+tools/conformance/http/run.py makes of a report with nothing in it.
 
     python -I tools/tools_tests.py
 """
@@ -538,6 +539,57 @@ class AGrpcClientThatEndsEarly(unittest.TestCase):
         result, said = self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 134)
         self.assertEqual(result, 1)
         self.assertIn("the client ended with 134 after its last case", said)
+
+
+class AnHttpReportWithNothingInIt(unittest.TestCase):
+    """conformance/http/run.py's count of stand-ins for h2spec and REDbot."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.http = load("conformance/http/run.py")
+
+    def counted(self, count, run):
+        said = io.StringIO()
+        with mock.patch.object(self.http.subprocess, "run", run), contextlib.redirect_stdout(said):
+            result = count()
+        return result, said.getvalue()
+
+    def h2spec(self, report, status=0):
+        def run(command, **_):
+            if report is not None:
+                pathlib.Path(command[command.index("-j") + 1]).write_text(report, encoding="utf-8")
+            return subprocess.CompletedProcess(command, status)
+        return self.counted(lambda: self.http.h2spec("h2spec", [1, 2, 3]), run)
+
+    def redbot(self, entries, status=0):
+        reply = json.dumps({"log": {"entries": entries}}).encode()
+        return self.counted(
+            lambda: self.http.redbot(["redbot"], "127.0.0.1", 1, "/a.txt"), lambda command, **_: subprocess.CompletedProcess(command, status, reply, b""))
+
+    def test_an_h2spec_report_without_a_case_fails(self):
+        for report in ("<testsuites></testsuites>", "<testsuites><testsuite tests='0'/></testsuites>", None):
+            result, said = self.h2spec(report, 2)
+            self.assertEqual(result, 1)
+            self.assertIn("it ended with 2", said)
+
+    def test_an_h2spec_report_of_cases_is_counted(self):
+        case = "<testcase package='http2/1' classname='x'>%s</testcase>"
+        result, said = self.h2spec(f"<testsuites>{case % ''}{case % ''}</testsuites>")
+        self.assertEqual(result, 0)
+        self.assertIn("h2spec, TLS: 2 passed, 0 failed, 0 skipped", said)
+        self.assertEqual(self.h2spec(f"<testsuites>{case % ''}{case % '<failure>no</failure>'}</testsuites>", 1)[0], 1)
+
+    def test_an_answer_redbot_never_looked_at_fails(self):
+        for entries in ([], [{}], [{"_red_messages": []}], [{"_red_messages": None}], [{"messages": [{"level": "GOOD"}]}]):
+            result, said = self.redbot(entries)
+            self.assertEqual(result, 1, entries)
+            self.assertIn("REDbot: 0 answers passed", said)
+
+    def test_an_answer_with_good_notes_passes(self):
+        good = [{"_red_messages": [{"level": "GOOD", "note_id": "x"}]}]
+        self.assertEqual(self.redbot(good)[0], 0)
+        self.assertEqual(self.redbot(good, 1)[0], 1)
+        self.assertEqual(self.redbot([{"_red_messages": [{"level": "BAD", "note_id": "x"}]}])[0], 1)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ module EnvironmentTests
 // known folders by each system's rules, whichever system runs the test.
 
 import IoSupport
+import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Testing
@@ -228,6 +230,91 @@ fn aWorkingDirectoryThatIsGoneIsNone() async throws {
     expect(try place.absolute() == place)
     expectIoError("NotFound", "a relative path was made absolute") {
         _ = try FilePath("a.txt").absolute()
+    }
+}
+
+// The system tells the length of a text first and gives the text after: one
+// that has grown meanwhile was taken from a buffer nothing was written to
+// (#6316). Whatever the threads' order, only what was set may be read.
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter is no program to run again"))
+fn whatAnotherThreadChangesIsReadWhole() async throws {
+    guard try await runsAlone("EnvironmentTests.whatAnotherThreadChangesIsReadWhole", "SABLE_TEST_CHANGED") else {
+        return
+    }
+
+    let temp = try Temp.directory()
+    let start = require(Environment.currentDirectory)
+    let long = try temp.path.canonical().appending("d".repeated(60))
+    try Directory.create(long)
+    require(Environment.changeCurrentDirectory(to: long))
+    let reached = require(Environment.currentDirectory)
+    let short = FilePath(Platform.operatingSystem == .Windows ? "C:\\" : "/")
+    let done = Atomic<Bool>(false)
+    let changer = Thread.spawn {
+        while !done.load() {
+            _ = Environment.changeCurrentDirectory(to: short)
+            _ = Environment.changeCurrentDirectory(to: long)
+        }
+    }
+
+    var others = Set<String>()
+    for _ in 0..<200_000 {
+        let here = Environment.currentDirectory
+        if here != short && here != reached {
+            others.insert("\(here)")
+        }
+    }
+
+    done.store(true)
+    changer.join()
+    expect(others.isEmpty, "\(others)")
+    require(Environment.changeCurrentDirectory(to: start))
+
+    // A variable too, on Windows, where the system keeps them: longer than
+    // what is first given it, now and then.
+    if Platform.operatingSystem != .Windows {
+        return
+    }
+
+    let few = "a".repeated(300)
+    let many = "b".repeated(9_000)
+    unsafe {
+        Environment.set("SABLE_TEST_GROWS", few)
+    }
+
+    let read = Atomic<Bool>(false)
+    let setter = Thread.spawn {
+        while !read.load() {
+            unsafe {
+                Environment.set("SABLE_TEST_GROWS", many)
+                Environment.set("SABLE_TEST_GROWS", few)
+            }
+        }
+    }
+
+    var wrong = 0
+    for _ in 0..<50_000 {
+        let value = Environment.variable("SABLE_TEST_GROWS")
+        if value != few && value != many {
+            wrong += 1
+        }
+    }
+
+    read.store(true)
+    setter.join()
+    expect(wrong == 0)
+}
+
+@test(skip(if: Platform.operatingSystem != .Windows, "a variable set to nothing is there, as on POSIX"))
+fn anEmptyVariableIsThere() {
+    unsafe {
+        Environment.set("SABLE_TEST_EMPTY", "")
+    }
+
+    expect(Environment.variable("SABLE_TEST_EMPTY") == "")
+    expect(Environment.variable("SABLE_TEST_NONE") == none)
+    unsafe {
+        Environment.remove("SABLE_TEST_EMPTY")
     }
 }
 

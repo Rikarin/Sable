@@ -54,6 +54,54 @@ static wchar_t *to_wide(const char *bytes) {
     return wide;
 }
 
+// A text of the system's, and how a function of its gives it: into a buffer of
+// so many units, whose answer is the text's length without its NUL, or, where
+// the buffer is too small and nothing is written, a size that is not; 0 is a
+// failure.
+typedef DWORD (*TextCall)(const void *of, wchar_t *text, DWORD size);
+
+// That text, whole, with 'ahead' units of room before it: in memory the caller
+// frees, or NULL with the system's last error. What it was asked for may have
+// grown since its size was told (another thread changes the directory, a
+// variable, a file's name), so it is asked until it fits (#6316).
+static wchar_t *text_of(TextCall call, const void *of, size_t ahead) {
+    for (DWORD size = MAX_PATH;;) {
+        wchar_t *text = malloc((ahead + size) * sizeof(wchar_t));
+        if (text == NULL) {
+            sable_trap("out of memory");
+        }
+
+        SetLastError(ERROR_SUCCESS);
+        DWORD length = call(of, text + ahead, size);
+        if (length > 0 && length < size) {
+            return text;
+        }
+
+        DWORD error = GetLastError();
+        free(text);
+        if (length == 0) {
+            SetLastError(error);
+            return NULL;
+        }
+
+        size = length + 1;
+    }
+}
+
+static DWORD current_directory_text(const void *of, wchar_t *text, DWORD size) {
+    (void)of;
+    return GetCurrentDirectoryW(size, text);
+}
+
+static DWORD full_path_text(const void *path, wchar_t *text, DWORD size) {
+    return GetFullPathNameW(path, size, text, NULL);
+}
+
+// (That of an empty variable is a failure too, without an error.)
+static DWORD variable_text(const void *name, wchar_t *text, DWORD size) {
+    return GetEnvironmentVariableW(name, text, size);
+}
+
 // A path as the system's functions take it. One of more than 260 units, or of
 // a directory of more than 248, they take only as written ('\\\\?\\'), where '/',
 // '.' and '..' are names like any others: so it is made whole first. It is
@@ -76,17 +124,15 @@ static wchar_t *to_wide_path(const char *bytes) {
         return wide;
     }
 
-    DWORD room = GetFullPathNameW(wide, 0, NULL, NULL);
-    wchar_t *whole = room == 0 ? NULL : malloc(((size_t)room + 8) * sizeof(wchar_t));
+    // Room for the longer of the two prefixes before it.
+    wchar_t *whole = text_of(full_path_text, wide, 8);
     if (whole == NULL) {
         return wide;
     }
 
-    // Room for the longer of the two prefixes before it.
     wchar_t *full = whole + 8;
-    DWORD length = GetFullPathNameW(wide, room, full, NULL);
     // (A device's name, "NUL", is made '\\.\NUL', and is short.)
-    if (length == 0 || length >= room || length < LONG) {
+    if (wcslen(full) < LONG) {
         free(whole);
         return wide;
     }
@@ -2251,16 +2297,11 @@ static char **list_directory(const char *name, size_t *count) {
 
 static char *environment_variable(const char *name) {
     wchar_t *wide = to_wide(name);
-    DWORD size = GetEnvironmentVariableW(wide, NULL, 0);
-    wchar_t *value = size == 0 ? NULL : malloc((size_t)size * sizeof(wchar_t));
-    if (value != NULL && GetEnvironmentVariableW(wide, value, size) >= size) {
-        free(value);
-        value = NULL;
-    }
-
+    wchar_t *value = text_of(variable_text, wide, 0);
+    bool empty = value == NULL && GetLastError() == ERROR_SUCCESS;
     free(wide);
     if (value == NULL) {
-        return NULL;
+        return empty ? from_wide(L"") : NULL;
     }
 
     char *result = from_wide(value);
@@ -2271,10 +2312,8 @@ static char *environment_variable(const char *name) {
 // ---- Processes (Sable.Process's floor) ----------------------------------
 
 static char *current_directory(void) {
-    DWORD size = GetCurrentDirectoryW(0, NULL);
-    wchar_t *path = size == 0 ? NULL : malloc((size_t)size * sizeof(wchar_t));
-    if (path == NULL || GetCurrentDirectoryW(size, path) == 0) {
-        free(path);
+    wchar_t *path = text_of(current_directory_text, NULL, 0);
+    if (path == NULL) {
         return NULL;
     }
 
@@ -2701,6 +2740,10 @@ static bool stream_restore(int which, int64_t saved, FileError *error) {
 
 #include "platform_console_win32.c"
 
+static DWORD normalized_name_text(const void *handle, wchar_t *text, DWORD size) {
+    return GetFinalPathNameByHandleW((HANDLE)handle, text, size, FILE_NAME_NORMALIZED);
+}
+
 static char *file_canonical(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
     // Opened for nothing but its name, a directory too (backup semantics).
@@ -2712,11 +2755,9 @@ static char *file_canonical(const char *name, FileError *error) {
         return NULL;
     }
 
-    DWORD length = GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_NORMALIZED);
-    wchar_t *path = length == 0 ? NULL : malloc(((size_t)length + 1) * sizeof(wchar_t));
-    if (path == NULL || GetFinalPathNameByHandleW(handle, path, length + 1, FILE_NAME_NORMALIZED) == 0) {
+    wchar_t *path = text_of(normalized_name_text, handle, 0);
+    if (path == NULL) {
         file_failed(error);
-        free(path);
         CloseHandle(handle);
         return NULL;
     }
@@ -2998,23 +3039,15 @@ static char *home_directory(void) {
 // The variable's value made a whole path ('/' as '\\', '.' and '..' gone,
 // relative to the current directory); NULL where it is not set or empty.
 static wchar_t *whole_path_of(const wchar_t *name) {
-    DWORD size = GetEnvironmentVariableW(name, NULL, 0);
-    wchar_t *value = size <= 1 ? NULL : malloc((size_t)size * sizeof(wchar_t));
-    if (value == NULL || GetEnvironmentVariableW(name, value, size) >= size) {
-        free(value);
-        return NULL;
-    }
-
-    DWORD room = GetFullPathNameW(value, 0, NULL, NULL);
-    wchar_t *whole = room == 0 ? NULL : malloc((size_t)room * sizeof(wchar_t));
-    DWORD length = whole == NULL ? 0 : GetFullPathNameW(value, room, whole, NULL);
+    wchar_t *value = text_of(variable_text, name, 0);
+    wchar_t *whole = value == NULL ? NULL : text_of(full_path_text, value, 0);
     free(value);
-    if (length == 0 || length >= room) {
-        free(whole);
-        return NULL;
-    }
-
     return whole;
+}
+
+static DWORD system_directory_text(const void *of, wchar_t *text, DWORD size) {
+    (void)of;
+    return GetWindowsDirectoryW(text, size);
 }
 
 // GetTempPathW's directory (TMP, else TEMP, else USERPROFILE, else Windows'),
@@ -3028,10 +3061,8 @@ static char *temporary_directory(void) {
     }
 
     if (path == NULL) {
-        UINT room = GetWindowsDirectoryW(NULL, 0);
-        path = room == 0 ? NULL : malloc((size_t)room * sizeof(wchar_t));
-        if (path == NULL || GetWindowsDirectoryW(path, room) == 0) {
-            free(path);
+        path = text_of(system_directory_text, NULL, 0);
+        if (path == NULL) {
             return NULL;
         }
     }

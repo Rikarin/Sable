@@ -382,6 +382,10 @@ static bool tree_remove(const wchar_t *path, bool first, int *retries, FileError
     return removed;
 }
 
+static DWORD opened_name_text(const void *handle, wchar_t *text, DWORD size) {
+    return GetFinalPathNameByHandleW((HANDLE)handle, text, size, FILE_NAME_OPENED);
+}
+
 static bool fs_remove_tree(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
     size_t length = wcslen(wide);
@@ -409,11 +413,9 @@ static bool fs_remove_tree(const char *name, FileError *error) {
         return false;
     }
 
-    DWORD units = GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_OPENED);
-    wchar_t *path = units == 0 ? NULL : malloc(((size_t)units + 1) * sizeof(wchar_t));
-    if (path == NULL || GetFinalPathNameByHandleW(handle, path, units + 1, FILE_NAME_OPENED) == 0) {
+    wchar_t *path = text_of(opened_name_text, handle, 0);
+    if (path == NULL) {
         file_failed(error);
-        free(path);
         CloseHandle(handle);
         return false;
     }
@@ -776,12 +778,15 @@ static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
     return true;
 }
 
+static DWORD drives_text(const void *of, wchar_t *text, DWORD size) {
+    (void)of;
+    return GetLogicalDriveStringsW(size, text);
+}
+
 static char *fs_drives(size_t *length, FileError *error) {
-    DWORD room = GetLogicalDriveStringsW(0, NULL);
-    wchar_t *drives = room == 0 ? NULL : malloc(((size_t)room + 1) * sizeof(wchar_t));
-    if (drives == NULL || GetLogicalDriveStringsW(room, drives) == 0) {
+    wchar_t *drives = text_of(drives_text, NULL, 0);
+    if (drives == NULL) {
         file_failed(error);
-        free(drives);
         return NULL;
     }
 
@@ -1057,11 +1062,9 @@ static void watch_state_free(WatchState *state) {
 
 static void *watch_open(void *watch, const char *name, bool recursive, FileError *error) {
     wchar_t *wide = to_wide_path(name);
-    DWORD length = GetFullPathNameW(wide, 0, NULL, NULL);
-    wchar_t *path = length == 0 ? NULL : malloc(((size_t)length + 1) * sizeof(wchar_t));
-    if (path == NULL || GetFullPathNameW(wide, length + 1, path, NULL) == 0) {
+    wchar_t *path = text_of(full_path_text, wide, 0);
+    if (path == NULL) {
         file_failed(error);
-        free(path);
         free(wide);
         return NULL;
     }

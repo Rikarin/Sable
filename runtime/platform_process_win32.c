@@ -72,14 +72,12 @@ static wchar_t *find_program(const char *name) {
         return found;
     }
 
-    DWORD size = GetEnvironmentVariableW(L"PATH", NULL, 0);
-    if (size == 0 || *name == '\0') {
+    wchar_t *path = *name == '\0' ? NULL : text_of(variable_text, L"PATH", 0);
+    if (path == NULL) {
         free(wide);
         return NULL;
     }
 
-    wchar_t *path = malloc((size_t)size * sizeof(wchar_t));
-    GetEnvironmentVariableW(L"PATH", path, size);
     wchar_t *found;
     if (strchr(name, '.') != NULL) {
         found = find_on_path(path, wide, NAME_AS_GIVEN | NAME_WITH_EXTENSION);

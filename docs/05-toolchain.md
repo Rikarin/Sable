@@ -485,7 +485,9 @@ check` runs the lints, so a lint alone fails `check`, not `build`; the
 manifest's `lints:` makes a lint an error everywhere it runs (§5.2.2). A build that
 reuses what it compiled says that unit's warnings again — kept beside its
 object, and with the build's record — so a second build is denied as the
-first was.
+first was. What a package from a registry or from git warns of in its own code
+is neither shown nor counted, by `build`, `check` and `test` alike: who uses it
+cannot change it. A path dependency's warnings are, as a member's.
 
 `sable test` of a package builds its executables first, as `sable build`
 does and incrementally (`target/dev/`, or `target/release/` with

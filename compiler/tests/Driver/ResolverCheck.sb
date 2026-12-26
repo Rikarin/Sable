@@ -78,21 +78,6 @@ final class MemoryRegistry: PackageSource {
 
     fn display(_ pkg: String) -> String => pkg
 
-    /// Whether a version is a pre-release or a requirement mentions one.
-    var hasPrereleases: Bool {
-        get {
-            for (_, list) in packages {
-                for v in list {
-                    if v.version.isPreRelease || v.dependencies.contains(where: { $0.requirement.mentionsPreRelease }) {
-                        return true
-                    }
-                }
-            }
-
-            return false
-        }
-    }
-
     var description: String {
         get {
             let text = TextBuilder()
@@ -270,8 +255,9 @@ struct ResolverCheck {
         return keys.map({ "\($0) \(solution[$0]!)" }).joined(separator: ", ")
     }
 
-    /// What is wrong with a solution, if anything.
-    static fn violation(_ registry: MemoryRegistry, _ solution: Dictionary<String, Version>) -> String? {
+    /// What is wrong with a solution, if anything; 'asked' is
+    /// 'askedForPrereleases'.
+    static fn violation(_ registry: MemoryRegistry, _ solution: Dictionary<String, Version>, _ asked: Set<String>) -> String? {
         if solution["root"] != ResolverCheck.rootVersion {
             return "the root is not chosen at its version"
         }
@@ -291,8 +277,7 @@ struct ResolverCheck {
                 }
             }
 
-            // A pre-release is chosen only where a requirement names one, or the lock holds it.
-            if version.isPreRelease && registry.locked[pkg] != version && !ResolverCheck.asksForPrereleases(registry, pkg) {
+            if !ResolverCheck.mayBeChosen(registry, pkg, version, asked) {
                 return "the pre-release \(pkg) \(version) is chosen, and nothing asks for pre-releases of it"
             }
         }
@@ -316,27 +301,45 @@ struct ResolverCheck {
         return none
     }
 
-    static fn asksForPrereleases(_ registry: MemoryRegistry, _ pkg: String) -> Bool {
-        for (_, list) in registry.packages {
-            for v in list {
-                if v.dependencies.contains(where: { $0.pkg == pkg && $0.requirement.mentionsPreRelease }) {
-                    return true
+    /// A pre-release is chosen only where a requirement names one of the
+    /// package, or the lock holds it.
+    static fn mayBeChosen(_ registry: MemoryRegistry, _ pkg: String, _ version: Version, _ asked: Set<String>) -> Bool =>
+        !version.isPreRelease || registry.locked[pkg] == version || asked.contains(pkg)
+
+    /// The packages of which a pre-release is named by a requirement of some
+    /// version that may be chosen of a package the root can come to need.
+    static fn askedForPrereleases(_ registry: MemoryRegistry) -> Set<String> {
+        var asked = Set<String>()
+        var reached = Set(["root"])
+        var pending = ["root"]
+        while !pending.isEmpty {
+            let pkg = pending.removeLast()
+            for version in registry.available(pkg) {
+                for (dependency, requirement) in registry.dependenciesOf(pkg, version) {
+                    if requirement.mentionsPreRelease {
+                        asked.insert(dependency)
+                    }
+
+                    if reached.insert(dependency) {
+                        pending.append(dependency)
+                    }
                 }
             }
         }
 
-        return false
+        return asked
     }
 
     /// Every assignment of a version, or none, to each package: one that
-    /// satisfies every requirement, if there is one.
-    static fn bruteForce(_ registry: MemoryRegistry) -> Dictionary<String, Version>? {
+    /// satisfies every requirement, if there is one, of the versions that may
+    /// be chosen.
+    static fn bruteForce(_ registry: MemoryRegistry, _ asked: Set<String>) -> Dictionary<String, Version>? {
         let others = registry.names.filter({ $0 != "root" })
         var choice = ["root": ResolverCheck.rootVersion]
-        return ResolverCheck.search(registry, others, 0, &choice) ? choice : none
+        return ResolverCheck.search(registry, others, 0, asked, &choice) ? choice : none
     }
 
-    static fn search(_ registry: MemoryRegistry, _ others: String[], _ index: Int, _ choice: inout Dictionary<String, Version>) -> Bool {
+    static fn search(_ registry: MemoryRegistry, _ others: String[], _ index: Int, _ asked: Set<String>, _ choice: inout Dictionary<String, Version>) -> Bool {
         if index == others.count {
             for (pkg, version) in choice {
                 for (dependency, requirement) in registry.dependenciesOf(pkg, version) {
@@ -350,13 +353,13 @@ struct ResolverCheck {
         }
 
         let pkg = others[index]
-        if ResolverCheck.search(registry, others, index + 1, &choice) {
+        if ResolverCheck.search(registry, others, index + 1, asked, &choice) {
             return true
         }
 
-        for version in registry.available(pkg) {
+        for version in registry.available(pkg) where ResolverCheck.mayBeChosen(registry, pkg, version, asked) {
             choice[pkg] = version
-            if ResolverCheck.search(registry, others, index + 1, &choice) {
+            if ResolverCheck.search(registry, others, index + 1, asked, &choice) {
                 return true
             }
         }
@@ -367,9 +370,9 @@ struct ResolverCheck {
 
     /// What is wrong with how the resolver met the registry: none when it
     /// chose a solution that holds, or failed where trying everything finds
-    /// none (or a pre-release makes that too hard to tell); and whether it
-    /// solved it.
+    /// none; and whether it solved it.
     static fn check(_ registry: MemoryRegistry) -> (problem: String?, solved: Bool) {
+        let asked = ResolverCheck.askedForPrereleases(registry)
         var solution: Dictionary<String, Version>
         do {
             solution = try Resolver.resolve(registry, "root", ResolverCheck.rootVersion, registry.locked)
@@ -382,14 +385,14 @@ struct ResolverCheck {
                 return (problem: "an empty explanation\nthe registry:\n\(registry.description)", solved: false)
             }
 
-            if !registry.hasPrereleases, let exists = ResolverCheck.bruteForce(registry) {
+            if let exists = ResolverCheck.bruteForce(registry, asked) {
                 return (problem: "the resolver found no solution, but \(ResolverCheck.describe(exists)) is one\n\(error.message)\nthe registry:\n\(registry.description)", solved: false)
             }
 
             return (problem: none, solved: false)
         }
 
-        if let violation = ResolverCheck.violation(registry, solution) {
+        if let violation = ResolverCheck.violation(registry, solution, asked) {
             return (problem: "\(violation); chose \(ResolverCheck.describe(solution))\nthe registry:\n\(registry.description)", solved: true)
         }
 
@@ -405,6 +408,8 @@ struct RegistryGenerator {
     ]
 
     static let numbers: String[] = ["0", "1", "2", "3", "10", "00", "01", "x", "*", "X", "", "a", "-1", "9223372036854775807", "99999999999999999999"]
+
+    static let meeting: String[] = ["1.0.0-alpha", "1.0.0-beta.2", "=2.0.0-rc.1", ">=0.1, <2", ">=0.1", ">=1.0.0-0", "<=1", "2"]
 
     static let operators: String[] = ["", "^", "~", "=", ">=", ">", "<", "<=", "==", "=>", "~>", " "]
 
@@ -457,7 +462,7 @@ struct RegistryGenerator {
     static fn registry(_ random: inout SeededRandomNumberGenerator) -> MemoryRegistry {
         let registry = MemoryRegistry()
 
-        // Half the registries without pre-releases, whose failures can be checked by trying everything.
+        // Half the registries without pre-releases, most of what there is.
         let prereleases = RegistryGenerator.below(2, &random) == 0
         var names: String[] = []
         for i in 0..<Int.random(in: 1..<6, using: &random) {
@@ -503,8 +508,13 @@ struct RegistryGenerator {
                 continue
             }
 
+            // One in three of those that ask for a pre-release there may be,
+            // or admit it where another asks: at random they seldom meet.
+            let isPlain = prereleases && RegistryGenerator.below(3, &random) == 0
+            let text = isPlain ? RegistryGenerator.meeting[RegistryGenerator.below(RegistryGenerator.meeting.count, &random)] : RegistryGenerator.requirement(&random, prereleases: prereleases)
+
             // What does not parse is the manifest's error, before any resolving; drop it.
-            if let requirement = try? VersionRequirement.parse(RegistryGenerator.requirement(&random, prereleases: prereleases)) {
+            if let requirement = try? VersionRequirement.parse(text) {
                 dependencies.append((pkg: target, requirement: requirement))
             }
         }

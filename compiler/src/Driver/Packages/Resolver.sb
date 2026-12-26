@@ -290,7 +290,17 @@ final class Resolver {
 
     /// A package's versions, asked of the source once.
     var versionCache: Dictionary<String, Version[]> = [:]
+
+    /// The packages, without a feature, whose pre-releases may be chosen: a
+    /// version looked at has a requirement that names one.
     var prereleasesAllowed = Set<String>()
+
+    /// Those of which it was learned that no version is left, where a
+    /// pre-release was, had it been allowed.
+    var withheld = Set<String>()
+
+    /// Whether one of them was allowed since: what was learned is not so.
+    var isOutdated = false
     let solution = PartialSolution()
 
     init(_ source: any PackageSource, _ root: String, _ rootVersion: Version, _ preferred: Dictionary<String, Version>) {
@@ -304,20 +314,83 @@ final class Resolver {
     /// 'preferred' (the lock file's) is chosen when it still fits. Or why no
     /// choice satisfies every requirement.
     static fn resolve(_ source: any PackageSource, _ root: String, _ rootVersion: Version, _ preferred: Dictionary<String, Version> = [:]) throws(PackageError) -> Dictionary<String, Version> {
-        let resolver = Resolver(source, root, rootVersion, preferred)
-        return try resolver.solve()
+        var allowed = Set<String>()
+        var isWhole = false
+        while true {
+            let resolver = Resolver(source, root, rootVersion, preferred)
+            resolver.prereleasesAllowed = allowed
+            do {
+                if let solution = try resolver.solve() {
+                    return solution
+                }
+
+                allowed = resolver.prereleasesAllowed
+            } catch {
+                // It may have failed before it came to the version that asks
+                // for a pre-release: which come first is no reason to fail
+                // (#3100). Every version there is is looked at only here.
+                if isWhole || !error.isResolution || resolver.withheld.isEmpty {
+                    throw error
+                }
+
+                isWhole = true
+                let asked = resolver.asked()
+                if resolver.withheld.isDisjoint(with: asked) {
+                    throw error
+                }
+
+                allowed = resolver.prereleasesAllowed.union(asked)
+            }
+        }
     }
 
-    fn solve() throws(PackageError) -> Dictionary<String, Version> {
+    /// The versions chosen; none where a pre-release was allowed after it
+    /// had been left out, to be begun again with it.
+    fn solve() throws(PackageError) -> Dictionary<String, Version>? {
         addIncompatibility(Incompatibility([Term(root, .exactly(rootVersion), false)], .Root))
         var next: String? = root
         while next != none {
             try propagate(next!)
             next = try choose()
+            if isOutdated {
+                return none
+            }
         }
 
         return solution.decisions
     }
+
+    /// The packages that some version of a package within the root's reach
+    /// asks for a pre-release of. What the source cannot say of one is left
+    /// out: there is a failure to report already.
+    fn asked() -> Set<String> {
+        var found = Set<String>()
+        var seen = Set([root])
+        var pending = [root]
+        while !pending.isEmpty {
+            let pkg = pending.removeLast()
+            for version in pkg == root ? [rootVersion] : (try? versionsOf(pkg)) ?? [] {
+                for dependency in (try? dependenciesOf(pkg, version)) ?? [] {
+                    let name = Resolver.named(dependency.pkg)
+                    // A feature's own package at its version is no one's asking.
+                    let isOwn = dependency.pkg != pkg && name == Resolver.named(pkg)
+                    if dependency.requirement.mentionsPreRelease && !isOwn {
+                        found.insert(name)
+                    }
+
+                    if seen.insert(dependency.pkg) {
+                        pending.append(dependency.pkg)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The package a name is of: that of 'x[feature]', which has the
+    /// versions of 'x', is 'x'.
+    static fn named(_ pkg: String) -> String => GraphSource.split(pkg).name
 
     fn versionsOf(_ pkg: String) throws(PackageError) -> Version[] {
         if let known = versionCache[pkg] {
@@ -497,12 +570,16 @@ final class Resolver {
         let set = best!.set
         let candidates = try self.candidates(pkg, set)
         if candidates.isEmpty {
+            if try versionsOf(pkg).contains(where: { set.contains($0) }) {
+                withheld.insert(Resolver.named(pkg))
+            }
+
             addIncompatibility(Incompatibility([Term(pkg, set, true)], try source.exists(pkg) ? .NoVersions : IncompatibilityKind.UnknownPackage))
             return pkg
         }
 
         var version = candidates[0]
-        if let wanted = preferred[pkg], candidates.contains(where: { $0 == wanted }) {
+        if let wanted = preferred[Resolver.named(pkg)], candidates.contains(where: { $0 == wanted }) {
             version = wanted
         }
 
@@ -533,11 +610,12 @@ final class Resolver {
     }
 
     fn prereleaseAllowed(_ pkg: String, _ version: Version) -> Bool {
-        if prereleasesAllowed.contains(pkg) {
+        let name = Resolver.named(pkg)
+        if prereleasesAllowed.contains(name) {
             return true
         }
 
-        if let wanted = preferred[pkg] {
+        if let wanted = preferred[name] {
             return wanted == version
         }
 
@@ -639,7 +717,10 @@ final class Resolver {
         var result: Incompatibility[] = []
         for dependency in try dependenciesOf(pkg, version) {
             if dependency.requirement.mentionsPreRelease {
-                prereleasesAllowed.insert(dependency.pkg)
+                let name = Resolver.named(dependency.pkg)
+                if prereleasesAllowed.insert(name) && withheld.contains(name) {
+                    isOutdated = true
+                }
             }
 
             var low = index
@@ -674,7 +755,7 @@ final class Resolver {
     /// 1.1.0-0 is '>=1.1.0' where nobody asked for a pre-release.
     fn display(_ term: Term) -> String {
         let text = "\(term.set)"
-        if prereleasesAllowed.contains(term.pkg) {
+        if prereleasesAllowed.contains(Resolver.named(term.pkg)) {
             return text
         }
 

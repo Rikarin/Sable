@@ -1,0 +1,322 @@
+module Compiler.SIL
+
+// What code reaches, for the order of the globals and of their ends: the
+// globals it and all that it calls read, worked out once for every global
+// whose initial value, or whose end, comes to it (#2132). Walked again for
+// each, 4,000 globals that call into a chain of 400 functions were 800,000
+// visits.
+//
+// A walk is Tarjan's, of strongly connected parts: functions that call one
+// another reach the same, and a part is whole only after those it leads to.
+
+import Compiler.Symbols
+import Sable.Collections
+
+/// How far code is followed.
+enum GlobalReach {
+    /// To what it surely runs: the functions it calls, and the closures.
+    Surely
+
+    /// To what a call that may go elsewhere may run too.
+    Maybe
+
+    /// To the closures it makes too, and the functions it names, which what
+    /// they are handed to may call.
+    Held
+
+    var index: Int {
+        get {
+            match self {
+                case .Surely => return 0
+                case .Maybe  => return 1
+                case .Held   => return 2
+            }
+        }
+    }
+}
+
+/// What some code reaches: the globals, a bit for each at its number
+/// (ReachedCode.numbers), whether a function value that is not known is
+/// called, and whether a global with no place in the order is read.
+struct ReachedGlobals {
+    var bits: U64[] = []
+    var callsUnknown: Bool = false
+    var readsOthers: Bool = false
+
+    init() { }
+
+    mutating fn insert(_ number: Int) {
+        while bits.count <= number / 64 {
+            bits.append(0)
+        }
+
+        bits[number / 64] |= 1 << U64(number % 64)
+    }
+
+    fn contains(_ number: Int) -> Bool => number / 64 < bits.count && ((bits[number / 64] >> U64(number % 64)) & 1) == 1
+
+    mutating fn add(_ other: ReachedGlobals) {
+        callsUnknown = callsUnknown || other.callsUnknown
+        readsOthers = readsOthers || other.readsOthers
+        if bits.isEmpty {
+            bits = other.bits
+            return
+        }
+
+        for (i, word) in other.bits.enumerated() where word != 0 {
+            while bits.count <= i {
+                bits.append(0)
+            }
+
+            bits[i] |= word
+        }
+    }
+}
+
+/// A function or a closure, as the walks come to it.
+final class ReachedCode {
+    let references: GlobalReferences
+
+    /// What it reaches, by how far it is followed; none until a walk is done
+    /// with it.
+    var reached: ReachedGlobals?[] = [none, none, none]
+
+    // Of the walk under way: what is found so far, the code it leads to and
+    // how much of that is followed, its number, zero before it is come to,
+    // and the lowest number a way from it leads back to.
+    var found: ReachedGlobals = ReachedGlobals()
+    var leads: ReachedCode[] = []
+    var at: Int = 0
+    var number: Int = 0
+    var lowest: Int = 0
+
+    init(_ references: GlobalReferences) {
+        self.references = references
+    }
+}
+
+/// The code reached so far, and the globals' numbers.
+final class ReachedCodes {
+    var functions: Dictionary<FunctionSymbol, ReachedCode> = [:]
+    var closures: Dictionary<BoundNode, ReachedCode> = [:]
+    var numbers: Dictionary<FieldSymbol, Int> = [:]
+    var globals: FieldSymbol[] = []
+
+    init() { }
+
+    /// Forgets what was reached: code followed declared a type that a call
+    /// looked at before may go to.
+    fn clear() {
+        functions = [:]
+        closures = [:]
+    }
+
+    fn number(of global: FieldSymbol) -> Int {
+        if let known = numbers[global] {
+            return known
+        }
+
+        numbers[global] = globals.count
+        globals.append(global)
+        return globals.count - 1
+    }
+
+    /// The globals reached, by number.
+    fn globals(of reached: ReachedGlobals) -> FieldSymbol[] {
+        var found: FieldSymbol[] = []
+        for (i, word) in reached.bits.enumerated() {
+            var left = word
+            while left != 0 {
+                found.append(globals[i * 64 + left.trailingZeroCount])
+                left &= left - 1
+            }
+        }
+
+        return found
+    }
+}
+
+extension SilGen {
+    fn reachedCode(_ function: FunctionSymbol) -> ReachedCode {
+        if let known = reachedCodes.functions[function] {
+            return known
+        }
+
+        let made = ReachedCode(referencesOf(function))
+        reachedCodes.functions[function] = made
+        return made
+    }
+
+    fn reachedCode(_ closure: BoundClosure) -> ReachedCode {
+        if let known = reachedCodes.closures[closure] {
+            return known
+        }
+
+        let made = ReachedCode(referencesOf(closure))
+        reachedCodes.closures[closure] = made
+        return made
+    }
+
+    /// What some code reaches, followed so far.
+    fn reached(by references: GlobalReferences, _ how: GlobalReach) -> ReachedGlobals {
+        // A code of its own, which nothing leads to.
+        return reached(by: ReachedCode(references), how)
+    }
+
+    private fn reached(by root: ReachedCode, _ how: GlobalReach) -> ReachedGlobals {
+        let level = how.index
+        if let known = root.reached[level] {
+            return known
+        }
+
+        var count = 0
+        var open: ReachedCode[] = []
+        var way: ReachedCode[] = []
+        let enter = { (code: ReachedCode) in
+            self.silModule.reachedForOrder += 1
+            count += 1
+            code.number = count
+            code.lowest = count
+            code.at = 0
+            code.leads = self.leads(code.references, how)
+            code.found = self.own(code.references)
+            open.append(code)
+            way.append(code)
+        }
+
+        enter(root)
+        while let code = way.last {
+            if code.at < code.leads.count {
+                let next = code.leads[code.at]
+                code.at += 1
+                if let known = next.reached[level] {
+                    code.found.add(known)
+                } else if next.number == 0 {
+                    enter(next)
+                } else if next.number < code.lowest {
+                    code.lowest = next.number
+                }
+
+                continue
+            }
+
+            way.removeLast()
+            if code.lowest == code.number {
+                close(code, &open, level)
+                if let caller = way.last {
+                    caller.found.add(code.reached[level]!)
+                }
+            } else if let caller = way.last {
+                // Of the caller's part.
+                caller.found.add(code.found)
+                if code.lowest < caller.lowest {
+                    caller.lowest = code.lowest
+                }
+            }
+        }
+
+        return root.reached[level]!
+    }
+
+    /// The part that a code is the first of, whole: all of it reaches the same,
+    /// which the first has been given.
+    private fn close(_ first: ReachedCode, _ open: inout ReachedCode[], _ level: Int) {
+        while let code = open.popLast() {
+            code.reached[level] = first.found
+            code.leads = []
+            code.number = 0
+            if code === first {
+                break
+            }
+
+            code.found = ReachedGlobals()
+        }
+
+        first.found = ReachedGlobals()
+    }
+
+    /// What code reads and calls itself.
+    private fn own(_ references: GlobalReferences) -> ReachedGlobals {
+        var found = ReachedGlobals()
+        found.callsUnknown = references.callsUnknown
+        found.readsOthers = references.readsOthers
+        for global in references.globals {
+            found.insert(reachedCodes.number(of: global))
+        }
+
+        return found
+    }
+
+    private fn leads(_ references: GlobalReferences, _ how: GlobalReach) -> ReachedCode[] {
+        var leads = references.functions.map { self.reachedCode($0) }.toArray()
+        for closure in references.called {
+            leads.append(reachedCode(closure))
+        }
+
+        if how == .Surely {
+            return leads
+        }
+
+        for function in references.maybe {
+            leads.append(reachedCode(function))
+        }
+
+        if how == .Maybe {
+            return leads
+        }
+
+        for closure in references.closures {
+            leads.append(reachedCode(closure))
+        }
+
+        for function in references.named {
+            leads.append(reachedCode(function))
+        }
+
+        return leads
+    }
+
+    /// The functions an initial value surely reads a global through, the
+    /// first way found, breadth first, so that each is named by the shortest.
+    fn way(from field: FieldSymbol, to global: FieldSymbol, _ ordering: GlobalOrdering) -> FunctionSymbol[] {
+        guard let initial = initialValue(of: field, ordering) else {
+            return []
+        }
+
+        // Each code found, the function it is the body of, if one, and which
+        // of them it was found by.
+        var found: (references: GlobalReferences, function: FunctionSymbol?, by: Int)[] = [(references: referencesOf([initial]), function: none, by: -1)]
+        var functions = Set<FunctionSymbol>()
+        var closures = Set<BoundNode>()
+        var at = 0
+        while at < found.count {
+            let references = found[at].references
+            for closure in references.called where closures.insert(closure) {
+                found.append((references: referencesOf(closure), function: none, by: at))
+            }
+
+            if references.globals.contains(where: { $0 === global }) {
+                var through: FunctionSymbol[] = []
+                var from = at
+                while from >= 0 {
+                    if let function = found[from].function {
+                        through.append(function)
+                    }
+
+                    from = found[from].by
+                }
+
+                through.reverse()
+                return through
+            }
+
+            for function in references.functions where functions.insert(function) {
+                found.append((references: referencesOf(function), function: function, by: at))
+            }
+
+            at += 1
+        }
+
+        return []
+    }
+}

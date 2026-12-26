@@ -32,9 +32,6 @@ struct ReadAtEnd {
     /// place in the order here: one set up on first use, or another unit's.
     var others: Bool = false
 
-    /// The functions they may run.
-    var functions: Set<FunctionSymbol> = Set()
-
     init() { }
 }
 
@@ -243,7 +240,7 @@ extension SilGen {
         while true {
             let types = orderedTypes.types.count
             var reads = EndReads()
-            reads.anything = readAtEnd(by: everyDeinit())
+            reads.anything = reachedAtEnd(by: everyDeinit())
             var known: Dictionary<TypeSymbol, (held: HeldDeinits, read: ReadAtEnd)> = [:]
             var asksUnknown = reads.anything.unknown
             for (i, field) in all.enumerated() {
@@ -251,7 +248,7 @@ extension SilGen {
                 var (held, read) = known[type] ?? (held: HeldDeinits(), read: ReadAtEnd())
                 if known[type] == none {
                     held = deinitsHeld(by: type)
-                    read = readAtEnd(by: held.anything ? held.functions.filter({ !reads.anything.functions.contains($0) }) : held.functions)
+                    read = reachedAtEnd(by: held.functions)
                     known[type] = (held: held, read: read)
                 }
 
@@ -264,7 +261,7 @@ extension SilGen {
 
             if asksUnknown {
                 let any = runnable()
-                reads.unknown = readAtEnd(by: any.functions, any.closures)
+                reads.unknown = reachedAtEnd(by: any.functions, any.closures)
             }
 
             if orderedTypes.types.count == types {
@@ -272,6 +269,7 @@ extension SilGen {
             }
 
             closuresForOrder = [:]
+            reachedCodes.clear()
             orderedTypes.runnable = none
         }
     }
@@ -296,7 +294,7 @@ extension SilGen {
             return true
         }
 
-        let read = readAtEnd(by: held.functions)
+        let read = reachedAtEnd(by: held.functions)
         return read.unknown || read.others || !read.globals.isEmpty
     }
 
@@ -450,41 +448,16 @@ extension SilGen {
 
     /// What the functions and the closures may read, through whatever they
     /// call: each closure made on the way is taken to be called.
-    fn readAtEnd(by run: FunctionSymbol[], _ closures: BoundClosure[] = []) -> ReadAtEnd {
+    fn reachedAtEnd(by run: FunctionSymbol[], _ closures: BoundClosure[] = []) -> ReadAtEnd {
+        var from = GlobalReferences()
+        from.functions = run
+        from.called = closures
+        let reached = reached(by: from, .Held)
         var read = ReadAtEnd()
-        var functions = run
-        var bodies = closures
-        var seenClosures = Set<BoundNode>()
-        while true {
-            var found = GlobalReferences()
-            if let function = functions.popLast() {
-                if !read.functions.insert(function) {
-                    continue
-                }
-
-                found = referencesOf(function)
-            } else if let closure = bodies.popLast() {
-                if !seenClosures.insert(closure) {
-                    continue
-                }
-
-                found = referencesOf(closure)
-            } else {
-                return read
-            }
-
-            read.unknown = read.unknown || found.callsUnknown
-            read.others = read.others || found.readsOthers
-            for global in found.globals {
-                read.globals.insert(global)
-            }
-
-            functions.append(contentsOf: found.functions)
-            functions.append(contentsOf: found.maybe)
-            functions.append(contentsOf: found.named)
-            bodies.append(contentsOf: found.called)
-            bodies.append(contentsOf: found.closures)
-        }
+        read.unknown = reached.callsUnknown
+        read.others = reached.readsOthers
+        read.globals = Set(reachedCodes.globals(of: reached))
+        return read
     }
 
     /// Notes the 'deinit' of a type declared in a function's body, which no
@@ -501,7 +474,7 @@ extension SilGen {
             return
         }
 
-        let read = readAtEnd(by: [function])
+        let read = reachedAtEnd(by: [function])
         if read.unknown || read.others || !read.globals.isEmpty {
             unsupported(function.declarations[0], "a 'deinit' that may read a global, of a type declared in a function, compiled separately")
         }

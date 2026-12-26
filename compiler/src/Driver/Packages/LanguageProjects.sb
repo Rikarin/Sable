@@ -21,16 +21,51 @@ struct LanguageProjects {
     /// The packages of every workspace with a manifest under 'root', or
     /// above it. A workspace that cannot be loaded or resolved is reported
     /// to 'log' and left out: its files are then compiled as loose ones.
-    static fn of(_ root: String, _ log: (String) -> Void) -> LanguageProject[] {
+    ///
+    /// Loading a workspace reads each of its members, so it is loaded once,
+    /// by 'load', and not again for each member's directory (#3086).
+    static fn of(_ root: String, _ log: (String) -> Void, load: (String) throws(PackageError) -> Workspace = { directory in try Workspace.load(directory) }) -> LanguageProject[] {
         var workspaces: Dictionary<String, Workspace> = [:]
-        for directory in LanguageProjects.manifestDirectories(root) {
+
+        // The directories a workspace read already has, and why one of them
+        // that has an error is left out.
+        var known = Set<String>()
+        var problems: Dictionary<String, PackageError> = [:]
+        for found in LanguageProjects.manifestDirectories(root) {
+            let directory = LspWorkspace.fullPath(found)
+            if known.contains(directory) {
+                if let problem = problems[directory] {
+                    problems[directory] = none
+                    log("\(directory): \(problem.message)")
+                }
+
+                continue
+            }
+
+            known.insert(directory)
             do {
-                let workspace = try Workspace.load(directory)
+                let workspace = try load(directory)
                 if workspaces[workspace.root] == none {
                     workspaces[workspace.root] = workspace
                 }
+
+                known.insert(LspWorkspace.fullPath(workspace.root))
+                for member in workspace.members {
+                    known.insert(LspWorkspace.fullPath(member.directory))
+                }
+
+                for member in workspace.broken {
+                    let place = LspWorkspace.fullPath(member.directory)
+                    known.insert(place)
+                    problems[place] = member.error.noting(Workspace.listedNote(workspace.root, member.directory))
+                }
             } catch {
                 log("\(directory): \(error.message)")
+
+                // Each member's error would be this one.
+                for member in LanguageProjects.listed(directory) {
+                    known.insert(LspWorkspace.fullPath(member))
+                }
             }
         }
 
@@ -50,6 +85,20 @@ struct LanguageProjects {
         }
 
         return projects
+    }
+
+    /// The directories a 'workspace.sb' that cannot be loaded lists as its
+    /// members, as far as that can be told; none for another directory.
+    static fn listed(_ directory: String) -> String[] {
+        if !ManifestFiles.has(directory, ManifestFiles.workspaceFile) {
+            return []
+        }
+
+        guard let spec = (try? ManifestFiles.loadWorkspace(directory)) ?? Workspace.writtenMembers(Path.join(directory, ManifestFiles.workspaceFile)) else {
+            return []
+        }
+
+        return Workspace.memberDirectories(directory, spec)
     }
 
     /// The generator programs of a package and of its dependencies and
@@ -314,33 +363,11 @@ struct LanguageProjects {
             found.append(enclosing)
         }
 
-        var pending = [root]
-        while !pending.isEmpty {
-            let directory = pending.removeLast()
-            if ManifestFiles.exists(directory) {
+        FolderWalk.through(root, skipping: { LanguageProjects.skipped(Path.fileName($0)) }, { directory, files in
+            if files.contains(ManifestFiles.packageFile) || files.contains(ManifestFiles.workspaceFile) {
                 found.append(directory)
             }
-
-            var children: String[] = []
-            do {
-                for name in try Directory.list(directory) {
-                    let path = Path.join(directory, name)
-                    if Directory.exists(path) {
-                        children.append(path)
-                    }
-                }
-            } catch {
-                continue
-            }
-
-            children.sort(by: { compareText($0, $1) < 0 })
-            children.reverse()
-            for child in children {
-                if !LanguageProjects.skipped(Path.fileName(child)) {
-                    pending.append(child)
-                }
-            }
-        }
+        })
 
         return found
     }

@@ -1,0 +1,98 @@
+module Main
+
+// What the language server reads under an editor's folder: the packages
+// (LanguageProjects.of) and the files (FolderWalk), and how much of the disk
+// it goes through for them. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+final class Visits {
+    var directories: String[] = []
+    var lines: String[] = []
+}
+
+/// A workspace of packages 'p0', 'p1' and so on, each of one file, in a new
+/// directory.
+fn workspaceOf(_ count: Int, in root: FilePath, manifest: (Int) -> String) throws {
+    try File.write(root.appending("workspace.sb"), "import Sable.Build\n\nlet workspace = Workspace { members: [\"m/*\"] }\n")
+    for i in 0..<count {
+        let directory = root.appending("m/p\(i)")
+        try Directory.create(directory.appending("src"), recursive: true)
+        try File.write(directory.appending("package.sb"), manifest(i))
+        try File.write(directory.appending("src/lib.sb"), "module P\(i)\n\npublic fn f\(i)() -> Int => \(i)\n")
+    }
+}
+
+fn plainManifest(_ i: Int) -> String => "import Sable.Build\n\nlet manifest = Package { name: \"p\(i)\", version: \"0.1.0\" }\n"
+
+/// A workspace is loaded once, whatever its members, and not again for each
+/// member's directory, which reads every member every time (#3086).
+@test
+fn aWorkspaceIsLoadedOnce() throws {
+    let temp = try Temp.directory()
+    try workspaceOf(6, in: temp.path, manifest: plainManifest)
+    let visits = Visits()
+    let projects = LanguageProjects.of(temp.path.string!, { visits.lines.append($0) }, load: { directory in
+        visits.directories.append(directory)
+        return try .load(directory)
+    })
+
+    expect(visits.directories.count == 1, visits.directories.joined(separator: ", "))
+    expect(projects.map({ $0.name }) == ["p0", "p1", "p2", "p3", "p4", "p5"])
+    expect(visits.lines == [])
+}
+
+/// A member with an error is said to have it once, and the others are read.
+@test
+fn aMemberWithAnErrorIsLoggedOnce() throws {
+    let temp = try Temp.directory()
+    try workspaceOf(4, in: temp.path, manifest: { $0 == 2 ? "import Sable.Build\n\nlet manifest = Package { name: \"p2\" version: 1 }\n" : plainManifest($0) })
+    let visits = Visits()
+    let projects = LanguageProjects.of(temp.path.string!, { visits.lines.append($0) }, load: { directory in
+        visits.directories.append(directory)
+        return try .load(directory)
+    })
+
+    expect(visits.directories.count == 1, visits.directories.joined(separator: ", "))
+    expect(projects.map({ $0.name }) == ["p0", "p1", "p3"])
+    expect(visits.lines.count == 1, visits.lines.joined(separator: "\n"))
+}
+
+/// A link to a directory: on Windows a junction, which anyone may make.
+fn directoryLink(_ link: FilePath, _ target: FilePath) async throws -> Bool {
+    #if os(windows)
+    return (try await Command("cmd").arguments(["/c", "mklink", "/J", "\(link)".replacing("/", with: "\\"), "\(target)".replacing("/", with: "\\")]).output()).status.success
+    #else
+    return (try? File.createSymlink(at: link, to: target)) != none
+    #endif
+}
+
+/// Two links in a package to a folder above it are a way back to each other
+/// in every order (#3087): each directory is gone through once.
+@test
+fn aLinkToAFolderAboveIsNotFollowed() async throws {
+    let temp = try Temp.directory()
+    try workspaceOf(1, in: temp.path, manifest: plainManifest)
+    let package = temp.path.appending("m/p0")
+    for name in ["one", "two"] {
+        try skip(if: !(try await directoryLink(package.appending(name), temp.path.appending("m"))), "links to a directory may not be made here")
+    }
+
+    // A link to what is elsewhere is followed, once, and by its first name.
+    let elsewhere = try Temp.directory()
+    try File.write(elsewhere.path.appending("far.sb"), "module Far\n")
+    try skip(if: !(try await directoryLink(package.appending("src/far"), elsewhere.path)), "links to a directory may not be made here")
+    try skip(if: !(try await directoryLink(package.appending("src/further"), elsewhere.path)), "links to a directory may not be made here")
+
+    let root = temp.path.string!
+    let visits = Visits()
+    FolderWalk.through(root, skipping: { _ in visits.directories.count > 20 }, { directory, _ in visits.directories.append(LanguageServer.relativeTo(root, directory).replacing("\\", with: "/")) })
+    expect(visits.directories.dropFirst(1).map({ $0 }) == ["m", "m/p0", "m/p0/src", "m/p0/src/far"], visits.directories.joined(separator: ", "))
+    expect(Set(LanguageProjects.manifestDirectories(root)).count == 2)
+    expect(LspWorkspace.sourceFilesUnder(root).filter({ $0.hasSuffix("far.sb") }).count == 1)
+}

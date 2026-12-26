@@ -2206,7 +2206,8 @@ Sable.Caching       MemoryCache (capacity, LRU or W-TinyLFU, expirations,
                     getOrCreate made once, statistics, metrics),
                     DistributedCache, MemoryDistributedCache, HybridCache
                     (two levels, CBOR, tags)
-Sable.Validation    Validator and Rules over key paths, FieldRules' built-in
+Sable.Validation    Validator and Rules over key paths, compiled to
+                    CompiledRules that tasks share, FieldRules' built-in
                     and custom rules, rule sets, MessageCatalog,
                     @derive(Validatable), ValidationResult, ProblemDetails
                     (RFC 9457), validatedOptions
@@ -5384,9 +5385,16 @@ DataAnnotations' attributes as `@derive(Validatable)` (§6.5), which makes the
 same rules.
 
 - **A validator says its rules**, `fn rules(_ r: inout Rules<T>)`, and
-  `Rules<T>` runs them. `validate` on a validator makes them anew; kept in a
-  `Rules` they are made once. A nested validator's are made as the first
+  `Rules(validator).compiled()` makes them ready to be run: a
+  `CompiledRules<T>`, which nothing changes and any task may use, so that a
+  server makes them once, in a global. That asks something of what is written:
+  a rule's closures are `@Sendable`, and a value a field is compared with and a
+  validator given to `use` are Sendable. `validate` on a validator, a `Rules` or
+  a `Validatable` makes them anew. A nested validator's are made as the first
   value is checked by them, so a tree's may use itself.
+- **Rules of a part.** `each(\.lines)` is of each element of a field,
+  `computedEach("name") { … }` of what a closure reads, and `each()` of a value
+  that is a sequence itself, at `[0]`, `[1]`: a request's body that is an array.
 - **Optional fields.** `r.field(\.nick)` of a `String?` gives rules of a
   `String`: where the field is none, only the rules that ask whether it is
   (`notNull`, `null`, `notEmpty`, `empty`, `equal`, `notEqual`) are run.
@@ -5394,18 +5402,40 @@ same rules.
   closure. `validate` waits; `check` does not, and throws `AsyncRuleError`
   where a rule that applies would have to. Rules that cannot wait are run
   without suspending either way.
+- **Throwing.** The closures that wait may throw, and `validate` throws what
+  they do, as it is, with no result: a database that did not answer has said
+  neither that a value is right nor that it is wrong. `validated` and
+  `validatedOptions` throw that or a `ValidationError`, so neither says a type.
+  A web request that was being bound is then answered 500, and not 400.
+- **What is asked for.** `ValidationOptions.only` names paths, an element's
+  (`lines[1]`) among them, and `ruleSets` sets of rules. The condition of a
+  group none of whose rules is asked for is not asked either, so that `check`
+  does not refuse to run for one that waits.
+- **Cascades are of the rules they are said among.** What an included validator
+  or the body of `ruleSet`, `when` or `dependentRules` sets holds for its own
+  rules, and `cascade` and `ruleCascade` are then what they were; one that sets
+  none has that of the rules around it.
 - **As FluentValidation has it**: `when` after several checks is of all of
-  them (`for: .LastOnly` of one); rule sets are run only where asked for, and
-  a nested validator is asked for the same ones; a warning is a failure
-  (`isValid`), and `hasErrors` says whether there is worse; placeholders have
-  its names. A string's length is its scalars, not UTF-16 units.
+  them (`for: .LastOnly` of one), and of the `dependentRules` before it, which
+  are run where no check of the field fails: one skipped has not failed. A
+  second `dependentRules` adds to the first. Rule sets are run only where
+  asked for, and a nested validator is asked for the same ones; a warning is a
+  failure (`isValid`), and `hasErrors` says whether there is worse; placeholders
+  have its names. A string's length is its scalars, not UTF-16 units.
 - **The parsers are the library's**: `url` is `Url`, `uuid` `UUID`, `decimal`
   and `precisionScale` `Decimal`, `matches` `Regex`, an address literal in an
   email address `IpAddress` and its domain `Idna`. There is no mail module to
   ask about email addresses (#227), so `EmailSyntax` has the HTML standard's
   grammar (the default), RFC 5321's with RFC 6531, and FluentValidation's.
 - **Messages.** A `MessageCatalog` is asked first, by code and locale; the
-  English ones are last. No translations come with the library.
+  English ones are last. No translations come with the library. What a `custom`
+  rule reports (`RuleContext.fail`) is looked up by its code too, and is what
+  the closure said where the catalog has none; a code or a severity given to
+  `fail` wins over what `code` and `severity` said of the rule.
+- **Two paths.** A failure's `path` is of the program's names, and its
+  `serializedPath` of the keys `@serialize` gives them, as the key paths say
+  (`KeyPath.serializedPath`): `lines[2].postal_code`. `problemDetails()` uses
+  the second, which is what whoever sent the value wrote.
 - **What a failure says of values.** A comparison with another field names it
   (`'Repeated' must be equal to 'Password'.`), and never says what it holds,
   where FluentValidation's `{ComparisonValue}` is its value. The field's own
@@ -5413,10 +5443,9 @@ same rules.
   `sensitive()` (`@sensitive` of a `Validatable`), or has a field that is.
   `ValidationError.description()`, which goes to a log, names twenty failures
   and says how many more there are.
-- **What is not here**: binding to a web framework's requests (there is
-  none; `problemDetails()` is what one answers with) and registration in a
-  container (#81), which holds an `any Validator<T>` and asks
-  `Rules(erased:)`.
+- **Elsewhere**: a request's body is validated as Sable.Web binds it, and what
+  is wrong is answered with `problemDetails()`; a container holds an
+  `any Validator<T>`, whose rules are `Rules(erased:)`.
 
 ### Localization
 
@@ -5993,9 +6022,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `FromRequest` before calling it, which is decided as the program is
   compiled, as axum's extractors are, and its result is a `WebResult`. A
   binding that fails is a 400 (415 for a body of another type) of
-  `ProblemDetails`, one of rules broken a 400, a body past its limit a 413:
+  `ProblemDetails`, one of rules broken a 400 that names the fields by the
+  JSON's keys, a body past its limit a 413:
   the endpoint answers them, so that every middleware sees a response, logs
-  its status and answers no 500 for it; a handler that throws, a 500 that
+  its status and answers no 500 for it; a handler that throws, or a rule that
+  could not ask what it had to, a 500 that
   says nothing of why:
   the error is logged at `Error` under "Sable.Web" and is the request's
   span's "exception", its type `error.type`; what a WebSocket's handler or an

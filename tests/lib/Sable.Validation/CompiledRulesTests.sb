@@ -1,0 +1,104 @@
+module ValidationTests
+
+import Sable.Testing
+import Sable.Validation
+
+struct Twig: Sendable {
+    var name: String
+    var children: Twig[]
+}
+
+struct TwigValidator: Validator<Twig> {
+    fn rules(_ r: inout Rules<Twig>) {
+        r.field(\.name).matches("^[a-z]+$")
+        r.each(\.children).use(TwigValidator())
+        r.when({ twig in
+            await Task.yield()
+            return twig.children.isEmpty
+        }) { $0.field(\.name).maxLength(3) }
+    }
+}
+
+/// Rules made once, which every task asks.
+private let twigRules: CompiledRules<Twig> = Rules(TwigValidator()).compiled()
+
+@test
+async fn manyTasksAskTheSameRules() {
+    let tree = Twig(name: "a", children: [Twig(name: "b", children: [Twig(name: "C", children: []), Twig(name: "long", children: [])])])
+    let found = await withTaskGroup(of: String[].self) { group in
+        for _ in 0..<32 {
+            group.spawn { (try! await twigRules.validate(tree)).failures.map { "\($0.path) \($0.code)" } }
+        }
+
+        var all: String[][] = []
+        while let one = await group.next() {
+            all.append(one)
+        }
+
+        return all
+    }
+
+    assertEqual(found.count, 32)
+    for each in found {
+        assertEqual(each, ["children[0].children[0].name Matches", "children[0].children[1].name MaximumLength"])
+    }
+}
+
+@test
+fn compiledRulesAreAsTheRulesStood() {
+    var rules = Rules<Int>()
+    let model = rules.model().greaterThan(1)
+    let compiled = rules.compiled()
+    expect(!compiled.mayWait)
+    model.greaterThan(2).message("More.")
+    rules.must({ (n) in false })
+    assertEqual((try! compiled.check(0)).failures.count, 1)
+    assertEqual((try! rules.check(0)).failures.count, 3)
+}
+
+// ---- Rules that throw ------------------------------------------------------
+
+@derive(Equatable)
+struct Offline: Error {
+    let host: String
+}
+
+async fn asks(_ host: String) throws -> Bool {
+    await Task.yield()
+    throw Offline(host: host)
+}
+
+let throwing: (String, Of<TestCustomer>)[] = [
+    ("must", Of({ $0.field(\.email).must { e in !(try await asks("must")) } })),
+    ("custom", Of({ $0.field(\.email).custom { e, context in
+        if try await asks("custom") {
+            context.fail("taken")
+        }
+    } })),
+    ("when", Of({ $0.field(\.email).empty().when { c in try await asks("when") } })),
+    ("unless", Of({ $0.field(\.email).empty().unless { c in try await asks("unless") } })),
+    ("group", Of({ $0.when({ c in try await asks("group") }) { $0.field(\.email).empty() } })),
+    ("unless group", Of({ $0.unless({ c in try await asks("unless group") }) { $0.field(\.email).empty() } })),
+    ("model", Of({ $0.must { c in try await asks("model") } })),
+    ("dependent", Of({ $0.field(\.age).greaterThan(1).dependentRules { $0.field(\.email).must { e in try await asks("dependent") } } })),
+    ("nested", Of({ $0.each(\.orders).use(orderRules { $0.each(\.lines).must { l in try await asks("nested") } }) })),
+]
+
+@test
+async fn whatARuleThrowsReachesWhoeverAsks() {
+    for (host, validator) in throwing {
+        var rules = Rules<TestCustomer>()
+        rules.field(\.age).lessThan(1)
+        rules.include(validator)
+        await expectThrows(Offline(host: host)) { _ = try await rules.validate(ada()) }
+        await expectThrows(Offline(host: host)) { _ = try await rules.compiled().validated(ada()) }
+        await expectThrows(Offline(host: host)) { _ = try await validatedOptions(ada(), named: "x", by: validator) }
+    }
+}
+
+@test
+async fn aRuleThatThrowsAndIsNotAskedThrowsNothing() {
+    var rules = Rules<TestCustomer>()
+    rules.ruleSet("Remote") { $0.field(\.email).must { e in try await asks("x") } }
+    expect((try! await rules.validate(ada())).isValid)
+}

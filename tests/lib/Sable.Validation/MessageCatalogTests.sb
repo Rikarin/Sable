@@ -22,11 +22,11 @@ struct Bare: MessageCatalog {
     fn template(for code: String, in locale: Locale) -> String? => locale == .invariant ? "[\(code)]" : none
 }
 
-async fn inSlovak(_ catalog: any MessageCatalog, _ tag: String?, _ add: @escaping (inout Rules<TestCustomer>) -> ()) -> String {
+async fn inSlovak(_ catalog: any MessageCatalog, _ tag: String?, _ add: @escaping @Sendable (inout Rules<TestCustomer>) -> ()) -> String {
     var customer = ada()
     customer.country = ""
     let locale = if let tag = tag { Locale.of(tag) } else { none }
-    return (await Of(add).validate(customer, ValidationOptions(messages: catalog, locale: locale))).toString()
+    return (try! await Of(add).validate(customer, ValidationOptions(messages: catalog, locale: locale))).toString()
 }
 
 @test
@@ -42,4 +42,38 @@ async fn aMessageIsLookedUpByCodeThenByRule() {
 @test
 async fn theLocaleIsTheInvariantOneUnlessGiven() {
     assertEqual(await inSlovak(Bare(), none) { $0.field(\.country).notEmpty() }, "[NotEmpty]")
+}
+
+@test
+fn aCustomRulesMessageIsLookedUpByItsCode() {
+    let locale = Locale.of("sk-SK")!
+    var rules = Rules<TestOrder>()
+    rules.each(\.lines).custom { (line, context) in
+        assertEqual(context.index, 1)
+        assertEqual(context.locale.language, "sk")
+        context.fail("line {CollectionIndex} is taken", code: "MyCode")
+        context.fail("line {CollectionIndex} is odd", code: "Odd")
+    }.filter { $0 == "x" }
+
+    let order = TestOrder(total: 0, lines: ["", "x"])
+    let failures = (try! rules.check(order, ValidationOptions(messages: Translations(), locale: locale))).failures
+    assertEqual(failures.map(\.message), ["Podľa kódu.", "line 1 is odd"])
+    assertEqual(failures.map(\.code), ["MyCode", "Odd"])
+}
+
+@test
+fn whatACustomRuleIsGivenWinsOverWhatWasSaidOfTheRule() {
+    var rules = Rules<Int>()
+    rules.model().custom { (n, context) in
+        assertEqual(context.index, none)
+        assertEqual(context.locale, Locale.invariant)
+        context.fail("a", code: "Own", severity: .Info)
+        context.fail("b")
+    }.code("Rule").severity(.Warning)
+
+    rules.model().custom { (n, context) in context.fail("c") }
+
+    let failures = (try! rules.check(1)).failures
+    assertEqual(failures.map(\.code), ["Own", "Rule", "Custom"])
+    assertEqual(failures.map(\.severity), [.Info, .Warning, .Error])
 }

@@ -1,0 +1,100 @@
+module ValidationTests
+
+import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Testing
+import Sable.Validation
+
+// Failures by the keys the JSON has, beside those by the program's names.
+
+@serialize(renameAll: .SnakeCase)
+@derive(Serializable, Validatable)
+struct SentAddress {
+    @notEmpty
+    var postalCode: String
+
+    @notEmpty
+    @serialize(rename: "town")
+    var cityName: String { didSet { _ = oldValue } }
+}
+
+@derive(Serializable, Validatable)
+struct SentExtra {
+    @serialize(rename: "gift-wrap")
+    @maxLength(3)
+    var giftWrap: String
+}
+
+@serialize(renameAll: .SnakeCase)
+@derive(Serializable, Validatable)
+struct SentOrder {
+    @validated
+    var homeAddress: SentAddress
+
+    @validated
+    var lines: SentAddress[]
+
+    @validated
+    var byName: [String: SentAddress]
+
+    @serialize(flatten)
+    @validated
+    var extra: SentExtra
+
+    @notEmpty
+    var note: String
+
+    var isPaid: Bool => note == "paid"
+
+    static fn moreRules(_ r: inout Rules<SentOrder>) {
+        r.field(\.homeAddress.postalCode).minLength(4)
+        r.field(\.extra.giftWrap).notEqual("long")
+        r.field(\.isPaid).equal(true)
+        r.each(\.lines).custom { (line, context) in context.fail("odd", under: "part") }
+        r.field(\.note).reported(at: "remark").minLength(2)
+        r.must { (order) in false }
+    }
+}
+
+let sentOrder = #"{"home_address":{"postal_code":"","town":"x"},"lines":[{"postal_code":"1","town":""}],"by_name":{"a.b":{"postal_code":"","town":"x"}},"gift-wrap":"long","note":""}"#
+
+let serializedPaths = [
+    "home_address.postal_code", "lines[0].town", "by_name[a.b].postal_code", "gift-wrap", "note",
+    "home_address.postal_code", "gift-wrap", "isPaid", "lines[0].part", "remark", "",
+]
+
+@test
+async fn aFailureIsNamedByTheKeyThatWasSent() {
+    let order = try! Json.decode(SentOrder.self, from: sentOrder)
+    let result = try! await order.validate()
+    assertEqual(result.failures.map(\.serializedPath), serializedPaths)
+    assertEqual(result.failures.map(\.path), [
+        "homeAddress.postalCode", "lines[0].cityName", "byName[a.b].postalCode", "extra.giftWrap", "note",
+        "homeAddress.postalCode", "extra.giftWrap", "isPaid", "lines[0].part", "remark", "",
+    ])
+    assertEqual(result.failures(at: "homeAddress.postalCode").count, 2)
+    let errors = result.problemDetails().errors
+    assertEqual(errors["home_address.postal_code"]!, ["'Postal Code' must not be empty.", "'Home Address Postal Code' must be at least 4 long. It is 0 long."])
+    expect(errors["homeAddress.postalCode"] == none && errors["lines[0].town"] != none)
+}
+
+@test
+async fn theKeysAreKeptUnderAnArrayAndAName() {
+    let address = SentAddress(postalCode: "", cityName: "x")
+    let listed = try! await [address].validate()
+    assertEqual(listed.failures.map(\.serializedPath), ["[0].postal_code"])
+    let error = require(await expectThrows(ValidationError.self) { _ = try await validatedOptions(address, named: "home") })
+    assertEqual(error.result.failures.map(\.path), ["home.postalCode"])
+    assertEqual(error.result.failures.map(\.serializedPath), ["home.postal_code"])
+}
+
+@test
+fn aFailureHasOnePathUntilItIsGivenAnother() {
+    var failure = ValidationFailure(path: "a", message: "m")
+    failure.path = "b"
+    assertEqual(failure.serializedPath, "b")
+    let same = failure
+    failure.serializedPath = "c"
+    expect(failure != same && failure.path == "b")
+    assertEqual(ValidationFailure(path: "a", message: "m", serializedPath: "x").serializedPath, "x")
+}

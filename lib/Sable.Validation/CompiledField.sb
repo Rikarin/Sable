@@ -1,0 +1,383 @@
+module Sable.Validation
+
+/// The rules of one field, or of each of its elements (`FieldRules`), ready
+/// to be run.
+@immutable
+final class CompiledField<T, V>: CompiledRule<T> {
+    let sets: String[]
+    let path: String
+
+    /// What its path is said to be, and is by the keys it is serialized under.
+    let reported: ValuePlace
+    let reader: FieldReader<T, V>
+    let checks: CompiledCheck<T, V>[]
+    let keeps: @Sendable (V) -> Bool
+    let cascade: CascadeMode
+    let name: String?
+
+    /// What fields are called, by their paths.
+    let names: [String: String]
+    let isSensitive: Bool
+    let dependents: CompiledDependents<T>[]
+
+    init(
+        _ path: String, reported: ValuePlace, _ reader: FieldReader<T, V>, _ checks: CompiledCheck<T, V>[], _ keeps: @escaping @Sendable (V) -> Bool, cascade: CascadeMode, sets: String[],
+        name: String?, names: [String: String], isSensitive: Bool, isOfWhole: Bool, dependents: CompiledDependents<T>[]
+    ) {
+        self.path = path
+        self.reported = reported
+        self.reader = reader
+        self.checks = checks
+        self.keeps = keeps
+        self.cascade = cascade
+        self.sets = sets
+        self.name = name
+        self.names = names
+        self.isSensitive = isSensitive
+        self.dependents = dependents
+        super.init(
+            isOfWhole: isOfWhole || dependents.contains { $0.rules.isOfWhole },
+            mayWait: checks.contains { $0.waits } || dependents.contains { $0.mayWait })
+    }
+
+    // ---- Secrets ---------------------------------------------------------
+
+    override fn holdsSecret(_ seen: inout Type[]) -> Bool {
+        if isSensitive || nestedHoldSecret(&seen) {
+            return true
+        }
+
+        for dependent in dependents {
+            if dependent.rules.holdsSecret(&seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn nestedHoldSecret(_ seen: inout Type[]) -> Bool {
+        for check in checks {
+            if case .Nested(let nested, _) = check.said.body {
+                if nested.holdsSecret(&seen) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether what failures say of the field leaves its value out: it is
+    /// sensitive, or a field of it is.
+    fn hidesValue(_ run: ValidationRun) -> Bool {
+        if isSensitive || path.isEmpty && isOfWhole && run.holdsSecret {
+            return true
+        }
+
+        var seen: Type[] = []
+        return nestedHoldSecret(&seen)
+    }
+
+    // ---- Running ---------------------------------------------------------
+
+    fn place(at base: ValuePlace) -> ValuePlace {
+        return base.field(reported.path, serialized: reported.serialized)
+    }
+
+    override fn isSelected(at base: ValuePlace, in run: ValidationRun) -> Bool {
+        return run.selects(sets) && (run.options.only.isEmpty || run.selects(path: place(at: base).path))
+    }
+
+    override fn run(_ value: T, at base: ValuePlace, in run: ValidationRun) {
+        if !run.selects(sets) {
+            return
+        }
+
+        let at = place(at: base)
+        if !run.selects(path: at.path) {
+            return
+        }
+
+        let before = run.failures.count
+        match reader {
+            case .One(let read) => runOne(value, read(value), at, none, run)
+            case .Each(let read) => {
+                for (i, element) in read(value).enumerated() {
+                    if keeps(element) {
+                        runElement(value, element, at.element(i), i, run)
+                    }
+                }
+            }
+            case .Keyed(let read) => {
+                for (key, element) in read(value) {
+                    if keeps(element) {
+                        runElement(value, element, at.element(key), none, run)
+                    }
+                }
+            }
+        }
+
+        if run.failures.count > before || run.waits != none {
+            return
+        }
+
+        for dependent in dependents {
+            if !dependent.rules.isSelected(at: base, in: run) {
+                continue
+            }
+
+            guard let holds = holds(dependent.conditions, value) else {
+                run.waits = at.path
+                return
+            }
+
+            if holds {
+                dependent.rules.run(value, at: base, in: run)
+            }
+        }
+    }
+
+    /// An element is checked where it is asked for itself, not only the
+    /// field it is of.
+    fn runElement(_ value: T, _ element: V, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) {
+        if run.waits == none && run.selects(path: at.path) {
+            runOne(value, element, at, index, run)
+        }
+    }
+
+    /// Whether all the conditions hold; none where one has to be waited for.
+    fn holds(_ conditions: Condition<T>[], _ value: T) -> Bool? {
+        for condition in conditions {
+            guard let holds = condition.holds(value) else {
+                return none
+            }
+
+            if !holds {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn runOne(_ value: T, _ field: V?, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) {
+        let before = run.failures.count
+        for check in checks {
+            if field == none && !check.said.takesNone {
+                continue
+            }
+
+            guard let applies = holds(check.said.conditions, value) else {
+                run.waits = at.path
+                return
+            }
+
+            if !applies {
+                continue
+            }
+
+            match check.said.body {
+                case .Test(let test) => {
+                    if !test(value, field) {
+                        fail(check, value, field, at, index, run)
+                    }
+                }
+                case .Report(let report) => report(value, field, context(check, field, at, index, run))
+                case .Nested(let nested, let sets) => {
+                    let outer = run.sets
+                    if !sets.isEmpty {
+                        run.sets = sets
+                    }
+
+                    nested.run(field!, at: at, in: run)
+                    run.sets = outer
+                }
+                case .TestWaiting(_), .ReportWaiting(_) => { run.waits = at.path }
+            }
+
+            if run.waits != none || cascade == .Stop && run.failures.count > before {
+                return
+            }
+        }
+    }
+
+    override async fn runWaiting(_ value: T, at base: ValuePlace, in run: ValidationRun) throws {
+        if !run.selects(sets) {
+            return
+        }
+
+        let at = place(at: base)
+        if !run.selects(path: at.path) {
+            return
+        }
+
+        let before = run.failures.count
+        match reader {
+            case .One(let read) => try await runOneWaiting(value, read(value), at, none, run)
+            case .Each(let read) => {
+                for (i, element) in read(value).enumerated() {
+                    if keeps(element) {
+                        try await runElementWaiting(value, element, at.element(i), i, run)
+                    }
+                }
+            }
+            case .Keyed(let read) => {
+                for (key, element) in read(value) {
+                    if keeps(element) {
+                        try await runElementWaiting(value, element, at.element(key), none, run)
+                    }
+                }
+            }
+        }
+
+        if run.failures.count > before {
+            return
+        }
+
+        for dependent in dependents {
+            if dependent.rules.isSelected(at: base, in: run) && (try await holdsWaiting(dependent.conditions, value)) {
+                try await dependent.rules.runWaiting(value, at: base, in: run)
+            }
+        }
+    }
+
+    async fn runElementWaiting(_ value: T, _ element: V, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) throws {
+        if run.selects(path: at.path) {
+            try await runOneWaiting(value, element, at, index, run)
+        }
+    }
+
+    async fn holdsWaiting(_ conditions: Condition<T>[], _ value: T) throws -> Bool {
+        for condition in conditions {
+            if !(try await condition.holdsWaiting(value)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    async fn runOneWaiting(_ value: T, _ field: V?, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) throws {
+        let before = run.failures.count
+        for check in checks {
+            if field == none && !check.said.takesNone {
+                continue
+            }
+
+            if !(try await holdsWaiting(check.said.conditions, value)) {
+                continue
+            }
+
+            match check.said.body {
+                case .Test(let test) => {
+                    if !test(value, field) {
+                        fail(check, value, field, at, index, run)
+                    }
+                }
+                case .TestWaiting(let test) => {
+                    if !(try await test(value, field)) {
+                        fail(check, value, field, at, index, run)
+                    }
+                }
+                case .Report(let report)        => report(value, field, context(check, field, at, index, run))
+                case .ReportWaiting(let report) => try await report(value, field, context(check, field, at, index, run))
+                case .Nested(let nested, let sets) => {
+                    let outer = run.sets
+                    if !sets.isEmpty {
+                        run.sets = sets
+                    }
+
+                    try await nested.runWaiting(field!, at: at, in: run)
+                    run.sets = outer
+                }
+            }
+
+            if cascade == .Stop && run.failures.count > before {
+                return
+            }
+        }
+    }
+
+    // ---- Failing ---------------------------------------------------------
+
+    fn context(_ check: CompiledCheck<T, V>, _ field: V?, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) -> RuleContext {
+        return RuleContext(
+            at, index: index, severity: check.said.severity, code: check.said.code, run: run,
+            name: { self.displayName(run) },
+            text: { self.shown(field, run) })
+    }
+
+    fn displayName(_ run: ValidationRun) -> String {
+        return name ?? run.name(of: path)
+    }
+
+    /// The field's value as failures say it: no text where it is none, nor
+    /// where it is hidden, which makes none.
+    fn shown(_ field: V?, _ run: ValidationRun) -> (text: String?, isHidden: Bool) {
+        if hidesValue(run) {
+            return (text: none, isHidden: true)
+        }
+
+        return (text: field.map { "\($0)" }, isHidden: false)
+    }
+
+    fn fail(_ check: CompiledCheck<T, V>, _ value: T, _ field: V?, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) {
+        let (shown, hidden) = shown(field, run)
+        var values = check.said.detail(value, field)
+        if hidden {
+            for key in ["ComparisonValue", "Values"] {
+                if values[key] != none {
+                    values[key] = redactedValue
+                }
+            }
+        }
+
+        if let other = check.said.comparedField {
+            let called = names[other] ?? run.name(of: other)
+            values["ComparisonProperty"] = called
+            values["ComparisonValue"] = "'\(called)'"
+        }
+
+        values["PropertyName"] = displayName(run)
+        values["PropertyPath"] = at.path
+        values["PropertyValue"] = hidden ? redactedValue : shown ?? ""
+        if let index = index {
+            values["CollectionIndex"] = "\(index)"
+        }
+
+        run.failures.append(ValidationFailure(
+            path: at.path,
+            message: MessageTemplate(template(check.said, value, field, run)).fill(values),
+            code: check.said.code ?? check.said.rule,
+            severity: check.said.severity,
+            attemptedValue: shown,
+            placeholders: values,
+            serializedPath: at.serialized))
+    }
+
+    fn template(_ check: Check<T, V>, _ value: T, _ field: V?, _ run: ValidationRun) -> String {
+        match check.message {
+            case .Template(let text) => return text
+            case .Made(let make)     => return make(value, field)
+            case .Usual              => { }
+        }
+
+        if let code = check.code, let own = run.template(for: code) {
+            return own
+        }
+
+        return run.template(for: check.rule) ?? Messages.template(for: check.rule) ?? "'{PropertyName}' is not valid."
+    }
+}
+
+/// `DependentRules`, ready to be run.
+struct CompiledDependents<T> {
+    let rules: CompiledRules<T>
+    let conditions: Condition<T>[]
+
+    var mayWait: Bool => rules.mayWait || conditions.contains { $0.waits }
+}
+
+/// What stands for the value of a sensitive field.
+let redactedValue: String = "[redacted]"

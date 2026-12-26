@@ -1,5 +1,6 @@
 module ValidationTests
 
+import Sable.Collections
 import Sable.Testing
 import Sable.Validation
 
@@ -74,6 +75,76 @@ fn aComputedRuleIsOfWhatItsClosureReads() {
     assertEqual(found(ada()) { $0.computed("orderCount") { $0.orders.count }.greaterThan(1) }, ["orderCount GreaterThan"])
 }
 
+struct LineValidator: Validator<String> {
+    fn rules(_ r: inout Rules<String>) {
+        r.computed("size") { $0.count }.lessThan(3)
+    }
+}
+
+struct LinesValidator: Validator<String[]> {
+    fn rules(_ r: inout Rules<String[]>) {
+        r.model().maxLength(2)
+        r.each().use(LineValidator())
+        r.each().notEmpty().message("Line {CollectionIndex} is empty.")
+    }
+}
+
+@test
+fn eachElementOfTheValueItselfHasRules() {
+    let result = try! LinesValidator().check(["a", "long", ""])
+    assertEqual(result.failures.map(\.path), ["", "[1].size", "[2]"])
+    assertEqual(result.failures[2].message, "Line 2 is empty.")
+    assertEqual(found(TestOrder(total: 1, lines: ["a", "long"])) { $0.field(\.lines).use(LinesValidator()) }, ["lines[1].size LessThan"])
+    assertEqual(found(TestOrder(total: 1, lines: ["a", "long"])) { $0.computedEach("sizes") { $0.lines.map(\.count) }.lessThan(3) }, ["sizes[1] LessThan"])
+    assertEqual(found(Set([1])) { $0.each().greaterThan(1) }, ["[0] GreaterThan"])
+}
+
+/// How often each is written as text.
+struct Counted: Formattable {
+    let times: Atomic<Int> = Atomic(0)
+
+    fn format(_ spec: FormatSpec) -> String {
+        times.add(1)
+        return "counted"
+    }
+}
+
+@test
+async fn aCustomRuleMakesTheValuesTextOnlyToFail() {
+    let value = Counted()
+    var rules = Rules<Counted>()
+    rules.model().custom { (value, context) in
+        if value.times.load() < 0 {
+            context.fail("negative")
+        }
+    }
+
+    rules.model().custom { value, context in await Task.yield() }
+    expect((try! await rules.validate(value)).isValid)
+    assertEqual(value.times.load(), 0)
+
+    // Once for all its failures.
+    var failing = Rules<Counted>()
+    failing.model().named("It").custom { (value, context) in
+        assertEqual(context.name, "It")
+        assertEqual(value.times.load(), 0)
+        context.fail("{PropertyName} is {PropertyValue}")
+        context.fail("{PropertyValue}")
+    }
+
+    let failures = (try! failing.check(value)).failures
+    assertEqual(failures.map(\.message), ["It is counted", "counted"])
+    assertEqual(failures[0].attemptedValue, "counted")
+    assertEqual(value.times.load(), 1)
+
+    // And never where it is not to be said.
+    var secret = Rules<Counted>()
+    secret.model().sensitive().custom { (value, context) in context.fail("{PropertyValue}") }.must { (value) in false }
+    let hidden = (try! secret.check(value)).failures
+    expect(hidden[0].message == "[redacted]" && hidden[0].attemptedValue == none && hidden.count == 2)
+    assertEqual(value.times.load(), 1)
+}
+
 @test
 fn aRuleOfTheValueItselfHasNoPath() {
     let result = verdictOf(ada()) { $0.must({ $0.age > 100 }).message("Old only.") }
@@ -104,10 +175,10 @@ async fn aGroupsConditionMayWait() {
     var rules = Rules<TestCustomer>()
     rules.when({ c in await isUnique(c.email) }) { $0.field(\.age).lessThan(18) }
     rules.unless({ c in await isUnique(c.email) }) { $0.field(\.age).greaterThan(90) }
-    assertEqual((await rules.validate(ada())).failures.map(\.code), ["LessThan"])
+    assertEqual((try! await rules.validate(ada())).failures.map(\.code), ["LessThan"])
     var taken = ada()
     taken.email = "taken@example.org"
-    assertEqual((await rules.validate(taken)).failures.map(\.code), ["GreaterThan"])
+    assertEqual((try! await rules.validate(taken)).failures.map(\.code), ["GreaterThan"])
 }
 
 @test
@@ -125,10 +196,10 @@ async fn rulesThatWaitInAGroupAreWaitedFor() {
     } otherwise: {
         $0.field(\.email).must { e in !(await isUnique(e)) }
     }
-    assertEqual((await rules.validate(ada())).failures.map(\.path), ["email"])
+    assertEqual((try! await rules.validate(ada())).failures.map(\.path), ["email"])
     var old = ada()
     old.age = 91
-    assertEqual((await rules.validate(old)).failures.map(\.path), ["age"])
+    assertEqual((try! await rules.validate(old)).failures.map(\.path), ["age"])
 }
 
 @test
@@ -144,7 +215,7 @@ async fn aChecksConditionMayWait() {
     var rules = Rules<TestCustomer>()
     rules.field(\.age).lessThan(1).when { c in await isUnique(c.email) }
     rules.field(\.age).lessThan(2).unless { c in await isUnique(c.email) }
-    assertEqual((await rules.validate(ada())).failures.count, 1)
+    assertEqual((try! await rules.validate(ada())).failures.count, 1)
     expectThrows(AsyncRuleError(path: "age")) { _ = try rules.check(ada()) }
 }
 
@@ -206,6 +277,56 @@ fn onlyThePathsAskedAboutAreChecked() {
     assertEqual(run(["orders", "age"]).count, 3)
 }
 
+@test
+async fn anElementIsCheckedOnlyWhereItIsAskedFor() {
+    var rules = Rules<TestOrder>()
+    rules.each(\.lines).notEmpty()
+    var waits = Rules<TestOrder>()
+    waits.each(\.lines).must { line in
+        await Task.yield()
+        return !line.isEmpty
+    }
+
+    let order = TestOrder(total: 1, lines: ["", "ok", ""])
+    let asked: (String, String[])[] = [("lines[1]", []), ("lines[2]", ["lines[2]"]), ("lines[0].name", ["lines[0]"]), ("lines", ["lines[0]", "lines[2]"]), ("total", [])]
+    for (path, failures) in asked {
+        let options = ValidationOptions(only: [path])
+        assertEqual((try! rules.check(order, options)).failures.map(\.path), failures)
+        assertEqual((try! await waits.validate(order, options)).failures.map(\.path), failures)
+    }
+}
+
+@test
+async fn aGroupsConditionIsAskedOnlyWhereSomeOfItsRulesAre() {
+    let asked = Atomic(0)
+    var rules = Rules<TestOrder>()
+    rules.ruleSet("Create") {
+        $0.when({ order in
+            asked.add(1)
+            return true
+        }) { $0.field(\.total).lessThan(0) }
+
+        $0.when({ order in
+            asked.add(1)
+            await Task.yield()
+            return false
+        }) { $0.each(\.lines).notEmpty() } otherwise: { $0.unless({ order in false }) { $0.field(\.lines).empty() } }
+    }
+
+    // None of the set, and none of its paths.
+    let order = TestOrder(total: 1, lines: ["a"])
+    expect((try! rules.check(order)).isValid)
+    expect((try! await rules.validate(order)).isValid)
+    expect((try! rules.check(order, ValidationOptions(ruleSets: ["create"], only: ["name"]))).isValid)
+    expect((try! await rules.validate(order, ValidationOptions(ruleSets: ["create"], only: ["name"]))).isValid)
+    assertEqual(asked.load(), 0)
+
+    assertEqual((try! rules.check(order, ValidationOptions(ruleSets: ["create"], only: ["total"]))).failures.map(\.path), ["total"])
+    assertEqual(asked.load(), 1)
+    expectThrows(AsyncRuleError(path: "")) { _ = try rules.check(order, ValidationOptions(ruleSets: ["create"])) }
+    assertEqual((try! await rules.validate(order, ValidationOptions(ruleSets: ["create"]))).failures.map(\.path), ["total", "lines"])
+}
+
 // ---- Cascade -------------------------------------------------------------
 
 @test
@@ -229,25 +350,85 @@ fn aValidatorsFirstRuleToFailIsItsLastWhereItSaysSo() {
     }, ["age LessThan", "age LessThan"])
 }
 
+/// Rules that stop at the first failure, and one that says it goes on.
+struct Stopping: Validator<TestCustomer> {
+    var cascade: CascadeMode = .Stop
+
+    fn rules(_ r: inout Rules<TestCustomer>) {
+        r.cascade = cascade
+        r.ruleCascade = cascade
+        r.field(\.age).lessThan(1).lessThan(2)
+        r.field(\.age).lessThan(3)
+    }
+}
+
+@test
+async fn anIncludedValidatorsCascadesAreItsOwn() {
+    var rules = Rules<TestCustomer>()
+    rules.include(Stopping())
+    expect(rules.cascade == .Continue && rules.ruleCascade == .Continue)
+    rules.field(\.email).maxLength(1).maxLength(2)
+    rules.field(\.country).empty()
+    let paths = ["age", "email", "email", "country"]
+    assertEqual((try! rules.check(ada())).failures.map(\.path), paths)
+    assertEqual((try! await rules.validate(ada())).failures.map(\.path), paths)
+
+    // The other way round, where the first rule to fail is the whole of it.
+    assertEqual(found(ada()) {
+        $0.cascade = .Stop
+        $0.include(Stopping(cascade: .Continue))
+        $0.field(\.email).maxLength(1)
+    }, ["age LessThan", "age LessThan", "age LessThan"])
+}
+
+@test
+fn aRuleSetsCascadesAreItsOwn() {
+    assertEqual(found(ada(), ValidationOptions(ruleSets: ["*"])) {
+        $0.ruleSet("Strict") {
+            $0.cascade = .Stop
+            $0.ruleCascade = .Stop
+            $0.field(\.age).lessThan(1).lessThan(2)
+            $0.field(\.age).lessThan(3)
+        }
+
+        $0.field(\.email).maxLength(1).maxLength(2)
+        $0.field(\.country).empty()
+    }, ["age LessThan", "email MaximumLength", "email MaximumLength", "country Empty"])
+}
+
+@test
+fn aPartsRulesStopWhereThoseAroundThemDo() {
+    // Said after the parts, and of them too.
+    assertEqual(found(ada()) {
+        $0.when({ (c) in true }) {
+            $0.field(\.age).lessThan(1)
+            $0.field(\.age).lessThan(2)
+        }
+
+        $0.field(\.country).empty()
+        $0.cascade = .Stop
+    }, ["age LessThan"])
+}
+
 @test
 async fn cascadesStopRulesThatWaitToo() {
-    var asked = 0
+    let asked = Atomic(0)
     var rules = Rules<TestCustomer>()
     rules.cascade = .Stop
     rules.field(\.age).stopOnFirstFailure().lessThan(1).must { a in
-        asked += 1
+        asked.add(1)
         await Task.yield()
         return false
     }
 
     rules.field(\.email).must { e in
-        asked += 1
+        asked.add(1)
         await Task.yield()
         return false
     }
 
-    assertEqual((await rules.validate(ada())).failures.count, 1)
-    assertEqual(asked, 0)
+    assertEqual((try! await rules.validate(ada())).failures.count, 1)
+    assertEqual(asked.load(), 0)
 }
 
 @test
@@ -273,7 +454,79 @@ async fn dependentRulesMayWait() {
     rules.field(\.age).greaterThan(18).dependentRules {
         $0.field(\.email).must { e in !(await isUnique(e)) }
     }
-    assertEqual((await rules.validate(ada())).failures.map(\.path), ["email"])
+    assertEqual((try! await rules.validate(ada())).failures.map(\.path), ["email"])
+}
+
+@test
+async fn dependentRulesAreAddedToThoseBeforeThem() {
+    fn run(_ age: Int) async -> (String[], String[]) {
+        var rules = Rules<TestCustomer>()
+        rules.field(\.age).greaterThan(18)
+            .dependentRules {
+                $0.cascade = .Stop
+                $0.field(\.country).equal("SK")
+                $0.field(\.country).equal("CZ")
+            }
+            .dependentRules { $0.field(\.nick).notNull() }
+
+        var customer = ada()
+        customer.age = age
+        let checked = (try! rules.check(customer)).failures.map(\.path)
+        rules.field(\.age).dependentRules { $0.field(\.limit).notNull() }.dependentRules { $0.field(\.limit).equal(1) }.must { a in
+            await Task.yield()
+            return true
+        }
+
+        return (checked, (try! await rules.validate(customer)).failures.map(\.path))
+    }
+
+    // Each has the cascade it says, for itself.
+    let both = await run(36)
+    assertEqual(both.0, ["country", "nick"])
+    assertEqual(both.1, ["country", "nick", "limit", "limit"])
+    let neither = await run(3)
+    assertEqual(neither.0, ["age"])
+    assertEqual(neither.1, ["age", "limit", "limit"])
+}
+
+@test
+async fn aConditionAfterDependentRulesIsOfThemToo() {
+    fn rules(_ holds: Bool, waits: Bool = false) -> Rules<TestCustomer> {
+        var rules = Rules<TestCustomer>()
+        let age = rules.field(\.age).greaterThan(18).dependentRules { $0.field(\.country).equal("SK") }
+        if waits {
+            age.when { customer in
+                await Task.yield()
+                return holds
+            }
+        } else {
+            age.when { (customer) in holds }
+        }
+
+        return rules
+    }
+
+    assertEqual((try! rules(true).check(ada())).failures.map(\.path), ["country"])
+    assertEqual((try! rules(false).check(ada())).failures.map(\.path), [])
+    for waits in [false, true] {
+        assertEqual((try! await rules(true, waits: waits).validate(ada())).failures.map(\.path), ["country"])
+        assertEqual((try! await rules(false, waits: waits).validate(ada())).failures.map(\.path), [])
+    }
+
+    expectThrows(AsyncRuleError(path: "age")) { _ = try rules(true, waits: true).check(ada()) }
+    // The dependent rules' own condition is asked for though no check has one.
+    var alone = Rules<TestCustomer>()
+    alone.field(\.age).dependentRules { $0.field(\.country).equal("SK") }.unless { customer in
+        await Task.yield()
+        return false
+    }
+
+    expectThrows(AsyncRuleError(path: "age")) { _ = try alone.check(ada()) }
+    assertEqual((try! await alone.validate(ada())).failures.map(\.path), ["country"])
+
+    // One before them is of the checks: skipped, they have not failed.
+    assertEqual(found(ada()) { $0.field(\.age).lessThan(1).when({ (c) in false }).dependentRules { $0.field(\.country).equal("SK") } }, ["country Equal"])
+    assertEqual(found(ada()) { $0.field(\.age).greaterThan(1).dependentRules { $0.field(\.country).equal("SK") }.unless { (c) in true } }, [])
 }
 
 // ---- Nested ----------------------------------------------------------------
@@ -326,13 +579,13 @@ async fn aNestedValidatorThatWaitsIsWaitedFor() {
         }
     })
 
-    assertEqual((await rules.validate(ada())).failures.map(\.path), ["orders[0].total", "orders[0].lines.deep"])
+    assertEqual((try! await rules.validate(ada())).failures.map(\.path), ["orders[0].total", "orders[0].lines.deep"])
 }
 
 @test
 fn rulesMadeBeforehandAreUsedAsAValidatorIs() {
     var rules = Rules<TestOrder>()
     rules.field(\.total).lessThan(1)
-    let made = rules
+    let made = rules.compiled()
     assertEqual(found(ada()) { $0.each(\.orders).use(rules: made) }, ["orders[0].total LessThan"])
 }

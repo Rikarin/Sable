@@ -461,6 +461,33 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             return found
         }
 
+        return try await create(key, make, { ($0, options ?? entryOptions) })
+    }
+
+    /// The same, where the value made says how long it is good for, or how
+    /// large it is: the closure gives it with its options.
+    ///
+    /// ```sable
+    /// let clock = TestClock()
+    /// let cache = MemoryCache<String, String>(clock: clock)
+    /// let token = try! await cache.getOrCreateWithOptions("token") {
+    ///     ("abc", CacheEntryOptions(expiresAfter: .seconds(60)))
+    /// }
+    /// assert(token == "abc" && cache.contains("token"))
+    /// await clock.advance(by: .seconds(60))
+    /// assert(!cache.contains("token"))
+    /// ```
+    public async fn getOrCreateWithOptions(_ key: Key, _ make: @escaping @Sendable async () throws -> (Value, CacheEntryOptions)) throws -> Value {
+        if let found = get(key) {
+            return found
+        }
+
+        return try await create(key, make, { $0 })
+    }
+
+    // The value, which a read did not find: what the closure makes says it,
+    // and its options.
+    async fn create<Made>(_ key: Key, _ make: @escaping @Sendable async () throws -> Made, _ said: @escaping @Sendable (Made) -> (Value, CacheEntryOptions)) throws -> Value {
         // Who is canceled already starts nothing.
         try Task.checkCancellation()
         let time = self.time()
@@ -490,29 +517,27 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
         let (flight, reply) = waiting!
         if isOwn {
-            let entry = options ?? entryOptions
-            flight.start { await self.fly(key, flight, entry, make) }
+            flight.start { await self.fly(key, flight, make, said) }
         }
 
         return try await flight.value(reply)
     }
 
     // The value made and set, and those who wait told: the flight's work.
-    async fn fly(_ key: Key, _ flight: SharedFlight<Value>, _ options: CacheEntryOptions, _ make: async () throws -> Value) {
+    async fn fly<Made>(_ key: Key, _ flight: SharedFlight<Value>, _ make: async () throws -> Made, _ said: (Made) -> (Value, CacheEntryOptions)) {
         do {
-            var entry = options
-            var made: Value? = none
             if linksEntries {
                 let link = CacheLink()
                 let started = now()
-                made = try await CacheLink.current.withValue(link) { try await make() }
+                var (value, entry) = said(try await CacheLink.current.withValue(link) { try await make() })
                 link.extend(&entry, after: now() - started)
+                put(key, value, entry, madeBy: flight)
+                flight.land(.Ok(value))
             } else {
-                made = try await make()
+                let (value, entry) = said(try await make())
+                put(key, value, entry, madeBy: flight)
+                flight.land(.Ok(value))
             }
-
-            put(key, made!, entry, madeBy: flight)
-            flight.land(.Ok(made!))
         } catch {
             withShard(shard(key)) { held in _ = held.land(key, flight) }
             flight.land(.Err(error))

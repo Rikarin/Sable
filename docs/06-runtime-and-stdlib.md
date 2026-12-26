@@ -5403,12 +5403,28 @@ known only as `any Request`.
   its own.
 - **`HybridCache`** reads memory, then the distributed cache, then makes,
   once for all who ask; values are `Serializable` and go to the distributed
-  cache as CBOR (Sable.Serialize.Cbor), after their tags and the tags'
-  generations. `removeByTag` makes a tag's entries gone at once in memory
-  and for whoever reads the distributed cache next. An entry with tags asks
-  the distributed cache for their generations before it is made or set, one
-  read a tag, so that a removal by another process does not make it one
-  that every other misses.
+  cache as CBOR (Sable.Serialize.Cbor), after the moment they expire, their
+  tags and the tags' stamps. `removeByTag` makes a tag's entries gone at once
+  in memory and for whoever reads the distributed cache next.
+  - A tag's stamp is a moment and a random number, kept in the distributed
+    cache under a key of its own and made anew by each removal: an entry is
+    good while its tags have the stamps it was set with. A stamp the
+    distributed cache lost is not known to be that of the entries, so these
+    are gone, and a tag is given a new stamp as an entry of it is next made
+    or set. An entry with tags asks for their stamps before it is made or
+    set, and as it is read from there, one read a tag. In memory each entry
+    holds its tags, and compares stamps without a lock; a tag that no entry
+    holds is forgotten.
+  - What is read from the distributed cache stays in memory no longer than
+    the call's options say, nor than it had left there by its
+    `expiresAfter`, which the machines' clocks have to agree about. By
+    `sliding` the distributed entry may go before memory's does.
+  - `getOrCreate` goes on without a distributed cache that fails, and keeps
+    the value in memory; `onFailure` is told. `set`, `remove` and
+    `removeByTag` throw, memory changed.
+- **`getOrCreateWithOptions`**, of both, takes the options from the closure,
+  with the value: a token that says when it expires. It has a name of its
+  own, as a closure's result does not choose between two overloads.
 - **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
 
 Over `benchmarks/library/memory-cache` (four tasks, a million reads of

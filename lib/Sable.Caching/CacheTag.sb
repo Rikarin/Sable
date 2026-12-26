@@ -1,0 +1,162 @@
+module Sable.Caching
+
+import Sable.Concurrency
+
+// A tag's stamp: made anew each time the tag is removed, so that an entry
+// set with another was set before. The moment orders two of them, and the
+// nonce tells them apart: where the distributed cache lost one, and with it
+// how it came to be, the next is still another.
+struct CacheStamp {
+    let moment: Int
+    let nonce: Int
+
+    static fn new(_ moment: Int) -> CacheStamp {
+        var generator = SystemRandomNumberGenerator()
+        // 0 is none.
+        let nonce: Int = .truncating(generator.next())
+        return CacheStamp { moment: moment < limit ? moment : limit, nonce: nonce | 1 }
+    }
+
+    // The one the distributed cache's bytes are; none for others.
+    static fn of(_ bytes: U8[]?) -> CacheStamp? {
+        guard let bytes = bytes, bytes.count == 16 else {
+            return none
+        }
+
+        let moment = HybridCache.number(bytes, at: 0)
+        let nonce = HybridCache.number(bytes, at: 8)
+        return moment < 0 || moment > limit || nonce == 0 ? none : CacheStamp { moment: moment, nonce: nonce }
+    }
+
+    var bytes: U8[] {
+        get {
+            var all = HybridCache.bytes(of: moment)
+            all.append(contentsOf: HybridCache.bytes(of: nonce))
+            return all
+        }
+    }
+}
+
+// The last moment a stamp has: past it there is room to count on.
+const limit = 1 << 62
+
+// A tag as this process knows it: its stamp, which the entries in memory are
+// compared with.
+@immutable
+final class CacheTag: Sendable {
+    let name: String
+
+    // The stamp's nonce, for those that compare it; 0 until it has one.
+    let current: Atomic<Int>
+    let state: Mutex<CacheTagState>
+
+    init(_ name: String) {
+        self.name = name
+        current = Atomic(0)
+        state = Mutex(CacheTagState())
+    }
+
+    // Where the distributed cache has its stamp.
+    var key: String => "\u{1}tag:" + name
+
+    fn nonce() -> Int {
+        return current.load(ordering: .Acquire)
+    }
+
+    // The stamp's nonce, made if it has none.
+    fn known(at moment: Int) -> Int {
+        return state.withLock { (held: inout CacheTagState) in
+            if nonce() == 0 {
+                put(.new(moment), &held)
+            }
+
+            return nonce()
+        }
+    }
+
+    // A new stamp, later than the one it has: what has that is gone.
+    @discardable
+    fn renew(_ moment: Int) -> CacheStamp {
+        return state.withLock { (held: inout CacheTagState) in later(moment, &held) }
+    }
+
+    // From when a stamp of this process is being written to the distributed
+    // cache to when it has been: what is there meanwhile says nothing.
+    fn begin() {
+        state.withLock { (held: inout CacheTagState) in held.writing += 1 }
+    }
+
+    fn end() {
+        state.withLock { (held: inout CacheTagState) in held.writing -= 1 }
+    }
+
+    // What the distributed cache has as its stamp, asked for when it was
+    // `before` here: the nonce it has now, 0 for none good there. That is
+    // where the distributed cache has none, or an older one than was known
+    // before, as it lost what it had: the tag may have been removed since,
+    // so what memory has of it is gone. Then, if it `renews`, it is given a
+    // new one, which the caller is to write, and to `end`.
+    fn hear(_ theirs: CacheStamp?, _ before: Int, at moment: Int, renews: Bool) -> (Int, CacheStamp?) {
+        return state.withLock { (held: inout CacheTagState) in
+            let mine = nonce()
+            if let theirs = theirs {
+                if theirs.nonce == mine {
+                    return (mine, none)
+                }
+
+                if mine == 0 || theirs.moment >= held.moment {
+                    put(theirs, &held)
+                    return (theirs.nonce, none)
+                }
+            }
+
+            // Changed here since, or about to be there: that is what holds.
+            if mine != before || held.writing > 0 {
+                return (mine, none)
+            }
+
+            if renews {
+                held.writing += 1
+                let made = later(moment, &held)
+                return (made.nonce, made)
+            }
+
+            if mine != 0 {
+                _ = later(moment, &held)
+            }
+
+            return (0, none)
+        }
+    }
+
+    fn later(_ moment: Int, _ held: inout CacheTagState) -> CacheStamp {
+        let stamp = CacheStamp.new(moment > held.moment ? moment : held.moment + 1)
+        put(stamp, &held)
+        return stamp
+    }
+
+    fn put(_ stamp: CacheStamp, _ held: inout CacheTagState) {
+        held.moment = stamp.moment
+        current.store(stamp.nonce, ordering: .Release)
+    }
+}
+
+struct CacheTagState {
+    var moment: Int = 0
+    var writing: Int = 0
+}
+
+// A tag, for as long as something else holds it.
+struct HeldTag {
+    weak var tag: CacheTag?
+
+    init(_ tag: CacheTag) {
+        self.tag = tag
+    }
+}
+
+// A tag an entry was set with, and the stamp it had.
+struct HybridStamp: Sendable {
+    let tag: CacheTag
+    let nonce: Int
+}

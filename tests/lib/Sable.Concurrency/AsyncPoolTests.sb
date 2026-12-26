@@ -623,3 +623,51 @@ fn aLeaseGivenToAnotherPoolGivesItsRoomToItsOwn() async throws {
     assertEqual(try await b.with { $0 }, 2)
     try await b.drain()
 }
+
+// ---- What `tryRent` gives (#3253) ------------------------------------------------
+
+@test
+fn tryRentDropsWhatIsIdleTooLongOrTooOld() async throws {
+    let clock = TestClock()
+    let opened = Atomic(0)
+    let pool = AsyncPool(maximumCount: 3, idleTimeout: .seconds(30), maximumLifetime: .minutes(5), clock: clock, create: { opened.add(1) + 1 })
+
+    _ = try await pool.with { $0 }
+    await clock.advance(by: .seconds(29))
+    assertEqual(pool.tryRent()?.value, 1)
+    // Given back, it was idle for a moment only.
+    await clock.advance(by: .seconds(29))
+    assertEqual(pool.tryRent()?.value, 1)
+    await clock.advance(by: .seconds(30))
+    expect(pool.tryRent()?.value == none)
+    assertEqual(pool.count, 0)
+
+    // Its lifetime over, though it was never idle for long.
+    _ = try await pool.with { $0 }
+    for _ in 0..<14 {
+        await clock.advance(by: .seconds(20))
+        assertEqual(pool.tryRent()?.value, 2)
+    }
+
+    await clock.advance(by: .seconds(20))
+    expect(pool.tryRent()?.value == none)
+    assertEqual(pool.count, 0)
+}
+
+@test
+fn tryRentGivesTheNextWhereTheOneBeforeIsTooOld() async throws {
+    let clock = TestClock()
+    let opened = Atomic(0)
+    let pool = AsyncPool(maximumCount: 2, minimumCount: 1, idleTimeout: .seconds(30), clock: clock, create: { opened.add(1) + 1 })
+    do {
+        let first = try await pool.rent()
+        let second = try await pool.rent()
+        assertEqual(first.value + second.value, 3)
+    }
+
+    assertEqual(pool.idleCount, 2)
+    await clock.advance(by: .seconds(60))
+    // One is kept whatever its age: the pool holds no fewer than its minimum.
+    expect(pool.tryRent()?.value != none)
+    assertEqual(pool.count, 1)
+}

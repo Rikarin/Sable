@@ -112,7 +112,8 @@ public final class AsyncPool<T> {
     }
 
     /// An idle object, if there is one now; none otherwise, without making
-    /// one or waiting. Not validated.
+    /// one or waiting. One idle too long, or too old, is dropped as `rent()`
+    /// drops it, and the next given; 'validate' is not asked.
     public fn tryRent() -> AsyncLease<T>? {
         let cell = core.takeIdle()
         if cell == 0 {
@@ -433,8 +434,6 @@ final class AsyncPoolCore<T> {
     // too long dropped on the way.
     fn next() -> AsyncPoolStep {
         let now = elapsed()
-        let timeout = idleTimeout ?? Duration.max
-        let checksAge = idleTimeout != none || lifetime != none
         let maximum = self.maximum
         var expired: Int[] = []
         let step = state.withLock { (state: inout AsyncPoolState) -> AsyncPoolStep in
@@ -442,23 +441,7 @@ final class AsyncPoolCore<T> {
                 return .Closed
             }
 
-            if checksAge {
-                // The one idle longest first.
-                var kept: AsyncPoolIdle[] = []
-                for idle in state.idle {
-                    if tooOld(idle.cell, now) || now - idle.since >= timeout && state.total - expired.count > minimum {
-                        expired.append(idle.cell)
-                    } else {
-                        kept.append(idle)
-                    }
-                }
-
-                if !expired.isEmpty {
-                    state.idle = kept
-                    state.total -= expired.count
-                }
-            }
-
+            expired = expire(&state, now)
             if !state.idle.isEmpty {
                 return .Take(state.idle.removeLast().cell)
             }
@@ -479,6 +462,33 @@ final class AsyncPoolCore<T> {
         }
 
         return step
+    }
+
+    // Those idle too long, or too old, taken out: for the caller to destroy,
+    // outside the lock.
+    fn expire(_ state: inout AsyncPoolState, _ now: Duration) -> Int[] {
+        var expired: Int[] = []
+        if idleTimeout == none && lifetime == none {
+            return expired
+        }
+
+        // The one idle longest first.
+        let timeout = idleTimeout ?? Duration.max
+        var kept: AsyncPoolIdle[] = []
+        for idle in state.idle {
+            if tooOld(idle.cell, now) || now - idle.since >= timeout && state.total - expired.count > minimum {
+                expired.append(idle.cell)
+            } else {
+                kept.append(idle)
+            }
+        }
+
+        if !expired.isEmpty {
+            state.idle = kept
+            state.total -= expired.count
+        }
+
+        return expired
     }
 
     // Waits until the waiter is given something: what it is to do with it.
@@ -586,14 +596,20 @@ final class AsyncPoolCore<T> {
         }
     }
 
+    // An idle cell, or 0; those idle too long dropped on the way.
     fn takeIdle() -> Int {
-        return state.withLock { (state: inout AsyncPoolState) in
-            if state.closed || state.idle.isEmpty {
-                return 0
-            }
-
-            return state.idle.removeLast().cell
+        let now = elapsed()
+        var expired: Int[] = []
+        let cell = state.withLock { (state: inout AsyncPoolState) in
+            expired = expire(&state, now)
+            return state.closed || state.idle.isEmpty ? 0 : state.idle.removeLast().cell
         }
+
+        for old in expired {
+            destroy(old)
+        }
+
+        return cell
     }
 
     // A cell back, its value recycled where its holder held it: to the

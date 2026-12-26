@@ -6929,11 +6929,15 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   for servers, without the Disallowed one and without the roots Windows
   itself distrusts, each with the last time of issue that counts under it
   where Windows keeps one (`WindowsRootProperties`; `TrustStore.lastIssue`,
-  which `CertificateVerifier` holds the path's first certificate to). Windows
-  also has Microsoft's list of distrusted certificates, by their hashes
-  (`DisallowedCertEncodedCtl` in the registry): it is not read, nor is an
-  intermediate that is in the Disallowed store refused, as a `TrustStore` is
-  of roots. Both libraries are loaded when
+  which `CertificateVerifier` holds the path's first certificate to). What
+  the Disallowed store of the machine or the user has, or macOS's trust
+  settings deny, is `TrustStore.distrusted`: a path with such a certificate
+  anywhere in it, a server's or an intermediate too, is refused
+  (`CertificateError.Distrusted`), told by what its issuer signed, as a
+  signature can be written another way. A store of one's own names some with
+  `distrusting`. Windows also has Microsoft's list of distrusted
+  certificates, by their hashes (`DisallowedCertEncodedCtl` in the registry,
+  downloaded by the system): it is not read. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system. A

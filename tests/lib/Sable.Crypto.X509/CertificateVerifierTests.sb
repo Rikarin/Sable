@@ -7,6 +7,7 @@ module CertificateVerifierTests
 import X509Support
 import Sable.Crypto
 import Sable.Crypto.X509
+import Sable.Math
 import Sable.Serialize.Asn1
 import Sable.Testing
 import Sable.Text
@@ -528,4 +529,82 @@ fn aHostWithAnUnderscoreIsVerified() throws {
     let limited = try builder.selfSigned(with: rootKey)
     let leaf = try CertificateBuilder(subject: DistinguishedName([]), host: "a_b.example.com").issued(to: key, by: limited, signingKey: rootKey)
     expectThrows(CertificateError.NameNotPermitted(reason: "'a_b.example.com' is no domain, and domains are constrained")) { _ = try CertificateVerifier(roots: TrustStore([limited])).verify(leaf, host: "a_b.example.com") }
+}
+
+// ---- What is distrusted (#3035) ----------------------------------------------
+
+fn refusal(_ store: TrustStore, _ leaf: Certificate, _ between: Certificate[] = [], purpose: KeyPurpose? = .serverAuth) -> CertificateError? {
+    do {
+        _ = try CertificateVerifier(roots: store).verify(leaf, intermediates: between, purpose: purpose)
+        return none
+    } catch {
+        return error
+    }
+}
+
+@test
+fn aDistrustedCertificateIsRefusedAnywhereInAPath() {
+    let root = authority("Root", by: none)
+    let inter = authority("Inter", by: root)
+    let leaf = server("a.example.com", by: inter) { (b: inout CertificateBuilder) in b.subject = DistinguishedName(commonName: "Leaf") }
+    // Another root as well, for a store of none says so.
+    let store = TrustStore([root.certificate, authority("Other", by: none).certificate])
+    let between = [inter.certificate]
+    expect(refusal(store, leaf, between) == none)
+    expect(refusal(store.distrusting([leaf]), leaf, between) == .Distrusted(subject: "CN=Leaf"))
+    expect(refusal(store.distrusting([inter.certificate]), leaf, between) == .Distrusted(subject: "CN=Inter"))
+    expect(refusal(store.distrusting([root.certificate]), leaf, between) == .Distrusted(subject: "CN=Root"))
+    expect(refusal(store.distrusting([inter.certificate]), leaf, between, purpose: none) == .Distrusted(subject: "CN=Inter"))
+    // Its issuer not sent, it is said to be so all the same.
+    expect(refusal(store.distrusting([inter.certificate]), leaf) == .Distrusted(subject: "CN=Inter"))
+    // One trusted itself.
+    expect(refusal(store.distrusting([root.certificate]), root.certificate, purpose: none) == .Distrusted(subject: "CN=Root"))
+    // Others, of the same names, are none of it.
+    let namesake = authority("Inter", by: root)
+    expect(refusal(store.distrusting([namesake.certificate]), leaf, between) == none)
+    expect(refusal(store.distrusting([namesake.certificate]), leaf) == .UnknownIssuer(issuer: "CN=Inter"))
+}
+
+@test
+fn anotherCertificateOfADistrustedAuthorityLeadsElsewhere() throws {
+    let (root, other) = (authority("Root", by: none), authority("Other", by: none))
+    let inter = authority("Inter", by: other)
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Inter"), isAuthority: true)
+    builder.notAfter = inter.certificate.notAfter
+    let crossed = try builder.issued(to: inter.key.publicKey, by: root.certificate, signingKey: root.key)
+    let leaf = server("a.example.com", by: inter)
+    let store = TrustStore([root.certificate, other.certificate]).distrusting([inter.certificate])
+    assertEqual(try CertificateVerifier(roots: store).verify(leaf, intermediates: [inter.certificate, crossed]), [leaf, crossed, root.certificate])
+}
+
+// ECDSA's (r, n - s) holds where (r, s) does, so that anyone can write the
+// certificate's signature another way.
+@test
+fn aSignatureWrittenAnotherWayIsTheSameCertificate() throws {
+    let root = authority("Root", by: none)
+    let leaf = server("a.example.com", by: root) { (b: inout CertificateBuilder) in b.subject = DistinguishedName(commonName: "Leaf") }
+    var signature = AsnReader(leaf.signature, rules: .Der)
+    var parts = try signature.readSequence()
+    let r = try parts.readBigInt()
+    let s = try parts.readBigInt()
+    let order = try BigInt.parse("115792089210356248762697446949407573529996955224135760342422259061068512044369")
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeBigInt(r)
+    try writer.writeBigInt(order - s)
+    try writer.endSequence()
+    let other = try writer.bytes()
+    var outer = AsnReader(leaf.der, rules: .Der)
+    var all = try outer.readSequence()
+    let whole = AsnWriter(rules: .Der)
+    try whole.beginSequence()
+    try whole.writeEncoded(try all.readEncoded())
+    try whole.writeEncoded(try all.readEncoded())
+    try whole.writeBitString(AsnBitString(bytes: other))
+    try whole.endSequence()
+    let twin = try Certificate.parse(der: try whole.bytes())
+    expect(twin != leaf && twin.isSigned(by: root.key.publicKey))
+    let store = TrustStore([root.certificate])
+    expect(refusal(store, twin) == none)
+    expect(refusal(store.distrusting([leaf]), twin) == .Distrusted(subject: "CN=Leaf"))
 }

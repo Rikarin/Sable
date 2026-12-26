@@ -9,8 +9,13 @@ public protocol ParallelSource {
     /// How many elements there are.
     var count: Int { get }
 
-    /// Runs the body with what reads them, which is of use while it runs.
-    fn withReader<R, E: Error>(_ body: (Reader) throws(E) -> R) throws(E) -> R
+    /// How many of them, from the first, a search is to look at before it
+    /// has the rest made ready to be read: all, if that takes nothing.
+    var searchedFirst: Int { get }
+
+    /// Runs the body with what reads those with the numbers, which is of use
+    /// while it runs.
+    fn withReader<R, E: Error>(of places: Range<Int>, _ body: (Reader) throws(E) -> R) throws(E) -> R
 }
 
 /// Reads a `ParallelSource`'s elements: a plain value, that each thread has a
@@ -28,22 +33,38 @@ public struct ParallelElements<Element: Sendable>: ParallelSource {
 
     public var count: Int => elements.count
 
-    public fn withReader<R, E: Error>(_ body: (ParallelElementsReader<Element>) throws(E) -> R) throws(E) -> R {
-        // Each thread reads them by address, so that the array itself is
-        // shared with none, and stays counted as it was; what the elements
-        // hold is shared.
+    // A few, for a search that ends there goes through no more.
+    public var searchedFirst: Int => Element.self.isTrivial || count < elementsSharedAlone ? count : elementsSharedAlone
+
+    public fn withReader<R, E: Error>(of places: Range<Int>, _ body: (ParallelElementsReader<Element>) throws(E) -> R) throws(E) -> R {
+        // Each thread reads them by address.
+        shareElements(elements, places)
         return try elements.withPointer { (start) throws(E) in
-            var i = 0
-            while i < elements.count {
-                unsafe {
-                    Runtime.share(start.load(at: i))
-                }
-
-                i += 1
-            }
-
             return try body(ParallelElementsReader<Element> { start: start })
         }
+    }
+}
+
+// How many elements are shared one by one, each time they are gone through; of
+// more, the array is.
+const elementsSharedAlone = 1024
+
+// What the elements at the places hold may be one object, which several threads
+// then count. More than a few are gone through once: the array itself is
+// marked shared, which it then stays, and all put in it is shared from then on,
+// so that the next time this takes no time.
+fn shareElements<Element>(_ elements: Element[:], _ places: Range<Int>) {
+    if Element.self.isTrivial {
+        return
+    }
+
+    if places.count > elementsSharedAlone {
+        Runtime.share(elements)
+        return
+    }
+
+    for i in places {
+        Runtime.share(elements[i])
     }
 }
 
@@ -64,7 +85,9 @@ public struct ParallelRange: ParallelSource {
 
     public let count: Int
 
-    public fn withReader<R, E: Error>(_ body: (ParallelRangeReader) throws(E) -> R) throws(E) -> R {
+    public var searchedFirst: Int => count
+
+    public fn withReader<R, E: Error>(of places: Range<Int>, _ body: (ParallelRangeReader) throws(E) -> R) throws(E) -> R {
         return try body(ParallelRangeReader { lowerBound: lowerBound })
     }
 }

@@ -301,3 +301,48 @@ fn aParallelSortPutsNaNsLastAndTheExtremesPassThemOver() {
     xs.parallelSort(degree: 4)
     expect(xs[..<numbers.count] == numbers && xs[numbers.count...].allSatisfy({ $0.isNaN }))
 }
+
+// ---- What the elements hold is shared once (#3278) ---------------------------------
+
+/// An object that holds one many others hold too.
+@immutable
+final class Holding: Sendable {
+    let id: Int
+    let held: Farewell[]
+
+    init(_ id: Int, _ held: Farewell[]) {
+        self.id = id
+        self.held = held
+    }
+}
+
+@test(arguments: [10, 1024, 1025, 6000])
+fn objectsOfSeveralChunksAreCountedRight(count: Int) {
+    let gone = Atomic(0)
+    // In a function, so that all of it is let go of.
+    fn use() {
+        let one = Farewell { gone.add(1) }
+        var objects = (0..<count).map { Holding($0, [one, one]) }.toArray()
+        for target in [0, count / 2, 1023, 1024, count - 1, count] {
+            let isThere = target < count
+            expect(objects.parallel.first { $0.id == target }?.id == (isThere ? target : none))
+            expect(objects.parallel.firstIndex { $0.id >= target } == (isThere ? target : none))
+            expect(objects.parallel.unordered.contains { $0.id == target } == isThere)
+        }
+
+        assertEqual(objects.parallel.sum { $0.held.count }, count * 2)
+        assertEqual(objects[3...].parallel.map { $0.held[0] }.count, count - 3)
+        objects.parallelModifyChunks(of: 7) { chunk in
+            chunk.modifyEach { $0 = Holding($0.id, [$0.held[1]]) }
+        }
+
+        // Changed as any other array, though it is shared.
+        objects.append(Holding(-1, [one]))
+        _ = objects.remove(at: 0)
+        assertEqual(objects.parallel.sum { $0.held.count }, count)
+        assertEqual(gone.load(), 0)
+    }
+
+    use()
+    assertEqual(gone.load(), 1)
+}

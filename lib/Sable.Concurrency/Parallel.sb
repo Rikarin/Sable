@@ -91,7 +91,7 @@ public struct Parallel<Source: ParallelSource> {
     fn parts<P, E: Error>(_ body: (Source.Reader, Range<Int>) throws(E) -> P) throws(E) -> P[] {
         let made: Mutex<ParallelPart<P>[]> = Mutex([])
         let loop = loop
-        try source.withReader { (reader) throws(E) in
+        try source.withReader(of: 0..<source.count) { (reader) throws(E) in
             try chunks(loop) { (chunk) throws(E) in
                 let part = ParallelPart<P> { start: chunk.lowerBound, value: try body(reader, chunk) }
 
@@ -122,7 +122,7 @@ public struct Parallel<Source: ParallelSource> {
     /// ```
     public fn forEach<E: Error>(_ body: @Sendable (Source.Reader.Element) throws(E) -> Void) throws(E) {
         let loop = loop
-        try source.withReader { (reader) throws(E) in
+        try source.withReader(of: 0..<source.count) { (reader) throws(E) in
             try chunks(loop) { (chunk) throws(E) in
                 var i = chunk.lowerBound
                 while i < chunk.upperBound {
@@ -145,7 +145,7 @@ public struct Parallel<Source: ParallelSource> {
         // Each thread fills the places of its chunks: those no one has, when
         // a closure throws, are holes yet, which the array passes over.
         try made.withMutablePointer { (place) throws(E) in
-            try source.withReader { (reader) throws(E) in
+            try source.withReader(of: 0..<source.count) { (reader) throws(E) in
                 try chunks(loop) { (chunk) throws(E) in
                     var i = chunk.lowerBound
                     while i < chunk.upperBound {
@@ -332,13 +332,25 @@ public struct Parallel<Source: ParallelSource> {
     /// assert([4, 7, 9].parallel.firstIndex { $0 % 2 == 1 } == 1)
     /// ```
     public fn firstIndex<E: Error>(where predicate: @Sendable (Source.Reader.Element) throws(E) -> Bool) throws(E) -> Int? {
+        // Those a search ends at soon first: only then is the rest made
+        // ready, which may take the time to go through it.
+        let few = source.searchedFirst
+        if let index = try searched(0..<few, predicate) {
+            return index
+        }
+
+        return few == source.count ? none : try searched(few..<source.count, predicate)
+    }
+
+    fn searched<E: Error>(_ places: Range<Int>, _ predicate: @Sendable (Source.Reader.Element) throws(E) -> Bool) throws(E) -> Int? {
         let found = Atomic(Int.max)
-        let loop = loop
+        let first = places.lowerBound
+        let loop = ParallelLoop(places.count, degree: degree, grain: grain)
         let anyWill = !isOrdered
-        try source.withReader { (reader) throws(E) in
+        try source.withReader(of: places) { (reader) throws(E) in
             try chunks(loop) { (chunk) throws(E) in
-                var i = chunk.lowerBound
-                while i < chunk.upperBound {
+                var i = first + chunk.lowerBound
+                while i < first + chunk.upperBound {
                     // One found before this; or, if any will do, at all.
                     let least = found.load(ordering: .Relaxed)
                     if least < i || (anyWill && least != .max) {
@@ -371,7 +383,7 @@ public struct Parallel<Source: ParallelSource> {
             return none
         }
 
-        return source.withReader { $0.read(index) }
+        return source.withReader(of: index..<index + 1) { $0.read(index) }
     }
 
     /// Whether the closure says yes to any element. Once it has, no more are

@@ -383,7 +383,7 @@ fn aFailedBatchIsTriedAgainAfterABackoff() async {
     let sink = Flaky(failing: 2)
     var batching = LogBatching()
     batching.backoff = .seconds(1)
-    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: batching).create()
+    let log = LoggerConfiguration().sleeping(on: clock, random: { 1 }).writeTo(sink, batching: batching).create()
     var lines: String[] = []
     let said = Mutex<String[]>([])
     SelfLog.enable { line in
@@ -1167,4 +1167,26 @@ fn aPropertyGivenTwiceIsThereOnce() {
     expect(sink.events[1].property("User") == .Text("2"), "\(sink.events[1].properties:?)")
     let event = LogEvent(level: .Info, template: "m", properties: [LogProperty("A", .Int(1)), LogProperty("B", .Int(2)), LogProperty("A", .Int(3))])
     expect(event.properties == [LogProperty("A", .Int(3)), LogProperty("B", .Int(2))])
+}
+
+// The waits between tries are drawn, from half of what they may be to all
+// of it, and what they may be doubles.
+@test(arguments: [(0.0, [500, 1000, 2000]), (0.5, [750, 1500, 3000]), (1.0, [1000, 2000, 4000])])
+fn theWaitsBetweenTriesAreDrawn(_ drawn: F64, _ milliseconds: Int[]) async {
+    let clock = TestClock()
+    let sink = Flaky(failing: 3)
+    var batching = LogBatching()
+    batching.backoff = .seconds(1)
+    let log = LoggerConfiguration().sleeping(on: clock, random: { drawn }).writeTo(sink, batching: batching).create()
+    log.info("one")
+    let flushed = Task.spawn { await log.flush() }
+    for (i, wait) in milliseconds.enumerated() {
+        try! await clock.waitForSleepers()
+        await clock.advance(by: .milliseconds(wait - 1))
+        assertEqual(sink.calls.load(), i + 1)
+        await clock.advance(by: .milliseconds(1))
+    }
+
+    expect(await flushed.value)
+    expect(sink.events.count == 1 && sink.calls.load() == 4)
 }

@@ -4521,7 +4521,7 @@ $row
   `@t`, `@tr`, `@sp`, `@p['any name']`). Its other functions, arithmetic,
   `if`, wildcards (`Items[?]`) and object literals are not there.
 - **Sinks never block the caller.** Each has a bounded queue and a task that
-  sends it batches (a size and a period), retries with backoff, and counts
+  sends it batches (a size and a period), retries with backoff and jitter, and counts
   what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
   sink is down loses nothing (a test ends a process with its sink down

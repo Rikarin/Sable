@@ -3,6 +3,7 @@ module Sable.Logging
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
+import Sable.Net.Http
 import Sable.Serialize
 import Sable.Time
 
@@ -38,7 +39,7 @@ public final class LoggerConfiguration {
     var filters: LogFilter[] = []
     var destinations: LogDestinationSpec[] = []
     var policy: DestructuringPolicy? = none
-    var sleep: any LogSleeper = ClockSleeper(MonotonicClock())
+    var sleep: any LogSleeper = ClockSleeper(MonotonicClock(), { F64.random(in: 0.0..<1.0) })
 
     // The directories of the buffers settings gave its sinks, one each.
     var bufferPaths: FilePath[] = []
@@ -123,10 +124,11 @@ public final class LoggerConfiguration {
     }
 
     /// What the sinks' tasks wait with between batches and tries: a test's
-    /// clock (`TestClock`) in place of the system's.
+    /// clock (`TestClock`) in place of the system's. `random` draws how much
+    /// of a wait before another try is waited (`LogBatching.backoff`).
     @discardable
-    public fn sleeping<C: Clock>(on clock: C) -> LoggerConfiguration {
-        self.sleep = ClockSleeper(clock)
+    public fn sleeping<C: Clock>(on clock: C, random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) }) -> LoggerConfiguration {
+        self.sleep = ClockSleeper(clock, random)
         return self
     }
 
@@ -927,16 +929,26 @@ public final class LogPipeline: Sendable {
 // What a pipeline's tasks wait with: its clock.
 protocol LogSleeper: Sendable {
     fn sleep(_ duration: Duration) async throws
+
+    // The wait before another try: from half of this to all of it, drawn, so
+    // that programs that met one outage do not all come back at once.
+    fn backOff(_ most: Duration) async throws
 }
 
 struct ClockSleeper<C: Clock>: LogSleeper {
     let clock: C
+    let random: @Sendable () -> F64
 
-    init(_ clock: C) {
+    init(_ clock: C, _ random: @escaping @Sendable () -> F64) {
         self.clock = clock
+        self.random = random
     }
 
     fn sleep(_ duration: Duration) async throws {
         try await clock.sleep(for: duration)
+    }
+
+    fn backOff(_ most: Duration) async throws {
+        try await clock.sleep(for: RetryDecision.BackOff(most).delay(drawn: random()) ?? most)
     }
 }

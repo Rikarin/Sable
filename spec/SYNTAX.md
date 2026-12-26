@@ -1971,19 +1971,30 @@ subscript with the same indices, each read again giving what it gave — a
 literal, a local or a parameter: `d[k] = (d[k] ?? 0) + 1` is one access, the
 reads of `d[k]` being the value yielded. What else that right side reads is
 read first: only literals, locals and parameters, and its calls only where
-the receiver is a local or an `inout` parameter, which they cannot reach. A
-mutating member whose value is not used goes through it as well
+the receiver is the function's own — a local or an `inout` parameter no
+closure captured, or the `self` of a `mutating` member of a struct or of its
+initializer, or a part of one — which they cannot reach; a call of another
+member of that `self` can. A
+mutating member goes through it as well
 (`d[k]!.append(x)`, `d[k]?.append(x)`, `d[k]!.items.removeAll()`), the
-value changed where the `modify` keeps it: its arguments are evaluated after
-the indices and before the access begins (`d[key(x)]!.append(f(x))`), but
-for a closure, which would run inside it, and what throws or waits, and the
+value changed where the `modify` keeps it, and what the member gives may be
+used (`let last = d[k]!.removeLast()`, `if d[k]!.insert(x) { … }`): it is
+kept beside the value and taken once the access is over. The member's
+arguments are evaluated after
+the indices and before the access begins (`d[key(x)]!.append(f(x))`), also
+where one throws (`d[k]!.append(try read())`), which leaves the value as it
+was; but for a closure, which would run inside the access, and what waits,
+and the
 call neither throws nor waits; through `?.` they are evaluated only where
 there is a value, which `get` is asked first, unless they are literals,
 variables or stored fields (`d[k]?.append(f())` does not call `f` for a key
 that is not there); one the program declares,
-rather than the standard library's builtin, only where the receiver is a
-local or an `inout` parameter. Anything else, and an `inout` argument, reads
-with `get` and stores with `set`. A call through it is a call given a
+rather than the standard library's builtin, only where the receiver is the
+function's own, and so one of the library's that may run the program's code,
+as `Set<Key>.insert` hashes and compares a `Key` of the program's: of a
+class's field the value is then copied, changed and stored back at each
+call, where `d[k, default: v].insert(x)` changes it in place. Anything else,
+and an `inout` argument, reads with `get` and stores with `set`. A call through it is a call given a
 closure; inlined, as `Dictionary`'s is, nothing of the closure is left.
 
 ### Operators

@@ -3282,9 +3282,10 @@ member at a time.
   names after `import`. A function is written as a call with a placeholder per
   argument, under its label, for a client that takes snippets. At the start of
   an argument, the labels the call's parameters take come first. After a bare
-  `.`, the cases and statics of the type the context wants (a parameter's, an
-  annotated declaration's, an assignment's or comparison's other side, the
-  function's result). A public name of another module of the compilation that
+  `.`, the cases and statics of the type wanted there, which the binder keeps
+  for the place as it binds it (`SemanticModel.wantedTypes`): what a pattern is
+  matched with, a declaration's, a result's, an element's, a parameter's of
+  each function tried. A public name of another module of the compilation that
   the file does not import is offered with the `import` it needs, and so is
   one of a library module nothing imports yet (every library module is
   compiled once, in the background, for its names; until then a list of
@@ -3425,8 +3426,7 @@ went from 1.6–2.1 s to 0.9–1.2 s, and first diagnostics from about 3.5 s to
 1.9–2.4 s, measured back to back under the same load. Unloaded figures are
 still to be taken again.
 
-Deferred: diagnostics for files that are not open; completion of argument
-labels, implicit members (`.Case` with no receiver) and snippets; references
+Deferred: diagnostics for files that are not open; references
 to argument labels; root hints when the workspace does not lower to SIL (a
 program with errors, or constructs the lowering does not take yet); code
 actions, semantic tokens, workspace symbols, and watching files the client

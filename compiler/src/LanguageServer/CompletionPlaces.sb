@@ -2,7 +2,7 @@ module Main
 
 // What completion reads off the tree around the caret: the modifiers and
 // attributes of the declaration being written, what may go on from a value
-// or a block, and a 'match''s next arm.
+// or a block, a 'match''s next arm, and the type the place wants.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -238,5 +238,92 @@ extension LanguageServer {
         }
 
         return none
+    }
+
+    // -----------------------------------------------------------------------
+    // The type wanted
+    // -----------------------------------------------------------------------
+
+    /// The types wanted of the expression or the pattern the caret is in,
+    /// begun at 'start': what binding it was asked for. An argument that is
+    /// not whole yet may be for any function of the name that has a
+    /// parameter for it; an operand is wanted as the other is.
+    static fn wantedTypesAt(_ model: SemanticModel, _ root: SyntaxNode, _ start: Int, _ offset: Int) -> TypeSymbol[] {
+        var types = model.wantedTypes(offset)
+        guard let before = LanguageServer.tokenBefore(root, start), let parent = LanguageServer.tokenParent(before) else {
+            return types
+        }
+
+        if types.isEmpty, let binary = BinaryExpressionSyntax.cast(parent), binary.operatorToken.span == before.span {
+            return model.getTypeOf(binary.left.node).map({ $0.isError ? [] : [$0] }) ?? []
+        }
+
+        let holder = ArgumentSyntax.cast(parent) != none ? LanguageServer.syntaxParent(parent) : parent
+        guard let within = holder, let list = ArgumentListSyntax.cast(within), let above = LanguageServer.syntaxParent(within), let call = InvocationExpressionSyntax.cast(above) else {
+            return types
+        }
+
+        let index = LanguageServer.argumentAt(list, offset)
+        let (candidates, chosen) = LanguageServer.callCandidates(model, call)
+        if !types.isEmpty && chosen != none, index < list.arguments.count,
+            let given = model.getTypeOf(list.arguments[index].expression.node), !given.isError {
+            return types
+        }
+
+        for function in candidates {
+            if let at = LanguageServer.parameterFor(function, list, index) {
+                let type = LanguageServer.argumentType(function.parameters[at])
+                if !type.isError && !types.contains(where: { $0.equals(type) }) {
+                    types.append(type)
+                }
+            }
+        }
+
+        return types
+    }
+
+    /// What a value of a type is asked for as: past a reference, and what an
+    /// optional holds.
+    static fn heldType(_ type: TypeSymbol) -> TypeSymbol {
+        let read = Binder.readAs(type)
+        return (read as? OptionalTypeSymbol)?.underlyingType ?? read
+    }
+
+    /// '.|' where a value or a pattern is wanted: the type's cases and
+    /// statics. An optional's own cases, which a pattern names, are no
+    /// symbols, and are given back by name.
+    static fn addWanted(_ model: SemanticModel, _ wanted: TypeSymbol[], pattern: Bool, _ items: inout Offer[]) -> String[] {
+        if !pattern {
+            for each in wanted {
+                if let named = LanguageServer.heldType(each) as? NamedTypeSymbol {
+                    LanguageServer.addStatics(model, named, &items)
+                }
+            }
+
+            return []
+        }
+
+        guard let matched = wanted.first else {
+            return []
+        }
+
+        var type = Binder.readAs(matched)
+        var own: String[] = []
+        if let optional = type as? OptionalTypeSymbol {
+            own = ["Some", "None"]
+            guard let either = StructuralUnionTypeSymbol.of(optional.underlyingType) else {
+                return own
+            }
+
+            type = either
+        }
+
+        // Of an 'IoError | NetError', each one's.
+        for each in StructuralUnionTypeSymbol.of(type)?.cases ?? [type] {
+            LanguageServer.addStatics(model, each, &items)
+        }
+
+        items = items.filter { $0.symbol is UnionCaseSymbol || $0.symbol is EnumCaseSymbol || $0.symbol is FieldSymbol }
+        return own
     }
 }

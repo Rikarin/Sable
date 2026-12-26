@@ -8,6 +8,7 @@ module BindingTests
 import Sable.Concurrency
 import Sable.DependencyInjection
 import Sable.Diagnostics
+import Sable.Globalization
 import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
@@ -255,6 +256,61 @@ fn aRuleThatThrowsIsTheServersFault() async throws {
         expect(try await taken.body.json(ProblemDetails.self).errors["full_name"] == ["Taken."])
         expect((await app.handle(posted(path, #"{"full_name":"offline"}"#))).status == .internalServerError)
     }
+}
+
+/// The application's own messages.
+struct Slovak: MessageCatalog {
+    fn template(for code: String, in locale: Locale) -> String? {
+        return locale.language == "sk" && code == "NotEmpty" ? "Pole {PropertyName} nesmie byť prázdne." : none
+    }
+}
+
+/// What Sable.Localization's does, which this module's tests do not import.
+@immutable
+final class InSlovak: Middleware {
+    async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        if context.request.headers["Accept-Language"] == "sk" {
+            context.locale = Locale.of("sk")
+        }
+
+        return try await next.run(context)
+    }
+}
+
+@test
+fn whatIsBoundIsValidatedInTheRequestsLanguage() async throws {
+    async fn message(_ path: String, _ language: String, _ services: ServiceProvider?) throws -> String {
+        let app = WebApplication(services: services)
+        app.use(InSlovak())
+        app.post("/account") { (body: JsonBody<Account>) in body.value.fullName }
+        try app.mapControllers()
+        let response = await app.handle(HttpServerRequest(
+            .post, path, headers: HttpHeaders([HttpField("Content-Type", "application/json"), HttpField("Accept-Language", language)]),
+            body: HttpBody(text: #"{"full_name":""}"#)))
+        expect(response.status == .badRequest)
+        return try await response.body.json(ProblemDetails.self).errors["full_name"]![0]
+    }
+
+    var services = ServiceCollection()
+    services.addSingleton((any MessageCatalog).self, value: Slovak())
+    let provider = try services.build()
+    for path in ["/account", "/accounts"] {
+        expect(try await message(path, "sk", provider) == "Pole Full Name nesmie byť prázdne.")
+        expect(try await message(path, "en", provider) == "'Full Name' must not be empty.")
+        expect(try await message(path, "sk", none) == "'Full Name' must not be empty.")
+    }
+}
+
+@test
+fn aCatalogThatCannotBeMadeIsTheServersFault() async throws {
+    var services = ServiceCollection()
+    services.addSingleton((any MessageCatalog).self) { scope in
+        throw Unreachable()
+    }
+
+    let app = WebApplication(services: try services.build())
+    app.post("/account") { (body: JsonBody<Account>) in body.value.fullName }
+    expect((await app.handle(posted("/account", #"{"full_name":"a"}"#))).status == .internalServerError)
 }
 
 struct SignupsValidator: Validator<Signup[]> {

@@ -5521,7 +5521,9 @@ same rules.
   `ValidationError.description()`, which goes to a log, names twenty failures
   and says how many more there are.
 - **Elsewhere**: a request's body is validated as Sable.Web binds it, and what
-  is wrong is answered with `problemDetails()`; a container holds an
+  is wrong is answered with `problemDetails()`, in the messages of the
+  `any MessageCatalog` that is a service of the application, if one is, and in
+  the request's locale (`context.validationOptions()`); a container holds an
   `any Validator<T>`, whose rules are `Rules(erased:)`.
 
 ### Localization
@@ -5565,7 +5567,9 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   the `.AspNetCore.Culture` cookie and `Accept-Language` (each may be
   renamed or turned off in its options), asks `RequestLocalization`, and
   leaves the locale and the localizer in the request's context
-  (`context.locale`, `context.localize(key)`); the response says the locale
+  (`context.locale`, which is Sable.Web's and any middleware's to set, and
+  `context.localize(key)`), and what is wrong with a body is said in it, by the
+  application's `MessageCatalog`; the response says the locale
   in `Content-Language` unless it says one of its own, and in `Vary` the
   fields it may be read from (`Accept-Language`, `Cookie`). An
   `OutputCacheMiddleware` after it keeps each locale's answers apart; one

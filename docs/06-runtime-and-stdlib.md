@@ -5097,7 +5097,8 @@ provider.withScope { scope in
   registration with it answers every key nothing is registered with, the
   provider making an entry of it for each key the first time it is asked
   for (so a singleton is one for each key), and its closure reads the key
-  it is made for in `scope.serviceKey`. `@injectable` and `@container` write
+  it is made for in `scope.serviceKey`; an open generic registered with it
+  does the same for each of its types. `@injectable` and `@container` write
   a key as the attribute writes it (`@keyed(Region.West)`), and a container
   compares keys by that text: a key is written as it is named where the
   container is. A service is kept as an `any Any` and given as the type
@@ -5121,8 +5122,8 @@ provider.withScope { scope in
   made (a `Lazy` read while its owner is being made, two threads that go into
   one from its two ends) is `ServiceError.Circular` too, where .NET waits for
   ever: the collection knows which thread makes which singleton and what each
-  waits for. A container's traps where one thread asks again, and does not see
-  one of two threads. A generic `@injectable(.Singleton)`
+  waits for. A container's `resolve` throws nothing, so there it is a trap,
+  which says the round as that error does. A generic `@injectable(.Singleton)`
   is registered for every type it is asked for as, so it is Sendable whatever
   its type arguments are (S3232), those its constraints allow. A container
   keeps each singleton in a `SingletonCell`, which is of a Sendable type only,
@@ -5171,7 +5172,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `RegisterDecorator<CachingRepo, IRepo>()` | `services.decorate((any Repo).self) { inner, scope in CachingRepo(inner) }`: every registration of the service, added before or after; the one said last is outermost, and what it wraps is disposed apart, after it |
 | `OnActivated(e => …)`, property injection | `services.onActivated(T.self) { value, scope in value.log = try scope.resolve(Log.self) }` |
 | `OnRelease(x => …)` | `services.onRelease(T.self) { value in … }`, called after it is disposed |
-| `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
+| `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`, and of a generic `Repository<Item>`, `InterceptedRepository<Order>.self` for `(any Repository<Order>).self`, an open generic's too. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
 | `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()`, `disposeAsync()` or letting go of it ends |
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |

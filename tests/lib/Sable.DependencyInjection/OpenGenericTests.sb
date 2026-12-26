@@ -216,3 +216,48 @@ fn anUnknownKeyIsNotKept() {
     assertEqual(MemoryStatistics.current().liveObjects - before, 0)
     _ = try! provider.resolve((any Holder<Int>).self, key: "held")
 }
+
+// Which key it was made for.
+final class Keyed<Item>: Holder<Item>, Injectable {
+    let key: String
+
+    init(_ key: String) { self.key = key }
+
+    static fn make(_ services: ServiceScope) throws -> Keyed<Item> {
+        return Keyed<Item>("\(services.serviceKey!)")
+    }
+}
+
+/// An open generic of AnyKey answers each key, and is told which (#6289).
+@test
+fn anOpenGenericOfAnyKeyAnswersEachKey() {
+    var services = ServiceCollection()
+    services.addScoped(open: Holder.self, Keyed.self, key: AnyKey())
+    services.addTransient(open: Holder.self, AnyHolder.self, key: "own")
+    services.addTransient((any Holder<Int>).self, key: "closed") { _scope in AnyHolder<Int>() }
+    let provider = try! services.build()
+    let its = (any Holder<Int>).self
+    provider.withScope { scope in
+        let one = (try! scope.resolve(its, key: "one")) as! Keyed<Int>
+        assertEqual(one.key, "one")
+        expect((try! scope.resolve(its, key: "one")) as! Keyed<Int> === one)
+        assertEqual(((try! scope.resolve(its, key: 2)) as! Keyed<Int>).key, "2")
+        assertEqual(((try! scope.resolve((any Holder<String>).self, key: "one")) as! Keyed<String>).key, "one")
+        expect((try! scope.resolve(its, key: "own")) is AnyHolder<Int>)
+        expect((try! scope.resolve(its, key: "closed")) is AnyHolder<Int>)
+        assertEqual((try! scope.resolveAll(its, key: "one")).count, 1)
+        expect((try! scope.find(its)) == none)
+    }
+
+    expect(provider.contains(its, key: "any") && !provider.contains(its) && !provider.contains(String.self, key: "any"))
+
+    // A scope's own is asked before its provider's; what does not fit is said.
+    var fitting = ServiceCollection()
+    fitting.addTransient(open: Holder.self, SizedHolder.self, key: AnyKey())
+    let sized = try! fitting.build()
+    expectThrows(saying: "any OpenGenericTests.Holder<Int> (\"k\") cannot be made from OpenGenericTests.SizedHolder: a type argument does not meet its constraints") { _ = try sized.resolve(its, key: "k") }
+    expect((try! sized.resolve((any Holder<String>).self, key: "k")) is SizedHolder<String>)
+    try! sized.withScope(adding: { $0.addTransient(open: Holder.self, Keyed.self, key: AnyKey()) }) { scope in
+        assertEqual(((try! scope.resolve(its, key: "k")) as! Keyed<Int>).key, "k")
+    }
+}

@@ -6,7 +6,8 @@ import Sable.Concurrency
 // round that no scope sees, as one through a Lazy read while its owner is
 // being made, which asks through a scope of its own, or one that two threads
 // go into from its two ends. A maker does not wait for a task, so a thread
-// makes one from beginning to end. Only what is not made yet comes here.
+// makes one from beginning to end. Only what is not made yet comes here. A
+// singleton is known by what keeps it: an entry, or a container's cell.
 @immutable
 final class SingletonRounds {
     static let all: SingletonRounds = SingletonRounds()
@@ -18,23 +19,34 @@ final class SingletonRounds {
     }
 
     struct State {
-        // The thread that makes each, by the entry's identity.
+        // The thread that makes each.
         var makers: [ObjectIdentity: Int] = [:]
+
+        // What each thread is making, the innermost last, and its name; the
+        // room for them is kept, as a thread that made one makes more.
+        var making: [Int: (ObjectIdentity, String)[]] = [:]
 
         // What each thread waits for, while it waits.
         var waits: [Int: ObjectIdentity] = [:]
     }
 
-    // The calling thread is to wait for the entry's lock: false, and it must
-    // not, where who has it waits, in the end, for this thread.
-    fn wait(for entry: ServiceEntry) -> Bool {
+    // The calling thread is to wait for the singleton's lock: nothing, or,
+    // where it must not, as who has it waits in the end for this thread, the
+    // names of the round, from the singleton's to the same again.
+    fn wait(for wanted: ObjectIdentity, named name: String = "") -> String[] {
         let thread = Runtime.threadIndex()
-        let wanted = ObjectIdentity(entry)
         return held.withLock { (all: inout State) in
+            var round: String[] = []
             var at = wanted
             while let by = all.makers[at] {
+                let making = all.making[by] ?? []
+                for (each, name) in making.slice(from: making.firstIndex(where: { $0.0 == at }) ?? 0, to: making.count) {
+                    round.append(name)
+                }
+
                 if by == thread {
-                    return false
+                    round.append(name)
+                    return round
                 }
 
                 guard let next = all.waits[by] else {
@@ -45,24 +57,32 @@ final class SingletonRounds {
             }
 
             all.waits[thread] = wanted
-            return true
+            return []
         }
     }
 
-    // The thread has the entry's lock, to make it or, where another thread
-    // has by now, not to.
-    fn enter(_ entry: ServiceEntry) {
+    // The thread has the singleton's lock, to make it or, where another
+    // thread has by now, not to.
+    fn enter(_ made: ObjectIdentity, named name: String = "") {
         let thread = Runtime.threadIndex()
         held.withLock { (all: inout State) in
             all.waits[thread] = none
-            all.makers[ObjectIdentity(entry)] = thread
+            all.makers[made] = thread
+            all.making[thread, default: []].append((made, name))
         }
     }
 
-    // It is about to let go of the lock.
-    fn leave(_ entry: ServiceEntry) {
+    // It has the singleton: made by it, or by the thread it waited for.
+    fn leave(_ made: ObjectIdentity) {
+        let thread = Runtime.threadIndex()
         held.withLock { (all: inout State) in
-            all.makers[ObjectIdentity(entry)] = none
+            all.waits[thread] = none
+            if all.makers[made] != thread {
+                return
+            }
+
+            all.makers[made] = none
+            all.making[thread, default: []].removeLast()
         }
     }
 }

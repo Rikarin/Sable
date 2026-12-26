@@ -30,12 +30,14 @@ public final class TransformBlock<Input: Sendable, Output: Sendable>: DataflowTa
 
     let engine: BlockEngine<Input, Output>
     let outlet: BlockOutlet<Output>
+    let taker: OutletTaker<Output>
 
     /// A block that transforms each item it takes in, holding at most so
     /// many (none: as many as come) and working on so many at once.
     public init(capacity: Int? = none, parallelism: Int = 1, ordered: Bool = true, _ transform: @escaping @Sendable async (Input) throws -> Output) {
         let outlet = BlockOutlet<Output>(capacity, toEvery: false)
         self.outlet = outlet
+        taker = OutletTaker(outlet)
         engine = BlockEngine(capacity: capacity, parallelism: parallelism, ordered: ordered, outlet: outlet, atEnd: { .Nothing }, work: { item in
             return .One(try await transform(item))
         })
@@ -52,7 +54,8 @@ public final class TransformBlock<Input: Sendable, Output: Sendable>: DataflowTa
     }
 
     // Let go of, it is completed: its workers, which hold what it is made
-    // of, work on what it holds and end, rather than wait for more forever.
+    // of, work on what it holds and end, rather than wait for more forever;
+    // what they make is dropped once no iterator and no link takes it.
     deinit {
         engine.complete()
     }
@@ -85,7 +88,7 @@ public final class TransformBlock<Input: Sendable, Output: Sendable>: DataflowTa
         where Target.Input == Output, Target: Sendable {
         let engine = self.engine
         let options = DataflowLinkOptions { propagateCompletion: propagateCompletion, maxMessages: maxMessages }
-        outlet.link(DataflowLink(target, options, accepts), fault: { engine.fault($0) })
+        outlet.link(DataflowLink(target, options, accepts), taker: taker, fault: { engine.fault($0) })
     }
 
     /// The next item it makes that no link takes, waiting for it; none once
@@ -101,7 +104,7 @@ public final class TransformBlock<Input: Sendable, Output: Sendable>: DataflowTa
 
     /// The items it makes, as they come: as `receive()`.
     public fn makeAsyncIterator() -> DataflowIterator<Output> {
-        return DataflowIterator(outlet)
+        return DataflowIterator(outlet, taker: taker)
     }
 
     /// How many items wait to be worked on.

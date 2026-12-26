@@ -1241,3 +1241,89 @@ fn aBufferAndABroadcastLetGoOfGiveWhatTheyHoldAndEnd() async {
     expect(given.withLock { $0 } == [0, 1, 2])
     expect(TaskStatistics.current().alive == before)
 }
+
+/// What a block of work that is let go of is doing.
+enum LetGoWork {
+    Unread
+    Read
+    Linked
+    LinkEnded
+}
+
+/// Three items sent to a block with room for one, which nobody reads after:
+/// its worker waits to give what it makes.
+@test(arguments: [LetGoWork.Unread, .Read, .Linked, .LinkEnded], ["transform", "many", "batch", "ordered"], timeout: .seconds(60))
+fn aBlockNobodyTakesFromEndsItsWorkers(_ kind: LetGoWork, _ block: String) async {
+    let left = Atomic(0)
+    let worked = Atomic(0)
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    do {
+        let given = Atomic(0)
+        let limit: Int? = kind == .LinkEnded ? 1 : none
+        let isLinked = kind == .Linked || kind == .LinkEnded
+        match block {
+            case "many" => {
+                let many = TransformManyBlock<CountedItem, CountedItem>(capacity: 1) { item in
+                    worked.add(1)
+                    return [item]
+                }
+
+                if isLinked {
+                    many.link(to: ActionBlock<CountedItem> { _ in given.add(1) }, maxMessages: limit)
+                }
+
+                await feed(many, left)
+                if kind == .Read {
+                    var items = many.makeAsyncIterator()
+                    expect((try? await items.next()) != none)
+                }
+            }
+            case "batch" => {
+                let batches = BatchBlock<CountedItem>(size: 1, capacity: 1)
+                worked.add(3)
+                if isLinked {
+                    batches.link(to: ActionBlock<CountedItem[]> { _ in given.add(1) }, maxMessages: limit)
+                }
+
+                await feed(batches, left)
+                if kind == .Read {
+                    var items = batches.makeAsyncIterator()
+                    expect((try? await items.next()) != none)
+                }
+            }
+            case _ => {
+                let transform = TransformBlock<CountedItem, CountedItem>(capacity: 1, parallelism: block == "ordered" ? 3 : 1) { item in
+                    worked.add(1)
+                    return item
+                }
+
+                if isLinked {
+                    transform.link(to: ActionBlock<CountedItem> { _ in given.add(1) }, maxMessages: limit)
+                }
+
+                await feed(transform, left)
+                if kind == .Read {
+                    var items = transform.makeAsyncIterator()
+                    expect((try? await items.next()) != none)
+                }
+            }
+        }
+    }
+
+    await Task.settle()
+    expect(TaskStatistics.current().alive == before)
+    expect(left.load() == 0)
+    // What it held is worked on all the same.
+    expect(worked.load() >= 3)
+}
+
+/// As many items as a block takes with nobody to read them: one made, one that
+/// waits for room, and one that waits to be worked on.
+fn feed<Block: DataflowTarget>(_ block: Block, _ left: Atomic<Int>) async where Block.Input == CountedItem, Block: Sendable {
+    for _ in 0..<3 {
+        await block.send(CountedItem(left))
+    }
+
+    await Task.settle()
+}

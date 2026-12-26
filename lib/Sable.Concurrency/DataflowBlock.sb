@@ -20,7 +20,9 @@ module Sable.Concurrency
 // a principal, a logger's scope or baggage is current works with it.
 // A block that is let go of is completed, as 'complete' does: its workers and
 // its links' task, which hold what it is made of and not the block, give what
-// it holds, then end, and let go of it.
+// it holds, then end, and let go of it. What a block makes that no iterator
+// and no link is left to take is dropped (OutletTaker), so that its workers
+// wait for no room.
 
 /// What a dataflow block takes items in by: every block but a source of
 /// its own, and what code feeding a pipeline sends to.
@@ -62,12 +64,12 @@ public struct DataflowIterator<Value: Sendable>: AsyncIterator {
 
     let outlet: BlockOutlet<Value>
 
-    // What a join is told by that nobody takes its pairs any more.
+    // What a block is told by that nobody takes its items any more.
     // sable:allow unused_internal: it is only held, for its `deinit`
-    let taker: JoinTaker<Value>?
+    let taker: OutletTaker<Value>?
     var done: Bool
 
-    init(_ outlet: BlockOutlet<Value>, taker: JoinTaker<Value>? = none) {
+    init(_ outlet: BlockOutlet<Value>, taker: OutletTaker<Value>? = none) {
         self.outlet = outlet
         self.taker = taker
         done = false
@@ -199,6 +201,9 @@ final class BlockOutlet<T: Sendable> {
     // Whether no more items will be made: set once the buffer is closed, so
     // that whoever takes the last after it, or 'finish' itself, finds it both.
     let ended: Atomic<Bool>
+
+    // Whether nobody can take an item any more.
+    let isUntaken: Atomic<Bool>
     let toEvery: Bool
 
     init(_ capacity: Int?, toEvery: Bool) {
@@ -212,6 +217,7 @@ final class BlockOutlet<T: Sendable> {
         changed = WaitList()
         drained = Promise()
         ended = Atomic(false)
+        isUntaken = Atomic(false)
         self.toEvery = toEvery
     }
 
@@ -246,6 +252,14 @@ final class BlockOutlet<T: Sendable> {
     }
 
     var failure: (any Error)? => links.withLock { $0.failure }
+
+    // Nobody takes its items: who waits for room for one goes on, and those
+    // made are let go of.
+    fn abandon() {
+        isUntaken.store(true)
+        finish(none)
+        while tryReceive() != none { }
+    }
 
     // Drained, if no more items come and none is left: asked by whoever took
     // one, and as the block ends. While a task gives items to the links it may
@@ -349,9 +363,10 @@ final class BlockOutlet<T: Sendable> {
     }
 
     // A link added; the task that gives items to the links started where
-    // there was none. 'fault' faults the block, when a target that propagates
+    // there was none, which holds the block's taker, if it has one, while it
+    // goes on. 'fault' faults the block, when a target that propagates
     // completion has faulted.
-    fn link(_ link: DataflowLink<T>, fault: @escaping @Sendable (any Error) -> Void) {
+    fn link(_ link: DataflowLink<T>, taker: OutletTaker<T>? = none, fault: @escaping @Sendable (any Error) -> Void) {
         let start = links.withLock { (state: inout OutletLinks<T>) in
             state.links.append(link)
             _ = state.moved()
@@ -368,7 +383,7 @@ final class BlockOutlet<T: Sendable> {
         if let number = start {
             let outlet = self
             let task = Task.detached {
-                await outlet.dispatch(fault)
+                await (taker?.outlet ?? outlet).dispatch(fault)
             }
 
             // Kept to be canceled if the block faults, unless it has.
@@ -648,6 +663,26 @@ final class BlockOutlet<T: Sendable> {
     }
 }
 
+// Whoever takes a block's items holds this: the block, its iterators, and its
+// links' task while there are any.
+@immutable
+final class OutletTaker<T: Sendable> {
+    let outlet: BlockOutlet<T>
+
+    // What else ends with it: a join's task, which may wait for an item.
+    let ends: @Sendable () -> Void
+
+    init(_ outlet: BlockOutlet<T>, ends: @escaping @Sendable () -> Void = { }) {
+        self.outlet = outlet
+        self.ends = ends
+    }
+
+    deinit {
+        outlet.abandon()
+        ends()
+    }
+}
+
 // What a block that only holds items is made of: 'BufferBlock' and
 // 'BroadcastBlock'. Its links, and the join it is a target of, hold this, so
 // that the block itself is let go of once nobody sends to it or reads from it.
@@ -905,13 +940,15 @@ final class BlockEngine<In: Sendable, Out: Sendable> {
         }
 
         match made {
+            // Where nobody takes what it makes, that is dropped, and the
+            // rest of what the block holds is worked on as before.
             case .One(let item) => {
-                return await source.put(item) == .Sent
+                return await source.put(item) == .Sent || source.isUntaken.load()
             }
             case .Many(let items) => {
                 for item in items {
                     if await source.put(item) != .Sent {
-                        return false
+                        return source.isUntaken.load()
                     }
                 }
 

@@ -5,7 +5,11 @@ module Sable.Diagnostics
 /// 'x-b3-spanid' and 'x-b3-sampled'. Either is read; one is written, the
 /// single header unless told otherwise. A trace id of 16 digits is read as
 /// the low half of one of 32; "d" and 'x-b3-flags: 1', debug, as sampled.
-/// OpenTelemetry's B3Propagator.
+///
+/// A header with the ids and no decision leaves it to who receives it
+/// (`SpanContext.isDecided`), and is passed on so. One with a decision and no
+/// ids ("0", or 'x-b3-sampled: 0' alone) is a `SpanContext.decision`: "0" has
+/// the trace that begins here not sampled. OpenTelemetry's B3Propagator.
 ///
 /// ```sable
 /// let propagator = B3Propagator()
@@ -30,10 +34,13 @@ public struct B3Propagator: TextMapPropagator {
 
         let sampled = context.isSampled ? "1" : "0"
         if singleHeader {
-            put("b3", "\(context.traceId.hex)-\(context.spanId.hex)-\(sampled)")
-        } else {
-            put("x-b3-traceid", context.traceId.hex)
-            put("x-b3-spanid", context.spanId.hex)
+            put("b3", "\(context.traceId.hex)-\(context.spanId.hex)" + (context.isDecided ? "-" + sampled : ""))
+            return
+        }
+
+        put("x-b3-traceid", context.traceId.hex)
+        put("x-b3-spanid", context.spanId.hex)
+        if context.isDecided {
             put("x-b3-sampled", sampled)
         }
     }
@@ -41,30 +48,32 @@ public struct B3Propagator: TextMapPropagator {
     public fn extract(_ header: (String) -> String?) -> SpanContext? {
         if let single = header("b3") {
             let parts = single.trimmed().split(separator: '-')
-            if parts.count < 2 {
-                return none
+            if parts.count == 1 {
+                return match parts[0] {
+                    case "0"      => .decision(sampled: false)
+                    case "1", "d" => .decision(sampled: true)
+                    default       => none
+                }
             }
 
-            let sampled = parts.count < 3 || parts[2] == "1" || parts[2] == "d"
-            return B3Propagator.context(parts[0], parts[1], sampled)
+            return B3Propagator.context(parts[0], parts[1], parts.count < 3 ? none : parts[2] == "1" || parts[2] == "d")
         }
 
-        guard let trace = header("x-b3-traceid") else {
-            return none
+        var sampled = header("x-b3-sampled").map { $0.trimmed() == "1" || $0.trimmed().lowercased() == "true" }
+        if header("x-b3-flags")?.trimmed() == "1" {
+            sampled = true
         }
 
-        guard let span = header("x-b3-spanid") else {
-            return none
+        guard let trace = header("x-b3-traceid"), let span = header("x-b3-spanid") else {
+            return sampled.map { SpanContext.decision(sampled: $0) }
         }
 
-        let flag = header("x-b3-sampled") ?? "1"
-        let sampled = flag == "1" || flag == "true" || header("x-b3-flags") == "1"
         return B3Propagator.context(trace.trimmed(), span.trimmed(), sampled)
     }
 
     public var fields: String[] => singleHeader ? ["b3"] : ["x-b3-traceid", "x-b3-spanid", "x-b3-sampled"]
 
-    static fn context(_ trace: String, _ span: String, _ sampled: Bool) -> SpanContext? {
+    static fn context(_ trace: String, _ span: String, _ sampled: Bool?) -> SpanContext? {
         guard let traceId = TraceId.parse(hex: trace.count == 16 ? "0000000000000000" + trace : trace) else {
             return none
         }
@@ -73,7 +82,7 @@ public struct B3Propagator: TextMapPropagator {
             return none
         }
 
-        let context = SpanContext(traceId: traceId, spanId: spanId, flags: sampled ? 1 : 0, isRemote: true)
+        let context = SpanContext(traceId: traceId, spanId: spanId, flags: sampled == true ? 1 : 0, isRemote: true, isDecided: sampled != none)
         return context.isValid ? context : none
     }
 }

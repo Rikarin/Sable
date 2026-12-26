@@ -22,6 +22,37 @@ struct AlikeInstances {
     /// Whether each protocol of the library has requirements a type can
     /// meet only with functions that keep nothing ('keepsNothing').
     var plain: Dictionary<NamedTypeSymbol, Bool> = [:]
+
+    /// Whether the instances asked for are those of types that stand in for
+    /// type parameters (SilGenStandIns.sb), and of them, and of what was
+    /// lowered before them, the first of each function for arguments alike
+    /// ('standingKey'). 'before' are the instances lowered before them that
+    /// are not among those yet, by their functions.
+    var standing: Bool = false
+    var stood: Dictionary<String, String> = [:]
+    var before: Dictionary<FunctionSymbol, String[]> = [:]
+
+    /// What each function asks of the type arguments by its 'where'
+    /// clauses, and those of its type and extension.
+    var asked: Dictionary<FunctionSymbol, AskedOfTypes> = [:]
+}
+
+/// What generic code can ask of a type argument.
+enum AskedOfTypes {
+    /// Nothing: no protocol but those with no members.
+    Nothing
+
+    /// What only functions that keep nothing meet ('keepsNothing').
+    Plain
+    More
+
+    fn with(_ other: AskedOfTypes) -> AskedOfTypes {
+        if self == .More || other == .More {
+            return .More
+        }
+
+        return self == .Plain ? self : other
+    }
 }
 
 extension SilGen {
@@ -30,7 +61,32 @@ extension SilGen {
     /// clean, so that it is lowered for the summary alone. This one is the
     /// next's otherwise. None for one no other is like, always lowered.
     fn alike(_ symbol: FunctionSymbol, _ model: SemanticModel, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) -> String? {
-        guard checking, evaluation == none, unspecialized[name] == none, !substitution.isEmpty, onDemand?(model.tree) == true,
+        guard checking, evaluation == none, unspecialized[name] == none, !substitution.isEmpty else {
+            return none
+        }
+
+        // Nothing more is said of a body looked into, and what it gives back
+        // and keeps is what the first one like it does.
+        if instancesAlike.standing {
+            guard let key = standingKey(symbol, substitution) else {
+                return none
+            }
+
+            for earlier in instancesAlike.before.remove(symbol) ?? [] {
+                if let like = standingKey(symbol, instanceOrigins[earlier]!.substitution), instancesAlike.stood[like] == none {
+                    instancesAlike.stood[like] = earlier
+                }
+            }
+
+            if let first = instancesAlike.stood[key] {
+                return first
+            }
+
+            instancesAlike.stood[key] = name
+            return none
+        }
+
+        guard onDemand?(model.tree) == true,
             CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(model.tree)), let baseName = names[symbol] else {
             return none
         }
@@ -57,6 +113,203 @@ extension SilGen {
 
         instancesAlike.lowered[key] = name
         return none
+    }
+
+    /// From here on the instances asked for are of types that stand in for
+    /// type parameters: those lowered already are what they may be like.
+    fn beginStanding() {
+        instancesAlike.standing = true
+        for function in silModule.functions {
+            if !function.blocks.isEmpty, unspecialized[function.name] == none, let origin = instanceOrigins[function.name] {
+                instancesAlike.before[origin.symbol, default: []].append(function.name)
+            }
+        }
+    }
+
+    /// The function and what the checks can tell of the type arguments it is
+    /// given: of one that holds data alone and is asked for nothing that
+    /// could keep a value, whether copying it counts references, and of any
+    /// other the type itself. None where one is not known.
+    fn standingKey(_ symbol: FunctionSymbol, _ substitution: TypeSubstitution) -> String? {
+        guard let baseName = names[symbol], localGenerics[symbol] == none else {
+            return none
+        }
+
+        let own = SilGen.typeParametersOf(symbol)
+        let asked = askedByClauses(symbol)
+
+        // Of the library's, which checks clean, only what it gives back and
+        // keeps is wanted, whatever a copy does.
+        let isClean = declarationsBySymbol[symbol].map({ onDemand?($0.model.tree) == true }) ?? false
+        var key = baseName
+        for parameter in substitution.parameters.sorted(by: { $0.serial < $1.serial }) {
+            guard let argument = substitution.lookup(parameter) else {
+                return none
+            }
+
+            if argument is ValueTypeArgumentSymbol {
+                key += " #"
+                continue
+            }
+
+            let isOwn = own.contains(where: { $0 === parameter }) && !(parameter === symbol.dynamicSelf)
+            if isOwn, let looks = looksOfData(argument, parameter.constraints.reduce(asked, { $0.with(askedBy($1)) })) {
+                key += isClean ? " data" : " " + looks
+                continue
+            }
+
+            // The library's functions of a number keep nothing, whatever is
+            // asked of it.
+            if let number = argument as? NamedTypeSymbol, number.typeKind == .Builtin, number.typeArguments.isEmpty, !number.equals(core.never), let held = lower(number), held.isTrivial, !RootChecker.holdsReference(held) {
+                key += isClean ? " data" : " bits"
+                continue
+            }
+
+            guard let looks = looksStanding(argument) else {
+                return none
+            }
+
+            key += " " + looks
+        }
+
+        return key
+    }
+
+    /// What is looked at of a type argument that holds data alone and can be
+    /// copied, where the code can ask no more of it than 'asked': what a
+    /// copy of it does. None for any other.
+    fn looksOfData(_ type: TypeSymbol, _ asked: AskedOfTypes) -> String? {
+        if asked == .More || type.equals(core.never) || Copyability.isNoncopyable(type) {
+            return none
+        }
+
+        // What meets a requirement is no instance that this one alone asks for.
+        if asked == .Plain {
+            guard let named = type as? NamedTypeSymbol, named.typeArguments.isEmpty, !SilGen.isGenericHere(named) else {
+                return none
+            }
+        }
+
+        if let named = type as? NamedTypeSymbol, SilGen.deinitOf(named.originalDefinition) != none {
+            return none
+        }
+
+        guard let held = lower(type), ForwardCopies.holdsNoObject(held), !RootChecker.holdsReference(held) else {
+            return none
+        }
+
+        return held.isTrivial ? "bits" : "data"
+    }
+
+    /// The type itself, where all types that stand in for a type parameter
+    /// are one: of 'Box<T>' and 'Box<Element>'.
+    fn looksStanding(_ type: TypeSymbol) -> String? {
+        if let array = type as? ArrayTypeSymbol, array.arrayKind == .Grow {
+            return looksStanding(array.elementType).map { $0 + "[]" }
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return looksStanding(optional.underlyingType).map { $0 + "?" }
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if named.typeArguments.isEmpty && (standInTypes[named.name] === named || standInTypes["~" + named.name] === named) {
+                return named.isNoncopyable ? "~_" : "_"
+            }
+
+            if !named.typeArguments.isEmpty && named.containingSymbol is ModuleSymbol {
+                var parts: String[] = []
+                for argument in named.typeArguments {
+                    guard let looks = looksStanding(argument) else {
+                        return none
+                    }
+
+                    parts.append(looks)
+                }
+
+                return SilGen.qualifiedName(named.originalDefinition) + "<" + parts.joined(separator: ", ") + ">"
+            }
+        }
+
+        if type.equals(core.never) {
+            return "Never"
+        }
+
+        if type is ValueTypeArgumentSymbol {
+            return type.toPlainString()
+        }
+
+        return lower(type).map { instanceArgument(type, $0) }
+    }
+
+    /// What code may ask of a type by a constraint on it.
+    fn askedBy(_ constraint: TypeSymbol) -> AskedOfTypes {
+        var asked = AskedOfTypes.Nothing
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            if Sendability.isSendableProtocol(part) {
+                continue
+            }
+
+            guard let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol, isPlainWhole(proto) else {
+                return .More
+            }
+
+            asked = .Plain
+        }
+
+        return asked
+    }
+
+    /// Whether a protocol and all it inherits from are the library's, and
+    /// ask for functions that keep nothing.
+    fn isPlainWhole(_ proto: NamedTypeSymbol) -> Bool {
+        var whole = Conversions.supertypes(proto).compactMap({ ($0 as? NamedTypeSymbol)?.originalDefinition })
+        whole.append(proto.originalDefinition)
+        return whole.allSatisfy({ SilGen.isStandardLibraryMember($0) && keepsNothing($0) })
+    }
+
+    /// What a function's 'where' clauses ask, and those around it, of any
+    /// type: each may be of any parameter.
+    fn askedByClauses(_ symbol: FunctionSymbol) -> AskedOfTypes {
+        if let known = instancesAlike.asked[symbol] {
+            return known
+        }
+
+        var asked = AskedOfTypes.Nothing
+        let clauses = { (same: SameTypeRequirement[], conforming: ConformanceRequirement[]) in
+            if !same.isEmpty {
+                asked = .More
+            }
+
+            for requirement in conforming {
+                asked = asked.with(askedBy(requirement.constraint))
+            }
+        }
+
+        clauses(symbol.sameTypeRequirements, symbol.conformanceRequirements)
+        if let owner = SilGen.owner(symbol)?.originalDefinition {
+            clauses(owner.sameTypeRequirements, owner.conformanceRequirements)
+            if owner.typeKind == .Protocol {
+                asked = asked.with(askedBy(owner))
+            }
+        }
+
+        var container = symbol.containingSymbol
+        while let at = container {
+            if let ext = at as? ExtensionSymbol {
+                clauses(ext.sameTypeRequirements, ext.conformanceRequirements)
+                break
+            }
+
+            if let indexer = at as? FunctionSymbol {
+                clauses(indexer.sameTypeRequirements, indexer.conformanceRequirements)
+            }
+
+            container = at.containingSymbol
+        }
+
+        instancesAlike.asked[symbol] = asked
+        return asked
     }
 
     /// Whether a function is given no reference, closure or region but the
@@ -246,14 +499,14 @@ extension SilGen {
         return plain
     }
 
-    /// The protocol's 'Self', or a builtin type or struct of the library's
+    /// The protocol's 'Self', or a builtin type, struct or enum of the library's
     /// that holds data alone.
     fn isPlain(_ type: TypeSymbol, _ asked: NamedTypeSymbol) -> Bool {
         if let own = asked.selfTypeParameter, type === own || type.equals(core.void) {
             return true
         }
 
-        guard let named = type as? NamedTypeSymbol, named.typeArguments.isEmpty, SilGen.isStandardLibraryMember(named), named.typeKind == .Struct || named.typeKind == .Builtin, let held = lower(named) else {
+        guard let named = type as? NamedTypeSymbol, named.typeArguments.isEmpty, SilGen.isStandardLibraryMember(named), named.typeKind == .Struct || named.typeKind == .Enum || named.typeKind == .Builtin, let held = lower(named) else {
             return false
         }
 

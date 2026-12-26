@@ -39,10 +39,11 @@ extension SilGen {
     /// files checked.
     fn lowerStandIns(_ functions: FunctionSource[]) {
         let before = diagnosticBag.items.count
+        beginStanding()
         for source in functions {
             let symbol = source.symbol
             let tree = source.model.tree
-            guard SilGen.isGeneric(symbol), names[symbol] != none, symbol.foreignName == none, !SilGen.isCompilerWritten(symbol), ownsOrWhole(tree), onDemand?(tree) != true else {
+            guard SilGen.isGeneric(symbol), names[symbol] != none, symbol.foreignName == none, !SilGen.isCompilerWritten(symbol), ownsOrWhole(tree), onDemand?(tree) != true, isAskedOf(tree) else {
                 continue
             }
 
@@ -54,11 +55,25 @@ extension SilGen {
 
             if let substitution = standIns(symbol, parameters) {
                 _ = instance(symbol, substitution, source.syntax)
-                lowerReached()
+                lowerPendingInstances()
             }
         }
 
+        // What other files' functions these reach: they ask for none here.
+        lowerReached()
+
         keepChecks(since: before)
+    }
+
+    /// Whether a check is asked of the file, not only of what uses it: one
+    /// of the standard library's looked into with a program is not, as its
+    /// generic code is checked with its own directory.
+    fn isAskedOf(_ tree: SourceFile) -> Bool {
+        guard let asked = compilation.asked else {
+            return true
+        }
+
+        return asked.contains(tree) || !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree))
     }
 
     /// Of what was reported since 'before', leaves what the checks on SIL
@@ -157,38 +172,74 @@ extension SilGen {
             found.append(standIn(parameter.name, moving: parameter.allowsNoncopyable))
         }
 
-        var others: TypeSymbol[] = [core.string, core.int, core.f64, core.bool]
-        others.append(ArrayTypeSymbol(core.string, .Grow))
-        others.append(ArrayTypeSymbol(core.int, .Grow))
+        let meets = { (type: TypeSymbol, constraint: TypeSymbol) in
+            all.contains(where: { SilGen.occurs($0, constraint) }) || Conversions.satisfies(type, constraint) && Conversions.whyNotItself(type, constraint) == none
+        }
+
+        // Those that meet the first constraint are looked for once.
+        var usual = usualStandIns
+        var others: TypeSymbol[] = []
+        var rest = constraints
+        if let first = constraints.first as? NamedTypeSymbol, first.typeArguments.isEmpty {
+            (usual, others) = standInsMeeting(first, symbol)
+            rest = constraints.dropFirst(1).toArray()
+        } else if !constraints.isEmpty {
+            others = standInsIn(symbol)
+        }
+
+        found.append(contentsOf: usual.filter({ type in
+            rest.allSatisfy({ meets(type, $0) })
+        }))
+
+        var made: TypeSymbol[] = []
         for other in all {
             if other !== parameter && !other.isValue && other.constraints.isEmpty && !other.allowsNoncopyable {
-                others.append(ArrayTypeSymbol(standIn(other.name, moving: false), .Grow))
+                made.append(ArrayTypeSymbol(standIn(other.name, moving: false), .Grow))
             }
         }
+
+        // A class asked for is one itself.
+        for constraint in constraints {
+            if constraint.typeKind == .Class || constraint.typeKind == .Actor {
+                made.append(constraint)
+            }
+        }
+
+        found.append(contentsOf: made.filter({ type in
+            constraints.allSatisfy({ meets(type, $0) })
+        }))
+
+        found.append(contentsOf: others.filter({ type in
+            rest.allSatisfy({ meets(type, $0) })
+        }))
 
         if !constraints.isEmpty {
-            // A class asked for is one itself.
-            for constraint in constraints {
-                if constraint.typeKind == .Class || constraint.typeKind == .Actor {
-                    others.append(constraint)
-                }
-            }
-
-            others.append(contentsOf: standInsIn(symbol))
             let asked = constraints.count == 1 ? constraints[0] : CompositionTypeSymbol(constraints)
             if SilGen.existentialProtocols(asked) != none {
-                others.append(ExistentialTypeSymbol(asked))
+                let boxed = ExistentialTypeSymbol(asked)
+                if constraints.allSatisfy({ meets(boxed, $0) }) {
+                    found.append(boxed)
+                }
             }
         }
 
-        for other in others {
-            if constraints.allSatisfy({ constraint in
-                all.contains(where: { SilGen.occurs($0, constraint) }) || Conversions.satisfies(other, constraint) && Conversions.whyNotItself(other, constraint) == none
-            }) {
-                found.append(other)
-            }
+        return found
+    }
+
+    /// The library's types that most often may stand in.
+    var usualStandIns: TypeSymbol[] => [core.string, core.int, core.f64, core.bool, ArrayTypeSymbol(core.string, .Grow), ArrayTypeSymbol(core.int, .Grow)]
+
+    /// Of those, and of the types of the module a function is in, the ones
+    /// that meet a constraint.
+    fn standInsMeeting(_ constraint: NamedTypeSymbol, _ function: FunctionSymbol) -> (usual: TypeSymbol[], own: TypeSymbol[]) {
+        let home = SilGen.homeOf(function)
+        if let known = metByStandIns[constraint]?.first(where: { $0.home === home }) {
+            return (usual: known.usual, own: known.own)
         }
 
+        let meets = { (type: TypeSymbol) in Conversions.satisfies(type, constraint) && Conversions.whyNotItself(type, constraint) == none }
+        let found = (usual: usualStandIns.filter(meets), own: standInsIn(function).filter(meets))
+        metByStandIns[constraint, default: []].append((home: home, usual: found.usual, own: found.own))
         return found
     }
 
@@ -268,9 +319,8 @@ extension SilGen {
         return type
     }
 
-    /// The types of the module a function is in that are not generic, and
-    /// none a protocol.
-    fn standInsIn(_ function: FunctionSymbol) -> TypeSymbol[] {
+    /// The module a function is written in.
+    static fn homeOf(_ function: FunctionSymbol) -> ModuleSymbol? {
         var at: Symbol? = function
         while let here = at, !(here is ModuleSymbol) {
             at = here.containingSymbol
@@ -279,7 +329,13 @@ extension SilGen {
             }
         }
 
-        guard let found = at as? ModuleSymbol else {
+        return at as? ModuleSymbol
+    }
+
+    /// The types of the module a function is in that are not generic, and
+    /// none a protocol.
+    fn standInsIn(_ function: FunctionSymbol) -> TypeSymbol[] {
+        guard let found = SilGen.homeOf(function) else {
             return []
         }
 

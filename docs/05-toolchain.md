@@ -4682,7 +4682,13 @@ parameter that asks nothing of its type is a struct nothing is known of,
 that meets them, of a few of the library's, of the module's own, or `any P`.
 Of that instance the checks on SIL are said and nothing else. A body no such
 type is found for is checked once something calls it, as is a generic
-function in a body.
+function in a body. Each body is looked into once: what such an instance
+calls is lowered again only for type arguments the checks can tell from
+those before, and takes its root summary from the one like it otherwise
+(`SilGenAlike.sb`, `standingKey`). A check that must look into the standard
+library with a program (one that may change how it binds) does so only for
+the files it was asked for: a module's generic code is checked with its own
+directory, or with `SABLE_CHECK_LIBRARY` set.
 
 A module by itself sees less than the whole, so what it finds is not what
 is said: a module that finds an error is checked once more after the

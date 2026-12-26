@@ -746,6 +746,14 @@ extension Binder {
     /// an '(any Any)[]', '[a, b]' a 'G?[]', '[circle, square]' a 'Shape[]',
     /// '[("uv", float2)]' a '(String, TypeSymbol)[]'.
     fn fitsBoxed(_ argument: BoundExpression, _ target: TypeSymbol) -> Bool {
+        if let dictionary = argument as? BoundDictionary {
+            guard let wanted = dictionaryWanted(target), !dictionary.entries.isEmpty, DictionaryExpressionSyntax.cast(dictionary.syntax) != none, !TypeSubstitution.containsError(dictionary.type) else {
+                return false
+            }
+
+            return dictionary.entries.allSatisfy({ self.fitsPart($0.key, wanted.typeArguments[0]) && self.fitsPart($0.value, wanted.typeArguments[1]) })
+        }
+
         guard let array = argument as? BoundArray, let written = array.asWritten, !written.isEmpty, let element = Binder.boxedElement(target) else {
             return false
         }
@@ -758,7 +766,7 @@ extension Binder {
                 // Its error has been reported, but for a literal's of no one type.
                 fits = !(each is BoundArray)
             } else {
-                fits = conversions.classify(each.type, element, Binder.isLiteral(each)) != none || writtenTuple(each, element) != none
+                fits = fitsPart(each, element)
             }
 
             if !fits {
@@ -769,12 +777,33 @@ extension Binder {
         return true
     }
 
+    /// Whether one element of a literal is taken for the element wanted.
+    fn fitsPart(_ each: BoundExpression, _ wanted: TypeSymbol) -> Bool {
+        return conversions.classify(each.type, wanted, Binder.isLiteral(each)) != none || writtenTuple(each, wanted) != none || fitsBoxed(each, wanted)
+    }
+
+    /// The dictionary a dictionary literal is where a type is wanted, as
+    /// 'arrayWanted' is an array literal's array.
+    fn dictionaryWanted(_ target: TypeSymbol) -> NamedTypeSymbol? {
+        guard let named = Binder.theCaseOf(Binder.expand(target), { core.isDictionary($0) }) as? NamedTypeSymbol, core.isDictionary(named), named.typeArguments.count == 2 else {
+            return none
+        }
+
+        return named
+    }
+
+    /// The array an array literal is where a type is wanted: the type, what
+    /// an optional holds, or the one array of a union's types, the 'Json[]'
+    /// of a Json.
+    static fn arrayWanted(_ target: TypeSymbol) -> ArrayTypeSymbol? {
+        return Binder.theCaseOf(Binder.unwrapped(target), { $0 is ArrayTypeSymbol }) as? ArrayTypeSymbol
+    }
+
     /// The element type of an array of an existential, of an optional, of
-    /// a class, of a tuple of one, or of such arrays: what an argument's
+    /// a class, of a union of types, of a tuple of one, or of such arrays: what an argument's
     /// literal is converted to element by element.
     static fn boxedElement(_ target: TypeSymbol) -> TypeSymbol? {
-        let unwrapped = (target as? OptionalTypeSymbol)?.underlyingType ?? target
-        guard let array = unwrapped as? ArrayTypeSymbol else {
+        guard let array = Binder.arrayWanted(target) else {
             return none
         }
 
@@ -783,10 +812,10 @@ extension Binder {
     }
 
     /// An element type that values of other types become, each by a
-    /// conversion of its own: an existential, an optional, a class, or a
-    /// tuple of one.
+    /// conversion of its own: an existential, an optional, a union of
+    /// types, a class, or a tuple of one.
     static fn widens(_ element: TypeSymbol) -> Bool {
-        if element is ExistentialTypeSymbol || element is OptionalTypeSymbol {
+        if element is ExistentialTypeSymbol || element is OptionalTypeSymbol || StructuralUnionTypeSymbol.of(element) != none {
             return true
         }
 
@@ -1822,14 +1851,15 @@ extension Binder {
         }
 
         if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty, isTypedByContext(syntax) {
-            guard let arrayType = target as? ArrayTypeSymbol else {
+            guard let arrayType = Binder.arrayWanted(target ?? wanted) else {
                 return none
             }
 
             // As far from the array as its farthest element: of 'T[:]' and
             // 'T?[:]', '[Length.of(1), .of(2)]' is the first's, as
-            // '[Length.of(1), Length.of(2)]' is (#1128).
-            var kind: ConversionKind = .Identity
+            // '[Length.of(1), Length.of(2)]' is (#1128). A Json's 'Json[]'
+            // joins it.
+            var kind: ConversionKind = StructuralUnionTypeSymbol.of(target) == none ? .Identity : .UnionInjection
             for k in 0..<array.elements.count {
                 guard let each = classifyPart(array.elements[k], arrayType.elementType) else {
                     return none
@@ -1844,11 +1874,11 @@ extension Binder {
         }
 
         if let dictionary = DictionaryExpressionSyntax.cast(node), !dictionary.entries.isEmpty, takesParameterType(syntax) {
-            guard let named = target as? NamedTypeSymbol, core.isDictionary(named), named.typeArguments.count == 2 else {
+            guard let named = dictionaryWanted(target ?? wanted) else {
                 return none
             }
 
-            var kind: ConversionKind = .Identity
+            var kind: ConversionKind = StructuralUnionTypeSymbol.of(target) == none ? .Identity : .UnionInjection
             for entry in dictionary.entries {
                 guard let key = classifyPart(entry.key, named.typeArguments[0]), let value = classifyPart(entry.value, named.typeArguments[1]) else {
                     return none

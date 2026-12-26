@@ -2217,9 +2217,9 @@ Sable.Localization  Fluent resources (FluentResource), ResourceBundle (one
                     locale's, plural and select by Sable.Globalization),
                     Localizer (fallback chains; embedded or loaded from a
                     directory), LocalizedString, RequestLocalization
-                    (query, cookie, Accept-Language) and its middleware for
-                    Sable.Web, RequestLocalizationMiddleware; @localizable,
-                    typed accessors checked as the program is compiled
+                    (query, cookie, Accept-Language; its middleware is
+                    Sable.Web.Localization's); @localizable, typed
+                    accessors checked as the program is compiled
 Sable.RateLimiting  RateLimiter: ConcurrencyLimiter, TokenBucketRateLimiter,
                     FixedWindowRateLimiter, SlidingWindowRateLimiter
                     (queues oldest or newest first, cancellation, a
@@ -2278,6 +2278,12 @@ Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
                     what they import, from `grpcFiles()`), and gRPC-Web
                     calls answered in their mode. Not yet: descriptor.proto
                     served by reflection
+Sable.Web.Localization  RequestLocalizationMiddleware: the locale of each
+                    request (Sable.Localization's RequestLocalization), and
+                    the context's localizer and localize
+Sable.Web.Logging   RequestLoggingMiddleware, one event of each request in a
+                    Sable.Logging pipeline, and RequestLogContext, what its
+                    handlers add to it
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1, and the cipher Insecure.Rc4;
                     SHAKE; Hmac, KMAC; Hkdf, CounterKdf (SP 800-108), Pbkdf2,
@@ -2409,8 +2415,7 @@ Sable.Logging       A structured pipeline, Serilog's shape (below):
                     Seq, Elasticsearch, Loki, Splunk, syslog (RFC 5424,
                     UDP and TCP), OTLP, a Sable.Diagnostics LogSink;
                     LogSettings (from a configuration's section, JSON or
-                    TOML); Sable.Hosting's useLogPipeline; Sable.Web's
-                    RequestLoggingMiddleware and RequestLogContext
+                    TOML); Sable.Hosting's useLogPipeline
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -2433,7 +2438,8 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
-Web.Server, Web, Audio, Web.Grpc and Mediator. A core module never imports
+Web.Server, Web, Audio, Web.Grpc, Web.Localization, Web.Logging and
+Mediator. A core module never imports
 an extension, directly or through another (S3239), so a conformance joining
 the two lives in the extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
@@ -4609,7 +4615,9 @@ $row
   stopped, or where the host is not run after all
   (`ApplicationBuilder.onAbandoned`: its build failed, or it was disposed),
   what was logged before there was a pipeline then written to the sinks
-  there were; `RequestLoggingMiddleware` logs one event a request.
+  there were. Sable.Web.Logging's `RequestLoggingMiddleware` logs one event a
+  request: a module of its own, so that a program that logs carries no web
+  server.
 - **What it costs** (`benchmarks/library/log-pipeline-file`, a million
   events of two values through a file sink batching 1,000 at a time):
   638 ms on a loaded 24-core Windows machine, about 1.6 million events a
@@ -5584,7 +5592,9 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   not Fluent are the generator's errors. The generator reads Fluent with a
   scanner of its own, as a generator imports no other module (docs/08 §8.5).
 - **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
-  middleware for a Sable.Web application: it reads the query's `culture`,
+  middleware for a Sable.Web application, in a module of its own,
+  Sable.Web.Localization, so that a program that translates its messages
+  carries no web server. It reads the query's `culture`,
   the `.AspNetCore.Culture` cookie and `Accept-Language` (each may be
   renamed or turned off in its options), asks `RequestLocalization`, and
   leaves the locale and the localizer in the request's context

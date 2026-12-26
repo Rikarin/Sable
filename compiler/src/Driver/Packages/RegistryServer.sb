@@ -41,8 +41,14 @@ struct RegistryTokens {
             throw PackageError("'\(user.name)' is not a user name: lower-case letters, digits, '-' and '_'")
         }
 
+        // Two at once would each write the tokens they read.
+        let held = try RegistryLock.take(root)
+        defer {
+            held.close()
+        }
+
         let token = "sbl_" + Hex.encode(SecureRandom.bytes(24))
-        var all = RegistryTokens.load(root)
+        var all = try RegistryTokens.load(root)
         all.append(RegistryJson.object([
             ("sha256", RegistryJson.string(RegistryTokens.hash(token))),
             ("user", RegistryJson.string(user.name)),
@@ -50,12 +56,18 @@ struct RegistryTokens {
             ("reserved", RegistryJson.bool(user.reserved)),
         ]))
         let path = RegistryTokens.pathIn(root)
+        // Written whole beside it and moved, so that no one reads half of it,
+        // and nothing is lost where the disk is full.
+        let temporary = path + ".tmp"
         do {
-            try Directory.create(root, recursive: true)
-            try File.write(path, RegistryJson.indented(RegistryJson.object([("tokens", RegistryJson.list(all))])) + "\n")
+            try File.write(temporary, "")
             if Library.hostOs() != "windows" {
-                try File.setPermissions(path, FilePermissions(mode: 0o600))
+                // Its owner's alone, before anything is in it.
+                try File.setPermissions(temporary, FilePermissions(mode: 0o600))
             }
+
+            try File.write(temporary, RegistryJson.indented(RegistryJson.object([("tokens", RegistryJson.list(all))])) + "\n")
+            try File.move(from: temporary, to: path, overwrite: true)
         } catch {
             throw PackageError("\(path): \(error)")
         }
@@ -64,9 +76,9 @@ struct RegistryTokens {
     }
 
     /// Whom a token stands for; none for one the server never issued.
-    static fn find(_ root: String, _ token: String) -> RegistryUser? {
+    static fn find(_ root: String, _ token: String) throws(PackageError) -> RegistryUser? {
         let hash = RegistryTokens.hash(token)
-        for t in RegistryTokens.load(root) {
+        for t in try RegistryTokens.load(root) {
             guard let known = ClangJson.string(t, "sha256"), RegistryTokens.same(known, hash) else {
                 continue
             }
@@ -94,14 +106,28 @@ struct RegistryTokens {
         return difference == 0
     }
 
-    static fn load(_ root: String) -> ClangNode[] {
+    /// The tokens issued: none where there is no file of them. One that
+    /// cannot be read, or is damaged, is an error and not an empty one, which
+    /// the next token would be written over (#3094).
+    static fn load(_ root: String) throws(PackageError) -> ClangNode[] {
         let path = RegistryTokens.pathIn(root)
         if !File.exists(path) {
             return []
         }
 
-        let (parsed, _) = RegistryJson.parse((try? File.read(path)) ?? "")
-        return ClangJson.items(ClangJson.get(parsed, "tokens"))
+        var text = ""
+        do {
+            text = try File.read(path)
+        } catch {
+            throw PackageError("\(path): \(error)")
+        }
+
+        let (parsed, why) = RegistryJson.parse(text)
+        guard let all = ClangJson.get(parsed, "tokens")?.items else {
+            throw PackageError("\(path) is damaged (\(why.isEmpty ? "it has no list of tokens" : why)), and is left as it is: put back a copy of it, or remove it, and issue every token again")
+        }
+
+        return all
     }
 
     static fn hash(_ token: String) -> String => "\(HashAlgorithm.Sha256.digest(of: token.utf8Bytes()))"
@@ -385,7 +411,17 @@ struct RegistryServer {
             throw RegistryRefusal(status: 401, message: "this needs a token: 'sable login'")
         }
 
-        guard let user = RegistryTokens.find(root, String(header.dropFirst(7)).trimmed()) else {
+        var found: RegistryUser? = none
+        do {
+            found = try RegistryTokens.find(root, String(header.dropFirst(7)).trimmed())
+        } catch {
+            // Whoever runs the server is told what is wrong; whoever asks,
+            // only that it is not their token.
+            Lines.error("sable: \(error.message)")
+            throw RegistryRefusal(status: 500, message: "the registry cannot read its tokens")
+        }
+
+        guard let user = found else {
             throw RegistryRefusal(status: 401, message: "an unknown token")
         }
 

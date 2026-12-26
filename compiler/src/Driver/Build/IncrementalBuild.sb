@@ -565,6 +565,55 @@ final class ProgramSources {
     }
 }
 
+/// Each unit's interface (IncrementalBuild.interfacesOf).
+struct UnitInterfaces {
+    /// Those of each unit's files, and where each unit's is kept.
+    var faces: FileInterface[][]
+    var files: String[]
+
+    /// The types the program declares, and the library's that its extensions
+    /// may extend; and the names each file of the library may declare a type
+    /// by, where that was asked.
+    var types: DeclaredTypes
+    var libraryFileTypes: Set<String>[]
+}
+
+/// What the program's units and modules declare, import and spell out
+/// (IncrementalBuild.modulesOf).
+struct UnitModules {
+    /// Of each unit, and of each module by its name.
+    var facts: UnitFacts[]
+
+    /// Each file's module, "" for one that declares none.
+    var ofFiles: String[][]
+    var byName: Dictionary<String, UnitFacts>
+
+    /// What each unit is handed by a 'public import', as a key says it.
+    var handedTo: String[]
+}
+
+/// The hashes of what each unit declares (IncrementalBuild.printsOf).
+struct UnitPrints {
+    var interfaces: String[]
+    var shapes: String[]
+    var extensionShapes: String[]
+
+    /// Of every extension of the program's.
+    var extensions: String
+
+    /// Whether an extension conforms a type; the conformances that reach
+    /// each unit, and the standard library.
+    var conforming: Bool
+    var conformances: String[]
+    var library: String
+}
+
+/// Every unit's declarations by name (IncrementalBuild.declarationsByName).
+struct NamedDeclarations {
+    var declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[]>
+    var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, apart: Bool, module: String)[]>
+}
+
 /// The libraries a build compiled separately makes, those its cache has not:
 /// each pass of the build (IncrementalBuild.pass) lowers the ones it has
 /// everything for — the standard library, then the dependencies compiled
@@ -1346,85 +1395,11 @@ struct IncrementalBuild {
         // which of the types its extensions extend the program declares
         // concretely; otherwise worked out from the unit's source and the
         // .sbi written.
-        var faces: FileInterface[][] = []
         let interfaces = Path.join(cacheDirectory, "interfaces")
-        var interfaceFiles: String[] = []
         var started = BuildTimings.start(timings)
-        var ownTrees: SourceFile[] = []
-        for unit in own {
-            ownTrees.append(contentsOf: unit.trees)
-        }
-
-        // Only the names the program's extensions extend are asked about: a
-        // file of the standard library that declares a type of none of them
-        // is not read. Nor is it for a name that is a type of the module that
-        // extends it; one another module of the program has a type of may be
-        // the library's all the same (#2932).
-        let extendedNames = InterfaceFingerprint.namesOfOthers(ownTrees)
-
-        var libraryFileTypes = extendedNames.isEmpty ? [] : IncrementalBuild.typeWords(standard.trees)
-        var naming = ownTrees
-        if !extendedNames.isEmpty {
-            for (i, names) in libraryFileTypes.enumerated() {
-                if extendedNames.contains(where: { names.contains($0) }) {
-                    naming.append(standard.trees[i])
-                }
-            }
-        }
-
-        let types = InterfaceFingerprint.typeNames(naming)
-        let concrete = InterfaceFingerprint.concreteOf(types)
-        var read = 0
-        for i in 0..<own.count {
-            let unit = own[i]
-            var extended: String[] = []
-            for tree in unit.trees {
-                for name in InterfaceFingerprint.extendedNames(tree) {
-                    if concrete.contains(name) && !extended.contains(name) {
-                        extended.append(name)
-                    }
-                }
-            }
-
-            extended.sort()
-            interfaceFiles.append(IncrementalBuild.interfacePath(interfaces, settingsKey, unit.name, fileHashes[i]))
-            if let file = known[i], file.assumed == extended {
-                var unitFaces: FileInterface[] = []
-                for entry in file.files {
-                    unitFaces.append(entry.face)
-                }
-
-                faces.append(unitFaces)
-                read += 1
-                continue
-            }
-
-            unit.trees = sources.full(i)
-            var unitFaces: FileInterface[] = []
-            var named: (file: String, face: FileInterface)[] = []
-            for j in 0..<unit.trees.count {
-                let tree = unit.trees[j]
-                let face = InterfaceFingerprint.of(tree, concrete)
-                unitFaces.append(face)
-                named.append((file: tree.path, face: face))
-            }
-
-            faces.append(unitFaces)
-            let written = InterfaceFile(unit.name, extended, named)
-            written.writeTo(interfaceFiles[i])
-            if let owner = plans[i].packageUnit {
-                // For every project that uses the dependency: written
-                // whole, once, as the cache's entries are.
-                _ = cache.getOrCreate(IncrementalBuild.sharedInterfaceKey(cache, owner, fileHashes[i], settings), settings.profile, { temporary in
-                    let file = Path.join(temporary, IncrementalBuild.sharedInterfaceFile)
-                    written.writeTo(file)
-                    return File.exists(file) ? NativeBuildResult(true, "") : NativeBuildResult(false, "could not write '\(file)'")
-                })
-            }
-        }
-
-        timings?.count("interfaces read", by: read)
+        let declared = IncrementalBuild.interfacesOf(own, standard, sources, known, fileHashes, settings, settingsKey, interfaces, cache, timings)
         BuildTimings.end(timings, "interface", started)
+        let faces = declared.faces
 
         // A program that may read a type's fields from its metadata has
         // every unit's metadata carry them, as it would compiled whole: the
@@ -1440,380 +1415,32 @@ struct IncrementalBuild {
         // standard library depends on no unit of the
         // program, and every unit on it.
         started = BuildTimings.start(timings)
-        var facts: UnitFacts[] = []
-        // Each file's module, "" for one that declares none; and what each
-        // module's files declare, import and spell out.
-        var fileModules: String[][] = []
-        var moduleFacts: Dictionary<String, UnitFacts> = [:]
-        for i in 0..<own.count {
-            var modules = Set<String>()
-            var imports = Set<String>()
-            var references = Set<String>()
-            var aliased = Set<String>()
-            var declaring: String[] = []
-            for j in 0..<own[i].trees.count {
-                let (moduleName, imported, aliases) = UnitFacts.of(own[i].trees[j])
-                declaring.append(moduleName ?? "")
-                if let name = moduleName {
-                    var seen = moduleFacts[name] ?? UnitFacts(modules: Set([name]), imports: Set(), references: Set())
-                    var importing = seen.imports
-                    var spelled = seen.references
-                    var aliasing = seen.aliased
-                    for one in imported {
-                        importing.insert(one)
-                    }
-
-                    for one in aliases {
-                        aliasing.insert(one)
-                    }
-
-                    if j < faces[i].count {
-                        for reference in faces[i][j].references {
-                            spelled.insert(reference)
-                        }
-                    }
-
-                    seen = UnitFacts(modules: seen.modules, imports: importing, references: spelled, aliased: aliasing)
-                    moduleFacts[name] = seen
-                }
-
-                if let name = moduleName {
-                    modules.insert(name)
-                }
-
-                for name in imported {
-                    imports.insert(name)
-                }
-
-                for name in aliases {
-                    aliased.insert(name)
-                }
-            }
-
-            for face in faces[i] {
-                for reference in face.references {
-                    references.insert(reference)
-                }
-            }
-
-            facts.append(UnitFacts(modules: modules, imports: imports, references: references, aliased: aliased))
-            fileModules.append(declaring)
-        }
-
-        // What a 'public import' hands on, the units importing its module
-        // see too, as if they said it: so it is in their keys as well.
-        var handing: (giver: String, given: String, written: String)[] = []
-        for unit in own {
-            for tree in unit.trees {
-                handing.append(contentsOf: UnitFacts.handing(tree))
-            }
-        }
-
-        var handedTo: String[] = []
-        for i in 0..<facts.count {
-            let handed = UnitFacts.handed(facts[i].imports, handing)
-            facts[i] = facts[i].with(handed: handed)
-            handedTo.append(handed.map { $0.giver + ": " + $0.written }.sorted().joined(separator: "\n"))
-        }
-
-        if !handing.isEmpty {
-            for (name, seen) in moduleFacts {
-                moduleFacts[name] = seen.with(handed: UnitFacts.handed(seen.imports, handing))
-            }
-        }
-
-        let dependencies = UnitGraph.dependencies(facts)
-        // Each unit's interface, and its shape: the same without its
-        // tokens' places (#921). The unit that sets up the globals takes
-        // the places of every unit and every extension; any other, the
-        // shape of the extensions of the units it depends on, and the places
-        // of what it names.
-        var unitInterfaces: String[] = []
-        var unitShapes: String[] = []
-        var allExtensions: String[] = []
-        var extensionShapes: String[] = []
-        var extending: ExtensionPrint[] = []
-        for i in 0..<own.count {
-            var parts: String[] = []
-            var shaped: String[] = []
-            var extended: String[] = []
-            for j in 0..<own[i].trees.count {
-                parts.append(own[i].trees[j].path + "=" + faces[i][j].fingerprint)
-                shaped.append(own[i].trees[j].path + "=" + faces[i][j].shape)
-                allExtensions.append(faces[i][j].extensions)
-                extended.append(faces[i][j].extensionsShape)
-                extending.append(contentsOf: faces[i][j].extending)
-            }
-
-            unitInterfaces.append(IncrementalBuild.hash(parts.joined(separator: "\n")))
-            unitShapes.append(IncrementalBuild.hash(shaped.joined(separator: "\n")))
-            extensionShapes.append(IncrementalBuild.hash(extended.joined(separator: "\n")))
-        }
-
-        let extensions = IncrementalBuild.hash(allExtensions.joined(separator: "\n"))
-        // The conformances the program's extensions declare that reach each
-        // unit: of the types it can see, those it and the units it depends
-        // on declare and the standard library's (#1413).
-        let conforming = extending.contains(where: { $0.conforms })
-        var libraryTypes = Set<String>()
-        var unitTypes: Set<String>[] = []
-        if conforming {
-            if libraryFileTypes.isEmpty {
-                libraryFileTypes = IncrementalBuild.typeWords(standard.trees)
-            }
-
-            for names in libraryFileTypes {
-                libraryTypes.formUnion(names)
-            }
-
-            for unit in own {
-                unitTypes.append(InterfaceFingerprint.declaredTypeNames(unit.trees))
-            }
-        }
-
-        let libraryConformances = IncrementalBuild.conformances(extending, types, seen: libraryTypes)
-        var conformances: String[] = []
-        for k in 0..<own.count {
-            if !conforming {
-                conformances.append("none")
-                continue
-            }
-
-            var seen = libraryTypes.union(unitTypes[k])
-            for j in dependencies[k] {
-                seen.formUnion(unitTypes[j])
-            }
-
-            conformances.append(IncrementalBuild.conformances(extending, types, seen: seen))
-        }
+        let modules = IncrementalBuild.modulesOf(own, faces)
+        let dependencies = UnitGraph.dependencies(modules.facts)
+        let prints = IncrementalBuild.printsOf(own, standard, declared, dependencies)
 
         // Whether the metadata a unit writes carries field descriptors: in
         // the libraries' entries by their options (codeOptions).
         let fields = settings.fieldDescriptors ? "\nfields" : ""
-        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(libraryConformances)\(fields)")
-        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, libraryConformances)
+        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(prints.library)\(fields)")
+        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, prints.library)
         standard.entry = standardEntry
 
-        // A dependency's entry: its source, and the entries it was compiled
-        // against — the standard library's, and its own dependencies', each
-        // worked out before it (they come after it).
-        var byName: Dictionary<String, Int> = [:]
-        for i in 0..<own.count {
-            byName[own[i].name] = i
-        }
+        let dependencyEntries = IncrementalBuild.keyDependencies(own, plans, prints.conformances, standardEntry, settings, cache)
 
-        var i = own.count - 1
-        while i >= 0 {
-            if let owner = plans[i].packageUnit {
-                var features: String[] = []
-                for file in plans[i].files {
-                    for feature in file.features {
-                        if !features.contains(feature) {
-                            features.append(feature)
-                        }
-                    }
-                }
-
-                var options = settings.forLibrary.codeOptions
-                options.append("conformances=\(conformances[i])")
-                var entries = [standardEntry.hash]
-                for dependency in owner.dependencies {
-                    if let index = byName[dependency], let entry = own[index].entry {
-                        entries.append(entry.hash)
-                    }
-                }
-
-                own[i].entry = cache.key("library", owner.name, owner.version, own[i].contentHash, settings.native.targetOrHost.triple, options, features: features, dependencies: entries)
-            }
-
-            i -= 1
-        }
-
-        // A unit makes what its libraries ask of its types (#953), which
-        // their code says: the standard library's is in its key, and a
-        // dependency's here.
-        var libraryEntries: String[] = []
-        for unit in own {
-            if let entry = unit.entry {
-                libraryEntries.append(entry.hash)
-            }
-        }
-
-        let dependencyEntries = libraryEntries.joined(separator: ",")
-
-        // Every unit's declarations by the name each declares, once.
-        var declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[]> = [:]
-        for d in 0..<own.count {
-            for j in 0..<faces[d].count {
-                for print in faces[d][j].declarations {
-                    declared[print.name, default: []].append((unit: d, print: print, module: j < fileModules[d].count ? fileModules[d][j] : ""))
-                }
-            }
-        }
-
-        // Every member of a type or an extension whose code another unit
-        // lowers, by the names a unit lowering it writes; where extensions
-        // conform a type, any unit may lower an extension's ('apart'), as
-        // what meets the conformance. And an extension's other members, for
-        // what their signatures mention. One that may meet a protocol's
-        // requirement is under the type's name too (ConformedTypes).
-        let met = ConformedTypes(faces)
-        var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, apart: Bool, module: String)[]> = [:]
-        for d in 0..<own.count {
-            for j in 0..<faces[d].count {
-                let face = faces[d][j]
-                let moduleName = j < fileModules[d].count ? fileModules[d][j] : ""
-                for (prints, extends, apart) in [(face.placed, false, false), (face.placedExtensions, true, conforming), (face.unplacedExtensions, true, false)] {
-                    for print in prints {
-                        let reached = extends && met.aliases[print.owner] != none ? ConformedTypes.unwritten(print) : print
-                        placed[print.name, default: []].append((unit: d, print: reached, extending: extends, apart: apart, module: moduleName))
-                        if extends {
-                            for name in met.reaching(print) {
-                                placed[name, default: []].append((unit: d, print: ConformedTypes.unwritten(print), extending: true, apart: apart, module: moduleName))
-                            }
-                        }
-                    }
-                }
-
-                for made in face.makeup {
-                    for name in met.reaching(made) {
-                        placed[name, default: []].append((unit: d, print: DeclarationPrint(name: name, fingerprint: "conforms", mentions: made.names), extending: true, apart: false, module: moduleName))
-                    }
-                }
-            }
-        }
-
-        // The modules each unit's own names can name: those it declares
-        // and imports, and those its dotted names start with.
-        var allModules = Set<String>()
-        for unitFacts in facts {
-            for moduleName in unitFacts.modules {
-                allModules.insert(moduleName)
-            }
-        }
-
-        var moduleSees: Dictionary<String, Set<String>> = [:]
-        for (moduleName, seen) in moduleFacts {
-            moduleSees[moduleName] = IncrementalBuild.visibleModules(seen, allModules)
-        }
-
-        // Whether the program starts in its package's library, for want of a
-        // start in its own file: the unit that has it makes the C 'main',
-        // which it does not for another program of the package (#2100).
-        let startsLater = !Compilation.anyStarts(own[0].trees)
-        var used = 0
-        for k in 0..<own.count {
-            let visible = IncrementalBuild.visibleModules(facts[k], allModules)
-            let starts = k > 0 && startsLater && own[k].trees.contains(where: { Compilation.mayStart(in: $0, first: own[0].trees[0]) }) && Compilation.anyStarts(own[k].trees) ? "\nstarts" : ""
-            let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, extensionShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)\(starts)")
-            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(handedTo[k])\(fields)\(starts)")
-            own[k].sees = IncrementalBuild.hash("\(k == 0 ? extensions : conformances[k])\n\(seen)")
-            if !own[k].isLibrary {
-                own[k].fields = IncrementalBuild.settingFields(settingsKey)
-                for j in 0..<plans[k].files.count {
-                    own[k].fields.add("source", name: plans[k].files[j].name, fileHashes[k][j])
-                }
-
-                own[k].fields.add("library", standard.contentHash)
-                own[k].fields.add("conformances", k == 0 ? extensions : conformances[k])
-                own[k].fields.add("declarations", IncrementalBuild.hash(seen))
-                own[k].fields.add("imports", handedTo[k])
-                own[k].fields.add("fields", IncrementalBuild.capital(settings.fieldDescriptors))
-                for unit in own {
-                    if let entry = unit.entry {
-                        own[k].fields.add("dependency", name: unit.packageName, entry.hash)
-                    }
-                }
-            }
-        }
-
+        let used = IncrementalBuild.keyUnits(own, plans, standard, declared.faces, modules, dependencies, prints, settings, settingsKey, fileHashes, dependencyEntries, fields)
         if made.records.isEmpty {
             timings?.count("declarations keyed by name", by: used)
         }
 
         BuildTimings.end(timings, "unit graph", started)
 
-        for unit in units {
-            if unit.isLibrary {
-                let kept = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, settings.native.targetOrHost, records: made.records[unit.name])
-                unit.library = kept
-                unit.objectPath = kept.objectPath
-                unit.abiPath = kept.abi
-                unit.cached = kept.exists || made.records[unit.name] != none
-            } else {
-                unit.objectPath = Path.join(objects, unit.key + ".o")
-                unit.abiPath = Path.withoutExtension(unit.objectPath) + ".abi"
-                // Its object, or each of its parts' (UnitParts).
-                if let context = partsContext, !File.exists(unit.objectPath) {
-                    unit.partObjects = UnitParts.objects(unit.partsPath, context)
-                }
+        IncrementalBuild.findKept(units, made, settings, objects, partsContext, cache)
 
-                // Its warnings too, which a build that reuses it says again.
-                unit.cached = (File.exists(unit.objectPath) || unit.partObjects != none) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
-                    && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
-            }
-        }
-
-        // One compiled against what other units' functions said then, which
-        // its key does not say (#1057): undo a change, and each unit is
-        // found by its key, one of them as it was compiled against the
-        // change (#2938).
-        for unit in IncrementalBuild.misled(own, units, anew) {
-            unit.cached = false
-            unit.missed = "a function it calls keeps or gives something else of what it is lent"
-        }
-
-        // The unit that sets up the globals orders them by what the bodies of
-        // other units' functions read (#522), which their interfaces leave
-        // out: it is compiled again when a file it read has changed.
-        var fileHash: Dictionary<String, String> = [:]
-        for k in 0..<own.count {
-            for j in 0..<plans[k].files.count {
-                fileHash["\(own[k].name)\t\(plans[k].files[j].name)"] = fileHashes[k][j]
-            }
-        }
-
+        let fileHash = IncrementalBuild.hashesByFile(own, plans, fileHashes)
         let entryUnit = own[0]
-        if !entryUnit.isLibrary && entryUnit.cached && File.exists(entryUnit.readsPath), let lines = try? File.readLines(entryUnit.readsPath) {
-            for line in lines {
-                guard let pair = IncrementalBuild.splitAtTab(line, last: true), !pair.0.isEmpty else {
-                    continue
-                }
-
-                if fileHash[pair.0] != pair.1 {
-                    entryUnit.cached = false
-                    entryUnit.missed = "\(IncrementalBuild.splitAtTab(pair.0, last: false)?.1 ?? pair.0) changed, by whose code the globals are ordered"
-                    break
-                }
-            }
-        }
-
-        // A unit whose code tries each type that conforms to a protocol in
-        // turn has those of every unit, whose names it need not write: it is
-        // compiled again when one declares something else (#953).
-        let everyShape = IncrementalBuild.hash(unitShapes.joined(separator: "\n"))
-        for unit in own {
-            if !unit.isLibrary && unit !== entryUnit && unit.cached && unit.triesEach && (try? File.read(unit.triedPath)) != everyShape {
-                unit.cached = false
-                unit.missed = "it tries every type that conforms to a protocol, and those changed"
-                unit.lines = none
-            }
-        }
-
-        // It makes what the program's other units ask about each other's
-        // types (#953), which their keys do not say: it is compiled again
-        // when they ask for something else. What one compiled now will ask
-        // is taken to be as it was, and compared once it is known.
-        var asksKnown = true
-        for unit in own {
-            asksKnown = asksKnown && (unit.isLibrary || unit === entryUnit || unit.cached)
-        }
-
-        if asksKnown && entryUnit.cached && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
-            entryUnit.cached = false
-            entryUnit.missed = "other units ask something else of each other's types"
-        }
+        let everyShape = IncrementalBuild.hash(prints.shapes.joined(separator: "\n"))
+        IncrementalBuild.findMissed(units, own, plans, standard, anew, fileHash, everyShape)
 
         // The libraries before the program (LibrariesMade): of those not
         // kept, the ones that need none that is not.
@@ -2089,37 +1716,9 @@ struct IncrementalBuild {
                 }
             }
 
-            // The libraries first: the standard library, then each
-            // dependency after those it depends on, which come after it.
             var promised: Dictionary<String, String> = [:]
 
-            var ordered: BuildUnit[] = []
-            var k = stale.count - 1
-            while k >= 0 {
-                if stale[k].isLibrary {
-                    ordered.append(stale[k])
-                }
-
-                k -= 1
-            }
-
-            // Then the program's other units, each after those it depends
-            // on, which come after it, so that it is checked against what
-            // root inference said of their functions (#1057). The unit the
-            // program starts in last: what it makes for the others is what
-            // they ask.
-            k = stale.count - 1
-            while k >= 0 {
-                if !stale[k].isLibrary && stale[k] !== own[0] {
-                    ordered.append(stale[k])
-                }
-
-                k -= 1
-            }
-
-            if !own[0].isLibrary && !own[0].cached && !own[0].waits {
-                ordered.append(own[0])
-            }
+            var ordered = IncrementalBuild.loweringOrder(stale, own)
 
             // What root inference said of the functions of the units kept,
             // and of each unit as it is lowered, for those lowered after it
@@ -2326,27 +1925,7 @@ struct IncrementalBuild {
                 }
 
                 if entry && !unit.isLibrary {
-                    var owner: Dictionary<SourceFile, String> = [:]
-                    for other in own {
-                        for tree in other.trees {
-                            owner[tree] = other.name
-                        }
-                    }
-
-                    var reads: String[] = []
-                    for tree in lowered.readForOrder {
-                        if let name = owner[tree], let hash = fileHash["\(name)\t\(tree.path)"] {
-                            reads.append("\(name)\t\(tree.path)\t\(hash)")
-                        }
-                    }
-
-                    reads.sort()
-                    let text = TextBuilder()
-                    for line in reads {
-                        text.append(line + Platform.newline)
-                    }
-
-                    _ = try? File.write(unit.readsPath, text.build())
+                    IncrementalBuild.writeReads(unit, own, lowered.readForOrder, fileHash)
                 }
 
                 unit.lines = lowered.asks
@@ -2386,7 +1965,7 @@ struct IncrementalBuild {
                     }
 
                     if !lowered.raw.isEmpty || settings.inParts && settings.keepsBodies && !lowered.parts.isEmpty {
-                        IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, types.concrete.union(types.generic).union(types.abstracted), fronts)
+                        IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, declared.types.concrete.union(declared.types.generic).union(declared.types.abstracted), fronts)
                     }
 
                     IncrementalBuild.writeFields(IncrementalBuild.fieldsPath(cacheDirectory, unit.name), unit.key, unit.fields)
@@ -2503,57 +2082,647 @@ struct IncrementalBuild {
             return IncrementalBuild.fallBack("the units '\(found.first)' and '\(found.second)' disagree about \(found.type)", found.shapes, sources, settings, executable, cache, timings, progress)
         }
 
-        _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
-        let linking = steps.begin(.Link, unit: own[0].name, counts: "objects", total: IncrementalBuild.linkInputs(units, settings).count + 1)
-        // The program's units' objects, then the libraries' archives, the
-        // runtime's last: a linker takes from an archive only the members
-        // what came before it needs; one that optimizes across units takes
-        // them in another order (linkInputs). A plugin: its units — the
-        // libraries' first, its own last — and their start, with no runtime:
-        // the program's serves it. A program that loads plugins: its
-        // runtime's symbols, for them.
-        if let manifest = settings.pluginManifest {
-            // A patch has its own units alone: the program has the rest.
-            var names = settings.hotPatch ? [] : [standard.name]
-            var k = own.count - 1
-            while k >= 1 {
-                names.append(own[k].name)
-                k -= 1
-            }
+        var outcome = BuildOutcome(true, [], "incremental", stale.count + made.records.count, units.count - stale.count - made.records.count)
+        outcome.warnings = warnings
+        if settings.pluginManifest != none {
+            return IncrementalBuild.linkPlugin(units, own, standard, settings, executable, cacheDirectory, objects, outcome, timings)
+        }
 
-            names.append(own[0].name)
-            let glue = LlvmEmitter.pluginGlueUnit(manifest, names, target)
-            let gluePath = Path.join(objects, "plugin-" + IncrementalBuild.hash(glue.key).slice(from: 0, to: 16) + (target.platform == .Windows ? ".obj" : ".o"))
-            var compiledGlue = NativeBuildResult(true, "")
-            if !File.exists(gluePath) {
-                compiledGlue = LlvmCompile.compile(glue.ir, gluePath, settings.native, unit: "plugin")
-            } else {
-                glue.ir.discard()
-            }
+        if let failed = IncrementalBuild.link(units, own, sources, settings, executable, cacheDirectory, objects, runtime, cache, timings, progress, warnings) {
+            return failed
+        }
 
-            if !compiledGlue.succeeded {
-                linking.end(timings, "link")
-                return .failed(["the plugin did not link:\n\(compiledGlue.output)"])
-            }
+        IncrementalBuild.countParsed(own, standard, timings)
+        started = BuildTimings.start(timings)
+        IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, objects, partsContext)
+        IncrementalBuild.collectInterfaces(interfaces, declared.files)
 
-            var parts = [gluePath]
-            for unit in units {
-                if !settings.hotPatch || !unit.isLibrary {
-                    parts.append(unit.linked)
+        // The standard library's entry, with its symbols, for a program
+        // that conforms no type of the library's by extension: proof that the
+        // library checks cleanly, which a fresh process then need not learn
+        // again.
+        if prints.library == "none", let kept = standard.library, File.exists(kept.symbols) {
+            LibraryCheck.markChecked(standard.trees, program[0].options, cache.root)
+        }
+
+        BuildTimings.end(timings, "cache upkeep", started)
+        return outcome
+    }
+
+    /// Each unit's interface, read or worked out, and what of the program's and
+    /// the library's types they were made with.
+    static fn interfacesOf(
+        _ own: BuildUnit[], _ standard: BuildUnit, _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ settings: BuildSettings,
+        _ settingsKey: String, _ interfaces: String, _ cache: BuildCache, _ timings: BuildTimings?
+    ) -> UnitInterfaces {
+        var faces: FileInterface[][] = []
+        var interfaceFiles: String[] = []
+        var ownTrees: SourceFile[] = []
+        for unit in own {
+            ownTrees.append(contentsOf: unit.trees)
+        }
+
+        // Only the names the program's extensions extend are asked about: a
+        // file of the standard library that declares a type of none of them
+        // is not read. Nor is it for a name that is a type of the module that
+        // extends it; one another module of the program has a type of may be
+        // the library's all the same (#2932).
+        let extendedNames = InterfaceFingerprint.namesOfOthers(ownTrees)
+
+        let libraryFileTypes = extendedNames.isEmpty ? [] : IncrementalBuild.typeWords(standard.trees)
+        var naming = ownTrees
+        if !extendedNames.isEmpty {
+            for (i, names) in libraryFileTypes.enumerated() {
+                if extendedNames.contains(where: { names.contains($0) }) {
+                    naming.append(standard.trees[i])
+                }
+            }
+        }
+
+        let types = InterfaceFingerprint.typeNames(naming)
+        let concrete = InterfaceFingerprint.concreteOf(types)
+        var read = 0
+        for i in 0..<own.count {
+            let unit = own[i]
+            var extended: String[] = []
+            for tree in unit.trees {
+                for name in InterfaceFingerprint.extendedNames(tree) {
+                    if concrete.contains(name) && !extended.contains(name) {
+                        extended.append(name)
+                    }
                 }
             }
 
-            let plugin = NativeObjects.linkLibrary(parts, executable, .Dynamic, settings.linking, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
-            linking.end(timings, "link")
-            if !plugin.succeeded {
-                return .failed(["the plugin did not link:\n\(plugin.output)"])
+            extended.sort()
+            interfaceFiles.append(IncrementalBuild.interfacePath(interfaces, settingsKey, unit.name, fileHashes[i]))
+            if let file = known[i], file.assumed == extended {
+                var unitFaces: FileInterface[] = []
+                for entry in file.files {
+                    unitFaces.append(entry.face)
+                }
+
+                faces.append(unitFaces)
+                read += 1
+                continue
             }
 
-            var outcome = BuildOutcome(true, [], "incremental", stale.count + made.records.count, units.count - stale.count - made.records.count)
-            outcome.warnings = warnings
+            unit.trees = sources.full(i)
+            var unitFaces: FileInterface[] = []
+            var named: (file: String, face: FileInterface)[] = []
+            for j in 0..<unit.trees.count {
+                let tree = unit.trees[j]
+                let face = InterfaceFingerprint.of(tree, concrete)
+                unitFaces.append(face)
+                named.append((file: tree.path, face: face))
+            }
+
+            faces.append(unitFaces)
+            let written = InterfaceFile(unit.name, extended, named)
+            written.writeTo(interfaceFiles[i])
+            if let owner = sources.plans[i].packageUnit {
+                // For every project that uses the dependency: written
+                // whole, once, as the cache's entries are.
+                _ = cache.getOrCreate(IncrementalBuild.sharedInterfaceKey(cache, owner, fileHashes[i], settings), settings.profile, { temporary in
+                    let file = Path.join(temporary, IncrementalBuild.sharedInterfaceFile)
+                    written.writeTo(file)
+                    return File.exists(file) ? NativeBuildResult(true, "") : NativeBuildResult(false, "could not write '\(file)'")
+                })
+            }
+        }
+
+        timings?.count("interfaces read", by: read)
+        return UnitInterfaces(faces: faces, files: interfaceFiles, types: types, libraryFileTypes: libraryFileTypes)
+    }
+
+    /// What each unit's files, and each module's, declare, import and spell out.
+    static fn modulesOf(_ own: BuildUnit[], _ faces: FileInterface[][]) -> UnitModules {
+        var facts: UnitFacts[] = []
+        // Each file's module, "" for one that declares none; and what each
+        // module's files declare, import and spell out.
+        var fileModules: String[][] = []
+        var moduleFacts: Dictionary<String, UnitFacts> = [:]
+        for i in 0..<own.count {
+            var modules = Set<String>()
+            var imports = Set<String>()
+            var references = Set<String>()
+            var aliased = Set<String>()
+            var declaring: String[] = []
+            for j in 0..<own[i].trees.count {
+                let (moduleName, imported, aliases) = UnitFacts.of(own[i].trees[j])
+                declaring.append(moduleName ?? "")
+                if let name = moduleName {
+                    var seen = moduleFacts[name] ?? UnitFacts(modules: Set([name]), imports: Set(), references: Set())
+                    var importing = seen.imports
+                    var spelled = seen.references
+                    var aliasing = seen.aliased
+                    for one in imported {
+                        importing.insert(one)
+                    }
+
+                    for one in aliases {
+                        aliasing.insert(one)
+                    }
+
+                    if j < faces[i].count {
+                        for reference in faces[i][j].references {
+                            spelled.insert(reference)
+                        }
+                    }
+
+                    seen = UnitFacts(modules: seen.modules, imports: importing, references: spelled, aliased: aliasing)
+                    moduleFacts[name] = seen
+                }
+
+                if let name = moduleName {
+                    modules.insert(name)
+                }
+
+                for name in imported {
+                    imports.insert(name)
+                }
+
+                for name in aliases {
+                    aliased.insert(name)
+                }
+            }
+
+            for face in faces[i] {
+                for reference in face.references {
+                    references.insert(reference)
+                }
+            }
+
+            facts.append(UnitFacts(modules: modules, imports: imports, references: references, aliased: aliased))
+            fileModules.append(declaring)
+        }
+
+        // What a 'public import' hands on, the units importing its module
+        // see too, as if they said it: so it is in their keys as well.
+        var handing: (giver: String, given: String, written: String)[] = []
+        for unit in own {
+            for tree in unit.trees {
+                handing.append(contentsOf: UnitFacts.handing(tree))
+            }
+        }
+
+        var handedTo: String[] = []
+        for i in 0..<facts.count {
+            let handed = UnitFacts.handed(facts[i].imports, handing)
+            facts[i] = facts[i].with(handed: handed)
+            handedTo.append(handed.map { $0.giver + ": " + $0.written }.sorted().joined(separator: "\n"))
+        }
+
+        if !handing.isEmpty {
+            for (name, seen) in moduleFacts {
+                moduleFacts[name] = seen.with(handed: UnitFacts.handed(seen.imports, handing))
+            }
+        }
+
+        return UnitModules(facts: facts, ofFiles: fileModules, byName: moduleFacts, handedTo: handedTo)
+    }
+
+    /// Each unit's interface, and its shape: the same without its
+    /// tokens' places (#921). The unit that sets up the globals takes
+    /// the places of every unit and every extension; any other, the
+    /// shape of the extensions of the units it depends on, and the places
+    /// of what it names.
+    static fn printsOf(_ own: BuildUnit[], _ standard: BuildUnit, _ declared: UnitInterfaces, _ dependencies: Int[][]) -> UnitPrints {
+        let faces = declared.faces
+        var unitInterfaces: String[] = []
+        var unitShapes: String[] = []
+        var allExtensions: String[] = []
+        var extensionShapes: String[] = []
+        var extending: ExtensionPrint[] = []
+        for i in 0..<own.count {
+            var parts: String[] = []
+            var shaped: String[] = []
+            var extended: String[] = []
+            for j in 0..<own[i].trees.count {
+                parts.append(own[i].trees[j].path + "=" + faces[i][j].fingerprint)
+                shaped.append(own[i].trees[j].path + "=" + faces[i][j].shape)
+                allExtensions.append(faces[i][j].extensions)
+                extended.append(faces[i][j].extensionsShape)
+                extending.append(contentsOf: faces[i][j].extending)
+            }
+
+            unitInterfaces.append(IncrementalBuild.hash(parts.joined(separator: "\n")))
+            unitShapes.append(IncrementalBuild.hash(shaped.joined(separator: "\n")))
+            extensionShapes.append(IncrementalBuild.hash(extended.joined(separator: "\n")))
+        }
+
+        let extensions = IncrementalBuild.hash(allExtensions.joined(separator: "\n"))
+        // The conformances the program's extensions declare that reach each
+        // unit: of the types it can see, those it and the units it depends
+        // on declare and the standard library's (#1413).
+        let conforming = extending.contains(where: { $0.conforms })
+        var libraryTypes = Set<String>()
+        var unitTypes: Set<String>[] = []
+        if conforming {
+            var libraryFileTypes = declared.libraryFileTypes
+            if libraryFileTypes.isEmpty {
+                libraryFileTypes = IncrementalBuild.typeWords(standard.trees)
+            }
+
+            for names in libraryFileTypes {
+                libraryTypes.formUnion(names)
+            }
+
+            for unit in own {
+                unitTypes.append(InterfaceFingerprint.declaredTypeNames(unit.trees))
+            }
+        }
+
+        let libraryConformances = IncrementalBuild.conformances(extending, declared.types, seen: libraryTypes)
+        var conformances: String[] = []
+        for k in 0..<own.count {
+            if !conforming {
+                conformances.append("none")
+                continue
+            }
+
+            var seen = libraryTypes.union(unitTypes[k])
+            for j in dependencies[k] {
+                seen.formUnion(unitTypes[j])
+            }
+
+            conformances.append(IncrementalBuild.conformances(extending, declared.types, seen: seen))
+        }
+
+        return UnitPrints(interfaces: unitInterfaces, shapes: unitShapes, extensionShapes: extensionShapes, extensions: extensions, conforming: conforming, conformances: conformances, library: libraryConformances)
+    }
+
+    /// A dependency's entry: its source, and the entries it was compiled
+    /// against — the standard library's, and its own dependencies', each
+    /// worked out before it (they come after it). All of them are given back.
+    static fn keyDependencies(_ own: BuildUnit[], _ plans: UnitPlan[], _ conformances: String[], _ standardEntry: CacheKey, _ settings: BuildSettings, _ cache: BuildCache) -> String {
+        var byName: Dictionary<String, Int> = [:]
+        for i in 0..<own.count {
+            byName[own[i].name] = i
+        }
+
+        var i = own.count - 1
+        while i >= 0 {
+            if let owner = plans[i].packageUnit {
+                var features: String[] = []
+                for file in plans[i].files {
+                    for feature in file.features {
+                        if !features.contains(feature) {
+                            features.append(feature)
+                        }
+                    }
+                }
+
+                var options = settings.forLibrary.codeOptions
+                options.append("conformances=\(conformances[i])")
+                var entries = [standardEntry.hash]
+                for dependency in owner.dependencies {
+                    if let index = byName[dependency], let entry = own[index].entry {
+                        entries.append(entry.hash)
+                    }
+                }
+
+                own[i].entry = cache.key("library", owner.name, owner.version, own[i].contentHash, settings.native.targetOrHost.triple, options, features: features, dependencies: entries)
+            }
+
+            i -= 1
+        }
+
+        // A unit makes what its libraries ask of its types (#953), which
+        // their code says: the standard library's is in its key, and a
+        // dependency's here.
+        var libraryEntries: String[] = []
+        for unit in own {
+            if let entry = unit.entry {
+                libraryEntries.append(entry.hash)
+            }
+        }
+
+        return libraryEntries.joined(separator: ",")
+    }
+
+    /// Every unit's declarations and placed members by the names they are asked
+    /// for by. 'conforming': whether extensions conform a type.
+    static fn declarationsByName(_ faces: FileInterface[][], _ fileModules: String[][], conforming: Bool) -> NamedDeclarations {
+        // Every unit's declarations by the name each declares, once.
+        var declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[]> = [:]
+        for d in 0..<faces.count {
+            for j in 0..<faces[d].count {
+                for print in faces[d][j].declarations {
+                    declared[print.name, default: []].append((unit: d, print: print, module: j < fileModules[d].count ? fileModules[d][j] : ""))
+                }
+            }
+        }
+
+        // Every member of a type or an extension whose code another unit
+        // lowers, by the names a unit lowering it writes; where extensions
+        // conform a type, any unit may lower an extension's ('apart'), as
+        // what meets the conformance. And an extension's other members, for
+        // what their signatures mention. One that may meet a protocol's
+        // requirement is under the type's name too (ConformedTypes).
+        let met = ConformedTypes(faces)
+        var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, apart: Bool, module: String)[]> = [:]
+        for d in 0..<faces.count {
+            for j in 0..<faces[d].count {
+                let face = faces[d][j]
+                let moduleName = j < fileModules[d].count ? fileModules[d][j] : ""
+                for (prints, extends, apart) in [(face.placed, false, false), (face.placedExtensions, true, conforming), (face.unplacedExtensions, true, false)] {
+                    for print in prints {
+                        let reached = extends && met.aliases[print.owner] != none ? ConformedTypes.unwritten(print) : print
+                        placed[print.name, default: []].append((unit: d, print: reached, extending: extends, apart: apart, module: moduleName))
+                        if extends {
+                            for name in met.reaching(print) {
+                                placed[name, default: []].append((unit: d, print: ConformedTypes.unwritten(print), extending: true, apart: apart, module: moduleName))
+                            }
+                        }
+                    }
+                }
+
+                for made in face.makeup {
+                    for name in met.reaching(made) {
+                        placed[name, default: []].append((unit: d, print: DeclarationPrint(name: name, fingerprint: "conforms", mentions: made.names), extending: true, apart: false, module: moduleName))
+                    }
+                }
+            }
+        }
+
+        return NamedDeclarations(declared: declared, placed: placed)
+    }
+
+    /// Keys each of the program's units by its files and what it sees, and counts
+    /// the declarations looked at. 'fields': whether metadata carries field
+    /// descriptors, as a key says it.
+    static fn keyUnits(
+        _ own: BuildUnit[], _ plans: UnitPlan[], _ standard: BuildUnit, _ faces: FileInterface[][], _ modules: UnitModules, _ dependencies: Int[][], _ prints: UnitPrints,
+        _ settings: BuildSettings, _ settingsKey: String, _ fileHashes: String[][], _ dependencyEntries: String, _ fields: String
+    ) -> Int {
+        let named = IncrementalBuild.declarationsByName(faces, modules.ofFiles, conforming: prints.conforming)
+
+        // The modules each unit's own names can name: those it declares
+        // and imports, and those its dotted names start with.
+        var allModules = Set<String>()
+        for unitFacts in modules.facts {
+            for moduleName in unitFacts.modules {
+                allModules.insert(moduleName)
+            }
+        }
+
+        var moduleSees: Dictionary<String, Set<String>> = [:]
+        for (moduleName, seen) in modules.byName {
+            moduleSees[moduleName] = IncrementalBuild.visibleModules(seen, allModules)
+        }
+
+        // Whether the program starts in its package's library, for want of a
+        // start in its own file: the unit that has it makes the C 'main',
+        // which it does not for another program of the package (#2100).
+        let startsLater = !Compilation.anyStarts(own[0].trees)
+        var used = 0
+        for k in 0..<own.count {
+            let visible = IncrementalBuild.visibleModules(modules.facts[k], allModules)
+            let starts = k > 0 && startsLater && own[k].trees.contains(where: { Compilation.mayStart(in: $0, first: own[0].trees[0]) }) && Compilation.anyStarts(own[k].trees) ? "\nstarts" : ""
+            let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, modules.facts, faces, prints.interfaces, prints.shapes, prints.extensionShapes, named.declared, named.placed, visible, moduleSees, &used)
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? prints.extensions : prints.conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(modules.handedTo[k])\(fields)\(starts)")
+            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(modules.handedTo[k])\(fields)\(starts)")
+            own[k].sees = IncrementalBuild.hash("\(k == 0 ? prints.extensions : prints.conformances[k])\n\(seen)")
+            if !own[k].isLibrary {
+                own[k].fields = IncrementalBuild.settingFields(settingsKey)
+                for j in 0..<plans[k].files.count {
+                    own[k].fields.add("source", name: plans[k].files[j].name, fileHashes[k][j])
+                }
+
+                own[k].fields.add("library", standard.contentHash)
+                own[k].fields.add("conformances", k == 0 ? prints.extensions : prints.conformances[k])
+                own[k].fields.add("declarations", IncrementalBuild.hash(seen))
+                own[k].fields.add("imports", modules.handedTo[k])
+                own[k].fields.add("fields", IncrementalBuild.capital(settings.fieldDescriptors))
+                for unit in own {
+                    if let entry = unit.entry {
+                        own[k].fields.add("dependency", name: unit.packageName, entry.hash)
+                    }
+                }
+            }
+        }
+
+        return used
+    }
+
+    /// Where each unit's object and records are, and whether it is kept.
+    static fn findKept(_ units: BuildUnit[], _ made: LibrariesMade, _ settings: BuildSettings, _ objects: String, _ partsContext: UnitPartsContext?, _ cache: BuildCache) {
+        for unit in units {
+            if unit.isLibrary {
+                let kept = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, settings.native.targetOrHost, records: made.records[unit.name])
+                unit.library = kept
+                unit.objectPath = kept.objectPath
+                unit.abiPath = kept.abi
+                unit.cached = kept.exists || made.records[unit.name] != none
+            } else {
+                unit.objectPath = Path.join(objects, unit.key + ".o")
+                unit.abiPath = Path.withoutExtension(unit.objectPath) + ".abi"
+                // Its object, or each of its parts' (UnitParts).
+                if let context = partsContext, !File.exists(unit.objectPath) {
+                    unit.partObjects = UnitParts.objects(unit.partsPath, context)
+                }
+
+                // Its warnings too, which a build that reuses it says again.
+                unit.cached = (File.exists(unit.objectPath) || unit.partObjects != none) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
+                    && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
+            }
+        }
+    }
+
+    /// The hash of each file of the program's, by its unit and its name.
+    static fn hashesByFile(_ own: BuildUnit[], _ plans: UnitPlan[], _ fileHashes: String[][]) -> Dictionary<String, String> {
+        var fileHash: Dictionary<String, String> = [:]
+        for k in 0..<own.count {
+            for j in 0..<plans[k].files.count {
+                fileHash["\(own[k].name)\t\(plans[k].files[j].name)"] = fileHashes[k][j]
+            }
+        }
+
+        return fileHash
+    }
+
+    /// Has the units compiled again that are kept, but were compiled against
+    /// what their keys do not say and is no longer so. 'everyShape': what every
+    /// unit declares.
+    static fn findMissed(_ units: BuildUnit[], _ own: BuildUnit[], _ plans: UnitPlan[], _ standard: BuildUnit, _ anew: Set<String>, _ fileHash: Dictionary<String, String>, _ everyShape: String) {
+        // One compiled against what other units' functions said then, which
+        // its key does not say (#1057): undo a change, and each unit is
+        // found by its key, one of them as it was compiled against the
+        // change (#2938).
+        for unit in IncrementalBuild.misled(own, units, anew) {
+            unit.cached = false
+            unit.missed = "a function it calls keeps or gives something else of what it is lent"
+        }
+
+        // The unit that sets up the globals orders them by what the bodies of
+        // other units' functions read (#522), which their interfaces leave
+        // out: it is compiled again when a file it read has changed.
+        let entryUnit = own[0]
+        if !entryUnit.isLibrary && entryUnit.cached && File.exists(entryUnit.readsPath), let lines = try? File.readLines(entryUnit.readsPath) {
+            for line in lines {
+                guard let pair = IncrementalBuild.splitAtTab(line, last: true), !pair.0.isEmpty else {
+                    continue
+                }
+
+                if fileHash[pair.0] != pair.1 {
+                    entryUnit.cached = false
+                    entryUnit.missed = "\(IncrementalBuild.splitAtTab(pair.0, last: false)?.1 ?? pair.0) changed, by whose code the globals are ordered"
+                    break
+                }
+            }
+        }
+
+        // A unit whose code tries each type that conforms to a protocol in
+        // turn has those of every unit, whose names it need not write: it is
+        // compiled again when one declares something else (#953).
+        for unit in own {
+            if !unit.isLibrary && unit !== entryUnit && unit.cached && unit.triesEach && (try? File.read(unit.triedPath)) != everyShape {
+                unit.cached = false
+                unit.missed = "it tries every type that conforms to a protocol, and those changed"
+                unit.lines = none
+            }
+        }
+
+        // It makes what the program's other units ask about each other's
+        // types (#953), which their keys do not say: it is compiled again
+        // when they ask for something else. What one compiled now will ask
+        // is taken to be as it was, and compared once it is known.
+        var asksKnown = true
+        for unit in own {
+            asksKnown = asksKnown && (unit.isLibrary || unit === entryUnit || unit.cached)
+        }
+
+        if asksKnown && entryUnit.cached && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
+            entryUnit.cached = false
+            entryUnit.missed = "other units ask something else of each other's types"
+        }
+    }
+
+    /// The units to compile, in the order they are lowered in. The libraries
+    /// first: the standard library, then each dependency after those it depends
+    /// on, which come after it.
+    static fn loweringOrder(_ stale: BuildUnit[], _ own: BuildUnit[]) -> BuildUnit[] {
+        var ordered: BuildUnit[] = []
+        var k = stale.count - 1
+        while k >= 0 {
+            if stale[k].isLibrary {
+                ordered.append(stale[k])
+            }
+
+            k -= 1
+        }
+
+        // Then the program's other units, each after those it depends
+        // on, which come after it, so that it is checked against what
+        // root inference said of their functions (#1057). The unit the
+        // program starts in last: what it makes for the others is what
+        // they ask.
+        k = stale.count - 1
+        while k >= 0 {
+            if !stale[k].isLibrary && stale[k] !== own[0] {
+                ordered.append(stale[k])
+            }
+
+            k -= 1
+        }
+
+        if !own[0].isLibrary && !own[0].cached && !own[0].waits {
+            ordered.append(own[0])
+        }
+
+        return ordered
+    }
+
+    /// Writes the files of other units that the order of the globals was found
+    /// by, with their hashes (findMissed).
+    static fn writeReads(_ unit: BuildUnit, _ own: BuildUnit[], _ read: Set<SourceFile>, _ fileHash: Dictionary<String, String>) {
+        var owner: Dictionary<SourceFile, String> = [:]
+        for other in own {
+            for tree in other.trees {
+                owner[tree] = other.name
+            }
+        }
+
+        var reads: String[] = []
+        for tree in read {
+            if let name = owner[tree], let hash = fileHash["\(name)\t\(tree.path)"] {
+                reads.append("\(name)\t\(tree.path)\t\(hash)")
+            }
+        }
+
+        reads.sort()
+        let text = TextBuilder()
+        for line in reads {
+            text.append(line + Platform.newline)
+        }
+
+        _ = try? File.write(unit.readsPath, text.build())
+    }
+
+    /// Links a plugin: its units, the libraries' first, its own last, and their
+    /// start, with no runtime: the program's serves it. 'outcome': the build's,
+    /// where it links.
+    static fn linkPlugin(_ units: BuildUnit[], _ own: BuildUnit[], _ standard: BuildUnit, _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, _ objects: String, _ outcome: BuildOutcome, _ timings: BuildTimings?) -> BuildOutcome {
+        guard let manifest = settings.pluginManifest else {
             return outcome
         }
 
+        let steps = BuildSteps.current
+        let target = settings.native.targetOrHost
+        _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
+        let linking = steps.begin(.Link, unit: own[0].name, counts: "objects", total: IncrementalBuild.linkInputs(units, settings).count + 1)
+        // A patch has its own units alone: the program has the rest.
+        var names = settings.hotPatch ? [] : [standard.name]
+        var k = own.count - 1
+        while k >= 1 {
+            names.append(own[k].name)
+            k -= 1
+        }
+
+        names.append(own[0].name)
+        let glue = LlvmEmitter.pluginGlueUnit(manifest, names, target)
+        let gluePath = Path.join(objects, "plugin-" + IncrementalBuild.hash(glue.key).slice(from: 0, to: 16) + (target.platform == .Windows ? ".obj" : ".o"))
+        var compiledGlue = NativeBuildResult(true, "")
+        if !File.exists(gluePath) {
+            compiledGlue = LlvmCompile.compile(glue.ir, gluePath, settings.native, unit: "plugin")
+        } else {
+            glue.ir.discard()
+        }
+
+        if !compiledGlue.succeeded {
+            linking.end(timings, "link")
+            return .failed(["the plugin did not link:\n\(compiledGlue.output)"])
+        }
+
+        var parts = [gluePath]
+        for unit in units {
+            if !settings.hotPatch || !unit.isLibrary {
+                parts.append(unit.linked)
+            }
+        }
+
+        let plugin = NativeObjects.linkLibrary(parts, executable, .Dynamic, settings.linking, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
+        linking.end(timings, "link")
+        if !plugin.succeeded {
+            return .failed(["the plugin did not link:\n\(plugin.output)"])
+        }
+
+        return outcome
+    }
+
+    /// Links the program, or a library C links; none where it links. The
+    /// program's units' objects, then the libraries' archives, the runtime's
+    /// last: a linker takes from an archive only the members what came before it
+    /// needs; one that optimizes across units takes them in another order
+    /// (linkInputs). A program that loads plugins: its runtime's symbols, for
+    /// them.
+    static fn link(
+        _ units: BuildUnit[], _ own: BuildUnit[], _ sources: ProgramSources, _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, _ objects: String,
+        _ runtime: RuntimeBuild, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan, _ warnings: String[]
+    ) -> BuildOutcome? {
+        let steps = BuildSteps.current
+        _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
+        let linking = steps.begin(.Link, unit: own[0].name, counts: "objects", total: IncrementalBuild.linkInputs(units, settings).count + 1)
         var linked = IncrementalBuild.linkInputs(units, settings)
         if let hostManifest = settings.native.pluginHostManifest {
             let (table, object) = NativeBuild.pluginHostObject(settings.native, hostManifest, cache, objects)
@@ -2628,6 +2797,11 @@ struct IncrementalBuild {
             return IncrementalBuild.fallBack("the units did not link (\(IncrementalBuild.firstError(link.output)))", link.output, sources, settings, executable, cache, timings, progress)
         }
 
+        return none
+    }
+
+    /// Says how many files of the libraries were parsed, for '--timings'.
+    static fn countParsed(_ own: BuildUnit[], _ standard: BuildUnit, _ timings: BuildTimings?) {
         var parsed = 0
         for tree in standard.trees {
             if tree.isParsed {
@@ -2648,7 +2822,10 @@ struct IncrementalBuild {
         }
 
         timings?.count("kept dependencies' files parsed", by: keptParsed)
-        started = BuildTimings.start(timings)
+    }
+
+    /// Leaves of the units' objects, and their parts, those this build used.
+    static fn collectObjects(_ own: BuildUnit[], _ units: BuildUnit[], _ standard: BuildUnit, _ sources: ProgramSources, _ library: SourceFile[], _ settings: BuildSettings, _ objects: String, _ partsContext: UnitPartsContext?) {
         // A session's program is not the package's, whose build's objects stay.
         if let parts = settings.session {
             standard.cached = true
@@ -2657,7 +2834,6 @@ struct IncrementalBuild {
             IncrementalBuild.collect(objects, units)
         }
 
-        IncrementalBuild.collectInterfaces(interfaces, interfaceFiles)
         if let context = partsContext {
             var partsUsed: String[] = []
             for unit in own {
@@ -2668,20 +2844,6 @@ struct IncrementalBuild {
 
             UnitParts.collect(context, partsUsed)
         }
-
-        // The standard library's entry, with its symbols, for a program
-        // that conforms no type of the library's by extension: proof that the
-        // library checks cleanly, which a fresh process then need not learn
-        // again.
-        if libraryConformances == "none", let kept = standard.library, File.exists(kept.symbols) {
-            LibraryCheck.markChecked(standard.trees, program[0].options, cache.root)
-        }
-
-        BuildTimings.end(timings, "cache upkeep", started)
-
-        var outcome = BuildOutcome(true, [], "incremental", stale.count + made.records.count, units.count - stale.count - made.records.count)
-        outcome.warnings = warnings
-        return outcome
     }
 
     /// The lines of a unit's '.roots' or '.relied' (BuildUnit.rootsPath):

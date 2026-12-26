@@ -4676,8 +4676,9 @@ a reference-counted runtime (#244):
   once as the trace takes them. A sample weighs the time to the next round,
   whatever was asked for: a round is late by what taking it costs. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
-  it leaves what it gave until then written, and the trace says it exited;
-  one that is itself stopped early leaves a trace that ends as the next
+  it leaves what it gave until then written, and the trace says it exited.
+  Ctrl+C ends it as the end of `--duration` does, with both files written; one
+  that is killed leaves a trace that ends as the next
   begins, or once nothing has been taken for a minute;
   an endpoint busy answering another tool costs a sample, and is said to be
   busy, not missing. The samples of threads blocked in a wait are

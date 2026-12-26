@@ -206,6 +206,15 @@ extension DiagCommand {
     /// busy with another tool costs a sample, not the trace.
     static fn trace(_ pid: Int, _ duration: F64, _ interval: F64, _ output: String, _ sampleEvery: F64, _ samplesOutput: String, _ allThreads: Bool) throws(DiagUnavailable) -> Int {
         let microseconds = Int.clamping((sampleEvery * 1000.0).rounded(.ToNearestOrEven))
+        // An interrupt ends the trace as the end of 'duration' does; a second
+        // one, the command (#3045). From before the program traces: it is to
+        // be told to stop.
+        Interrupts.watch()
+        Interrupts.hold()
+        defer {
+            Interrupts.release()
+        }
+
         _ = try DiagCommand.ask(pid, microseconds > 0 ? "trace-start \(microseconds)" : "trace-start")
         var samples: (time: Int, counters: DiagCounter[])[] = []
         let taken = TextBuilder()
@@ -253,22 +262,22 @@ extension DiagCommand {
             }
 
             let left = duration - F64.converting(TestRunner.now() - clock) / 1e9
-            if left <= 0 {
+            if left <= 0 || Interrupts.isAsked {
                 break
             }
 
             // What is kept is taken more often than the counters may be: the
             // program ends a trace no tool has taken from for a minute.
             var rest = interval < left ? interval : left
-            while rest > 20 {
-                Thread.sleep(.seconds(20))
+            while rest > 20 && !Interrupts.isAsked {
+                DiagCommand.pause(20)
                 rest -= 20
                 if takes, let part = try? DiagCommand.ask(pid, "trace-take") {
                     taken.append(part)
                 }
             }
 
-            Thread.sleep(.seconds(rest))
+            DiagCommand.pause(rest)
         }
 
         // Asked again while busy, a few times: a trace not stopped goes on
@@ -335,6 +344,17 @@ extension DiagCommand {
         }
 
         return stopped == none ? 0 : 1
+    }
+
+    /// Sleeps so many seconds, or until an interrupt comes: looked for, as a
+    /// thread asleep is told of none.
+    static fn pause(_ seconds: F64) {
+        let clock = Stopwatch(clock: MonotonicClock())
+        var left = seconds
+        while left > 0 && !Interrupts.isAsked {
+            Thread.sleep(.seconds(left < 0.05 ? left : 0.05))
+            left = seconds - F64.converting(clock.elapsed.totalNanoseconds) / 1e9
+        }
     }
 
     /// A trace in the Chrome trace format (what Perfetto,

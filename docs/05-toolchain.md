@@ -336,7 +336,8 @@ ends by the signal if the program did, else with the program's exit code, also
 where the program was quicker to end than `sable run` to hear the signal
 (#1662); so it is with a tool, a package's command, a command handed to a
 pinned toolchain (#3023), and the debugger of `sable debug`, which stops the
-program for it (#3042). A
+program for it (#3042). `sable diag trace` ends its trace and writes both files
+(#3045). A
 command that is killed can end nothing itself: what it had started does so
 (#1691). A harness of `sable test` or `sable bench`, and a program of `sable
 run` or `sable tool run`, a package's command (`sable <name>`) and the `sable`

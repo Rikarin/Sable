@@ -246,3 +246,40 @@ fn main() async throws {
 
     print(answered)
 }
+//=== an-interrupt-ends-a-trace-with-both-its-files-written
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #3045: as the end of --duration does: the program is told to stop, so that
+// a second trace of it is as quick to begin as the first. The program only
+// sleeps, and no sample kept is of its thread that does (#3044).
+sable build sleeps.sb -o sleeps | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./sleeps
+wait program ^asleep$
+start trace sable diag trace {program.pid} --duration 3000 -o trace.json --samples stacks.json
+wait trace tracing (?P<id>\d+) for 3000
+signal trace INT
+end trace
+$ {python} -I files.py trace.json stacks.json
+sable diag trace {program.pid} --duration 0.5 -o again.json --samples again-stacks.json
+$ {python} -I files.py again.json again-stacks.json
+kill program
+//--- sleeps.sb
+import Sable.Concurrency
+import Sable.IO
+
+print("asleep")
+try! Console.flush()
+while true {
+    Thread.sleep(.seconds(1000))
+}
+//--- files.py
+import json, sys
+
+events, stacks = (json.load(open(name, encoding="utf-8")) for name in sys.argv[1:])
+profile = stacks["profiles"][0]
+frames = [frame["name"].split(" ")[0] for frame in stacks["shared"]["frames"]]
+sleeps = {"NtDelayExecution", "ZwDelayExecution", "clock_nanosleep", "nanosleep", "__semwait_signal"}
+asleep = [stack for stack in profile["samples"] if any(frames[frame] in sleeps for frame in stack)]
+print("events:", len(events["traceEvents"]) > 0, "asleep:", len(asleep), "a weight each:", len(profile["samples"]) == len(profile["weights"]))

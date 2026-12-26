@@ -126,7 +126,7 @@ public final class SilGen {
     let compilation: Compilation
     let diagnosticBag: Compiler.Syntax.DiagnosticBag = Compiler.Syntax.DiagnosticBag()
     let silModule: SilModule = SilModule()
-    var names: Dictionary<FunctionSymbol, String> = [:]
+    var names = Layered<FunctionSymbol, String>()
     var types: LoweredTypes = LoweredTypes()
 
     // SilGen.Decisions.cs:19: whether the source's decisions are marked,
@@ -192,7 +192,7 @@ public final class SilGen {
 
     /// The functions of 'onDemand''s files not reached yet, by name; and
     /// in a unit, those of other units it copies where reached ('copied').
-    var deferred: Dictionary<String, FunctionSource> = [:]
+    var deferred = DeferredSources()
 
     /// How many of the module's functions have had what they reach lowered
     /// ('lowerReached'): the first so many, a function being whole once it
@@ -212,7 +212,7 @@ public final class SilGen {
 
     /// The functions by their names ('names'): another unit's is declared
     /// the first time it is named (external).
-    var symbolsByName: Dictionary<String, FunctionSymbol> = [:]
+    var symbolsByName = Layered<String, FunctionSymbol>()
 
     /// The deinit another unit defines of each type not laid out here yet,
     /// by its type: given the type when something here lowers it, so that a
@@ -299,7 +299,7 @@ public final class SilGen {
     /// their types' layouts in its records (docs/05 §5.4).
     var otherGlobals: Set<FieldSymbol> = Set()
 
-    var declarationsBySymbol: Dictionary<FunctionSymbol, FunctionSource> = [:]
+    var declarationsBySymbol = Layered<FunctionSymbol, FunctionSource>()
     var instances: Dictionary<String, FunctionType> = [:]
     var pending: Deque<(symbol: FunctionSymbol, name: String, type: FunctionType, substitution: TypeSubstitution)> = Deque()
 
@@ -317,18 +317,18 @@ public final class SilGen {
     var requester: String = ""
 
     /// Each computed property's getter, lowered as a method.
-    var getters: Dictionary<FieldSymbol, FunctionSymbol> = [:]
+    var getters = Layered<FieldSymbol, FunctionSymbol>()
 
-    var setters: Dictionary<FieldSymbol, FunctionSymbol> = [:]
+    var setters = Layered<FieldSymbol, FunctionSymbol>()
 
     /// Each subscript's getter and setter, lowered as methods.
-    var subscriptGetters: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+    var subscriptGetters = Layered<FunctionSymbol, FunctionSymbol>()
 
-    var subscriptSetters: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+    var subscriptSetters = Layered<FunctionSymbol, FunctionSymbol>()
 
     /// A subscript's 'modify', which changing part of what it gives goes
     /// through; none when it has none.
-    var subscriptModifies: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+    var subscriptModifies = Layered<FunctionSymbol, FunctionSymbol>()
 
     /// The instances of '@polymorphic' functions, which serve every type:
     /// for each, the function, and the
@@ -341,7 +341,7 @@ public final class SilGen {
 
     /// The classes some class this lowering can see inherits from: every
     /// class declared outside a body, and those in the bodies it lowers.
-    var inherited: Set<NamedTypeSymbol> = Set()
+    var inherited = LayeredSet<NamedTypeSymbol>()
 
     /// The language class each SIL class was lowered from, for building
     /// its vtable. Never removed from, so in the order added, as the C#'s.
@@ -1181,6 +1181,11 @@ public final class SilGen {
             return (found: kept, functions: none)
         }
 
+        if let all = before, all.isAddedTo {
+            all.add(generator.silModule, summaries)
+            return (found: kept, functions: all)
+        }
+
         return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore))
     }
 
@@ -1451,7 +1456,7 @@ public final class SilGen {
                         // names the type only once it is lowered.
                         if let allocation = instruction as? AllocRefInst {
                             if allocation.classType.deinitFunction == none, let symbol = classes[allocation.classType],
-                                let declared = SilGen.deinitOf(symbol.originalDefinition), let name = names[declared], deferred[name] != none {
+                                let declared = SilGen.deinitOf(symbol.originalDefinition), let name = names[declared], deferred.contains(name) {
                                 reached.append(name)
                             }
 
@@ -1465,11 +1470,11 @@ public final class SilGen {
                         // A class's initializer's second half ('self.init',
                         // 'super.init'): lowered with the initializer.
                         var name = reference.function
-                        if deferred[name] == none && name.hasSuffix(half) {
+                        if !deferred.contains(name) && name.hasSuffix(half) {
                             name = name.slice(from: 0, to: name.count - half.count)
                         }
 
-                        if deferred[name] != none {
+                        if deferred.contains(name) {
                             reached.append(name)
                         }
                     }
@@ -1484,7 +1489,7 @@ public final class SilGen {
                     deinitName = classType.deinitFunction
                 }
 
-                if let name = deinitName, deferred[name] != none {
+                if let name = deinitName, deferred.contains(name) {
                     reached.append(name)
                 }
             }
@@ -1629,7 +1634,7 @@ public final class SilGen {
     }
 
     /// A file's declarations that lowering looks at, in document order.
-    fn declarations(_ tree: SourceFile) -> SyntaxNode[] {
+    fn declarations(_ tree: SourceFile, owned asOwn: Bool? = none) -> SyntaxNode[] {
         // Compile-time evaluation's generator looks at the gathered
         // declarations alone of the standard library's files it does not
         // check.
@@ -1637,6 +1642,10 @@ public final class SilGen {
         var owned = ownsOrWhole(tree) && unit?.keeps?(tree) != true
         if evaluation != none {
             owned = !(isUnchecked(tree) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)))
+        }
+
+        if let asked = asOwn {
+            owned = asked
         }
 
         if let gathered = program, let listed = gathered.declarations(tree, owned) {
@@ -1662,191 +1671,165 @@ public final class SilGen {
         return all
     }
 
-    fn lowerAll() {
-        // Constants are computed, and comptime blocks run, before anything
-        // is lowered: lowering writes each constant's value where it is
-        // read (SilGen.Constants.cs). Each unit reports what is in its own
-        // files.
-        if evaluation == none {
-            // What this lowering does not check, without this generator.
-            let owner = unit
-            let demanded = onDemand
-            let table = SilGen.constantsOf(compilation, { tree in
-                if let given = owner, !given.owns(tree) {
-                    return true
-                }
-
-                return demanded?(tree) == true
-            }, program, walked: walked)
-
-            constants = table
-            recordConstantTables(table)
-            for found in table.diagnostics {
-                let code = found.diagnostic.code
-                if code == .ERR_ConstantEvaluationFailed || code == .ERR_ConstantOverflow || code == .ERR_CompileError, unit == none || unit!.owns(found.tree) {
-                    let before = diagnosticBag.items.count
-                    report(found.diagnostic)
-                    place(before, found.tree)
-                }
-            }
+    /// A file's declarations that lowering looks at: its functions and
+    /// accessors, classes and globals. 'owned': whether those in its bodies
+    /// are among them, whichever file it is; none to go by whose it is.
+    fn gather(_ tree: SourceFile, owned: Bool?, _ functions: inout FunctionSource[], _ classes: inout NamedTypeSymbol[], _ globals: inout (field: FieldSymbol, model: SemanticModel)[]) {
+        let model = compilation.getSemanticModel(tree)
+        if takesInterface(tree) {
+            addFromInterface(tree, model, &functions, &classes, &globals)
+            return
         }
 
-        var functions: FunctionSource[] = []
-        var classes: NamedTypeSymbol[] = []
-        var globals: (field: FieldSymbol, model: SemanticModel)[] = []
-
-        for tree in compilation.syntaxTrees {
-            let model = compilation.getSemanticModel(tree)
-            if takesInterface(tree) {
-                addFromInterface(tree, model, &functions, &classes, &globals)
+        let declared = declarations(tree, owned: owned)
+        for declaration in declared {
+            if ClassDeclarationSyntax.cast(declaration) != none, let type = compilation.getDeclaredSymbol(declaration) as? NamedTypeSymbol {
+                classes.append(type)
                 continue
             }
 
-            let declared = declarations(tree)
-            for declaration in declared {
-                if ClassDeclarationSyntax.cast(declaration) != none, let type = compilation.getDeclaredSymbol(declaration) as? NamedTypeSymbol {
-                    classes.append(type)
-                    continue
+            if FieldDeclarationSyntax.cast(declaration) != none || ConstDeclarationSyntax.cast(declaration) != none {
+                if let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol, SilGen.isGlobal(field) {
+                    globals.append((field: field, model: model))
                 }
 
-                if FieldDeclarationSyntax.cast(declaration) != none || ConstDeclarationSyntax.cast(declaration) != none {
-                    if let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol, SilGen.isGlobal(field) {
-                        globals.append((field: field, model: model))
-                    }
-
-                    continue
-                }
-
-                if FunctionDeclarationSyntax.cast(declaration) == none && InitDeclarationSyntax.cast(declaration) == none
-                    && DeinitDeclarationSyntax.cast(declaration) == none && OperatorDeclarationSyntax.cast(declaration) == none {
-                    continue
-                }
-
-                guard let symbol = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol, SilGen.isLowerable(symbol) else {
-                    continue
-                }
-
-                functions.append(FunctionSource(symbol, declaration, model))
+                continue
             }
 
-            // The entry file's top-level statements: its 'main''s body.
-            if let main = compilation.topLevelMain(of: tree.root) {
-                functions.append(FunctionSource(main, tree.root, model))
+            if FunctionDeclarationSyntax.cast(declaration) == none && InitDeclarationSyntax.cast(declaration) == none
+                && DeinitDeclarationSyntax.cast(declaration) == none && OperatorDeclarationSyntax.cast(declaration) == none {
+                continue
             }
 
-            // A computed property's getter and setter: methods of the type,
-            // named for the property, that reading and writing it call.
-            // An observed property's 'willSet' and 'didSet' are methods too,
-            // which the setter the compiler writes for it calls.
-            for node in declared {
-                guard let accessor = AccessorSyntax.cast(node) else {
-                    continue
-                }
+            guard let symbol = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol, SilGen.isLowerable(symbol) else {
+                continue
+            }
 
-                let keyword = accessor.keyword.kind
-                let isGet = keyword == SableKind.GetKeyword.raw
-                let isSet = keyword == SableKind.SetKeyword.raw
+            functions.append(FunctionSource(symbol, declaration, model))
+        }
 
-                // A protocol's settable property's setter: what a witness
-                // table's entry for it is (#297), with no body to lower.
-                if isSet, let requirementSetter = model.getRequirementAccessor(accessor), let requiredField = requirementSetter.containingSymbol as? FieldSymbol,
-                    let owner = requiredField.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
-                    setters[requiredField] = requirementSetter
-                    continue
-                }
+        // The entry file's top-level statements: its 'main''s body.
+        if let main = compilation.topLevelMain(of: tree.root) {
+            functions.append(FunctionSource(main, tree.root, model))
+        }
 
-                // An abstract class's abstract property: accessors with no
-                // body, whose slots its overrides fill.
-                if isGet || isSet, let slot = model.getRequirementAccessor(accessor), let held = slot.containingSymbol as? FieldSymbol,
-                    let owner = held.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Class {
-                    if isGet {
-                        getters[held] = slot
-                    } else {
-                        setters[held] = slot
-                    }
+        // A computed property's getter and setter: methods of the type,
+        // named for the property, that reading and writing it call.
+        // An observed property's 'willSet' and 'didSet' are methods too,
+        // which the setter the compiler writes for it calls.
+        for node in declared {
+            guard let accessor = AccessorSyntax.cast(node) else {
+                continue
+            }
 
-                    functions.append(FunctionSource(slot, accessor.node, model))
-                    continue
-                }
+            let keyword = accessor.keyword.kind
+            let isGet = keyword == SableKind.GetKeyword.raw
+            let isSet = keyword == SableKind.SetKeyword.raw
 
-                if !isGet && !isSet && keyword != SableKind.WillSetKeyword.raw && keyword != SableKind.DidSetKeyword.raw {
-                    continue
-                }
+            // A protocol's settable property's setter: what a witness
+            // table's entry for it is (#297), with no body to lower.
+            if isSet, let requirementSetter = model.getRequirementAccessor(accessor), let requiredField = requirementSetter.containingSymbol as? FieldSymbol,
+                let owner = requiredField.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                setters[requiredField] = requirementSetter
+                continue
+            }
 
-                // A file lowering does not check, or whose every body is
-                // kept, names its accessors from their declarations alone.
-                guard let function = declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node), let field = function.containingSymbol as? FieldSymbol, SilGen.isLowerable(function) else {
-                    continue
-                }
-
+            // An abstract class's abstract property: accessors with no
+            // body, whose slots its overrides fill.
+            if isGet || isSet, let slot = model.getRequirementAccessor(accessor), let held = slot.containingSymbol as? FieldSymbol,
+                let owner = held.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Class {
                 if isGet {
-                    getters[field] = function
-                } else if isSet {
-                    setters[field] = function
-                } else if compilation.observedProperties[field] == none {
+                    getters[held] = slot
+                } else {
+                    setters[held] = slot
+                }
+
+                functions.append(FunctionSource(slot, accessor.node, model))
+                continue
+            }
+
+            if !isGet && !isSet && keyword != SableKind.WillSetKeyword.raw && keyword != SableKind.DidSetKeyword.raw {
+                continue
+            }
+
+            // A file lowering does not check, or whose every body is
+            // kept, names its accessors from their declarations alone.
+            guard let function = declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node), let field = function.containingSymbol as? FieldSymbol, SilGen.isLowerable(function) else {
+                continue
+            }
+
+            if isGet {
+                getters[field] = function
+            } else if isSet {
+                setters[field] = function
+            } else if compilation.observedProperties[field] == none {
+                continue
+            }
+
+            functions.append(FunctionSource(function, accessor.node, model))
+        }
+
+        // A subscript: its getter and setter, methods of the type taking
+        // the indices — and the setter the new value after them — that
+        // indexing calls. One written '=> e' is its own getter.
+        for node in declared {
+            guard let declaration = SubscriptDeclarationSyntax.cast(node), let indexer = compilation.getDeclaredSymbol(node) as? FunctionSymbol,
+                indexer.functionKind == .Subscript, SilGen.isLowerable(indexer) else {
+                continue
+            }
+
+            if declaration.expressionBody != none {
+                subscriptGetters[indexer] = indexer
+                functions.append(FunctionSource(indexer, node, model))
+                continue
+            }
+
+            guard let list = declaration.accessors else {
+                continue
+            }
+
+            for accessor in list.accessors {
+                // A protocol's subscript's setter, as a property's.
+                let isModify = SyntaxFacts.isModifyAccessor(accessor.keyword)
+                let isGet = accessor.keyword.kind == SableKind.GetKeyword.raw
+                let isAbstract = indexer.isAbstractMember
+                if !isAbstract && accessor.keyword.kind == SableKind.SetKeyword.raw, let requiredSetter = model.getRequirementAccessor(accessor) {
+                    subscriptSetters[indexer] = requiredSetter
                     continue
+                }
+
+                if !isGet && accessor.keyword.kind != SableKind.SetKeyword.raw && !isModify {
+                    continue
+                }
+
+                // An abstract one's have no body: its overrides fill their slots.
+                guard let function = isAbstract ? model.getRequirementAccessor(accessor) : declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
+                    continue
+                }
+
+                if isModify {
+                    subscriptModifies[indexer] = function
+                } else if isGet {
+                    subscriptGetters[indexer] = function
+                } else {
+                    subscriptSetters[indexer] = function
                 }
 
                 functions.append(FunctionSource(function, accessor.node, model))
             }
-
-            // A subscript: its getter and setter, methods of the type taking
-            // the indices — and the setter the new value after them — that
-            // indexing calls. One written '=> e' is its own getter.
-            for node in declared {
-                guard let declaration = SubscriptDeclarationSyntax.cast(node), let indexer = compilation.getDeclaredSymbol(node) as? FunctionSymbol,
-                    indexer.functionKind == .Subscript, SilGen.isLowerable(indexer) else {
-                    continue
-                }
-
-                if declaration.expressionBody != none {
-                    subscriptGetters[indexer] = indexer
-                    functions.append(FunctionSource(indexer, node, model))
-                    continue
-                }
-
-                guard let list = declaration.accessors else {
-                    continue
-                }
-
-                for accessor in list.accessors {
-                    // A protocol's subscript's setter, as a property's.
-                    let isModify = SyntaxFacts.isModifyAccessor(accessor.keyword)
-                    let isGet = accessor.keyword.kind == SableKind.GetKeyword.raw
-                    let isAbstract = indexer.isAbstractMember
-                    if !isAbstract && accessor.keyword.kind == SableKind.SetKeyword.raw, let requiredSetter = model.getRequirementAccessor(accessor) {
-                        subscriptSetters[indexer] = requiredSetter
-                        continue
-                    }
-
-                    if !isGet && accessor.keyword.kind != SableKind.SetKeyword.raw && !isModify {
-                        continue
-                    }
-
-                    // An abstract one's have no body: its overrides fill their slots.
-                    guard let function = isAbstract ? model.getRequirementAccessor(accessor) : declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
-                        continue
-                    }
-
-                    if isModify {
-                        subscriptModifies[indexer] = function
-                    } else if isGet {
-                        subscriptGetters[indexer] = function
-                    } else {
-                        subscriptSetters[indexer] = function
-                    }
-
-                    functions.append(FunctionSource(function, accessor.node, model))
-                }
-            }
         }
+    }
 
+    /// The functions the compilation wrote.
+    fn addWritten(_ functions: inout FunctionSource[]) {
         addDerived(&functions)
         addLazy(&functions)
         addInheritedInitializers(&functions)
         addGenerators(&functions)
-        checkBuiltins()
+    }
 
+    /// Gives each of the functions its name ('names'), told apart from the others'.
+    fn nameAll(_ functions: FunctionSource[]) {
         // Overloads: functions of one name in one container (counted once
         // per pair, not by a scan per function — a large program has
         // thousands). The container is compared by reference, as a symbol
@@ -1857,7 +1840,8 @@ public final class SilGen {
             sharing.modify(container, default: [:]) { $0[source.symbol.name, default: 0] += 1 }
         }
 
-        names.reserveCapacity(functions.count)
+        names.own.reserveCapacity(functions.count)
+        program?.named += functions.count
         var named: Dictionary<String, FunctionSymbol> = [:]
         named.reserveCapacity(functions.count)
         var clashes: Dictionary<String, FunctionSymbol[]> = [:]
@@ -1869,7 +1853,11 @@ public final class SilGen {
             }
 
             let overloaded = (sharing[symbol.containingSymbol?.serial ?? 0]?[symbol.name] ?? 0) > 1
-            let name = SilGen.mangle(symbol, overloaded, &owner)
+            var name = SilGen.mangle(symbol, overloaded, &owner)
+            if symbolsByName.shared.contains(name) {
+                name += "$inbody"
+            }
+
             names[symbol] = name
             let first = named.orInsert(name, symbol)
             if first !== symbol {
@@ -1902,8 +1890,13 @@ public final class SilGen {
             }
         }
 
-        symbolsByName = named
+        for (name, symbol) in named {
+            symbolsByName[name] = symbol
+        }
+    }
 
+    /// Notes which classes the classes given inherit from ('inherited').
+    fn noteInherited(_ classes: NamedTypeSymbol[]) {
         // Which classes something inherits from: their methods dispatch
         // (and, compiled separately, those anything may: isInherited).
         for type in classes {
@@ -1920,7 +1913,10 @@ public final class SilGen {
                 ancestor = SilGen.superclassOf(at)
             }
         }
+    }
 
+    /// The function the program starts in; none for a library.
+    fn entryPoint(_ functions: FunctionSource[]) -> FunctionSymbol? {
         // The entry file's top-level statements are where a program starts
         // (docs/01 §1.7); failing those, '@main' marks it, and failing
         // that, a function called main does: in the executable's own file
@@ -1977,8 +1973,60 @@ public final class SilGen {
             }
         }
 
-        for function in functions {
-            declarationsBySymbol[function.symbol] = function
+        return entry
+    }
+
+    fn lowerAll() {
+        // Constants are computed, and comptime blocks run, before anything
+        // is lowered: lowering writes each constant's value where it is
+        // read (SilGen.Constants.cs). Each unit reports what is in its own
+        // files.
+        if evaluation == none {
+            // What this lowering does not check, without this generator.
+            let owner = unit
+            let demanded = onDemand
+            let table = SilGen.constantsOf(compilation, { tree in
+                if let given = owner, !given.owns(tree) {
+                    return true
+                }
+
+                return demanded?(tree) == true
+            }, program, walked: walked)
+
+            constants = table
+            recordConstantTables(table)
+            for found in table.diagnostics {
+                let code = found.diagnostic.code
+                if code == .ERR_ConstantEvaluationFailed || code == .ERR_ConstantOverflow || code == .ERR_CompileError, unit == none || unit!.owns(found.tree) {
+                    let before = diagnosticBag.items.count
+                    report(found.diagnostic)
+                    place(before, found.tree)
+                }
+            }
+        }
+
+        var functions: FunctionSource[] = []
+        var globals: (field: FieldSymbol, model: SemanticModel)[] = []
+        var entry: FunctionSymbol? = none
+        if let shared = sharedDeclarations() {
+            functions = take(shared, &globals)
+            entry = shared.entry
+            checkBuiltins()
+        } else {
+            var classes: NamedTypeSymbol[] = []
+            for tree in compilation.syntaxTrees {
+                gather(tree, owned: none, &functions, &classes, &globals)
+            }
+
+            addWritten(&functions)
+            noteCallables()
+            checkBuiltins()
+            nameAll(functions)
+            noteInherited(classes)
+            entry = entryPoint(functions)
+            for function in functions {
+                declarationsBySymbol[function.symbol] = function
+            }
         }
 
         // Separately, the unit the program starts in sets up every global;
@@ -2075,7 +2123,7 @@ public final class SilGen {
                 }
 
                 if SilGen.isCopied(symbol) && !dispatchesFrom(symbol) && !compilation.isFromInterface(model.tree) {
-                    deferred[name] = source
+                    deferred.own[name] = source
                 }
 
                 continue
@@ -2087,7 +2135,7 @@ public final class SilGen {
             // interface, its file is read only then.
             let isEntry = entry.map({ $0 === symbol }) ?? false
             if !isEntry && symbol.exportName == none && onDemand?(model.tree) == true && !dispatchesFrom(symbol) {
-                deferred[name] = source
+                deferred.own[name] = source
                 continue
             }
 
@@ -2216,7 +2264,8 @@ public final class SilGen {
         }
 
         var started = compilation.phaseStart()
-        let summaries = RootChecker.summarize(silModule, before: turn == none ? checkedBefore?.summaries ?? promised : promised)
+        let adding = checkedBefore.flatMap { $0.isAddedTo ? $0 : none }
+        let summaries = RootChecker.summarize(silModule, before: turn == none && adding == none ? checkedBefore?.summaries ?? promised : promised, adding: adding)
         self.summaries = summaries
         if let mine = turn {
             mine.turns.tell(mine.at, found: summaries)

@@ -4608,7 +4608,12 @@ module lowered is lowered again in each module that reaches it
 as the whole is, of its own files: nothing a build's unit makes only for
 another unit to ask for (no `SilUnitInfo`: its classes' describers, the
 tables and answers other units ask about), and each file's declarations
-are walked once for all the modules (`SilProgram.walking`). With no entry
+are walked once for all the modules (`SilProgram.walking`). What every
+module works out of the declarations alike is worked out once too (#4301,
+`DeclaredProgram`): the functions' names, accessors, the classes inherited
+from, the entry point, and which functions wait to be reached. A module reads
+it, and adds what the bodies of its own files declare; what it lowered is
+added to what those before it did, not copied. With no entry
 point, the module checked last orders every global of the program
 (`SilUnit.setsUpGlobals`), as the whole does (S3411).
 
@@ -4646,9 +4651,7 @@ too, the lints beside) 4,470 MB, from 5,085 MB (12% less). The processor
 time is the same within the spread of runs: 23.95 to 24.6 s warm against
 23.5 to 24.0 s, 35.0 to 36.4 s cold against 34.4 to 36.0 s, 47.9 to
 50.1 s for the package against 47.1 to 49.2 s (1 to 2% more on average,
-pairs from 0 to 0.8 s apart). What is left of that is each module's
-lowering naming and declaring every function of the program it does not
-lower, as a build's unit does. What is left of the peak is the trees,
+pairs from 0 to 0.8 s apart). What is left of the peak is the trees,
 declarations and bodies of the whole (about 1.7 GB)
 with the SIL of the largest module, Compiler.SIL.
 

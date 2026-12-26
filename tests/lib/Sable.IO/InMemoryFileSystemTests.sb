@@ -115,10 +115,10 @@ fn whatTheDiskWouldRefuseIsRefused() {
     refuses("NotFound(path: \"/nope\")") { _ = try files.readBytes("nope") }
     refuses("IsDirectory(path: \"/a\")") { _ = try files.readBytes("a") }
     refuses("NotFound(path: \"/x\")") { try files.write("x/y.txt", "y") }
-    refuses("NotADirectory(path: \"/a/b.txt\")") { try files.write("a/b.txt/c", "c") }
+    refuses("NotFound(path: \"/a/b.txt\")") { try files.write("a/b.txt/c", "c") }
     refuses("IsDirectory(path: \"/a\")") { try files.write("a", "c") }
     refuses("AlreadyExists(path: \"/a\")") { try files.createDirectory("a") }
-    refuses("NotADirectory(path: \"/a/b.txt\")") { try files.createDirectory("a/b.txt/c", recursive: true) }
+    refuses("AlreadyExists(path: \"/a/b.txt\")") { try files.createDirectory("a/b.txt/c", recursive: true) }
     refuses("NotADirectory(path: \"/a/b.txt\")") { _ = try files.list("a/b.txt") }
     refuses("NotFound(path: \"/q\")") { _ = try files.list("q") }
     refuses("IsDirectory(path: \"/a\")") { try files.removeFile("a") }
@@ -126,7 +126,8 @@ fn whatTheDiskWouldRefuseIsRefused() {
     refuses("NotADirectory(path: \"/a/b.txt\")") { try files.removeDirectory("a/b.txt") }
     refuses("DirectoryNotEmpty(path: \"/a\")") { try files.removeDirectory("a") }
     refuses("InvalidInput(path: \"/\")") { try files.removeDirectory("/", recursive: true) }
-    refuses("InvalidInput(path: \"/a/b.txt\")") { try files.copy(from: "a/b.txt", to: "a/b.txt", overwrite: false) }
+    refuses("InvalidInput(path: \"/a/b.txt\")") { try files.copy(from: "a/b.txt", to: "a/b.txt", overwrite: true) }
+    refuses("AlreadyExists(path: \"/a/b.txt\")") { try files.copy(from: "a/b.txt", to: "a/b.txt", overwrite: false) }
     try! files.write("a/c.txt", "c")
     refuses("AlreadyExists(path: \"/a/c.txt\")") { try files.copy(from: "a/b.txt", to: "a/c.txt", overwrite: false) }
     refuses("AlreadyExists(path: \"/a/c.txt\")") { try files.rename(from: "a/b.txt", to: "a/c.txt", overwrite: false) }
@@ -314,4 +315,126 @@ fn manyAppendsCopyTheFileFewTimes() async throws {
     let done = try await Command("\(program!)").arguments(["--run-test", "InMemoryFileSystemTests.childSideOfManyAppends"])
         .environment("SABLE_TEST_APPENDS", "1").environment("SABLE_STATS", "1").output()
     expect(done.succeeded, done.errors)
+}
+
+// ---- Paths the disk refuses ----------------------------------------------------
+
+// The name of the error the call throws, or what it gives.
+fn answer(_ call: () throws(IoError) -> String) -> String {
+    do {
+        return try call()
+    } catch {
+        return "\(error)".splitOnce("(")?.0 ?? "\(error)"
+    }
+}
+
+// What the file system answers, by call, for the path as it is written,
+// each in a directory of its own with a file 'f' and 'd/e/a'.
+fn answers(_ files: any FileSystem, _ root: String, _ path: String) throws -> [String: String] {
+    var said: [String: String] = [:]
+    var turns = 0
+    let ask = { (name: String, call: (String, String) throws(IoError) -> String) throws in
+        turns += 1
+        let own = "\(root)/\(turns)"
+        try files.createDirectory(own + "/d/e", recursive: true)
+        try files.write(own + "/f", "f")
+        try files.write(own + "/d/e/a", "a")
+        said[name] = answer { () throws(IoError) in try call(path.isEmpty ? "" : own + "/" + path, own) }
+    }
+
+    let mode = FilePermissions(mode: 0o644)
+    try ask("read", { (at, _) throws(IoError) in "\(try files.readBytes(at).count)" })
+    try ask("metadata", { (at, _) throws(IoError) in "\(try files.metadata(at).kind)" })
+    try ask("exists", { (at, _) throws(IoError) in "\(files.exists(at)) \(files.directoryExists(at))" })
+    try ask("list", { (at, _) throws(IoError) in "\(try files.list(at))" })
+    try ask("write", { (at, _) throws(IoError) in
+        try files.write(at, "x")
+        return "ok"
+    })
+
+    try ask("append", { (at, _) throws(IoError) in
+        try files.append(at, "x")
+        return "ok"
+    })
+
+    try ask("replace", { (at, _) throws(IoError) in
+        try files.replaceBytes(at, [1], permissions: mode)
+        return "ok"
+    })
+
+    try ask("create", { (at, _) throws(IoError) in
+        try files.createDirectory(at)
+        return "ok"
+    })
+
+    try ask("create all", { (at, _) throws(IoError) in
+        try files.createDirectory(at, recursive: true)
+        return "ok"
+    })
+
+    try ask("remove file", { (at, _) throws(IoError) in
+        try files.removeFile(at)
+        return "ok"
+    })
+
+    try ask("remove directory", { (at, _) throws(IoError) in
+        try files.removeDirectory(at)
+        return "ok"
+    })
+
+    try ask("remove all", { (at, _) throws(IoError) in
+        try files.removeDirectory(at, recursive: true)
+        return "ok"
+    })
+
+    try ask("rename from", { (at, own) throws(IoError) in
+        try files.rename(from: at, to: own + "/to")
+        return "ok"
+    })
+
+    try ask("rename to", { (at, own) throws(IoError) in
+        try files.rename(from: own + "/f", to: at)
+        return "ok"
+    })
+
+    try ask("copy from", { (at, own) throws(IoError) in
+        try files.copy(from: at, to: own + "/to")
+        return "ok"
+    })
+
+    try ask("copy to", { (at, own) throws(IoError) in
+        try files.copy(from: own + "/f", to: at, overwrite: false)
+        return "ok"
+    })
+
+    return said
+}
+
+// The same calls on the disk and in memory answer alike (#3369): those the
+// disk's calls refuse before they ask the system among them.
+@test(arguments: ["", "f", "f/", "d", "d/", "d/e/", "new", "new/", "no/x", "no/", "f/x", "f/x/", "a\u{0}b", "d\u{0}"])
+fn aPathIsRefusedAsTheDiskRefusesIt(path: String) throws {
+    let temp = try Temp.directory()
+    let memory = try answers(InMemoryFileSystem(), "/r", path)
+    for (call, onDisk) in try answers(DiskFileSystem(), temp.path.string!, path) {
+        // A system's own words, which differ from one to the next.
+        let known = call == "copy to" && path.hasPrefix("d") && !path.contains("\u{0}") || call == "rename to" && path.hasPrefix("f/x")
+        if !known {
+            assertEqual(memory[call]!, onDisk, call)
+        }
+    }
+}
+
+// One that ends in '.' or '..' names nothing to remove, replace, rename or
+// copy to; '..' within one is taken as it reads.
+@test(arguments: ["d/.", "d/e/.."])
+fn aPathThatEndsInADotNamesNothingToRemove(path: String) throws {
+    let temp = try Temp.directory()
+    let memory = try answers(InMemoryFileSystem(), "/r", path)
+    let disk = try answers(DiskFileSystem(), temp.path.string!, path)
+    for call in ["read", "metadata", "exists", "list", "write", "create", "create all", "remove file", "remove directory", "remove all", "rename from", "rename to", "copy from", "copy to", "replace"] {
+        assertEqual(memory[call]!, disk[call]!, call)
+    }
+
+    assertEqual(memory["remove all"], "IoError.InvalidInput")
 }

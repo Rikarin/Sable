@@ -10,11 +10,14 @@ import Sable.Time
 ///
 /// Paths are read as `FilePath` reads them on the machine — `/` between
 /// names everywhere, and `\` too on Windows, where a drive is passed over;
-/// a relative one is from the root, and `.` and `..` are taken as they read. Errors are those the
-/// disk's would be: `NotFound`, `AlreadyExists`, `IsDirectory`,
-/// `NotADirectory`, `DirectoryNotEmpty`. A file is written when the clock
-/// given says; by default all are at the Unix epoch. It may be used from
-/// any thread.
+/// a relative one is from the root, and `.` and `..` are taken as they read.
+/// Errors are those the disk's would be on the machine: `NotFound`,
+/// `AlreadyExists`, `IsDirectory`, `NotADirectory`, `DirectoryNotEmpty`, and
+/// for a path the disk refuses too: an empty one, one with a NUL in it, one
+/// with a separator after a file's name, and, to remove, replace, rename or
+/// copy to, one that ends in `.` or `..`. A file is written when the clock given
+/// says; by default all are at the Unix epoch. It may be used from any
+/// thread.
 ///
 /// ```sable
 /// let files = InMemoryFileSystem(["config/app.toml": "port = 80"])
@@ -110,6 +113,36 @@ public final class InMemoryFileSystem: FileSystem {
         return names.joined(separator: "/")
     }
 
+    // The key of a path to be read, written or made a directory at, as
+    // 'given' lets the disk's calls have it.
+    static fn givenKey(_ path: FilePath) throws(IoError) -> String {
+        if path.isEmpty {
+            throw .NotFound(path: Path.text(path))
+        }
+
+        _ = try path.given()
+        return key(path)
+    }
+
+    // The key of a path to be removed, replaced, renamed or copied to, as
+    // 'named' lets the disk's calls have it.
+    static fn namedKey(_ path: FilePath) throws(IoError) -> String {
+        _ = try path.named()
+        return key(path)
+    }
+
+    // That a file is not asked for as a directory, by a separator after its
+    // name.
+    static fn check(_ entry: MemoryEntry, readAs path: FilePath) throws(IoError) {
+        if !entry.directory && path.endsWithSeparator {
+            #if os(windows)
+            throw .NotADirectory(path: Path.text(path))
+            #else
+            throw .NotFound(path: Path.text(path))
+            #endif
+        }
+    }
+
     // The directory the key is in; none for the root.
     static fn parent(_ key: String) -> String? {
         if key.isEmpty {
@@ -130,20 +163,17 @@ public final class InMemoryFileSystem: FileSystem {
     // That the key's directory is there, as one.
     static fn checkParent(_ all: [String: MemoryEntry], _ key: String) throws(IoError) {
         guard let parent = parent(key) else {
-            throw .InvalidInput(path: "/")
+            throw .IsDirectory(path: "/")
         }
 
-        guard let entry = all[parent] else {
+        // Nothing is in a file, as nothing is in what is not there.
+        guard let entry = all[parent], entry.directory else {
             throw .NotFound(path: shown(parent))
-        }
-
-        if !entry.directory {
-            throw .NotADirectory(path: shown(parent))
         }
     }
 
     public fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] {
-        let key = InMemoryFileSystem.key(path.filePath)
+        let key = try InMemoryFileSystem.givenKey(path.filePath)
         guard let entry = entries.withLock({ $0[key] }) else {
             throw .NotFound(path: InMemoryFileSystem.shown(key))
         }
@@ -152,6 +182,7 @@ public final class InMemoryFileSystem: FileSystem {
             throw .IsDirectory(path: InMemoryFileSystem.shown(key))
         }
 
+        try InMemoryFileSystem.check(entry, readAs: path.filePath)
         return entry.bytes
     }
 
@@ -172,7 +203,7 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     fn store(_ path: FilePath, _ bytes: U8[:], appending: Bool, _ permissions: FilePermissions, replacing: Bool = false) throws(IoError) {
-        let key = InMemoryFileSystem.key(path.filePath)
+        let key = try replacing ? InMemoryFileSystem.namedKey(path) : InMemoryFileSystem.givenKey(path)
         let time = now()
         try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             try InMemoryFileSystem.checkParent(all, key)
@@ -188,6 +219,16 @@ public final class InMemoryFileSystem: FileSystem {
                 }
 
                 grows = appending
+            }
+
+            // 'named' passes over the separator, and so does the disk's
+            // replacing.
+            if !replacing && path.endsWithSeparator {
+                #if os(windows)
+                throw .NotADirectory(path: Path.text(path))
+                #else
+                throw .IsDirectory(path: Path.text(path))
+                #endif
             }
 
             if grows {
@@ -206,11 +247,12 @@ public final class InMemoryFileSystem: FileSystem {
 
     /// What is at the path: it has no links to follow.
     public fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
-        let key = InMemoryFileSystem.key(path.filePath)
+        let key = try InMemoryFileSystem.givenKey(path.filePath)
         guard let entry = entries.withLock({ $0[key] }) else {
             throw .NotFound(path: InMemoryFileSystem.shown(key))
         }
 
+        try InMemoryFileSystem.check(entry, readAs: path.filePath)
         let time = entry.modified
         // As the runtime gives them (FileMetadata.init(parts:)): a directory
         // is kind 1, a file 0.
@@ -227,7 +269,7 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn createDirectory(_ path: some PathLike, recursive: Bool, permissions: FilePermissions) throws(IoError) {
-        let key = InMemoryFileSystem.key(path.filePath)
+        let key = try InMemoryFileSystem.givenKey(path.filePath)
         let time = now()
         // Those made before a failure are made all the same.
         var made: String[] = []
@@ -252,7 +294,7 @@ public final class InMemoryFileSystem: FileSystem {
                 at = at.isEmpty ? name : at + "/" + name
                 if let entry = all[at] {
                     if !entry.directory {
-                        throw .NotADirectory(path: InMemoryFileSystem.shown(at))
+                        throw .AlreadyExists(path: InMemoryFileSystem.shown(at))
                     }
                 } else {
                     all[at] = MemoryEntry(directory: true, bytes: [], modified: time, permissions: permissions.mode)
@@ -263,12 +305,13 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn list(_ path: some PathLike) throws(IoError) -> String[] {
-        let key = InMemoryFileSystem.key(path.filePath)
+        let key = try InMemoryFileSystem.givenKey(path.filePath)
         let all = entries.withLock { $0 }
         guard let entry = all[key] else {
             throw .NotFound(path: InMemoryFileSystem.shown(key))
         }
 
+        try InMemoryFileSystem.check(entry, readAs: path.filePath)
         if !entry.directory {
             throw .NotADirectory(path: InMemoryFileSystem.shown(key))
         }
@@ -285,7 +328,7 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn removeFile(_ path: some PathLike) throws(IoError) {
-        let key = InMemoryFileSystem.key(path.filePath)
+        let key = try InMemoryFileSystem.namedKey(path.filePath)
         try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             guard let entry = all[key] else {
                 throw .NotFound(path: InMemoryFileSystem.shown(key))
@@ -302,7 +345,7 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
-        let key = InMemoryFileSystem.key(path.filePath)
+        let key = try InMemoryFileSystem.namedKey(path.filePath)
         let removed = try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             if key.isEmpty {
                 throw .InvalidInput(path: "/")
@@ -347,15 +390,15 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
-        let from = InMemoryFileSystem.key(source.filePath)
-        let to = InMemoryFileSystem.key(target.filePath)
-        if from == to {
-            return
-        }
-
+        let from = try InMemoryFileSystem.namedKey(source.filePath)
+        let to = try InMemoryFileSystem.namedKey(target.filePath)
         let moved = try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             guard let entry = all[from] else {
                 throw .NotFound(path: InMemoryFileSystem.shown(from))
+            }
+
+            if from == to {
+                return String[]()
             }
 
             if from.isEmpty || to.hasPrefix(from + "/") {
@@ -397,8 +440,8 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
-        let from = InMemoryFileSystem.key(source.filePath)
-        let to = InMemoryFileSystem.key(target.filePath)
+        let from = try InMemoryFileSystem.givenKey(source.filePath)
+        let to = try InMemoryFileSystem.namedKey(target.filePath)
         try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             guard let entry = all[from] else {
                 throw .NotFound(path: InMemoryFileSystem.shown(from))
@@ -408,10 +451,7 @@ public final class InMemoryFileSystem: FileSystem {
                 throw .IsDirectory(path: InMemoryFileSystem.shown(from))
             }
 
-            if from == to {
-                throw .InvalidInput(path: InMemoryFileSystem.shown(to))
-            }
-
+            try InMemoryFileSystem.check(entry, readAs: source.filePath)
             try InMemoryFileSystem.checkParent(all, to)
             if let there = all[to] {
                 if there.directory {
@@ -421,6 +461,10 @@ public final class InMemoryFileSystem: FileSystem {
                 if !overwrite {
                     throw .AlreadyExists(path: InMemoryFileSystem.shown(to))
                 }
+            }
+
+            if from == to {
+                throw .InvalidInput(path: InMemoryFileSystem.shown(to))
             }
 
             all[to] = MemoryEntry(directory: false, bytes: entry.bytes, modified: entry.modified, permissions: entry.permissions)

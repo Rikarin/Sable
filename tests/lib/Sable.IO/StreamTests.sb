@@ -5,6 +5,7 @@ module StreamTests
 // give a few bytes at a time so that every boundary is crossed.
 
 import IoSupport
+import Sable.Concurrency
 import Sable.IO
 import Sable.Testing
 import Sable.Text
@@ -813,4 +814,87 @@ fn aBufferedWriterFlushesWithoutAllocating() {
             try! writer.flush()
         }
     }
+}
+
+// These bytes, one of them a read: the least a stream may give.
+@immutable
+final class OneByOne: AsyncReader {
+    let bytes: U8[]
+    let at: Atomic<Int> = Atomic(0)
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        await yieldNow()
+        let i = at.load()
+        if count == 0 || i == bytes.count {
+            return []
+        }
+
+        at.store(i + 1)
+        return [bytes[i]]
+    }
+}
+
+// What is written to it, a write at a time.
+@immutable
+final class Collected: AsyncWriter {
+    let writes: Mutex<U8[][]> = Mutex([])
+
+    init() { }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        await yieldNow()
+        writes.withLock { $0.append(bytes.toArray()) }
+    }
+}
+
+// An `AsyncReader` has what a `Reader` has (#3361).
+@test
+async fn anAsyncReaderIsReadToItsEnd() throws {
+    for count in [0, 1, 8191, 8192, 8193, 20_000] {
+        assertEqual(try await OneByOne(pattern(count)).readToEnd(), pattern(count))
+    }
+}
+
+@test
+async fn anAsyncReaderGivesExactlySoMany() throws {
+    let reader = OneByOne(pattern(100))
+    assertEqual(try await reader.readExactly(0), U8[]())
+    assertEqual(try await reader.readExactly(60), pattern(100)[..<60].toArray())
+    assertEqual(try await reader.readExactly(40), pattern(100)[60...].toArray())
+    await expectThrows(IoError.self) { try await reader.readExactly(1) }
+    assertEqual(try await reader.readExactly(0), U8[]())
+    // A count that no stream has makes no room for it.
+    await expectThrows(IoError.self) { try await OneByOne([1, 2]).readExactly(.max) }
+}
+
+@test
+async fn anAsyncReaderGivesAtLeastSoMany() throws {
+    let reader = OneByOne([1, 2, 3, 4, 5])
+    var buffer = U8[](repeating: 0, count: 4)
+    assertEqual(try await reader.readAtLeast(0, into: &buffer[0...]), 0)
+    assertEqual(try await reader.readAtLeast(3, into: &buffer[0...]), 3)
+    assertEqual(buffer, [1, 2, 3, 0])
+    assertEqual(try await reader.readAtLeast(4, into: &buffer[0...], throwOnEnd: false), 2)
+    assertEqual(buffer, [4, 5, 3, 0])
+    var threw = ""
+    do {
+        _ = try await reader.readAtLeast(1, into: &buffer[0...])
+    } catch let error as IoError {
+        threw = error.description()
+    }
+
+    assertEqual(threw, IoError.UnexpectedEof.description())
+}
+
+@test
+async fn anAsyncReaderIsCopiedToAnAsyncWriter() throws {
+    let into = Collected()
+    assertEqual(try await copy(from: OneByOne([1, 2, 3]), to: into), 3)
+    assertEqual(into.writes.withLock { $0 }, [[1], [2], [3]])
+    try await copy(from: OneByOne([]), to: into)
+    assertEqual(into.writes.withLock { $0.count }, 3)
 }

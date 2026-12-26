@@ -362,8 +362,18 @@ extension SilInterpreter {
     }
 
     /// The executor: resumes each task queued, in turn, until none can go
-    /// on — or, with 'until', until that task can.
+    /// on — or, with 'until', until that task can. The entry's own task is
+    /// resumed only by the loop that waits for it: one that becomes ready
+    /// while a thread a task started waits for 'done' is left for that.
     fn runTasks(_ until: InterpretedTask?, _ done: (() -> Bool)? = none) throws(SilTrap) {
+        var isMainReady = false
+        defer {
+            if isMainReady {
+                mainTask.queued = true
+                runQueues[SilInterpreter.band(mainTask.escalated)].prepend(mainTask)
+            }
+        }
+
         while true {
             if let finished = done, finished() {
                 return
@@ -401,11 +411,20 @@ extension SilInterpreter {
                     return
                 }
 
+                if isMainReady {
+                    throw SilTrap("a thread waits for a task that waits for the main one: the interpreter runs a thread to its end as it is started")
+                }
+
                 throw SilTrap("every task is waiting: the program cannot go on", located: false)
             }
 
             if let wanted = until, task === wanted {
                 return
+            }
+
+            if task === mainTask {
+                isMainReady = true
+                continue
             }
 
             if let local = task.local {
@@ -430,6 +449,11 @@ extension SilInterpreter {
         let within = task.local?.here ?? false
         let around = within ? [] : accesses
         let outside = accesses.count
+
+        // One a program's own thread runs by a LocalExecutor is that
+        // thread's code still.
+        let wasInTask = isInTask
+        isInTask = wasInTask || !within || currentThread === mainThread
         if within {
             accesses.append(contentsOf: task.accesses)
         } else {
@@ -440,6 +464,7 @@ extension SilInterpreter {
             defer {
                 panicBarrier -= 1
                 currentTask = previous
+                isInTask = wasInTask
                 if within {
                     let kept = SilInterpreter.least(outside, accesses.count)
                     task.accesses = accesses[kept...].toArray()

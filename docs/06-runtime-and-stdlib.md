@@ -5675,6 +5675,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   (§6.7). So each step of a service is a detached task whose end is a
   promise the host waits for, and which the deadline completes in its
   place; on every other path the host waits for them all, as a group would.
+  Past the deadline each service left is told at once, and its `stop` begun
+  as its `run` has ended, with a canceled token, as .NET calls every
+  `StopAsync`; the host waits for neither, and names the service as late.
   A service given up on runs on, and a program's end waits for its tasks:
   `runToExit` ends the process all the same, and is how a daemon's main
   ends.

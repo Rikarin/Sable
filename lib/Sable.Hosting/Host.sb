@@ -14,7 +14,9 @@ import Sable.Time
 /// soon as its `start` is done. They stop in the reverse order, each ended
 /// before the next is told: what a service uses outlasts it. All of stopping
 /// is given `HostOptions.shutdownTimeout`: when that runs out, every service
-/// left is told, its task canceled, and waited for no more.
+/// left is told, its task canceled, and waited for no more. Its `stop` is
+/// begun all the same, its token canceled, as soon as its `run` has ended;
+/// `HostError.ShutdownTimedOut` names it.
 ///
 /// It stops when SIGTERM or SIGINT comes, a service fails whose policy that
 /// is, `ApplicationLifetime.requestStop` is called, or the task that runs it
@@ -287,8 +289,13 @@ public final class Host: AsyncDisposable {
 
             one.source.cancel()
             var ended = await finish(one.run, current, deadline)
-            // Nothing is begun past the deadline.
-            if ended && !deadline.isCancellationRequested {
+            if !ended || deadline.isCancellationRequested {
+                // Its stop is told of the deadline, and not waited for.
+                if one.hasStop {
+                    ended = false
+                    stopLate(one, deadline.token)
+                }
+            } else {
                 let service = one.service
                 let step = ServiceStep()
                 step.begin { try await service.stop(cancellation: deadline.token) }
@@ -307,6 +314,20 @@ public final class Host: AsyncDisposable {
         }
 
         return late
+    }
+
+    // Has the service clear up once its run has ended, whenever that is.
+    fn stopLate(_ one: ServiceRun, _ deadline: CancellationToken) {
+        _ = Task.detached {
+            await one.run.over.wait()
+            do {
+                try await one.service.stop(cancellation: deadline)
+            } catch {
+                if !(error is CancellationError) {
+                    self.log(.Error, "a service did not stop cleanly", [field("service", one.name), field("error", error.description())])
+                }
+            }
+        }
     }
 
     // Waits for the step to end: false when the deadline came first.

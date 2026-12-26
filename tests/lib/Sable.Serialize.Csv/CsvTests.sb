@@ -916,6 +916,61 @@ fn aShortRecordHasNoFieldPastItsEnd() throws {
     expect(try row.decodeMap().count == 1)
 }
 
+// A field's number is read from its bytes, and is what its text is (#3713).
+@test(arguments: ["0", "-0", "007", "+5", "-12", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "18446744073709551615", "18446744073709551616", "1_000", " 1", "1 ", "0x1F", "-", "+", "1.", ".5", "-.5", "0.1", "16777217", "16777217.0000001", "3.4028236e38", "3.5e38", "1e400", "-1e400", "inf", "nan", "NaN", "1e", "340282366920938463463374607431768211456", "٣", "tru", "true", "a\"b"])
+fn aNumberIsWhatItsTextIs(_ text: String) throws {
+    for quoting in [CsvQuoting.Necessary, .Always] {
+        let written = Csv.write([["a"], [text]], dialect: CsvDialect(quoting: quoting))
+        let field = try CsvDecoder.parse(written).element(0).field("a")
+        expect((try? field.decodeInt()) == (try? Int.parse(text)))
+        expect((try? field.decodeUInt()) == (try? U64.parse(text)))
+        // A number past the range is no number, but for the one that is so.
+        let wide = try? F64.parse(text)
+        let narrow = try? F32.parse(text)
+        expect((try? field.decodeFloat())?.bits == (text != "inf" && (wide?.isInfinite ?? false) ? none : wide?.bits))
+        expect((try? field.decodeF32())?.bits == (text != "inf" && (narrow?.isInfinite ?? false) ? none : narrow?.bits))
+        expect(try field.decodeString() == text)
+    }
+}
+
+@test
+fn aFieldWithEscapesIsReadAsItsText() throws {
+    let dialect = CsvDialect(escape: 0x5C)
+    let row = try CsvDecoder.parse("a,b,c,d\n\"\\1\\2\",\"\\1.5\",\"tr\\ue\",\"\\,\"\n", dialect: dialect).element(0)
+    expect(try row.field("a").decodeInt() == 12 && row.field("a").decodeUInt() == 12)
+    expect(try row.field("b").decodeFloat() == 1.5 && row.field("b").decodeF32() == 1.5)
+    expect(try row.field("c").decodeBool() && row.field("d").decodeString() == ",")
+}
+
+// Of a name the header has twice the last is read, or the last that a
+// short record has; wherever a struct's fields are among the columns.
+@test
+fn theLastColumnOfANameIsRead() throws {
+    let dialect = CsvDialect(flexible: true)
+    let rows = try CsvDecoder.parse("id,by,id,count,id\n1,a,2,3,4\n1,a,2\n1\n", dialect: dialect).decodeSequence()
+    let ids = try rows.map({ try $0.field(FieldKey("id", at: 0)).decodeInt() })
+    expect(ids == [4, 2, 1])
+    expect(try rows[1].field(FieldKey("by", at: 1)).decodeString() == "a")
+    expect(rows[1].field(FieldKey("count", at: 1)).isMissing && rows[2].field("by").isMissing)
+    let audits = try Csv.decode(Audit[].self, from: "count,x,by\n2,,kim\n3,,lee\n")
+    expect(audits == [Audit(by: "kim", count: 2), Audit(by: "lee", count: 3)])
+}
+
+// More records than the first few say there are, and fewer.
+@test
+fn recordsOfAnyLengthAfterTheFirstAreRead() throws {
+    for lengths in [(1, 40), (40, 1)] {
+        var records: String[][] = []
+        for i in 0..<400 {
+            let count = i < 8 ? lengths.0 : lengths.1
+            records.append((0..<count).map({ "\(i)-\($0)" }).toArray())
+        }
+
+        let dialect = CsvDialect(hasHeader: false, flexible: true)
+        expect(try Csv.decode(String[][].self, from: Csv.write(records, dialect: dialect), dialect: dialect) == records)
+    }
+}
+
 // Bytes given to a task a chunk at a time; an empty chunk fails the read.
 final class AsyncChunks: AsyncReader {
     var left: U8[][]

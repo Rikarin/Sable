@@ -29,8 +29,10 @@ public final class CsvEncoder: Encoder {
     var writer: CsvWriter
     let dialect: CsvDialect
 
-    // The names of the first record's values, which are the header.
-    var header: String[]? = none
+    // The names of the first record's values, which are the header, once
+    // there is one.
+    var header: String[] = []
+    var hasNames: Bool = false
 
     // Whether the sequence of records is open, and a record; whether that
     // is a struct or a map, and how many structs flattened into it are open.
@@ -43,9 +45,13 @@ public final class CsvEncoder: Encoder {
     var rows: Int = 0
     var flattening: Bool = false
 
-    // The open record's values as text, and their names.
+    // The open record's values, as text one after another, and where each
+    // ends; and their names, but while those are the header's in its order,
+    // as they are in all but the first of most, when none are kept.
+    var values: U8[] = []
+    var ends: Int[] = []
     var keys: String[] = []
-    var values: String[] = []
+    var isInOrder: Bool = false
     var key: String = ""
 
     // The keys written, for what is flattened to write none again.
@@ -73,7 +79,7 @@ public final class CsvEncoder: Encoder {
                 return inRecords ? "$[\(rows)]" : "$"
             }
 
-            return "$[\(rows)]" + (named ? jsonPathKey(key) : "[\(values.count)]")
+            return "$[\(rows)]" + (named ? jsonPathKey(key) : "[\(ends.count)]")
         }
     }
 
@@ -82,26 +88,56 @@ public final class CsvEncoder: Encoder {
         return .InvalidValue(path: "$[\(rows)]", reason: reason)
     }
 
-    // A record's value, as text.
-    fn value(_ text: String) throws(SerializeError) {
+    // Before a record's value is written to 'values', as text: whether it is
+    // the whole record, of one field, for `ended` to be told.
+    fn beginValue() throws(SerializeError) -> Bool {
         if flattening {
             throw invalid("only a struct or a map can be flattened")
         }
 
         if !inRecord {
-            // A value alone is a record of one field.
-            values = [text]
-            keys = []
-            named = false
-            try endRecord()
-            return
+            beginRecord(named: false)
+            return true
         }
 
         if named {
+            let at = ends.count
+            if isInOrder {
+                if at < header.count && header[at] == key {
+                    return false
+                }
+
+                keys.append(contentsOf: header[..<at])
+                isInOrder = false
+            }
+
             keys.append(key)
         }
 
-        values.append(text)
+        return false
+    }
+
+    fn endValue(_ isAlone: Bool) throws(SerializeError) {
+        ends.append(values.count)
+        if isAlone {
+            try endRecord()
+        }
+    }
+
+    // A record's value, as text.
+    fn value(_ text: String) throws(SerializeError) {
+        let isAlone = try beginValue()
+        values.append(utf8: text)
+        try endValue(isAlone)
+    }
+
+    fn beginRecord(named: Bool) {
+        inRecord = true
+        self.named = named
+        isInOrder = named && hasNames
+        keys.removeAll(keepingCapacity: true)
+        values.removeAll(keepingCapacity: true)
+        ends.removeAll(keepingCapacity: true)
     }
 
     public fn encodeNull() throws(SerializeError) {
@@ -113,7 +149,9 @@ public final class CsvEncoder: Encoder {
     }
 
     public fn encodeInt(_ value: Int) throws(SerializeError) {
-        try self.value("\(value)")
+        let isAlone = try beginValue()
+        values.append(decimal: value)
+        try endValue(isAlone)
     }
 
     public fn encodeUInt(_ value: U64) throws(SerializeError) {
@@ -152,10 +190,7 @@ public final class CsvEncoder: Encoder {
             return
         }
 
-        inRecord = true
-        named = false
-        keys.removeAll(keepingCapacity: true)
-        values.removeAll(keepingCapacity: true)
+        beginRecord(named: false)
     }
 
     public fn endSequence() throws(SerializeError) {
@@ -183,10 +218,7 @@ public final class CsvEncoder: Encoder {
         }
 
         names.open(flattened: false, count: count)
-        inRecord = true
-        named = true
-        keys.removeAll(keepingCapacity: true)
-        values.removeAll(keepingCapacity: true)
+        beginRecord(named: true)
     }
 
     fn endNamed() throws(SerializeError) {
@@ -258,26 +290,29 @@ public final class CsvEncoder: Encoder {
                 throw fault("a record that is not a struct or a map has no names for a header: a dialect of hasHeader: false writes it, and reads it back")
             }
 
-            writer.writeRecord(values)
-            rows += 1
+            writeValues()
             return
         }
 
-        guard let header = header else {
-            self.header = keys
+        if !hasNames {
+            hasNames = true
+            header = keys
             if dialect.hasHeader {
                 writer.writeRecord(keys)
             }
 
-            writer.writeRecord(values)
-            rows += 1
+            writeValues()
             return
         }
 
-        if keys == header {
-            writer.writeRecord(values)
-            rows += 1
+        if isInOrder && ends.count == header.count || !isInOrder && keys == header {
+            writeValues()
             return
+        }
+
+        if isInOrder {
+            // The first of the header's, and then no more.
+            keys.append(contentsOf: header[..<ends.count])
         }
 
         for key in keys {
@@ -287,14 +322,21 @@ public final class CsvEncoder: Encoder {
         }
 
         for name in header {
-            var text = ""
-            for i in 0..<keys.count {
-                if keys[i] == name {
-                    text = values[i]
-                }
+            if let i = keys.lastIndex(of: name) {
+                writer.writeField(utf8: values, from: i == 0 ? 0 : ends[i - 1], to: ends[i])
+            } else {
+                writer.writeField(utf8: values, from: 0, to: 0)
             }
+        }
 
-            writer.writeField(text)
+        writer.endRecord()
+        rows += 1
+    }
+
+    // The record's values as they came.
+    fn writeValues() {
+        for i in 0..<ends.count {
+            writer.writeField(utf8: values, from: i == 0 ? 0 : ends[i - 1], to: ends[i])
         }
 
         writer.endRecord()

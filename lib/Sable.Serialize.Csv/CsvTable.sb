@@ -1,0 +1,206 @@
+module Sable.Serialize.Csv
+
+import Sable.Text
+
+// The records a CsvDecoder reads, where they lie: the bytes, checked to be
+// UTF-8 and CSV by the reader that found the fields, and where each field
+// is in them. Either every record of a text, or one that a reader is at.
+final class CsvTable {
+    let bytes: U8[:]
+    let columns: CsvColumns?
+    let quote: Int
+    let escape: Int
+
+    // Where each field of every record begins and ends, one after another;
+    // and where in them each record begins, with where the last ends: empty
+    // for one record alone.
+    let fields: CsvSpan[]
+    let records: Int[]
+
+    // The number of the first record, which a path says.
+    let first: Int
+
+    // The columns read, where one that nothing reads is refused.
+    let reads: CsvReads?
+
+    // The record that the reader is at.
+    init(at reader: CsvReader, _ columns: CsvColumns?, rejectUnknownMembers: Bool) {
+        bytes = reader.bytes
+        self.columns = columns
+        quote = reader.quote
+        escape = reader.escape
+        var fields: CsvSpan[] = []
+        reader.addFields(to: &fields)
+        self.fields = fields
+        records = []
+        first = (reader.recordCount - 1).max(0)
+        reads = rejectUnknownMembers && columns != none ? CsvReads(columns!.names.count) : none
+    }
+
+    // Every record there is.
+    init(all reader: inout CsvReader, rejectUnknownMembers: Bool) throws(CsvError) {
+        var fields: CsvSpan[] = []
+        var records = [0]
+        while try reader.next() {
+            if records.count == 9 {
+                // Room for as many as there are if the rest is like the
+                // first few: a table of that size is not made twice.
+                let count = reader.bytes.count / (reader.at / 8).max(1)
+                records.reserveCapacity(count + count / 8)
+                fields.reserveCapacity((count + count / 8) * fields.count / 8)
+            }
+
+            reader.addFields(to: &fields)
+            records.append(fields.count)
+        }
+
+        bytes = reader.bytes
+        columns = reader.header.map { CsvColumns($0) }
+        quote = reader.quote
+        escape = reader.escape
+        self.fields = fields
+        self.records = records
+        first = 0
+        reads = rejectUnknownMembers && columns != none ? CsvReads(columns!.names.count) : none
+    }
+
+    var rowCount: Int => records.isEmpty ? (fields.isEmpty ? 0 : 1) : records.count - 1
+
+    // How many fields the record has.
+    fn count(_ row: Int) -> Int {
+        return records.isEmpty ? fields.count : records[row + 1] - records[row]
+    }
+
+    // Where the record's field is.
+    @inline(always)
+    fn field(_ row: Int, _ column: Int) -> CsvSpan {
+        return fields[records.isEmpty ? column : records[row] + column]
+    }
+
+    fn text(_ field: CsvSpan) -> String {
+        return csvText(bytes, field.start, field.end, field.isEscaped, quote, escape)
+    }
+
+    // The field that the header names so, the last that the record has
+    // where it names several, as a map of the record keeps it. 'place' is
+    // where it is likely to be.
+    fn column(_ name: String, place: Int?, row: Int) -> Int? {
+        guard let columns = columns else {
+            return none
+        }
+
+        guard let found = columns.index(of: name, place: place) else {
+            return none
+        }
+
+        reads?.read(found)
+        let count = count(row)
+        return found < count ? found : columns.names[..<columns.names.count.min(count)].lastIndex(of: name)
+    }
+}
+
+// Where a field's bytes are; one with escapes, or quotes written twice, has
+// its end's bits turned over.
+struct CsvSpan {
+    let start: Int
+    let last: Int
+
+    @inline(always)
+    init(_ start: Int, _ end: Int, isEscaped: Bool) {
+        self.start = start
+        last = isEscaped ? ~end : end
+    }
+
+    var end: Int => last < 0 ? ~last : last
+    var isEscaped: Bool => last < 0
+}
+
+extension CsvReader {
+    // Adds the bounds of the fields of the record last read.
+    fn addFields(to fields: inout CsvSpan[]) {
+        for i in 0..<starts.count {
+            fields.append(CsvSpan(starts[i], ends[i], isEscaped: escaped[i]))
+        }
+    }
+}
+
+// The header's names, looked up as each record's fields are. It is not
+// changed once made, and so may be shared.
+@immutable
+final class CsvColumns {
+    let names: String[]
+
+    // The last column of each name, and whether each column is it.
+    let last: [String: Int]
+    let isLast: Bool[]
+
+    init(_ names: String[]) {
+        var last: [String: Int] = [:]
+        var isLast: Bool[] = []
+        for (i, name) in names.enumerated() {
+            if let before = last[name] {
+                isLast[before] = false
+            }
+
+            last[name] = i
+            isLast.append(true)
+        }
+
+        self.names = names
+        self.last = last
+        self.isLast = isLast
+    }
+
+    // A struct's fields are most often the columns in their order: then the
+    // name is only compared.
+    fn index(of name: String, place: Int?) -> Int? {
+        if let place = place, place >= 0 && place < names.count && isLast[place] && names[place] == name {
+            return place
+        }
+
+        return last[name]
+    }
+}
+
+// The columns that something has read, each by the last of its name, and in
+// what order, for a union that tries one case after another to take them
+// back.
+final class CsvReads {
+    var columns: Bool[]
+    var journal: Int[] = []
+
+    init(_ count: Int) {
+        var unread: Bool[] = []
+        unread.append(repeating: false, count: count)
+        columns = unread
+    }
+
+    fn read(_ column: Int) {
+        if !columns[column] {
+            columns[column] = true
+            journal.append(column)
+        }
+    }
+
+    fn rollBack(to checkpoint: Int) {
+        while journal.count > checkpoint {
+            columns[journal.removeLast()] = false
+        }
+    }
+}
+
+// A field's text, its escapes or the quotes written twice taken out.
+fn csvText(_ bytes: U8[:], _ start: Int, _ end: Int, _ escaped: Bool, _ quote: Int, _ escape: Int) -> String {
+    // The record's bytes were checked to be UTF-8, and a field begins and
+    // ends at ASCII.
+    if escaped {
+        let unescaped = csvUnescape(bytes, start, end, quote, escape)
+        unsafe {
+            return .fromUtf8Unchecked(unescaped)
+        }
+    }
+
+    unsafe {
+        return .fromUtf8Unchecked(bytes[start..<end])
+    }
+}

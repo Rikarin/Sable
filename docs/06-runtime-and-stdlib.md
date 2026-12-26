@@ -5478,7 +5478,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   `HttpError` (`Timeout`, `Canceled`, or `Rejected` with the strategy's
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
-  errors and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
+  the errors another attempt may not meet (`HttpError.isTransient`: a
+  connection that failed, a broken answer, a timeout; not a URL that is
+  none, nor a refusal by a circuit breaker) and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
   HTTP date after the response's `Date`). Only a request that may be sent
   twice is sent again (`HttpRequest.isRepeatable`: a method RFC 9110 §9.2.2
   has idempotent, or an `Idempotency-Key`), here, by `RetryHandler`'s

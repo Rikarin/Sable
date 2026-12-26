@@ -98,28 +98,31 @@ public final class ResilienceHandler: HttpHandler {
 
 extension ResiliencePipeline where T == HttpResponse {
     /// Whether an outcome is worth sending again: Microsoft's
-    /// `HttpClientResiliencePredicates.IsTransient` — an error but a
-    /// cancellation (a connection failed, a timeout, a refusal) or a
-    /// response 408, 429 or 5xx.
+    /// `HttpClientResiliencePredicates.IsTransient` — a response 408, 429 or
+    /// 5xx, an `HttpError` that says so (`HttpError.isTransient`: a
+    /// connection failed, a timeout), and any error that is not HTTP's, but
+    /// a cancellation and a refusal of a strategy within (the circuit open,
+    /// the rate limiter's): what refused it is there to have less sent, and
+    /// says nothing of the server. So a request that can never succeed, its
+    /// URL wrong or the redirects going round, is sent once, and opens no
+    /// circuit.
     ///
     /// ```sable
+    /// assert(!ResiliencePipeline.isTransient(.Err(HttpError.InvalidUrl("x"))))
     /// assert(ResiliencePipeline.isTransient(.Ok(HttpResponse(.tooManyRequests))))
     /// assert(!ResiliencePipeline.isTransient(.Ok(HttpResponse(.notFound))))
     /// ```
     public static fn isTransient(_ outcome: Outcome<HttpResponse, any Error>) -> Bool {
         match outcome {
             case .Ok(let response) => {
-                let code = response.status.code
-                return code == 408 || code == 429 || code >= 500
+                return response.status.isTransient
             }
             case .Err(let error) => {
                 if let http = error as? HttpError {
-                    if case .Canceled = http {
-                        return false
-                    }
+                    return http.isTransient
                 }
 
-                return !(error is CancellationError)
+                return !(error is CancellationError) && !(error is CircuitBreakerError) && !(error is RateLimiterRejectedError)
             }
             default => {
                 return false

@@ -223,6 +223,10 @@ fn whichErrorsAreTransient() {
     expect(ResiliencePipeline<HttpResponse>.isTransient(.Err(Broken.Down)))
     expect(!ResiliencePipeline<HttpResponse>.isTransient(.Err(HttpError.Canceled)))
     expect(!ResiliencePipeline<HttpResponse>.isTransient(.Err(CancellationError())))
+    // A strategy within refused it.
+    expect(!ResiliencePipeline<HttpResponse>.isTransient(.Err(CircuitBreakerError.Isolated)))
+    expect(!ResiliencePipeline<HttpResponse>.isTransient(.Err(RateLimiterRejectedError(retryAfter: none))))
+    expect(ResiliencePipeline<HttpResponse>.isTransient(.Err(TimeoutError(.seconds(1)))))
 }
 
 @test
@@ -288,4 +292,28 @@ fn aNamedClientRetriesThroughTheStandardResilienceStep() async throws {
     var options = HttpClientOptions()
     options.addStandardResilience()
     expect(options.handlers.count == 1)
+}
+
+@test(arguments: [
+    (HttpError.InvalidUrl("x"), false), (.InvalidRequest("x"), false), (.InvalidField("x"), false), (.Io(.TimedOut), true),
+    (.Tls(.UntrustedCertificate(.Malformed("x"))), false), (.Tls(.PeerAlert(.handshakeFailure)), false), (.Tls(.Io(.TimedOut)), true), (.Tls(.Closed), true),
+    (.InvalidResponse("x"), true), (.Protocol(.refusedStream, "x"), true), (.Timeout(.seconds(1)), true), (.Canceled, false),
+    (.TooManyRedirects(10), false), (.ContentTooLarge(1), false), (.Status(.notFound, headers: HttpHeaders()), false),
+    (.Status(.badGateway, headers: HttpHeaders()), true), (.Decode("x"), false), (.VersionUnavailable(.Http3), false),
+    (.WebSocket(.protocolError, "x"), false), (.Rejected(Broken.Down), false), (.Http3(.requestRejected, "x"), true), (.Quic(.Closed), true),
+    (.Proxy("x"), true), (.AddressRefused("x"), false),
+])
+fn whatCanNeverSucceedIsSentOnce(_ error: HttpError, _ transient: Bool) async throws {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.fail(with: error, always: true)
+    let sender = ResilienceHandler(fake, pipeline: retrying(clock))
+    let sending = Task.spawn { (try? await sender.send(HttpRequest(.get, try! Url.parse("https://example.com/")))) == none }
+    for _ in 0..<(transient ? 2 : 0) {
+        try await clock.waitForSleepers()
+        await clock.advance(by: .seconds(1))
+    }
+
+    expect(await sending.value)
+    expect(fake.requests.count == (transient ? 3 : 1), "\(fake.requests.count) requests")
 }

@@ -1,5 +1,6 @@
 module ValidationTests
 
+import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Validation
@@ -19,17 +20,75 @@ fn aProblemsSchemaSaysWhatItWrites() {
     expect(!schema.isValid(try! JsonValue.parse(#"{"status":"404"}"#)))
 }
 
+/// RFC 9457's own example, with its extensions.
+let outOfCredit = #"{"type":"https://example.com/probs/out-of-credit","title":"You do not have enough credit.","detail":"Your current balance is 30, but that costs 50.","instance":"/account/12345/msgs/abc","balance":30,"accounts":["/account/12345","/account/67890"]}"#
+
 @test
 fn aProblemIsReadAsTheRfcAsks() {
-    // RFC 9457's own example, with an extension it has and a type that is wrong left out.
-    let text = "{\"type\":\"https://example.com/probs/out-of-credit\",\"title\":\"You do not have enough credit.\",\"detail\":\"Your current balance is 30, but that costs 50.\",\"instance\":\"/account/12345/msgs/abc\",\"balance\":30,\"accounts\":[\"/account/12345\",\"/account/67890\"]}"
-    let problem = try! Json.decode(ProblemDetails.self, from: text)
+    let problem = try! Json.decode(ProblemDetails.self, from: outOfCredit)
     assertEqual(problem.type, "https://example.com/probs/out-of-credit")
     assertEqual(problem.title ?? "", "You do not have enough credit.")
     assertEqual(problem.detail ?? "", "Your current balance is 30, but that costs 50.")
     assertEqual(problem.instance ?? "", "/account/12345/msgs/abc")
     expect(problem.status == none)
+    assertEqual(problem.extensions["balance"]!.int, 30)
+    assertEqual(problem.extensions["accounts"]!.items!.map { $0.string! }, ["/account/12345", "/account/67890"])
+    assertEqual(problem.extensions.count, 2)
+    assertEqual(try! Json.encode(problem), outOfCredit)
     assertEqual(try! Json.decode(ProblemDetails.self, from: "{}").type, "about:blank")
+}
+
+let wrongTypes = ["type", "title", "status", "detail", "instance", "errors"]
+
+@test(arguments: wrongTypes)
+fn aMemberOfTheWrongTypeIsPassedOver(_ wrong: String) {
+    for value in ["true", "null", "[1]", "2.5"] {
+        let members = [
+            ("type", #""/probs/x""#), ("title", #""t""#), ("status", "404"), ("detail", #""d""#), ("instance", #""/i""#), ("errors", #"{"a":["b"]}"#),
+        ]
+        let text = members.map { "\"\($0.0)\":\($0.0 == wrong ? value : $0.1)" }.joined(separator: ",")
+        let problem = try! Json.decode(ProblemDetails.self, from: "{\(text)}")
+        assertEqual(problem.type, wrong == "type" ? "about:blank" : "/probs/x")
+        assertEqual(problem.title, wrong == "title" ? none : "t")
+        assertEqual(problem.status, wrong == "status" ? none : 404)
+        assertEqual(problem.detail, wrong == "detail" ? none : "d")
+        assertEqual(problem.instance, wrong == "instance" ? none : "/i")
+        assertEqual(problem.errors.count, wrong == "errors" ? 0 : 1)
+    }
+
+    expect(try! Json.decode(ProblemDetails.self, from: #"{"status":"404"}"#).status == none)
+}
+
+@test
+fn errorsOfAnotherShapeAreAnExtension() {
+    // RFC 9457 §3's validation example.
+    let text = ##"{"type":"https://example.net/validation-error","title":"Your request is not valid.","errors":[{"detail":"must be a positive integer","pointer":"#/age"},{"detail":"must be 'green', 'red' or 'blue'","pointer":"#/profile/color"}]}"##
+    let problem = try! Json.decode(ProblemDetails.self, from: text)
+    expect(problem.errors.isEmpty)
+    assertEqual(problem.extensions["errors"]!.items![0]["pointer"]!.string, "#/age")
+    assertEqual(try! Json.encode(problem), text)
+    for other in [#"{"errors":{"a":"one"}}"#, #"{"errors":{"a":["one",2]}}"#] {
+        assertEqual(try! Json.encode(try! Json.decode(ProblemDetails.self, from: other)), other)
+    }
+
+    assertEqual(try! Json.encode(try! Json.decode(ProblemDetails.self, from: #"{"errors":null}"#)), "{}")
+    expectThrows(SerializeError.self) { _ = try Json.decode(ProblemDetails.self, from: #"{"errors":[}"#) }
+}
+
+@test
+fn anExtensionHasNoStandardMembersName() {
+    for key in ["type", "title", "status", "detail", "instance"] {
+        let said = expectThrows(SerializeError.self) { _ = try Json.encode(ProblemDetails(extensions: [key: .Null])) }
+        assertEqual(said!.description(), "$: '\(key)' is a problem's own member, so no extension has its name")
+    }
+
+    expectThrows(SerializeError.self) { _ = try Json.encode(ProblemDetails(errors: ["a": []], extensions: ["errors": .Null])) }
+}
+
+@test
+fn aProblemsSchemaLetsItsOwnMembersIn() {
+    let schema = JsonSchema.of(ProblemDetails.self)
+    expect(schema.isValid(try! JsonValue.parse(outOfCredit)))
 }
 
 @test
@@ -43,5 +102,11 @@ fn aResultIsAProblemOfItsFailures() {
     let read = try! Json.decode(ProblemDetails.self, from: text)
     assertEqual(read.errors["orders[2].total"]!, ["a", "c"])
     assertEqual(read.status ?? 0, 400)
-    assertEqual(result.problemDetails(status: 422).type, "about:blank")
+    let unprocessable = result.problemDetails(status: 422)
+    assertEqual(unprocessable.type, "about:blank")
+    assertEqual(unprocessable.title, "Unprocessable Content")
+    assertEqual(result.problemDetails(status: 499).title, none)
+    let own = result.problemDetails(status: 422, type: "/probs/order", title: "No such order.", detail: "Nothing was ordered.")
+    expect(own.type == "/probs/order" && own.title == "No such order." && own.detail == "Nothing was ordered." && own.status == 422)
+    assertEqual(result.problemDetails(status: 422, type: "/probs/order").title, "One or more validation errors occurred.")
 }

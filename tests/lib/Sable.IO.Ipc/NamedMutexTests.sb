@@ -129,3 +129,41 @@ fn contendingForItNeverFails() throws {
     expect(try last.tryLock() != none)
     try? File.remove(last.path)
 }
+
+// ---- With a child --------------------------------------------------------------
+
+// The child's half of the test below, in a process the test starts, given
+// the name. Run as a test of its own, it has none, and does nothing.
+@test
+fn childSideOfAMutex() throws {
+    guard let name = Environment.variable("SABLE_IPC_TEST_MUTEX") else {
+        return
+    }
+
+    expect(try NamedMutex(name: name).tryLock() == none, "the parent holds it")
+}
+
+// The lock is the user's, whatever each process's environment says (#4060).
+@test
+fn aChildOfAnotherEnvironmentFindsItHeld() async throws {
+    let program = Environment.executablePath
+    try skip(if: program == none, "this program's path is not known")
+    let elsewhere = try Temp.directory()
+    #if !os(windows)
+    // As the directory of a session is.
+    try File.setPermissions(elsewhere.path, FilePermissions(mode: 0o700))
+    #endif
+    let mutex = try NamedMutex(name: unique())
+    let held = try await mutex.lock()
+    let place = "\(elsewhere.path)"
+    var command = Command("\(program!)").arguments(["--run-test", "NamedMutexTests.childSideOfAMutex"]).environment("SABLE_IPC_TEST_MUTEX", mutex.name)
+    for variable in ["TMP", "TEMP", "TMPDIR", "XDG_RUNTIME_DIR", "USERPROFILE", "LOCALAPPDATA", "HOME"] {
+        command = command.environment(variable, place)
+    }
+
+    let done = try await command.output()
+    expect(done.succeeded, "\(done.output)\(done.errors)")
+    held.unlock()
+    try? File.remove(mutex.path)
+    try elsewhere.remove()
+}

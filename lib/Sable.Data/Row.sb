@@ -1,5 +1,6 @@
 module Sable.Data
 
+import Sable.Concurrency
 import Sable.Math
 import Sable.Serialize
 
@@ -7,11 +8,17 @@ import Sable.Serialize
 // as it is written, then whatever its case, then with its underscores left
 // out too, so that a field `createdAt` reads a column `created_at` (Dapper's
 // MatchNamesWithUnderscores). Of several columns it is the last, as in a
-// Dictionary of the row.
+// Dictionary of the row. What a name that is not a column's as it is
+// written came to is remembered, so that a field's name is folded for the
+// first row of a statement and not for each.
+@immutable
 final class RowShape {
     let columns: Column[]
     let lowered: String[]
     let folded: String[]
+
+    // The column each such name was found to be, or -1 for none.
+    let found: Mutex<Dictionary<String, Int>> = Mutex([:])
 
     init(_ columns: Column[]) {
         self.columns = columns
@@ -27,11 +34,28 @@ final class RowShape {
     }
 
     fn index(of name: String) -> Int? {
-        return columns.lastIndex(where: { $0.name == name })
-            ?? lowered.lastIndex(of: name.lowercased())
-            ?? folded.lastIndex(of: fold(name))
+        if let i = columns.lastIndex(where: { $0.name == name }) {
+            return i
+        }
+
+        if let i = found.withLock({ $0[name] }) {
+            return i < 0 ? none : i
+        }
+
+        let i = lowered.lastIndex(of: name.lowercased()) ?? folded.lastIndex(of: fold(name))
+        found.withLock { (found: inout Dictionary<String, Int>) in
+            if found.count < mostNamesFound {
+                found[name] = i ?? -1
+            }
+        }
+
+        return i
     }
 }
+
+// The most names a shape remembers: more than any struct has fields, and
+// few enough that looking up whatever a program is given fills no memory.
+const mostNamesFound = 1024
 
 // The name in lower case, its underscores left out.
 fn fold(_ name: String) -> String {
@@ -52,7 +76,8 @@ fn fold(_ name: String) -> String {
 /// underscores left out: the field `createdAt` reads the column
 /// `created_at`. Where a statement gives two columns a name, as a join may,
 /// it is the last of them, in a struct and a Dictionary alike; the others are
-/// read by their places.
+/// read by their places. It never changes, and is `Sendable`: one task may
+/// read rows and others work on them.
 ///
 /// ```sable
 /// let row = Row([Column("id"), Column("part_name")], [.Int(7), .Text("bolt")])
@@ -61,7 +86,7 @@ fn fold(_ name: String) -> String {
 /// assert(try! row.get(String.self, "partName") == "bolt")
 /// assert(row["size"] == none)
 /// ```
-public struct Row {
+public struct Row: Sendable {
     let shape: RowShape
 
     /// The values, one for each column, in their order.
@@ -143,7 +168,8 @@ public struct Row {
 
     /// The row read as the type: a struct's fields from the columns of
     /// their names, or, for a row of one column, that column as the type —
-    /// so that `query(Int.self, "SELECT count(*) …")` reads the count.
+    /// so that `query(Int.self, "SELECT count(*) …")` reads the count, and
+    /// `query(U8[].self, "SELECT image …")` the image.
     ///
     /// ```sable
     /// @derive(Serializable)
@@ -154,6 +180,7 @@ public struct Row {
     /// let row = Row([Column("id"), Column("part_name")], [.Int(7), .Text("bolt")])
     /// assert(try! row.decode(Part.self).partName == "bolt")
     /// assert(try! Row([Column("count")], [.Int(3)]).decode(Int.self) == 3)
+    /// assert(try! Row([Column("image")], [.Bytes([1, 2])]).decode(U8[].self) == [1, 2])
     /// ```
     public fn decode<T: Serializable>(_ type: T.Type) throws(DataError) -> T {
         do {

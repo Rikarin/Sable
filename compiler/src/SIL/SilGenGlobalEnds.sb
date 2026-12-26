@@ -20,19 +20,155 @@ import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 
-/// What the 'deinit's of what a global holds may read.
+/// What some 'deinit's, or some closures, may read.
 struct ReadAtEnd {
     var globals: Set<FieldSymbol> = Set()
 
     /// Whether they call a closure that is not known: any the program makes,
-    /// whose reads are among 'globals' where that was asked for.
+    /// whose reads are not among 'globals'.
     var unknown: Bool = false
 
     /// Whether they read one of the program's or a package's that has no
     /// place in the order here: one set up on first use, or another unit's.
     var others: Bool = false
 
+    /// The functions they may run.
+    var functions: Set<FunctionSymbol> = Set()
+
     init() { }
+}
+
+/// What the globals to destroy may read as they go. What any 'deinit' may
+/// read, and what any closure may, are the same for every global that may run
+/// any, and are worked out once for all of them (#6303): each is a place of
+/// the graph 'edges', after those of the globals, and a global that may run
+/// one leads to it.
+struct EndReads {
+    /// Where each global is.
+    var places: Dictionary<FieldSymbol, Int> = [:]
+
+    /// What each reads by a 'deinit' that is known, and whether it may run
+    /// any 'deinit', and any closure.
+    var own: ReadAtEnd[] = []
+    var runsAny: Bool[] = []
+    var callsAny: Bool[] = []
+
+    /// What any 'deinit' may read, and what any closure may.
+    var anything: ReadAtEnd = ReadAtEnd()
+    var unknown: ReadAtEnd = ReadAtEnd()
+
+    init() { }
+
+    fn isReadByAny(_ field: FieldSymbol) -> Bool => anything.globals.contains(field) || anything.unknown && unknown.globals.contains(field)
+
+    /// The places each leads to.
+    fn edges() -> Int[][] {
+        let count = own.count
+        var edges: Int[][] = []
+        for i in 0..<count {
+            var leads = placesOf(own[i])
+            if runsAny[i] {
+                leads.append(count)
+            }
+
+            if callsAny[i] {
+                leads.append(count + 1)
+            }
+
+            edges.append(leads)
+        }
+
+        var leads = placesOf(anything)
+        if anything.unknown {
+            leads.append(count + 1)
+        }
+
+        edges.append(leads)
+        edges.append(placesOf(unknown))
+        return edges
+    }
+
+    fn placesOf(_ read: ReadAtEnd) -> Int[] {
+        var found: Int[] = []
+        for field in read.globals {
+            if let place = places[field] {
+                found.append(place)
+            }
+        }
+
+        return found
+    }
+}
+
+/// Puts the globals that some 'deinit' may read after those that may read
+/// them.
+struct EndOrder {
+    let fields: FieldSymbol[]
+    let reads: EndReads
+
+    /// Those that read each by a 'deinit' that is known, and those that may
+    /// run any 'deinit' or any closure, by their places in 'fields', in order;
+    /// the latter two empty once all of them are placed.
+    var readers: Dictionary<FieldSymbol, Int[]> = [:]
+    var runningAny: Int[] = []
+    var callingAny: Int[] = []
+    var placed: Set<FieldSymbol> = Set()
+    var order: FieldSymbol[] = []
+
+    init(_ fields: FieldSymbol[], _ reads: EndReads) {
+        self.fields = fields
+        self.reads = reads
+        for (i, field) in fields.enumerated() {
+            let place = reads.places[field]!
+            for read in reads.own[place].globals {
+                readers[read, default: []].append(i)
+            }
+
+            if reads.runsAny[place] {
+                runningAny.append(i)
+            }
+
+            if reads.callsAny[place] || reads.runsAny[place] && reads.anything.unknown {
+                callingAny.append(i)
+            }
+        }
+    }
+
+    mutating fn place(_ field: FieldSymbol) {
+        if !placed.insert(field) {
+            return
+        }
+
+        var before = readers[field] ?? []
+        let known = before.count
+        let ofAny = reads.anything.globals.contains(field)
+        let ofUnknown = reads.unknown.globals.contains(field)
+        if ofAny {
+            before.append(contentsOf: runningAny)
+        }
+
+        if ofUnknown {
+            before.append(contentsOf: callingAny)
+        }
+
+        if known > 0 && before.count > known {
+            before.sort()
+        }
+
+        for other in before {
+            place(fields[other])
+        }
+
+        if ofAny {
+            runningAny = []
+        }
+
+        if ofUnknown {
+            callingAny = []
+        }
+
+        order.append(field)
+    }
 }
 
 /// The 'deinit's a value may run as it goes.
@@ -60,51 +196,30 @@ extension SilGen {
             all.append(ordered[ordered.count - 1 - i])
         }
 
-        // What any 'deinit' of the program's may read: what is set up on
-        // first use may hold any of its objects.
         if !orderedTypes.hasDeinits && localDeinits.isEmpty {
             return (destroyed: all, first: all.count, kept: [])
         }
 
-        var every = HeldDeinits()
-        every.anything = true
-        let anyone = readAtEnd(by: every)
-        var reads: Dictionary<FieldSymbol, ReadAtEnd> = [:]
-        for field in all {
-            reads[field] = readAtEnd(by: deinitsHeld(by: field.type))
-        }
-
-        // All that may be read by what a global holds, itself or through
-        // another that goes first.
-        var kept: FieldSymbol[] = []
-        var left = Set<FieldSymbol>()
-        for field in all {
-            var seen = Set<FieldSymbol>()
-            var pending = [field]
-            var returns = false
-            while let next = pending.popLast(), !returns {
-                let read = reads[next]!
-                for other in read.globals where reads[other] != none {
-                    if other === field {
-                        returns = true
-                    } else if seen.insert(other) {
-                        pending.append(other)
-                    }
-                }
-            }
-
-            if returns {
-                kept.append(field)
-                left.insert(field)
-            }
+        // One that may be read by what it holds, itself or through another
+        // that goes first, is on a way back to itself.
+        let reads = endReads(all)
+        let edges = reads.edges()
+        let parts = FlowRanks.of(edges)
+        var sizes = Int[](repeating: 0, count: edges.count)
+        for part in parts {
+            sizes[part] += 1
         }
 
         // Each after those that may read it: what is on no way back to
-        // itself has such a place.
+        // itself has such a place. What any 'deinit' may read goes after what
+        // is set up on first use, which may hold any object of the program's.
+        var kept: FieldSymbol[] = []
         var destroyed: FieldSymbol[] = []
         var later: FieldSymbol[] = []
-        for field in all where !left.contains(field) {
-            if anyone.globals.contains(field) {
+        for (i, field) in all.enumerated() {
+            if sizes[parts[i]] > 1 || edges[i].contains(i) {
+                kept.append(field)
+            } else if reads.isReadByAny(field) {
                 later.append(field)
             } else {
                 destroyed.append(field)
@@ -112,24 +227,65 @@ extension SilGen {
         }
 
         let first = destroyed.count
-        var placed = Set<FieldSymbol>()
+        var order = EndOrder(later, reads)
         for field in later {
-            placeEnd(field, later, reads, &placed, &destroyed)
+            order.place(field)
         }
 
+        destroyed.append(contentsOf: order.order)
         return (destroyed: destroyed, first: first, kept: kept)
     }
 
-    private fn placeEnd(_ field: FieldSymbol, _ among: FieldSymbol[], _ reads: Dictionary<FieldSymbol, ReadAtEnd>, _ placed: inout Set<FieldSymbol>, _ order: inout FieldSymbol[]) {
-        if !placed.insert(field) {
-            return
+    /// What the globals may read as they go.
+    private fn endReads(_ all: FieldSymbol[]) -> EndReads {
+        // A body followed may declare a type, whose 'deinit' any may run too:
+        // until no more are found.
+        while true {
+            let types = orderedTypes.types.count
+            var reads = EndReads()
+            reads.anything = readAtEnd(by: everyDeinit())
+            var known: Dictionary<TypeSymbol, (held: HeldDeinits, read: ReadAtEnd)> = [:]
+            var asksUnknown = reads.anything.unknown
+            for (i, field) in all.enumerated() {
+                let type = field.type
+                var (held, read) = known[type] ?? (held: HeldDeinits(), read: ReadAtEnd())
+                if known[type] == none {
+                    held = deinitsHeld(by: type)
+                    read = readAtEnd(by: held.anything ? held.functions.filter({ !reads.anything.functions.contains($0) }) : held.functions)
+                    known[type] = (held: held, read: read)
+                }
+
+                reads.places[field] = i
+                reads.own.append(read)
+                reads.runsAny.append(held.anything)
+                reads.callsAny.append(held.callsHeld || read.unknown)
+                asksUnknown = asksUnknown || held.callsHeld || read.unknown
+            }
+
+            if asksUnknown {
+                let any = runnable()
+                reads.unknown = readAtEnd(by: any.functions, any.closures)
+            }
+
+            if orderedTypes.types.count == types {
+                return reads
+            }
+
+            closuresForOrder = [:]
+            orderedTypes.runnable = none
+        }
+    }
+
+    /// The 'deinit's of the program's.
+    private fn everyDeinit() -> FunctionSymbol[] {
+        var functions = localDeinits
+        for type in orderedTypes.types {
+            if let written = SilGen.deinitOf(type) {
+                functions.append(written)
+            }
         }
 
-        for other in among where !placed.contains(other) && reads[other]!.globals.contains(field) {
-            placeEnd(other, among, reads, &placed, &order)
-        }
-
-        order.append(field)
+        return functions
     }
 
     /// Whether the end of a global set up on first use may run code that
@@ -140,7 +296,7 @@ extension SilGen {
             return true
         }
 
-        let read = readAtEnd(by: held, followingUnknown: false)
+        let read = readAtEnd(by: held.functions)
         return read.unknown || read.others || !read.globals.isEmpty
     }
 
@@ -211,7 +367,7 @@ extension SilGen {
 
         if inherited.contains(named) {
             held.anything = held.anything || !localDeinits.isEmpty
-            for each in orderedTypes.types where !seen.contains(each) && SilGen.superclassOf(each)?.originalDefinition === named {
+            for each in orderedTypes.types where !seen.contains(each) && each.superclassDefinition === named {
                 gatherHeld(each, open, &seen, &held)
             }
         }
@@ -271,7 +427,7 @@ extension SilGen {
         i = 0
         while i < found.closures.count {
             if seen.insert(found.closures[i]) {
-                add(referencesOf([found.closures[i].body]), &found)
+                add(referencesOf(found.closures[i]), &found)
             }
 
             i += 1
@@ -292,41 +448,17 @@ extension SilGen {
         return referencesOf([initial])
     }
 
-    /// What the 'deinit's may read, through whatever they call: each closure
-    /// made on the way is taken to be called. 'followingUnknown': where one
-    /// calls a closure that is not known, what any may read is read too.
-    fn readAtEnd(by held: HeldDeinits, followingUnknown: Bool = true) -> ReadAtEnd {
+    /// What the functions and the closures may read, through whatever they
+    /// call: each closure made on the way is taken to be called.
+    fn readAtEnd(by run: FunctionSymbol[], _ closures: BoundClosure[] = []) -> ReadAtEnd {
         var read = ReadAtEnd()
-        read.unknown = held.callsHeld
-        var followed = !followingUnknown
-        var functions = held.functions
-        if held.anything {
-            functions.append(contentsOf: localDeinits)
-            for type in orderedTypes.types {
-                if let written = SilGen.deinitOf(type) {
-                    functions.append(written)
-                }
-            }
-        }
-
-        var seen = Set<FunctionSymbol>()
+        var functions = run
+        var bodies = closures
         var seenClosures = Set<BoundNode>()
-        var bodies: BoundClosure[] = []
         while true {
-            if read.unknown && !followed {
-                followed = true
-                let any = runnable()
-                functions.append(contentsOf: any.functions)
-                bodies.append(contentsOf: any.closures)
-            }
-
-            if functions.isEmpty && bodies.isEmpty {
-                break
-            }
-
             var found = GlobalReferences()
             if let function = functions.popLast() {
-                if !seen.insert(function) {
+                if !read.functions.insert(function) {
                     continue
                 }
 
@@ -336,7 +468,9 @@ extension SilGen {
                     continue
                 }
 
-                found = referencesOf([closure.body])
+                found = referencesOf(closure)
+            } else {
+                return read
             }
 
             read.unknown = read.unknown || found.callsUnknown
@@ -351,8 +485,6 @@ extension SilGen {
             bodies.append(contentsOf: found.called)
             bodies.append(contentsOf: found.closures)
         }
-
-        return read
     }
 
     /// Notes the 'deinit' of a type declared in a function's body, which no
@@ -369,9 +501,7 @@ extension SilGen {
             return
         }
 
-        var own = HeldDeinits()
-        own.functions = [function]
-        let read = readAtEnd(by: own, followingUnknown: false)
+        let read = readAtEnd(by: [function])
         if read.unknown || read.others || !read.globals.isEmpty {
             unsupported(function.declarations[0], "a 'deinit' that may read a global, of a type declared in a function, compiled separately")
         }

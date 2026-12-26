@@ -975,6 +975,19 @@ extension Binder {
         return BoundConversion(expression.syntax, canonical, expression, .Identity)
     }
 
+    /// An expression whose value is taken apart, called, tested or gone
+    /// through: what a reference refers to, as the type that the same-type
+    /// requirements in force make it. After 'where A.Item == Int?' an
+    /// 'A.Item' is an optional to whatever asks what kind of type it is
+    /// (docs/03 §3.4).
+    fn asRead(_ expression: BoundExpression) -> BoundExpression {
+        if expression is BoundTypeExpression {
+            return expression
+        }
+
+        return asCanonical(Binder.dereferenced(asCanonical(expression)))
+    }
+
     // -----------------------------------------------------------------------
     // Narrowing
     // -----------------------------------------------------------------------
@@ -1295,7 +1308,7 @@ extension Binder {
         var operand = bindExpression(syntax.operand, expectedType: takesContext ? expectedType : none)
         Binder.removeAll(&inoutSpine, passed)
         if operatorKind != SableKind.AmpersandToken.raw && operatorKind != SableKind.MoveKeyword.raw {
-            operand = Binder.implicitlyUnwrapped(Binder.dereferenced(operand))
+            operand = asCanonical(Binder.implicitlyUnwrapped(asRead(operand)))
         } else if operatorKind == SableKind.AmpersandToken.raw {
             // '&r' of a reference is '&' of what it refers to, so the same
             // reference: an 'Int&', never an 'Int&&' (#994).
@@ -1517,6 +1530,14 @@ extension Binder {
         // type only its context can say takes it from the right, which is
         // bound first; the operands are still evaluated left to right.
         let isTold = operandExpected.map { !lacksLeadingDot(syntax.left, $0) } ?? false
+        // So does a literal shifted, '(1 << n) & bits', where that is an integer.
+        if !isTold && Binder.sharesOperandType(operatorKind) && Binder.isShiftedLiteral(syntax.left.node) && !Binder.isNumberOfContext(syntax.right.node), !takesTypeFromContext(syntax.right), Binder.leadingDot(syntax.right) == none, !Binder.isClosure(syntax.right),
+            let shared = Binder.binaryKindOf(operatorKind) {
+            let first = bindExpression(syntax.right)
+            let then = bindExpression(syntax.left, expectedType: core.isInteger(first.type) ? first.type : none)
+            return bindBinaryOperator(node, shared, then, first, syntax.operatorToken, expectedType: expectedType)
+        }
+
         if !isTold && Binder.sharesOperandType(operatorKind) && takesTypeFromContext(syntax.left) && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
             if let early = Binder.binaryKindOf(operatorKind) {
                 let first = bindExpression(syntax.right)
@@ -1866,8 +1887,15 @@ extension Binder {
             right = Binder.implicitlyUnwrapped(right)
         }
 
-        // A numeric literal on one side takes the other side's type.
-        if Binder.isLiteral(left) && !Binder.isLiteral(right) && conversions.classify(left.type, right.type, true) == .LiteralTyping {
+        // A numeric literal on one side takes the other side's type; one that
+        // is shifted has nothing of its count's: '1 << n' is an Int whatever
+        // integer n is (SYNTAX.md §16).
+        let isShift = kind == .LeftShift || kind == .RightShift
+        if isShift && Binder.isLiteral(left) && isBuiltinOperand(right.type) {
+            if Binder.isLiteral(right) && !left.type.equals(right.type) && isNumericLiteral(right) {
+                right = convert(right, left.type, right.syntax)
+            }
+        } else if Binder.isLiteral(left) && !Binder.isLiteral(right) && conversions.classify(left.type, right.type, true) == .LiteralTyping {
             left = convert(left, right.type, left.syntax)
         } else if Binder.isLiteral(right) && !Binder.isLiteral(left) && conversions.classify(right.type, left.type, true) == .LiteralTyping {
             right = convert(right, left.type, right.syntax)
@@ -2360,7 +2388,9 @@ extension Binder {
         let passed = found.leftParameter.map({ convert(operand, $0, operand.syntax) }) ?? operand
         let result = Binder.userResultType(found.method, passed.type, found.owner)
         checkOperatorUse(found.method, [passed], result, syntax)
-        return BoundUnaryOperator(syntax, result, .UserDefined, passed, method: found.method)
+        let made = BoundUnaryOperator(syntax, result, .UserDefined, passed, method: found.method)
+        made.crosses = callCrosses(found.method, none)
+        return made
     }
 
     /// Looks for a one-operand 'operator' member on the operand's type, a
@@ -2635,6 +2665,7 @@ extension Binder {
 
     fn used(_ chosen: UserOperator, _ made: BoundBinaryOperator) -> BoundBinaryOperator {
         checkOperatorUse(chosen.method, [made.left, made.right], made.type, made.syntax)
+        made.crosses = callCrosses(chosen.method, none)
         if let owners = chosen.owner, chosen.leftParameter == none || Binder.declaringTypeOf(chosen.method)?.typeKind == .Protocol {
             made.owners = owners
         }
@@ -2673,7 +2704,7 @@ extension Binder {
             seen.append(proto)
             for base in proto.baseTypes {
                 if let refined = base as? NamedTypeSymbol, refined.typeKind == .Protocol, conformer.map({ proto.unmetFor(base, of: $0, context) == none }) ?? true {
-                    pending.append(refined)
+                    pending.append(Conversions.refined(refined, by: proto, .forType(proto), of: conformer) as? NamedTypeSymbol ?? refined)
                 }
             }
         }
@@ -3032,16 +3063,7 @@ extension Binder {
         var seen = [named.originalDefinition]
         var at = named
         while at.typeKind == .Class {
-            let arguments = TypeSubstitution.forType(at)
-            var superclass: NamedTypeSymbol? = none
-            for base in at.originalDefinition.baseTypes {
-                if let candidate = arguments.apply(base) as? NamedTypeSymbol, candidate.typeKind == .Class {
-                    superclass = candidate
-                    break
-                }
-            }
-
-            guard let next = superclass, !seen.contains(where: { $0 === next.originalDefinition }) else {
+            guard let next = at.superclass, !seen.contains(where: { $0 === next.originalDefinition }) else {
                 return owners
             }
 

@@ -1,7 +1,11 @@
 module ConfigurationSectionTests
 
 import Sable.Configuration
+import Sable.IO
+import Sable.Net
 import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Time
 import Sable.Testing
 
 import ConfigurationSupport
@@ -255,6 +259,35 @@ async fn anErrorOfBindingHasNoSecretInIt() {
     }
 }
 
+// A type that reads its section's values itself, and puts them in what it
+// says of the whole.
+struct Login: Serializable {
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) { }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Login {
+        let user = try decoder.field("user").decodeString()
+        let password = try decoder.field("keys").field("password").decodeString()
+        throw decoder.invalid(match user {
+            case "quoted" => "'\(user)' may not have the password '\(password)'"
+            case "bare"   => "the password of \(user) is \(password)"
+            case _        => "\(user) is not known"
+        })
+    }
+}
+
+// #4601: what a type says of a section, with a secret's value from in it.
+@test(arguments: [
+    ("quoted", "'quoted' may not have the password [redacted]"),
+    ("bare", "[redacted] is not a value of its type"),
+    ("other", "other is not known"),
+])
+async fn whatATypeSaysOfASectionHasNoSecretFromInIt(_ user: String, _ why: String) {
+    let configuration = await built([["Db:User": user, "Db:Keys:Password": "hunter2"]])
+    assertEqual(refusal(Login.self, configuration.section("Db")), "Db: \(why)")
+    let vault = await builtWith(Holding(["User": user, "Keys:Password": "hunter2"]))
+    expect(!refusal(Login.self, vault.section("")).contains(user))
+}
+
 // One that looks as if it held a secret is hidden whatever its key.
 @test(arguments: ["Host=db;Password=hunter2", "postgres://app:hunter2@db/parts"])
 async fn aConnectionStringIsInNoErrorOfBinding(_ value: String) {
@@ -276,4 +309,114 @@ async fn aValueThatIsNoSecretIsInTheError() {
 async fn aUnionsTagThatIsASecretIsInNoError() {
     let configuration = await builtWith(Holding(["Pay:Kind": "hunter2"]))
     assertEqual(refusal(Tagged.self, configuration.section("Pay")), "Pay: no case '[redacted]'")
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Certificate {
+    @serialize(defaulted)
+    var file: String = "server.pem"
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Optionals {
+    var port: Int? = 80
+    var size: U64? = 1
+    var ratio: F64? = 0.5
+    var on: Bool? = true
+    var mode: Mode? = .Fast
+    var host: IpAddress? = .v6Loopback
+    var tls: Certificate? = Certificate()
+    var store: Store? = .Memory
+    var name: String? = "shop"
+    var raw: U8[]? = [1]
+    var hosts: String[]? = ["a"]
+    var limits: [String: Int]? = ["a": 1]
+}
+
+// #3894: an empty value, as a null is, is none for an optional of a type
+// that has no such value; and "" and nothing in it for text and collections.
+@test
+async fn anEmptyValueIsNoneWhereItIsNoValueOfTheOptionals() {
+    let json = #"{"port": null, "size": null, "raw": null, "ratio": null, "on": null, "mode": null, "host": null, "tls": null, "store": null, "name": null, "hosts": null, "limits": null}"#
+    let directory = try! Temp.directory()
+    try! File.write(directory.path.appending("a.json"), json)
+    let configuration = await builtWith(FileConfigurationProvider(directory.path.appending("a.json")))
+    let bound = try! configuration.bind(Optionals.self)
+    expect(bound.port == none && bound.size == none && bound.ratio == none && bound.on == none && bound.mode == none && bound.host == none && bound.tls == none && bound.store == none)
+    assertEqual(bound.name, "")
+    assertEqual(bound.raw, [])
+    assertEqual(bound.hosts, [])
+    assertEqual(bound.limits, [:])
+    let absent = try! (await built([["other": "1"]])).bind(Optionals.self)
+    expect(absent.name == none && absent.hosts == none && absent.limits == none && absent.port == none)
+}
+
+@test
+async fn anEmptyValueTakesBackAnEarlierOne() {
+    let configuration = await built([["Port": "5", "On": "true", "Tls:File": "a.pem"], ["PORT": "", "On": "  "]])
+    let bound = try! configuration.bind(Optionals.self)
+    expect(bound.port == none && bound.on == none)
+    // What is under a key is not its value, and stays.
+    assertEqual(bound.tls, Certificate(file: "a.pem"))
+    let one = require(expectThrows(SerializeError.self) { _ = try configuration.section("Port").bind(Int.self) })
+    assertEqual(one.description(), "Port: '' is not an integer")
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(tag: "kind")
+union Sink {
+    Console
+    File(path: String)
+}
+
+@derive(Serializable, Equatable, Debug)
+enum Unit {
+    kb
+    KB
+    Gb
+}
+
+// #3895: a case is a key, or a value people write: however cased.
+@test
+async fn aUnionsCaseOverriddenInCapitalsIsTheSame() {
+    let configuration = await built([["Store:Disk:Path": "/a"], ["STORE:DISK:PATH": "/b"]])
+    assertEqual(try! configuration.section("Store").bind(Store.self), Store.Disk(path: "/b"))
+}
+
+@test(arguments: [
+    ("mode", "fast", true),
+    ("mode", "SAFE", true),
+    ("mode", "fas", false),
+])
+async fn anEnumsCaseIsItsNameHoweverCased(_ key: String, _ value: String, _ isOne: Bool) {
+    let configuration = await built([[key: value]])
+    let mode = try? configuration.section(key).bind(Mode.self)
+    assertEqual(mode, isOne ? (value == "fast" ? .Fast : .Safe) : none)
+    if !isOne {
+        let error = require(expectThrows(SerializeError.self) { _ = try configuration.section(key).bind(Mode.self) })
+        assertEqual(error.description(), "mode: no case 'fas'")
+    }
+}
+
+@test
+async fn aUnionsTagAndADaysNameAreHoweverCased() {
+    let configuration = await built([["A:Kind": "file", "A:Path": "x", "B:kind": "CONSOLE", "Day": "monday", "Month": "MAY"]])
+    assertEqual(try! configuration.section("A").bind(Sink.self), Sink.File(path: "x"))
+    assertEqual(try! configuration.section("B").bind(Sink.self), Sink.Console)
+    assertEqual(try! configuration.section("Day").bind(Weekday.self), .Monday)
+    assertEqual(try! configuration.section("Month").bind(Month.self), .May)
+}
+
+@test(arguments: [("kb", Unit.kb), ("KB", Unit.KB), ("Kb", Unit.kb), ("gb", Unit.Gb)])
+async fn casesThatDifferByCaseAloneAreEachItsOwn(_ value: String, _ unit: Unit) {
+    let configuration = await built([["Unit": value]])
+    assertEqual(try! configuration.section("Unit").bind(Unit.self), unit)
+}
+
+// In JSON a name is what it is written as.
+@test
+fn anotherFormatsCaseIsCasedAsDeclared() {
+    expect((try? Json.decode(Mode.self, from: "\"fast\"")) == none)
+    expect((try? Json.decode(Weekday.self, from: "\"monday\"")) == none)
+    assertEqual(try! Json.decode(Mode.self, from: "\"Fast\""), .Fast)
 }

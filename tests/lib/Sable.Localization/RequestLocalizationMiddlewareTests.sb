@@ -3,10 +3,13 @@ module RequestLocalizationMiddlewareTests
 // RequestLocalizationMiddleware (Sable.Localization): the locale of each
 // request of a Sable.Web application.
 
+import Sable.DependencyInjection
 import Sable.Globalization
 import Sable.Localization
 import Sable.Net.Http
+import Sable.Serialize
 import Sable.Testing
+import Sable.Validation
 import Sable.Web
 import Sable.Web.Server
 
@@ -182,4 +185,31 @@ fn anOutputCacheThatDoesNotVaryByTheQueryKeepsNoLocaleOfIt(_ isOuter: Bool) asyn
     }
 
     expect(cache.count == (isOuter ? 3 : 0))
+}
+
+struct SlovakRules: MessageCatalog {
+    fn template(for code: String, in locale: Locale) -> String? {
+        return locale.language == "sk" && code == "NotEmpty" ? "Pole {PropertyName} nesmie byť prázdne." : none
+    }
+}
+
+@derive(Serializable, Validatable)
+struct Guest {
+    @notEmpty
+    var name: String
+}
+
+@test
+fn whatIsWrongWithABodyIsSaidInTheRequestsLocale() async throws {
+    var services = ServiceCollection()
+    services.addSingleton((any MessageCatalog).self, value: SlovakRules())
+    let web = WebApplication(services: try services.build())
+    web.use(RequestLocalizationMiddleware(localizer()))
+    web.post("/guests") { (body: JsonBody<Guest>) in body.value.name }
+    for (language, message) in [("sk-SK, en;q=0.5", "Pole Name nesmie byť prázdne."), ("en", "'Name' must not be empty.")] {
+        let fields = HttpHeaders([HttpField("Accept-Language", language), HttpField("Content-Type", "application/json")])
+        let response = await web.handle(HttpServerRequest(.post, "/guests", headers: fields, body: HttpBody(text: #"{"name":""}"#)))
+        expect(response.status == .badRequest)
+        expect(try await response.body.json(ProblemDetails.self).errors["name"] == [message])
+    }
 }

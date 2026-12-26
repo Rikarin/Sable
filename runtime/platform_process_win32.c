@@ -161,6 +161,9 @@ typedef struct WinPipe {
     DWORD length; // of 'bytes': read and to be given, or being written
     DWORD used;   // given already
     int lines;    // a serial port's DTR and RTS (SERIAL_*), as last set
+    bool messages; // each write is a message, read as one
+    bool more;     // what 'bytes' has is not the end of its message
+    char *large;   // a message longer than 'bytes' that is being written
     struct WinPipe *next_free;
     char bytes[WIN_PIPE_BUFFER];
 } WinPipe;
@@ -196,6 +199,7 @@ static WinPipe *pipe_make(HANDLE handle, bool reads) {
     pipe->pending = false;
     pipe->length = pipe->used = 0;
     pipe->lines = 0;
+    pipe->messages = pipe->more = false;
     pipe->wait = NULL;
     pipe->ends = false;
     ReleaseSRWLockExclusive(&pipe->lock);
@@ -212,18 +216,13 @@ static bool pipe_broken(DWORD code) {
     return code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF || code == ERROR_PIPE_NOT_CONNECTED || code == ERROR_NO_DATA;
 }
 
-static int64_t pipe_read(PlatformPipe from, void *bytes, int64_t size) {
-    WinPipe *pipe = (WinPipe *)from;
-    int64_t result = IO_FAILED;
-    AcquireSRWLockExclusive(&pipe->lock);
+// Under the pipe's lock: what is read next is in 'bytes', from 'used' on: 1,
+// or 0 at the end of what the other end sends, IO_WOULD_BLOCK or IO_FAILED.
+// A write of nothing is passed over, or (empty) is 1 with nothing there.
+static int pipe_fill(WinPipe *pipe, bool empty) {
     while (pipe->handle != NULL) {
         if (!pipe->pending && pipe->used < pipe->length) {
-            DWORD left = pipe->length - pipe->used;
-            DWORD take = size < (int64_t)left ? (DWORD)size : left;
-            memcpy(bytes, pipe->bytes + pipe->used, take);
-            pipe->used += take;
-            result = take;
-            break;
+            return 1;
         }
 
         if (!pipe->pending) {
@@ -231,40 +230,61 @@ static int64_t pipe_read(PlatformPipe from, void *bytes, int64_t size) {
             // A message longer than the buffer is read in parts (a named pipe's in message mode).
             if (!ReadFile(pipe->handle, pipe->bytes, WIN_PIPE_BUFFER, NULL, &pipe->operation) && GetLastError() != ERROR_IO_PENDING
                 && GetLastError() != ERROR_MORE_DATA) {
-                result = pipe_broken(GetLastError()) ? 0 : IO_FAILED;
-                break;
+                return pipe_broken(GetLastError()) ? 0 : IO_FAILED;
             }
 
             pipe->pending = true;
         }
 
         DWORD got = 0;
-        if (!GetOverlappedResult(pipe->handle, &pipe->operation, &got, FALSE) && GetLastError() != ERROR_MORE_DATA) {
-            DWORD code = GetLastError();
-            if (code == ERROR_IO_INCOMPLETE) {
-                result = IO_WOULD_BLOCK;
-            } else {
-                pipe->pending = false;
-                result = pipe_broken(code) ? 0 : IO_FAILED;
-            }
+        DWORD code = GetOverlappedResult(pipe->handle, &pipe->operation, &got, FALSE) ? ERROR_SUCCESS : GetLastError();
+        if (code == ERROR_IO_INCOMPLETE) {
+            return IO_WOULD_BLOCK;
+        }
 
-            break;
+        pipe->pending = false;
+        if (code != ERROR_SUCCESS && code != ERROR_MORE_DATA) {
+            return pipe_broken(code) ? 0 : IO_FAILED;
         }
 
         // None is a write of nothing by the child, not its end: again.
-        pipe->pending = false;
+        pipe->more = code == ERROR_MORE_DATA;
         pipe->used = 0;
         pipe->length = got;
+        if (got == 0 && empty) {
+            return 1;
+        }
+    }
+
+    return IO_FAILED;
+}
+
+static int64_t pipe_read(PlatformPipe from, void *bytes, int64_t size) {
+    WinPipe *pipe = (WinPipe *)from;
+    AcquireSRWLockExclusive(&pipe->lock);
+    int64_t result = pipe_fill(pipe, false);
+    if (result == 1) {
+        DWORD left = pipe->length - pipe->used;
+        DWORD take = size < (int64_t)left ? (DWORD)size : left;
+        memcpy(bytes, pipe->bytes + pipe->used, take);
+        pipe->used += take;
+        result = take;
     }
 
     ReleaseSRWLockExclusive(&pipe->lock);
     return result;
 }
 
+static void pipe_large_free(WinPipe *pipe) {
+    free(pipe->large);
+    pipe->large = NULL;
+}
+
 // Bytes are said to be written once the child's end has them, so that
 // closing the pipe after loses none: until then it would block, and is
 // tried again with the same bytes. Other bytes are those of a write given
 // up (its task canceled): the one begun is let finish, and these follow.
+// A message is written whole, whatever its size, which the caller bounds.
 static int64_t pipe_write(PlatformPipe to, const void *bytes, int64_t size) {
     WinPipe *pipe = (WinPipe *)to;
     int64_t result = IO_FAILED;
@@ -273,8 +293,19 @@ static int64_t pipe_write(PlatformPipe to, const void *bytes, int64_t size) {
         if (!pipe->pending) {
             pipe_operation(pipe);
             pipe->length = size < WIN_PIPE_BUFFER ? (DWORD)size : WIN_PIPE_BUFFER;
-            memcpy(pipe->bytes, bytes, pipe->length);
-            if (!WriteFile(pipe->handle, pipe->bytes, pipe->length, NULL, &pipe->operation) && GetLastError() != ERROR_IO_PENDING) {
+            if (pipe->messages && size > WIN_PIPE_BUFFER) {
+                pipe->large = malloc((size_t)size);
+                if (pipe->large == NULL) {
+                    sable_trap("out of memory");
+                }
+
+                pipe->length = (DWORD)size;
+            }
+
+            char *from = pipe->large != NULL ? pipe->large : pipe->bytes;
+            memcpy(from, bytes, pipe->length);
+            if (!WriteFile(pipe->handle, from, pipe->length, NULL, &pipe->operation) && GetLastError() != ERROR_IO_PENDING) {
+                pipe_large_free(pipe);
                 break;
             }
 
@@ -287,13 +318,18 @@ static int64_t pipe_write(PlatformPipe to, const void *bytes, int64_t size) {
                 result = IO_WOULD_BLOCK;
             } else {
                 pipe->pending = false;
+                pipe_large_free(pipe);
             }
 
             break;
         }
 
+        // Of a message given up, the start of this one is no part of it.
         pipe->pending = false;
-        if ((int64_t)pipe->length <= size && memcmp(pipe->bytes, bytes, pipe->length) == 0) {
+        bool same = (pipe->messages ? (int64_t)pipe->length == size : (int64_t)pipe->length <= size)
+                    && memcmp(pipe->large != NULL ? pipe->large : pipe->bytes, bytes, pipe->length) == 0;
+        pipe_large_free(pipe);
+        if (same) {
             result = put;
             break;
         }
@@ -315,6 +351,7 @@ static void pipe_close(PlatformPipe which) {
         pipe->pending = false;
     }
 
+    pipe_large_free(pipe);
     pipe->handle = NULL;
     ReleaseSRWLockExclusive(&pipe->lock);
     if (handle != NULL) {

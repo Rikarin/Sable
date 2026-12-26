@@ -103,14 +103,12 @@ static bool is_own_directory(const char *path) {
     return lstat(path, &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == getuid() && (info.st_mode & 077) == 0;
 }
 
+// By the user's number alone, not $XDG_RUNTIME_DIR, which a login session
+// has and a cron job or a service of the same user has not: they would not
+// find each other's.
 static char *local_directory(bool any) {
     if (any) {
         return strdup("/tmp");
-    }
-
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (runtime != NULL && runtime[0] == '/' && is_own_directory(runtime)) {
-        return strdup(runtime);
     }
 
     char path[64];
@@ -186,6 +184,17 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
+static PlatformHandle local_presence(const char *name, int flags, const char *group) {
+    (void)name;
+    (void)flags;
+    (void)group;
+    return -1;
+}
+
+static void local_absent(PlatformHandle presence) {
+    (void)presence;
+}
+
 static int local_accept(PlatformPipe pipe) {
     (void)pipe;
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
@@ -199,6 +208,12 @@ static PlatformPipe local_writer(PlatformPipe pipe) {
 static PlatformPipe local_connect(const char *name, int flags) {
     (void)name;
     (void)flags;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
+static int64_t local_message_part(PlatformPipe pipe, bool *more) {
+    (void)pipe;
+    *more = false;
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
@@ -383,25 +398,37 @@ static bool semaphore_remove(const char *name) {
 // flock's lock is the open file's: another opening of it, in this process
 // or another, waits for it; and it goes with the process.
 static PlatformHandle lock_try(const char *path) {
-    int fd;
-    do {
-        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        return ipc_fail();
-    }
+    for (;;) {
+        int fd;
+        do {
+            fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            return ipc_fail();
+        }
 
-    int result;
-    do {
-        result = flock(fd, LOCK_EX | LOCK_NB);
-    } while (result != 0 && errno == EINTR);
-    if (result != 0) {
-        int code = errno;
-        close(fd);
-        return code == EWOULDBLOCK ? IO_WOULD_BLOCK : ipc_fail_with(code);
-    }
+        int result;
+        do {
+            result = flock(fd, LOCK_EX | LOCK_NB);
+        } while (result != 0 && errno == EINTR);
+        if (result != 0) {
+            int code = errno;
+            close(fd);
+            return code == EWOULDBLOCK ? IO_WOULD_BLOCK : ipc_fail_with(code);
+        }
 
-    return fd;
+        // One removed between the two calls locks out no one: the file of
+        // the name is another by now. (What clears /tmp removes a file not
+        // touched for days, so this one is touched.)
+        struct stat info;
+        if (fstat(fd, &info) == 0 && info.st_nlink == 0) {
+            close(fd);
+            continue;
+        }
+
+        futimens(fd, NULL);
+        return fd;
+    }
 }
 
 // ---- Serial ports --------------------------------------------------------------
@@ -580,6 +607,17 @@ static bool serial_open(const char *name, const SerialSettings *settings, Platfo
         return false;
     }
 
+    // Opening it has raised DTR and RTS: down again first of all, where
+    // they are to begin so. A device without them (a pseudo-terminal) has
+    // none to lower.
+    int down = (settings->lines & SERIAL_DTR ? 0 : TIOCM_DTR) | (settings->lines & SERIAL_RTS || settings->flow == 1 ? 0 : TIOCM_RTS);
+    if (down != 0 && ioctl(fd, TIOCMBIC, &down) != 0 && errno != ENOTTY && errno != EINVAL) {
+        int code = errno;
+        close(fd);
+        ipc_fail_with(code);
+        return false;
+    }
+
     if (!make_nonblocking(fd) || !serial_configure(fd, settings)) {
         NetFailure failure = net_last_failure;
         close(fd);
@@ -629,6 +667,26 @@ static bool serial_break(PlatformPipe port, bool on) {
 
 static bool serial_discard(PlatformPipe port, bool input, bool output) {
     if ((input || output) && tcflush((int)port, input && output ? TCIOFLUSH : input ? TCIFLUSH : TCOFLUSH) != 0) {
+        ipc_fail();
+        return false;
+    }
+
+    return true;
+}
+
+static PlatformHandle serial_copy(PlatformPipe port) {
+    int copy = fcntl((int)port, F_DUPFD_CLOEXEC, 0);
+    return copy < 0 ? (PlatformHandle)ipc_fail() : copy;
+}
+
+// tcdrain asks the driver whether its transmitter is empty (Linux's
+// tx_empty), which TIOCOUTQ, the buffer's count, does not.
+static bool serial_drain(PlatformHandle port) {
+    int result;
+    do {
+        result = tcdrain((int)port);
+    } while (result != 0 && errno == EINTR);
+    if (result != 0) {
         ipc_fail();
         return false;
     }

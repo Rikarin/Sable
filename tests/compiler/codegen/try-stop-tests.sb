@@ -1,0 +1,212 @@
+//=== a-try-that-does-not-fail-lends-its-arguments
+//@ run: run -O2
+//@ stderr: grep -o sable: allocations \d+, retains \d+
+//@ env: SABLE_STATS=1
+module Test
+// The failing side of a 'try!', or of a 'catch' that stops the program,
+// ends the call's arguments and says what the error is, in a function of
+// its own. It is not handed what it would only destroy, so the good side
+// lends the call its slice and the field it is of: no retain a turn
+// (#4312). The one retain of each line is outside the loop.
+union Bad: Error {
+    Digit(Int)
+}
+
+final class Held {
+    var bytes: U8[] = [1, 2, 3, 4]
+}
+
+@inline(never)
+fn sum(_ bytes: U8[:]) throws(Bad) -> Int {
+    var total = 0
+    for each in bytes {
+        if each > 9 {
+            throw .Digit(Int(each))
+        }
+
+        total += Int(each)
+    }
+
+    return total
+}
+
+@inline(never)
+fn made(_ n: Int) -> U8[] => [U8(n & 7), 1]
+
+@inline(never)
+fn forced(_ n: Int) -> Int {
+    var total = 0
+    for i in 0..<n {
+        let bytes = made(i)
+        total += try! sum(bytes)
+    }
+
+    return total
+}
+
+@inline(never)
+fn stopped(_ n: Int) -> Int {
+    var total = 0
+    for i in 0..<n {
+        let bytes = made(i)
+        do {
+            total += try sum(bytes)
+        } catch {
+            fatalError("no sum of \(n): \(error)")
+        }
+    }
+
+    return total
+}
+
+@inline(never)
+fn field(_ held: Held, _ n: Int) -> Int {
+    var total = 0
+    for _ in 0..<n {
+        total += try! sum(held.bytes)
+    }
+
+    return total
+}
+
+@main
+fn main() {
+    print("\(forced(1000)) \(stopped(1000)) \(field(Held(), 1000))")
+}
+//=== what-a-failed-try-ends-goes-before-the-program-stops
+//@ run: run -O2
+//@ agree: interpret
+module Test
+// The destroys stay before the call that stops the program: a 'deinit' of
+// what only the call's arguments held runs first, as it did.
+union Bad: Error {
+    Name(String)
+}
+
+final class Noisy {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("\(name) goes") }
+}
+
+@inline(never)
+fn use(_ one: Noisy, _ many: Noisy[]) throws(Bad) -> Int {
+    if many.count > 1 {
+        throw .Name(one.name + many[0].name)
+    }
+
+    return many.count
+}
+
+@inline(never)
+fn call(_ n: Int) -> Int => try! use(Noisy("one \(n)"), [Noisy("first \(n)"), Noisy("second \(n)")])
+
+@main
+fn main() {
+    print("\(call(3))")
+}
+//=== a-value-copied-between-two-calls-that-fail-to-one-trap
+//@ run: run -O2
+//@ agree: interpret
+module Test
+// Both calls fail to the one 'try!' of 'write'. The closure's text is held
+// there whichever failed, so the copy made between the calls, which ends
+// where the second fails, is not the text itself: the program did not
+// verify.
+union Bad: Error {
+    Full(Int)
+}
+
+final class Writer {
+    var count: Int = 0
+    let most: Int
+    init(_ most: Int) { self.most = most }
+
+    @inline(never)
+    fn begin() throws(Bad) {
+        if count > most {
+            throw .Full(count)
+        }
+
+        count += 1
+    }
+
+    @inline(never)
+    fn put(_ text: String) throws(Bad) {
+        if text.utf8Count > most {
+            throw .Full(text.utf8Count)
+        }
+
+        count += text.utf8Count
+    }
+}
+
+fn write(_ most: Int, _ body: (Writer) throws(Bad) -> ()) -> Int {
+    let writer = Writer(most)
+    try! body(writer)
+    return writer.count
+}
+
+@inline(never)
+fn info(_ most: Int, _ text: String) -> Int {
+    return write(most) { (writer) throws(Bad) in
+        try writer.begin()
+        let mine = text
+        try writer.put(mine)
+        try writer.begin()
+    }
+}
+
+@main
+fn main() {
+    print("\(info(10, "a\(1)")) \(info(10, "ab\(2)"))")
+    print("\(info(3, "text \(3)"))")
+}
+//=== an-object-copied-between-two-calls-that-fail-to-one-trap
+//@ run: run -O2
+//@ agree: interpret
+module Test
+// The same of an object whose 'deinit' is seen: it goes once where nothing
+// fails, and is still held where the program stops.
+union Bad: Error {
+    Full(Int)
+}
+
+final class Noisy {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("\(n) goes") }
+}
+
+@inline(never)
+fn check(_ n: Int, _ most: Int) throws(Bad) {
+    if n > most {
+        throw .Full(n)
+    }
+}
+
+@inline(never)
+fn use(_ one: Noisy, _ most: Int) throws(Bad) {
+    try check(one.n, most)
+}
+
+fn all(_ body: () throws(Bad) -> ()) {
+    try! body()
+}
+
+@inline(never)
+fn call(_ n: Int, _ most: Int) {
+    let made = Noisy(n)
+    all { () throws(Bad) in
+        try check(n - 1, most)
+        let mine = made
+        try use(mine, most)
+        print("used \(mine.n)")
+    }
+}
+
+@main
+fn main() {
+    call(1, 5)
+    call(6, 5)
+}

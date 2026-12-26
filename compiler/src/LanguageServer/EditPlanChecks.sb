@@ -4,9 +4,10 @@ module Main
 // what they did, found by making them: each package the plan reaches is
 // compiled with the edits made and held to the package as it is. No file
 // has an error it had not; each name that was copied names what it named,
-// wherever that is now; each literal copied has the type it had; and each
-// name the plan made up is the one it was made for. Then the edits, as the
-// editor takes them.
+// wherever that is now, a closure's '$0' among them; each literal, closure
+// and local copied has the type it had; each name the plan made up is the
+// one it was made for; and no comment is gone that the plan did not mean to
+// take out. Then the edits, as the editor takes them.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -88,6 +89,10 @@ extension LanguageServer {
     /// was not sure of are gone from it after, where nothing needs them.
     fn problem(with plan: EditPlan, _ snapshot: LspSnapshot) throws(LspError) -> String? {
         let made = LanguageServer.planned(plan, snapshot)
+        if let lost = LanguageServer.lostComment(plan, made) {
+            return lost
+        }
+
         let reached = packages(of: plan, snapshot, made)
 
         // Every analysis first: one that has to be waited for starts the
@@ -120,6 +125,40 @@ extension LanguageServer {
             }
 
             LanguageServer.dropUnused(plan, made, after)
+        }
+
+        return none
+    }
+
+    /// What is wrong where a comment in what a plan writes anew is in none
+    /// of its texts (#3124); one in what it takes out whole goes with that.
+    static fn lostComment(_ plan: EditPlan, _ made: PlannedFiles) -> String? {
+        for (i, source) in plan.sources.enumerated() where plan.changes[i].contains(where: { !$0.span.isEmpty }) {
+            for trivia in source.file.root.descendantTrivia() {
+                let kind = trivia.kind as SableKind
+                if kind != .LineCommentTrivia && kind != .BlockCommentTrivia && kind != .DocCommentTrivia && kind != .ModuleDocCommentTrivia {
+                    continue
+                }
+
+                let text = trivia.text.trimmedEnd()
+                let span = TextSpan(start: trivia.span.start, length: text.utf8Count)
+                let changing = plan.changes[i].filter { !$0.span.isEmpty && $0.span.start < span.end && $0.span.end > span.start }
+                if changing.isEmpty || changing.contains(where: { $0.removes && $0.text.isEmpty || $0.text.contains(text) }) {
+                    continue
+                }
+
+                let isKept = made.texts.contains(where: { _, planned in
+                    let has = { (offset: Int) in
+                        planned.runs.contains(where: { $0.source == i && offset >= $0.from && offset < $0.from + $0.length })
+                    }
+
+                    return has(span.start) && has(span.end - 1)
+                })
+
+                if !isKept {
+                    return "the comment at \(LanguageServer.placeText(source, span.start)) would be lost"
+                }
+            }
         }
 
         return none
@@ -333,7 +372,9 @@ extension LanguageServer {
                 let start = token.span.start
                 let kind = token.kind as SableKind
                 let isLiteral = LanguageServer.isTypedLiteral(kind)
-                if !isLiteral && !SyntaxFacts.canName(kind) && !SyntaxFacts.isKeyword(kind) {
+                let isImplicit = kind == .DollarToken
+                let closure = kind == .OpenBraceToken || kind == .OpenParenToken ? LanguageServer.closureStarting(token) : none
+                if !isLiteral && !isImplicit && closure == none && !SyntaxFacts.canName(kind) && !SyntaxFacts.isKeyword(kind) {
                     continue
                 }
 
@@ -376,12 +417,36 @@ extension LanguageServer {
                     continue
                 }
 
+                // '$0' names the parameter of the closure it is in.
+                if isImplicit {
+                    if let inside = token.parent.flatMap({ LanguageServer.closureAround($0) }), let earlierToken = SemanticModel.findToken(was.file.root, offset),
+                        let once = earlierToken.parent.flatMap({ LanguageServer.closureAround($0) }),
+                        !isAt(DeclaredPlace(key: LspWorkspace.keyOf(was.uri), offset: once.span.start), DeclaredPlace(key: key, offset: inside.span.start)) {
+                        return "'\(token.parent!.text.trimmed())' at \(LanguageServer.placeText(document, start)) would name a parameter of another closure"
+                    }
+
+                    continue
+                }
+
+                if let node = closure {
+                    if let once = SemanticModel.findToken(was.file.root, offset).flatMap({ LanguageServer.closureStarting($0) }), let then = LanguageServer.shownType(oldModel, once), let now = LanguageServer.shownType(model, node), then != now {
+                        return "the closure at \(LanguageServer.placeText(document, start)) is of type \(then), and would be of type \(now)"
+                    }
+
+                    continue
+                }
+
                 guard let then = oldModel.getSymbolAt(offset) else {
                     continue
                 }
 
                 let now = model.getSymbolAt(start)
                 if let found = now, isAt(LanguageServer.placeOf(earlier, then), LanguageServer.placeOf(after, found)) {
+                    // A local without a written type has its value's.
+                    if let was = then as? LocalSymbol, let local = found as? LocalSymbol, !was.type.isError, SymbolDisplay.type(was.type) != SymbolDisplay.type(local.type) {
+                        return "'\(token.text)' at \(LanguageServer.placeText(document, start)) is of type \(SymbolDisplay.type(was.type)), and would be of type \(SymbolDisplay.type(local.type))"
+                    }
+
                     continue
                 }
 
@@ -395,6 +460,28 @@ extension LanguageServer {
         }
 
         return none
+    }
+
+    /// The closure a token is the first of.
+    static fn closureStarting(_ token: SyntaxToken) -> SyntaxNode? {
+        var at = token.parent
+        while let node = at, node.span.start == token.span.start {
+            if LanguageServer.isClosure(node) {
+                return node
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    static fn shownType(_ model: SemanticModel, _ expression: SyntaxNode) -> String? {
+        guard let type = model.getDeclaredTypeOf(expression), !type.isError else {
+            return none
+        }
+
+        return SymbolDisplay.type(type)
     }
 
     static fn isTypedLiteral(_ kind: SableKind) -> Bool {

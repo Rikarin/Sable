@@ -4,12 +4,14 @@ module CompressionFormatTests
 // known as none, and every decoder writing into the caller's slice.
 
 import CompressionData
+import Sable.Concurrency
 import Sable.IO
 import Sable.IO.Compression
 import Sable.Testing
 import Sable.Text
 
-let formats: CompressionFormat[] = [.Gzip, .Zlib, .Zstd, .Brotli, .Lz4, .Snappy, .Bzip2, .Xz, .Lzma, .Lzip]
+// A format added is tested by all that go through these.
+let formats: CompressionFormat[] = CompressionFormat.cases()
 
 @test(arguments: formats)
 fn eachIsKnownAndReadBack(_ format: CompressionFormat) throws {
@@ -223,4 +225,90 @@ fn eachIsReadOffAReaderThatGivesAFewBytesAtATime(_ format: CompressionFormat, _ 
     }
 
     expect(all == bytes, "\(format) \(most)")
+}
+
+/// A writer that keeps what it is given, for who made it.
+@immutable
+final class Kept: Writer {
+    let bytes: Mutex<U8[]> = Mutex([])
+
+    init() { }
+
+    fn write(_ bytes: U8[:]) throws(IoError) {
+        self.bytes.withLock { $0.append(contentsOf: bytes) }
+    }
+
+    fn flush() throws(IoError) { }
+}
+
+// A program writes and reads the format it was told as it runs, with no
+// 'match' of its own (#3720).
+@test(arguments: formats, CompressionLevel.cases())
+fn eachIsWrittenAsTheProgramChooses(_ format: CompressionFormat, _ level: CompressionLevel) throws {
+    let bytes = sample(4, 20_000)
+    let kept = Kept()
+    var writer = Compression.writer(kept, format: format, level: level)
+    try writer.write(bytes[..<7000])
+    try writer.flush()
+    let flushed = kept.bytes.withLock { $0 }
+    try writer.write(bytes[7000...])
+    try writer.finish()
+    try writer.finish()
+    let packed = kept.bytes.withLock { $0 }
+    expect(flushed.count <= packed.count)
+    expect(try Compression.decompress(packed, format: format) == bytes)
+    expect(try Compression.decompress(Compression.compress(bytes, format: format, level: level), format: format) == bytes)
+}
+
+@test(arguments: formats)
+fn theSmallestIsNoLargerThanTheFastest(_ format: CompressionFormat) {
+    let bytes = sample(4, 60_000)
+    let sizes = CompressionLevel.cases().map { Compression.compress(bytes, format: format, level: $0).count }
+    expect(sizes[2] <= sizes[1] && sizes[1] <= sizes[0], "\(format) \(sizes)")
+    expect(Compression.compress(bytes, format: format).count == sizes[1])
+}
+
+@test(arguments: formats)
+async fn eachIsWrittenAndReadWhileATaskWaits(_ format: CompressionFormat) throws {
+    let bytes = sample(4, 20_000)
+    let pipe = Pipe()
+    let writing = Task.spawn {
+        let writer = Compression.asyncWriter(pipe.writer, format: format, level: .Fastest)
+        try! await writer.write(bytes[..<9000])
+        try! await writer.flush()
+        try! await writer.write(bytes[9000...])
+        try! await writer.finish()
+        await pipe.writer.complete()
+    }
+
+    let reader = Compression.asyncReader(pipe.reader, format: format)
+    expect(try await reader.readToEnd() == bytes)
+    await writing.value
+}
+
+@test(arguments: formats, [1, 100])
+fn aReaderFindsTheFormatItBeginsAs(_ format: CompressionFormat, _ most: Int) throws {
+    for bytes in [sample(4, 5000), sample(4, 0)] {
+        let packed = Compression.compress(bytes, format: format)
+        if format == .Brotli {
+            expectThrows(IoError.self) { _ = try Compression.reader(detecting: Dribble(bytes: packed, most: most)) }
+            continue
+        }
+
+        var reader = try Compression.reader(detecting: Dribble(bytes: packed, most: most))
+        expect(try reader.readToEnd() == bytes, "\(format) \(most)")
+    }
+}
+
+@test
+fn aReaderOfNoFormatIsRefused() throws {
+    for bytes in ["".utf8Bytes(), "p".utf8Bytes(), "plain text, and more of it".utf8Bytes()] {
+        expectThrows(IoError.self) { _ = try Compression.reader(detecting: MemoryStream(bytes)) }
+    }
+
+    var limited = try Compression.reader(detecting: MemoryStream(Gzip.compress(sample(4, 5000))), limits: DecompressionLimits(maximumLength: 100))
+    expectThrows(IoError.self) { _ = try limited.readToEnd() }
+    let limits = DecompressionLimits(maximumLength: 100)
+    var chosen = Compression.reader(MemoryStream(Gzip.compress(sample(4, 5000))), format: .Gzip, limits: limits)
+    expectThrows(IoError.self) { _ = try chosen.readToEnd() }
 }

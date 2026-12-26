@@ -261,7 +261,7 @@ extension FunctionLowering {
                 return missing(call, "'self.init' here")
             }
 
-            let rebuilt = BoundCall(call.syntax, none, callee, call.arguments, type: built.type)
+            let rebuilt = BoundCall(call.syntax, none, callee, call.arguments, type: built.type, crosses: call.crosses)
             rebuilt.substitution = call.substitution
             guard let made = expression(rebuilt) else {
                 return none
@@ -279,7 +279,7 @@ extension FunctionLowering {
                 return missing(call, "making a '\(made.toDisplayString())' with '\(owner.name)''s initializer")
             }
 
-            let rebuilt = BoundCall(call.syntax, none, own, call.arguments, type: made)
+            let rebuilt = BoundCall(call.syntax, none, own, call.arguments, type: made, crosses: FunctionLowering.knownCrossing(call))
             rebuilt.substitution = .forType(made)
             return expression(rebuilt)
         }
@@ -303,7 +303,7 @@ extension FunctionLowering {
         // A class or actor's implicit 'init()'.
         if !inheritedInit && callee.functionKind == .Initializer && callee.isSynthesized && callee.parameters.isEmpty,
             let implicitClass = lowerType(call.type) as? ClassType {
-            return onMainFor(callee, { self.implicitInit(call, implicitClass) })
+            return onMainFor(call, callee, { self.implicitInit(call, implicitClass) })
         }
 
         // Inline layout: a value from bytes, its 'fromBytes' synthesized
@@ -314,7 +314,7 @@ extension FunctionLowering {
 
         // A synthesized memberwise initializer is the struct, built from its fields.
         if !inheritedInit && callee.functionKind == .Initializer && callee.isSynthesized {
-            return onMainFor(callee, { self.memberwiseInit(call) })
+            return onMainFor(call, callee, { self.memberwiseInit(call) })
         }
 
         // A protocol's member on self, where an extension's instance has an
@@ -322,7 +322,7 @@ extension FunctionLowering {
         if call.receiver == none && SilGen.hasSelf(callee), let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol,
             let ownOwner = SilGen.ownerOf(symbol)?.originalDefinition, ownOwner.typeKind == .Protocol, let ownSelf = ownOwner.selfTypeParameter,
             let ownSelfType = substitution.lookup(ownSelf), ownSelfType is ExistentialTypeSymbol {
-            let rebuilt = BoundCall(call.syntax, BoundSelfAccess(call.syntax, ownSelf, isMutable: symbol.isMutating), callee, call.arguments, type: call.type)
+            let rebuilt = BoundCall(call.syntax, BoundSelfAccess(call.syntax, ownSelf, isMutable: symbol.isMutating), callee, call.arguments, type: call.type, crosses: call.crosses)
             rebuilt.substitution = call.substitution
             call = rebuilt
         }
@@ -353,7 +353,7 @@ extension FunctionLowering {
             checkExclusivity(call, callee, callee.isMutating)
             return openedExistential(existentialReceiver, requirement, requirement.isMutating, original, { selfExpression, opened in
                 let opening = FunctionLowering.opening(original.substitution, opened)
-                let rebuilt = BoundCall(original.syntax, selfExpression, requirement, original.arguments, type: opening.apply(requirement.returnType))
+                let rebuilt = BoundCall(original.syntax, selfExpression, requirement, original.arguments, type: opening.apply(requirement.returnType), crosses: original.crosses)
                 rebuilt.substitution = opening
                 self.checkedCalls.insert(rebuilt)
                 return rebuilt
@@ -390,7 +390,7 @@ extension FunctionLowering {
             // here (#1867).
             if witnessFunction.functionKind == .Initializer && witnessFunction.isSynthesized, let written = call.receiver as? BoundTypeExpression {
                 let made = sub(written.referencedType)
-                let rebuilt = BoundCall(call.syntax, none, witnessFunction, call.arguments, type: made)
+                let rebuilt = BoundCall(call.syntax, none, witnessFunction, call.arguments, type: made, crosses: FunctionLowering.knownCrossing(call))
                 rebuilt.substitution = .forType(made)
                 return expression(rebuilt)
             }
@@ -768,7 +768,7 @@ extension FunctionLowering {
                     return none
                 }
 
-                arguments.append(hold(owned(handed)))
+                arguments.append(hold(asInherited(owned(handed), type.parameters[arguments.count], isOwned: true)))
                 ownedArguments.append(arguments[arguments.count - 1])
                 continue
             }
@@ -780,7 +780,8 @@ extension FunctionLowering {
             // A parameter of Self, met for an array by a slice's extension: the array viewed as one.
             let value = keptForResult(call.arguments[i], borrowed, type.result)
             borrows.append(value)
-            arguments.append(arguments.count < type.parameters.count ? asSliceReceiver(value, type.parameters[arguments.count], &borrows) : value)
+            arguments.append(arguments.count < type.parameters.count
+                ? asInherited(asSliceReceiver(value, type.parameters[arguments.count], &borrows), type.parameters[arguments.count], isOwned: false) : value)
         }
 
         for handed in ownedArguments {
@@ -904,11 +905,11 @@ extension FunctionLowering {
         // Into an actor, or onto the main actor, from outside it: a hop
         // there and back (SilGen.Actors.cs).
         var back: SilValue? = none
-        let crosses = crossing(callee, call.receiver)
+        let crosses = crossing(call, callee)
         if crosses == .Main {
-            back = hopInto(none, arguments)
+            back = hopInto(none, arguments, for: call)
         } else if crosses == .Actor, let entered = arguments.first, entered.type is ClassType {
-            back = hopInto(entered, arguments)
+            back = hopInto(entered, arguments, for: call)
         }
 
         // A 'rethrows' callee given functions that throw nothing throws
@@ -1216,6 +1217,22 @@ extension FunctionLowering {
         return false
     }
 
+    /// An argument as a superclass's member takes it that meets a protocol's
+    /// requirement for a subclass: where 'eat(_ o: Self)' of a Cat is met by
+    /// Animal's 'eat(_ o: Animal)', the Cat, or the 'Cat[]' or 'Cat?', seen as
+    /// one of Animals. Any other as it is. 'isOwned': taken, not lent.
+    fn asInherited(_ value: SilValue, _ wanted: SilType, isOwned: Bool) -> SilValue {
+        if value.type == wanted || !SilType.isWithSuperclasses(value.type, wanted) {
+            return value
+        }
+
+        if value.type is ClassType {
+            return isOwned ? emit(OwnedUpcastInst(value, wanted)) : emit(UpcastInst(value, wanted))
+        }
+
+        return emit(BuiltinInst(isOwned ? "opaque_take_as" : "opaque_borrow_as", wanted, [value]))
+    }
+
     /// An object as a class it is of, or inherits from — seen as the one
     /// code compiled once for its arguments takes.
     fn asClass(_ value: SilValue, _ from: ClassType, _ to: ClassType) -> SilValue {
@@ -1459,7 +1476,7 @@ extension FunctionLowering {
         // The type, and the classes it inherits from, whose members implement
         // the protocol for it too.
         var levels = [concrete]
-        while let base = SilGen.superclassHeld(levels[levels.count - 1]) {
+        while let base = levels[levels.count - 1].superclass {
             levels.append(base)
         }
 
@@ -1625,14 +1642,14 @@ extension FunctionLowering {
         // box, which no wait may lie between and its use.
         var back: SilValue? = none
         let property: Symbol? = (at as? BoundFieldAccess)?.field
-        if crossesOnExistential(property ?? requirement) {
+        if crossesOnExistential(at, property ?? requirement) {
             var shared: SilValue[] = []
             if let existential = existentialValue {
                 shared.append(existential)
             }
 
             shared.append(contentsOf: arguments)
-            back = hopInto(none, shared)
+            back = hopInto(none, shared, for: at)
         }
 
         var selfValue: SilValue

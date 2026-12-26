@@ -7,9 +7,9 @@ import Sable.Diagnostics
 /// then one merged), other buckets, or nothing at all. The instrument is
 /// named, or a prefix is, ending in '*' ("http.*", or "*" for all); the
 /// first view that names it is the one. OpenTelemetry's View,
-/// `AddView` in .NET. Buckets apply to the histograms made after the
-/// views are set (`OpenTelemetry.configure`), as they are counted as
-/// they are recorded.
+/// `AddView` in .NET. Buckets, a prefix's too, apply to the histograms made
+/// after the views are set (`OpenTelemetry.configure`), as they are counted
+/// as they are recorded, and no more to those made after its `shutdown`.
 ///
 /// ```sable
 /// let metric = MetricData {
@@ -53,13 +53,7 @@ public struct MetricView: Sendable {
     }
 
     /// Whether it is a view of the instrument of the name.
-    public fn matches(_ name: String) -> Bool {
-        if instrument.hasSuffix("*") {
-            return name.hasPrefix(instrument.slice(from: 0, to: instrument.count - 1))
-        }
-
-        return name == instrument
-    }
+    public fn matches(_ name: String) -> Bool => BucketView.matches(instrument, name)
 
     /// The metrics as the views make them: each by the first view of its
     /// instrument, and as it is where there is none.
@@ -93,6 +87,11 @@ public struct MetricView: Sendable {
     fn applied(_ metric: MetricData) -> MetricData {
         var points = metric.points
         if let keys = attributeKeys {
+            // By what is left of their attributes: the points made one, and
+            // the exemplars of each, kept apart so that adding to them
+            // copies none.
+            var places: [KeyValue[]: Int] = [:]
+            var exemplarsOf: Exemplar[][] = []
             points = []
             for point in metric.points {
                 var attributes: KeyValue[] = []
@@ -105,28 +104,33 @@ public struct MetricView: Sendable {
                     }
                 }
 
+                var place = points.count
+                let key = MetricDeltas.ordered(attributes)
+                if let at = places[key] {
+                    if let sum = MetricPoints.sum(points[at].value, point.value) {
+                        points[at] = MetricPoint { attributes: attributes, value: sum, exemplars: [] }
+                        place = at
+                    }
+                } else {
+                    places[key] = place
+                }
+
+                if place == points.count {
+                    points.append(MetricPoint { attributes: attributes, value: point.value, exemplars: [] })
+                    exemplarsOf.append([])
+                }
+
                 // The exemplars keep the attributes the point loses.
-                var exemplars: Exemplar[] = []
                 for exemplar in point.exemplars {
                     var all = exemplar.filteredAttributes
                     all.append(contentsOf: filtered)
-                    exemplars.append(Exemplar(value: exemplar.value, time: exemplar.time, context: exemplar.context, filteredAttributes: all))
+                    exemplarsOf[place].append(Exemplar(value: exemplar.value, time: exemplar.time, context: exemplar.context, filteredAttributes: all))
                 }
+            }
 
-                var merged = false
-                for i in 0..<points.count {
-                    if !merged && sameAttributes(points[i].attributes, attributes) {
-                        if let sum = MetricPoints.sum(points[i].value, point.value) {
-                            var both = points[i].exemplars
-                            both.append(contentsOf: exemplars)
-                            points[i] = MetricPoint { attributes: attributes, value: sum, exemplars: both }
-                            merged = true
-                        }
-                    }
-                }
-
-                if !merged {
-                    points.append(MetricPoint { attributes: attributes, value: point.value, exemplars: exemplars })
+            for i in 0..<points.count {
+                if !exemplarsOf[i].isEmpty {
+                    points[i] = MetricPoint { attributes: points[i].attributes, value: points[i].value, exemplars: exemplarsOf[i] }
                 }
             }
         }
@@ -137,19 +141,4 @@ public struct MetricView: Sendable {
             time: metric.time,
         }
     }
-}
-
-// Whether two sets of attributes are the same, in whatever order.
-fn sameAttributes(_ a: KeyValue[], _ b: KeyValue[]) -> Bool {
-    if a.count != b.count {
-        return false
-    }
-
-    for attribute in a {
-        if !b.contains(attribute) {
-            return false
-        }
-    }
-
-    return true
 }

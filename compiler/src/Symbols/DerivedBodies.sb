@@ -218,21 +218,25 @@ final class DerivedBodies {
         return BoundMatch(at, core.bool, lhs(), arms)
     }
 
-    /// By case, in declaration order, and then by payload: for each case of
-    /// 'lhs', the same case of 'rhs' compares payloads, and any other decides
-    /// by which case comes first.
+    /// By case, in declaration order, and then by payload:
+    /// 'position(lhs) < position(rhs) || match lhs { case .A(a…) => match rhs { case .A(b…) => a… < b…; default => false } …; default => false }'.
+    /// An arm for each case that has a payload, and none for a pair of cases.
     fn unionLessThan(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
         let (lhs, rhs) = operands(selfType)
         let cases = DerivedBodies.cases(type)
         var arms: BoundMatchArm[] = []
-        for i in 0..<cases.count {
-            let (left, leftLocals) = bind(selfType, cases[i], "a")
-            let (right, rightLocals) = bind(selfType, cases[i], "b")
+        for unionCase in cases {
+            if !unionCase.hasPayload {
+                continue
+            }
+
+            let (left, leftLocals) = bind(selfType, unionCase, "a")
+            let (right, rightLocals) = bind(selfType, unionCase, "b")
             var pairs: OrderedPair[] = []
-            for k in 0..<cases[i].payload.count {
+            for k in 0..<unionCase.payload.count {
                 let leftLocal = leftLocals[k]
                 let rightLocal = rightLocals[k]
-                pairs.append(OrderedPair(cases[i].payload[k].type, { self.local(leftLocal) }, { self.local(rightLocal) }))
+                pairs.append(OrderedPair(unionCase.payload[k].type, { self.local(leftLocal) }, { self.local(rightLocal) }))
             }
 
             guard let less = lexicographic(pairs) else {
@@ -240,16 +244,33 @@ final class DerivedBodies {
             }
 
             var inner = [arm(right, less)]
-            for j in 0..<cases.count {
-                if j != i {
-                    inner.append(arm(ignore(selfType, cases[j]), literal(i < j)))
-                }
+            if cases.count > 1 {
+                inner.append(BoundMatchArm(at, [], none, literal(false)))
             }
 
             arms.append(arm(left, BoundMatch(at, core.bool, rhs(), inner)))
         }
 
-        return BoundMatch(at, core.bool, lhs(), arms)
+        let before = BoundBinaryOperator(at, core.bool, .LessThan, position(cases, selfType, lhs()), position(cases, selfType, rhs()))
+        if arms.isEmpty {
+            return before
+        }
+
+        if arms.count < cases.count {
+            arms.append(BoundMatchArm(at, [], none, literal(false)))
+        }
+
+        return BoundBinaryOperator(at, core.bool, .LogicalOr, before, BoundMatch(at, core.bool, lhs(), arms))
+    }
+
+    /// Which of the union's cases the value is, by their order.
+    fn position(_ cases: UnionCaseSymbol[], _ selfType: NamedTypeSymbol, _ value: BoundExpression) -> BoundExpression {
+        var arms: BoundMatchArm[] = []
+        for i in 0..<cases.count {
+            arms.append(arm(ignore(selfType, cases[i]), literal(i)))
+        }
+
+        return BoundMatch(at, core.int, value, arms)
     }
 
     /// The case's position, then its payload, fed to the hasher in the
@@ -280,14 +301,17 @@ final class DerivedBodies {
             return feed([raw(type, BoundSelfAccess(at, selfType))])
         }
 
-        let cases = DerivedBodies.enumCases(type)
+        return feed([position(DerivedBodies.enumCases(type), selfType, BoundSelfAccess(at, selfType))])
+    }
+
+    /// Which of the enum's cases the value is, by their order.
+    fn position(_ cases: EnumCaseSymbol[], _ selfType: NamedTypeSymbol, _ value: BoundExpression) -> BoundExpression {
         var arms: BoundMatchArm[] = []
         for i in 0..<cases.count {
             arms.append(arm(BoundEnumCasePattern(at, selfType, cases[i]), literal(i)))
         }
 
-        let position = BoundMatch(at, core.int, BoundSelfAccess(at, selfType), arms)
-        return feed([position])
+        return BoundMatch(at, core.int, value, arms)
     }
 
     /// 'Shape.Circle(radius: 1.5)'; 'Shape.Empty' for a case that carries nothing.
@@ -396,9 +420,7 @@ final class DerivedBodies {
         }
 
         if member == .LessThan {
-            return byCase(lhs(), core.bool, { i in
-                byCase(rhs(), self.core.bool, { j in self.literal(i < j) })
-            })
+            return BoundBinaryOperator(at, core.bool, .LessThan, position(cases, selfType, lhs()), position(cases, selfType, rhs()))
         }
 
         return byCase(BoundSelfAccess(at, selfType), core.string, { i in self.literal("\(type.name).\(cases[i].name)") })
@@ -416,7 +438,9 @@ final class DerivedBodies {
 
     /// 'static parse(_ text:)': the text as a String, then the case whose
     /// name it is ('ParseError.caseIndex'), or a '@flags' enum's bits
-    /// ('ParseError.flagsValue') as its raw type and the value they are.
+    /// ('ParseError.flagsRawValue', told the raw type's width and sign, so
+    /// that it takes no number the type does not have) as its raw type and
+    /// the value they are.
     fn parse(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[]? {
         guard let stringProtocol = compilation.coreProtocol("StringProtocol"), let parseError = compilation.getModule("Sable.Core")?.type(named: "ParseError") else {
             return none
@@ -450,8 +474,22 @@ final class DerivedBodies {
                 values.append(BoundLiteral(at, core.i64, .Int64(Int(c.rawValue))))
             }
 
-            let bits = helper("flagsValue", [asString, nameList, BoundArray(at, ArrayTypeSymbol(core.i64, .Grow), values)])
             let rawType = compilation.enumRawType(type)
+            // The bits are kept in an I64, a 128-bit type's too, which has the
+            // numbers of one.
+            guard let range = core.integerBounds(rawType) else {
+                return none
+            }
+
+            let isSigned = range.low < 0
+            var rest = range.high > I128(U64.max) ? I128(I64.max) : range.high
+            var width = isSigned ? 1 : 0
+            while rest > 0 {
+                rest = rest >> 1
+                width += 1
+            }
+
+            let bits = helper("flagsRawValue", [asString, nameList, BoundArray(at, ArrayTypeSymbol(core.i64, .Grow), values), literal(width), literal(isSigned)])
             let raw = BoundConversion(at, rawType, bits, .Explicit)
             raw.isUnchecked = true
             return [BoundReturn(at, BoundConversion(at, selfType, raw, .Explicit))]
@@ -635,8 +673,11 @@ final class DerivedBodies {
         return result ?? literal(true)
     }
 
-    /// 'a0 < b0 || !(b0 < a0) && (…the rest…)', the last pair plain 'a < b';
-    /// 'false' for nothing, which no value precedes.
+    /// 'a0 < b0 || a0 == b0 && (…the rest…)', the last pair plain 'a < b';
+    /// 'false' for nothing, which no value precedes. What follows decides
+    /// only where what is before is equal, not where neither is less: a NaN
+    /// is neither, so of two values with one there neither precedes the
+    /// other, as of Swift's tuples and Rust's derived 'PartialOrd'.
     fn lexicographic(_ pairs: OrderedPair[]) -> BoundExpression? {
         if pairs.isEmpty {
             return literal(false)
@@ -651,12 +692,11 @@ final class DerivedBodies {
             }
 
             let pair = pairs[i]
-            guard let before = less(pair.type, pair.left(), pair.right()), let after = less(pair.type, pair.right(), pair.left()) else {
+            guard let before = less(pair.type, pair.left(), pair.right()), let same = equal(pair.type, pair.left(), pair.right()) else {
                 return none
             }
 
-            let notAfter = BoundUnaryOperator(at, core.bool, .Not, after)
-            let both = BoundBinaryOperator(at, core.bool, .LogicalAnd, notAfter, rest)
+            let both = BoundBinaryOperator(at, core.bool, .LogicalAnd, same, rest)
             result = BoundBinaryOperator(at, core.bool, .LogicalOr, before, both)
             i -= 1
         }

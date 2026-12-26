@@ -79,6 +79,11 @@ public struct CsvReader {
     // The number of fields each record must have, once the first is read.
     var expected: Int = -1
 
+    // How many records were read, the header not among them; and the header
+    // as `decode` looks names up in it, once it has.
+    var recordCount: Int = 0
+    var columns: CsvColumns? = none
+
     // Of the bytes let go, the Position of the first one kept.
     var droppedTo: Position = Position(offset: 0, line: 1, column: 1)
 
@@ -273,13 +278,16 @@ public struct CsvReader {
 
             if expected < 0 {
                 expected = starts.count
-            } else if !dialect.flexible && starts.count != expected {
-                throw .FieldCount(at: position(recordStart), expected: expected, found: starts.count)
             }
 
             if dialect.hasHeader && header == none {
                 header = record
                 continue
+            }
+
+            recordCount += 1
+            if !dialect.flexible && starts.count != expected {
+                throw .FieldCount(at: position(recordStart), expected: expected, found: starts.count)
             }
 
             return true
@@ -292,20 +300,7 @@ public struct CsvReader {
     /// The record last read's field at the position, as text.
     public fn field(_ index: Int) -> String {
         precondition(index >= 0 && index < starts.count, "the record has no field \(index)")
-        let start = starts[index]
-        let end = ends[index]
-        if escaped[index] {
-            let unescaped = csvUnescape(bytes, start, end, quote, escape)
-            unsafe {
-                return .fromUtf8Unchecked(unescaped)
-            }
-        }
-
-        // The record's bytes were checked to be UTF-8, and a field begins
-        // and ends at ASCII.
-        unsafe {
-            return .fromUtf8Unchecked(bytes[start..<end])
-        }
+        return csvText(bytes, starts[index], ends[index], escaped[index], quote, escape)
     }
 
     /// The field the header names so, the last the record has where it names
@@ -380,14 +375,12 @@ public struct CsvReader {
     /// The field at the position as a number; an error, at the field, when
     /// it is not one or is written with digits and past an F64's range.
     public fn float(_ index: Int) throws(CsvError) -> F64 {
-        // A plain decimal, as most are, read where its bytes are; anything
-        // else F64.parse is given as text.
-        if !escaped[index] && csvIsPlainDecimal(bytes, starts[index], ends[index]) {
-            let value = jsonFloat(bytes, starts[index], ends[index])
-            if value.isFinite {
-                return value
-            }
-        } else if let value = finiteF64(field(index)) {
+        // Anything but a plain decimal F64.parse is given as text.
+        if !escaped[index], let value = csvPlainDecimal(bytes, starts[index], ends[index]) {
+            return value
+        }
+
+        if let value = finiteF64(field(index)) {
             return value
         }
 
@@ -907,6 +900,17 @@ fn csvUnescape(_ bytes: U8[:], _ start: Int, _ end: Int, _ quote: Int, _ escape:
     }
 
     return made
+}
+
+// The number the bytes are, read where they are, for a decimal with no
+// exponent, as most are: none for any other, and one past an F64's range.
+fn csvPlainDecimal(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64? {
+    if !csvIsPlainDecimal(bytes, start, end) {
+        return none
+    }
+
+    let value = jsonFloat(bytes, start, end)
+    return value.isFinite ? value : none
 }
 
 // Whether the bytes are a decimal JSON would write too: '-'? digits, and

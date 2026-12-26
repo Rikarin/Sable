@@ -199,6 +199,17 @@ extension Binder {
                 if !resolved.typeParameters.isEmpty || !open.isEmpty {
                     ownerTypeParameters = open
                     substitution = Binder.combine(substitution, infer(resolved, indices, labels, substitution))
+
+                    // And of what a closure among them gives (#3857).
+                    if indices.contains(where: { $0 is BoundUnboundClosure }) {
+                        _ = bindClosureArguments(resolved, Binder.align(resolved, labels, indices.count), &indices, labels, syntaxes, none, through, &substitution)
+                        for each in syntaxes where Binder.isClosure(each) {
+                            _ = removeSpeculated(each)
+                        }
+
+                        checkSettled(resolved, substitution, indices, node)
+                    }
+
                     ownerTypeParameters = savedOwner
                 }
 
@@ -225,7 +236,7 @@ extension Binder {
                     diagnosticBag.unsuppress()
                 }
 
-                let access = BoundIndexAccess(node, substitution.apply(resolved.returnType), receiver, converted)
+                let access = BoundIndexAccess(node, substitution.apply(resolved.returnType), receiver, converted, crosses: crossingHere(resolved, receiver))
                 access.subscriptFunction = resolved
                 access.substitution = substitution
                 access.leftOut = leftOut
@@ -265,6 +276,20 @@ extension Binder {
         var children = [receiver]
         children.append(contentsOf: bindUnbound(indices))
         return BoundError(node, children)
+    }
+
+    /// A subscript was chosen by what its indices said alone: what a closure
+    /// settled is held to all it asks here, as a call's is.
+    fn checkSettled(_ resolved: FunctionSymbol, _ substitution: TypeSubstitution, _ indices: BoundExpression[], _ node: SyntaxNode) {
+        if indices.contains(where: { $0.hasError || TypeSubstitution.containsError($0.type) }) {
+            return
+        }
+
+        if let open = resolved.typeParameters.first(where: { substitution.lookup($0) == none }) {
+            error(.ERR_CannotInferTypeArgument, node.span, "cannot infer '\(open.name)' of 'subscript' from these indices")
+        } else if let unmet = unmetRequirement(resolved, substitution) {
+            error(.ERR_NoMatchingOverload, node.span, "the subscript cannot be used with these indices: \(unmet)")
+        }
     }
 
     /// Of a type's subscripts, or its 'operator []'s or 'operator ()'s, those
@@ -619,7 +644,7 @@ extension Binder {
 
         let result = substitution.apply(resolved.returnType)
         checkOperatorUse(resolved, converted, result, syntax)
-        let call = BoundCall(syntax, on, resolved, converted, type: result)
+        let call = BoundCall(syntax, on, resolved, converted, type: result, crosses: callCrosses(resolved, none))
         call.substitution = substitution
         call.leftOut = leftOut
         return call

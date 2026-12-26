@@ -93,6 +93,21 @@ final class YieldingAssignment {
     }
 }
 
+/// In the closure of a mutating call whose value is used: the call, and the
+/// local of the caller its value is kept in.
+final class BoundKeptValue: BoundExpression {
+    let value: BoundExpression
+    let local: LocalSymbol
+
+    init(_ value: BoundExpression, _ local: LocalSymbol, _ void: TypeSymbol) {
+        self.value = value
+        self.local = local
+        super.init(value.syntax, void)
+    }
+
+    public override var children: BoundNode[] => [value]
+}
+
 extension FunctionLowering {
     fn standIn(_ expression: BoundExpression) -> BoundExpression? {
         if let given = standIns {
@@ -155,16 +170,16 @@ extension FunctionLowering {
         return callsAlone(assignment.value, operands, reads, own) ? YieldingAssignment(subscripted, modify, reads, operands) : none
     }
 
-    /// Whether a mutating call on its own, its value not used, goes through
-    /// a yielding 'modify': its receiver is the subscript's access, or a
+    /// Whether a mutating call goes through a yielding 'modify': its receiver is the subscript's access, or a
     /// stored part or the unwrapped value of it ('d[k]!.append(x)',
     /// 'd[k]?.append(x)'). The value is changed where the 'modify' keeps it
     /// rather than read by 'get' and stored back by 'set', which leaves the
     /// value shared while the call changes it, and so copied (#826). Its
     /// arguments are evaluated first, after the indices and before the
     /// access begins, as the closure's context, in the order written: any
-    /// but a closure, which would run inside the access, or what throws or
-    /// waits (evaluatesAhead, #860). The call runs while the
+    /// but a closure, which would run inside the access, or what waits
+    /// (evaluatesAhead, #860); one that throws does before it begins
+    /// (#2245). The call runs while the
     /// receiver is held, so it neither throws, waits nor is given a place;
     /// one the program declares, and not the standard library's builtin,
     /// only where nothing it could reach is the receiver.
@@ -197,14 +212,14 @@ extension FunctionLowering {
                 return none
             }
 
-            if !FunctionLowering.evaluatesAhead(argument) || lowerType(sub(argument.type)) == none {
+            if !FunctionLowering.evaluatesAhead(argument, throwing: true) || lowerType(sub(argument.type)) == none {
                 return none
             }
 
             operands.append(argument)
         }
 
-        if callee.builtin == none && !ownRoot(found.subscripted.receiver) {
+        if callee.builtin == none && !ownRoot(found.subscripted.receiver) && !reachesNothing(call) {
             return none
         }
 
@@ -219,6 +234,30 @@ extension FunctionLowering {
         }
 
         return discarded(expression)
+    }
+
+    /// A mutating call whose value is used, 'let x = d[k]!.removeLast()',
+    /// through a 'modify' that yields, as one on its own goes (#2245): the
+    /// call is made in the closure, which keeps its value in a local of the
+    /// caller's, read once the access is over. 'used' is the call, or, of one
+    /// through '?.', what makes an optional of it. None for a call that goes
+    /// through none, and for a value that may refer into what is changed,
+    /// which is not there once the access ends.
+    fn usedThroughYield(_ used: BoundExpression, _ call: BoundCall) -> ExpressionCase? {
+        guard !askingNoYield, call.function.isMutating, let asked = call.receiver, evaluated[asked] == none, let parts = throughYield(call), let type = lowerType(used.type) else {
+            return none
+        }
+
+        if type == .unit {
+            return ExpressionCase(calledThroughYield(used, call, parts))
+        }
+
+        guard !sub(call.type).equals(core.never), !SilType.isIndirect(type), !(type is AddressType),
+            !RootChecker.holdsReference(type), !RootChecker.holdsRegion(type) else {
+            return none
+        }
+
+        return ExpressionCase(calledThroughYield(used, call, parts, giving: type))
     }
 
     /// The call a statement is: itself, or wrapped as the optional a call
@@ -272,7 +311,9 @@ extension FunctionLowering {
             return fuses(binary.left, subscripted, &reads, &operands) && fuses(binary.right, subscripted, &reads, &operands)
         }
 
-        if let call = node as? BoundCall, call.receiver == none {
+        // A member called with no receiver written reaches self, which the
+        // place may be part of.
+        if let call = node as? BoundCall, call.receiver == none, !SilGen.hasSelf(call.function) {
             for argument in call.arguments {
                 if !fuses(argument, subscripted, &reads, &operands) {
                     return false
@@ -408,6 +449,39 @@ extension FunctionLowering {
         }
 
         return SilGen.typeParametersOf(function).allSatisfy({ $0.constraints.isEmpty })
+    }
+
+    /// The same of a call whose types are known: a member of the standard
+    /// library that asks things only of the library's own plain values, as
+    /// 'insert' of a 'Set<Int>' does.
+    fn reachesNothing(_ call: BoundCall) -> Bool {
+        let function = call.function
+        if FunctionLowering.reachesNothing(function) {
+            return true
+        }
+
+        if !SilGen.isStandardLibraryMember(function) || function.parameters.contains(where: { $0.type is FunctionTypeSymbol }) || SilGen.ownerOf(function)?.typeKind == .Protocol {
+            return false
+        }
+
+        return SilGen.typeParametersOf(function).allSatisfy({ parameter in
+            call.substitution.lookup(parameter).map({ self.isPlainOfLibrary(self.sub($0)) }) ?? false
+        })
+    }
+
+    /// A number, a text or another value of the standard library's that holds
+    /// data alone: what conforms it to a protocol is the library's too, and
+    /// nothing of the program's runs as it ends.
+    fn isPlainOfLibrary(_ type: TypeSymbol) -> Bool {
+        if type.equals(core.string) {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeArguments.isEmpty, SilGen.isStandardLibraryMember(named), let lowered = lowerType(named) else {
+            return false
+        }
+
+        return lowered.isTrivial
     }
 
     /// The same of an operator, as the type of the operand that has it has it.
@@ -570,16 +644,23 @@ extension FunctionLowering {
         return false
     }
 
-    /// Whether a receiver is reached only by its name: a local no closure
-    /// captured, or an inout parameter, or a stored part of one. A call in
-    /// the right side cannot reach it then.
+    /// Whether a receiver is reached only by its name: a local or an inout
+    /// parameter no closure captured, the 'self' of a member that changes or
+    /// makes a value, or a stored part of one. A call in the right side
+    /// cannot reach it then, but one of a member of that self, which 'fuses'
+    /// leaves out. A closure that only reads such a self has a copy of it.
     fn ownRoot(_ receiver: BoundExpression) -> Bool {
         if let access = receiver as? BoundLocalAccess {
             return !boxed.contains(access.local) && !capturedHere(access.local)
         }
 
         if let access = receiver as? BoundParameterAccess {
-            return access.parameter.modifier == .InOut && !capturedHere(access.parameter)
+            return access.parameter.modifier == .InOut && parameterBoxes[access.parameter] == none && !capturedHere(access.parameter)
+        }
+
+        // In a closure, self is what it captured (#2244).
+        if let access = receiver as? BoundSelfAccess {
+            return closure == none && generatorState == none && selfAddress != none && selfBox == none && !sub(access.type).isReferenceType && (symbol.isMutating || symbol.functionKind == .Initializer)
         }
 
         if let access = receiver as? BoundFieldAccess, let inner = access.receiver, !access.field.isComputed, !sub(inner.type).isReferenceType {
@@ -598,42 +679,70 @@ extension FunctionLowering {
         return false
     }
 
-    /// A mutating call through a yielding 'modify', its value not used. One
+    /// A mutating call through a yielding 'modify', its value not used, or,
+    /// 'giving' the type of it, kept. One
     /// through '?.' whose arguments can tell whether they are evaluated,
     /// 'd[k]?.append(f())', is asked first whether there is a value: where
     /// there is none, they are not (#2242).
-    fn calledThroughYield(_ statement: BoundExpression, _ call: BoundCall, _ parts: YieldingAssignment) -> SilValue? {
+    fn calledThroughYield(_ statement: BoundExpression, _ call: BoundCall, _ parts: YieldingAssignment, giving type: SilType? = none) -> SilValue? {
         guard let asked = call.receiver, isChainedThrough(asked, call.function, call.syntax) else {
-            return assignThroughYield(statement, parts)
+            return assignThroughYield(statement, parts, giving: type)
         }
+
+        let result = type as? EnumType
 
         let tells = !parts.operands.allSatisfy({ self.evaluated[$0] != none || FunctionLowering.cannotTell($0) })
         if Binder.chainRoot(parts.subscripted, core.optional) != none {
-            if let made = askedFirst(asked, parts.operands, always: tells, none, { _ in self.chainedYield(statement, call, asked) }) {
+            if let made = askedFirst(asked, parts.operands, always: tells, result, { _ in self.chainedYield(statement, call, asked, giving: type) }) {
                 return made.value
             }
 
-            return tells ? discarded(statement) : chainedYield(statement, call, asked)
+            if tells {
+                // Read out and stored back: what is lowered now asks no more.
+                let outer = askingNoYield
+                askingNoYield = true
+                defer {
+                    askingNoYield = outer
+                }
+
+                return discarded(statement)
+            }
+
+            return chainedYield(statement, call, asked, giving: type)
         }
 
-        if tells, let made = askedFirst(asked, parts.operands, always: true, none, { _ in self.assignThroughYield(statement, parts) }) {
+        if tells, let made = askedFirst(asked, parts.operands, always: true, result, { _ in self.assignThroughYield(statement, parts, giving: type) }) {
             return made.value
         }
 
-        return assignThroughYield(statement, parts)
+        return assignThroughYield(statement, parts, giving: type)
     }
 
     /// 'o?.d["k"]?.append(2)': where the first optional of the chain has a
     /// value, the same change of what is reached through it,
     /// 'd["k"]?.append(2)', on its own as this one is (#2222).
-    fn chainedYield(_ statement: BoundExpression, _ call: BoundCall, _ asked: BoundExpression) -> SilValue? {
+    fn chainedYield(_ statement: BoundExpression, _ call: BoundCall, _ asked: BoundExpression, giving type: SilType? = none) -> SilValue? {
         guard let root = Binder.chainRoot(asked, core.optional) else {
             return discarded(statement)
         }
 
+        // Its value used: what the chain gives from there on is an optional
+        // already, the call's own or the one made of its value.
+        if type != none {
+            return optionalChain(statement, root, { through in
+                let reached = BoundCall(call.syntax, self.unchained(asked, root, through) ?? asked, call.function, call.arguments, type: call.type)
+                reached.substitution = call.substitution
+                if let wrapped = statement as? BoundConversion {
+                    return BoundConversion(wrapped.syntax, wrapped.type, reached, wrapped.conversionKind)
+                }
+
+                return reached
+            }, flatten: true, changes: !reachesObject(asked, root))
+        }
+
         let void = core.void
         return optionalChain(BoundChainedStatement(statement, OptionalTypeSymbol(void)), root, { through in
-            let reached = BoundCall(call.syntax, self.unchained(asked, root, through) ?? asked, call.function, call.arguments, type: call.type)
+            let reached = BoundCall(call.syntax, self.unchained(asked, root, through) ?? asked, call.function, call.arguments, type: call.type, crosses: call.crosses)
             reached.substitution = call.substitution
             if let wrapped = statement as? BoundConversion {
                 return BoundChainedStatement(BoundConversion(wrapped.syntax, wrapped.type, reached, wrapped.conversionKind), void)
@@ -644,19 +753,98 @@ extension FunctionLowering {
     }
 
     /// The call through the 'modify': the receiver where it is, the
-    /// indices, and the closure that does the assignment or the call.
-    fn assignThroughYield(_ assignment: BoundExpression, _ parts: YieldingAssignment) -> SilValue? {
+    /// indices, and the closure that does the assignment or the call. With
+    /// 'giving', the value of the call, which is of that type, kept: in a
+    /// local the closure shares, that holds none until the call is made. A
+    /// 'modify' yields once, as a statement of its body, so there is a value
+    /// once it is done.
+    fn assignThroughYield(_ assignment: BoundExpression, _ parts: YieldingAssignment, giving type: SilType? = none) -> SilValue? {
+        guard type != none else {
+            return yieldingCall(assignment, parts, none)
+        }
+
+        let optional = OptionalTypeSymbol(assignment.type)
+        guard let keptType = lowerType(optional) as? EnumType else {
+            return missing(assignment, "the value of this call")
+        }
+
+        let kept = LocalSymbol("$kept", symbol, none, true)
+        kept.typeResolver = { optional }
+        boxed.insert(kept)
+        if generatorState == none {
+            generator.inFrame.insert(kept)
+        }
+
+        scopes.append([])
+        let nothing = keptType.caseIndex("None")
+        bindLocal(kept, emit(EnumInst(keptType, nothing, none)), assignment.syntax, declaration: true)
+        guard yieldingCall(assignment, parts, kept) != none, current != none else {
+            scopes.removeLast()
+            return none
+        }
+
+        var borrows: SilValue[] = []
+        guard let at = localAddress(kept, assignment.syntax, &borrows) else {
+            scopes.removeLast()
+            return none
+        }
+
+        let given = emit(LoadInst(at, keptType.isTrivial ? .Trivial : .Take))
+        _ = emit(StoreInst(emit(EnumInst(keptType, nothing, none)), at, .Init))
+        endAll(borrows)
+        runDefers(scopes.count - 1)
+        scopes.removeLast()
+
+        let someCase = keptType.caseIndex("Some")
+        let present = function.addBlock()
+        let value = keptType.cases[someCase].payload.map({ present.addArgument($0) as SilValue }) ?? UnitValue.instance
+        let absent = function.addBlock()
+        let unwrapped = SwitchEnumInst(given, [(caseIndex: someCase, target: present)], absent)
+        unwrapped.takes = !keptType.isTrivial
+        jump(unwrapped)
+        current = absent
+        jump(UnreachableInst())
+        current = present
+        return value
+    }
+
+    /// The value of the call, into the local it is kept in.
+    fn keepValue(_ kept: BoundKeptValue) -> SilValue? {
+        guard let value = expression(kept.value), let type = lowerType(kept.local.type) as? EnumType else {
+            return none
+        }
+
+        if current == none {
+            return UnitValue.instance
+        }
+
+        var borrows: SilValue[] = []
+        guard let at = localAddress(kept.local, kept.syntax, &borrows) else {
+            return none
+        }
+
+        _ = emit(StoreInst(emit(EnumInst(type, type.caseIndex("Some"), owned(value))), at, .Assign))
+        endAll(borrows)
+        return UnitValue.instance
+    }
+
+    fn yieldingCall(_ assignment: BoundExpression, _ parts: YieldingAssignment, _ kept: LocalSymbol?) -> SilValue? {
         let subscripted = parts.subscripted
         let closureType = FunctionTypeSymbol([subscripted.type], core.void)
         closureType.inOutParameters = [true]
-        let body = BoundYieldBody(assignment.syntax, closureType, assignment, parts)
+        var change = assignment
+        if let local = kept {
+            change = BoundKeptValue(assignment, local, core.void)
+        }
+
+        let body = BoundYieldBody(assignment.syntax, closureType, change, parts)
         var arguments: BoundExpression[] = []
         for index in subscripted.indices {
             arguments.append(index)
         }
 
         arguments.append(body)
-        let call = BoundCall(assignment.syntax, subscripted.receiver, parts.modify, arguments, type: core.void)
+        let call = BoundCall(assignment.syntax, subscripted.receiver, parts.modify, arguments, type: core.void, crosses: subscripted.crosses)
         call.substitution = subscripted.substitution
         return expression(call) == none ? none : UnitValue.instance
     }
@@ -692,6 +880,10 @@ extension FunctionLowering {
             captured.typeResolver = { operandType }
             captures.append(Capture(.Of(captured), operand.type, captures.count, false, operand))
             given[operand] = BoundLocalAccess(operand.syntax, captured)
+        }
+
+        if let kept = body.change as? BoundKeptValue {
+            captures.append(Capture(.Of(kept.local), kept.local.type, captures.count, true, none))
         }
 
         let statements = BoundBlock(body.syntax, [], [BoundExpressionStatement(body.syntax, body.change)])

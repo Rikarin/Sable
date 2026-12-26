@@ -269,6 +269,14 @@ extension SilGen {
 
                 let generic = unspecialized[name]
                 if symbol.isAbstract && symbol.functionKind == .Ordinary || symbol.isAbstractAccessor {
+                    // A requirement is called on a type that is known here,
+                    // whose own member was to be found: a program is not
+                    // made that ends where it gets there. Of Never, whose
+                    // values are '()' here, there is none to call it on.
+                    if let receiver = next.type.parameters.first, receiver != .unit, let owner = SilGen.ownerOf(symbol), owner.typeKind == .Protocol, let at = symbol.declarations.first ?? symbol.containingSymbol?.declarations.first {
+                        unsupported(at, "'\(name)', a call of a requirement whose member in the type was not found")
+                    }
+
                     abstractStub(symbol, name, next.type)
                 } else if let scope = localGenericScopes[name], let local = scope[symbol] {
                     // The local generic functions are those of the instance
@@ -1258,7 +1266,10 @@ extension SilGen {
             return argument
         }
 
-        return TypeSubstitution.reveal(substitution.apply(type), standsFor)
+        // The '.Iter' of a 'some Sequence<T>' is asked of what is given for
+        // it while it is written with 'T' still.
+        let own = substitution.standsForArguments ? TypeSubstitution.replacingParameters(type, standsFor) : type
+        return TypeSubstitution.reveal(substitution.apply(own), standsFor)
     }
 
     static fn isGeneric(_ symbol: FunctionSymbol) -> Bool {
@@ -1350,6 +1361,10 @@ extension SilGen {
     /// function compiled once ('growsWithoutEnd') and does not come here
     /// unless it cannot be: S7003.
     public fn instance(_ symbol: FunctionSymbol, _ given: TypeSubstitution, _ at: SyntaxNode, polymorphic: Bool = false) -> (name: String, type: FunctionType)? {
+        if names[symbol] == none, let owner = SilGen.owner(symbol) {
+            nameBody(around: owner)
+        }
+
         guard let baseName = names[symbol], declarationsBySymbol[symbol] != none || localGenerics[symbol] != none else {
             return none
         }
@@ -1798,44 +1813,24 @@ extension SilGen {
         return kind == .Struct || kind == .Union || kind == .Enum || kind == .Builtin || kind == .Class || kind == .Actor || kind == .Protocol
     }
 
-    /// A class's superclass, if it has one.
-    ///
-    /// One that inherits from itself (S3026) has none among its base types
-    /// (BaseTypes.sb), so every walk up the chain here ends: a language
-    /// server lowers programs with errors.
-    public static fn superclassOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol? {
-        for base in type.baseTypes {
-            if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
-                return named
-            }
-        }
-
-        return none
-    }
-
-    /// The same, of a constructed class with its arguments: where 'class
-    /// D<U>: C<U[]>' is, a D<Int>'s is C<Int[]> (#1593).
-    static fn superclassHeld(_ type: NamedTypeSymbol) -> NamedTypeSymbol? {
-        return SilGen.superclassOf(type).flatMap({ TypeSubstitution.forType(type).apply($0) as? NamedTypeSymbol })
-    }
-
     /// Whether a class's methods are called through its vtable: whether
     /// anything may inherit from it.
     ///
-    /// Compiled whole, that is exactly whether something does. A unit must
-    /// not depend on what the units that depend on it declare — each unit's
-    /// object is kept until the units it depends on change (docs/05 §5.4) —
-    /// so separately, an 'open' class is taken to be inherited from: any
-    /// module may subclass it, and another unit's subclass, added or
-    /// removed, then leaves this unit's code as it was. A class that is not
-    /// open can be subclassed only in its own module, which is the unit's
-    /// own or one it shares with the units it is keyed by, so what is seen
-    /// of it is all there is. An abstract class is always taken to be
-    /// inherited from: its abstract members have no body to call directly,
-    /// and no object is of it alone (#647).
+    /// Compiled whole, that is exactly whether something does. A unit must not
+    /// depend on what the units that depend on it declare — each unit's object
+    /// is kept until the units it depends on change (docs/05 §5.4) — so
+    /// separately, an 'open' class is taken to be inherited from: any module
+    /// may subclass it, and another unit's subclass, added or removed, then
+    /// leaves this unit's code as it was. So is it in a program that loads
+    /// plugins, one of which may subclass it. A class that is not open can be
+    /// subclassed only in its own module, which is the unit's own or one it
+    /// shares with the units it is keyed by, so what is seen of it is all there
+    /// is. An abstract class is always taken to be inherited from: its abstract
+    /// members have no body to call directly, and no object is of it alone
+    /// (#647).
     fn isInherited(_ type: NamedTypeSymbol) -> Bool {
         let definition = type.originalDefinition
-        return inherited.contains(definition) || definition.isAbstract || unit != none && definition.isOpen && !definition.isFinal
+        return inherited.contains(definition) || definition.isAbstract || (unit != none || silModule.loadsImages) && definition.isOpen && !definition.isFinal
     }
 
     /// Whether a type is written with an array, whose kinds are one type
@@ -2008,6 +2003,11 @@ extension SilGen {
     /// Fills each class's vtable: its superclass's slots, each override in
     /// its base's slot, then the methods it adds.
     fn buildVTables() {
+        if classes.count == classesBuilt {
+            return
+        }
+
+        classesBuilt = classes.count
         var known: ClassType[] = []
         for (type, _) in classes {
             known.append(type)
@@ -2016,6 +2016,53 @@ extension SilGen {
         for type in known {
             buildVTable(type)
         }
+    }
+
+    /// Says which classes of the unit's files inherit from another
+    /// (SilUnitInfo.subclasses), for its passes to tell which classes have
+    /// every subclass in the module (Devirtualize.noteKnownSubclasses): the
+    /// module may yet be given the SIL of bodies kept from the last build.
+    /// Of a class in such a body, which is not bound, the last build said it.
+    fn noteSubclasses() {
+        guard let unit = unit, !checking, let info = silModule.unit else {
+            return
+        }
+
+        // What was typed in a session may be inherited from by what is
+        // typed next.
+        for (_, symbol) in classes where (symbol.originalDefinition.containingModule?.sessionEntry ?? 0) != 0 {
+            return
+        }
+
+        var said: UnitSubclass[] = []
+        for type in subclasses {
+            guard let tree = compilation.fileOf(type), unit.owns(tree) else {
+                continue
+            }
+
+            var ancestors: String[] = []
+            var at = type.superclassDefinition
+            while let ancestor = at {
+                ancestors.append(SilGen.qualifiedName(ancestor))
+                at = ancestor.superclassDefinition
+            }
+
+            said.append(UnitSubclass(name: SilGen.qualifiedName(type), ancestors: ancestors, isGeneric: SilGen.isGenericHere(type), file: SilGen.isInBody(type) ? tree.path : ""))
+        }
+
+        // A file kept whole is not looked through; of another, the classes
+        // its bodies kept still declare.
+        if !unit.keptSubclasses.isEmpty {
+            let names = Set(said.map { $0.name })
+            let whole = Set(compilation.syntaxTrees.filter { unit.owns($0) && unit.keeps?($0) == true }.map { $0.path })
+            for before in unit.keptSubclasses where !names.contains(before.name) {
+                if whole.contains(before.file) || unboundClasses.contains("\(before.file)\t\(before.simpleName)") {
+                    said.append(before)
+                }
+            }
+        }
+
+        info.subclasses = said
     }
 
     fn buildVTable(_ type: ClassType) {
@@ -2052,7 +2099,17 @@ extension SilGen {
                 abstractStub(method)
             }
 
-            guard SilGen.isVirtual(method), var name = names[method] else {
+            guard SilGen.isVirtual(method) else {
+                continue
+            }
+
+            guard var name = names[method] else {
+                // A class in a body of another unit's, copied here: its slot
+                // is not left out without a word (nameBody).
+                if unit != none, SilGen.declaredInBody(symbol), let at = method.declarations.first {
+                    unsupported(at, "the vtable's entry for '\(method.name)' of '\(symbol.name)'")
+                }
+
                 continue
             }
 
@@ -2113,10 +2170,10 @@ extension SilGen {
     /// with the instance for this class, the nearest superclass's last.
     fn giveOwnSelf(_ type: ClassType, _ symbol: NamedTypeSymbol) {
         var inherits: NamedTypeSymbol[] = []
-        var at = SilGen.superclassHeld(symbol)
+        var at = symbol.superclass
         while let superclass = at {
             inherits.append(superclass)
-            at = SilGen.superclassHeld(superclass)
+            at = superclass.superclass
         }
 
         for superclass in inherits.reversed() where superclass.originalDefinition.dynamicSelf != none {

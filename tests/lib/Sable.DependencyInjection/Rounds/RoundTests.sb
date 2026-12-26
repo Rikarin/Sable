@@ -1,0 +1,86 @@
+module RoundTests
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Testing
+
+import InjectionSupport
+
+// In a directory of its own, as a container has the '@injectable' types of
+// its directory: these need none.
+
+struct Left: Sendable { }
+
+struct Right: Sendable { }
+
+// Two that are each made of the other, which each asks for too early: while
+// the threads' both are being made.
+@container
+struct Pair {
+    let count: Int
+
+    @singleton
+    fn begun() -> CountdownLatch { return CountdownLatch(count: count) }
+
+    @singleton
+    fn left(right: Lazy<Right>, begun: CountdownLatch) -> Left {
+        begun.countDown()
+        begun.wait()
+        _ = right.value
+        return Left()
+    }
+
+    @singleton
+    fn right(left: Lazy<Left>, begun: CountdownLatch) -> Right {
+        begun.countDown()
+        begun.wait()
+        _ = left.value
+        return Right()
+    }
+}
+
+// #6289: a round is said, on one thread or across two, and not waited for.
+@test(timeout: .seconds(60))
+fn aRoundOfAContainersSingletonsIsSaid() {
+    expectPanic("a service needs itself: Left -> Right -> Left") {
+        _ = Pair.build(Pair(count: 1)).resolve(Left.self)
+    }
+}
+
+@test(timeout: .seconds(60))
+fn aRoundOfTwoThreadsInAContainerIsSaid() {
+    // From whichever asked last.
+    expectPanic("Right -> Left") {
+        let provider = Pair.build(Pair(count: 2))
+        let other = Thread.spawn { _ = provider.resolve(Left.self) }
+        _ = provider.resolve(Right.self)
+        other.join()
+    }
+}
+
+@immutable
+final class Late: AsyncDisposable {
+    let ended: Oneshot<Bool>
+    init(_ ended: Oneshot<Bool>) { self.ended = ended }
+    async fn disposeAsync() { ended.send(true) }
+}
+
+@container
+struct Failing {
+    let ended: Oneshot<Bool>
+
+    @singleton
+    fn late() throws -> Late { return Late(ended) }
+
+    @singleton
+    fn never(_late: Late) throws -> String { throw TestError("no") }
+}
+
+// What a container made before a singleton that throws is let go, though it
+// is only AsyncDisposable and 'build' does not wait.
+@test
+async fn aContainerThatFailsLetsGoWhatMustBeWaitedFor() {
+    let ended = Oneshot<Bool>()
+    expectThrows(saying: "no") { _ = try Failing.build(Failing(ended: ended)) }
+    expect(await ended.receive() ?? false)
+}

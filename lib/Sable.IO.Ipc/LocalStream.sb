@@ -19,19 +19,35 @@ import Sable.Time
 /// ```
 @immutable
 public final class LocalStream: AsyncDuplex {
-    let unix: UnixStream?
+    /// The most bytes a message has, of a stream of messages: 16 MiB.
+    public static let mostMessageBytes: Int = 16_777_216
 
-    // Windows: the pipe, to read and to write by, and which end it is.
+    /// Whether what each write sends is one message (Windows).
+    public let messages: Bool
+
+    #if os(windows)
+    // The pipe, to read and to write by.
     let reader: Int
     let writer: Int
-    let server: Bool
 
-    init(unix: UnixStream?, reader: Int, writer: Int, server: Bool) {
-        self.unix = unix
+    // The server's end has its listener's: the name lives as long as this
+    // does, and so must what says whether there is a listener.
+    let presence: LocalPresence?
+
+    init(reader: Int, writer: Int, messages: Bool, presence: LocalPresence?) {
+        self.messages = messages
         self.reader = reader
         self.writer = writer
-        self.server = server
+        self.presence = presence
     }
+    #else
+    let unix: UnixStream
+
+    init(unix: UnixStream) {
+        self.messages = false
+        self.unix = unix
+    }
+    #endif
 
     deinit {
         #if os(windows)
@@ -66,7 +82,7 @@ public final class LocalStream: AsyncDuplex {
                     throw .lastSystemError(name)
                 }
 
-                return LocalStream(unix: none, reader: handle, writer: writer, server: false)
+                return LocalStream(reader: handle, writer: writer, messages: messages, presence: none)
             }
 
             if handle == 0 {
@@ -97,14 +113,15 @@ public final class LocalStream: AsyncDuplex {
             }
         }
 
-        return LocalStream(unix: connection, reader: 0, writer: 0, server: false)
+        return LocalStream(unix: connection)
         #endif
     }
 
     /// Up to 'count' bytes, as soon as any have come; none once the other
-    /// end has finished writing. Of a stream of messages, one message, or
-    /// as much of it as 'count' takes. A task canceled while it waits
-    /// throws Canceled, and no byte is lost.
+    /// end has finished writing. Of a stream of messages, bytes of one
+    /// message, with nothing to say whether they are all of it, and an
+    /// empty one is passed over: `readMessage` reads messages. A task
+    /// canceled while it waits throws Canceled, and no byte is lost.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
         #if os(windows)
         while true {
@@ -116,14 +133,14 @@ public final class LocalStream: AsyncDuplex {
             try await waitForHandle(reader, writable: false)
         }
         #else
-        return try await unix!.read(upTo: count)
+        return try await unix.read(upTo: count)
         #endif
     }
 
     /// Up to as many bytes as the slice has, read into its start as soon as
     /// any have come, with no array made for them: how many. None once the
     /// other end has finished writing, or when the slice is empty; of a
-    /// stream of messages, one message, or as much of it as fits.
+    /// stream of messages, bytes of one message, as `read(upTo:)` gives.
     public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
         if bytes.isEmpty {
             return 0
@@ -139,27 +156,100 @@ public final class LocalStream: AsyncDuplex {
             try await waitForHandle(reader, writable: false)
         }
         #else
-        return try await unix!.read(into: &bytes)
+        return try await unix.read(into: &bytes)
         #endif
     }
 
-    /// Every byte until the other end finishes writing.
-    public fn readAll() async throws(IoError) -> U8[] {
-        var all: U8[] = []
+    /// The next message, whole, of a stream of messages (Windows; else
+    /// Unsupported): what one `write` of the other end sent, which may be
+    /// nothing; none once that end is closed. What is left of a message
+    /// that `read` has begun is one too. A task canceled while it waits
+    /// throws Canceled, and no message is lost. One of more than
+    /// `mostMessageBytes`, which no `write` here sends, throws InvalidData;
+    /// the stream is of no use after.
+    ///
+    /// ```sable
+    /// fn requests(_ connection: LocalStream) async throws(IoError) -> Int {
+    ///     var count = 0
+    ///     while let message = try await connection.readMessage() {
+    ///         count += message.isEmpty ? 0 : 1
+    ///     }
+    ///
+    ///     return count
+    /// }
+    /// ```
+    public fn readMessage() async throws(IoError) -> U8[]? {
+        if !messages {
+            throw .Unsupported(what: "messages on a local stream not opened for them")
+        }
+
+        #if os(windows)
+        var message: U8[] = []
+        var begun = false
         while true {
-            let bytes = try await read(upTo: 65536)
-            if bytes.isEmpty {
-                return all
+            let part = localMessage(reader)
+            if Runtime.socketStatus() != 0 {
+                // The rest of a message is there with its beginning.
+                try await waitForHandle(reader, writable: false)
+                continue
             }
 
-            all.append(contentsOf: bytes)
+            // Its end is a message's where the other end went amid it.
+            if part < 0 {
+                if begun {
+                    throw .UnexpectedEof
+                }
+
+                return none
+            }
+
+            let count = part >> 1
+            if message.count + count > LocalStream.mostMessageBytes {
+                throw .InvalidData(what: "a message of more than \(LocalStream.mostMessageBytes) bytes")
+            }
+
+            let ends = (part & 1) == 0
+            if count > 0 {
+                let bytes = Runtime.readSocket(reader, count)
+                if ends && !begun {
+                    return bytes
+                }
+
+                message.append(contentsOf: bytes)
+            }
+
+            if ends {
+                return message
+            }
+
+            begun = true
         }
+        #else
+        return none
+        #endif
     }
 
     /// Every one of the bytes written, waiting while the other end is slow
-    /// to read them: of a stream of messages, one message.
+    /// to read them: of a stream of messages, one message, whatever its
+    /// size and an empty one too; InvalidInput for more than
+    /// `mostMessageBytes`. Elsewhere writing no bytes does nothing.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         #if os(windows)
+        if messages {
+            if bytes.count > LocalStream.mostMessageBytes {
+                throw .InvalidInput(path: "a message of \(bytes.count) bytes")
+            }
+
+            while bytes.isEmpty {
+                localWriteEmpty(writer)
+                if Runtime.socketStatus() == 0 {
+                    return
+                }
+
+                try await waitForHandle(writer, writable: true)
+            }
+        }
+
         var from = 0
         while from < bytes.count {
             let written = Runtime.writeSocket(writer, bytes[from...])
@@ -170,7 +260,7 @@ public final class LocalStream: AsyncDuplex {
             }
         }
         #else
-        try await unix!.write(bytes)
+        try await unix.write(bytes)
         #endif
     }
 
@@ -181,7 +271,7 @@ public final class LocalStream: AsyncDuplex {
         #if os(windows)
         Runtime.closeSocket(writer)
         #else
-        unix!.finishWriting()
+        unix.finishWriting()
         #endif
     }
 
@@ -189,10 +279,10 @@ public final class LocalStream: AsyncDuplex {
     /// user.
     public fn peerCredentials() throws(IoError) -> PeerCredentials {
         #if os(windows)
-        let process = localPeer(reader, server)
+        let process = localPeer(reader, presence != none)
         return PeerCredentials(processId: process >= 0 ? process : none, userId: none)
         #else
-        return try unix!.peerCredentials()
+        return try unix.peerCredentials()
         #endif
     }
 
@@ -203,7 +293,7 @@ public final class LocalStream: AsyncDuplex {
         Runtime.closeSocket(reader)
         Runtime.closeSocket(writer)
         #else
-        unix!.close()
+        unix.close()
         #endif
     }
 }

@@ -47,6 +47,15 @@ extension Binder {
             receiver = BoundConversion(syntax.expression.node, reference.referencedType, receiver, .Dereference)
         }
 
+        // After 'where T == (Int, Int)' a 'T' has a '.0', and after
+        // 'where T == P?' a '?.'.
+        if AssociatedTypes.isAbstract(receiver.type), !(receiver is BoundTypeExpression) {
+            let read = asRead(receiver)
+            if read.type is OptionalTypeSymbol || read.type is TupleTypeSymbol {
+                receiver = read
+            }
+        }
+
         // 's.`lazy`' names what 's.lazy' does: the member called 'lazy'.
         let name = Binder.writtenName(syntax.name.node)
 
@@ -353,10 +362,13 @@ extension Binder {
         // generic parameter, which names one conformer; one that only gives
         // one back opens the existential, and its result is erased again
         // (SE-0352): 'shape.doubled()' is an 'any Shape'.
+        var through = found.substitution
         if conversions.equivalence.canonical(receiverType) is ExistentialTypeSymbol {
-            let callable = instanceMembers.filter { speaksOfSelf($0) == .Callable }
+            through = knownInstances(through, instanceMembers, receiverType)
+            let read = through
+            let callable = instanceMembers.filter { speaksOfSelf($0, receiverType, read) == .Callable }
             if callable.count < instanceMembers.count {
-                if callable.isEmpty && instanceMembers.allSatisfy({ speaksOfSelf($0) == .NotErasable }) {
+                if callable.isEmpty && instanceMembers.allSatisfy({ speaksOfSelf($0, receiverType, read) == .NotErasable }) {
                     error(.ERR_ExistentialResultNotErasable, syntax.name.node.span, "'\(name)' gives back or throws an associated type of '\(found.owner.toDisplayString())', which through '\(receiverType.toDisplayString())' has no existential to be erased to (it is constrained to a protocol that is generic, or to 'Error'); reach it through a generic parameter 'T: \(found.owner.toDisplayString())' instead")
                     return BoundError(node, [receiver])
                 }
@@ -370,7 +382,7 @@ extension Binder {
             }
         }
 
-        let member = bindMemberGroup(node, receiver, instanceMembers, found.owner, found.substitution)
+        let member = bindMemberGroup(node, receiver, instanceMembers, found.owner, through)
         if !optionalChain {
             return member
         }
@@ -378,7 +390,7 @@ extension Binder {
         // Reaching through an optional gives an optional; a member that is
         // optional already is given as it is.
         if let field = member as? BoundFieldAccess {
-            let chained = BoundFieldAccess(node, field.receiver, field.field, type: field.type is OptionalTypeSymbol ? field.type : OptionalTypeSymbol(field.type))
+            let chained = BoundFieldAccess(node, field.receiver, field.field, type: field.type is OptionalTypeSymbol ? field.type : OptionalTypeSymbol(field.type), crosses: field.crosses)
             chained.flattensChain = field.type is OptionalTypeSymbol
             chained.isOfObject = isObject(receiverType)
             return chained
@@ -417,8 +429,9 @@ extension Binder {
         return "; '\(shown)' has it, and '\(array.toDisplayString())' is an inline array, which grows only within its capacity"
     }
 
-    /// '[String: Int].make()', '(Int, String).make()' and 'Int[].make()':
-    /// a type the parser read as a value, as it is written as one would
+    /// '[String: Int].make()', '(Int, String).make()', 'Int[].make()' and
+    /// 'Int[4].make()', and 'Int[4](repeating: 0)' and 'Int[]()' called: a
+    /// type the parser read as a value, as it is written as one would
     /// be, where every part of it names a type (SYNTAX.md "Metatypes").
     /// None where it is not one, to be bound as the value it is.
     fn typeWrittenAsValue(_ expression: ExpressionSyntax) -> BoundExpression? {
@@ -434,29 +447,18 @@ extension Binder {
         return result
     }
 
-    /// 'Int[196]' and 'T[N]' called, 'Int[196](repeating: 0)': an inline
-    /// array's type, where what is before the brackets names a type with no
+    /// The inline array type 'T[k]' written as a value names, 'Int[4][2]'
+    /// among them, where what is before the brackets names a type with no
     /// static subscript and the one index is a size a type is written with
     /// (docs/03 §3.4: a literal, a constant or a value parameter). None
-    /// otherwise, to be bound as the value it is: 'handlers[2](event)'.
-    fn inlineArrayWrittenAsValue(_ expression: ExpressionSyntax) -> BoundExpression? {
-        guard let type = inlineArrayNamedBy(expression) else {
-            return none
-        }
-
-        let result: BoundExpression = type.isError ? BoundError(expression.node) : BoundTypeExpression(expression.node, sub(type))
-        record(expression.node, result)
-        return result
-    }
-
-    /// The inline array type 'T[k]' written as a value names, 'Int[4][2]'
-    /// among them; none where it names none, and an error where its size is
+    /// otherwise, to be bound as the value it is: 'handlers[2](event)'. An
+    /// error where its size is
     /// a number but none above zero, which is reported as the type's is.
     fn inlineArrayNamedBy(_ expression: ExpressionSyntax) -> TypeSymbol? {
         guard let element = ElementAccessExpressionSyntax.cast(expression.node), element.questionToken == none,
             element.argumentList.openToken.kind == SableKind.OpenBracketToken.raw, element.argumentList.arguments.count == 1,
             element.argumentList.arguments[0].nameToken == none,
-            let elementType = inlineArrayNamedBy(element.expression) ?? typeNamedBy(element.expression), !elementType.isError else {
+            Binder.writesNames(element.expression), let elementType = typeNamedBy(element.expression), !elementType.isError else {
             return none
         }
 
@@ -487,6 +489,17 @@ extension Binder {
         }
 
         return ArrayTypeSymbol(elementType, .Fixed, capacity: count)
+    }
+
+    /// Whether an expression is no member of anything but names, as a type's
+    /// is: 'M.Point', not 'f().points', which is not bound to find out.
+    static fn writesNames(_ expression: ExpressionSyntax) -> Bool {
+        guard let access = MemberAccessExpressionSyntax.cast(expression.node) else {
+            return InvocationExpressionSyntax.cast(expression.node) == none
+        }
+
+        return IdentifierNameSyntax.cast(access.expression.node) != none || GenericNameSyntax.cast(access.expression.node) != none
+            || (MemberAccessExpressionSyntax.cast(access.expression.node) != none && writesNames(access.expression))
     }
 
     /// The type a part of a type written as a value names, none where it
@@ -520,7 +533,11 @@ extension Binder {
 
         // 'Int[]': no value is indexed by nothing.
         if let element = ElementAccessExpressionSyntax.cast(node) {
-            guard element.questionToken == none, element.argumentList.openToken.kind == SableKind.OpenBracketToken.raw, element.argumentList.arguments.isEmpty,
+            if !element.argumentList.arguments.isEmpty {
+                return inlineArrayNamedBy(expression)
+            }
+
+            guard element.questionToken == none, element.argumentList.openToken.kind == SableKind.OpenBracketToken.raw,
                 let elementType = typeNamedBy(element.expression) else {
                 return none
             }

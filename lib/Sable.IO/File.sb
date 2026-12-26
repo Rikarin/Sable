@@ -85,23 +85,31 @@ public struct File {
         return BufferedReader(try File.open(path)).lines()
     }
 
-    /// The bytes written as the whole file, made if it is not there.
+    /// The bytes written as the whole file, made if it is not there: emptied
+    /// first, as `write` says, where `replaceBytes` puts them in its place
+    /// at once.
     public static fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
         let file = try File.open(path, options: .writing)
         try file.write(bytes)
         file.close()
     }
 
-    /// The bytes put in the whole file's place in one step, and made to reach
-    /// the disk: who reads meanwhile reads the old file or the new one, and
-    /// so does who reads after a power failure; once this returns, the new.
-    /// They are written beside it, under a name that starts with
-    /// ".sable-write-", synced, renamed there, and then the directory is
-    /// synced, where the system and the file system can. The new file has
-    /// the permissions, less the process's umask, whatever the old one's
-    /// were; a link at the path is replaced, and not what it leads to. Where
-    /// this throws before the rename, the old file is as it was; after it, the
-    /// new one is there and may not outlast a power failure.
+    /// The bytes put in the whole file's place in one step: who reads
+    /// meanwhile, or after the program ended in between, reads the old file or
+    /// the new one, and never half of one. They are written beside it, under
+    /// a name that starts with ".sable-write-", and renamed there. Unless
+    /// 'sync' is false, they are made to reach the disk before that, and the
+    /// directory after it, where the system and the file system can: so it is
+    /// after a power failure too, and once this returns, the new one is what
+    /// is read. What can be made again, a cache's file, needs no 'sync', which
+    /// is what takes the time.
+    ///
+    /// The new file has the permissions, less the process's umask; if none
+    /// are given, those of the file that is there, or `0o644`. Its owner is the
+    /// one who writes. A link at the path is replaced, and not what it leads
+    /// to. Where this throws before the rename, the old file is as it was and
+    /// nothing is left beside it; after it, the new one is there and may not
+    /// outlast a power failure.
     ///
     /// ```sable
     /// let temp = try! Temp.directory()
@@ -110,21 +118,49 @@ public struct File {
     /// try! File.replaceBytes(path, "new".utf8Bytes())
     /// assert(try! File.read(path) == "new")
     /// ```
-    public static fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions = FilePermissions(mode: 0o644)) throws(IoError) {
-        let target = path.filePath
+    public static fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions? = none, sync: Bool = true) throws(IoError) {
+        try File.replaceWith(path.filePath, permissions, sync) { (file) throws(IoError) in try file.write(bytes) }
+    }
+
+    /// The text put in the whole file's place in one step, as `replaceBytes`
+    /// puts bytes there: how a file that must not be lost, a program's
+    /// settings say, is written.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let path = temp.path.appending("settings.toml")
+    /// try! File.replaceContents(path, "volume = 3")
+    /// try! File.replaceContents(path, "volume = 4")
+    /// assert(try! File.read(path) == "volume = 4")
+    /// assert(try! Directory.list(temp.path) == ["settings.toml"])
+    /// ```
+    public static fn replaceContents(_ path: some PathLike, _ text: String, permissions: FilePermissions? = none, sync: Bool = true) throws(IoError) {
+        try File.replaceWith(path.filePath, permissions, sync) { (file) throws(IoError) in try File.write(text, to: file) }
+    }
+
+    static fn replaceWith(_ target: FilePath, _ permissions: FilePermissions?, _ sync: Bool, _ write: (FileHandle) throws(IoError) -> Void) throws(IoError) {
         let directory = try target.absolute().parent ?? target
+        // Those that say who may do what: a file others wrote is not run as
+        // its owner because the one before it was.
+        let kept = permissions != none ? none : (try? File.metadata(target)).map { $0.permissions.mode & 0o777 }
         let beside = try Temp.path(".sable-write-", "", directory)
         var options = OpenOptions.writing
         options.createNew = true
-        options.permissions = permissions.mode
+        options.permissions = permissions?.mode ?? (kept == none ? 0o644 : 0o600)
         let file = try File.open(beside, options: options)
         do {
             defer {
                 file.close()
             }
 
-            try file.write(bytes)
-            try file.sync()
+            try write(file)
+            if let kept = kept {
+                try File.keep(kept, on: file, at: beside)
+            }
+
+            if sync {
+                try file.sync()
+            }
         } catch {
             _ = Runtime.removePath(beside.systemString, false)
             throw error
@@ -137,7 +173,24 @@ public struct File {
             throw error
         }
 
-        try File.syncDirectory(directory)
+        if sync {
+            try File.syncDirectory(directory)
+        }
+    }
+
+    // The mode of the file that was there given to the new one: whole, as the
+    // umask was applied to it once. A file system that has none of its own
+    // gives each file the same, and is asked for nothing.
+    static fn keep(_ mode: Int, on file: FileHandle, at path: FilePath) throws(IoError) {
+        if ((try file.metadata()).permissions.mode & 0o777) == mode {
+            return
+        }
+
+        do {
+            try File.setPermissions(path, FilePermissions(mode: mode))
+        } catch .Unsupported(_) {
+            // As WASI, where there are none.
+        }
     }
 
     // The directory's names made to reach the disk. A system or a file system
@@ -170,12 +223,21 @@ public struct File {
         file.close()
     }
 
-    /// Replaces the file's contents, making it if it is not there.
+    /// Replaces the file's contents, making it if it is not there. The file is
+    /// emptied and then filled: who reads meanwhile may read half of it, and
+    /// half is what is left where the disk is full or the program ends in
+    /// between. `replaceContents`, and `replaceBytes` for bytes, put the new
+    /// in the old one's place whole or not at all.
     public static fn write(_ path: some PathLike, _ text: String) throws(IoError) {
-        // A piece at a time: no copy of the whole is made.
+        let file = try File.open(path, options: .writing)
+        try File.write(text, to: file)
+        file.close()
+    }
+
+    // The text's bytes, a piece at a time: no copy of the whole is made.
+    static fn write(_ text: String, to file: FileHandle) throws(IoError) {
         let piece = 65536
         let count = text.utf8.count
-        let file = try File.open(path, options: .writing)
         var bytes: U8[] = []
         bytes.reserveCapacity(count < piece ? count : piece)
         var start = 0
@@ -186,8 +248,6 @@ public struct File {
             try file.write(bytes)
             start = end
         }
-
-        file.close()
     }
 
     /// Adds to the end of the file, making it if it is not there.
@@ -342,7 +402,7 @@ public struct File {
         let beside = try Temp.path(".sable-move-", "", try to.absolute().parent)
         match metadata.kind {
             case .File         => try File.copy(from: from, to: beside, overwrite: false)
-            case .SymbolicLink => try File.createSymlink(at: beside, to: try File.readLink(from))
+            case .SymbolicLink => try File.copyLink(from, beside)
             case _             => throw .CrossesFileSystems(path: Path.text(from))
         }
 
@@ -466,6 +526,15 @@ public struct File {
         let directory = Directory.exists(from.isEmpty ? to : from.appending(to))
         if !Runtime.linkPath(try to.given(), try link.named(), directory ? 2 : 1) {
             throw .lastFileError(Path.text(link))
+        }
+    }
+
+    // The link itself made again at the path, whatever it leads to: a
+    // junction as one, and on Windows a link to a directory as one, though
+    // there is nothing there yet.
+    static fn copyLink(_ from: FilePath, _ to: FilePath) throws(IoError) {
+        if !Runtime.linkPath(try from.named(), try to.named(), 3) {
+            throw .lastFileError(Path.text(to))
         }
     }
 

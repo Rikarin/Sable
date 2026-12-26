@@ -308,7 +308,6 @@ extension FunctionLowering {
     /// Whether two payload-free enum values are the same case (or, with
     /// 'equal' false, different ones).
     fn sameCase(_ left: SilValue, _ right: SilValue, _ equal: Bool) -> SilValue {
-        let enumType = left.type as! EnumType
         if let known = right as? EnumInst {
             return isCase(left, known.caseIndex, equal)
         }
@@ -317,8 +316,9 @@ extension FunctionLowering {
             return isCase(right, known.caseIndex, equal)
         }
 
-        let first = caseNumber(left, enumType)
-        let second = caseNumber(right, enumType)
+        // Which case each is, compared: no block for any case.
+        let first = emit(BuiltinInst("enum_case", .int, [left]))
+        let second = emit(BuiltinInst("enum_case", .int, [right]))
         return emit(BuiltinInst(equal ? "cmp_eq_Int" : "cmp_ne_Int", .bool, [first, second]))
     }
 
@@ -410,26 +410,6 @@ extension FunctionLowering {
         jump(UnreachableInst())
         current = joined
         return made
-    }
-
-    /// Which case a payload-free enum value is, as an Int: one block per
-    /// case, joined.
-    fn caseNumber(_ value: SilValue, _ type: EnumType) -> SilValue {
-        let joined = function.addBlock()
-        let number = joined.addArgument(.int)
-        var targets: (caseIndex: Int, target: SilBlock)[] = []
-        for i in 0..<type.cases.count {
-            targets.append((caseIndex: i, target: function.addBlock()))
-        }
-
-        jump(SwitchEnumInst(value, targets, none))
-        for target in targets {
-            current = target.target
-            branch(joined, [emit(IntegerLiteralInst(.int, target.caseIndex))])
-        }
-
-        current = joined
-        return number
     }
 
     static fn isNone(_ expression: BoundExpression) -> Bool {
@@ -700,6 +680,8 @@ extension FunctionLowering {
     fn matchValue(_ matched: BoundMatch, discarded: Bool = false) -> SilValue? {
         // An array of @noncopy values asked only by array patterns: tested
         // where it is, each element a name binds read there (#1113).
+        // What it is lent is on the temporaries from here on, ended by each arm.
+        let loans = temporaries.count
         var lent: (place: SilValue, kept: AllocStackInst?, ends: Bool)? = none
         if asksElementsInPlace(matched) {
             if let place = moveOnlyPlace(matched.subject) as SilValue? ?? lentPlace(matched.subject) {
@@ -711,7 +693,7 @@ extension FunctionLowering {
                     let kept = keptForLoop(unhold(given))
                     lent = (place: kept, kept: kept, ends: false)
                 } else {
-                    lent = (place: given, kept: none, ends: !isParameter(given))
+                    lent = (place: given, kept: none, ends: !isParameter(given) && temporaries.count == loans)
                 }
             } else {
                 return none
@@ -720,6 +702,8 @@ extension FunctionLowering {
 
         if lent == none, let given = lentUnion(matched.subject) {
             lent = (place: given, kept: none, ends: false)
+        } else if let array = lent, array.kept == none, array.place.type is AddressType {
+            lent = (place: hold(emit(LoadBorrowInst(array.place))), kept: none, ends: false)
         }
 
         var subject: SilValue = UnitValue.instance
@@ -781,9 +765,18 @@ extension FunctionLowering {
             scopes.append([])
             let moved = (matched.subject as? BoundUnaryOperator)?.operatorKind == .Move
             var returned: LocalSymbol? = none
+            var loan: SilValue[] = []
             locateArm(arm)
             if let array = lent {
                 enterLendingArm(arm, array.place, body, nextArm, decision, index)
+                loan = temporaries.dropFirst(loans).toArray()
+
+                // An arm that names nothing of it is lent nothing, so what it
+                // does may change it.
+                if !arm.patterns.contains(where: { bindsMoveOnly($0) }) {
+                    endLoans(loans)
+                    forgetLoans(loans)
+                }
             } else {
                 returned = enterArm(arm, moved: moved, subject, body, nextArm, decision, index)
             }
@@ -794,6 +787,7 @@ extension FunctionLowering {
                     if producesValue {
                         jump(UnreachableInst())
                     } else {
+                        endLoans(loans)
                         runDefers(scopes.count - 1)
                         branch(after)
                     }
@@ -802,10 +796,12 @@ extension FunctionLowering {
                 if let armValue = armResult(value, scopes.count - 1, kept: producesValue), current != none {
                     if !producesValue {
                         destroy(armValue)
+                        endLoans(loans)
                         runDefers(scopes.count - 1)
                         branch(after)
                     } else if let lowered = resultType, !(armValue is UnitValue), armValue.type == lowered {
                         let given = owned(armValue)
+                        endLoans(loans)
                         runDefers(scopes.count - 1)
                         branch(after, [given])
                     } else {
@@ -818,12 +814,21 @@ extension FunctionLowering {
             // a later part of its pattern) ends what it bound on the way to
             // the next.
             let bound = scopes.removeLast()
+            if lent != none {
+                forgetLoans(loans)
+                temporaries.append(contentsOf: loan)
+            }
+
             current = nextArm
             locateArm(arm)
             subject = passOver(arm, returned, bound) ?? subject
         }
 
         jump(UnreachableInst())
+        if lent != none {
+            forgetLoans(loans)
+        }
+
         current = after
         locate(matched.syntax)
         if let array = lent {
@@ -1257,8 +1262,8 @@ extension FunctionLowering {
             result = after.addArgument(resultType)
         }
 
-        fn arm(_ body: BoundStatement, _ depth: Int) {
-            valueArm(body, after, resultType, producesValue, depth)
+        fn arm(_ body: BoundStatement, _ depth: Int, _ loans: Int) {
+            valueArm(body, after, resultType, producesValue, depth, loans: loans)
         }
 
         fn branches(_ branch: BoundIf) {
@@ -1273,10 +1278,11 @@ extension FunctionLowering {
             // an 'if' statement's does (#841).
             scopes.append([])
             let depth = scopes.count - 1
-            condition(branch.condition, mark(consequence, decision, 0), mark(alternative, decision, 1))
+            let loans = binding(branch.condition, mark(consequence, decision, 0), mark(alternative, decision, 1))
 
             current = consequence
-            arm(branch.consequence, depth)
+            arm(branch.consequence, depth, loans)
+            forgetLoans(loans)
 
             // What a condition bound before a later part of it failed
             // ('if let a = x, let b = y'); a lone 'if let' binds nothing
@@ -1297,7 +1303,7 @@ extension FunctionLowering {
             if let elseIf = branch.alternative as? BoundIf {
                 branches(elseIf)
             } else if let otherwise = branch.alternative {
-                arm(otherwise, scopes.count)
+                arm(otherwise, scopes.count, temporaries.count)
             }
         }
 
@@ -1337,13 +1343,14 @@ extension FunctionLowering {
     /// its statements, then its last line, the value, branched to 'after'.
     /// The scopes from 'depth' on (its own, and what the branch's condition
     /// bound) end as it is left.
-    fn valueArm(_ body: BoundStatement, _ after: SilBlock, _ resultType: SilType, _ producesValue: Bool, _ depth: Int = -1) {
+    fn valueArm(_ body: BoundStatement, _ after: SilBlock, _ resultType: SilType, _ producesValue: Bool, _ depth: Int = -1, loans: Int? = none) {
         guard current != none, let block = body as? BoundBlock else {
             return
         }
 
         scopes.append([])
         let ends = depth < 0 ? scopes.count - 1 : depth
+        let before = temporaries.count
         for statement in block.statements {
             if current == none {
                 break
@@ -1360,10 +1367,12 @@ extension FunctionLowering {
 
             if producesValue && !(value is UnitValue) && value.type == resultType {
                 let given = owned(value)
+                endLoans(loans ?? before)
                 runDefers(ends)
                 branch(after, [given])
             } else {
                 destroy(value)
+                endLoans(loans ?? before)
                 runDefers(ends)
                 if producesValue {
                     jump(UnreachableInst())
@@ -1380,6 +1389,7 @@ extension FunctionLowering {
             jump(UnreachableInst())
         }
 
+        forgetLoans(before)
         scopes.removeLast()
     }
 
@@ -1477,6 +1487,7 @@ extension FunctionLowering {
 
             // A 'catch { ... }' block's statements run before its value, in a
             // scope of their own that the value can see.
+            let lentFrom = temporaries.count
             if let body = tryExpression.fallbackBody {
                 scopes.append([])
                 for statement in body.statements {
@@ -1486,6 +1497,8 @@ extension FunctionLowering {
 
             let alternative = current == none ? none : (result == none ? discarded(fallback) : expression(fallback))
             if tryExpression.fallbackBody != none {
+                endLoans(lentFrom)
+                forgetLoans(lentFrom)
                 if current != none {
                     runDefers(scopes.count - 1)
                 }

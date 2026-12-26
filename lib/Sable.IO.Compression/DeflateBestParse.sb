@@ -3,7 +3,12 @@ module Sable.IO.Compression
 /// The parse of a block of least bits, for what its symbols are thought to
 /// take: every match of every place kept, the least way from each place to the
 /// end found from the end back, the symbols of it counted, and the same again
-/// by what they take then.
+/// by what they take then. Such passes come to rest near where they began, so
+/// they are begun twice, and the least block of them all is taken: once by
+/// what the block before took, and once with each literal at its share of the
+/// block's own bytes. Where few letters are used a literal takes 2 to 4 bits,
+/// and a parse that thought it 8 was nearly all short matches, whose codes made
+/// it think so again (#3719).
 final class DeflateBestParse {
     /// Where each place's matches end, of a U32 each, and the matches.
     let places: Block
@@ -17,8 +22,12 @@ final class DeflateBestParse {
 
     /// What each literal, each length from 3 on, and each distance's symbol
     /// costs, in sixteenths of a bit.
+    /// After them, those the least block so far was found by, and those of the
+    /// pass being made.
     let prices: Block
     var isPriced: Bool
+
+    static var pricesSize: Int => 4 * (256 + 259 + 32)
 
     /// Of blocks of so many bytes, at most 64 KiB.
     init(count: Int) {
@@ -27,7 +36,7 @@ final class DeflateBestParse {
         places = Block(count: 4 * (most + 2))
         matches = Block(count: 4 * (room + 1024))
         costs = Block(count: 8 * (most + 2))
-        prices = Block(count: 4 * (256 + 259 + 32), zeroed: true)
+        prices = Block(count: 3 * DeflateBestParse.pricesSize, zeroed: true)
         place = 0
         found = 0
         isPriced = false
@@ -64,15 +73,52 @@ final class DeflateBestParse {
             isPriced = true
         }
 
-        var pass = 0
+        let now = prices.address
+        let kept = now &+ DeflateBestParse.pricesSize
+        let before = kept &+ DeflateBestParse.pricesSize
+        var least = Int.max
         var made = 0
-        while pass < 3 {
-            self.findLeast(source, count)
+        var isLeast = false
+        var start = 0
+        while start < 2 {
+            if start == 1 {
+                self.priceLiterals(source, count, blocks: blocks)
+            }
+
+            var pass = 0
+            // More of the second start where it is the better: it began further
+            // from where it goes.
+            while pass < (start == 1 && isLeast ? 6 : 3) {
+                copyBytes(from: now, to: before, DeflateBestParse.pricesSize)
+                self.findLeast(count, source)
+                blocks.resetCounts()
+                made = self.take(count, blocks: blocks, tokens: tokens)
+                let cost = blocks.plan(count: count).cost
+                isLeast = cost < least
+                if isLeast {
+                    least = cost
+                    copyBytes(from: before, to: kept, DeflateBestParse.pricesSize)
+                }
+
+                self.price(blocks)
+                pass = pass &+ 1
+                // The second start is given up where its codes come to more by
+                // now: a pass gains less than that after the second.
+                if start == 1 && cost &- cost / 128 > least {
+                    break
+                }
+            }
+
+            start = start &+ 1
+        }
+
+        if !isLeast {
+            copyBytes(from: kept, to: now, DeflateBestParse.pricesSize)
+            self.findLeast(count, source)
             blocks.resetCounts()
-            made = self.take(count, source, blocks: blocks, tokens: tokens)
+            made = self.take(count, blocks: blocks, tokens: tokens)
             blocks.makeLengths()
             self.price(blocks)
-            pass = pass &+ 1
         }
 
         return made
@@ -104,6 +150,29 @@ final class DeflateBestParse {
         }
     }
 
+    /// Each literal's price its share of the block's bytes; a length and a
+    /// distance cost what they first do.
+    unsafe fn priceLiterals(_ source: Int, _ count: Int, blocks: DeflateBlocks) {
+        self.priceFirst()
+        blocks.resetCounts()
+        let counts = blocks.lengthCounts
+        var i = 0
+        while i < count {
+            let at = counts &+ 4 &* load8(source &+ i)
+            store32(load32(at) &+ 1, at)
+            i = i &+ 1
+        }
+
+        i = 0
+        while i < 256 {
+            let found = load32(counts &+ 4 &* i) unchecked as Int
+            // At least a bit, as a code is.
+            let price = found == 0 ? 13 &* 16 : (sixteenthsOfLog2(count) &- sixteenthsOfLog2(found)).max(other: 16)
+            store32(price unchecked as U32, literalPrices &+ 4 &* i)
+            i = i &+ 1
+        }
+    }
+
     /// What the code lengths make each symbol cost; one not used may be, for
     /// about the longest there is.
     unsafe fn price(_ blocks: DeflateBlocks) {
@@ -131,7 +200,7 @@ final class DeflateBestParse {
     }
 
     /// The least cost from each place to the end, and its first token.
-    unsafe fn findLeast(_ source: Int, _ count: Int) {
+    unsafe fn findLeast(_ count: Int, _ source: Int) {
         let costs = self.costs.address
         let literals = literalPrices
         let lengths = lengthPrices
@@ -179,7 +248,7 @@ final class DeflateBestParse {
     }
 
     /// The tokens along the least way, counted.
-    unsafe fn take(_ count: Int, _ source: Int, blocks: DeflateBlocks, tokens: Int) -> Int {
+    unsafe fn take(_ count: Int, blocks: DeflateBlocks, tokens: Int) -> Int {
         let costs = self.costs.address
         let counts = blocks.lengthCounts
         let distanceCounts = blocks.distanceCounts
@@ -207,4 +276,11 @@ final class DeflateBestParse {
 
         return (token &- tokens) >> 2
     }
+}
+
+/// The logarithm to the base 2 of a number, 1 at least, in sixteenths, a
+/// little below: as a line between the powers.
+fn sixteenthsOfLog2(_ n: Int) -> Int {
+    let whole = 63 - n.leadingZeroCount
+    return 16 * whole + ((n - (1 << whole)) << 4 >> whole)
 }

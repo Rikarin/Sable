@@ -117,19 +117,40 @@ static PlatformPipe fifo_open(const char *path, bool writes) {
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
-// The user's own temporary directory (%LOCALAPPDATA%\Temp), for locks.
+typedef BOOL(WINAPI *UserProfileDirectoryCall)(HANDLE, LPWSTR, LPDWORD);
+
+// A directory of this program's in the user's own (AppData\Local\Sable of the
+// profile), for locks. The profile is the one the system has for the user:
+// %TMP% is each process's own, and SHGetKnownFolderPath too goes by
+// %USERPROFILE%.
 static char *local_directory(bool any) {
     (void)any;
-    wchar_t path[MAX_PATH + 1];
-    DWORD length = GetTempPathW(MAX_PATH + 1, path);
-    if (length == 0 || length > MAX_PATH) {
+    // Loaded when it is needed, as known_folder's are, and kept.
+    HMODULE library = LoadLibraryExW(L"userenv.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    UserProfileDirectoryCall ask = library == NULL ? NULL : (UserProfileDirectoryCall)(void *)GetProcAddress(library, "GetUserProfileDirectoryW");
+    HANDLE token;
+    if (ask == NULL || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         ipc_fail();
         return NULL;
     }
 
-    // Without the separator it ends with.
-    if (length > 1 && (path[length - 1] == L'\\' || path[length - 1] == L'/')) {
-        path[length - 1] = L'\0';
+    static const wchar_t *const parts[] = { L"\\AppData", L"\\Local", L"\\Sable" };
+    wchar_t path[MAX_PATH + 32];
+    DWORD length = MAX_PATH;
+    BOOL found = ask(token, path, &length);
+    DWORD code = GetLastError();
+    CloseHandle(token);
+    if (!found) {
+        ipc_fail_with(code);
+        return NULL;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        wcscat(path, parts[i]);
+        if (!CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            ipc_fail();
+            return NULL;
+        }
     }
 
     return from_wide(path);
@@ -218,10 +239,10 @@ static PSID signed_in_users(void) {
 
 // Who may open the pipe: this user alone (a DACL of one ACE, its SID's), or
 // this user and a group's members, or any user who signed in (another ACE,
-// of LOCAL_CLIENT_ACCESS). The system's default, which lets every user read
+// of 'access'). The system's default, which lets every user read
 // and none write, is none of these. The descriptor and its ACL are one block,
 // which the caller frees; NULL failing.
-static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
+static PSECURITY_DESCRIPTOR local_security(int flags, const char *group, DWORD access) {
     PSID sid = current_user();
     if (sid == NULL) {
         ipc_fail();
@@ -249,7 +270,7 @@ static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
     PACL acl = (PACL)(block + at);
     bool made = InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) && InitializeAcl(acl, acl_size, ACL_REVISION)
                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sid)
-                && (members == NULL || AddAccessAllowedAce(acl, ACL_REVISION, LOCAL_CLIENT_ACCESS, members))
+                && (members == NULL || AddAccessAllowedAce(acl, ACL_REVISION, access, members))
                 && SetSecurityDescriptorDacl(descriptor, TRUE, acl, FALSE);
     if (!made) {
         ipc_fail();
@@ -275,7 +296,7 @@ static bool local_share(const char *path, const char *group) {
 
 static PlatformPipe local_listen(const char *name, int flags, const char *group, bool first) {
     wchar_t *path = ipc_wide_name(L"\\\\.\\pipe\\", name);
-    PSECURITY_DESCRIPTOR descriptor = local_security(flags, group);
+    PSECURITY_DESCRIPTOR descriptor = local_security(flags, group, LOCAL_CLIENT_ACCESS);
     if (descriptor == NULL) {
         free(path);
         return IO_FAILED;
@@ -300,7 +321,61 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
         return IO_FAILED;
     }
 
-    return (PlatformPipe)pipe_make(pipe, true);
+    WinPipe *made = pipe_make(pipe, true);
+    made->messages = (flags & LOCAL_MESSAGES) != 0;
+    return (PlatformPipe)made;
+}
+
+// The presence is an event, set once the server listens no more. Global, as
+// a pipe's name is, where the one of every other kind is this session's; in
+// lower case, as an event's name is told apart by case and a pipe's is not.
+static wchar_t *local_presence_name(const char *name) {
+    wchar_t *whole = ipc_wide_name(L"Global\\sable.local.", name);
+    for (wchar_t *at = whole + wcslen(L"Global\\sable.local."); *at != L'\0'; at++) {
+        if (*at >= L'A' && *at <= L'Z') {
+            *at += L'a' - L'A';
+        }
+    }
+
+    return whole;
+}
+
+static PlatformHandle local_presence(const char *name, int flags, const char *group) {
+    PSECURITY_DESCRIPTOR descriptor = local_security(flags, group, SYNCHRONIZE);
+    if (descriptor == NULL) {
+        return -1;
+    }
+
+    SECURITY_ATTRIBUTES security = { sizeof security, descriptor, FALSE };
+    wchar_t *whole = local_presence_name(name);
+    HANDLE presence = CreateEventW(&security, TRUE, FALSE, whole);
+    free(whole);
+    free(descriptor);
+    if (presence == NULL) {
+        return -1;
+    }
+
+    // One a closed connection of the last server holds still.
+    ResetEvent(presence);
+    return (PlatformHandle)presence;
+}
+
+static void local_absent(PlatformHandle presence) {
+    SetEvent((HANDLE)presence);
+}
+
+// Whether the server of the name has said that it listens no more.
+static bool local_is_absent(const char *name) {
+    wchar_t *whole = local_presence_name(name);
+    HANDLE presence = OpenEventW(SYNCHRONIZE, FALSE, whole);
+    free(whole);
+    if (presence == NULL) {
+        return false;
+    }
+
+    bool absent = WaitForSingleObject(presence, 0) == WAIT_OBJECT_0;
+    CloseHandle(presence);
+    return absent;
 }
 
 static int local_accept(PlatformPipe which) {
@@ -350,7 +425,19 @@ static PlatformPipe local_writer(PlatformPipe which) {
         return ipc_fail();
     }
 
-    return (PlatformPipe)pipe_make(copy, false);
+    WinPipe *writer = pipe_make(copy, false);
+    writer->messages = pipe->messages;
+    return (PlatformPipe)writer;
+}
+
+static int64_t local_message_part(PlatformPipe which, bool *more) {
+    WinPipe *pipe = (WinPipe *)which;
+    AcquireSRWLockExclusive(&pipe->lock);
+    int64_t result = pipe_fill(pipe, true);
+    *more = result == 1 && pipe->more;
+    result = result == 1 ? (int64_t)(pipe->length - pipe->used) : result == 0 ? LOCAL_MESSAGE_END : result;
+    ReleaseSRWLockExclusive(&pipe->lock);
+    return result;
 }
 
 // Whether the pipe's owner is this user: a server another user made under
@@ -377,7 +464,11 @@ static PlatformPipe local_connect(const char *name, int flags) {
     DWORD code = GetLastError();
     free(path);
     if (pipe == INVALID_HANDLE_VALUE) {
-        return code == ERROR_PIPE_BUSY ? IO_WOULD_BLOCK : ipc_fail_with(code);
+        if (code == ERROR_PIPE_BUSY) {
+            return local_is_absent(name) ? ipc_fail_with(ERROR_FILE_NOT_FOUND) : IO_WOULD_BLOCK;
+        }
+
+        return ipc_fail_with(code);
     }
 
     DWORD mode = PIPE_READMODE_MESSAGE;
@@ -388,7 +479,9 @@ static PlatformPipe local_connect(const char *name, int flags) {
         return ipc_fail_with(code);
     }
 
-    return (PlatformPipe)pipe_make(pipe, true);
+    WinPipe *made = pipe_make(pipe, true);
+    made->messages = (flags & LOCAL_MESSAGES) != 0;
+    return (PlatformPipe)made;
 }
 
 static int64_t local_peer_process(PlatformPipe which, bool server) {
@@ -538,6 +631,66 @@ static PlatformHandle lock_try(const char *path) {
 
 // ---- Serial ports ----------------------------------------------------------------
 
+// IOCTL_SERIAL_GET_DTRRTS of ntddser.h, which the lean windows.h leaves
+// out: CTL_CODE(FILE_DEVICE_SERIAL_PORT, 30, METHOD_BUFFERED,
+// FILE_ANY_ACCESS). What it gives: SERIAL_DTR_STATE 1, SERIAL_RTS_STATE 2.
+#define SERIAL_GET_DTRRTS 0x001B0078u
+
+// DTR and RTS as the driver has them (this end's: GetCommModemStatus says
+// the other's lines alone), or -1 where it will not say.
+static int serial_own_lines(HANDLE handle) {
+    OVERLAPPED operation;
+    memset(&operation, 0, sizeof operation);
+    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (operation.hEvent == NULL) {
+        return -1;
+    }
+
+    ULONG state = 0;
+    DWORD got = 0;
+    BOOL done = DeviceIoControl(handle, SERIAL_GET_DTRRTS, NULL, 0, &state, (DWORD)sizeof state, &got, &operation);
+    if (!done && GetLastError() == ERROR_IO_PENDING) {
+        done = GetOverlappedResult(handle, &operation, &got, TRUE);
+    }
+
+    CloseHandle(operation.hEvent);
+    if (!done || got < sizeof state) {
+        return -1;
+    }
+
+    return (state & 1 ? SERIAL_DTR : 0) | (state & 2 ? SERIAL_RTS : 0);
+}
+
+// How the DCB is to hold the two lines this end drives, and which are up
+// after: as the settings begin them, or as they are now ('own': as the
+// driver has them; 'last': as this program last set them, RTS among them
+// while the driver drove it, under RTS/CTS). SetCommState moves both to what
+// the DCB says, which is never what SetDataTerminalReady did, so each is
+// said each time.
+static int serial_hold_lines(DCB *control, const SerialSettings *settings, int own, int last) {
+    int lines = settings->lines;
+    if (lines < 0) {
+        bool driven = control->fRtsControl == RTS_CONTROL_HANDSHAKE || control->fRtsControl == RTS_CONTROL_TOGGLE;
+        lines = driven ? (own & SERIAL_DTR) | (last & SERIAL_RTS) : own;
+    }
+
+    control->fDtrControl = lines & SERIAL_DTR ? DTR_CONTROL_ENABLE : DTR_CONTROL_DISABLE;
+    control->fRtsControl = settings->flow == 1 ? RTS_CONTROL_HANDSHAKE : lines & SERIAL_RTS ? RTS_CONTROL_ENABLE : RTS_CONTROL_DISABLE;
+    return lines & (SERIAL_DTR | SERIAL_RTS);
+}
+
+// For Sable.IO.Ports' tests, where no machine has a port: the DCB's DTR
+// control, and its RTS control times four, after a port with these controls
+// before is configured so.
+int64_t sable_ipc_serial_lines_for_tests(int64_t rts_control, int64_t own, int64_t last, int64_t flow, int64_t lines) {
+    DCB control;
+    memset(&control, 0, sizeof control);
+    control.fRtsControl = (DWORD)rts_control & 3;
+    SerialSettings settings = { 9600, 8, 0, 1, (int)flow, (int)lines };
+    serial_hold_lines(&control, &settings, (int)own, (int)last);
+    return (int64_t)control.fDtrControl | (int64_t)control.fRtsControl << 2;
+}
+
 static bool serial_configure(PlatformPipe port, const SerialSettings *settings) {
     HANDLE handle = ((WinPipe *)port)->handle;
     DCB control;
@@ -563,9 +716,10 @@ static bool serial_configure(PlatformPipe port, const SerialSettings *settings) 
     control.fParity = settings->parity != 0;
     control.fOutxCtsFlow = settings->flow == 1;
     control.fOutxDsrFlow = FALSE;
-    control.fDtrControl = DTR_CONTROL_ENABLE;
     control.fDsrSensitivity = FALSE;
-    control.fRtsControl = settings->flow == 1 ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
+    int last = ((WinPipe *)port)->lines;
+    int own = settings->lines < 0 ? serial_own_lines(handle) : 0;
+    int lines = serial_hold_lines(&control, settings, own < 0 ? last : own, last);
     control.fOutX = control.fInX = settings->flow == 2;
     control.XonChar = 0x11;
     control.XoffChar = 0x13;
@@ -583,9 +737,7 @@ static bool serial_configure(PlatformPipe port, const SerialSettings *settings) 
         return false;
     }
 
-    // Both set by the DCB (RTS by the driver, under RTS/CTS, as it may be
-    // sent to).
-    ((WinPipe *)port)->lines = SERIAL_DTR | SERIAL_RTS;
+    ((WinPipe *)port)->lines = lines;
     return true;
 }
 
@@ -626,36 +778,6 @@ static HANDLE serial_handle(PlatformPipe port) {
     }
 
     return handle;
-}
-
-// IOCTL_SERIAL_GET_DTRRTS of ntddser.h, which the lean windows.h leaves
-// out: CTL_CODE(FILE_DEVICE_SERIAL_PORT, 30, METHOD_BUFFERED,
-// FILE_ANY_ACCESS). What it gives: SERIAL_DTR_STATE 1, SERIAL_RTS_STATE 2.
-#define SERIAL_GET_DTRRTS 0x001B0078u
-
-// DTR and RTS as the driver has them (this end's: GetCommModemStatus says
-// the other's lines alone), or -1 where it will not say.
-static int serial_own_lines(HANDLE handle) {
-    OVERLAPPED operation;
-    memset(&operation, 0, sizeof operation);
-    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (operation.hEvent == NULL) {
-        return -1;
-    }
-
-    ULONG state = 0;
-    DWORD got = 0;
-    BOOL done = DeviceIoControl(handle, SERIAL_GET_DTRRTS, NULL, 0, &state, (DWORD)sizeof state, &got, &operation);
-    if (!done && GetLastError() == ERROR_IO_PENDING) {
-        done = GetOverlappedResult(handle, &operation, &got, TRUE);
-    }
-
-    CloseHandle(operation.hEvent);
-    if (!done || got < sizeof state) {
-        return -1;
-    }
-
-    return (state & 1 ? SERIAL_DTR : 0) | (state & 2 ? SERIAL_RTS : 0);
 }
 
 static int serial_lines(PlatformPipe port) {
@@ -715,6 +837,28 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
         }
 
         ReleaseSRWLockExclusive(&pipe->lock);
+    }
+
+    return true;
+}
+
+static PlatformHandle serial_copy(PlatformPipe port) {
+    HANDLE handle = serial_handle(port), copy = NULL;
+    if (handle == NULL) {
+        return -1;
+    }
+
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return ipc_fail();
+    }
+
+    return (PlatformHandle)copy;
+}
+
+static bool serial_drain(PlatformHandle port) {
+    if (!FlushFileBuffers((HANDLE)port)) {
+        ipc_fail();
+        return false;
     }
 
     return true;
@@ -1205,7 +1349,7 @@ static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
         return -1;
     }
 
-    PSECURITY_DESCRIPTOR descriptor = local_security(LOCAL_CURRENT_USER, NULL);
+    PSECURITY_DESCRIPTOR descriptor = local_security(LOCAL_CURRENT_USER, NULL, LOCAL_CLIENT_ACCESS);
     if (descriptor == NULL) {
         return -1;
     }

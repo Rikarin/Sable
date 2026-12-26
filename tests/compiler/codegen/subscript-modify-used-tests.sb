@@ -1,0 +1,389 @@
+//@ run: run
+//=== a-dictionary-of-self-changes-its-values-where-they-are
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Collections
+struct Bag {
+    var items: Int[] = []
+
+    mutating fn put(_ item: Int) -> Int {
+        items.append(item)
+        return items.count
+    }
+}
+
+struct Pool {
+    var groups: Dictionary<Int, Set<Int>> = [1: Set<Int>()]
+    var bags: Dictionary<String, Bag> = ["a": Bag()]
+    var total: Int = 0
+
+    init() {
+        groups[1]!.insert(100)
+        total = bags["a"]!.put(5)
+    }
+
+    mutating fn add(_ n: Int) {
+        for i in 0..<n {
+            groups[1]!.insert(i)
+        }
+    }
+
+    mutating fn putAll(_ n: Int) -> Int {
+        var last = 0
+        for i in 0..<n {
+            last = bags["a"]!.put(i)
+        }
+
+        return last
+    }
+
+    // A member of 'self' in the argument sees the value where it is, and may change it.
+    fn size() -> Int => bags["a"]!.items.count
+    mutating fn grow() -> Int {
+        _ = bags["a"]!.put(-1)
+        return bags["a"]!.items.count
+    }
+
+    mutating fn putSizes() -> Int[] {
+        _ = bags["a"]!.put(size())
+        _ = bags["a"]!.put(grow())
+        return bags["a"]!.items
+    }
+
+    // So does a closure over 'self', given to the call or not.
+    mutating fn putThrough(_ change: (inout Pool) -> Int) -> Int[] {
+        _ = bags["a"]!.put(change(&self))
+        return bags["a"]!.items
+    }
+}
+
+@main
+fn main() {
+    var pool = Pool()
+    let before = pool
+    pool.add(5)
+    print("\(pool.groups[1]!.count) \(before.groups[1]!.count) \(pool.total)")
+    print("\(pool.putAll(3)) \(before.bags["a"]!.items.count)")
+    print("\(pool.putSizes())")
+    print("\(pool.putThrough({ p in p.grow() }))")
+    print("\(before.bags["a"]!.items)")
+}
+//=== what-a-mutating-call-gives-is-used-after-the-access
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Collections
+final class Node {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("node \(n) goes") }
+}
+
+struct Stack {
+    var nodes: Node[] = []
+    mutating fn push(_ node: Node) -> Node? {
+        let top = nodes.last
+        nodes.append(node)
+        return top
+    }
+
+    mutating fn pop() -> (Node, Int) => (nodes.removeLast(), nodes.count)
+}
+
+final class Owner {
+    var d: Dictionary<String, Int[]> = ["k": [1, 2, 3]]
+}
+
+fn twice(_ x: Int, _ y: Int) -> Int => x * 100 + y
+
+@main
+fn main() {
+    var d: Dictionary<Int, Int[]> = [1: [1, 2, 3, 4, 5, 6, 7, 8]]
+    let shared = d
+    let x = d[1]!.removeLast()
+    var sum = 0
+    sum += d[1]!.removeLast()
+    print("\(x) \(sum) \(twice(d[1]!.removeLast(), d[1]!.removeLast()))")
+    if d[1]!.popLast() == 4 {
+        print("a condition \(d[1]!)")
+    }
+
+    while let y = d[1]?.popLast(), y > 1 {
+        print("popped \(y)")
+    }
+
+    print("\(d[1]!) \(d[2]?.popLast() ?? -1) \(shared[1]!.count)")
+    var seen: Dictionary<String, Set<String>> = ["a": Set<String>()]
+    let first = seen["a"]!.insert("x")
+    let second = seen["a"]!.insert("x")
+    print("\(first) \(second) \(seen["a"]!.count)")
+    let owner: Owner? = Owner()
+    print("\(owner?.d["k"]?.popLast() ?? -1) \(owner!.d["k"]!.removeLast()) \(owner!.d["k"]!)")
+    var stacks: Dictionary<Int, Stack> = [7: Stack()]
+    if stacks[7]!.push(Node(1)) == none {
+        print("the first")
+    }
+
+    print("over \(stacks[7]!.push(Node(2))!.n)")
+    let (node, left) = stacks[7]!.pop()
+    print("\(node.n) \(left)")
+    stacks[7]!.pop().0
+    print("end")
+}
+//=== a-closure-that-reaches-the-dictionary-sees-it-whole
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Holder {
+    var calls: Int[] = []
+    mutating fn put(_ f: () -> Int) -> Int {
+        calls.append(f())
+        return calls.count
+    }
+}
+
+struct Table {
+    var d: Dictionary<Int, Holder> = [1: Holder(), 2: Holder()]
+
+    // A copy of 'self': the closure has the dictionary as it was made with.
+    mutating fn own() -> Int[] {
+        let copy = self
+        let f = { copy.d.count }
+        _ = d[1]!.put(f)
+        return d[1]!.calls
+    }
+}
+
+fn change(_ d: inout Dictionary<Int, Holder>) {
+    // The parameter is captured: the entry is there while 'put' runs.
+    let f = { d.count }
+    _ = d[1]!.put(f)
+    print("\(d[1]!.put(f)) \(d[1]!.calls)")
+}
+
+fn local() {
+    var d: Dictionary<Int, Holder> = [1: Holder(), 2: Holder(), 3: Holder()]
+    fn count() -> Int => d.count
+    let g = { d[2]!.calls.count }
+    print("\(d[1]!.put(count)) \(d[2]!.put(g)) \(d[1]!.calls) \(d[2]!.calls)")
+}
+
+@main
+fn main() {
+    var d: Dictionary<Int, Holder> = [1: Holder(), 2: Holder()]
+    change(&d)
+    local()
+    var table = Table()
+    print("\(table.own())")
+}
+//=== an-object-whose-field-is-the-dictionary-sees-it-whole
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Collections
+struct Counted {
+    var n: Int = 0
+    mutating fn add(_ owner: Owner) -> Int {
+        n += owner.d.count
+        return n
+    }
+}
+
+struct Key: Hashable {
+    let id: Int
+    let owner: Owner
+    operator == (a: Key, b: Key) -> Bool => a.id == b.id
+    fn hash(into hasher: inout Hasher) { hasher.combine(id + 0 * owner.keyed.count) }
+}
+
+final class Owner {
+    var d: Dictionary<Int, Counted> = [1: Counted(), 2: Counted()]
+    var keyed: Dictionary<Int, Set<Key>> = [1: Set<Key>()]
+    var plain: Dictionary<Int, Set<Int>> = [1: Set<Int>()]
+}
+
+@main
+fn main() {
+    let owner = Owner()
+    print("\(owner.d[1]!.add(owner)) \(owner.d[1]!.add(owner))")
+    let first = owner.keyed[1]!.insert(Key(id: 1, owner: owner))
+    let again = owner.keyed[1]!.insert(Key(id: 1, owner: owner))
+    print("\(first) \(again) \(owner.keyed[1]!.count)")
+    print("\(owner.plain[1]!.insert(4)) \(owner.plain[1]!.insert(4)) \(owner.plain[1]!.contains(4))")
+    owner.keyed = [:]
+}
+//=== an-argument-that-throws-leaves-the-value-as-it-was
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Bad: Error { odd(Int) }
+final class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+fn even(_ n: Int) throws(Bad) -> Item {
+    if n % 2 == 1 {
+        throw Bad.odd(n)
+    }
+
+    return Item(n)
+}
+
+struct Kept {
+    var d: Dictionary<Int, Item[]> = [1: []]
+    mutating fn add(_ n: Int) throws(Bad) -> Int {
+        d[1]!.append(try even(n))
+        return d[1]!.count
+    }
+
+    mutating fn swap(_ n: Int) throws -> Item => d[1]!.replace(0, try even(n))
+}
+
+extension Item[] {
+    mutating fn replace(_ at: Int, _ item: Item) -> Item {
+        let old = self[at]
+        self[at] = item
+        return old
+    }
+}
+
+@main
+fn main() {
+    var kept = Kept()
+    for i in 0..<5 {
+        do {
+            print("\(try kept.add(i))")
+        } catch .odd(let n) {
+            print("odd \(n), \(kept.d[1]!.count) kept")
+        }
+    }
+
+    print("\((try? kept.swap(3))?.n ?? -1) \((try? kept.swap(8))?.n ?? -1) \(kept.d[1]!.map({ $0.n }))")
+    var d: Dictionary<Int, Item[]> = [1: []]
+    d[1]!.append(try! even(6))
+    print("\((try? d[2]?.append(even(5))) == none) \(d[1]!.count)")
+}
+//=== a-value-that-cannot-be-copied-comes-out-of-a-dictionarys-value
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+@noncopy
+struct Token {
+    let n: Int
+    deinit { print("token \(n)") }
+}
+
+struct Mint {
+    var next: Int = 1
+    mutating fn make() -> Token {
+        next += 1
+        return Token(n: next)
+    }
+}
+
+struct Shop {
+    var mints: Dictionary<String, Mint> = ["a": Mint()]
+    mutating fn buy() -> Int {
+        let token = mints["a"]!.make()
+        return token.n
+    }
+}
+
+@main
+fn main() {
+    var shop = Shop()
+    print("\(shop.buy()) \(shop.buy()) \(shop.mints["a"]!.next)")
+}
+//=== a-generator-and-an-async-member-use-what-a-call-gives
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Queue {
+    var d: Dictionary<Int, Int[]> = [1: [1, 2, 3]]
+    mutating async fn drain() -> Int {
+        var sum = 0
+        while let x = d[1]?.popLast() {
+            sum += x
+            await Task.yield()
+        }
+
+        d[1]!.append(sum)
+        return d[1]!.removeLast()
+    }
+}
+
+fn numbers() -> some Sequence<Int> {
+    var d: Dictionary<Int, Int[]> = [1: [1, 2, 3]]
+    while let x = d[1]!.popLast() {
+        yield x
+        if x == 2 {
+            d[1]!.append(9)
+        }
+    }
+}
+
+@main
+async fn main() {
+    var queue = Queue()
+    print("\(await queue.drain())")
+    for n in numbers() {
+        print("\(n)")
+    }
+}
+//=== a-loop-over-a-dictionary-of-self-allocates-no-copy
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+import Sable.Collections
+struct Pool {
+    var groups: Dictionary<Int, Set<Int>> = [1: Set<Int>()]
+    mutating fn add(_ n: Int) {
+        for i in 0..<n {
+            groups[1]!.insert(i)
+        }
+    }
+}
+
+final class Owner {
+    var groups: Dictionary<Int, Set<Int>> = [1: Set<Int>()]
+}
+
+@main
+fn main() {
+    var pool = Pool()
+    pool.add(1000)
+    let owner = Owner()
+    for i in 0..<1000 {
+        owner.groups[1]!.insert(i)
+    }
+
+    print("\(pool.groups[1]!.count) \(owner.groups[1]!.count)")
+}
+//=== a-loop-that-uses-what-a-call-gives-allocates-no-copy
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn parsed(_ i: Int) throws -> Int => i
+
+@main
+fn main() {
+    let n = 1000
+    var d: Dictionary<Int, Int[]> = [1: Int[](repeating: 1, count: n)]
+    var sum = 0
+    for _ in 0..<n {
+        sum += d[1]!.removeLast()
+    }
+
+    for i in 0..<n {
+        d[1]!.append(try! parsed(i))
+    }
+
+    for _ in 0..<n {
+        if let x = d[1]?.popLast() {
+            sum += x
+        }
+    }
+
+    print("\(sum) \(d[1]!.count)")
+}

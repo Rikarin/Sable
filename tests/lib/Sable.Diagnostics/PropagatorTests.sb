@@ -17,7 +17,7 @@ fn headers(_ pairs: [String: String]) -> (String) -> String? {
 
 @test(arguments: [
     ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1", true), ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-d", true),
-    ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-0", false), ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1", true),
+    ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-0", false), ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1", false),
     ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1-05e3ac9a4f6e3b90", true),
 ])
 fn aB3HeaderIsRead(_ value: String, _ sampled: Bool) {
@@ -26,7 +26,7 @@ fn aB3HeaderIsRead(_ value: String, _ sampled: Bool) {
     expect(context.isSampled == sampled && context.isRemote)
 }
 
-@test(arguments: ["0", "nothex-e457b5a2e4d86bd1-1", "80f198ee56343ba864fe8b2a57d3eff7-nothex-1", "00000000000000000000000000000000-e457b5a2e4d86bd1-1"])
+@test(arguments: ["x", "", "nothex-e457b5a2e4d86bd1-1", "80f198ee56343ba864fe8b2a57d3eff7-nothex-1", "00000000000000000000000000000000-e457b5a2e4d86bd1-1"])
 fn aB3HeaderThatIsNotOneIsNone(_ value: String) {
     expect(B3Propagator().extract(headers(["b3": value])) == none)
 }
@@ -38,7 +38,7 @@ fn b3HeadersAreReadOneByOne() {
     let debug = B3Propagator().extract(headers(["x-b3-traceid": traceHex, "x-b3-spanid": spanHex, "x-b3-sampled": "0", "x-b3-flags": "1"]))!
     expect(debug.isSampled)
     let unsaid = B3Propagator().extract(headers(["x-b3-traceid": traceHex, "x-b3-spanid": spanHex]))!
-    expect(unsaid.isSampled)
+    expect(!unsaid.isSampled && !unsaid.isDecided && debug.isDecided)
     expect(B3Propagator().extract(headers(["x-b3-traceid": traceHex])) == none)
     expect(B3Propagator().extract(headers([:])) == none)
 }
@@ -215,4 +215,63 @@ fn otTraceSendsTheTracesLowHalf() {
     var nothing: [String: String] = [:]
     propagator.inject(Span.invalid.context) { name, value in nothing[name] = value }
     expect(nothing.isEmpty)
+}
+
+// What the default sampler, whose root is this one, does with a request of
+// the headers.
+fn sampledOf(_ headers: [String: String], root: any Sampler) -> Bool {
+    let listening = Tracing.addListener(BatchSpanProcessor(InMemorySpanExporter(), sampler: ParentBasedSampler(root: root)))
+    defer {
+        listening.cancel()
+    }
+
+    let parent = B3Propagator().extract { name in headers[name] }
+    let span = Tracer("b3 states").startSpan("request", kind: .Server, parent: parent.map { SpanParent.Of($0) } ?? .Root)
+    if let known = parent, known.isValid {
+        expect(span.context.traceId == known.traceId)
+    }
+
+    return span.context.isSampled
+}
+
+// B3's four states, in one header and in several (#3399).
+@test(arguments: [
+    // Refused, or taken, with no ids: whatever the root says.
+    (["b3": "0"], false, false), (["x-b3-sampled": "0"], false, false), (["b3": "1"], true, true), (["b3": "d"], true, true),
+    (["x-b3-sampled": "1"], true, true), (["x-b3-flags": "1"], true, true),
+    // The one header is read, and not the several beside it.
+    (["b3": "0", "x-b3-traceid": traceHex, "x-b3-spanid": spanHex, "x-b3-sampled": "1"], false, false),
+    // Ids and no decision: the root's.
+    (["b3": "\(traceHex)-\(spanHex)"], true, false), (["x-b3-traceid": traceHex, "x-b3-spanid": spanHex], true, false),
+    // Both.
+    (["b3": "\(traceHex)-\(spanHex)-0"], false, false), (["b3": "\(traceHex)-\(spanHex)-1"], true, true),
+])
+fn b3sDecisionIsKeptAndWhereThereIsNoneTheRootDecides(_ headers: [String: String], _ underOn: Bool, _ underOff: Bool) {
+    assertEqual(sampledOf(headers, root: AlwaysOnSampler()), underOn)
+    assertEqual(sampledOf(headers, root: AlwaysOffSampler()), underOff)
+}
+
+@test
+fn aContextOfNoDecisionIsPassedOnSo() {
+    let context = B3Propagator().extract(headers(["b3": "\(traceHex)-\(spanHex)"]))!
+    var written: [String: String] = [:]
+    B3Propagator().inject(context) { name, value in written[name] = value }
+    expect(written == ["b3": "\(traceHex)-\(spanHex)"])
+    written = [:]
+    B3Propagator(singleHeader: false).inject(context) { name, value in written[name] = value }
+    expect(written == ["x-b3-traceid": traceHex, "x-b3-spanid": spanHex])
+    written = [:]
+    OtTracePropagator().inject(context) { name, value in written[name] = value }
+    expect(written["ot-tracer-sampled"] == none && written["ot-tracer-spanid"] == spanHex)
+    let read = OtTracePropagator().extract { name in written[name] }!
+    expect(!read.isDecided && !read.isSampled)
+}
+
+@test
+fn aDecisionAloneGivesWayToAContext() {
+    let both = CompositePropagator([B3Propagator(), TraceContextPropagator()])
+    let traceparent = "00-\(traceHex)-\(spanHex)-01"
+    expect(both.extract(headers(["b3": "0", "traceparent": traceparent]))!.traceparent == traceparent)
+    let alone = both.extract(headers(["b3": "0"]))!
+    expect(!alone.isValid && alone.isDecided && !alone.isSampled)
 }

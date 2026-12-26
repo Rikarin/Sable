@@ -1,0 +1,143 @@
+//@ run: run
+// A 'match' on a union held elsewhere for as long as the match looks at it
+// lends what its case holds, inlined or not (#6287).
+//=== a-match-on-a-field-retains-nothing
+//@ stderr: grep -o sable: allocations \d+, retains \d+
+//@ env: SABLE_STATS=1
+module Test
+final class Body {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+final class Text {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+union Kind {
+    empty
+    body(Body)
+    text(Text)
+    both(Body, Text)
+}
+
+final class Request {
+    var kind: Kind
+    let fixed: Kind
+    init(_ kind: Kind, _ fixed: Kind) {
+        self.kind = kind
+        self.fixed = fixed
+    }
+}
+
+fn size(_ k: Kind) -> Int => match k {
+    case .empty => 0
+    case .body(let b) => b.n
+    case .text(let t) => t.n + 1
+    case .both(let b, let t) => b.n + t.n
+}
+
+@inline(never)
+fn big(_ n: Int) -> Int => n + 1
+
+@inline(never)
+fn field(_ r: Request, _ n: Int) -> Int {
+    var s = 0
+    for i in 0..<n {
+        s += size(r.kind) + size(r.fixed) + big(i)
+    }
+
+    return s
+}
+
+@inline(never)
+fn direct(_ r: Request, _ n: Int) -> Int {
+    var s = 0
+    for i in 0..<n {
+        s += big(i)
+        match r.kind {
+            case .empty => { }
+            case .body(let b) => s += big(b.n)
+            case .text(let t) => s += big(t.n)
+            case .both(let b, let t) => s += big(b.n + t.n)
+        }
+    }
+
+    return s
+}
+
+@main
+fn main() {
+    let r = Request(.text(Text(3)), .body(Body(4)))
+    print("\(field(r, 1000)) \(direct(r, 1000))")
+}
+//=== a-match-keeps-what-its-case-holds-where-the-field-changes
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Item {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("\(n) goes") }
+}
+
+union Kind {
+    empty
+    one(Item)
+    other(Item)
+}
+
+final class Holder {
+    var kind: Kind
+    init(_ kind: Kind) { self.kind = kind }
+
+    @inline(never)
+    fn clear() { kind = .empty }
+
+    fn both() -> Int {
+        match kind {
+            case .empty => return 0
+            case .one(let item) => {
+                kind = .empty
+                return item.n
+            }
+            case .other(let item) => {
+                clear()
+                return item.n
+            }
+        }
+    }
+}
+
+fn size(_ k: Kind, _ change: () -> ()) -> Int {
+    match k {
+        case .empty => return 0
+        case .one(let item) => {
+            change()
+            return item.n
+        }
+        case .other(let item) => {
+            change()
+            return item.n * 2
+        }
+    }
+}
+
+fn kept(_ k: Kind) -> Item? => match k {
+    case .empty => none
+    case .one(let item) => item
+    case .other(let item) => item
+}
+
+@main
+fn main() {
+    print("a \(Holder(.one(Item(1))).both()) \(Holder(.other(Item(2))).both())")
+    let holder = Holder(.other(Item(3)))
+    print("b \(size(holder.kind, { holder.clear() }))")
+    holder.kind = .one(Item(4))
+    print("c \(size(holder.kind, { holder.kind = .other(Item(5)) }))")
+    let item = kept(holder.kind)
+    holder.clear()
+    print("d \(item!.n)")
+}

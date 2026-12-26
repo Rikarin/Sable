@@ -31,6 +31,16 @@ public struct CsvWriter {
     var isPartFlushed: Bool = false
     var recordStart: Int = 0
 
+    // How many records were ended, a header among them.
+    var recordCount: Int = 0
+
+    // What a CsvEncoder has from one value written to the next: the names of
+    // the first one, once there was one, and the room for a record.
+    var names: String[] = []
+    var hasNames: Bool = false
+    var values: U8[] = []
+    var ends: Int[] = []
+
     /// A writer that has written nothing.
     public init(dialect: CsvDialect = CsvDialect()) {
         self.dialect = dialect
@@ -56,6 +66,27 @@ public struct CsvWriter {
     /// open goes on in what is written next.
     public mutating fn flush<W: Writer>(to writer: inout W) throws(IoError) {
         try writer.write(written)
+        letGo()
+    }
+
+    /// The same to an AsyncWriter, the task suspended while it waits.
+    ///
+    /// ```sable
+    /// fn export<W: AsyncWriter>(_ rows: String[][], to file: W) async throws(IoError) {
+    ///     var writer = CsvWriter()
+    ///     for row in rows {
+    ///         writer.writeRecord(row)
+    ///         try await writer.flush(to: file)
+    ///     }
+    /// }
+    /// ```
+    public mutating fn flush<W: AsyncWriter>(to writer: W) async throws(IoError) {
+        try await writer.write(written)
+        letGo()
+    }
+
+    // What was written is flushed.
+    mutating fn letGo() {
         isPartFlushed = fields > 0 && (isPartFlushed || written.count > recordStart)
         written.removeAll(keepingCapacity: true)
         recordStart = 0
@@ -64,6 +95,13 @@ public struct CsvWriter {
     /// The next field of the record, quoted as the dialect's `quoting` says.
     public mutating fn writeField(_ text: String) {
         writeField(text, quoting: dialect.quoting)
+    }
+
+    // The next field, given as its UTF-8, quoted as the dialect says.
+    mutating fn writeField(utf8 text: U8[], from: Int, to: Int) {
+        let start = beginField()
+        written.append(contentsOf: text[from..<to])
+        endField(start, dialect.quoting)
     }
 
     /// The next field of the record, quoted as `quoting` says rather than
@@ -86,6 +124,15 @@ public struct CsvWriter {
     /// assert(always.toString() == "\"a\",\n")
     /// ```
     public mutating fn writeField(_ text: String, quoting: CsvQuoting) {
+        let start = beginField()
+        written.append(utf8: text)
+        endField(start, quoting)
+    }
+
+    // The delimiter before the field, if it is not the first: where the
+    // field begins.
+    @inline(always)
+    mutating fn beginField() -> Int {
         if fields > 0 {
             written.append(dialect.delimiter)
         } else {
@@ -93,8 +140,12 @@ public struct CsvWriter {
         }
 
         fields += 1
-        let start = written.count
-        written.append(utf8: text)
+        return written.count
+    }
+
+    // What was written from there on quoted, where it is to be.
+    @inline(always)
+    mutating fn endField(_ start: Int, _ quoting: CsvQuoting) {
         if quote < 0 || quoting == .Never {
             return
         }
@@ -124,6 +175,7 @@ public struct CsvWriter {
 
         written.append(contentsOf: terminator)
         fields = 0
+        recordCount += 1
         isPartFlushed = false
     }
 

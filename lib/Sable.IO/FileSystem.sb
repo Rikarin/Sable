@@ -56,18 +56,20 @@ public protocol FileSystem: Sendable {
 
     /// The bytes put in the whole file's place in one step, so that who reads
     /// meanwhile reads the old file or the new one; the new one has the
-    /// permissions. The machine's (`File.replaceBytes`) reaches the disk
-    /// before this returns, and so outlasts a power failure. Unless a file
-    /// system says otherwise, the bytes are written beside the file, under
-    /// its name and ".partial", and renamed.
+    /// permissions, or, if none are given, those of the file that is there,
+    /// or `0o644`. With 'sync', the machine's (`File.replaceBytes`) reaches the
+    /// disk before this returns, and so outlasts a power failure. Unless a
+    /// file system says otherwise, the bytes are written beside the file,
+    /// under a name of their own that ends in ".partial", and renamed; what
+    /// is there of them is removed where that fails.
     ///
     /// ```sable
     /// let files = InMemoryFileSystem(["state": "old"])
-    /// try! files.replaceBytes("state", "new".utf8Bytes(), permissions: FilePermissions(mode: 0o600))
-    /// assert(try! files.read("state") == "new" && try! files.list("") == ["state"])
+    /// try! files.replaceBytes("state", "new".utf8Bytes(), permissions: FilePermissions(mode: 0o600), sync: true)
+    /// assert(try! files.read("state") == "new" && try! files.list(".") == ["state"])
     /// assert((try! files.metadata("state")).permissions.mode == 0o600)
     /// ```
-    fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions) throws(IoError)
+    fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions?, sync: Bool) throws(IoError)
 
     /// The bytes added at the end of the file, made if it is not there.
     fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError)
@@ -94,6 +96,20 @@ public protocol FileSystem: Sendable {
 
     /// The names of what the directory holds, sorted by their bytes.
     fn list(_ path: some PathLike) throws(IoError) -> String[]
+
+    /// What the directory holds, sorted by the bytes of its name: each name,
+    /// and what it is, a link being one whatever it leads to. The machine's
+    /// and one in memory know the kinds as they list the names; unless a file
+    /// system says otherwise, `metadata` is asked for each, and what went since
+    /// it was listed does not come.
+    ///
+    /// ```sable
+    /// let files: any FileSystem = InMemoryFileSystem(["app/a.txt": "a", "app/b/c.txt": "c"])
+    /// for (name, kind) in try! files.entries("app") {
+    ///     assert(name == "a.txt" ? kind == .File : kind == .Directory)
+    /// }
+    /// ```
+    fn entries(_ path: some PathLike) throws(IoError) -> (name: String, kind: FileKind)[]
 
     /// Removes the file.
     fn removeFile(_ path: some PathLike) throws(IoError)
@@ -147,13 +163,13 @@ extension FileSystem {
         try writeBytes(path, bytes)
     }
 
-    public fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions) throws(IoError) {
+    public fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions?, sync: Bool) throws(IoError) {
         let target = path.filePath
-        let partial = (target.parent ?? target).appending((target.fileName ?? "") + ".partial")
-        // What an earlier one left would keep its permissions.
-        try? removeFile(partial)
+        let given = permissions ?? (try? metadata(target))?.permissions ?? FilePermissions(mode: 0o644)
+        // A name no other writer of the file has.
+        let partial = (target.parent ?? target).appending((target.fileName ?? "") + Temp.name(".", ".partial"))
         do {
-            try writeBytes(partial, bytes, permissions: permissions)
+            try writeBytes(partial, bytes, permissions: given)
             try rename(from: partial, to: target, overwrite: true)
         } catch {
             try? removeFile(partial)
@@ -165,12 +181,47 @@ extension FileSystem {
         try createDirectory(path, recursive: recursive)
     }
 
+    public fn entries(_ path: some PathLike) throws(IoError) -> (name: String, kind: FileKind)[] {
+        let directory = path.filePath
+        var found: (name: String, kind: FileKind)[] = []
+        for name in try list(directory) {
+            do {
+                found.append((name: name, kind: (try metadata(directory.appending(name), followLinks: false)).kind))
+            } catch .NotFound(_) {
+                // Gone since.
+            } catch .NotADirectory(_) {
+                // And the directory, with a file in its place.
+            }
+        }
+
+        return found
+    }
+
+    /// The bytes put in the whole file's place in one step, and made to reach
+    /// the disk where there is one.
+    public fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions? = none) throws(IoError) {
+        try replaceBytes(path, bytes, permissions: permissions, sync: true)
+    }
+
+    /// The text put in the whole file's place in one step, as `replaceBytes`
+    /// puts bytes there.
+    ///
+    /// ```sable
+    /// let files: any FileSystem = InMemoryFileSystem(["app.toml": "port = 80"])
+    /// try! files.replaceContents("app.toml", "port = 81")
+    /// assert(try! files.read("app.toml") == "port = 81")
+    /// ```
+    public fn replaceContents(_ path: some PathLike, _ text: String, permissions: FilePermissions? = none, sync: Bool = true) throws(IoError) {
+        try replaceBytes(path, text.utf8Bytes(), permissions: permissions, sync: sync)
+    }
+
     /// The file's contents as UTF-8 text, each ill-formed sequence made U+FFFD.
     public fn read(_ path: some PathLike) throws(IoError) -> String {
         return .fromUtf8Lossy(try readBytes(path))
     }
 
-    /// Replaces the file's contents with the text, making it if it is not there.
+    /// Replaces the file's contents with the text, making it if it is not
+    /// there: not in one step, as `replaceContents` does.
     public fn write(_ path: some PathLike, _ text: String) throws(IoError) {
         try writeBytes(path, text.utf8Bytes())
     }

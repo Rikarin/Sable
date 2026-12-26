@@ -1,0 +1,129 @@
+module MapKeyTests
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
+import Sable.Serialize.MessagePack
+import Sable.Serialize.Yaml
+import Sable.Testing
+import Sable.Text
+
+// What a map's keys are written as: an integer as one where a format's keys
+// may be any value, as ciborium, rmp-serde and the libraries of .NET and Go do.
+
+@derive(Hashable, Debug)
+struct Id: Serializable, SerializableKey {
+    let value: Int
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeInt(value)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Id {
+        return Id { value: try decoder.decodeInt() }
+    }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Claims {
+    @serialize(key: 1)
+    var issuer: String
+
+    @serialize(key: -2)
+    var subject: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Open {
+    @serialize(key: 1)
+    var issuer: String
+
+    @serialize(flatten)
+    var rest: [Int: String]
+}
+
+fn cbor<T: Serializable>(_ value: T) throws -> String {
+    return Hex.encode(try Cbor.encode(value))
+}
+
+fn packed<T: Serializable>(_ value: T) throws -> String {
+    return Hex.encode(try MessagePack.encode(value))
+}
+
+@test
+fn anIntegerIsAnIntegerWhereAKeyMayBeOne() throws {
+    let one = [5: "a"]
+    expect(try cbor(one) == "a1056161" && try packed(one) == "8105a161")
+    expect(try cbor([-1: true]) == "a120f5" && try packed([-1: true]) == "81ffc3")
+    let wide = [U64.max: 1]
+    expect(try cbor(wide) == "a11bffffffffffffffff01" && try packed(wide) == "81cfffffffffffffffff01")
+    let small: [U8: Int] = [7: 1]
+    expect(try cbor(small) == "a10701" && try packed(small) == "810701")
+    expect(try cbor([Id { value: 3 }: 1]) == "a10301" && try packed([Id { value: 3 }: 1]) == "810301")
+    // Other keys are text, one of digits too.
+    expect(try cbor(["5": 1]) == "a1613501" && try cbor([true: 1]) == "a1647472756501")
+    let huge = [U128(U64.max) + 1: 1]
+    expect(try cbor(huge) == "a174" + Hex.encode("18446744073709551616".utf8Bytes()) + "01")
+}
+
+@test
+fn aMapOfIntegersIsReadAsItWasWritten() throws {
+    let map = [1: "a", -7: "b", Int.max: "c", Int.min: "d"]
+    expect(try Cbor.decode([Int: String].self, from: Cbor.encode(map)) == map)
+    expect(try MessagePack.decode([Int: String].self, from: MessagePack.encode(map)) == map)
+    expect(try Json.decode([Int: String].self, from: Json.encode(map)) == map)
+    expect(try Yaml.decode([Int: String].self, from: Yaml.encode(map)) == map)
+    let wide = [U64.max: 1, 0: 2]
+    expect(try Cbor.decode([U64: Int].self, from: Cbor.encode(wide)) == wide)
+    expect(try MessagePack.decode([U64: Int].self, from: MessagePack.encode(wide)) == wide)
+    let ids = [Id { value: 9 }: 1]
+    expect(try Cbor.decode([Id: Int].self, from: Cbor.encode(ids)) == ids)
+    expect(try Json.encode([5: 1]) == "{\"5\":1}")
+
+    // The keys as text, as they were written before.
+    expect(try Cbor.decode([Int: String].self, from: Hex.decode("a161356161")) == [5: "a"])
+    expect(try MessagePack.decode([Int: String].self, from: Hex.decode("81a135a161")) == [5: "a"])
+}
+
+@test
+fn theOtherMapsKeysAreTheSame() throws {
+    var ordered = OrderedDictionary<Int, Int>()
+    ordered.set(2, 1)
+    ordered.set(1, 1)
+    expect(try cbor(ordered) == "a202010101" && try packed(ordered) == "8202010101")
+    var sorted = SortedDictionary<Int, Int>()
+    sorted[2] = 1
+    sorted[1] = 1
+    expect(try cbor(sorted) == "a201010201")
+    // By the bytes of their keys: 10 before -1.
+    expect(Hex.encode(try Cbor.encode([-1: 1, 10: 1], conformance: .Deterministic)) == "a20a012001")
+}
+
+@test
+fn aStructOfNumberedFieldsReadsAMapOfIntegers() throws {
+    let map = [1: "a", -2: "b"]
+    let claims = Claims { issuer: "a", subject: "b" }
+    expect(try Cbor.decode(Claims.self, from: Cbor.encode(map)) == claims)
+    expect(try MessagePack.decode(Claims.self, from: MessagePack.encode(map)) == claims)
+    expect(try Cbor.decode([Int: String].self, from: Cbor.encode(claims)) == map)
+}
+
+@test
+fn aFlattenedMapsKeysAreIntegersAndNoneTwice() throws {
+    let open = Open { issuer: "a", rest: [2: "b"] }
+    expect(try cbor(open) == "bf016161026162ff" && try packed(open) == "8201a16102a162")
+    expect(try Cbor.decode(Open.self, from: Cbor.encode(open)) == open)
+    expect(try MessagePack.decode(Open.self, from: MessagePack.encode(open)) == open)
+    let twice = Open { issuer: "a", rest: [1: "b"] }
+    expectThrows(SerializeError.self) { _ = try Cbor.encode(twice) }
+    expectThrows(SerializeError.self) { _ = try MessagePack.encode(twice) }
+}
+
+@test
+fn anIntegerKeyWhereNoneGoesIsAnError() {
+    let key = SerializedKey.Integer(value: 1)
+    expectThrows(SerializeError.self) { try CborEncoder().encodeKey(key) }
+    expectThrows(SerializeError.self) { try MessagePackEncoder().encodeKey(key) }
+    expect(SerializedKey.Unsigned(value: .max).text == "18446744073709551615" && key.text == "1")
+}

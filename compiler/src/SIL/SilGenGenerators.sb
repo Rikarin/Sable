@@ -317,7 +317,6 @@ extension SilGen {
             let leave = entry.append(IntegerLiteralInst(.bool, 1))
             let read = SilGen.capturedValues(entry, selfValue, box.fields, captured)
             let values = read.values
-            let copies = read.copies
             let callee = entry.append(FunctionRefInst(resume.name, resume.type))
             var done = entry
             var passed: SilValue[] = [selfValue, leave]
@@ -344,7 +343,7 @@ extension SilGen {
                 _ = done.append(DestroyValueInst(noneValue))
             }
 
-            SilGen.destroy(done, copies)
+            SilGen.giveBack(done, read.lent)
             _ = done.append(ReturnInst(none))
             box.deinitFunction = made.name
             deinitFunction = made
@@ -357,23 +356,32 @@ extension SilGen {
         return true
     }
 
-    /// The captured values, read from where a generator's state is: copies,
-    /// since the body writes there.
-    static fn capturedValues(_ block: SilBlock, _ frame: SilValue, _ fields: (name: String, type: SilType)[], _ captured: Int, from first: Int = 0) -> (values: SilValue[], copies: SilValue[]) {
+    /// The captured values, lent from where a generator's state is for the
+    /// call of the body: it writes the state and its slots there, never the
+    /// fields of what it captured, which are let go with the iterator, or
+    /// with the frame object 'next()' keeps for the call. An iterator is its
+    /// 'next()''s alone while it runs, as any 'inout' argument is.
+    static fn capturedValues(_ block: SilBlock, _ frame: SilValue, _ fields: (name: String, type: SilType)[], _ captured: Int, from first: Int = 0) -> (values: SilValue[], lent: SilValue[]) {
         var values: SilValue[] = []
-        var copies: SilValue[] = []
+        var lent: SilValue[] = []
         for i in first..<(first + captured) {
             let field = block.append(SilGen.frameField(frame, i))
             if fields[i].type.isTrivial {
                 values.append(block.append(LoadInst(field, .Trivial)))
             } else {
-                let value = block.append(LoadInst(field, .Copy))
-                copies.append(value)
+                let value = block.append(LoadBorrowInst(field, isStill: true))
+                lent.append(value)
                 values.append(value)
             }
         }
 
-        return (values: values, copies: copies)
+        return (values: values, lent: lent)
+    }
+
+    static fn giveBack(_ block: SilBlock, _ lent: SilValue[]) {
+        for value in lent.reversed() {
+            _ = block.append(EndBorrowInst(value))
+        }
     }
 
     static fn destroy(_ block: SilBlock, _ values: SilValue[]) {
@@ -472,10 +480,6 @@ extension SilGen {
             let storageFields = frame.boxed ? (frame.storage as! ClassType).fields : iterator.fields
             let read = SilGen.capturedValues(entry, state, storageFields, frame.captured, from: frame.first)
             let values = read.values
-            let copies = read.copies
-            var allHeld = copies
-            allHeld.append(contentsOf: held)
-            held = allHeld
             let callee = entry.append(FunctionRefInst(frame.resume.name, frame.resume.type))
             var passed = [state]
             passed.append(contentsOf: leading)
@@ -486,12 +490,15 @@ extension SilGen {
                 let element = normal.addArgument(type.result)
                 let error = failed.addArgument(thrown)
                 _ = entry.append(TryApplyInst(callee, type.result, passed, normal, failed))
+                SilGen.giveBack(normal, read.lent)
                 SilGen.destroy(normal, held)
                 _ = normal.append(ReturnInst(element))
+                SilGen.giveBack(failed, read.lent)
                 SilGen.destroy(failed, held)
                 _ = failed.append(ThrowInst(error))
             } else {
                 let element = entry.append(ApplyInst(callee, type.result, passed))
+                SilGen.giveBack(entry, read.lent)
                 SilGen.destroy(entry, held)
                 _ = entry.append(ReturnInst(element))
             }

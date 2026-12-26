@@ -3,27 +3,6 @@ module Sable.Serialize.Csv
 import Sable.Serialize
 import Sable.Text
 
-// The records a CsvDecoder reads, read once.
-final class CsvTable {
-    let header: String[]?
-    let rows: String[][]
-
-    init(header: String[]?, rows: String[][]) {
-        self.header = header
-        self.rows = rows
-    }
-
-    // The last of the row's columns the header names so, as a map of the
-    // row keeps it.
-    fn column(_ name: String, row: Int) -> Int? {
-        if let header = header {
-            return header[..<header.count.min(rows[row].count)].lastIndex(of: name)
-        }
-
-        return none
-    }
-}
-
 /// The Decoder that reads CSV, as CsvEncoder writes it: the text a sequence
 /// of records; a record, where the dialect has a header, a struct (or a
 /// map) of the fields it names, and a sequence of its fields either way; a
@@ -39,7 +18,7 @@ final class CsvTable {
 /// assert(rows[1].field("name").isNull && rows[1].field("size").isMissing)
 /// assert(try! rows[1].element(0).decodeString() == "8")
 /// ```
-public final class CsvDecoder: Decoder {
+public struct CsvDecoder: Decoder {
     let table: CsvTable
 
     // The record, or -1 for the whole text; the field, or -1 for the whole
@@ -58,19 +37,66 @@ public final class CsvDecoder: Decoder {
     }
 
     /// A decoder of the text's records; SerializeError.Syntax, saying
-    /// where, when it is not CSV of the dialect.
-    public static fn parse(_ text: String, dialect: CsvDialect = CsvDialect()) throws(SerializeError) -> CsvDecoder {
-        var reader = CsvReader(text, dialect: dialect)
-        var rows: String[][] = []
+    /// where, when it is not CSV of the dialect. Where unknown members are to
+    /// be refused, `requireEveryMemberRead()` says whether there was one.
+    public static fn parse(_ text: String, dialect: CsvDialect = CsvDialect(), rejectUnknownMembers: Bool = false) throws(SerializeError) -> CsvDecoder {
+        return try parse(CsvReader(text, dialect: dialect), rejectUnknownMembers)
+    }
+
+    /// The same of the records the bytes are, as UTF-8.
+    public static fn parse(bytes: U8[:], dialect: CsvDialect = CsvDialect(), rejectUnknownMembers: Bool = false) throws(SerializeError) -> CsvDecoder {
+        return try parse(CsvReader(bytes: bytes, dialect: dialect), rejectUnknownMembers)
+    }
+
+    static fn parse(_ records: CsvReader, _ rejectUnknownMembers: Bool) throws(SerializeError) -> CsvDecoder {
+        var reader = records
         do {
-            while try reader.next() {
-                rows.append(reader.record)
-            }
+            return CsvDecoder(try CsvTable(all: &reader, rejectUnknownMembers: rejectUnknownMembers), row: -1, column: -1, key: none)
         } catch {
             throw .Syntax(reason: error.description())
         }
+    }
 
-        return CsvDecoder(CsvTable(header: reader.header, rows: rows), row: -1, column: -1, key: none)
+    // ---- Unknown members -----------------------------------------------------
+
+    /// Throws `UnknownMember` for the first column of the header that nothing
+    /// has read in any record, where it was parsed to refuse one
+    /// (`rejectUnknownMembers`): what `Csv.decode` asks once the type is
+    /// decoded. A record read as a sequence is read whole; with no records
+    /// there is nothing to say that a column is unknown. Of a CsvReader's
+    /// one record, only a column it has something in is.
+    public fn requireEveryMemberRead() throws(SerializeError) {
+        guard let reads = table.reads, let columns = table.columns, table.rowCount > 0 else {
+            return
+        }
+
+        for i in 0..<columns.names.count {
+            if columns.isLast[i] && !reads.columns[i] && !table.isBlank(i) {
+                throw .UnknownMember(path: "$[\(table.first)]", name: columns.names[i])
+            }
+        }
+    }
+
+    /// Where reading stands: how many columns have been read, where unknown
+    /// members are refused.
+    public fn checkpoint() -> Int {
+        return table.reads?.journal.count ?? 0
+    }
+
+    /// The columns read since the checkpoint are unread again.
+    public fn rollBack(to checkpoint: Int) {
+        table.reads?.rollBack(to: checkpoint)
+    }
+
+    // Every column of the header counts as read, but those left out.
+    fn readWhole() {
+        if let reads = table.reads, let columns = table.columns {
+            for i in 0..<columns.names.count {
+                if columns.isLast[i] && !excludes(columns.names[i]) {
+                    reads.read(i)
+                }
+            }
+        }
     }
 
     /// Where the value is, from the text's root: `$[3].name`, or `$[3][0]`.
@@ -80,25 +106,31 @@ public final class CsvDecoder: Decoder {
                 return "$"
             }
 
+            let record = "$[\(table.first + row)]"
             if let key = key {
-                return "$[\(row)]" + jsonPathKey(key)
+                return record + jsonPathKey(key)
             }
 
-            return column < 0 ? "$[\(row)]" : "$[\(row)][\(column)]"
+            return column < 0 ? record : "\(record)[\(column)]"
         }
     }
 
     // ---- What it holds -------------------------------------------------------
 
-    public var isMissing: Bool => column == -2 || row >= table.rows.count
+    public var isMissing: Bool => column == -2 || row >= table.rowCount
 
     // The field's text: only of a field.
-    var text: String => table.rows[row][column]
+    var text: String => table.text(span)
+
+    // Where it is in the table: only of a field.
+    var span: CsvSpan => table.field(row, column)
 
     var isField: Bool => row >= 0 && column >= 0 && !isMissing
 
     /// Whether the value is an empty field.
-    public var isNull: Bool => isField && text.isEmpty
+    public var isNull: Bool => isField && isEmpty
+
+    var isEmpty: Bool => span.start == span.last
 
     /// A field is a String (Null when empty); a record a Map where there is
     /// a header, a Sequence where not; the text a Sequence.
@@ -113,10 +145,10 @@ public final class CsvDecoder: Decoder {
             }
 
             if column < 0 {
-                return table.header == none ? .Sequence : .Map
+                return table.columns == none ? .Sequence : .Map
             }
 
-            return text.isEmpty ? .Null : .String
+            return isEmpty ? .Null : .String
         }
     }
 
@@ -164,6 +196,17 @@ public final class CsvDecoder: Decoder {
         return text
     }
 
+    // The bytes of a field that holds no escapes, as numbers and Bools do:
+    // where they are, or none for one that is to be read as its text.
+    fn plain(_ expected: String) throws(SerializeError) -> U8[:]? {
+        if !isField {
+            throw mismatch(expected)
+        }
+
+        let field = span
+        return field.isEscaped ? none : table.bytes[field.start..<field.end]
+    }
+
     // ---- Values --------------------------------------------------------------
 
     /// `true` or `false`.
@@ -181,23 +224,35 @@ public final class CsvDecoder: Decoder {
     }
 
     public fn decodeInt() throws(SerializeError) -> Int {
-        guard let value = try? Int.parse(try fieldText("an integer")) else {
-            throw mismatch("an integer")
+        if let bytes = try plain("an integer") {
+            if let value = try? Int.parse(utf8: bytes, radix: 10) {
+                return value
+            }
+        } else if let value = try? Int.parse(text) {
+            return value
         }
 
-        return value
+        throw mismatch("an integer")
     }
 
     public fn decodeUInt() throws(SerializeError) -> U64 {
-        guard let value = try? U64.parse(try fieldText("an unsigned integer")) else {
-            throw mismatch("an unsigned integer")
+        if let bytes = try plain("an unsigned integer") {
+            if let value = try? U64.parse(utf8: bytes, radix: 10) {
+                return value
+            }
+        } else if let value = try? U64.parse(text) {
+            return value
         }
 
-        return value
+        throw mismatch("an unsigned integer")
     }
 
     public fn decodeFloat() throws(SerializeError) -> F64 {
-        let text = try fieldText("a number")
+        if let bytes = try plain("a number"), let value = csvPlainDecimal(bytes, 0, bytes.count) {
+            return value
+        }
+
+        let text = self.text
         if let value = finiteF64(text) {
             return value
         }
@@ -206,7 +261,16 @@ public final class CsvDecoder: Decoder {
     }
 
     public fn decodeF32() throws(SerializeError) -> F32 {
-        let text = try fieldText("a number")
+        // An F64 halfway between two F32s does not say which one the text is
+        // nearer to.
+        if let bytes = try plain("a number"), let wide = csvPlainDecimal(bytes, 0, bytes.count) {
+            let value = F32(wide)
+            if value.isFinite && !isBetweenF32s(wide) {
+                return value
+            }
+        }
+
+        let text = self.text
         if let value = finiteF32(text) {
             return value
         }
@@ -238,37 +302,56 @@ public final class CsvDecoder: Decoder {
 
     // ---- Sequences -----------------------------------------------------------
 
-    /// The records of the text, or the fields of a record.
-    public fn decodeSequence() throws(SerializeError) -> CsvDecoder[] {
-        var all: CsvDecoder[] = []
+    // How many records the text has, or fields the record.
+    fn elementCount() throws(SerializeError) -> Int {
         if isMissing || row >= 0 && column >= 0 {
             throw mismatch("a sequence")
         }
 
         if row < 0 {
-            for i in 0..<table.rows.count {
-                all.append(CsvDecoder(table, row: i, column: -1, key: none))
-            }
-        } else {
-            for i in 0..<table.rows[row].count {
-                all.append(CsvDecoder(table, row: row, column: i, key: none))
-            }
+            return table.rowCount
+        }
+
+        readWhole()
+        return table.count(row)
+    }
+
+    // The record, or the field, that is there.
+    fn child(_ index: Int) -> CsvDecoder {
+        return row < 0 ? CsvDecoder(table, row: index, column: -1, key: none) : CsvDecoder(table, row: row, column: index, key: none)
+    }
+
+    /// The records of the text, or the fields of a record.
+    public fn decodeSequence() throws(SerializeError) -> CsvDecoder[] {
+        let count = try elementCount()
+        var all: CsvDecoder[] = []
+        all.reserveCapacity(count)
+        for i in 0..<count {
+            all.append(child(i))
+        }
+
+        return all
+    }
+
+    /// The same, each decoded as the type.
+    public fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[] {
+        let count = try elementCount()
+        var all: T[] = []
+        all.reserveCapacity(count)
+        for i in 0..<count {
+            all.append(try T.decode(from: child(i)))
         }
 
         return all
     }
 
     public fn element(_ index: Int) -> CsvDecoder {
-        if !isMissing && row < 0 && index >= 0 && index < table.rows.count {
-            return CsvDecoder(table, row: index, column: -1, key: none)
-        }
-
-        if !isMissing && row >= 0 && column == -1 && index >= 0 && index < table.rows[row].count {
-            return CsvDecoder(table, row: row, column: index, key: none)
-        }
-
         if row < 0 {
-            return CsvDecoder(table, row: index.max(table.rows.count), column: -1, key: none)
+            return CsvDecoder(table, row: index >= 0 && index < table.rowCount ? index : index.max(table.rowCount), column: -1, key: none)
+        }
+
+        if let count = try? elementCount(), index >= 0 && index < count {
+            return child(index)
         }
 
         return CsvDecoder(table, row: row, column: -2, key: none)
@@ -277,7 +360,7 @@ public final class CsvDecoder: Decoder {
     // ---- Records by name -----------------------------------------------------
 
     // Whether this is a record of a text with a header.
-    var isNamed: Bool => !isMissing && row >= 0 && column == -1 && table.header != none
+    var isNamed: Bool => !isMissing && row >= 0 && column == -1 && table.columns != none
 
     /// The fields the header names, in its order: those the record has.
     public fn decodeMap() throws(SerializeError) -> DecodedMember<CsvDecoder>[] {
@@ -286,8 +369,9 @@ public final class CsvDecoder: Decoder {
         }
 
         var all: DecodedMember<CsvDecoder>[] = []
-        let header = table.header!
-        let count = header.count.min(table.rows[row].count)
+        readWhole()
+        let header = table.columns!.names
+        let count = header.count.min(table.count(row))
         for i in 0..<count {
             if !excludes(header[i]) {
                 all.append(DecodedMember { key: header[i], value: CsvDecoder(table, row: row, column: i, key: header[i]) })
@@ -308,8 +392,16 @@ public final class CsvDecoder: Decoder {
     /// names several, as a Dictionary of the record holds it; or a missing
     /// decoder when it names none, or the record is too short to have it.
     public fn field(_ key: String) -> CsvDecoder {
+        return field(key, place: none)
+    }
+
+    public fn field(_ key: FieldKey) -> CsvDecoder {
+        return field(key.name, place: key.place)
+    }
+
+    fn field(_ key: String, place: Int?) -> CsvDecoder {
         if isNamed && !excludes(key) {
-            if let index = table.column(key, row: row) {
+            if let index = table.column(key, place: place, row: row) {
                 return CsvDecoder(table, row: row, column: index, key: key)
             }
         }

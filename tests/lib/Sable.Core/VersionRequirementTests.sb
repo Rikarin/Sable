@@ -193,13 +193,68 @@ fn comparisonsCompare() {
     }
 }
 
+// Cargo's comparators as npm's: apart by white space, but an interval's ends.
+fn inNpms(_ text: String) -> String {
+    return text.hasPrefix("[") || text.hasPrefix("(") ? text : text.replacing(",", with: " ")
+}
+
 @test
 fn anIntersectionMatchesWhatBothMatch() {
-    let texts = Gen.element(of: ["^1", "~1.2", ">=1.3", "<2", ">0.4.1", "<=1.2.3", "=1.2", "1.*", "*", "^0.2", "~0"])
-    forAll(texts, texts, releases) { a, b, v in
-        let both = requirement(a).intersection(requirement(b))
-        expect(both.matches(v) == (requirement(a).matches(v) && requirement(b).matches(v)))
-        expect(requirement(both.toString()).matches(v) == both.matches(v))
+    let texts = Gen.element(of: [
+        "^1", "~1.2", ">=1.3", "<2", ">0.4.1", "<=1.2.3", "=1.2", "1.*", "*", "^0.2", "~0", "^1.0.0-rc.1", ">=1.2.3-rc", "<2.0.0-rc.1", ">=0.0.0-0", "[1.0.0-rc,2.0.0)",
+        "(1.2.0,2.0.0-*]", "=1.2.3-rc.1", "<1 || >=1.3.0-rc", ">=1.0.0-rc, <3",
+    ])
+    // In both syntaxes, and of a version that is a release or one of its
+    // pre-releases.
+    let read = texts.zip(Gen.element(of: [false, true])).map { (text, isNpm) in isNpm ? npm(inNpms(text)) : requirement(text) }
+    let versions = releases.zip(Gen.element(of: ["", "", "-0", "-rc", "-rc.1"])).map { (release, end) in try! Version.parse("\(release)\(end)") }
+    forAll(read, read, versions) { first, second, v in
+        let both = first.intersection(second)
+        expect(both.matches(v) == (first.matches(v) && second.matches(v)), "'\(first)' and '\(second)' give '\(both)', and \(v)")
+        expect(requirement(both.toString()).matches(v) == both.matches(v), "'\(both)' and \(v)")
+    }
+}
+
+@test
+fn anIntersectionLetsInThePreReleasesBothDo() {
+    let both = requirement("^1.0.0-beta").intersection(requirement("^1.0"))
+    expect(!both.matches(try! Version.parse("1.5.0-rc.1")) && both.matches(Version(1, 5, 0)) && !both.mentionsPreRelease)
+    expect(both.best(of: [Version(1, 5, 0), try! Version.parse("1.6.0-rc.1")]) == Version(1, 5, 0))
+    expect(!npm(">=1.0.0-beta").intersection(npm("<3")).matches(try! Version.parse("1.0.0-rc.1")))
+    let rc = requirement("^1.0.0-beta").intersection(npm(">=1.0.0-rc"))
+    expect(rc.matches(try! Version.parse("1.0.0-rc.1")) && !rc.matches(try! Version.parse("1.0.0-beta.2")) && !rc.matches(try! Version.parse("1.1.0-rc")))
+}
+
+// #3228: an interval is the comparators it is documented to be, about the
+// pre-releases of both its ends too.
+@test
+fn anIntervalIsItsComparators() {
+    for (a, b) in [("1.0.0", "2.0.0"), ("1.0.0-beta", "2.0.0"), ("1.0.0", "2.0.0-beta"), ("1.0.0-beta", "2.0.0-beta"), ("1.0", "2"), ("1.0.0-beta", "1.0.0")] {
+        for (interval, comparators) in [
+            ("[\(a),\(b))", ">=\(a), <\(b)"), ("(\(a),\(b))", ">\(a), <\(b)"), ("(,\(b))", "<\(b)"), ("[\(a),\(b)]", ">=\(a), <=\(b)"), ("(,\(b)]", "<=\(b)"),
+            ("[\(a),)", ">=\(a)"),
+        ] {
+            // Of a partial version '>1.0' and '<=2' are past all of its
+            // versions, and an interval's end is that with zeros.
+            if a == "1.0" && (interval.hasPrefix("(1") || interval.hasSuffix("]")) {
+                continue
+            }
+
+            for text in ["0.9.0", "1.0.0-0", "1.0.0-alpha", "1.0.0-beta", "1.0.0-rc.1", "1.0.0", "1.0.1-0", "1.5.0-rc.1", "1.5.0", "2.0.0-0", "2.0.0-alpha", "2.0.0-beta", "2.0.0-rc.1", "2.0.0", "2.0.1"] {
+                let v = try! Version.parse(text)
+                expect(requirement(interval).matches(v) == requirement(comparators).matches(v), "'\(interval)', '\(comparators)' and \(v)")
+            }
+        }
+    }
+}
+
+@test
+fn anIntervalMayEndWithTheLastPreRelease() {
+    aRequirementMatchesItsVersions("[1.0.0-beta,2.0.0-*]", "1.0.0-beta 1.5.0 2.0.0-0 2.0.0-rc.1", "1.0.0-alpha 2.0.0")
+    aRequirementMatchesItsVersions("( , 1.0.0-* ]", "0.1.0 1.0.0-rc", "1.0.0")
+    expect(npm("[1.0.0,2.0.0-*]").matches(try! Version.parse("2.0.0-rc")) && !npm("[1.0.0,2.0.0-*]").matches(try! Version.parse("1.5.0-rc")))
+    for text in ["[1.0.0,2.0-*]", "[1.0.0,2.0.0-*)", "[1.0.0,2.0.0-rc-*]", "[1.0.0-*,2.0.0]", "[1.0.0,-*]", "[1.0.0-*]", "[1.0.0,2.0.0+b-*]", "=1.0.0-*"] {
+        expect((try? VersionRequirement.parse(text)) == none, text)
     }
 }
 
@@ -493,8 +548,9 @@ fn everyReleaseNamedLetsItsPreReleasesIn() {
     }
 
     let both = req.intersection(try! VersionRequirement.parse(npm: "<1.5.0-z || 1.0.0-c"))
-    assertEqual(both.toString(), ">=1.0.0, <1.5.0 || [1.0.0-b,1.0.0) || [1.5.0-0,1.5.0-z) || =1.0.0-c")
-    expect(both.matches(try! Version.parse("1.5.0-y")) && both.matches(try! Version.parse("1.0.0-c")))
+    assertEqual(both.toString(), ">=1.0.0, <1.5.0 || =1.0.0-c")
+    // The first names 1.0.0 and 2.0.0 alone, the second's halves 1.5.0 or 1.0.0.
+    expect(!both.matches(try! Version.parse("1.5.0-y")) && both.matches(try! Version.parse("1.0.0-c")) && !both.matches(try! Version.parse("1.0.0-b")))
     expect(!both.matches(Version(1, 5, 0)) && !both.matches(try! Version.parse("2.0.0-b")))
 }
 
@@ -509,10 +565,10 @@ fn everyReleaseNamedLetsItsPreReleasesIn() {
     ("1 || ", ">=1.0.0, <2.0.0 || *"),
     ("<0.0.0", "<0.0.0"),
     ("1.0.0-rc.1", "=1.0.0-rc.1"),
-    (">=1.0.0-rc.1", ">=1.0.0 || [1.0.0-rc.1,1.0.0)"),
-    (">=1.0.0-rc.1 <1.0.0", "[1.0.0-rc.1,1.0.0)"),
+    (">=1.0.0-rc.1", ">=1.0.0 || [1.0.0-rc.1,1.0.0-*]"),
+    (">=1.0.0-rc.1 <1.0.0", "[1.0.0-rc.1,1.0.0-*]"),
     (">1.0.0-a <=1.0.0-b", "(1.0.0-a,1.0.0-b]"),
-    (">=1.0.0-a <2.0.0-b", ">=1.0.0, <2.0.0 || [1.0.0-a,1.0.0) || [2.0.0-0,2.0.0-b)"),
+    (">=1.0.0-a <2.0.0-b", ">=1.0.0, <2.0.0 || [1.0.0-a,1.0.0-*] || [2.0.0-0,2.0.0-b)"),
 ])
 fn npmsSyntaxIsWrittenInCargos(_ text: String, _ written: String) {
     assertEqual(npm(text).toString(), written)
@@ -525,9 +581,11 @@ fn anNpmRequirementsUnionsAndIntersectionsAreWrittenInCargos() {
     assertEqual(npm("1.2.3").union(requirement("^3")).toString(), "=1.2.3 || ^3")
     assertEqual(npm("").intersection(requirement("^1")).toString(), ">=1.0.0, <2.0.0")
     assertEqual(npm(">=1.2.0 <2").intersection(npm("<1.5 || 3")).toString(), ">=1.2.0, <1.5.0 || >=3.0.0, <2.0.0")
-    // A pre-release of Cargo's lets in all of them, whichever bounds are left.
-    assertEqual(npm(">=1.0.0 <2.0.0").intersection(requirement(">=0.9.0-rc")).toString(), "[1.0.0,2.0.0), >=0.0.0-0")
-    assertEqual(npm("").intersection(requirement(">=0.0.0-0")).toString(), "[0.0.0-0,)")
+    // Only the pre-releases that both let in are.
+    assertEqual(npm(">=1.0.0 <2.0.0").intersection(requirement(">=0.9.0-rc")).toString(), ">=1.0.0, <2.0.0")
+    assertEqual(npm("").intersection(requirement(">=0.0.0-0")).toString(), ">=0.0.0")
+    assertEqual(npm(">=1.0.0-a <2.0.0-c").intersection(requirement(">=0.9.0-rc, <2.0.0-b")).toString(), ">=1.0.0, <2.0.0 || [1.0.0-a,1.0.0-*] || [2.0.0-0,2.0.0-b)")
+    assertEqual(requirement("^1.0.0-a").intersection(requirement("^1.0.0-b")).toString(), "^1.0.0-a, ^1.0.0-b")
 }
 
 let npmWords: Gen<String> = .element(of: [

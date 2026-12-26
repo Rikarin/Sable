@@ -19,6 +19,10 @@ public struct PoolOptions: Sendable {
     /// The most connections at once, lent, idle and being opened.
     public var maximumCount: Int
 
+    /// How many connections are kept however long they are idle. None is
+    /// opened ahead of its first use.
+    public var minimumCount: Int
+
     /// How long a connection may stay idle before it is closed; none for
     /// ever.
     public var idleTimeout: Duration?
@@ -32,29 +36,52 @@ public struct PoolOptions: Sendable {
     /// opened in its place if it does not answer.
     public var validatesOnRent: Bool
 
-    public init(maximumCount: Int = 100, idleTimeout: Duration? = Duration.minutes(5), maximumLifetime: Duration? = none, validatesOnRent: Bool = false) {
+    /// Whether a connection that comes back is kept to be lent again. False,
+    /// it is closed, and each is opened as it is asked for, as where a server
+    /// of its own pools them (PgBouncer); there are still at most
+    /// `maximumCount` at once.
+    public var isPooled: Bool
+
+    public init(
+        maximumCount: Int = 100, minimumCount: Int = 0, idleTimeout: Duration? = Duration.minutes(5), maximumLifetime: Duration? = none,
+        validatesOnRent: Bool = false, isPooled: Bool = true
+    ) {
         self.maximumCount = maximumCount
+        self.minimumCount = minimumCount
         self.idleTimeout = idleTimeout
         self.maximumLifetime = maximumLifetime
         self.validatesOnRent = validatesOnRent
+        self.isPooled = isPooled
     }
 
     /// The options a connection string's ADO.NET keys give, the rest the
-    /// defaults: `Maximum Pool Size` (or `Max Pool Size`),
-    /// `Connection Idle Lifetime` and `Connection Lifetime` (or
-    /// `Load Balance Timeout`) in seconds, 0 for none and more than a
+    /// defaults, as a `DataSource` given no options reads them: `Pooling`,
+    /// `Maximum Pool Size` (or `Max Pool Size`), `Minimum Pool Size` (or
+    /// `Min Pool Size`), `Connection Idle Lifetime` and `Connection Lifetime`
+    /// (or `Load Balance Timeout`) in seconds, 0 for none and more than a
     /// `Duration` holds for its `max`, which never comes, and
     /// `Validate Connection`. A value that is not a number, or a Bool, is a
-    /// `DataError` of kind `.Usage`.
+    /// `DataError` of kind `.Usage`, which names the key and what it takes,
+    /// and not the value: one that is wrong may be part of a password with a
+    /// ';' in it.
     public init(_ settings: ConnectionString) throws {
         self.init()
         if let text = settings.first(of: ["Maximum Pool Size", "Max Pool Size"]) {
             let count = try whole(text, "Maximum Pool Size")
             if count < 1 {
-                throw DataError(.Usage, "a pool of at most \(count) connections")
+                throw DataError(.Usage, "Maximum Pool Size is a whole number, 1 or more")
             }
 
             maximumCount = count
+        }
+
+        if let text = settings.first(of: ["Minimum Pool Size", "Min Pool Size"]) {
+            let count = try whole(text, "Minimum Pool Size")
+            if count < 0 || count > maximumCount {
+                throw DataError(.Usage, "Minimum Pool Size is a whole number, 0 or more and at most Maximum Pool Size")
+            }
+
+            minimumCount = count
         }
 
         if let text = settings["Connection Idle Lifetime"] {
@@ -66,21 +93,31 @@ public struct PoolOptions: Sendable {
         }
 
         if let text = settings["Validate Connection"] {
-            let lower = text.lowercased()
-            if lower == "true" || lower == "yes" {
-                validatesOnRent = true
-            } else if lower == "false" || lower == "no" {
-                validatesOnRent = false
-            } else {
-                throw DataError(.Usage, "Validate Connection is true or false, not '\(text)'")
-            }
+            validatesOnRent = try flag(text, "Validate Connection")
+        }
+
+        if let text = settings["Pooling"] {
+            isPooled = try flag(text, "Pooling")
         }
     }
 }
 
+fn flag(_ text: String, _ key: String) throws -> Bool {
+    let lower = text.trimmed().lowercased()
+    if lower == "true" || lower == "yes" {
+        return true
+    }
+
+    if lower == "false" || lower == "no" {
+        return false
+    }
+
+    throw DataError(.Usage, "\(key) is true or false")
+}
+
 fn whole(_ text: String, _ key: String) throws -> Int {
     guard let value = try? Int.parse(text.trimmed()) else {
-        throw DataError(.Usage, "\(key) is a whole number, not '\(text)'")
+        throw DataError(.Usage, "\(key) is a whole number")
     }
 
     return value
@@ -91,7 +128,7 @@ fn whole(_ text: String, _ key: String) throws -> Int {
 fn seconds(_ text: String, _ key: String) throws -> Duration? {
     let count = try whole(text, key)
     if count < 0 {
-        throw DataError(.Usage, "\(key) of \(count) seconds")
+        throw DataError(.Usage, "\(key) is a whole number of seconds, 0 or more")
     }
 
     return count == 0 ? none : Duration.seconds(1).saturatingMul(count)

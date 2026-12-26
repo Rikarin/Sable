@@ -804,11 +804,11 @@ extension FunctionLowering {
 
         var rebuilt = use
         if let call = use as? BoundCall {
-            let made = BoundCall(call.syntax, on, call.function, call.arguments, type: call.type)
+            let made = BoundCall(call.syntax, on, call.function, call.arguments, type: call.type, crosses: call.crosses)
             made.substitution = call.substitution
             rebuilt = made
         } else if let access = use as? BoundFieldAccess {
-            let made = BoundFieldAccess(access.syntax, on, access.field, type: access.type)
+            let made = BoundFieldAccess(access.syntax, on, access.field, type: access.type, crosses: access.crosses)
             made.substitution = access.substitution
             rebuilt = made
         }
@@ -1265,7 +1265,7 @@ extension FunctionLowering {
             erasedResultType = callSubstitution.lookup(layouts[erasedFrom].parameter)
         }
 
-        let rebuilt = BoundCall(call.syntax, call.receiver, call.function, arguments, type: erasedResultType ?? call.type)
+        let rebuilt = BoundCall(call.syntax, call.receiver, call.function, arguments, type: erasedResultType ?? call.type, crosses: call.crosses)
         rebuilt.substitution = callSubstitution
         checkedCalls.insert(rebuilt)
         openingCall = rebuilt
@@ -1657,11 +1657,14 @@ extension FunctionLowering {
     /// The instance of a generic protocol that a type known by its metadata
     /// conforms to by a protocol it is known to conform to, 'H<Int>' by
     /// 'One' for 'protocol One: H<Int>', and that protocol's existential.
-    /// 'refining', for a protocol that refines a generic one, itself.
+    /// 'refining', for a protocol that refines a generic one, itself: not
+    /// one of its own Self, 'protocol Cannibal: Eats<Self>', as no existential
+    /// is given for what a value's own type is asked for (#2724).
     fn refinedInstance(_ opened: TypeParameterSymbol, _ owner: NamedTypeSymbol, refining: Bool = false) -> (protocolType: NamedTypeSymbol, existential: TypeSymbol)? {
         let definition = owner.originalDefinition
         if refining {
-            if !Conversions.supertypes(definition).contains(where: { ($0 as? NamedTypeSymbol)?.isConstructed ?? false }) {
+            let refined = Conversions.supertypes(definition)
+            if !refined.contains(where: { ($0 as? NamedTypeSymbol)?.isConstructed ?? false }) || refined.contains(where: { Conversions.isOfProtocolSelf($0) }) {
                 return none
             }
         } else if definition.typeParameters.isEmpty {
@@ -1735,7 +1738,7 @@ extension FunctionLowering {
             map[parameters[i]] = sub(instance.protocolType.typeArguments[i])
         }
 
-        let made = BoundCall(call.syntax, selfAs, callee, call.arguments, type: call.type)
+        let made = BoundCall(call.syntax, selfAs, callee, call.arguments, type: call.type, crosses: FunctionLowering.knownCrossing(call))
         made.substitution = TypeSubstitution(map)
         calledAsItself = selfAs
 
@@ -1889,7 +1892,7 @@ extension FunctionLowering {
                 }
             }
 
-            let made = BoundCall(call.syntax, selfAs, callee, reads, type: call.type)
+            let made = BoundCall(call.syntax, selfAs, callee, reads, type: call.type, crosses: FunctionLowering.knownCrossing(call))
             made.substitution = SilGen.withAssociatedTypes(callee, TypeSubstitution(map))
             let value = expression(made)
             evaluated.remove(selfAs)
@@ -1911,7 +1914,7 @@ extension FunctionLowering {
         // not made: the existential's, where the member's protocol refines a
         // generic one, which its body may use a member of (#1697).
         if let instance = refinedInstance(opened, owner, refining: true), !generator.conformingTypes(owner.originalDefinition, tryingEach: true, generic: true).isEmpty {
-            let made = BoundCall(call.syntax, receiver, callee, reads, type: call.type)
+            let made = BoundCall(call.syntax, receiver, callee, reads, type: call.type, crosses: FunctionLowering.knownCrossing(call))
             made.substitution = call.substitution
             if let value = throughRefined(made, callee, bound, opened, selfValue, instance), current != none {
                 branch(after, returnsValue ? [value] : [])

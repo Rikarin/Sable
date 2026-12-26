@@ -1791,6 +1791,17 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
     return ipc_unsupported();
 }
 
+static PlatformHandle local_presence(const char *name, int flags, const char *group) {
+    (void)name;
+    (void)flags;
+    (void)group;
+    return ipc_unsupported();
+}
+
+static void local_absent(PlatformHandle presence) {
+    (void)presence;
+}
+
 static int local_accept(PlatformPipe pipe) {
     (void)pipe;
     return ipc_unsupported();
@@ -1804,6 +1815,12 @@ static PlatformPipe local_writer(PlatformPipe pipe) {
 static PlatformPipe local_connect(const char *name, int flags) {
     (void)name;
     (void)flags;
+    return ipc_unsupported();
+}
+
+static int64_t local_message_part(PlatformPipe pipe, bool *more) {
+    (void)pipe;
+    *more = false;
     return ipc_unsupported();
 }
 
@@ -1902,6 +1919,17 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
     (void)port;
     (void)input;
     (void)output;
+    ipc_unsupported();
+    return false;
+}
+
+static PlatformHandle serial_copy(PlatformPipe port) {
+    (void)port;
+    return ipc_unsupported();
+}
+
+static bool serial_drain(PlatformHandle port) {
+    (void)port;
     ipc_unsupported();
     return false;
 }

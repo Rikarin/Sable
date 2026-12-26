@@ -7,6 +7,7 @@ module Compiler.Symbols
 //     sable test compiler/src compiler/tests
 
 import Compiler.Syntax
+import Sable.Math
 import Sable.Syntax
 import Sable.Testing
 
@@ -169,4 +170,115 @@ fn aBlocksBitsAreEachTheirOwn() {
     expect(both == bits && both != other)
     bits[63] = false
     expect(!bits[63] && bits[0] && bits[64])
+}
+
+/// A pattern of an integer, or of all from it to 'high'.
+fn number(_ value: Int, to high: Int? = none) -> LoweredPattern =>
+    Exhaustiveness.leaf(Exhaustiveness.intervalConstructor(BigInt(value), BigInt(high ?? value), BigInt(.min), BigInt(.max)))
+
+/// How many patterns are looked at to ask after each arm whether it is
+/// useful, and after them all what is missing; and what is.
+fn asked(_ arms: LoweredPattern[], _ type: TypeSymbol, _ compilation: Compilation) -> (looked: Int, useless: Int[], missing: String[]) {
+    let checker = Exhaustiveness(compilation.core, .empty)
+    let taken = CoveredRows(checker, type)
+    var useless: Int[] = []
+    for i in 0..<arms.count {
+        let useful = taken.isUseful(arms[i])
+
+        // As all the rows before it, asked together, say.
+        if arms.count < 50 {
+            expect(useful == Exhaustiveness(compilation.core, .empty).isUseful(arms[..<i].toArray(), arms[i], type), "\(i)")
+        }
+
+        if !useful {
+            useless.append(i)
+        }
+
+        taken.add(arms[i])
+    }
+
+    let missing = checker.missing(arms, type)
+    return (looked: checker.looked, useless: useless, missing: missing)
+}
+
+// Every arm was asked of all those before it, and every piece of the integers
+// of every arm: 16,000 of them took 29 s (#2635).
+@test
+fn theArmsOfAMatchTakeWorkThatGrowsWithTheirNumber() {
+    let compilation = walked("enum E { \((0..<1600).map({ "C\($0)" }).joined(separator: ", ")) }\n")
+    let core = compilation.core
+    let cases = DerivedBodies.enumCases(type(compilation, "E"))
+    fn each(_ n: Int) -> Int[] {
+        // Out of order, and in several runs.
+        let numbers = asked((0..<n).map { number(($0 * 7919 % n) * 2) }, core.int, compilation)
+        expect(numbers.useless.isEmpty && numbers.missing.count == 4, "\(numbers.useless) \(numbers.missing)")
+        let optional = OptionalTypeSymbol(core.int)
+        let holds = Exhaustiveness.someConstructor(optional)
+        let held = asked((0..<n).map { ConstructorPattern(holds, [number($0)]) as LoweredPattern }, optional, compilation)
+        expect(held.useless.isEmpty && held.missing.first == "none", "\(held.useless) \(held.missing)")
+        let named = asked((0..<n).map { Exhaustiveness.leaf(Exhaustiveness.enumConstructor(cases[$0])) as LoweredPattern }, type(compilation, "E"), compilation)
+        expect(named.useless.isEmpty && named.missing.count == (n == 1600 ? 0 : 4), "\(named.useless) \(named.missing)")
+        return [numbers.looked, held.looked, named.looked]
+    }
+
+    let few = each(400)
+    let many = each(1600)
+    for i in 0..<few.count {
+        expect(few[i] >= 400 && many[i] < 6 * few[i], "\(few) \(many)")
+    }
+}
+
+// What the lookups say is what asking all the rows does.
+@test
+fn anArmIsUsefulWhereItMatchesWhatNoneBeforeItDoes() {
+    let compilation = walked("")
+    let core = compilation.core
+    let numbers = [number(5), number(3), number(4), number(3, to: 5), number(3, to: 6), number(6), number(8, to: 10), number(7), number(1, to: 12), number(2), number(-3, to: 20), number(0, to: 3), WildPattern(), number(100)]
+    expect(asked(numbers, core.int, compilation).useless == [3, 5, 9, 11, 13])
+
+    let optional = OptionalTypeSymbol(core.int)
+    let holds = Exhaustiveness.someConstructor(optional)
+    let nothing = Exhaustiveness.leaf(Exhaustiveness.noneConstructor())
+    let held: LoweredPattern[] = [
+        ConstructorPattern(holds, [number(1)]),
+        AlternativesPattern([ConstructorPattern(holds, [number(1)]), nothing]),
+        nothing,
+        ConstructorPattern(holds, [AlternativesPattern([number(1), number(2)])]),
+        ConstructorPattern(holds, [number(1, to: 2)]),
+        ConstructorPattern(holds, [WildPattern()]),
+        WildPattern()
+    ]
+    expect(asked(held, optional, compilation).useless == [2, 4, 6])
+
+    let tuple = TupleTypeSymbol([core.int, core.bool], [none, none])
+    let pair = Exhaustiveness.tupleConstructor(tuple)
+    let yes = Exhaustiveness.leaf(Exhaustiveness.boolConstructor(true))
+    let no = Exhaustiveness.leaf(Exhaustiveness.boolConstructor(false))
+    let pairs: LoweredPattern[] = [
+        ConstructorPattern(pair, [number(1), yes]),
+        ConstructorPattern(pair, [number(1), WildPattern()]),
+        ConstructorPattern(pair, [number(1), no]),
+        ConstructorPattern(pair, [WildPattern(), yes]),
+        ConstructorPattern(pair, [number(2), yes]),
+        ConstructorPattern(pair, [WildPattern(), no]),
+        WildPattern()
+    ]
+    let told = asked(pairs, tuple, compilation)
+    expect(told.useless == [2, 4, 6] && told.missing.isEmpty, "\(told)")
+}
+
+// Each name a declaration does not find was looked for in every top-level
+// binding (#2610): they are gathered once, each with what declares it first.
+@test
+fn theLocalsOfTheTopLevelCodeAreGatheredOnce() {
+    let options = ParseOptions.host
+    let text = "let a = 1\nvar (b, c) = (2, 3)\nvar a = 4\nguard let d = Int(\"5\") else { let e = 1; fatalError(\"\\(e)\") }\nfn f() -> Int => a + b + d + e\nprint(f())\n"
+    let tree = SourceFile("m.sb", .parse(text, options))
+    let compilation = Compilation([tree], options)
+    expect(compilation.topLevelLocals == none)
+    expect(compilation.topLevelLocal("a", tree) == .LetKeyword)
+    let gathered = require(compilation.topLevelLocals)
+    expect(gathered.count == 4 && gathered["b"] == .VarKeyword && gathered["c"] == .VarKeyword && gathered["d"] == .LetKeyword, "\(gathered)")
+    compilation.topLevelLocals = ["x": .VarKeyword]
+    expect(compilation.topLevelLocal("x", tree) == .VarKeyword && compilation.topLevelLocal("a", tree) == none)
 }

@@ -1,0 +1,99 @@
+module ProgramEndTests
+
+// A program that sets telemetry up and returns from its main without
+// 'shutdown' ends all the same, and sends what it holds. Such a program is
+// this test program, run again for the one test 'leavesTelemetryOn', which
+// does as the environment says: 'ending' starts it, waits for so long at
+// most, and ends it if it has not ended by then. Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import OtlpGrpcSupport
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
+import Sable.Process
+import Sable.Testing
+import Sable.Time
+
+// What the program keeps to its end, as one that forgets 'shutdown' may.
+struct Left {
+    static let telemetry: Mutex<OpenTelemetry?> = Mutex(none)
+    static let logger: Mutex<Logger?> = Mutex(none)
+    static let tasks: Mutex<Task<Void>[]> = Mutex([])
+}
+
+let named = "SABLE_TEST_LEFT_COLLECTOR"
+
+@test
+fn leavesTelemetryOn() async {
+    let collector = Runtime.environment(named) ?? ""
+    var options = OpenTelemetryOptions(resource: Resource([KeyValue("service.name", "left")]))
+    options.metricInterval = .seconds(3600)
+    options.spanInterval = .seconds(3600)
+    options.logInterval = .seconds(3600)
+    options.endpoint = collector
+    options.exportProtocol = .Grpc
+    if collector.isEmpty {
+        let fake = FakeHttpHandler()
+        fake.respond(.ok, always: true)
+        options.exporter = OtlpExporter(resource: options.resource, pipeline: fake)
+    }
+
+    let telemetry = OpenTelemetry(options)
+    let log = LoggerFactory(sinks: [telemetry.logSink]).logger("left")
+    Left.telemetry.withLock { $0 = telemetry }
+    Left.logger.withLock { $0 = log }
+    Tracer("left").withSpan("first") { _ in }
+    if !collector.isEmpty {
+        // A connection is kept from here on.
+        await telemetry.flush()
+        Tracer("left").withSpan("last") { _ in }
+        log.info("the last line")
+    }
+}
+
+@test
+fn leavesAPeriodicReaderOn() {
+    // A sleep of an hour in each: a reader's, a span processor's and a
+    // remote sampler's.
+    let reader = MetricReader()
+    let processor = BatchSpanProcessor(InMemorySpanExporter())
+    let collector = FakeHttpHandler()
+    collector.respond(.ok, always: true)
+    let sampler = JaegerRemoteSampler(serviceName: "left", endpoint: "http://sampler:5778/sampling", pollingInterval: .seconds(3600), pipeline: collector)
+    let tasks = [
+        reader.exportPeriodically(to: ConsoleExporter { _ in }, every: .seconds(3600)), processor.exportPeriodically(every: .seconds(3600)),
+        sampler.start(),
+    ]
+    Left.tasks.withLock { $0 = tasks }
+}
+
+// This program run for the one test, with the collector: how it ended; none
+// where it had not, 25 seconds later, and was ended. What waits for it here is
+// less patient than what ends a test's process that goes on (30 seconds).
+fn ending(_ test: String, collector: String) async -> Completed? {
+    let command = Command(Runtime.executablePath()).arguments(["--run-test", "ProgramEndTests.\(test)"]).environment(named, collector)
+    return try? await withTimeout(.seconds(25)) { try await command.output(input: "") }
+}
+
+@test(arguments: ["leavesTelemetryOn", "leavesAPeriodicReaderOn"])
+fn aProgramThatLeavesTelemetryOnEnds(_ test: String) async {
+    guard let ended = await ending(test, collector: "") else {
+        recordFailure("the program had not ended 25 s after it began")
+        return
+    }
+
+    expect(ended.succeeded, "\(ended.errors)")
+}
+
+@test
+fn whatAProgramHoldsAsItEndsIsSentAndItsConnectionKeepsItNot() async {
+    let collector = await GrpcCollector.start()
+    let ended = await ending("leavesTelemetryOn", collector: collector.endpoint)
+    expect(ended != none && ended!.succeeded, "the program had not ended 25 s after it began, or failed")
+    let calls = collector.calls.map { $0.method }
+    assertEqual(calls.filter { $0 == "traces" }.count, 2)
+    expect(calls.contains("logs"), "the last line was not sent: \(calls)")
+    await collector.stop()
+}

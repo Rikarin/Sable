@@ -576,3 +576,142 @@ fn aReaderReadAgainAfterAnErrorGoesOnWhereItWas() async {
     await readsOnAfterAnError("lzma", LzmaDecoder.self, Lzma.compress(bytes), bytes)
     await readsOnAfterAnError("xz", XzDecoder.self, Xz.compress(bytes), bytes)
 }
+
+/// A writer that fails at the calls counted down to, and keeps the bytes of
+/// the others.
+final class Faulty: Writer {
+    var bytes: U8[] = []
+    var failures: Int = 0
+    var flushFailures: Int = 0
+    var calls: Int = 0
+
+    init() { }
+
+    fn write(_ part: U8[:]) throws(IoError) {
+        calls += 1
+        if failures > 0 {
+            failures -= 1
+            throw .TimedOut
+        }
+
+        bytes.append(contentsOf: part)
+    }
+
+    fn flush() throws(IoError) {
+        if flushFailures > 0 {
+            flushFailures -= 1
+            throw .Disconnected
+        }
+    }
+}
+
+/// The same, written to by a task.
+final class FaultyTask: AsyncWriter {
+    let sink: Faulty
+
+    init(_ sink: Faulty) {
+        self.sink = sink
+    }
+
+    fn write(_ part: U8[:]) async throws(IoError) {
+        try sink.write(part)
+    }
+}
+
+// Bytes no encoder makes smaller.
+fn noise(_ count: Int) -> U8[] {
+    var state: U64 = 88172645463325252
+    var bytes: U8[] = []
+    for _ in 0..<count {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        bytes.append(.truncating(state))
+    }
+
+    return bytes
+}
+
+/// A stream with a hole is not finished without a word (#3718).
+@test
+fn aFailedWriteIsThrownFromThenOn() throws {
+    // In finish(), in flush() and in write().
+    let sink = Faulty()
+    let gzip = GzipWriter(sink)
+    try gzip.write([1, 2, 3])
+    sink.failures = 1
+    expectThrows(saying: IoError.TimedOut.description()) { try gzip.finish() }
+    expectThrows(saying: IoError.TimedOut.description()) { try gzip.finish() }
+    expectThrows(saying: IoError.TimedOut.description()) { try gzip.write([4]) }
+
+    let flushed = Faulty()
+    let zlib = ZlibWriter(flushed)
+    try zlib.write([1, 2, 3])
+    flushed.failures = 1
+    expectThrows(saying: IoError.TimedOut.description()) { try zlib.flush() }
+    expectThrows(saying: IoError.TimedOut.description()) { try zlib.flush() }
+    expectThrows(saying: IoError.TimedOut.description()) { try zlib.finish() }
+
+    let written = Faulty()
+    let bzip2 = Bzip2Writer(written, encoder: Bzip2Encoder(level: 1))
+    written.failures = 1
+    expectThrows(saying: IoError.TimedOut.description()) { try bzip2.write(noise(120_000)) }
+    let calls = written.calls
+    expectThrows(saying: IoError.TimedOut.description()) { try bzip2.write(noise(120_000)) }
+    expectThrows(saying: IoError.TimedOut.description()) { try bzip2.finish() }
+    expect(written.calls == calls && written.bytes.isEmpty)
+}
+
+@test
+fn aFailedFlushOfTheWriterIsThrownFromThenOn() throws {
+    let sink = Faulty()
+    let gzip = GzipWriter(sink)
+    sink.flushFailures = 1
+    expectThrows(saying: IoError.Disconnected.description()) { try gzip.finish() }
+    expectThrows(saying: IoError.Disconnected.description()) { try gzip.finish() }
+}
+
+@test
+fn lettingGoAfterAFailureWritesNothing() throws {
+    let sink = Faulty()
+    sink.failures = 1
+    do {
+        let gzip = GzipWriter(sink)
+        expectThrows(saying: IoError.TimedOut.description()) { try gzip.flush() }
+    }
+
+    expect(sink.calls == 1 && sink.bytes.isEmpty)
+
+    // One that never failed still ends its stream.
+    do {
+        let gzip = GzipWriter(sink)
+        try gzip.write([1, 2, 3])
+    }
+
+    expect(try Gzip.decompress(sink.bytes) == [1, 2, 3])
+}
+
+@test
+fn aFailedWriteOfATaskIsThrownFromThenOn() async throws {
+    let sink = Faulty()
+    let gzip = AsyncGzipWriter(FaultyTask(sink))
+    try await gzip.write([1, 2, 3])
+    sink.failures = 1
+    await expectThrows(saying: IoError.TimedOut.description()) { try await gzip.finish() }
+    await expectThrows(saying: IoError.TimedOut.description()) { try await gzip.finish() }
+
+    let flushed = Faulty()
+    let zlib = AsyncZlibWriter(FaultyTask(flushed))
+    flushed.failures = 1
+    await expectThrows(saying: IoError.TimedOut.description()) { try await zlib.flush() }
+    await expectThrows(saying: IoError.TimedOut.description()) { try await zlib.flush() }
+    await expectThrows(saying: IoError.TimedOut.description()) { try await zlib.finish() }
+
+    let written = Faulty()
+    let bzip2 = AsyncBzip2Writer(FaultyTask(written), encoder: Bzip2Encoder(level: 1))
+    written.failures = 1
+    await expectThrows(saying: IoError.TimedOut.description()) { try await bzip2.write(noise(120_000)) }
+    await expectThrows(saying: IoError.TimedOut.description()) { try await bzip2.write([1]) }
+    await expectThrows(saying: IoError.TimedOut.description()) { try await bzip2.finish() }
+    expect(written.calls == 1)
+}

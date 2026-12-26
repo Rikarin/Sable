@@ -213,3 +213,69 @@ unsafe fn endWindow() throws -> Int {
     }
 }
 #endif
+
+// What a handler holds, which says when it is let go of.
+@immutable
+final class HandlersEnd {
+    let ended: Atomic<Bool>
+
+    init(_ ended: Atomic<Bool>) {
+        self.ended = ended
+    }
+
+    deinit {
+        ended.store(true)
+    }
+}
+
+fn counting(_ runs: Atomic<Int>, _ ended: Atomic<Bool>, until go: CountdownLatch) -> SignalRegistration {
+    let end = HandlersEnd(ended)
+    return try! Signals.handle(.Interrupt) { _ in
+        _ = end
+        runs.add(1)
+        while !go.isSet {
+            await Task.yield()
+        }
+    }
+}
+
+// A signal that came before the handler was canceled does not run it after
+// (#3396).
+@test
+fn aCanceledHandlerIsNotRunForWhatCameBefore() async {
+    let runs = Atomic(0)
+    let ended = Atomic(false)
+    let go = CountdownLatch(count: 1)
+    let registration = counting(runs, ended, until: go)
+    expect(Signals.raise(.Interrupt))
+    while runs.load() == 0 {
+        await Task.yield()
+    }
+
+    // The next comes while the first is at work.
+    expect(Signals.raise(.Interrupt))
+    registration.cancel()
+    go.countDown()
+    while !ended.load() {
+        await Task.yield()
+    }
+
+    assertEqual(runs.load(), 1)
+}
+
+@test
+fn aCanceledTaskIsGivenNoSignalThatCameBefore() async {
+    let signals = try! Signals.on(.Interrupt)
+    expect(Signals.raise(.Interrupt))
+    let going = Task.detached {
+        while !Task.isCanceled {
+            await Task.yield()
+        }
+
+        var iterator = signals.makeAsyncIterator()
+        return await iterator.next()
+    }
+
+    going.cancel()
+    expect(await going.value == none)
+}

@@ -2,6 +2,9 @@ module HybridCacheTests
 
 import Sable.Caching
 import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Diagnostics
+import Sable.Serialize
 import Sable.Testing
 import Sable.Time
 
@@ -178,7 +181,7 @@ async fn aWaiterOfAnotherTypeMakesItsOwn() {
 
 @test
 async fn entriesExpireInMemoryAndInTheDistributedCacheByTheirOptions() {
-    let clock = TestClock()
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
     let shared = MemoryDistributedCache(clock: clock)
     let cache = HybridCache(distributed: shared, entryOptions: CacheEntryOptions(expiresAfter: .minutes(10)), localOptions: CacheEntryOptions(expiresAfter: .minutes(1)), clock: clock)
     _ = try! await cache.getOrCreate("k") { 1 }
@@ -216,13 +219,13 @@ async fn aLengthPastTheBytesIsNoEntry(bytes: U8[]) {
     assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k") { 6 }, 5)
 }
 
-// The key a tag's generation is kept under.
+// The key a tag's stamp is kept under.
 fn tagKey(_ tag: String) -> String {
     return "\u{1}tag:" + tag
 }
 
-// Bytes that say no generation make the entries of the tag misses, until
-// the tag is removed again.
+// Bytes that are no stamp make the entries of the tag misses, and are written
+// over as one is made.
 @test(arguments: [
     [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
     [0x40, 0, 0, 0, 0, 0, 0, 0],
@@ -230,8 +233,11 @@ fn tagKey(_ tag: String) -> String {
     [1, 2, 3],
     [],
     [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 1, 1, 1, 1, 1, 1, 1],
+    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 1, 1, 1, 1, 1, 1, 1],
 ])
-async fn bytesThatAreNoTagsGenerationAreAMiss(bytes: U8[]) {
+async fn bytesThatAreNoTagsStampAreAMiss(bytes: U8[]) {
     let shared = MemoryDistributedCache()
     try! await HybridCache(distributed: shared).set("k", 1, tags: ["t"])
     try! await shared.set(tagKey("t"), bytes, options: CacheEntryOptions())
@@ -243,11 +249,11 @@ async fn bytesThatAreNoTagsGenerationAreAMiss(bytes: U8[]) {
     assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 4 }, 3)
 }
 
-// The greatest generation there may be is counted on from.
+// A tag whose stamp is of the last moment there may be is removed again.
 @test
-async fn aTagsGreatestGenerationIsRemovedAgain() {
+async fn aTagsLastStampIsRemovedAgain() {
     let shared = MemoryDistributedCache()
-    try! await shared.set(tagKey("t"), [0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], options: CacheEntryOptions())
+    try! await shared.set(tagKey("t"), [0x40, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1], options: CacheEntryOptions())
     let cache = HybridCache(distributed: shared)
     for i in 0..<3 {
         assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { i }, i)
@@ -405,4 +411,550 @@ async fn anEntryMadeAfterAnothersTagRemovalIsFoundByAll(sets: Bool) {
 
     assertEqual(second, 1)
     assertEqual(try! await there.getOrCreate("l", tags: ["t"]) { 2 }, 2)
+}
+
+// A number, but for those below 0, which cannot be written.
+@derive(Equatable, Debug)
+struct Fussy: Serializable, Sendable {
+    var n: Int
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        if n < 0 {
+            throw .InvalidValue(path: "$", reason: "cannot be written")
+        }
+
+        try n.encode(to: encoder)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Fussy {
+        return Fussy { n: try .decode(from: decoder) }
+    }
+
+    static fn describe<S: Describer>(to describer: S) { }
+}
+
+// A value that cannot be encoded changes neither cache (#6284): it used to
+// be served from memory all the same.
+@test
+async fn whatCannotBeEncodedIsNotSet() throws {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: shared)
+    await expectThrows(SerializeError.self) { try await cache.set("k", Fussy { n: -1 }) }
+    assertEqual(try await cache.getOrCreate("k") { Fussy { n: 1 } }, Fussy { n: 1 })
+    await expectThrows(SerializeError.self) { try await cache.set("k", Fussy { n: -2 }) }
+    assertEqual(try await cache.getOrCreate("k") { Fussy { n: 3 } }, Fussy { n: 1 })
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("k") { Fussy { n: 4 } }, Fussy { n: 1 })
+    // Made, it is not kept either.
+    await expectThrows(SerializeError.self) { _ = try await cache.getOrCreate("made") { Fussy { n: -3 } } }
+    assertEqual(try await cache.getOrCreate("made") { Fussy { n: 5 } }, Fussy { n: 5 })
+    // With no distributed cache nothing is encoded.
+    let alone = HybridCache()
+    try await alone.set("k", Fussy { n: -4 })
+    assertEqual(try await alone.getOrCreate("k") { Fussy { n: 6 } }, Fussy { n: -4 })
+}
+
+// What is being made for the key is still made for those who wait, and
+// kept, where a `set` of it failed.
+@test
+async fn aSetThatFailsLeavesWhatIsBeingMade() throws {
+    let cache = HybridCache(distributed: MemoryDistributedCache())
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let making = Task.spawn {
+        return try! await cache.getOrCreate("k") {
+            reached.succeed(true)
+            _ = await gate.value()
+            return Fussy { n: 1 }
+        }
+    }
+
+    _ = await reached.value()
+    await expectThrows(SerializeError.self) { try await cache.set("k", Fussy { n: -1 }) }
+    gate.succeed(true)
+    assertEqual(await making.value, Fussy { n: 1 })
+    assertEqual(try await cache.getOrCreate("k") { Fussy { n: 2 } }, Fussy { n: 1 })
+}
+
+// What of the distributed cache is held at a gate, or fails.
+@derive(Equatable, Debug)
+enum Touched {
+    Read
+    Write
+    Removal
+}
+
+// A distributed cache whose first operation of the kind waits at a gate,
+// before the entry is changed.
+@immutable
+final class Holding: DistributedCache {
+    let inner: MemoryDistributedCache
+    let held: Touched
+    let isHeld: Atomic<Bool>
+    let reached: Promise<Bool, Never>
+    let gate: Promise<Bool, Never>
+
+    init(_ held: Touched) {
+        inner = MemoryDistributedCache()
+        self.held = held
+        isHeld = Atomic(false)
+        reached = Promise()
+        gate = Promise()
+    }
+
+    async fn pass(_ touched: Touched) {
+        if touched == held && isHeld.exchange(false) {
+            reached.succeed(true)
+            _ = await gate.value()
+        }
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        await pass(.Read)
+        return try await inner.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        await pass(.Write)
+        try await inner.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws { }
+
+    async fn remove(_ key: String) throws {
+        await pass(.Removal)
+        try await inner.remove(key)
+    }
+}
+
+// Whoever asks while the distributed cache still removes the key, or its
+// tag, or sets the key, may be given the old value or the new; whoever asks
+// after that returned is not given the old one (#3884).
+@test(arguments: [Change.TagRemoved, .KeyRemoved, .KeySet], [true, false])
+async fn whatIsReadWhileItIsRemovedIsNotServedAfter(change: Change, isInMemory: Bool) throws {
+    let shared = Holding(change == .KeyRemoved ? .Removal : .Write)
+    let cache = HybridCache(distributed: shared)
+    try await (isInMemory ? cache : HybridCache(distributed: shared)).set("k", 1, tags: ["t"])
+    shared.isHeld.store(true)
+    let changing = Task.spawn {
+        match change {
+            case .TagRemoved => try! await cache.removeByTag("t")
+            case .KeyRemoved => try! await cache.remove("k")
+            case .KeySet     => try! await cache.set("k", 2, tags: ["t"])
+        }
+    }
+
+    _ = await shared.reached.value()
+    let meanwhile = Task.spawn { try! await cache.getOrCreate("k", tags: ["t"]) { 2 } }
+    await Task.settle()
+    shared.gate.succeed(true)
+    await changing.value
+    let given = await meanwhile.value
+    expect(given == 1 || given == 2)
+    assertEqual(try await cache.getOrCreate("k", tags: ["t"]) { 2 }, 2)
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 2 }, 2)
+}
+
+// What is read from the distributed cache is kept in memory for no longer
+// than the call says, nor than it had left there (#3885).
+@test
+async fn whatIsReadIsKeptNoLongerThanItLasts() throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let shared = MemoryDistributedCache(clock: clock)
+    let one = HybridCache(distributed: shared, clock: clock)
+    let other = HybridCache(distributed: shared, clock: clock)
+    let ten = CacheEntryOptions(expiresAfter: .seconds(10))
+    _ = try await one.getOrCreate("k", options: ten) { "old" }
+    _ = try await one.getOrCreate("long") { "old" }
+    _ = try await one.getOrCreate("ever", options: CacheEntryOptions()) { "old" }
+    await clock.advance(by: .seconds(9))
+    // One says how long, and one leaves it to the entry.
+    assertEqual(try await other.getOrCreate("k", options: ten) { "new" }, "old")
+    let third = HybridCache(distributed: shared, clock: clock)
+    assertEqual(try await third.getOrCreate("k") { "new" }, "old")
+    assertEqual(try await other.getOrCreate("long", options: ten) { "new" }, "old")
+    assertEqual(try await other.getOrCreate("ever") { "new" }, "old")
+    await clock.advance(by: .milliseconds(999))
+    assertEqual(other.local.get("k")?.value as? String, "old")
+    await clock.advance(by: .milliseconds(1))
+    expect(other.local.get("k") == none && third.local.get("k") == none)
+    assertEqual(try await other.getOrCreate("k", options: ten) { "new" }, "new")
+    // By the call's options, though it stays longer where it was read.
+    await clock.advance(by: .seconds(9))
+    expect(other.local.get("long") == none && one.local.get("long") != none)
+    // By the cache's own, where the entry says none.
+    await clock.advance(by: .minutes(4))
+    expect(other.local.get("ever") != none)
+    await clock.advance(by: .minutes(1))
+    expect(other.local.get("ever") == none)
+    assertEqual(try await other.getOrCreate("ever") { "new" }, "old")
+}
+
+// One whose time has come by this one's clock, and which the distributed
+// cache still has, is given and not kept.
+@test
+async fn whatHasExpiredByTheClockHereIsNotKept() throws {
+    let shared = MemoryDistributedCache()
+    try await HybridCache(distributed: shared, clock: TestClock(at: UtcDateTime.unixEpoch)).set("k", 1)
+    let late = HybridCache(distributed: shared, clock: TestClock(at: UtcDateTime.unixEpoch.adding(.days(1))))
+    assertEqual(try await late.getOrCreate("k") { 2 }, 1)
+    expect(late.local.get("k") == none)
+}
+
+// Expired entries that nobody asks for go as others are set (#3886).
+@test
+async fn whatHasExpiredGoesAsOthersAreSet() throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let cache = HybridCache(clock: clock)
+    for round in 0..<5 {
+        for i in 0..<1000 {
+            try await cache.set("\(round) \(i)", i)
+        }
+
+        await clock.advance(by: .hours(1))
+    }
+
+    expect(cache.local.count < 2000, "\(cache.local.count)")
+}
+
+// A removal by tag holds for every entry set before, though the distributed
+// cache lost what it had of the tag (#3887).
+@test(arguments: [0, 3], [true, false])
+async fn aTagIsRemovedThoughItsStampWasLost(removals: Int, isKnown: Bool) throws {
+    let shared = MemoryDistributedCache()
+    let first = HybridCache(distributed: shared)
+    for _ in 0..<removals {
+        try await first.removeByTag("t")
+    }
+
+    try await first.set("k", 1, tags: ["t"])
+    let remover = isKnown ? first : HybridCache(distributed: shared)
+    try await shared.remove(tagKey("t"))
+    try await remover.removeByTag("t")
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 2 }, 2)
+    assertEqual(try await remover.getOrCreate("k", tags: ["t"]) { 3 }, 2)
+    // And lost after the removal: nobody knows that it was not removed.
+    try await shared.remove(tagKey("t"))
+    let late = HybridCache(distributed: shared)
+    assertEqual(try await late.getOrCreate("k", tags: ["t"]) { 4 }, 4)
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 5 }, 4)
+}
+
+// What the distributed cache has of a tag gone back to what it was once, as
+// from a copy of it: what memory has of the tag is gone, and not what was
+// removed there again.
+@test
+async fn aTagsStampGoneBackIsAsIfLost() throws {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: shared)
+    try await cache.set("old", 1, tags: ["t"])
+    let was = (try await shared.get(tagKey("t")))!
+    try await cache.removeByTag("t")
+    try await cache.set("k", 1, tags: ["t"])
+    try await shared.set(tagKey("t"), was, options: CacheEntryOptions())
+    // Memory does not ask, until something of the tag is read or made.
+    assertEqual(try await cache.getOrCreate("k", tags: ["t"]) { 2 }, 1)
+    assertEqual(try await cache.getOrCreate("old", tags: ["t"]) { 2 }, 2)
+    assertEqual(try await cache.getOrCreate("k", tags: ["t"]) { 3 }, 3)
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 4 }, 3)
+}
+
+// Many entries of a tag that nobody had made at once: each is made once.
+@test
+async fn manyEntriesOfANewTagAreMadeOnceEach() {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: shared)
+    let made = Atomic(0)
+    for _ in 0..<2 {
+        var tasks: Task<Int>[] = []
+        for i in 0..<20 {
+            tasks.append(Task.spawn {
+                try! await cache.getOrCreate("\(i)", tags: ["t", "u"]) {
+                    made.add(1)
+                    return i
+                }
+            })
+        }
+
+        for (i, task) in tasks.enumerated() {
+            assertEqual(await task.value, i)
+        }
+    }
+
+    assertEqual(made.load(), 20)
+    let other = HybridCache(distributed: shared)
+    for i in 0..<20 {
+        assertEqual(try! await other.getOrCreate("\(i)") { -1 }, i)
+    }
+}
+
+// A cache of a tag for each of its entries, which come and go: a tag removed
+// is still, of those that are there.
+@test
+async fn aTagForEachEntryIsRemoved() throws {
+    let cache = HybridCache(capacity: 100)
+    for i in 0..<500 {
+        try await cache.set("\(i)", i, tags: ["user \(i)"])
+        if i % 2 == 0 {
+            try await cache.removeByTag("user \(i)")
+            assertEqual(try await cache.getOrCreate("\(i)") { -i }, -i)
+        }
+    }
+}
+
+struct Down: Error {
+    fn description() -> String {
+        return "connection refused"
+    }
+}
+
+// A distributed cache that fails to do the kinds given.
+@immutable
+final class Failing: DistributedCache {
+    let inner: MemoryDistributedCache = MemoryDistributedCache()
+    let fails: Mutex<Touched[]>
+    let asked: Atomic<Int> = Atomic(0)
+
+    init(_ fails: Touched[]) {
+        self.fails = Mutex(fails)
+    }
+
+    fn pass(_ touched: Touched) throws {
+        asked.add(1)
+        if fails.withLock({ $0.contains(touched) }) {
+            throw Down()
+        }
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        try pass(.Read)
+        return try await inner.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        try pass(.Write)
+        try await inner.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws { }
+
+    async fn remove(_ key: String) throws {
+        try pass(.Removal)
+        try await inner.remove(key)
+    }
+}
+
+// `getOrCreate` goes on without a distributed cache that fails, and tells
+// of it once (#3888).
+@test(arguments: [[Touched.Read], [.Write], [.Read, .Write, .Removal]], [[], ["t", "u"]])
+async fn aValueIsMadeThoughTheDistributedCacheFails(fails: Touched[], tags: String[]) throws {
+    let shared = Failing(fails)
+    let told = Atomic(0)
+    let cache = HybridCache(distributed: shared, onFailure: { error in
+        expect(error is Down)
+        told.add(1)
+    })
+
+    let made = Atomic(0)
+    for _ in 0..<2 {
+        let value = try await cache.getOrCreate("k", tags: tags) {
+            made.add(1)
+            return 5
+        }
+
+        assertEqual(value, 5)
+    }
+
+    assertEqual(made.load(), 1)
+    assertEqual(told.load(), 1)
+    // Not asked again and again by one call: a server that is away takes a
+    // while to be found so.
+    expect(shared.asked.load() <= 3)
+    // Back again, it is shared.
+    shared.fails.withLock { $0 = [] }
+    try await cache.remove("k")
+    assertEqual(try await cache.getOrCreate("k", tags: tags) { 6 }, 6)
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("k", tags: tags) { 7 }, 6)
+    assertEqual(told.load(), 1)
+}
+
+fn lines(_ log: FakeLogger) -> String[] {
+    return log.records.map { "\($0.level) \($0.message): \($0.field("operation") ?? "") \($0.field("error") ?? "")" }
+}
+
+// A logger is told once that the distributed cache fails, and once that it
+// works again, and of no key.
+@test
+async fn aLoggerIsToldOnceThatTheDistributedCacheFails() throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let shared = Failing([.Read])
+    let log = FakeLogger()
+    let cache = HybridCache(distributed: shared, clock: clock, logger: log)
+    let down = "Warning the distributed cache fails: get connection refused"
+    for i in 0..<20 {
+        assertEqual(try await cache.getOrCreate("user \(i)", tags: ["t"]) { i }, i)
+    }
+
+    assertEqual(lines(log), [down])
+    // Another operation that fails meanwhile is the same story.
+    shared.fails.withLock { $0 = [.Read, .Removal] }
+    await expectThrows(Down.self) { try await cache.remove("user 1") }
+    // One that fails now and then has not begun to work again, nor failed anew.
+    for i in 0..<20 {
+        shared.fails.withLock { $0 = i % 2 == 0 ? [] : [.Read] }
+        await clock.advance(by: .seconds(6))
+        _ = try await cache.getOrCreate("a \(i)") { i }
+    }
+
+    assertEqual(lines(log), [down])
+    shared.fails.withLock { $0 = [] }
+    await clock.advance(by: .seconds(10))
+    for i in 0..<20 {
+        _ = try await cache.getOrCreate("b \(i)") { i }
+    }
+
+    let up = "Info the distributed cache works again: get "
+    assertEqual(lines(log), [down, up])
+    // What works tells nothing of what fails, and that is told once too.
+    shared.fails.withLock { $0 = [.Write] }
+    for i in 0..<20 {
+        await clock.advance(by: .seconds(11))
+        _ = try await cache.getOrCreate("c \(i)") { i }
+    }
+
+    assertEqual(lines(log), [down, up, "Warning the distributed cache fails: set connection refused"])
+    expect(log.records.allSatisfy { !"\($0)".contains("user") })
+}
+
+@test
+async fn aLoggerIsToldOfAChangeThatFails() throws {
+    let shared = Failing([.Removal])
+    let log = FakeLogger()
+    let cache = HybridCache(distributed: shared, logger: log)
+    await expectThrows(Down.self) { try await cache.remove("k") }
+    await expectThrows(Down.self) { try await cache.remove("k") }
+    assertEqual(lines(log), ["Warning the distributed cache fails: remove connection refused"])
+}
+
+@test
+async fn aLoggerIsNotToldOfACancellation() throws {
+    let shared = Holding(.Read)
+    shared.isHeld.store(true)
+    let log = FakeLogger()
+    let cache = HybridCache(distributed: Canceling(shared), logger: log)
+    let asking = Task.spawn { (try? await cache.getOrCreate("k") { 1 }) ?? -1 }
+    _ = await shared.reached.value()
+    asking.cancel()
+    assertEqual(await asking.value, -1)
+    shared.gate.succeed(true)
+    await Task.settle()
+    assertEqual(lines(log), [])
+}
+
+// The services' logger is told by itself; without one the cache is silent.
+@test
+async fn servicesWithALoggerAreToldThatTheDistributedCacheFails() throws {
+    for hasLogger in [true, false] {
+        let sink = InMemoryLogSink()
+        var services = ServiceCollection()
+        if hasLogger {
+            services.addSingleton(LoggerFactory.self) { _services in LoggerFactory(sinks: [sink]) }
+        }
+
+        services.addSingleton((any DistributedCache).self) { _services in Failing([.Read, .Write]) }
+        services.addHybridCache()
+        let cache = try (try services.build()).resolve(HybridCache.self)
+        assertEqual(try await cache.getOrCreate("k") { 1 }, 1)
+        assertEqual(try await cache.getOrCreate("l") { 1 }, 1)
+        assertEqual(sink.records.map { "\($0.name) \($0.level)" }, hasLogger ? ["Sable.Caching.HybridCache Warning"] : [])
+    }
+}
+
+// The others were not told, which whoever changes something is to know; here
+// it is changed.
+@test(arguments: [Change.TagRemoved, .KeyRemoved, .KeySet])
+async fn aChangeTheDistributedCacheFailsToMakeIsThrown(change: Change) throws {
+    let shared = Failing([])
+    let cache = HybridCache(distributed: shared, onFailure: { _error in expect(false) })
+    try await cache.set("k", 1)
+    try await cache.set("tagged", 1, tags: ["t"])
+    shared.fails.withLock { $0 = [.Write, .Removal] }
+    await expectThrows(Down.self) {
+        match change {
+            case .TagRemoved => try await cache.removeByTag("t")
+            case .KeyRemoved => try await cache.remove("k")
+            case .KeySet     => try await cache.set("k", 2)
+        }
+    }
+
+    match change {
+        case .TagRemoved => {
+            // The entry the distributed cache still has is known to be old.
+            shared.fails.withLock { $0 = [] }
+            assertEqual(try await cache.getOrCreate("tagged", tags: ["t"]) { 2 }, 2)
+        }
+        case .KeyRemoved => expect(cache.local.get("k") == none)
+        case .KeySet     => assertEqual(try await cache.getOrCreate("k") { 3 }, 2)
+    }
+}
+
+// Nobody waits any more: it is no failure of the distributed cache's.
+@test
+async fn aCancellationIsNoFailure() throws {
+    let shared = Holding(.Read)
+    shared.isHeld.store(true)
+    let told = Atomic(0)
+    let cache = HybridCache(distributed: Canceling(shared), onFailure: { _error in told.add(1) })
+    let asking = Task.spawn { (try? await cache.getOrCreate("k") { 1 }) ?? -1 }
+    _ = await shared.reached.value()
+    asking.cancel()
+    assertEqual(await asking.value, -1)
+    shared.gate.succeed(true)
+    await Task.settle()
+    assertEqual(told.load(), 0)
+    assertEqual(try await cache.getOrCreate("k") { 2 }, 2)
+}
+
+// One that throws, as a client over the network does, where its task was
+// canceled.
+@immutable
+final class Canceling: DistributedCache {
+    let inner: any DistributedCache
+
+    init(_ inner: any DistributedCache) {
+        self.inner = inner
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        let found = try await inner.get(key)
+        try Task.checkCancellation()
+        return found
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws { try await inner.set(key, value, options: options) }
+    async fn refresh(_ key: String) throws { try await inner.refresh(key) }
+    async fn remove(_ key: String) throws { try await inner.remove(key) }
+}
+
+fn aToken(_ name: String, _ seconds: Int) -> (String, CacheEntryOptions) {
+    return (name, CacheEntryOptions(expiresAfter: .seconds(seconds), size: 3))
+}
+
+// A value that says how long it is good for, in both, and for whoever reads
+// it from the distributed cache (#3890).
+@test
+async fn aValueMadeSaysHowLongItLasts() throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let shared = MemoryDistributedCache(clock: clock)
+    let one = HybridCache(distributed: shared, clock: clock)
+    let other = HybridCache(distributed: shared, clock: clock)
+    assertEqual(try await one.getOrCreateWithOptions("token", tags: ["t"]) { aToken("a", 60) }, "a")
+    assertEqual(one.local.size, 3)
+    await clock.advance(by: .seconds(59))
+    assertEqual(try await one.getOrCreateWithOptions("token") { aToken("b", 60) }, "a")
+    assertEqual(try await other.getOrCreateWithOptions("token") { aToken("b", 60) }, "a")
+    await clock.advance(by: .seconds(1))
+    assertEqual(try await other.getOrCreateWithOptions("token", tags: ["t"]) { aToken("b", 60) }, "b")
+    assertEqual(try await one.getOrCreateWithOptions("token") { aToken("c", 60) }, "b")
+    try await one.removeByTag("t")
+    assertEqual(try await one.getOrCreateWithOptions("token") { aToken("c", 60) }, "c")
 }

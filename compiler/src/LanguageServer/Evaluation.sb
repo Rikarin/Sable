@@ -1,0 +1,687 @@
+module Main
+
+// What evaluating a piece of code may do, and in what order the pieces of a
+// statement are evaluated (docs/02 §2.3): what a refactoring asks before it
+// writes an expression where it is evaluated sooner, later, or more often
+// (#3125, #3126, #3146, #3147). It reads the bound tree, where a getter, an
+// operator and a call are told apart, and answers for the worse where it
+// cannot tell: a call may do anything but reach a variable that nothing but
+// the code around it holds. An arithmetic operator that ends the program is
+// not looked for, nor is what a global's initial value does.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What evaluating something may do that something else could tell.
+struct Effects {
+    /// It runs code that is not looked into, which may do anything.
+    var calls = false
+
+    /// It reads, or writes, what other code can reach: a global, an
+    /// object's property, a variable a closure keeps.
+    var readsShared = false
+    var writesShared = false
+
+    /// It may not run to its end: an index, a '!', a 'return'.
+    var leaves = false
+
+    /// The variables of the function it reads and writes, which no other
+    /// code reaches.
+    var reads = Set<Symbol>()
+    var writes = Set<Symbol>()
+
+    /// The same of the value 'self' of a 'mutating' member.
+    var readsSelf = false
+    var writesSelf = false
+
+    /// Nothing that anyone could tell: it gives the same whenever it is
+    /// evaluated, however often.
+    var isNone: Bool => !calls && !readsShared && !writesShared && !leaves && !readsSelf && !writesSelf && reads.isEmpty && writes.isEmpty
+
+    /// Whether it leaves anything behind, or may not end: code whose value
+    /// nothing uses can go where it does not.
+    var mayBeTold: Bool => calls || writesShared || leaves || writesSelf || !writes.isEmpty
+
+    /// Anything at all, for what cannot be looked into.
+    static var unknown: Effects {
+        get {
+            var all = Effects()
+            all.calls = true
+            all.leaves = true
+            return all
+        }
+    }
+
+    mutating fn add(_ other: Effects) {
+        calls = calls || other.calls
+        readsShared = readsShared || other.readsShared
+        writesShared = writesShared || other.writesShared
+        leaves = leaves || other.leaves
+        readsSelf = readsSelf || other.readsSelf
+        writesSelf = writesSelf || other.writesSelf
+        reads.formUnion(other.reads)
+        writes.formUnion(other.writes)
+    }
+
+    /// Whether it makes a difference which of the two comes first.
+    fn clashes(with other: Effects) -> Bool => disturbs(other) || other.disturbs(self)
+
+    /// Whether what this does could be told by the other.
+    fn disturbs(_ other: Effects) -> Bool {
+        if calls && (other.calls || other.readsShared || other.writesShared || other.leaves) {
+            return true
+        }
+
+        if writesShared && (other.readsShared || other.writesShared || other.leaves) {
+            return true
+        }
+
+        if writesSelf && (other.readsSelf || other.writesSelf) || leaves && (!other.writes.isEmpty || other.writesSelf) {
+            return true
+        }
+
+        return !writes.isDisjoint(with: other.reads) || !writes.isDisjoint(with: other.writes)
+    }
+}
+
+/// The evaluation of the code of one member.
+final class Evaluation {
+    let model: SemanticModel
+
+    /// The member, whose closures say which of its variables are shared.
+    let member: SyntaxNode
+
+    /// The variables of the member that a closure or a local function in it
+    /// names, or a reference is made to: any call may reach those.
+    lazy var shared: Set<Symbol> = sharedVariables()
+
+    init(_ model: SemanticModel, around node: SyntaxNode) {
+        self.model = model
+        member = SemanticModel.findMember(node.root, node.span.start) ?? node.root
+    }
+
+    /// What evaluating an expression, or running a statement, may do.
+    fn effects(of node: SyntaxNode) -> Effects {
+        let walk = EvaluationWalk(self)
+        guard walk.run(node) else {
+            return .unknown
+        }
+
+        return walk.effects
+    }
+
+    /// What changing the place an expression names does.
+    fn changing(_ place: BoundExpression) -> Effects {
+        let walk = EvaluationWalk(self)
+        walk.writes(place)
+        return walk.effects
+    }
+
+    /// What is evaluated in a statement before a part of it is, and whether
+    /// that part is evaluated later still, in a closure: an argument for an
+    /// '@autoclosure' parameter is. With 'changing', what a call changes
+    /// through an '&' argument counts as changed before its other arguments.
+    fn before(_ part: SyntaxNode, in statement: SyntaxNode, changing: Bool = false) -> (effects: Effects, isDelayed: Bool) {
+        let walk = EvaluationWalk(self)
+        walk.target = part.span
+        walk.changesFirst = changing
+        guard walk.run(statement), walk.isFound else {
+            return (effects: .unknown, isDelayed: true)
+        }
+
+        return (effects: walk.effects, isDelayed: walk.isDelayed)
+    }
+
+    fn sharedVariables() -> Set<Symbol> {
+        var found = Set<Symbol>()
+        for node in member.descendantNodes() {
+            if LanguageServer.isClosure(node) || FunctionDeclarationSyntax.cast(node) != none && node != member {
+                for token in node.descendantTokens() where SyntaxFacts.canName(token.kind as SableKind) {
+                    if let symbol = model.getSymbolOfToken(token), symbol is LocalSymbol || symbol is ParameterSymbol, !symbol.declarations.contains(where: { node.span.contains($0.span) }) {
+                        found.insert(symbol)
+                    }
+                }
+            } else if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AmpersandToken.raw, ArgumentSyntax.cast(node.parent ?? node) == none {
+                for token in unary.operand.node.descendantTokens() where SyntaxFacts.canName(token.kind as SableKind) {
+                    if let symbol = model.getSymbolOfToken(token), symbol is LocalSymbol || symbol is ParameterSymbol {
+                        found.insert(symbol)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+}
+
+/// One walk over bound code in the order it is evaluated, up to a part of
+/// it or to its end. The branches of what has some are taken together.
+final class EvaluationWalk {
+    let evaluation: Evaluation
+    var effects = Effects()
+
+    /// Where to stop, if anywhere before the end.
+    var target: TextSpan? = none
+    var isFound = false
+    var isDelayed = false
+    var changesFirst = false
+
+    init(_ evaluation: Evaluation) {
+        self.evaluation = evaluation
+    }
+
+    /// Walks what a node was bound to; false where that is not known.
+    fn run(_ node: SyntaxNode) -> Bool {
+        if let bound = evaluation.model.getBoundNode(node) {
+            visit(bound)
+            return true
+        }
+
+        // Not each statement is kept by its own syntax, nor '(e)'.
+        if let statement = ExpressionStatementSyntax.cast(node) {
+            return run(statement.expression.node)
+        }
+
+        if let statement = ReturnStatementSyntax.cast(node), let value = statement.expression {
+            return run(value.node)
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return run(parenthesized.expression.node)
+        }
+
+        return false
+    }
+
+    /// Whether a node is the part looked for, or the first of it.
+    fn reaches(_ node: BoundNode) -> Bool {
+        if isFound {
+            return true
+        }
+
+        if let wanted = target, wanted.contains(node.syntax.span) {
+            isFound = true
+        }
+
+        return isFound
+    }
+
+    fn visitAll(_ nodes: BoundNode[]) {
+        for node in nodes {
+            visit(node)
+        }
+    }
+
+    /// Walks what is not where the part looked for could be.
+    fn aside(_ walk: () -> Void) {
+        let wanted = target
+        target = none
+        walk()
+        target = wanted
+    }
+
+    /// What is done once the parts are evaluated, if it was reached.
+    fn does(_ change: (inout Effects) -> Void) {
+        if !isFound {
+            change(&effects)
+        }
+    }
+
+    fn calls() {
+        does { $0.calls = true }
+    }
+
+    fn visit(_ node: BoundNode) {
+        // What a closure does is counted where it is made: what it is given
+        // to may call it.
+        if let closure = node as? BoundClosure {
+            if let wanted = target, !isFound, node.syntax.span.contains(wanted), closure.isAutoclosure || node.syntax.span != wanted {
+                isFound = true
+                isDelayed = true
+                return
+            }
+        }
+
+        if reaches(node) {
+            return
+        }
+
+        if let expression = node as? BoundExpression {
+            visit(expression: expression)
+        } else {
+            visit(statement: node)
+        }
+    }
+
+    fn visit(statement node: BoundNode) {
+        if let function = node as? BoundLocalFunction {
+            if let wanted = target, function.syntax.span.contains(wanted) {
+                isFound = true
+                isDelayed = true
+            }
+
+            return
+        }
+
+        visitAll(node.children)
+        if node is BoundReturn || node is BoundBreak || node is BoundContinue || node is BoundYield {
+            does { $0.leaves = true }
+        }
+
+        if node is BoundThrow || node is BoundYield || node is BoundErrorStatement {
+            calls()
+        }
+
+        if let loop = node as? BoundForEach, !EvaluationWalk.isQuietlyIterated(loop.sequence.type) {
+            calls()
+        }
+
+        if let declaration = node as? BoundLocalDeclaration, declaration.local.isAsyncLet {
+            calls()
+        }
+
+        if node is BoundWhile || node is BoundRepeat {
+            // It may never end.
+            does { $0.leaves = true }
+        }
+    }
+
+    fn visit(expression node: BoundExpression) {
+        if let assignment = node as? BoundAssignment {
+            visit(assignment: assignment)
+        } else if let call = node as? BoundCall {
+            visit(call: call)
+        } else if let call = node as? BoundIndirectCall {
+            visitAll(call.children)
+            for argument in call.arguments where EvaluationWalk.isReference(argument) {
+                writes(argument)
+            }
+
+            calls()
+        } else if node is BoundClosure {
+            // Its 'return' leaves only itself.
+            let left = effects.leaves
+            visitAll(node.children)
+            does { $0.leaves = left }
+        } else if node is BoundLocalAccess || node is BoundParameterAccess || node is BoundSelfAccess {
+            visit(variable: node)
+        } else if let access = node as? BoundFieldAccess {
+            visit(field: access)
+        } else if let access = node as? BoundIndexAccess {
+            visit(access.receiver)
+            for index in access.indices {
+                visit(index)
+            }
+
+            let plain = access.indices.allSatisfy { EvaluationWalk.isPlain($0.type) }
+            if access.subscriptFunction != none || !plain {
+                calls()
+            }
+
+            let reaches = access.writesObject || !(access.receiver.type is ArrayTypeSymbol) && !EvaluationWalk.isPlain(access.receiver.type)
+            does {
+                $0.leaves = true
+                $0.readsShared = $0.readsShared || reaches
+            }
+        } else if let unary = node as? BoundUnaryOperator {
+            visit(unary: unary)
+        } else if let binary = node as? BoundBinaryOperator {
+            visitAll(binary.children)
+            if let method = binary.method, !EvaluationWalk.isQuiet(method) {
+                calls()
+            } else if binary.structural != none && !EvaluationWalk.isPlain(binary.left.type) {
+                calls()
+            }
+        } else if let conversion = node as? BoundConversion {
+            if conversion.conversionKind == .Reference {
+                place(conversion.operand)
+            } else {
+                visit(conversion.operand)
+            }
+
+            let reads = conversion.conversionKind == .Dereference
+            let traps = conversion.isForceUnwrap
+            does {
+                $0.readsShared = $0.readsShared || reads
+                $0.leaves = $0.leaves || traps
+            }
+        } else if let text = node as? BoundInterpolatedString {
+            for part in text.parts {
+                visit(part)
+                if !EvaluationWalk.isPlain(part.type) {
+                    calls()
+                }
+            }
+
+            for format in text.formats {
+                if let given = format {
+                    visit(given)
+                }
+            }
+        } else if let dictionary = node as? BoundDictionary {
+            visitAll(dictionary.children)
+            if !dictionary.entries.allSatisfy({ EvaluationWalk.isPlain($0.key.type) }) {
+                calls()
+            }
+        } else {
+            visitAll(node.children)
+            if node is BoundThrowExpression || node is BoundError || node is BoundUnboundClosure || node is BoundFunctionGroup {
+                calls()
+            }
+
+            if let attempt = node as? BoundTry, attempt.tryKind == .Force {
+                does { $0.leaves = true }
+            }
+        }
+    }
+
+    /// A variable read by its name, the value or the reference it holds.
+    fn visit(variable node: BoundExpression) {
+        if let own = node as? BoundSelfAccess {
+            if own.isMutable && !own.type.isReferenceType {
+                does { $0.readsSelf = true }
+            }
+
+            return
+        }
+
+        var variable: Symbol? = none
+        if let local = (node as? BoundLocalAccess)?.local {
+            if local.isAsyncLet {
+                calls()
+            }
+
+            variable = local.isMutable || local.isAssignedLater ? local : none
+        } else if let parameter = (node as? BoundParameterAccess)?.parameter {
+            variable = parameter.modifier == .None || parameter.modifier == .In ? none : parameter
+        }
+
+        guard let read = variable else {
+            return
+        }
+
+        let isShared = evaluation.shared.contains(read)
+        does {
+            if isShared {
+                $0.readsShared = true
+            } else {
+                $0.reads.insert(read)
+            }
+        }
+    }
+
+    fn visit(field access: BoundFieldAccess) {
+        if let receiver = access.receiver {
+            visit(receiver)
+        }
+
+        let field = access.field
+        if EvaluationWalk.isRun(field) {
+            if !EvaluationWalk.isQuiet(field) {
+                calls()
+            }
+
+            return
+        }
+
+        if field.isMutable && !field.isConstant && (access.receiver == none || field.isStatic || access.writesObject) || field.referenceKind != .Strong {
+            does { $0.readsShared = true }
+        }
+    }
+
+    fn visit(unary: BoundUnaryOperator) {
+        if unary.operatorKind == .AddressOf {
+            place(unary.operand)
+            return
+        }
+
+        visit(unary.operand)
+        if unary.operatorKind == .Move {
+            writes(unary.operand)
+        }
+
+        if unary.operatorKind == .Await || (unary.method.map { !EvaluationWalk.isQuiet($0) } ?? false) {
+            calls()
+        }
+    }
+
+    fn visit(assignment: BoundAssignment) {
+        let target = assignment.target
+        place(target)
+        let value = SemanticModel.unconverted(assignment.value) as? BoundExpression ?? assignment.value
+        if let binary = value as? BoundBinaryOperator, binary.left.syntax == target.syntax {
+            // 'x += e' reads 'x' once 'e' is evaluated.
+            visit(binary.right)
+            aside { self.visit(binary.left) }
+            if let method = binary.method, !EvaluationWalk.isQuiet(method) {
+                calls()
+            }
+        } else {
+            visit(assignment.value)
+        }
+
+        writes(target)
+        // What was there goes, and may run a 'deinit'.
+        if !EvaluationWalk.isPlain(target.type) {
+            calls()
+        }
+    }
+
+    fn visit(call: BoundCall) {
+        let function = call.function
+        var changed: BoundExpression[] = []
+        for (i, argument) in call.arguments.enumerated() where i < function.parameters.count {
+            if function.parameters[i].modifier == .InOut || function.parameters[i].modifier == .Out {
+                changed.append(argument)
+            }
+        }
+
+        if changesFirst {
+            for argument in changed {
+                writes(argument)
+            }
+        }
+
+        let changesReceiver = function.isMutating && (call.receiver.map { !ClassBound.isObject($0.type) } ?? false)
+        if let receiver = call.receiver {
+            if changesReceiver {
+                place(receiver)
+            } else {
+                visit(receiver)
+            }
+        }
+
+        var order: Int[] = []
+        for i in 0..<call.arguments.count {
+            order.append(call.swapsOperands ? call.arguments.count - 1 - i : i)
+        }
+
+        for i in order {
+            let argument = call.arguments[i]
+            if call.leftOut.contains(i) {
+                aside { self.visit(argument) }
+            } else if changed.contains(where: { $0 === argument }) {
+                place(argument)
+            } else {
+                visit(argument)
+            }
+        }
+
+        if !EvaluationWalk.isQuiet(function) {
+            calls()
+        }
+
+        for argument in changed {
+            writes(argument)
+        }
+
+        if changesReceiver {
+            writes(call.receiver!)
+        }
+    }
+
+    /// Walks what finding a place evaluates: the object it is in, and the
+    /// indices. The place itself is read, or written, only later.
+    fn place(_ node: BoundExpression) {
+        if node is BoundLocalAccess || node is BoundParameterAccess || node is BoundSelfAccess {
+            _ = reaches(node)
+            return
+        }
+
+        if let access = node as? BoundFieldAccess {
+            if reaches(node) {
+                return
+            }
+
+            if let receiver = access.receiver {
+                if access.writesObject {
+                    visit(receiver)
+                } else {
+                    place(receiver)
+                }
+            }
+        } else if let access = node as? BoundIndexAccess {
+            if reaches(node) {
+                return
+            }
+
+            if access.writesObject {
+                visit(access.receiver)
+            } else {
+                place(access.receiver)
+            }
+
+            for index in access.indices {
+                visit(index)
+            }
+        } else if let access = node as? BoundTupleElementAccess {
+            if !reaches(node) {
+                place(access.receiver)
+            }
+        } else if let unary = node as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            if !reaches(node) {
+                place(unary.operand)
+            }
+        } else if let conversion = node as? BoundConversion, conversion.conversionKind != .Dereference {
+            if !reaches(node) {
+                place(conversion.operand)
+            }
+        } else if let conversion = node as? BoundConversion {
+            visit(conversion.operand)
+        } else {
+            visit(node)
+        }
+    }
+
+    /// Whether an argument is a place given by reference.
+    static fn isReference(_ node: BoundExpression) -> Bool {
+        return (node as? BoundUnaryOperator)?.operatorKind == .AddressOf || (node as? BoundConversion)?.conversionKind == .Reference
+    }
+
+    /// That a place is written.
+    fn writes(_ node: BoundExpression) {
+        if isFound {
+            return
+        }
+
+        if node is BoundSelfAccess {
+            does { $0.writesSelf = true }
+        } else if let variable = (node as? BoundLocalAccess)?.local as Symbol? ?? (node as? BoundParameterAccess)?.parameter {
+            let isShared = evaluation.shared.contains(variable)
+            does {
+                if isShared {
+                    $0.writesShared = true
+                } else {
+                    $0.writes.insert(variable)
+                }
+            }
+        } else if let access = node as? BoundFieldAccess {
+            if EvaluationWalk.isRun(access.field) {
+                calls()
+            }
+
+            if let receiver = access.receiver, !access.writesObject, !access.field.isStatic {
+                writes(receiver)
+            } else {
+                does { $0.writesShared = true }
+            }
+        } else if let access = node as? BoundIndexAccess {
+            let runs = access.subscriptFunction != none || !access.indices.allSatisfy({ EvaluationWalk.isPlain($0.type) })
+            does {
+                $0.leaves = true
+                $0.calls = $0.calls || runs
+            }
+
+            if access.writesObject || !(access.receiver.type is ArrayTypeSymbol) {
+                does { $0.writesShared = true }
+            }
+
+            if !access.writesObject {
+                writes(access.receiver)
+            }
+        } else if let access = node as? BoundTupleElementAccess {
+            writes(access.receiver)
+        } else if let unary = node as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            writes(unary.operand)
+        } else if let conversion = node as? BoundConversion, conversion.conversionKind != .Dereference {
+            writes(conversion.operand)
+        } else if !(node is BoundDiscard) {
+            does { $0.writesShared = true }
+        }
+    }
+
+    // What is known of some declarations and types
+    // -----------------------------------------------------------------------
+
+    /// Whether reading a property runs code: a getter, or one a subclass or
+    /// a conforming type may have.
+    static fn isRun(_ field: FieldSymbol) -> Bool {
+        return field.isComputed || field.isAbstract || field.isLazy || field.isOpen || field.isOverride || field.backingField != none
+    }
+
+    /// Whether going through a sequence runs no code of the program's.
+    static fn isQuietlyIterated(_ type: TypeSymbol) -> Bool {
+        if type is ArrayTypeSymbol {
+            return true
+        }
+
+        return ["Range", "ClosedRange"].contains((type as? NamedTypeSymbol)?.name ?? "") && type.containingModule?.name == CoreLibrary.moduleName
+    }
+
+    /// Whether a getter is one of the core library's that only looks at the
+    /// value it is of: 'xs.count'.
+    static fn isQuiet(_ field: FieldSymbol) -> Bool {
+        return ["count", "isEmpty", "first", "last", "utf8Count", "indices"].contains(field.name) && field.containingModule?.name == CoreLibrary.moduleName && !field.isAbstract
+    }
+
+    /// Whether a function is an operator of the core library's on values
+    /// that hold no code of the program's.
+    static fn isQuiet(_ function: FunctionSymbol) -> Bool {
+        return function.functionKind == .Operator && function.containingModule?.name == CoreLibrary.moduleName && function.parameters.allSatisfy({ $0.modifier == .None && EvaluationWalk.isPlain($0.type) })
+    }
+
+    /// Whether a type is a number, a text, a truth value or an enum, or is
+    /// made of such: no code of the program's runs where one is compared,
+    /// described, hashed or dropped.
+    static fn isPlain(_ type: TypeSymbol) -> Bool {
+        if let optional = type as? OptionalTypeSymbol {
+            return EvaluationWalk.isPlain(optional.underlyingType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy { EvaluationWalk.isPlain($0) }
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return EvaluationWalk.isPlain(array.elementType)
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.containingModule?.name == CoreLibrary.moduleName else {
+            return false
+        }
+
+        return LanguageServer.numbers.contains(named.name) || ["Bool", "Char", "String", "Substring", "Range", "ClosedRange"].contains(named.name)
+    }
+}

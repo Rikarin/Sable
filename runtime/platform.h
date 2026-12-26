@@ -860,7 +860,7 @@ static char *file_canonical(const char *name, FileError *error);
 enum { FILE_TIME_MODIFIED = 0, FILE_TIME_ACCESSED = 1, FILE_TIME_CREATED = 2 };
 // A hard link; or a symbolic one, to a file or to a directory, which
 // Windows tells apart.
-enum { FILE_LINK_HARD = 0, FILE_LINK_FILE = 1, FILE_LINK_DIRECTORY = 2 };
+enum { FILE_LINK_HARD = 0, FILE_LINK_FILE = 1, FILE_LINK_DIRECTORY = 2, FILE_LINK_COPY = 3 };
 
 // What is at the path, or what a link there leads to.
 static bool fs_metadata(const char *name, bool follow, FileMetadata *metadata, FileError *error);
@@ -881,6 +881,9 @@ static bool fs_remove(const char *name, bool directory, FileError *error);
 static bool fs_remove_tree(const char *name, FileError *error);
 // Renamed in one step, what is at 'to' replaced, or an error.
 static bool fs_rename(const char *from, const char *to, bool replace, FileError *error);
+// A link of the kind to the target; or (FILE_LINK_COPY), the target being a
+// link, one that says what it says and is of its kind, a junction of a
+// junction.
 static bool fs_link(const char *target, const char *name, int kind, FileError *error);
 // Where the symbolic link leads, as it says it; the caller frees it.
 static char *fs_read_link(const char *name, FileError *error);
@@ -1180,12 +1183,28 @@ enum { LOCAL_CURRENT_USER = 1, LOCAL_MESSAGES = 2, LOCAL_GROUP = 4 };
 // fails if there is one already, another program's perhaps. 'group' is
 // the group's name, of LOCAL_GROUP.
 static PlatformPipe local_listen(const char *name, int flags, const char *group, bool first);
+// Whether a server of the name still listens, said apart from the pipe
+// (Windows): a pipe with no instance free is a busy server's, or one that
+// has stopped while clients of its are connected still, which keep the name.
+// The server and its connections hold it; closed as a handle is. -1 where
+// there is none to be had, and local_connect then takes it for busy.
+static PlatformHandle local_presence(const char *name, int flags, const char *group);
+// The server listens no more: a client that finds no instance free is told
+// that there is none.
+static void local_absent(PlatformHandle presence);
 // 0 once a client is connected to the instance, IO_WOULD_BLOCK before.
 static int local_accept(PlatformPipe pipe);
 // The pipe's other direction, to write by: a source of its own.
 static PlatformPipe local_writer(PlatformPipe pipe);
-// A client's end; IO_WOULD_BLOCK while every instance is taken.
+// A client's end; IO_WOULD_BLOCK while every instance is taken, not found
+// once the server has said that it listens no more.
 static PlatformPipe local_connect(const char *name, int flags);
+// The next part of a message, waited for by the pipe's reader, for a read
+// to take: how many bytes it has, 0 for a message of none, and in 'more'
+// whether the message goes on after it. LOCAL_MESSAGE_END once the other end
+// has gone; IO_WOULD_BLOCK, IO_FAILED.
+enum { LOCAL_MESSAGE_END = -16 };
+static int64_t local_message_part(PlatformPipe pipe, bool *more);
 // The process at the other end, or -1.
 static int64_t local_peer_process(PlatformPipe pipe, bool server);
 
@@ -1219,6 +1238,7 @@ typedef struct SerialSettings {
     int parity;    // none, odd, even, mark, space
     int stop_bits; // 1, 2; 3 for one and a half
     int flow;      // none, RTS/CTS, XON/XOFF
+    int lines;     // DTR and RTS (SERIAL_) as the port begins; -1 leaves them
 } SerialSettings;
 
 enum { SERIAL_DTR = 1, SERIAL_RTS = 2, SERIAL_CTS = 4, SERIAL_DSR = 8, SERIAL_RING = 16, SERIAL_CARRIER = 32 };
@@ -1230,6 +1250,12 @@ static int serial_lines(PlatformPipe port);
 static bool serial_set_line(PlatformPipe port, int line, bool on);
 static bool serial_break(PlatformPipe port, bool on);
 static bool serial_discard(PlatformPipe port, bool input, bool output);
+// A handle of its own to the port, to wait by without holding the port; -1
+// failing. By it, and on the thread that asks: until the system says that
+// the last bit has gone, out of the hardware's own buffer too where the
+// driver knows of it.
+static PlatformHandle serial_copy(PlatformPipe port);
+static bool serial_drain(PlatformHandle port);
 // Bytes waiting to be read, or (output) to go; -1 failing. 'cleared' is
 // set to the port's errors (SERIAL_ERROR_) the asking cleared, which the
 // port's events are then told of (Windows' ClearCommError says both at once;

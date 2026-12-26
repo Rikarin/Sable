@@ -1,0 +1,611 @@
+//@ run: run
+// A loop that may write an array someone else holds copies it only where it
+// writes (#2068): the check a write needs is made before the loop where the
+// loop surely writes, and else where the write is, in a loop of its own for
+// an array no one else holds.
+//=== a-loop-that-writes-nothing-copies-nothing
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn clamp(_ values: inout Int[]) {
+    for i in 0..<values.count {
+        if values[i] < 0 {
+            values[i] = 0
+        }
+    }
+}
+
+@inline(never)
+fn zero(_ xs: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        xs[i] = 0
+    }
+}
+
+struct Grid {
+    var cells: Int[]
+    @inline(never)
+    mutating fn clamp() {
+        for i in 0..<cells.count {
+            if cells[i] < 0 {
+                cells[i] = 0
+            }
+        }
+    }
+}
+
+final class Table {
+    var cells: Int[]
+    init(_ cells: Int[]) { self.cells = cells }
+    @inline(never)
+    fn clamp() {
+        for i in 0..<cells.count {
+            if cells[i] < 0 {
+                cells[i] = 0
+            }
+        }
+    }
+}
+
+@main
+fn main() {
+    // One array, and one object.
+    let original = Int[](repeating: 7, count: 1000)
+    var copy = original
+    clamp(&copy)
+    zero(&copy, 0)
+    var grid = Grid(cells: original)
+    grid.clamp()
+    let table = Table(original)
+    table.clamp()
+    print("\(copy.count + grid.cells.count + table.cells.count + original.count)")
+}
+//=== a-loop-that-writes-copies-once
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn clamp(_ values: inout Int[]) {
+    for i in 0..<values.count {
+        if values[i] < 0 {
+            values[i] = 0
+        }
+    }
+}
+
+@inline(never)
+fn zero(_ xs: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        xs[i] = 0
+    }
+}
+
+fn sum(_ xs: Int[]) -> Int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+
+    return total
+}
+
+@main
+fn main() {
+    // Three arrays: the one made, and a copy for each that is written.
+    var original = Int[](repeating: 1, count: 1000)
+    original[500] = -5
+    original[900] = -6
+    var copy = original
+    clamp(&copy)
+    clamp(&copy)
+    var other = original
+    zero(&other, 1000)
+    zero(&other, 1000)
+    print("\(sum(original)) \(sum(copy)) \(sum(other))")
+}
+//=== a-write-under-a-condition-leaves-who-else-holds-the-array
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Item {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+struct Board {
+    var cells: Int[]
+    var items: Item[]
+    var log: Int[][] = []
+
+    // Kept while the loop goes on: what is written after is not seen there.
+    mutating fn markKeeping(_ limit: Int) {
+        for i in 0..<cells.count {
+            if cells[i] > limit {
+                cells[i] = -cells[i]
+            }
+
+            if i % 2 == 0 {
+                log.append(cells)
+            }
+        }
+    }
+
+    mutating fn replace(_ limit: Int) -> Int {
+        var last = -1
+        for i in 0..<items.count {
+            if items[i].n > limit {
+                items[i] = Item(items[i].n * 10)
+                last = i
+            }
+        }
+
+        return last
+    }
+
+    mutating fn stopAt(_ limit: Int) throws -> Int {
+        for i in 0..<cells.count {
+            if cells[i] == limit {
+                throw Stop.here
+            }
+
+            if cells[i] < 0 {
+                cells[i] = 0
+            }
+        }
+
+        return cells.count
+    }
+}
+
+enum Stop: Error { here }
+
+final class Shared {
+    var cells: Int[]
+    init(_ cells: Int[]) { self.cells = cells }
+
+    // What the closure does may be to hold the field's array.
+    fn each(_ f: (Int) -> ()) {
+        for i in 0..<cells.count {
+            f(i)
+            if cells[i] % 2 == 1 {
+                cells[i] += 100
+            }
+        }
+    }
+}
+
+fn swapBoth(_ a: inout Int[], _ b: inout Int[]) {
+    for i in 0..<a.count {
+        if a[i] < b[i] {
+            let held = a[i]
+            a[i] = b[i]
+            b[i] = held
+        }
+    }
+}
+
+@main
+fn main() {
+    let cells = [1, 5, 2, 7]
+    var board = Board(cells: cells, items: [Item(1), Item(5), Item(3)])
+    board.markKeeping(3)
+    print("\(cells) \(board.cells) \(board.log)")
+    let items = board.items
+    let last = board.replace(2)
+    print("\(last) \(items.map({ $0.n })) \(board.items.map({ $0.n }))")
+    let before = board.cells
+    let stopped = try? board.stopAt(2)
+    print("\(stopped ?? -1) \(before) \(board.cells)")
+    let shared = Shared([1, 2, 3, 4])
+    var held: Int[][] = []
+    shared.each({ i in
+        if i == 1 {
+            held.append(shared.cells)
+        }
+    })
+    print("\(held) \(shared.cells)")
+    // One array held by both places.
+    var a = [1, 9, 3]
+    var b = a
+    a[0] = 0
+    b[1] = 10
+    let c = a
+    let d = b
+    swapBoth(&a, &b)
+    print("\(a) \(b) \(c) \(d)")
+    var e = [3, 1]
+    var f = e
+    swapBoth(&e, &f)
+    print("\(e) \(f)")
+}
+//=== a-write-out-of-range-traps-with-the-array-shared
+module Test
+fn mark(_ xs: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        if i > 1 {
+            xs[i] = 5
+        }
+    }
+}
+
+@main
+fn main() {
+    var xs = [1, 2, 3]
+    let held = xs
+    mark(&xs, 3)
+    print("\(xs) \(held)")
+    mark(&xs, 5)
+    print("never")
+}
+//=== a-write-past-the-loop-leaves-who-was-given-the-array-there
+//@ run: run -O2
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+enum Stop: Error { Here }
+
+final class Keep {
+    var kept: Int[] = []
+}
+
+// The array is its own up to the write under the condition, and shared at the other.
+@inline(never)
+fn f(_ v: inout Int[], _ k: Int, _ keep: Keep) throws(Stop) {
+    for i in 0..<v.count {
+        if v[i] < 0 {
+            v[i] = 0
+        }
+
+        if i == k {
+            keep.kept = v
+            v[0] = 9
+            throw .Here
+        }
+    }
+}
+
+@main
+fn main() {
+    let keep = Keep()
+    var v = Int[](repeating: 1, count: 4)
+    v[1] = -2
+    print("\((try? f(&v, 2, keep)) == none) \(keep.kept) \(v)")
+}
+//=== a-loop-left-or-gone-on-with-leaves-who-was-given-the-array
+//@ run: run -O2
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Of each way out of a loop and each way to keep the array, first with an
+// array no one else holds, whose loop asks nothing, then with one held.
+module Test
+
+enum Stop: Error { Here }
+
+final class Keep {
+    var kept: Int[] = []
+    var all: Int[][] = []
+
+    @inline(never)
+    fn take(_ v: Int[]) { all.append(v) }
+}
+
+@inline(never)
+fn call(_ f: () -> ()) { f() }
+
+@inline(never)
+fn throws1(_ v: inout Int[], _ k: Int, _ keep: Keep) throws(Stop) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i == k {
+            keep.kept = v
+            v[0] = 9
+            throw .Here
+        }
+    }
+}
+
+@inline(never)
+fn returns(_ v: inout Int[], _ k: Int, _ keep: Keep) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i == k {
+            keep.kept = v
+            v[0] = 9
+            return
+        }
+    }
+    v[1] = 8
+}
+
+@inline(never)
+fn returnsKept(_ v: inout Int[], _ k: Int) -> Int[] {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i == k {
+            let kept = v
+            v[0] = 9
+            return kept
+        }
+    }
+    return []
+}
+
+@inline(never)
+fn breaks(_ v: inout Int[], _ k: Int, _ keep: Keep) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i == k {
+            keep.kept = v
+            v[0] = 9
+            break
+        }
+    }
+    v[1] = 8
+}
+
+@inline(never)
+fn labeled(_ v: inout Int[], _ k: Int, _ keep: Keep) {
+    outer: for r in 0..<3 {
+        for i in 0..<v.count {
+            if v[i] < r { v[i] = v[i] + 1 }
+            if i == k && r == 1 {
+                keep.kept = v
+                v[0] = 9
+                break outer
+            }
+        }
+    }
+    v[1] = 8
+}
+
+@inline(never)
+fn labeledThrow(_ v: inout Int[], _ k: Int, _ keep: Keep) throws(Stop) {
+    for r in 0..<3 {
+        for i in 0..<v.count {
+            if v[i] < r { v[i] = v[i] + 1 }
+            if i == k && r == 1 {
+                keep.kept = v
+                v[0] = 9
+                throw .Here
+            }
+        }
+    }
+}
+
+@inline(never)
+fn deferred(_ v: inout Int[], _ k: Int, _ keep: Keep) throws(Stop) {
+    defer { v[0] = 9 }
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i == k {
+            keep.kept = v
+            throw .Here
+        }
+    }
+}
+
+@inline(never)
+fn deferredTurn(_ v: inout Int[], _ k: Int, _ keep: Keep) throws(Stop) {
+    for i in 0..<v.count {
+        defer { if i == k { v[0] = 9 } }
+        if v[i] < 0 { v[i] = 0 }
+        if i == k {
+            keep.kept = v
+            throw .Here
+        }
+    }
+}
+
+@inline(never)
+fn goesOnStored(_ v: inout Int[], _ k: Int, _ keep: Keep) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i == k { keep.kept = v }
+        if i > k { v[i] = 7 }
+    }
+}
+
+@inline(never)
+fn goesOnAppended(_ v: inout Int[], _ k: Int) -> Int[][] {
+    var all: Int[][] = []
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i >= k { all.append(v) }
+    }
+    return all
+}
+
+@inline(never)
+fn goesOnPassed(_ v: inout Int[], _ k: Int, _ keep: Keep) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i >= k { keep.take(v) }
+    }
+}
+
+@inline(never)
+fn goesOnCaptured(_ given: Int[], _ k: Int) -> (() -> Int[])[] {
+    var v = Int[](repeating: 1, count: given.count)
+    v[1] = -2
+    v[3] = -4
+    var all: (() -> Int[])[] = []
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        if i >= k { let now = v; all.append(() => now) }
+    }
+    return all
+}
+
+// The function's own closure, made before the loop, copies what it writes.
+@inline(never)
+fn localKeeps(_ v: inout Int[], _ keep: Keep) {
+    fn hold() { keep.take(v) }
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        call(hold)
+    }
+}
+
+@inline(never)
+fn varKeeps(_ n: Int, _ keep: Keep) {
+    var v = Int[](repeating: 1, count: n)
+    v[1] = -2
+    v[3] = -4
+    let hold = { keep.take(v) }
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+        call(hold)
+    }
+}
+
+struct Inner { var cells: Int[]; var n: Int }
+struct Board {
+    var inner: Inner
+    var other: Int[]
+
+    @inline(never)
+    mutating fn field(_ k: Int, _ keep: Keep) throws(Stop) {
+        for i in 0..<inner.cells.count {
+            if inner.cells[i] < 0 { inner.cells[i] = 0 }
+            if i == k {
+                keep.kept = inner.cells
+                inner.cells[0] = 9
+                throw .Here
+            }
+        }
+    }
+
+    @inline(never)
+    mutating fn whole(_ k: Int) -> Board[] {
+        var all: Board[] = []
+        for i in 0..<inner.cells.count {
+            if inner.cells[i] < 0 { inner.cells[i] = 0; inner.n += 1 }
+            if i >= k { all.append(self) }
+        }
+        return all
+    }
+
+    @inline(never)
+    mutating fn halfway(_ k: Int) -> Inner[] {
+        var all: Inner[] = []
+        for i in 0..<inner.cells.count {
+            if inner.cells[i] < 0 { inner.cells[i] = 0 }
+            if i >= k { all.append(inner) }
+        }
+        return all
+    }
+
+    @inline(never)
+    mutating fn crossed(_ k: Int) {
+        for i in 0..<inner.cells.count {
+            if inner.cells[i] < 0 { inner.cells[i] = 0 }
+            if i == k { other = inner.cells }
+            if other[i] > 0 && i > k { other[i] = 5 }
+        }
+    }
+}
+
+final class Holder {
+    var cells: Int[]
+    init(_ cells: Int[]) { self.cells = cells }
+    @inline(never)
+    fn run(_ k: Int, _ keep: Keep) throws(Stop) {
+        for i in 0..<cells.count {
+            if cells[i] < 0 { cells[i] = 0 }
+            if i == k { keep.kept = cells; cells[0] = 9; throw .Here }
+        }
+    }
+}
+
+@inline(never)
+fn whiles(_ v: inout Int[], _ k: Int, _ keep: Keep) {
+    var i = 0
+    while true {
+        if i == v.count { keep.kept = v; v[2] = 6; return }
+        if v[i] < 0 { v[i] = 0 }
+        if i == k { let old = v; v[0] = 9; keep.take(old); if keep.all.count > 100 { return } }
+        i += 1
+    }
+}
+
+@inline(never)
+fn repeats(_ v: inout Int[], _ k: Int, _ keep: Keep) {
+    var i = 0
+    repeat {
+        if v[i] < 0 { v[i] = 0 }
+        i += 1
+        if i > k { keep.kept = v; v[0] = 9; return }
+    } while i < v.count
+}
+
+@inline(never)
+fn bytes(_ v: inout U8[], _ k: Int) throws(Stop) -> U8[] {
+    var i = 0
+    while i + 4 <= v.count {
+        if v[i] == 0 { v.writeU32(0x01020304, at: i, endian: .Little) }
+        if i >= k { let kept = v; v[0] = 99; return kept }
+        i += 4
+    }
+    throw .Here
+}
+
+fn made(_ n: Int = 4) -> Int[] {
+    var v = Int[](repeating: 1, count: n)
+    v[1] = -2
+    if n > 3 { v[3] = -4 }
+    return v
+}
+
+fn each(_ name: String, _ body: (inout Int[], Keep) -> String) {
+    for shared in [false, true] {
+        var v = made()
+        let held = shared ? v : []
+        let keep = Keep()
+        let said = body(&v, keep)
+        print("\(name) \(shared) \(v) kept \(keep.kept) all \(keep.all) held \(held) \(said)")
+    }
+}
+
+@main
+fn main() {
+    each("throws") { v, keep in "\((try? throws1(&v, 2, keep)) == none)" }
+    each("returns") { v, keep in returns(&v, 2, keep); return "" }
+    each("returnsKept") { v, keep in "\(returnsKept(&v, 2))" }
+    each("breaks") { v, keep in breaks(&v, 2, keep); return "" }
+    each("labeled") { v, keep in labeled(&v, 2, keep); return "" }
+    each("labeledThrow") { v, keep in "\((try? labeledThrow(&v, 2, keep)) == none)" }
+    each("deferred") { v, keep in "\((try? deferred(&v, 2, keep)) == none)" }
+    each("deferredTurn") { v, keep in "\((try? deferredTurn(&v, 2, keep)) == none)" }
+    each("goesOnStored") { v, keep in goesOnStored(&v, 1, keep); return "" }
+    each("goesOnAppended") { v, keep in "\(goesOnAppended(&v, 1))" }
+    each("goesOnPassed") { v, keep in goesOnPassed(&v, 1, keep); return "" }
+    each("goesOnCaptured") { v, keep in "\(goesOnCaptured(v, 1).map({ $0() }))" }
+    each("localKeeps") { v, keep in localKeeps(&v, keep); return "" }
+    each("varKeeps") { v, keep in varKeeps(4, keep); return "" }
+    each("whiles") { v, keep in whiles(&v, 2, keep); return "" }
+    each("repeats") { v, keep in repeats(&v, 2, keep); return "" }
+    for shared in [false, true] {
+        let from = made()
+        var b = Board(inner: Inner(cells: shared ? from : made(), n: 0), other: made())
+        let keep = Keep()
+        let threw = (try? b.field(2, keep)) == none
+        print("field \(shared) \(threw) \(b.inner.cells) \(keep.kept) \(from)")
+        var c = Board(inner: Inner(cells: shared ? from : made(), n: 0), other: made())
+        let all = c.whole(1)
+        print("whole \(shared) \(c.inner.cells) \(all.map({ $0.inner.cells })) \(from)")
+        var d = Board(inner: Inner(cells: shared ? from : made(), n: 0), other: made())
+        let half = d.halfway(1)
+        print("halfway \(shared) \(d.inner.cells) \(half.map({ $0.cells })) \(from)")
+        var e = Board(inner: Inner(cells: shared ? from : made(), n: 0), other: made())
+        e.crossed(1)
+        print("crossed \(shared) \(e.inner.cells) \(e.other) \(from)")
+        let h = Holder(shared ? from : made())
+        let threwToo = (try? h.run(2, keep)) == none
+        print("holder \(shared) \(threwToo) \(h.cells) \(keep.kept) \(from)")
+        var bs = U8[](repeating: 0, count: 12)
+        let heldBytes = shared ? bs : []
+        print("bytes \(shared) \((try? bytes(&bs, 4)) ?? []) \(bs) \(heldBytes)")
+    }
+}

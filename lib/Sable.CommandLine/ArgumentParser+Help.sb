@@ -12,6 +12,7 @@ extension ArgumentParser {
     /// ```sable
     /// let parser = ArgumentParser("cp").flag("force", short: 'f').argument("from", repeats: true).argument("to")
     /// assert(parser.usage() == "Usage: cp [options] <from>... <to>")
+    /// assert(try! parser.parse(["a", "b", "dir"]).value("to") == "dir")
     /// let cc = ArgumentParser("cc").option("define", short: 'D', isRequired: true, takesSeveral: true).argument("file")
     /// assert(cc.usage() == "Usage: cc [options] --define <define>... <file>")
     /// assert(cc.help().contains("-D, --define <define>..."))
@@ -23,10 +24,11 @@ extension ArgumentParser {
     /// The help `--help` gives: what the command does, its usage, then its
     /// subcommands, arguments and options, each with its help, the
     /// options' defaults, environment variables, choices and aliases; what
-    /// is hidden is left out. Styled for a stream that shows `support`, as
-    /// clap's: the headings bold and underlined, the names of commands and
-    /// options bold. `parseOrExit` and `run` give `--help` so, as their
-    /// standard output shows.
+    /// is hidden is left out. `--help` after a subcommand gives its parents'
+    /// options too, which it takes as its own. Styled for a stream that shows
+    /// `support`, as clap's: the headings bold and underlined, the names of
+    /// commands and options bold. `parseOrExit` and `run` give `--help` so,
+    /// as their standard output shows.
     ///
     /// ```sable
     /// let parser = ArgumentParser("ssg", about: "Builds a static site.").version("1.0").option("output", short: 'o', help: "Where to write", defaultValue: "out").argument("site", help: "The site")
@@ -53,12 +55,18 @@ extension ArgumentParser {
         return help(path: [name], colors: support)
     }
 
-    fn usage(path: String[], colors: ColorSupport = .None) -> String {
+    fn usage(path: String[], inherited: (option: OptionSpec, short: Char?)[] = [], colors: ColorSupport = .None) -> String {
         // There is always --help.
         let heading = Style().bold().underlined()
         let literal = Style().bold()
         var parts = [heading.apply(to: "Usage:", for: colors), literal.apply(to: path.joined(separator: " "), for: colors), "[options]"]
         for option in options {
+            if option.isRequired {
+                parts.append("--\(option.name) " + option.shownValue)
+            }
+        }
+
+        for (option, _) in inherited {
             if option.isRequired {
                 parts.append("--\(option.name) " + option.shownValue)
             }
@@ -80,14 +88,14 @@ extension ArgumentParser {
         return parts.joined(separator: " ")
     }
 
-    fn help(path: String[], colors: ColorSupport) -> String {
+    fn help(path: String[], inherited: (option: OptionSpec, short: Char?)[] = [], colors: ColorSupport) -> String {
         if let written = writtenHelp {
             return written
         }
 
         // Each row: its name, bold, and what follows the name, plain; then
         // its help.
-        var rows: (String, String, String)[][] = [[], [], []]
+        var rows: (String, String, String)[][] = [[], [], [], []]
         for command in commands {
             if !command.isHiddenCommand {
                 var text = command.about
@@ -108,42 +116,17 @@ extension ArgumentParser {
             rows[1].append(("<\(positional.name)>", "", text))
         }
 
-        for option in options {
-            if option.isHidden {
-                continue
-            }
-
-            let short = option.short == none ? "    " : "-\(option.short!), "
-            let written = "\(short)--\(option.isInvertible ? "[no-]" : "")\(option.name)"
-            var value = ""
-            if option.implicitValue != none {
-                value = option.takesFollowingValue ? " [<\(option.valueName)>]" : "[=<\(option.valueName)>]"
-            } else if !option.isFlag {
-                value = " " + option.shownValue
-            }
-
-            var text = option.help
-            if !option.choices.isEmpty {
-                text = ArgumentParser.joined(text, "[possible values: \(option.choices.joined(separator: ", "))]")
-            }
-
-            if let fallback = option.defaultValue {
-                text = ArgumentParser.joined(text, "[default: \(fallback)]")
-            }
-
-            if let variable = option.environment {
-                text = ArgumentParser.joined(text, "[env: \(variable)]")
-            }
-
-            if !option.aliases.isEmpty {
-                text = ArgumentParser.joined(text, "[aliases: \(option.aliases.map({ "--" + $0 }).joined(separator: ", "))]")
-            }
-
-            rows[2].append((written, value, text))
+        for option in options where !option.isHidden {
+            rows[2].append(ArgumentParser.row(option, short: option.short))
         }
 
-        rows[2].append(("-h, --help", "", "Show this help"))
-        if versionText != none && path.count == 1 {
+        for (option, short) in inherited where !option.isHidden {
+            rows[3].append(ArgumentParser.row(option, short: short))
+        }
+
+        let hasHelp = ArgumentParser.isNamed("help", among: options) || ArgumentParser.isNamed("help", among: inherited.map({ $0.option }))
+        rows[2].append((hasHelp ? "-h" : "-h, --help", "", "Show this help"))
+        if versionText != none && path.count == 1 && !ArgumentParser.isNamed("version", among: options) {
             rows[2].append((versionShort == none ? "    --version" : "-\(versionShort!), --version", "", "Show the version"))
         }
 
@@ -162,8 +145,8 @@ extension ArgumentParser {
         let heading = Style().bold().underlined()
         let literal = Style().bold()
         var text = about.isEmpty ? "" : about + "\n\n"
-        text += usage(path: path, colors: colors) + "\n"
-        let titles = ["Commands:", "Arguments:", "Options:"]
+        text += usage(path: path, inherited: inherited, colors: colors) + "\n"
+        let titles = ["Commands:", "Arguments:", "Options:", "Global options:"]
         for (k, section) in rows.enumerated() {
             if section.isEmpty {
                 continue
@@ -179,6 +162,62 @@ extension ArgumentParser {
         }
 
         return text
+    }
+
+    // An option's row in the help.
+    static fn row(_ option: OptionSpec, short letter: Char?) -> (String, String, String) {
+        let short = letter == none ? "    " : "-\(letter!), "
+        let written = "\(short)--\(option.isInvertible ? "[no-]" : "")\(option.name)"
+        var value = ""
+        if option.implicitValue != none {
+            value = option.takesFollowingValue ? " [<\(option.valueName)>]" : "[=<\(option.valueName)>]"
+        } else if !option.isFlag {
+            value = " " + option.shownValue
+        }
+
+        var text = option.help
+        if !option.choices.isEmpty {
+            text = ArgumentParser.joined(text, "[possible values: \(option.choices.joined(separator: ", "))]")
+        }
+
+        if let fallback = option.defaultValue {
+            text = ArgumentParser.joined(text, "[default: \(fallback)]")
+        }
+
+        if let variable = option.environment {
+            text = ArgumentParser.joined(text, "[env: \(variable)]")
+        }
+
+        if !option.aliases.isEmpty {
+            text = ArgumentParser.joined(text, "[aliases: \(option.aliases.map({ "--" + $0 }).joined(separator: ", "))]")
+        }
+
+        return (written, value, text)
+    }
+
+    // The help of the last of the levels, with what its parents give it.
+    static fn help(of levels: ArgumentParser[], path: String[], colors: ColorSupport) -> String {
+        return levels.last!.help(path: path, inherited: ArgumentParser.inherited(by: levels), colors: colors)
+    }
+
+    // The options the last of the levels takes from its parents, the
+    // nearest's first, each with its short name if no nearer option has it:
+    // those no nearer option has the name of.
+    static fn inherited(by levels: ArgumentParser[]) -> (option: OptionSpec, short: Char?)[] {
+        var nearer = levels.last!.options
+        var found: (option: OptionSpec, short: Char?)[] = []
+        for level in levels.dropLast(1).reversed() {
+            for option in level.options {
+                if !ArgumentParser.isNamed(option.name, among: nearer) {
+                    let isTaken = nearer.contains(where: { $0.short != none && $0.short == option.short })
+                    found.append((option: option, short: isTaken ? none : option.short))
+                }
+            }
+
+            nearer.append(contentsOf: level.options)
+        }
+
+        return found
     }
 
     /// Every switch the command takes and shows, as it is written, for a shell's
@@ -207,15 +246,27 @@ extension ArgumentParser {
             }
         }
 
-        switches.append(contentsOf: ["--help", "-h"])
+        if !ArgumentParser.isNamed("help", among: options) {
+            switches.append("--help")
+        }
+
+        switches.append("-h")
         if versionText != none {
-            switches.append("--version")
+            if !ArgumentParser.isNamed("version", among: options) {
+                switches.append("--version")
+            }
+
             if let letter = versionShort {
                 switches.append("-\(letter)")
             }
         }
 
         return switches
+    }
+
+    // Whether one of the options has the long name.
+    static fn isNamed(_ name: String, among options: OptionSpec[]) -> Bool {
+        return options.contains(where: { $0.name == name || $0.aliases.contains(name) })
     }
 
     static fn joined(_ text: String, _ more: String) -> String {

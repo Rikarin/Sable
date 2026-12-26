@@ -1,0 +1,113 @@
+module StatementRunnerTests
+
+// What a Connection, a DataSource and a PreparedStatement run alike
+// (Sable.Data's StatementRunner), and rows read as a type as they come:
+// run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Concurrency
+import Sable.Data
+import Sable.Testing
+
+fn numbers() -> TestDriver {
+    let driver = TestDriver()
+    driver.on("SELECT n FROM numbers", columns: ["n"], rows: [[.Int(1)], [.Int(2)], [.Int(3)]])
+    driver.on("SELECT n FROM nothing", columns: ["n"], rows: [])
+    driver.on("UPDATE numbers SET n = $1", affected: 3)
+    return driver
+}
+
+// Every way there is, on whichever it is given.
+fn runs<Runner: StatementRunner>(_ database: Runner) async throws where Runner.Command == Statement {
+    let update = "UPDATE numbers SET n = $1"
+    let select = "SELECT n FROM numbers"
+    expect(try await database.execute(update, [.Int(4)]) == 3)
+    expect(try await database.execute(Statement(update, named: [Parameter("n", .Int(4))])) == 3)
+    expect(try await database.executeBatch([Statement(update, [.Int(4)]), Statement(select)]) == [3, 0])
+    expect(try await database.query(Int.self, select) == [1, 2, 3])
+    expect(try await database.query(Int.self, Statement(select, named: [Parameter("top", .Int(9))])) == [1, 2, 3])
+    expect(try await database.queryFirst(Int.self, select) == 1)
+    expect(try await database.queryFirst(Int.self, Statement(select)) == 1)
+    expect(try await database.queryFirst(Int.self, "SELECT n FROM nothing") == none)
+}
+
+@test
+fn aConnectionAndADataSourceRunTheSame() async throws {
+    let one = numbers()
+    try await runs(try await connect(one))
+    let other = numbers()
+    let source = try DataSource(driver: other, connectionString: ConnectionString())
+    try await runs(source)
+    expect(source.count == 1 && source.idleCount == 1)
+    expect(one.statements == other.statements && one.statements.count == 9)
+    expect(one.statements[1].parameters == [Parameter("n", .Int(4))])
+    expect(other.log.filter { $0 != "reset" } == one.log)
+
+    // And on the connection lent, whose values go out of the closure.
+    expect(try await source.withConnection { connection in try await connection.query(Int.self, "SELECT n FROM numbers") } == [1, 2, 3])
+    expect(try await source.withConnection { connection in try await connection.queryFirst(Int.self, "SELECT n FROM numbers") } == 1)
+}
+
+@test
+fn aDataSourcesBatchFailsWithItsPlace() async throws {
+    let source = try DataSource(driver: PlainDriver(), connectionString: ConnectionString())
+    let error = await expectThrows(DataError.self) { _ = try await source.executeBatch([Statement("ONE"), Statement("FAIL")]) }
+    expect(error?.statementIndex == 1 && source.idleCount == 1)
+}
+
+@test
+fn aPreparedStatementReadsItsRowsAsATypeToo() async throws {
+    let driver = numbers()
+    let connection = try await connect(driver)
+    let select = try await connection.prepare("SELECT n FROM numbers")
+    expect(try await select.query(Int.self) == [1, 2, 3])
+    expect(try await select.query(Int.self, [.Int(7)], named: [Parameter("top", .Int(9))]) == [1, 2, 3])
+    expect(driver.statements.last?.parameters == [Parameter(.Int(7)), Parameter("top", .Int(9))])
+    expect(try await select.queryFirst(Int.self, [.Int(7)]) == 1)
+    expect(try await select.queryFirst(Int.self, named: [Parameter("top", .Int(9))]) == 1)
+    // Its rows as they come: of a list, and not of a type.
+    expect(try await select.query([.Int(7)]).all().count == 3)
+    expect(!connection.isReading)
+    let nothing = try await connection.prepare("SELECT n FROM nothing")
+    expect(try await nothing.queryFirst(Int.self) == none)
+}
+
+@test
+fn aPreparedStatementRunsABatchOfValues() async throws {
+    let driver = numbers()
+    let connection = try await connect(driver)
+    let update = try await connection.prepare("UPDATE numbers SET n = $1")
+    expect(try await update.executeBatch([[.Int(1)], [.Int(2)]]) == [3, 3])
+    expect(try await update.executeBatch([[Parameter("n", .Int(3))]]) == [3])
+    expect(driver.statements.map { $0.parameters[0].value }.toArray() == [.Int(1), .Int(2), .Int(3)])
+    await update.close()
+    let error = await expectThrows(DataError.self) { _ = try await update.executeBatch([[.Int(1)], [.Int(2)]]) }
+    expect(error?.kind == .Closed && error?.statementIndex == 0)
+}
+
+@test
+fn rowsAreReadAsATypeAsTheyCome() async throws {
+    let driver = numbers()
+    let connection = try await connect(driver)
+    let rows = try await connection.query("SELECT n FROM numbers")
+    var read: Int[] = []
+    for try await n in rows.rows(as: Int.self) {
+        read.append(n)
+        expect(connection.isReading && !rows.isClosed)
+        if n == 2 {
+            break
+        }
+    }
+
+    expect(read == [1, 2])
+    expect(try await rows.next()?[0] == .Int(3))
+    try await rows.close()
+
+    // What cannot be read as it is thrown, and the row after it is next.
+    driver.on("SELECT mixed", columns: ["n"], rows: [[.Text("one")], [.Int(2)]])
+    var mixed = try await connection.query("SELECT mixed").rows(as: Int.self).makeAsyncIterator()
+    expect(await expectThrows(DataError.self) { _ = try await mixed.next() }?.kind == .Data)
+    expect(try await mixed.next() == 2)
+    expect(try await mixed.next() == none)
+}

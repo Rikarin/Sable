@@ -2619,20 +2619,18 @@ static PlatformSocket socket_listen(const PlatformAddress *address, int backlog,
     return fd;
 }
 
-// The last accept found no descriptor to give its connection, which macOS
-// then closes: until there is one to be had, another would lose another.
-static bool sockets_short;
-
 static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *peer) {
-    if (__atomic_load_n(&sockets_short, __ATOMIC_RELAXED)) {
-        int spare = fcntl((int)listener, F_DUPFD_CLOEXEC, 0);
-        if (spare < 0) {
-            return socket_fail();
-        }
-
-        close(spare);
-        __atomic_store_n(&sockets_short, false, __ATOMIC_RELAXED);
+#if !defined(__linux__)
+    // macOS takes the connection off the queue before it looks for a
+    // descriptor to give it, and closes it where there is none: one is seen
+    // to be there first. Another thread may still take it in between.
+    int spare = fcntl((int)listener, F_DUPFD_CLOEXEC, 0);
+    if (spare < 0) {
+        return socket_fail();
     }
+
+    close(spare);
+#endif
 
     for (;;) {
         struct sockaddr_storage from;
@@ -2657,10 +2655,6 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
 
             socket_address_from(&from, length, peer);
             return fd;
-        }
-
-        if (errno == EMFILE || errno == ENFILE) {
-            __atomic_store_n(&sockets_short, true, __ATOMIC_RELAXED);
         }
 
         switch (errno) {

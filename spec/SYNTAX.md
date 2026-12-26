@@ -305,7 +305,7 @@ T?                  // optional
 T!                  // implicitly-unwrapped optional (interop only, discouraged)
 T&                  // reference (machine address); the one way to write one
 T&<u32>             // relative reference, 4-byte offset from the field
-T&<u16 in pool>     // relative reference from a named pool base
+T&<u16 in pool>     // relative reference from a named pool base: planned (S3003)
 T&?                 // optional reference
 T[]                 // the array: on the heap, grows and shrinks, copy-on-write;
                     // an array literal's type where nothing asks for another
@@ -402,6 +402,11 @@ fn divmod(a: Int, b: Int) -> (q: Int, r: Int) {        // labeled tuple return
     return (q: a / b, r: a % b)
 }
 ```
+
+A function with no `->` returns nothing, a `=>` body or not: its type is never
+read off the body. `fn name() => "A"`, whose value would be lost, is an error
+(S3017) as `return "A"` in it is; `fn log(_ s: String) => print(s)`, an
+assignment and a call of a `@discardable` function are not.
 
 ### Parameter labels
 
@@ -813,6 +818,12 @@ Of the initializers of a generic type made without its type arguments, each
 says them for itself, as each of a generic function's overloads does: beside
 `init(item: T)` and `init(_ all: T[])` in `Cell<T>`, `Cell([true])` is the
 second and a `Cell<Bool>`, and `Cell(item: [true])` a `Cell<Bool[]>`.
+
+An overloaded function taken as a value is chosen by the same rules, among
+those of the type wanted, as a call with arguments of that type and no labels:
+`let v: (Int) -> String = g` is `g(_ x: Int)` before `g<T>(_ x: T)`. Where
+they prefer none, as of `h(from x: Int)` and `h(to x: Int)`, it is ambiguous
+(S3008), and the labels say which: `h(from:)`.
 
 Of two that take the same arguments, one with no variadic parameter comes
 before one with, and then the one that leaves fewer parameters to their
@@ -1254,6 +1265,8 @@ public union Node.. {           // '..' = each value is exactly its variant's si
 }
 ```
 
+Planned: the compiler refuses the `..` (S3003) until it lays such a union out.
+
 Variable-mode values are compact and sequential in arrays, references may point
 into a payload, but the case of an existing value cannot be changed. See
 [../docs/02-memory-model.md §2.5](../docs/02-memory-model.md).
@@ -1368,6 +1381,13 @@ Outside `@flags` no two cases share a value (S3142).
   (`Read | 8`), or its integer when it has no case's bits; so is one in an
   array, an optional, a tuple or a struct that is written out: `[Read]`. A
   `match` on one needs a `default`.
+- `@derive(Comparable)` on a struct orders values by their fields, in the order
+  declared: a field decides only where those before it are equal, `a.x < b.x ||
+  a.x == b.x && a.y < b.y`. A NaN is neither less than a number nor equal to
+  one, so of two values that differ in one, neither is less, whatever the later
+  fields hold, as of Swift's tuples and Rust's derived `PartialOrd`. A union is
+  ordered by its cases, as they are declared, and two values of one case by
+  what they hold, as a struct's fields.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the
@@ -1390,8 +1410,7 @@ the C ABI story and the "just give me a bitfield" story both worse. So:
   by name, may be a set (`@flags`), and have C's layout where the integer's
   type is given. From another module a `match` on it needs no `default`.
 - **`union`** where a case carries values, if only one does, or where the
-  type is what an enum cannot be: generic, sized by its variant
-  (`union Node..`), `@noncopy` or `@inline_layout`.
+  type is what an enum cannot be: generic, `@noncopy` or `@inline_layout`.
 
 A union none of whose cases carries a value is reported by the lint
 `union_without_payload` (S3341). Changing one to an enum changes the text
@@ -1622,8 +1641,9 @@ extension<Element, N: Int> Element[N] {
   it (`protocol Delegate: AnyObject`) or to a class — not an existential, which
   is a box, and not a struct or an enum, even one that names it (S3023). Such a
   parameter compares with `===`, is held `weak` or `unowned`
-  (`weak var key: Key?`), and has an `ObjectIdentity`, the object's identity as
-  a `Hashable` value (#578). An `any Delegate`, of a protocol limited to
+  (`weak var key: Key?`), has its properties and subscripts set through a `let`
+  as an object has, and has an `ObjectIdentity`, the object's identity as a
+  `Hashable` value (#578). An `any Delegate`, of a protocol limited to
   classes, can be held `weak` or `unowned` too: its object is, and makes an
   `any Delegate` again when it is read. Of a protocol that is not limited so it
   cannot (S3055, S3056).
@@ -1959,19 +1979,30 @@ subscript with the same indices, each read again giving what it gave — a
 literal, a local or a parameter: `d[k] = (d[k] ?? 0) + 1` is one access, the
 reads of `d[k]` being the value yielded. What else that right side reads is
 read first: only literals, locals and parameters, and its calls only where
-the receiver is a local or an `inout` parameter, which they cannot reach. A
-mutating member whose value is not used goes through it as well
+the receiver is the function's own — a local or an `inout` parameter no
+closure captured, or the `self` of a `mutating` member of a struct or of its
+initializer, or a part of one — which they cannot reach; a call of another
+member of that `self` can. A
+mutating member goes through it as well
 (`d[k]!.append(x)`, `d[k]?.append(x)`, `d[k]!.items.removeAll()`), the
-value changed where the `modify` keeps it: its arguments are evaluated after
-the indices and before the access begins (`d[key(x)]!.append(f(x))`), but
-for a closure, which would run inside it, and what throws or waits, and the
+value changed where the `modify` keeps it, and what the member gives may be
+used (`let last = d[k]!.removeLast()`, `if d[k]!.insert(x) { … }`): it is
+kept beside the value and taken once the access is over. The member's
+arguments are evaluated after
+the indices and before the access begins (`d[key(x)]!.append(f(x))`), also
+where one throws (`d[k]!.append(try read())`), which leaves the value as it
+was; but for a closure, which would run inside the access, and what waits,
+and the
 call neither throws nor waits; through `?.` they are evaluated only where
 there is a value, which `get` is asked first, unless they are literals,
 variables or stored fields (`d[k]?.append(f())` does not call `f` for a key
 that is not there); one the program declares,
-rather than the standard library's builtin, only where the receiver is a
-local or an `inout` parameter. Anything else, and an `inout` argument, reads
-with `get` and stores with `set`. A call through it is a call given a
+rather than the standard library's builtin, only where the receiver is the
+function's own, and so one of the library's that may run the program's code,
+as `Set<Key>.insert` hashes and compares a `Key` of the program's: of a
+class's field the value is then copied, changed and stored back at each
+call, where `d[k, default: v].insert(x)` changes it in place. Anything else,
+and an `inout` argument, reads with `get` and stores with `set`. A call through it is a call given a
 closure; inlined, as `Dictionary`'s is, nothing of the closure is left.
 
 ### Operators
@@ -2434,8 +2465,13 @@ let city: KeyPath<Customer, String> = \.address.city
 let billing = \Customer.billing?.city        // KeyPath<Customer, String?>
 city.value(of: customer)                     // customer.address.city
 city.path                                    // "address.city"
+city.serializedPath                          // the same, or by the keys '@serialize' gives
 names(of: people.map(\.name))                // where a function is wanted, it is one
 ```
+
+Its `serializedPath` is of the keys its members are serialized under, where a
+struct derives `Serializable` and `@serialize` says others: `address.post_code`
+of `\.address.postCode`. A `flatten`ed member, which has no key, is left out.
 
 A key path is read only. As an argument it waits for its parameter, as a
 closure does, and settles type parameters: `fn field<V>(_ path: KeyPath<T,
@@ -2460,8 +2496,9 @@ it: `Int?.zero()`, `Int[].make()`, `Int[:].describe()`, `Int[4].make()`,
 written out, `Optional<Int>.zero()`. Where the type could be read as a
 value, what its parts name decides: `Int?.zero()` is the optional's static
 member because `Int` is a type, and `p?.x` an optional chain because `p`
-is a value; `[K: V]`, `(A, B)` and `T[]` are a type only where every part
-names one. `Int[:]`, `Int[..4]` and an `Int?` closing a bracket
+is a value; `Int[4]` is an array of four because `Int` is a type and `4` a
+size, and `xs[4]` an element; `[K: V]`, `(A, B)` and `T[]` are a type only
+where every part names one. `Int[:]`, `Int[..4]` and an `Int?` closing a bracket
 or before a comma are only ever types.
 
 The type of `T.self` is the metatype `T.Type` (written after a type's name,
@@ -2863,7 +2900,9 @@ expression of literals alone (`29 << 112`, `-(1 + 2)`, `~0`): the type of a
 `let` with one, a parameter's once the call's overload is chosen
 (`Decimal.fromBits(29 << 112)` shifts a U128), the other operand's, and an
 operand of `-`, `+` or `~` the operator's. With no context they are `Int` and
-`F64`. An array literal's literals take the element type its context asks for,
+`F64`. A shift's operands need not be of one type, so a literal that is shifted
+takes nothing from the count: `1 << n` is of the type the context asks for, or
+else an `Int`, whatever integer `n` is. An array literal's literals take the element type its context asks for,
 or else the type of its other elements: `[0x54, 0x5A, version]` with
 `version: U8` is a `U8` array. A dictionary literal's keys do so among
 themselves, and its values among theirs. Where every element is numbers written
@@ -2927,7 +2966,8 @@ A spec is text, not tokens, in this form, each part optional:
 
 A float without a precision is written in its shortest digits that read
 back as the same value; with one, its exact value is rounded to nearest,
-ties to even. The fill cannot be a quote, a backslash or a paren, which end
+ties to even. A width or a precision is at most 65535, here and in a spec
+`FormatSpec.parse` reads. The fill cannot be a quote, a backslash or a paren, which end
 or nest the hole.
 
 The spec becomes a `FormatSpec` (Sable.Core) given to the value's
@@ -3246,6 +3286,11 @@ do {
 }
 ```
 
+A clause is given what the ones before it leave: after `catch let e as Own`,
+the `error` of a `throws(Own | Far)` is a `Far`. `.NotFound(let p)` names a
+case of the one type of such a union that has it; where several have it, the
+clause says which, `Own.NotFound(let p)`.
+
 An error thrown as an `any Error & P`, or an `any AppError` of a protocol
 that refines Error, is caught by its own type; and `error as? any P` gives
 an `any Error` as the existential where its type conforms to P.
@@ -3289,7 +3334,9 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
 - `rethrows` means "throws iff a closure parameter throws". Its body may throw
   what a closure of its own throws that throws only what the parameters do,
   `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given
-  by a `do` that threw nothing else. `rethrows(E)`
+  by a `do` where nothing else that threw is left for it. An error of the
+  function's own it catches itself: one that a `catch` of the `do` takes for
+  certain, by its type, does not leave. `rethrows(E)`
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an
   array with closures that cannot throw it needs no `try`.
@@ -3331,7 +3378,13 @@ that a `some P<…>` leaves out is that default — and `some Sequence<T, E>`
 says it is E; in a generator's result, a Failure left out is what the
 generator throws. A `Collection` cannot fail.
 - Error conversion between types requires a `From` conformance, applied
-  implicitly at the `try` site.
+  implicitly at the `try` site. Its one requirement makes the error:
+
+  ```sable
+  extension AppError: From<IoError> {
+      static fn from(_ error: IoError) -> AppError => .Io(error)
+  }
+  ```
 - `defer` blocks run on the throwing path.
 
 ### Panics

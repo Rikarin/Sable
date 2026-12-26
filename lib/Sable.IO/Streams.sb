@@ -62,6 +62,11 @@ public protocol AsyncReader {
     /// any have come: how many. None once the stream has ended, or when the
     /// slice is empty.
     fn read(into bytes: inout U8[:]) async throws(IoError) -> Int
+
+    /// Every byte to the end, as an array of their own. What has come is lost
+    /// where it throws. A reader that knows how many are left has its own,
+    /// which makes room for them at once.
+    fn readToEnd() async throws(IoError) -> U8[]
 }
 
 extension AsyncReader {
@@ -83,6 +88,97 @@ extension AsyncReader {
         let read = try await self.read(upTo: bytes.count)
         bytes[0..<read.count] = read
         return read.count
+    }
+
+    /// Every byte to the end: what a first read gives, and then the rest
+    /// read into room after it that is doubled when it is used up, so that no
+    /// array is made for each read.
+    ///
+    /// ```sable
+    /// fn size<R: AsyncReader>(of reader: R) async throws(IoError) -> Int {
+    ///     return (try await reader.readToEnd()).count
+    /// }
+    /// ```
+    public fn readToEnd() async throws(IoError) -> U8[] {
+        // Often all there is.
+        var all = try await self.read(upTo: 65536)
+        var used = all.count
+        if used == 0 {
+            return all
+        }
+
+        while true {
+            if used == all.count {
+                all.append(repeating: 0, count: used.max(other: 512))
+            }
+
+            let got = try await self.read(into: &all[used...])
+            if got == 0 {
+                all.removeLast(all.count - used)
+                return all
+            }
+
+            used += got
+        }
+    }
+
+    /// At least 'least' bytes read into the slice's start, as many more as
+    /// are ready up to its count, unless the stream ends first: how many, as
+    /// `Reader.readAtLeast` does. Fewer than 'least' only at the end, or
+    /// `.UnexpectedEof` then if 'throwOnEnd'. Of one that throws, as when the
+    /// task is canceled while it waits, some bytes may have been read.
+    ///
+    /// ```sable
+    /// /// The length a message begins with, four bytes; none at the end.
+    /// fn length<R: AsyncReader>(from reader: R) async throws(IoError) -> Int? {
+    ///     var head = U8[](repeating: 0, count: 4)
+    ///     let got = try await reader.readAtLeast(4, into: &head[0...], throwOnEnd: false)
+    ///     return got < 4 ? none : Int(head.readU32(at: 0, endian: .Big))
+    /// }
+    /// ```
+    public fn readAtLeast(_ least: Int, into bytes: inout U8[:], throwOnEnd: Bool = true) async throws(IoError) -> Int {
+        precondition(least >= 0 && least <= bytes.count, "at least \(least) of \(bytes.count) bytes")
+        var total = 0
+        while total < least {
+            let got = try await self.read(into: &bytes[total...])
+            if got == 0 {
+                if throwOnEnd {
+                    throw .UnexpectedEof
+                }
+
+                return total
+            }
+
+            total += got
+        }
+
+        return total
+    }
+
+    /// Exactly 'count' bytes, waiting for them all; `.UnexpectedEof` if the
+    /// stream ends first. As `Reader.readExactly`, it makes room for a
+    /// mebibyte at most at first, so a count out of the stream itself takes no
+    /// more memory than about twice what the stream has.
+    ///
+    /// ```sable
+    /// /// A message with its length before it.
+    /// fn message<R: AsyncReader>(from reader: R) async throws(IoError) -> U8[] {
+    ///     let head = try await reader.readExactly(4)
+    ///     return try await reader.readExactly(Int(head.readU32(at: 0, endian: .Big)))
+    /// }
+    /// ```
+    public fn readExactly(_ count: Int) async throws(IoError) -> U8[] {
+        var all = U8[](repeating: 0, count: count.min(other: 1 << 20))
+        var used = 0
+        while true {
+            _ = try await self.readAtLeast(all.count - used, into: &all[used...])
+            used = all.count
+            if used == count {
+                return all
+            }
+
+            all.append(repeating: 0, count: used.min(other: count - used))
+        }
     }
 }
 
@@ -274,5 +370,30 @@ public fn copy<R: Reader, W: Writer>(from reader: inout R, to writer: inout W) t
 
         try writer.write(buffer[0..<got])
         total = total + got
+    }
+}
+
+/// Every byte of the reader written to the writer, as it comes: how many
+/// (.NET's Stream.CopyToAsync), through one buffer of 64 KiB. Where it throws,
+/// some may have been written.
+///
+/// ```sable
+/// /// All that comes sent back.
+/// fn echo<S: AsyncDuplex>(_ connection: S) async throws(IoError) -> Int {
+///     return try await copy(from: connection, to: connection)
+/// }
+/// ```
+@discardable
+public async fn copy<R: AsyncReader, W: AsyncWriter>(from reader: R, to writer: W) throws(IoError) -> Int {
+    var total = 0
+    var buffer = U8[](repeating: 0, count: 65536)
+    while true {
+        let got = try await reader.read(into: &buffer[0...])
+        if got == 0 {
+            return total
+        }
+
+        try await writer.write(buffer[0..<got])
+        total += got
     }
 }

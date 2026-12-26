@@ -1803,8 +1803,15 @@ An optimized program compiled package by package (`lto = "thin"`, the
 default, or off) runs the opt-level's passes on each unit: the inliner
 copies in what the unit has the body of — its own functions, and the
 instances of generic ones it uses — and ThinLTO inlines across units as
-they link; devirtualization needs the whole program, and leaves a unit
-alone. A dev build with debug information, compiled so, runs
+they link. Devirtualization needs every class an object may be of: a unit
+makes direct, or guesses at, the calls through a class whose subclasses are
+all its own (#2066) — one that is not `open`, nor has an `open` class or a
+generic one below it, of a module compiled whole in the unit — and leaves
+those through any other to the vtable. A program built with `--plugin-host`
+leaves to it every call through a class that is `open`, or has an `open` one
+below it, which a plugin may derive from. The types a generic function's body
+declares are made by each unit that makes an instance of the function, with
+all their members (#6305). A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
 `-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
 
@@ -3176,7 +3183,8 @@ Markers are touched as they are used; past `max(1024, 4 × parts in use)`
 the least recently used parts go.
 
 A unit compiled for the first time in a cache is compiled whole, as one
-object, and split from its next compile on (`<hash of its name>.unit` in
+object, or a large one of a program's own in a few groups (below), and in
+parts of a file each from its next compile on (`<hash of its name>.unit` in
 `cache/objects/parts/` says it was compiled before): with nothing of its
 parts to keep, the whole costs less, as each part writes its own copies of
 the metadata, witness tables and helpers it uses (a build of compiler/ from
@@ -3185,13 +3193,35 @@ than 30 s, LLVM 270 s of processor time rather than 242 s, the link 1.65 s
 rather than 0.8 s for 1,186 objects rather than 16). The first change to a
 unit after that compiles all its parts, side by side.
 
+LLVM generates a module on one thread, so a unit of more than some 40,000
+SIL instructions is compiled the first time in groups of its files of about
+that size, at most 8 (`UnitParts.firstGroups`, #4329). How it is split hangs
+on its code alone: `-j` says only how many are compiled at once, so the
+objects are the same bytes. `SABLE_FIRST_PART_SIZE` sets the size, a test's
+(`a-large-unit-is-compiled-in-groups-the-first-time`). A package of 300 files
+and 2,400 functions takes 5.8 s rather than 9.8 s from nothing with `-j 24`,
+waiting 0.9 s for LLVM and not 5.1 s, and 8.2 s rather than 10.1 s with
+`-j 1`, as the IR of one is let go of before the next is written (a peak of
+476 MB, not 829). An optimized unit is
+whole the first time however large, as its groups cost more in all (below).
+
+Each part of a unit is compiled as soon as it is written (#4326), whether of a
+library, a program or a test harness: the parts are written one after another
+on the thread that lowers, in their order, each handed to the build's pool,
+and the next is written once fewer than `-j` compile. LLVM so has the first
+while the last is still to be written, and the IR of a few is held, not of
+all. A build that finds, once it has written them, that a change reached more
+than it lowered lets go of what it compiled and writes them again.
+
 **Optimized units in parts** (#1227). An optimized build linked with
 ThinLTO (`lto = "thin"`, the release profile's default; not a library's
 archive, a plugin, a hot program or printed IR, nor one with debug
 information, which is compiled whole) splits a unit compiled again after
 its SIL passes (`UnitParts.groups`): runs of its files' parts, the shared
 one in the first, each of about 60,000 SIL instructions, at most 8, so
-that LLVM optimizes and generates them side by side, as `-j` lets it.
+that LLVM optimizes and generates them side by side, as `-j` lets it; the
+link's ThinLTO optimizes no more modules at once than `-j` says either, and
+as many as the machine has cores where nothing does.
 Whether the SIL passes inline across a unit's files: they do — the inliner
 copies in what the unit has the body of, its own functions from any file
 and the instances of generic ones it uses — and LLVM inlines what is left
@@ -3273,8 +3303,8 @@ with nothing changed):
 | the first build in parts, once | 18.8 s, every part | 13.0 s, every part |
 
 **The memory of a large harness** (#5896). The first build of a harness of
-more than some 40,000 SIL instructions (`UnitParts.harnessSize`; a test's
-`SABLE_HARNESS_PART_SIZE` sets another) is written in groups of files of about
+more than some 40,000 SIL instructions (`UnitParts.firstSize`; a test's
+`SABLE_FIRST_PART_SIZE` sets another) is written in groups of files of about
 that size, one after another, each compiled as soon as it is written
 (`PartsCompiler`) and let go of then: as one module, its IR and what LLVM
 makes of it were most of what a build of thousands of tests held. No more
@@ -3812,26 +3842,36 @@ with the same checks and debug information share one entry. (The release
 profile's library — `-O3`, ThinLTO bitcode, no debug information, no
 `DEBUG` — is compiled differently, so has its own.)
 
-*In parts* (#1192). LLVM has all of such a library to generate, where a
-release build leaves its code generation to the link, which does it for what
-the program uses alone, and on every thread. So a large one is split after
+*In parts* (#1192). LLVM has all of such a library to generate. A release
+build leaves that to the link, which generates each module on one thread, and
+the whole of it again when the program uses another name of it (the module's
+key in `cache/thinlto` has what is used); with the library one module, most of
+a release link was that one thread (#4324). So a large library is split after
 its SIL passes (`UnitParts.emitLibrary`), as an optimized unit compiled again
 is (`UnitParts.groups`, above): at most 16 parts of 60,000 SIL instructions or
 more, each a run of its files, compiled side by side to objects of the one
 archive (`std.o`, `std.1.o`, …). Each is compiled as soon as it is written
 (`LibraryCompiler`), and the next is written once fewer than `-j` compile, so
 that the IR of a few is held at once and not of all (#3921); the last one done
-writes the entry. How it is split hangs on its code alone,
-not on `-j`. A linker takes from an archive the objects something names, and
-the shared part registers what the library has for the whole of it, so each
-other part names it (`EmitPart.anchor`) and it is never left out. The SIL
-passes inline across the parts; LLVM does not. On a loaded 24-thread Windows
-machine, a program whose package has a table of 1,200 C functions, from an
-empty cache: 243 s before and 116 s in parts, its release build 129 s to
+writes the entry, once the unit's records are known. How it is split hangs on
+its code alone, not on `-j`. A linker takes from an archive the objects
+something names, and the shared part registers what the library has for the
+whole of it, so each other part names it (`EmitPart.anchor`) and it is never left out. The SIL
+passes inline across the parts; LLVM does not, but for ThinLTO at a release
+build's link. A library compiled optimized with no ThinLTO for an optimized
+program (`lto = "off"`) stays whole, as nothing would. On a loaded 24-thread
+Windows machine, a program whose package has a table of 1,200 C functions,
+from an empty cache: 243 s before and 116 s in parts, its release build 129 s to
 148 s (processor cycles 765 and 750 thousand million, the release build's
-480 to 530: the parts are a gain of time, not of work). With the standard
-library's entries there, as a release of the compiler has them, 5.7 s and
-its release build 11.4 s.
+480 to 530: the parts are a gain of time, not of work). In parts too (#4324),
+the release build of a package that prints one localized message
+(`Sable.Globalization`, `Sable.Localization`; loaded, from an empty cache)
+takes 126 s rather than 302 s (the library's code generation no longer waits
+100 s, the link takes 36 s rather than 111 s), and once a line that calls
+another function of the library is added 9 s rather than 121 s; its program is
+2% larger, and 26 of the library's benchmarks linked so take 0.98 of the time.
+With the standard library's entries there, as a release of the compiler has
+them, 5.7 s and its release build 11.4 s.
 
 *What a dev program gets from it.* Every check the profile asks for: the
 library is parsed with the program's `DEBUG`/`RELEASE` and lowered from the
@@ -4646,7 +4686,13 @@ parameter that asks nothing of its type is a struct nothing is known of,
 that meets them, of a few of the library's, of the module's own, or `any P`.
 Of that instance the checks on SIL are said and nothing else. A body no such
 type is found for is checked once something calls it, as is a generic
-function in a body.
+function in a body. Each body is looked into once: what such an instance
+calls is lowered again only for type arguments the checks can tell from
+those before, and takes its root summary from the one like it otherwise
+(`SilGenAlike.sb`, `standingKey`). A check that must look into the standard
+library with a program (one that may change how it binds) does so only for
+the files it was asked for: a module's generic code is checked with its own
+directory, or with `SABLE_CHECK_LIBRARY` set.
 
 A module by itself sees less than the whole, so what it finds is not what
 is said: a module that finds an error is checked once more after the
@@ -5027,9 +5073,11 @@ the declarations but cannot read, write or run anything.
   that start on that line; on a line of its own, the statement or
   declaration after it; `// sable:allow-file <lint>` among a file's first
   comments, before `module`, the whole file. `sable:warn` and `sable:deny`
-  (an error) are written the same, to raise a lint's level. The innermost
+  (an error) are written the same, to raise a lint's level. What follows a
+  `:` after the names is the reason, `// sable:allow unused_private: it keeps
+  the timer alive`, for whoever reads it. The innermost
   wins: a line's over a statement's, a statement's over the one around it,
-  any over the file's. A name no lint has is S3399. The editor's quick fix
+  any over the file's. A name no lint has is S3399, once for a comment. The editor's quick fix
   writes the comment for the line, the declaration or the file.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.

@@ -796,7 +796,7 @@ block passed by value, is rejected (a `T&` parameter's is fine); and a
 change to a block — copied on write, or grown and moved — makes every
 view taken from it before stale, as a region's reset does its references,
 so `let kept = &bag.items[0]; bag.items.append(…); kept.value`, or
-appending to an array while iterating it, is rejected. Deferred: variant-sized unions (`union X..`), `&<u16 in pool>`
+appending to an array while iterating it, is rejected. Deferred: variant-sized unions (`union X..`), `&<u16 in pool>`, both refused until then (S3003)
 (pools are regions of inline values, which wait on them), fixed `T[k]`
 and the slice and shrink kinds inside inline structs, indexing elements
 that vary in size (they are iterated; docs/02 says so), and generic
@@ -1690,7 +1690,9 @@ members (`==`, `<`, `hash(into:)`, `debugDescription()`) as symbols on the type 
 the protocols to its base list, and builds their bodies as bound trees from
 the fields (`Compilation.Derive.cs`, `DerivedBodies.cs`), which SIL lowering
 takes like any other body. `==` is field-wise, `<` lexicographic in declaration
-order, `hash(into:)` feeds the fields to the hasher in turn (a union's case
+order (a field decides only where those before it are equal, `a.x < b.x ||
+a.x == b.x && …`, so of two values that differ in a NaN neither is less, as
+of Swift's tuples and Rust's derived `PartialOrd`; SYNTAX.md §12), `hash(into:)` feeds the fields to the hasher in turn (a union's case
 position first), and a union compares case by case — by case first, in declaration
 order, then by payload. `Debug` is a new `Sable.Core` protocol,
 `fn debugDescription() -> String`, giving `Point(x: 1, y: 2)`,
@@ -1827,14 +1829,17 @@ less well, for a small set of first bytes; and on `\w+`, where each of the
 What runs at each opt-level is docs/05 §5.2.11's table. At `-O2` and `-O3`,
 in order (`SilPassManager.Optimizing`): devirtualization, speculative
 devirtualization, borrowing loads, inlining, simplification, splitting
-temporaries' slots, the ARC passes, iterator loops brought to a counted shape,
+temporaries' slots, the ARC passes, loops copied for arrays no one else
+holds, iterator loops brought to a counted shape,
 loop versioning, simplification again (#179, #228).
 
 - **Devirtualization.** A `class_method` every possible class answers with
   one function is a direct call (`Devirtualize`). One that can reach one or
   two small overrides, each the method of exactly one class with no
   subclass, tests for each class and calls it directly, the vtable left for
-  the rest (`SpeculativeDevirtualize`); the test is `class_is`, which for a
+  the rest, or the last not tested for where there is no rest
+  (`SpeculativeDevirtualize`). An abstract class is none of the possible
+  ones: no object is of it alone (#2065). The test is `class_is`, which for a
   class nothing inherits from is one comparison of the object's metadata,
   and the call is then inlined. So is a generic requirement called through an
   existential, `behavior.handle(request, next: next)` (`GuessWitnesses`,
@@ -2024,6 +2029,17 @@ call and no trap in the body.
   was given (inout, a field) are not marked: a borrow without a count of its
   own could share a buffer the uniqueness check counted once, so nothing
   short of the exclusivity checker's results would make it provably correct.
+- **Writes to an array others may hold** (`HoistUniqueness`,
+  `VersionWrites`). A write to an array asks whether anyone else holds its
+  buffer. A loop that surely writes — a write on every way round, before
+  every way out but the test at its top — asks once, before its first turn
+  and only where it has one: the test at the top is made once more before
+  the loop, and an array that is shared is copied there (#2068). A loop that
+  only may write, `if values[i] < 0 { values[i] = 0 }`, copies nothing it
+  does not write: before it, each array it writes is asked for its count of
+  references, changing nothing; where no one else holds any of them a copy
+  of the loop runs whose writes ask nothing, and else the loop as it is
+  written, each write copying the buffer when it is reached and shared.
 - **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
   bounds check before the loop, the unchecked copy run when it passes, and
   integer overflow checked after the loop, as above (#179). The body may be
@@ -2495,7 +2511,8 @@ object dropped by its spawner while the task ran looked like a race.
   calls, closures, function values and property accesses: on which executor
   does this code run, and is that the one the state is of? It is `self`'s,
   so another actor of the same type is another; a closure that a task runs
-  has none; and `SilGenActors.sb` hops by the same answer
+  has none. It records the answer on the node of each use, and
+  `SilGenActors.sb` places the hops by that record
   (`tests/negative/106-where-code-runs.sb`, `107-crossing.sb`,
   `tests/compiler/codegen/isolation-tests.sb`).
 - *What is reached later.* A value stored into a field of an object that
@@ -3279,7 +3296,9 @@ member at a time.
   it has taken one (`window/workDoneProgress/create`), which can be
   canceled there or with `$/cancelRequest`: the request is answered
   `RequestCancelled` (-32800) between two files.
-- Refactorings (`EditPlan.sb`, #1201). Of functions: inline a call, or a
+- Refactorings (`EditPlan.sb`, #1201). Of a member's code: an explicit type
+  for a local, an expression to a local and back, statements to a function;
+  of a file, its imports sorted, the unused gone. Of functions: inline a call, or a
   function at every call; change a signature; a parameter or a constant from
   an expression; a computed property to a function, a closure to a local
   function, `if` to `guard`, an `if` chain to `match`, a closure after the
@@ -3301,8 +3320,18 @@ member at a time.
   No edit is given untried: the plan is made into new texts, the packages it
   reaches are compiled with them, and it is refused where there is a new
   error, where a name in what it changed or moved would name another
-  declaration than it did, where a literal would be of another type, or where
-  a doc example that mentions what changed no longer compiles.
+  declaration than it did, a closure's `$0` among them, where a literal, a
+  closure or a local would be of another type, where a comment would be lost,
+  or where a doc example that mentions what changed no longer compiles.
+
+  That compares names and types, not what happens when. So a refactoring that
+  writes an expression elsewhere first asks what evaluating it may do and what
+  is evaluated before it there (`Evaluation.sb`, by the rules of docs/02
+  §2.3), and refuses where that could be told: two calls in another order, a
+  variable read after what changes it, a getter run twice or never, a `try`
+  taken out of its `try?`. A call is taken to do anything, but to a variable
+  that nothing outside the function holds. An arithmetic operator that ends
+  the program is not looked for.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred

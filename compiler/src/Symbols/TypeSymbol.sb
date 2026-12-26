@@ -183,9 +183,6 @@ public final class NamedTypeSymbol: TypeSymbol {
     /// What the declaration says, shared with the constructions.
     let declared: TypeDeclaration
 
-    /// True for a 'union X..', whose values are each their own size.
-    public let isVariableSize: Bool
-
     var definition: NamedTypeSymbol? = none
 
     /// The path of a type a body declares, once asked for (TypeSymbol.path).
@@ -375,12 +372,11 @@ public final class NamedTypeSymbol: TypeSymbol {
         }
     }
 
-    public init(_ name: String, _ typeKind: TypeKind, _ container: Symbol?, _ declaration: SyntaxNode? = none, _ accessibility: Accessibility = .Internal, isVariableSize: Bool = false) {
+    public init(_ name: String, _ typeKind: TypeKind, _ container: Symbol?, _ declaration: SyntaxNode? = none, _ accessibility: Accessibility = .Internal) {
         typeName = name
         kindOfType = typeKind
         containerHeld = container.map { SymbolContainer($0) }
         self.accessibility = accessibility
-        self.isVariableSize = isVariableSize
         declared = TypeDeclaration()
         typeArguments = []
         super.init(declaration)
@@ -391,7 +387,6 @@ public final class NamedTypeSymbol: TypeSymbol {
         kindOfType = original.kindOfType
         containerHeld = original.containerHeld
         accessibility = original.accessibility
-        isVariableSize = original.isVariableSize
         declared = original.declared
         typeArguments = arguments
         super.init(none)
@@ -480,7 +475,7 @@ public final class NamedTypeSymbol: TypeSymbol {
                 map[own] = given
             }
 
-            at = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol)?.typeKind == .Class }).flatMap({ ($0 as? NamedTypeSymbol)?.originalDefinition })
+            at = type.superclassDefinition
         }
 
         return TypeSubstitution(map)
@@ -512,6 +507,32 @@ public final class NamedTypeSymbol: TypeSymbol {
         }
         set {
             writtenBaseTypes = newValue
+        }
+    }
+
+    /// The class this one derives from, as this type has it: where 'class
+    /// D<U>: C<U[]>' is, that of 'D<Int>' is 'C<Int[]>', and that of the
+    /// declaration is what its base clause says. None where it has none; the
+    /// first where more are written, which is an error (S3025).
+    ///
+    /// One that inherits from itself (S3026) has none among its base types
+    /// (BaseTypes.sb), so a walk up from class to class ends.
+    public var superclass: NamedTypeSymbol? => superclassWritten.flatMap({ TypeSubstitution.forType(self).apply($0) as? NamedTypeSymbol })
+
+    /// The declaration of the class this one derives from: for a walk that
+    /// lists or compares declarations, and asks for no type arguments.
+    public var superclassDefinition: NamedTypeSymbol? => superclassWritten?.originalDefinition
+
+    /// The superclass as the declaration names it, in its own parameters.
+    var superclassWritten: NamedTypeSymbol? {
+        get {
+            for base in baseTypes {
+                if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
+                    return named
+                }
+            }
+
+            return none
         }
     }
 
@@ -713,8 +734,9 @@ public final class TypeParameterSymbol: TypeSymbol {
 
     public override var componentTypes: TypeSymbol[] => []
 
-    /// A 'T: Widget' is an object, whichever class T is (#1063).
-    public override var isReferenceType: Bool => constraints.contains(where: { $0.typeKind == .Class || $0.typeKind == .Actor })
+    /// A 'T: Widget' is an object, whichever class T is (#1063), and so is a
+    /// 'T: P' of a P that only classes meet (#2540).
+    public override var isReferenceType: Bool => constraints.contains(where: { !($0 is TypeParameterSymbol) && ClassBound.holdsClass($0) })
 
     public override var containingSymbol: Symbol? => container
 
@@ -938,13 +960,9 @@ public final class ReferenceTypeSymbol: TypeSymbol {
     /// The width of a relative reference, such as 'u32', or none.
     public let relativeWidth: String?
 
-    /// The pool a relative reference is measured from, or none.
-    public let pool: String?
-
-    public init(_ referencedType: TypeSymbol, relativeWidth: String? = none, pool: String? = none) {
+    public init(_ referencedType: TypeSymbol, relativeWidth: String? = none) {
         self.referencedType = referencedType
         self.relativeWidth = relativeWidth
-        self.pool = pool
         super.init(none)
     }
 
@@ -959,11 +977,7 @@ public final class ReferenceTypeSymbol: TypeSymbol {
     public override fn spelled(_ how: TypeSpelling) -> String {
         var suffix = ""
         if let width = relativeWidth {
-            if let from = pool {
-                suffix = "<" + width + " in " + from + ">"
-            } else {
-                suffix = "<" + width + ">"
-            }
+            suffix = "<" + width + ">"
         }
 
         return referencedType.suffixed(how) + "&" + suffix
@@ -974,7 +988,7 @@ public final class ReferenceTypeSymbol: TypeSymbol {
             return false
         }
 
-        return reference.referencedType.equals(referencedType) && reference.relativeWidth == relativeWidth && reference.pool == pool
+        return reference.referencedType.equals(referencedType) && reference.relativeWidth == relativeWidth
     }
 }
 
@@ -1511,6 +1525,10 @@ public final class OpaqueTypeSymbol: TypeSymbol {
     public override var name: String => ""
 
     public override var typeKind: TypeKind => .Struct
+
+    /// A 'some P' of a P that only classes meet is an object, whichever
+    /// class it hides (#2540).
+    public override var isReferenceType: Bool => ClassBound.holdsClass(constraint)
 
     /// The protocol, what it says of its associated types, and what the
     /// origin's type parameters stand for here, which is part of what the

@@ -28,11 +28,11 @@ extension Binder {
         }
 
         // 'let (a, b) = r' of an '(Int, Int)&' takes apart what it refers to.
-        initializer = Binder.dereferenced(initializer)
+        initializer = asRead(initializer)
 
         let saved = declaringMutable
         declaringMutable = isMutable
-        let pattern = bindPattern(declarator.pattern, declaredType.map { Binder.readAs($0) } ?? initializer.type)
+        let pattern = bindPattern(declarator.pattern, declaredType.map { Binder.readAs(self.conversions.equivalence.canonical($0)) } ?? initializer.type)
         declaringMutable = saved
 
         if !pattern.isIrrefutable && !Binder.containsErrorPattern(pattern) && !initializer.hasError {
@@ -540,6 +540,16 @@ extension Binder {
             return compared
         }
 
+        // '.Denied' of an 'IoError | NetError': of the one member that has
+        // such a case, or of the one the qualifier names.
+        if let either = StructuralUnionTypeSymbol.of(inputType) {
+            return bindMemberCasePattern(pattern, either, inputType, owner)
+        }
+
+        if let optional = inputType as? OptionalTypeSymbol, StructuralUnionTypeSymbol.of(optional.underlyingType) != none, !(pattern.qualifier != none && owner is OptionalTypeSymbol), name != "Some", name != "None" {
+            return BoundSomePattern(pattern.node, optional, bindUnionCasePattern(pattern, optional.underlyingType))
+        }
+
         // An optional is 'union { Some(T), None }' (SYNTAX.md §4), so its two
         // cases can be spelled out as well as written 'let v?' and 'none'.
         if let optional = owner as? OptionalTypeSymbol {
@@ -625,6 +635,44 @@ extension Binder {
         }
 
         return BoundUnionCasePattern(pattern.node, inputType, unionCase, payload)
+    }
+
+    /// A case of one of the members of a union of types, matched in it.
+    fn bindMemberCasePattern(_ pattern: UnionCasePatternSyntax, _ either: StructuralUnionTypeSymbol, _ inputType: TypeSymbol, _ owner: TypeSymbol) -> BoundPattern {
+        let name = pattern.identifier.name
+        if owner.isError {
+            return BoundErrorPattern(pattern.node)
+        }
+
+        let members = either.cases.filter { member in
+            guard let named = member as? NamedTypeSymbol else {
+                return false
+            }
+
+            if pattern.qualifier != none {
+                return named.originalDefinition === (owner as? NamedTypeSymbol)?.originalDefinition
+            }
+
+            return named.members(named: name).contains(where: { $0 is UnionCaseSymbol || $0 is EnumCaseSymbol })
+        }
+
+        if members.count == 1 {
+            return BoundUnionMemberPattern(pattern.node, inputType, members[0], bindUnionCasePattern(pattern, members[0]))
+        }
+
+        if let first = members.first {
+            let fits = members.map({ "'\(either.shown($0))'" }).joined(separator: " and ")
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "'.\(name)' is a case of \(fits) of '\(inputType.toDisplayString())': say which, '\(either.shown(first)).\(name)'")
+        } else if pattern.qualifier != none {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(owner.toDisplayString())' is no member of '\(inputType.toDisplayString())'")
+        } else {
+            error(.ERR_UnknownUnionCase, pattern.identifier.span, "no member of '\(inputType.toDisplayString())' has a case named '\(name)'")
+        }
+
+        // Its bindings are still declared, so what uses them does not
+        // report them unknown too.
+        let nested = pattern.argumentList?.arguments.map({ bindPattern($0.pattern, ErrorTypeSymbol.instance) }) ?? []
+        return BoundErrorPattern(pattern.node, nested)
     }
 
     /// A label in a union case's pattern is the one its payload has at that
@@ -875,7 +923,7 @@ extension Binder {
         }
 
         // A reference is matched as what it refers to (#4289).
-        let subject = asAskedBy(asked, Binder.dereferenced(bindExpression(syntax.expression)))
+        let subject = asAskedBy(asked, asRead(bindExpression(syntax.expression)))
         var arms: BoundMatchArm[] = []
 
         var given = GivenValues(expectedType)
@@ -1221,6 +1269,7 @@ extension Binder {
         let checker = Exhaustiveness(core, conversions.equivalence)
         checker.home = scope.moduleSymbol
         var rows: LoweredPattern[] = []
+        let taken = CoveredRows(checker, subject)
 
         for arm in matched.arms {
             var patterns: LoweredPattern[] = []
@@ -1233,8 +1282,9 @@ extension Binder {
             }
 
             var useful = false
+            var added = false
             for pattern in patterns {
-                if checker.isUseful(rows, pattern, subject) {
+                if taken.isUseful(pattern) {
                     useful = true
                     break
                 }
@@ -1243,11 +1293,16 @@ extension Binder {
             if !useful && !checker.gaveUp {
                 reportCovered(arm)
             } else if !arm.isDefault {
-                reportCoveredAlternatives(arm, checker, rows, subject)
+                added = reportCoveredAlternatives(arm, checker, taken)
             }
 
             if arm.guardExpression == none {
                 rows.append(contentsOf: patterns)
+                if !added {
+                    for pattern in patterns {
+                        taken.add(pattern)
+                    }
+                }
             }
         }
 
@@ -1319,28 +1374,30 @@ extension Binder {
 
     /// An alternative of an arm that the arms before it, or the
     /// alternatives before it, already cover: as an arm each would be, it is
-    /// one that can never run (#1099).
-    fn reportCoveredAlternatives(_ arm: BoundMatchArm, _ checker: Exhaustiveness, _ rows: LoweredPattern[], _ subject: TypeSymbol) {
+    /// one that can never run (#1099). Those of an arm with no guard are
+    /// added to what is taken: whether they were.
+    fn reportCoveredAlternatives(_ arm: BoundMatchArm, _ checker: Exhaustiveness, _ taken: CoveredRows) -> Bool {
         var alternatives: BoundPattern[] = []
         for pattern in arm.patterns {
             Binder.alternatives(pattern, &alternatives)
         }
 
         if alternatives.count < 2 {
-            return
+            return false
         }
 
-        var before = rows
         for alternative in alternatives {
             let lowered = checker.lower(alternative)
-            if !checker.isUseful(before, lowered, subject) && !checker.gaveUp {
+            if !taken.isUseful(lowered) && !checker.gaveUp {
                 diagnosticBag.add(.warning(.WRN_PatternAlreadyCovered, alternative.syntax.span, "earlier arms or alternatives already cover this alternative, so it never matches"))
             }
 
             if arm.guardExpression == none {
-                before.append(lowered)
+                taken.add(lowered)
             }
         }
+
+        return arm.guardExpression == none
     }
 
     fn reportCovered(_ arm: BoundMatchArm) {

@@ -148,7 +148,7 @@ public struct LayoutChecker {
         // A cycle that does not pass through the target is some other
         // struct's problem, and is reported there.
         let outer = walk.begin()
-        if !walk.enter(named, outer) {
+        if !walk.enter(named, outer, again: true) {
             return false
         }
 
@@ -176,6 +176,10 @@ public struct LayoutChecker {
 /// was found inside one so left out, of other arguments, hangs on the way
 /// there, so a type that holds it is done with only for as long as the outer
 /// one is: 'cut' is the place on the way of the outermost such.
+///
+/// Where the question is whether a type is reached at all, it is gone into
+/// 'again' as another instance: 'Wrapper<Wrapper<Node>>' holds a Node only
+/// through both (#2613).
 struct StructWalk {
     var path: (type: NamedTypeSymbol, inArray: Bool)[] = []
 
@@ -187,6 +191,12 @@ struct StructWalk {
     /// How many types were gone into.
     var work: Int = 0
 
+    /// How many instances of one type are gone into within one another where
+    /// each is no smaller than the last, as those of a type that grows are
+    /// without end; and how many types in all before none is again.
+    static let mostGrowing: Int = 4
+    static let mostWork: Int = 1000
+
     init() { }
 
     /// Before a type is asked about: what was cut on the way to it, which 'enter' or 'leave' is given.
@@ -197,10 +207,10 @@ struct StructWalk {
     }
 
     /// Whether the type is to be gone into; 'leave' is then called after it, if nothing was found.
-    mutating fn enter(_ type: NamedTypeSymbol, _ outer: Int, inArray: Bool = false) -> Bool {
+    mutating fn enter(_ type: NamedTypeSymbol, _ outer: Int, inArray: Bool = false, again: Bool = false) -> Bool {
         let definition = type.originalDefinition
-        if let at = path.firstIndex(where: { $0.type.originalDefinition === definition }) {
-            if at < cut && !(path[at].inArray == inArray && path[at].type.equals(type)) {
+        if let at = path.firstIndex(where: { $0.type.originalDefinition === definition }), !(again && entersAgain(type)) {
+            if at < cut && !path.contains(where: { $0.inArray == inArray && $0.type.equals(type) }) {
                 cut = at
             }
         } else if !(inArray ? doneInArray : done).contains(type) {
@@ -211,6 +221,28 @@ struct StructWalk {
 
         cut = cut.min(other: outer)
         return false
+    }
+
+    /// Whether a type gone into already is to be as this instance too: not
+    /// as one that is on the way here, and as a smaller one, or a few times.
+    fn entersAgain(_ type: NamedTypeSymbol) -> Bool {
+        var times = 0
+        var last: NamedTypeSymbol? = none
+        for step in path where step.type.originalDefinition === type.originalDefinition {
+            if step.type.equals(type) {
+                return false
+            }
+
+            times += 1
+            last = step.type
+        }
+
+        guard work < StructWalk.mostWork, let before = last else {
+            return false
+        }
+
+        let most = AskedConformance.mostParts
+        return times < StructWalk.mostGrowing || AskedConformance.measure(type, most) < AskedConformance.measure(before, most)
     }
 
     mutating fn leave(_ outer: Int) {

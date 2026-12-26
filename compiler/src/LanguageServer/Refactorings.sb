@@ -1,14 +1,12 @@
 module Main
 
-// The refactorings 'textDocument/codeAction' offers at a selection, beside
-// the quick fixes (#697): an explicit type for a local, the imports sorted
-// with the unused ones gone, an expression pulled out into a local, a local
-// used once put back in its place, and statements pulled out into a
-// function. Each is worked out from the tree and the member's binding; its
-// edit is the file re-formatted when the file was formatted before, so the
-// result is what 'sable fmt' would leave. A client that resolves code
-// actions gets them without the edit, and 'codeAction/resolve' works it out
-// when one is chosen.
+// What 'textDocument/codeAction' offers at a selection beside the quick
+// fixes (#697), and the refactorings of one member's code: an explicit type
+// for a local, the imports sorted with the unused ones gone, an expression
+// pulled out into a local, a local used once put back in its place, and
+// statements pulled out into a function. Each is worked out from the tree
+// and the member's binding, as a plan (EditPlan) like every other, and so
+// tried before its edit is given (#3154).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -17,38 +15,11 @@ import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
 
-/// A refactoring that applies at a selection: its title, its kind, and its
-/// changes in the document's offsets, in order and apart, before the
-/// formatter has seen them.
-struct Refactoring {
-    let title: String
-    let kind: String
-    let changes: TextChange[]
-
-    /// The ids there are.
-    static var ids: String[] => ["explicit-type", "extract-local", "inline-local", "extract-function", "organize-imports"]
-
-    /// What it is asked for by ('sable/refactor', 'sable refactor').
-    var id: String => Refactoring.idOf(kind)
-
-    static fn idOf(_ kind: String) -> String {
-        return match kind {
-            case "refactor.rewrite"          => "explicit-type"
-            case "refactor.extract.variable" => "extract-local"
-            case "refactor.inline"           => "inline-local"
-            case "refactor.extract.function" => "extract-function"
-            case _                           => "organize-imports"
-        }
-    }
-}
-
 extension LanguageServer {
-    /// The refactorings at a selection, as code actions: each with its edit,
-    /// or, for a client that resolves code actions, with what
-    /// 'codeAction/resolve' needs to find it again.
+    /// The refactorings at a selection, as code actions, each to be asked
+    /// for by its id.
     fn refactoringActions(_ snapshot: LspSnapshot, _ document: LspDocument, _ selection: TextSpan, _ wanted: (String) -> Bool) throws(LspError) -> JsonValue[] {
-        let kinds = ["refactor.extract.variable", "refactor.extract.function", "refactor.inline", "refactor.rewrite", "source.organizeImports"]
-        if !(kinds.contains(where: { wanted($0) }) || LanguageServer.plannedRefactorings.contains(where: { wanted($0.kind) })) || LanguageServer.hasSyntaxErrors(document) {
+        if !LanguageServer.plannedRefactorings.contains(where: { wanted($0.kind) }) || LanguageServer.hasSyntaxErrors(document) {
             return []
         }
 
@@ -57,116 +28,26 @@ extension LanguageServer {
             return []
         }
 
-        var actions: JsonValue[] = []
-        for refactoring in LanguageServer.refactorings(analysis, document, selection) {
-            if !wanted(refactoring.kind) {
-                continue
-            }
-
-            if resolveActions {
-                actions.append(.Object(members: [
-                    Member("title", .Text(value: refactoring.title)),
-                    Member("kind", .Text(value: refactoring.kind)),
-                    Member("data", .Object(members: [Member("uri", .Text(value: document.uri)), Member("range", Lsp.range(document.lines.rangeOf(selection)))])),
-                ]))
-            } else {
-                actions.append(LanguageServer.refactoringAction(document, refactoring))
-            }
-        }
-
-        actions.append(contentsOf: try plannedActions(snapshot, analysis, document, selection, wanted))
-        return actions
+        return try plannedActions(snapshot, analysis, document, selection, wanted)
     }
 
     /// 'codeAction/resolve': the edit of a refactoring offered without one,
-    /// worked out again at the selection it was offered at. One that no
-    /// longer applies comes back as it was, with no edit.
+    /// worked out at the selection it was offered at; an error with the
+    /// reason where it cannot be done.
     fn resolveCodeAction(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         guard let action = parameters else {
             throw LspError(LspError.invalidParams, "a code action to resolve is needed")
         }
 
         let data = Lsp.get(action, "data")
-        if Lsp.string(data, "id") != none {
-            let edit = try plannedEdit(snapshot, data).edit
-            var whole = (action.members ?? []).filter { $0.key != "data" }
-            whole.append(Member("edit", edit))
-            return .Object(members: whole)
-        }
-
-        guard let uri = Lsp.string(data, "uri"), let title = Lsp.string(action, "title"), let document = snapshot.find(uri), !LanguageServer.hasSyntaxErrors(document) else {
+        if Lsp.string(data, "id") == none {
             return action
         }
 
-        let analysis = try analysisOf(snapshot, document)
-        guard let known = analysis.snapshot.find(document.uri), known.file === document.file else {
-            return action
-        }
-
-        let range = Lsp.readRange(Lsp.get(data, "range"))
-        let selection = TextSpan(from: document.lines.offsetOf(range.start), to: document.lines.offsetOf(range.end))
-        for refactoring in LanguageServer.refactorings(analysis, document, selection) {
-            if refactoring.title == title {
-                return LanguageServer.refactoringAction(document, refactoring)
-            }
-        }
-
-        return action
-    }
-
-    static fn refactoringAction(_ document: LspDocument, _ refactoring: Refactoring) -> JsonValue {
-        return .Object(members: [
-            Member("title", .Text(value: refactoring.title)),
-            Member("kind", .Text(value: refactoring.kind)),
-            Member("edit", .Object(members: [Member("changes", .Object(members: [Member(document.uri, .Array(items: LanguageServer.refactoredEdits(document, refactoring.changes)))]))])),
-        ])
-    }
-
-    /// A refactoring's edits: in a file 'sable fmt' leaves as it is, the
-    /// changed text formatted, so the result is formatted too; in any other,
-    /// the changes as they are, so that nothing else in the file moves.
-    static fn refactoredEdits(_ document: LspDocument, _ changes: TextChange[]) -> JsonValue[] {
-        let source = document.text
-        let options = document.file.parsed.options
-        if SyntaxFormatter.format(document.file.root) == source {
-            let changed = ParsedFile.parse(TextChange.apply(changes, to: source), options)
-            if !changed.diagnostics.contains(where: { $0.severity == .Error }) {
-                return LanguageServer.formatEdits(source, SyntaxFormatter.format(SyntaxNode(changed.root)))
-            }
-        }
-
-        return changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) })
-    }
-
-    /// Every refactoring that applies at a selection.
-    static fn refactorings(_ analysis: Analysis, _ document: LspDocument, _ selection: TextSpan) -> Refactoring[] {
-        var found: Refactoring[] = []
-        if let organized = LanguageServer.organizeImports(analysis, document) {
-            found.append(organized)
-        }
-
-        guard let member = LanguageServer.memberAround(document.file.root, selection) else {
-            return found
-        }
-
-        let model = analysis.model(document.file).getMemberModel(member)
-        if let typed = LanguageServer.explicitType(model, document, selection) {
-            found.append(typed)
-        }
-
-        if let extracted = LanguageServer.extractLocal(model, document, member, selection) {
-            found.append(extracted)
-        }
-
-        if let inlined = LanguageServer.inlineLocal(model, document, member, selection) {
-            found.append(inlined)
-        }
-
-        if let function = LanguageServer.extractFunction(model, document, member, selection) {
-            found.append(function)
-        }
-
-        return found
+        let edit = try plannedEdit(snapshot, data).edit
+        var whole = (action.members ?? []).filter { $0.key != "data" }
+        whole.append(Member("edit", edit))
+        return .Object(members: whole)
     }
 
     /// The innermost member with a body around a selection.
@@ -191,9 +72,9 @@ extension LanguageServer {
     /// "Add an explicit type": the type the inlay hint shows, written after
     /// the name of a 'let' or 'var' without one, with the cursor on its
     /// declaration before the '='.
-    static fn explicitType(_ model: SemanticModel, _ document: LspDocument, _ selection: TextSpan) -> Refactoring? {
-        guard let statement = LanguageServer.localDeclarationAt(document, selection.start), statement.asyncKeyword == none, statement.declarator.typeAnnotation == none,
-            let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node), let bound = model.getBoundNode(statement.node) as? BoundLocalDeclaration else {
+    fn explicitType(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let statement = LanguageServer.localDeclarationAt(place.document, place.selection.start), statement.asyncKeyword == none, statement.declarator.typeAnnotation == none,
+            let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node), let bound = place.model.getBoundNode(statement.node) as? BoundLocalDeclaration else {
             return none
         }
 
@@ -201,7 +82,10 @@ extension LanguageServer {
             return none
         }
 
-        return Refactoring(title: "Add the explicit type '\(shown)'", kind: "refactor.rewrite", changes: [TextChange(TextSpan(start: binding.identifier.span.end, length: 0), ": " + shown)])
+        place.title = "Add the explicit type '\(shown)'"
+        let plan = EditPlan()
+        plan.insert(place.document, binding.identifier.span.end, ": " + shown)
+        return plan
     }
 
     /// A type as it can be written in a declaration, or none for one that
@@ -253,7 +137,8 @@ extension LanguageServer {
     /// without those the unused_import lint reports. Only for imports on
     /// lines of their own, with nothing but blank lines between them, so
     /// that no comment is lost; the blank lines go.
-    static fn organizeImports(_ analysis: Analysis, _ document: LspDocument) -> Refactoring? {
+    fn organizeImports(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        let document = place.document
         guard let unit = CompilationUnitSyntax.cast(document.file.root), !unit.imports.isEmpty else {
             return none
         }
@@ -261,7 +146,7 @@ extension LanguageServer {
         let source = document.text
         let bytes = source.utf8Bytes()
         var unused = Set<Int>()
-        for diagnostic in analysis.lintsOf(document.file) {
+        for diagnostic in place.analysis.lintsOf(document.file) {
             if diagnostic.id == "S3302" {
                 unused.insert(diagnostic.span.start)
             }
@@ -314,7 +199,10 @@ extension LanguageServer {
             return none
         }
 
-        return Refactoring(title: "Organize imports", kind: "source.organizeImports", changes: [TextChange(replaced, written)])
+        place.title = "Organize imports"
+        let plan = EditPlan()
+        plan.change(document, replaced, written)
+        return plan
     }
 
     // -----------------------------------------------------------------------
@@ -325,12 +213,15 @@ extension LanguageServer {
     /// Not where that would change when it is evaluated, or whether: inside
     /// a closure, a loop's condition, a branch of '?:', the right of '&&',
     /// '||' or '??', a match arm, an 'else if', or an argument of an
-    /// optional call; nor under 'try' or 'await' when it calls anything.
-    static fn extractLocal(_ model: SemanticModel, _ document: LspDocument, _ member: SyntaxNode, _ selection: TextSpan) -> Refactoring? {
-        let source = document.text
-        let bytes = source.utf8Bytes()
-        let wanted = LanguageServer.trimmedSpan(bytes, selection)
-        guard !wanted.isEmpty, let chosen = LanguageServer.expressionAt(document.file.root, wanted) else {
+    /// optional call; after something in the statement that could change
+    /// what it gives, or that it could change (#3146); nor under 'try' or
+    /// 'await' when it calls anything.
+    fn extractLocal(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        let document = place.document
+        let model = place.model
+        let bytes = document.lines.bytes
+        let wanted = LanguageServer.trimmedSpan(bytes, place.selection)
+        guard let member = place.member, !wanted.isEmpty, let chosen = LanguageServer.expressionAt(document.file.root, wanted) else {
             return none
         }
 
@@ -374,35 +265,84 @@ extension LanguageServer {
             return none
         }
 
-        guard let (statement, container) = LanguageServer.statementAround(chosen, LanguageServer.callsAnything(chosen)) else {
-            return none
+        place.title = "Extract to a local"
+        guard let (statement, _) = LanguageServer.statementAround(chosen, LanguageServer.callsAnything(chosen)) else {
+            throw place.no("it is not evaluated once each time a statement is, before which a 'let' could go")
         }
 
-        if let closure = BraceClosureExpressionSyntax.cast(container), closure.statements.count == 1, ExpressionStatementSyntax.cast(statement) != none {
-            return none
+        if LanguageServer.isSoleValue(model, statement) {
+            throw place.no("the statement it is in is the value of its closure, which is one expression")
         }
 
         if !LanguageServer.startsLine(bytes, statement.span.start) {
-            return none
+            throw place.no("the statement it is in does not start a line")
+        }
+
+        let evaluation = Evaluation(model, around: chosen)
+        let own = evaluation.effects(of: chosen)
+        let (before, isDelayed) = evaluation.before(chosen, in: statement)
+        if !own.isNone && (isDelayed || own.clashes(with: before)) {
+            throw place.no(isDelayed ? "it is evaluated only when it is asked for" : "it would be evaluated before what comes first in the statement")
+        }
+
+        if !own.isNone && LocalDeclarationStatementSyntax.cast(statement)?.asyncKeyword != none {
+            throw place.no("it is evaluated in the task of an 'async let'")
         }
 
         var annotation = ""
         let unconverted = (LanguageServer.unconverted(bound) as? BoundExpression)?.type ?? bound.type
-        if SymbolDisplay.type(unconverted) != shown || LanguageServer.takesItsTypeFromContext(chosen) {
+        if SymbolDisplay.type(unconverted) != shown || LanguageServer.takesItsTypeFromContext(chosen) || LanguageServer.naturalType(model, chosen) != shown {
             guard let written = LanguageServer.writtenType(bound.type) else {
-                return none
+                throw place.no("its type cannot be written")
             }
 
             annotation = ": " + written
         }
 
-        let name = LanguageServer.freshName("value", member)
+        let name = try place.name("name", LanguageServer.freshName("value", member))
         let lineStart = LanguageServer.lineStartOf(bytes, statement.span.start)
-        let indent = TextSpan(from: lineStart, to: statement.span.start).of(source)
-        return Refactoring(title: "Extract to a local", kind: "refactor.extract.variable", changes: [
-            TextChange(TextSpan(start: lineStart, length: 0), indent + "let " + name + annotation + " = " + chosen.span.of(source) + "\n"),
-            TextChange(chosen.span, name),
-        ])
+        let indent = TextSpan(from: lineStart, to: statement.span.start).of(document.text)
+        let plan = EditPlan()
+        plan.insert(document, lineStart, indent + "let " + EditPlan.declaring(name, name) + annotation + " = " + plan.copy(document, chosen.span) + "\n")
+        plan.replace(document, chosen.span, EditPlan.using(name, name))
+        return plan
+    }
+
+    /// Whether a statement is the one line of a closure that gives its value.
+    /// With another before it, the closure would give none.
+    static fn isSoleValue(_ model: SemanticModel, _ statement: SyntaxNode) -> Bool {
+        guard ExpressionStatementSyntax.cast(statement) != none || UnsafeStatementSyntax.cast(statement) != none, let list = statement.parent, let closure = list.parent,
+            BraceClosureExpressionSyntax.cast(closure) != none, list.childNodes.filter({ EmptyStatementSyntax.cast($0) == none }).count == 1 else {
+            return false
+        }
+
+        return (model.getDeclaredTypeOf(closure) as? FunctionTypeSymbol).map({ !LanguageServer.isVoid($0.returnType) }) ?? true
+    }
+
+    /// Whether what a statement's expression gives is the value of the code
+    /// it is in, though no 'return' says so: a closure's one line, or the
+    /// last line of a branch or an 'unsafe' block that is a value.
+    static fn isValue(_ model: SemanticModel, _ statement: SyntaxNode) -> Bool {
+        if LanguageServer.isSoleValue(model, statement) {
+            return true
+        }
+
+        guard let list = statement.parent, let block = list.parent, BlockSyntax.cast(block) != none, let around = LanguageServer.syntaxParent(block),
+            list.childNodes.last(where: { EmptyStatementSyntax.cast($0) == none }) == statement else {
+            return false
+        }
+
+        if UnsafeStatementSyntax.cast(around) != none {
+            return UnsafeExpressionSyntax.cast(around.parent ?? around) != none || LanguageServer.isValue(model, around)
+        }
+
+        // A branch of an 'if', from the last 'else' out to the first 'if'.
+        var at = around
+        while let up = at.parent, ElseClauseSyntax.cast(up) != none || IfStatementSyntax.cast(up) != none {
+            at = up
+        }
+
+        return IfStatementSyntax.cast(at) != none && IfExpressionSyntax.cast(at.parent ?? at) != none
     }
 
     /// The outermost expression whose text is exactly a span.
@@ -583,12 +523,15 @@ extension LanguageServer {
     /// its declaration gone. Only where that evaluates the value as often
     /// and, as far as anyone could tell, when it was: not into a loop or a
     /// closure; and a value that calls anything or reads what can change
-    /// only into the statement right after, before any other call there and
-    /// where it always runs.
-    static fn inlineLocal(_ model: SemanticModel, _ document: LspDocument, _ member: SyntaxNode, _ selection: TextSpan) -> Refactoring? {
-        let source = document.text
-        let bytes = source.utf8Bytes()
-        guard let statement = LanguageServer.localDeclarationAt(document, selection.start), statement.asyncKeyword == none, statement.usingKeyword == none,
+    /// only into the statement right after, where it always runs, and with
+    /// nothing evaluated before it there, nor given with '&' in the same
+    /// call, that could make it another (#3147). One whose literals would be
+    /// of another type there is written with its own (#3150).
+    fn inlineLocal(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        let document = place.document
+        let model = place.model
+        let bytes = document.lines.bytes
+        guard let member = place.member, let statement = LanguageServer.localDeclarationAt(document, place.selection.start), statement.asyncKeyword == none, statement.usingKeyword == none,
             statement.letOrVarKeyword.kind == SableKind.LetKeyword.raw, statement.declarator.typeAnnotation == none, let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node),
             let initializer = statement.declarator.initializer, let bound = model.getBoundNode(statement.node) as? BoundLocalDeclaration else {
             return none
@@ -625,6 +568,8 @@ extension LanguageServer {
             return none
         }
 
+        place.title = "Inline '\(local.name)'"
+
         // From the use out to the statements the declaration is one of.
         var child = useNode
         var at = useNode.parent
@@ -636,13 +581,12 @@ extension LanguageServer {
                 break
             }
 
-            if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || WhileStatementSyntax.cast(node) != none || RepeatStatementSyntax.cast(node) != none
-                || DeferStatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
-                return none
+            if LanguageServer.isClosure(node) || DeferStatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                throw place.no("it is used in what runs later")
             }
 
-            if let loop = ForStatementSyntax.cast(node), loop.sequence.node != child {
-                return none
+            if WhileStatementSyntax.cast(node) != none || RepeatStatementSyntax.cast(node) != none || (ForStatementSyntax.cast(node).map({ $0.sequence.node != child }) ?? false) {
+                throw place.no("it is used in a loop")
             }
 
             if !node.isList {
@@ -658,35 +602,54 @@ extension LanguageServer {
         }
 
         if !LanguageServer.isSteady(model, value) {
-            // Right after, before any other call of that statement, and
-            // where it runs whenever the statement does.
-            guard !sometimes, let next = LanguageServer.statementAfter(statement.node, owner), next == reading else {
-                return none
+            // Right after, where it runs whenever the statement does, and
+            // after nothing there that could tell.
+            if sometimes {
+                throw place.no("its value would be evaluated only sometimes")
             }
 
-            for each in reading.descendantNodesAndSelf() {
-                if (InvocationExpressionSyntax.cast(each) != none || ElementAccessExpressionSyntax.cast(each) != none) && each.span.end <= use.span.start {
-                    return none
-                }
+            guard let next = LanguageServer.statementAfter(statement.node, owner), next == reading else {
+                throw place.no("its value would be evaluated after other statements")
             }
-        }
 
-        var written = value.span.of(source)
-        if !LanguageServer.isPrimary(value) && !LanguageServer.isDelimited(useNode) {
-            written = "(" + written + ")"
+            let evaluation = Evaluation(model, around: value)
+            let (before, isDelayed) = evaluation.before(useNode, in: reading, changing: true)
+            let isAsync = LocalDeclarationStatementSyntax.cast(reading)?.asyncKeyword != none
+            if isDelayed || isAsync || evaluation.effects(of: value).clashes(with: before) {
+                throw place.no("its value would be evaluated after what could change it")
+            }
         }
 
         let lineStart = LanguageServer.lineStartOf(bytes, statement.node.span.start)
         let lineEnd = LanguageServer.lineEndOf(bytes, statement.node.span.end)
-        return Refactoring(title: "Inline '\(local.name)'", kind: "refactor.inline", changes: [
-            TextChange(TextSpan(from: lineStart, to: lineEnd < bytes.count ? lineEnd + 1 : lineEnd), ""),
-            TextChange(use.span, written),
-        ])
+        let line = TextSpan(from: lineStart, to: lineEnd < bytes.count ? lineEnd + 1 : lineEnd)
+        let written = { (type: String?) in
+            let plan = EditPlan()
+            var text = plan.copy(document, value.span)
+            if !LanguageServer.isPrimary(value) && (type != none || !LanguageServer.isDelimited(useNode)) {
+                text = "(" + text + ")"
+            }
+
+            if let shown = type {
+                text = LanguageServer.isDelimited(useNode) ? "\(text) as \(shown)" : "(\(text) as \(shown))"
+            }
+
+            plan.change(document, line, "")
+            plan.change(document, use.span, text)
+            return plan
+        }
+
+        let plan = written(none)
+        if value.descendantTokens().contains(where: { LanguageServer.isTypedLiteral($0.kind as SableKind) }), let shown = LanguageServer.writtenType(local.type) {
+            plan.otherwise = written(shown)
+        }
+
+        return plan
     }
 
     /// Whether a value is the same wherever it is evaluated in its member:
-    /// it calls nothing and reads only literals and 'let' locals and
-    /// parameters.
+    /// it calls nothing, an operator or a description of the program's
+    /// included, and reads only literals and 'let' locals and parameters.
     static fn isSteady(_ model: SemanticModel, _ value: SyntaxNode) -> Bool {
         for each in value.descendantNodesAndSelf() {
             if InvocationExpressionSyntax.cast(each) != none || ElementAccessExpressionSyntax.cast(each) != none || AssignmentExpressionSyntax.cast(each) != none
@@ -713,7 +676,7 @@ extension LanguageServer {
             return false
         }
 
-        return true
+        return Evaluation(model, around: value).effects(of: value).isNone
     }
 
     /// An expression that needs no parentheses wherever an expression goes.
@@ -778,11 +741,13 @@ extension LanguageServer {
     /// result. Not out of a generic function or a closure, nor statements
     /// that return, break or continue out of the selection, yield, defer,
     /// or declare a type or function.
-    static fn extractFunction(_ model: SemanticModel, _ document: LspDocument, _ member: SyntaxNode, _ selection: TextSpan) -> Refactoring? {
+    fn extractFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        let document = place.document
+        let model = place.model
         let source = document.text
-        let bytes = source.utf8Bytes()
-        let wanted = LanguageServer.trimmedSpan(bytes, selection)
-        guard !wanted.isEmpty, let function = FunctionDeclarationSyntax.cast(member), function.typeParameters == none, function.body != none else {
+        let bytes = document.lines.bytes
+        let wanted = LanguageServer.trimmedSpan(bytes, place.selection)
+        guard let member = place.member, !wanted.isEmpty, let function = FunctionDeclarationSyntax.cast(member), function.typeParameters == none, function.body != none else {
             return none
         }
 
@@ -799,9 +764,10 @@ extension LanguageServer {
             return none
         }
 
+        place.title = "Extract to a function"
         let control = model.analyzeControlFlow(firstStatement, lastStatement)
         if !control.succeeded || !control.returnStatements.isEmpty || !control.exitPoints.isEmpty {
-            return none
+            throw place.no("the statements may leave other than at their end")
         }
 
         let selected = TextSpan(from: first.span.start, to: last.span.end)
@@ -819,12 +785,12 @@ extension LanguageServer {
 
         for each in statements {
             if DeclarationStatementSyntax.cast(each) != none || DeferStatementSyntax.cast(each) != none {
-                return none
+                throw place.no("they declare a function or a type, or have a 'defer'")
             }
 
             for node in each.descendantNodesAndSelf() {
                 if YieldStatementSyntax.cast(node) != none || FallthroughStatementSyntax.cast(node) != none {
-                    return none
+                    throw place.no("they have a 'yield' or a 'fallthrough'")
                 }
 
                 if let attempt = TryExpressionSyntax.cast(node), attempt.questionOrBangToken == none, attempt.catchKeyword == none, !LanguageServer.isCaught(model, node, each) {
@@ -852,7 +818,7 @@ extension LanguageServer {
                 }
 
                 if let declaration = LocalDeclarationStatementSyntax.cast(node), declaration.asyncKeyword != none {
-                    return none
+                    throw place.no("they have an 'async let'")
                 }
             }
 
@@ -861,7 +827,7 @@ extension LanguageServer {
 
         let flow = model.analyzeDataFlow(firstStatement, lastStatement)
         if !flow.succeeded {
-            return none
+            throw place.no("what they read and write is not known")
         }
 
         let declaredInside = { (symbol: Symbol) in
@@ -912,11 +878,11 @@ extension LanguageServer {
 
             if let local = symbol as? LocalSymbol {
                 if !local.isMutable {
-                    return none
+                    throw place.no("they give '\(symbol.name)' its value")
                 }
             } else if let parameter = symbol as? ParameterSymbol {
                 if parameter.modifier != .InOut {
-                    return none
+                    throw place.no("they change '\(symbol.name)'")
                 }
             } else {
                 continue
@@ -925,7 +891,7 @@ extension LanguageServer {
             // A closure that keeps a name it changes keeps the name, not a
             // copy of it.
             if flow.captured.contains(where: { $0 === symbol }) {
-                return none
+                throw place.no("a closure keeps '\(symbol.name)', which they change")
             }
 
             if let at = parameters.firstIndex(where: { $0.symbol === symbol }) {
@@ -938,38 +904,49 @@ extension LanguageServer {
         parameters.sort(by: { orderOf($0.symbol) < orderOf($1.symbol) })
         usedAfter.sort(by: { orderOf($0) < orderOf($1) })
 
+        // A name in the statements, or after them, that is of another
+        // declaration then: the parameter, or the result.
+        let plan = EditPlan()
+        let standing = { (what: String, symbol: Symbol) in
+            let tag = "\(what) \(symbol.name)"
+            plan.standsFor[LanguageServer.placeOf(place.analysis, symbol).text] = tag
+            return EditPlan.declaring(tag, symbol.name)
+        }
+
         var declared: String[] = []
         var arguments: String[] = []
         for parameter in parameters {
             guard let type = LanguageServer.typeOf(parameter.symbol) else {
-                return none
+                throw place.no("the type of '\(parameter.symbol.name)' cannot be written")
             }
 
-            declared.append("_ \(parameter.symbol.name): " + (parameter.isInOut ? "inout " : "") + type)
+            declared.append("_ \(standing("parameter", parameter.symbol)): " + (parameter.isInOut ? "inout " : "") + type)
             arguments.append((parameter.isInOut ? "&" : "") + parameter.symbol.name)
         }
 
         var resultTypes: String[] = []
         var resultNames: String[] = []
+        var results: String[] = []
         var mutable = false
         for symbol in usedAfter {
             // A reference to what the function has would outlive it.
             guard let local = symbol as? LocalSymbol, !(local.type is ReferenceTypeSymbol), let type = LanguageServer.typeOf(symbol) else {
-                return none
+                throw place.no("'\(symbol.name)', used after them, cannot be given back")
             }
 
             // Given back, it would be a copy of what the closure changes.
             if local.isMutable && flow.captured.contains(where: { $0 === symbol }) {
-                return none
+                throw place.no("a closure keeps '\(symbol.name)', which is used after them")
             }
 
             resultTypes.append(type)
             resultNames.append(local.name)
+            results.append(standing("result", local))
             mutable = mutable || local.isMutable
         }
 
         if !resultNames.isEmpty && !control.endPointIsReachable {
-            return none
+            throw place.no("they never reach their end")
         }
 
         // The function, after the member, indented as it is.
@@ -980,10 +957,10 @@ extension LanguageServer {
             }
         }
 
-        let name = LanguageServer.freshName("extracted", document.file.root)
+        let name = try place.name("name", LanguageServer.freshName("extracted", document.file.root))
         let memberLine = LanguageServer.lineStartOf(bytes, member.span.start)
         let memberIndent = TextSpan(from: memberLine, to: LanguageServer.firstSolid(bytes, memberLine)).of(source)
-        var signature = memberIndent + modifiers + "fn " + name + "(" + declared.joined(separator: ", ") + ")"
+        var signature = memberIndent + modifiers + "fn " + EditPlan.declaring("function", name) + "(" + declared.joined(separator: ", ") + ")"
         if waiting {
             signature = signature + " async"
         }
@@ -1003,16 +980,7 @@ extension LanguageServer {
         let indent = TextSpan(from: selectedStart, to: first.span.start).of(source)
         let body = TextBuilder()
         body.append(signature + " {\n")
-        for text in TextSpan(from: selectedStart, to: selectedEnd).of(source).split("\n") {
-            if text.trimmed().isEmpty {
-                body.append("\n")
-            } else if text.hasPrefix(indent) {
-                body.append(memberIndent + "    " + TextSpan(from: indent.utf8Count, to: text.utf8Count).of(text) + "\n")
-            } else {
-                body.append(memberIndent + "    " + text.trimmedStart() + "\n")
-            }
-        }
-
+        body.append(memberIndent + "    " + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: indent.utf8Count, to: memberIndent.utf8Count + 4) + "\n")
         if resultNames.count == 1 {
             body.append(memberIndent + "    return " + resultNames[0] + "\n")
         } else if resultNames.count > 1 {
@@ -1021,7 +989,7 @@ extension LanguageServer {
 
         body.append(memberIndent + "}")
 
-        var call = name + "(" + arguments.joined(separator: ", ") + ")"
+        var call = EditPlan.using("function", name) + "(" + arguments.joined(separator: ", ") + ")"
         if waiting {
             call = "await " + call
         }
@@ -1032,15 +1000,15 @@ extension LanguageServer {
 
         let keyword = mutable ? "var " : "let "
         if resultNames.count == 1 {
-            call = keyword + resultNames[0] + " = " + call
+            call = keyword + results[0] + " = " + call
         } else if resultNames.count > 1 {
-            call = keyword + "(" + resultNames.joined(separator: ", ") + ") = " + call
+            call = keyword + "(" + results.joined(separator: ", ") + ") = " + call
         }
 
-        return Refactoring(title: "Extract to a function", kind: "refactor.extract.function", changes: [
-            TextChange(TextSpan(from: selectedStart, to: selectedEnd), indent + call),
-            TextChange(TextSpan(start: member.span.end, length: 0), "\n\n" + body.build()),
-        ])
+        plan.names.insert(name)
+        plan.replace(document, TextSpan(from: selectedStart, to: selectedEnd), indent + call)
+        plan.insert(document, member.span.end, "\n\n" + body.build())
+        return plan
     }
 
     /// The first and last of the statements of one block a selection covers

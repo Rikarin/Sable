@@ -817,6 +817,12 @@ extension FunctionLowering {
                 value = emit(LoadInst(held, .Take))
             }
 
+            // A subclass's object for a requirement's 'Self...' that a
+            // superclass's member meets.
+            if value.type != arrayType.element && SilType.isWithSuperclasses(value.type, arrayType.element) {
+                value = asInherited(owned(value), arrayType.element, isOwned: true)
+            }
+
             _ = emit(BuiltinInst("array_append", .unit, [slot, value]))
         }
 
@@ -1029,7 +1035,7 @@ extension FunctionLowering {
             return missing(access, "'\(property.name)' on '\(sub(on.referencedType).toDisplayString())'")
         }
 
-        return expression(BoundCall(access.syntax, on, getter, [], type: access.type))
+        return expression(BoundCall(access.syntax, on, getter, [], type: access.type, crosses: FunctionLowering.knownCrossing(access)))
     }
 
     /// A protocol's static property requirement used through a type that
@@ -1051,7 +1057,7 @@ extension FunctionLowering {
                 return staticDefault(access, on, known)
             }
 
-            return BoundFieldAccess(access.syntax, none, own, type: access.type)
+            return BoundFieldAccess(access.syntax, none, own, type: access.type, crosses: FunctionLowering.knownCrossing(access))
         }
 
         guard let concrete = nominal(known), concrete.typeKind != .Protocol, let own = FunctionLowering.staticField(concrete, meeting: property) else {
@@ -1059,7 +1065,7 @@ extension FunctionLowering {
         }
 
         // A generic type's, 'Complex<F64>.zero', is the instance for its arguments.
-        let witness = BoundFieldAccess(access.syntax, none, own, type: access.type)
+        let witness = BoundFieldAccess(access.syntax, none, own, type: access.type, crosses: FunctionLowering.knownCrossing(access))
         witness.substitution = SilGen.withSelf(.forType(concrete), concrete, concrete)
         return witness
     }
@@ -1072,7 +1078,7 @@ extension FunctionLowering {
             return none
         }
 
-        return BoundFieldAccess(access.syntax, on, given, type: access.type)
+        return BoundFieldAccess(access.syntax, on, given, type: access.type, crosses: FunctionLowering.knownCrossing(access))
     }
 
     /// A type's own static property (not its protocols' defaults) that meets
@@ -1088,7 +1094,7 @@ extension FunctionLowering {
                 }
             }
 
-            at = SilGen.superclassOf(type)?.originalDefinition
+            at = type.superclassDefinition
         }
 
         return none
@@ -1121,7 +1127,7 @@ extension FunctionLowering {
         }
 
         return openedExistential(index.receiver, indexer, false, index, { selfExpression, opened in
-            let rebuilt = BoundIndexAccess(index.syntax, FunctionLowering.openedMember(indexer, indexer.returnType, opened, index.type), selfExpression, index.indices)
+            let rebuilt = BoundIndexAccess(index.syntax, FunctionLowering.openedMember(indexer, indexer.returnType, opened, index.type), selfExpression, index.indices, crosses: index.crosses)
             rebuilt.subscriptFunction = indexer
             rebuilt.substitution = FunctionLowering.opening(index.substitution, opened)
             return rebuilt
@@ -1144,7 +1150,7 @@ extension FunctionLowering {
 
             // A protocol's requirement on a type parameter of unspecialized code: through the table it is given.
             if let owner = subscriptFunction.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
-                let requiredCall = BoundCall(index.syntax, index.receiver, subscriptFunction, index.indices, type: index.type)
+                let requiredCall = BoundCall(index.syntax, index.receiver, subscriptFunction, index.indices, type: index.type, crosses: index.crosses)
                 requiredCall.substitution = index.substitution
                 if let opaqueSelf = opaqueSelf(requiredCall) {
                     return genericRequirementCall(requiredCall, opaqueSelf)
@@ -1157,7 +1163,7 @@ extension FunctionLowering {
                 return missing(index, "indexing '\(index.receiver.type.toDisplayString())'")
             }
 
-            let call = BoundCall(index.syntax, index.receiver, getter, index.indices, type: index.type)
+            let call = BoundCall(index.syntax, index.receiver, getter, index.indices, type: index.type, crosses: FunctionLowering.knownCrossing(index))
             call.substitution = SilGen.witnessing(index.substitution, requirement, subscriptFunction)
             return expression(call)
         }
@@ -1250,7 +1256,7 @@ extension FunctionLowering {
     /// 'inner' in 'o' — so that what it changes stays there (#487).
     fn chainedCall(_ chained: BoundExpression, _ call: BoundCall, _ chainedFrom: BoundExpression, flatten: Bool) -> SilValue? {
         fn called(_ receiver: BoundExpression) -> BoundExpression {
-            let made = BoundCall(call.syntax, receiver, call.function, call.arguments, type: call.type)
+            let made = BoundCall(call.syntax, receiver, call.function, call.arguments, type: call.type, crosses: call.crosses)
             made.substitution = call.substitution
             return made
         }
@@ -1271,7 +1277,7 @@ extension FunctionLowering {
             }
 
             let outer = receiverOf
-            receiverOf = { through in outer(BoundFieldAccess(field.syntax, through, field.field, type: reached.underlyingType)) }
+            receiverOf = { through in outer(BoundFieldAccess(field.syntax, through, field.field, type: reached.underlyingType, crosses: field.crosses)) }
             optional = inner
         }
 
@@ -1297,7 +1303,7 @@ extension FunctionLowering {
         if let access = expression as? BoundFieldAccess, let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field, access.syntax) {
             let flattens = access.flattensChain
             let type = flattens ? reached : reached.underlyingType
-            return (receiver: receiver, through: { through in BoundFieldAccess(access.syntax, through, access.field, type: type) }, isOptional: flattens)
+            return (receiver: receiver, through: { through in BoundFieldAccess(access.syntax, through, access.field, type: type, crosses: access.crosses) }, isOptional: flattens)
         }
 
         if let element = expression as? BoundTupleElementAccess, let optional = sub(element.receiver.type) as? OptionalTypeSymbol,
@@ -1311,7 +1317,7 @@ extension FunctionLowering {
         if let index = (wraps ? wrapped!.operand : expression) as? BoundIndexAccess, wraps || index.type is OptionalTypeSymbol,
             let receiver = Binder.chainedIndexReceiver(index, core.optional) {
             return (receiver: receiver, through: { through in
-                let made = BoundIndexAccess(index.syntax, index.type, through, index.indices)
+                let made = BoundIndexAccess(index.syntax, index.type, through, index.indices, crosses: index.crosses)
                 made.subscriptFunction = index.subscriptFunction
                 made.substitution = index.substitution
                 return made
@@ -1617,7 +1623,7 @@ extension FunctionLowering {
         }
 
         fn indexed(_ index: BoundIndexAccess, _ receiver: BoundExpression) -> BoundIndexAccess {
-            let made = BoundIndexAccess(index.syntax, index.type, receiver, index.indices)
+            let made = BoundIndexAccess(index.syntax, index.type, receiver, index.indices, crosses: index.crosses)
             made.subscriptFunction = index.subscriptFunction
             made.substitution = index.substitution
             return made
@@ -1664,7 +1670,7 @@ extension FunctionLowering {
                 type = chained.underlyingType
             }
 
-            let made = BoundFieldAccess(field.syntax, receiver, field.field, type: type)
+            let made = BoundFieldAccess(field.syntax, receiver, field.field, type: type, crosses: field.crosses)
             made.substitution = field.substitution
             made.flattensChain = field.flattensChain && !unwrappedHere
             return made

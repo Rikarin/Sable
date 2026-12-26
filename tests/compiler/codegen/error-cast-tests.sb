@@ -979,3 +979,151 @@ public fn guarded(_ yes: Bool) throws(EB) {
         print("ea \(e:?)")
     }
 }
+//=== a-rethrows-function-catches-an-error-of-its-own-beside-the-parameters
+//@ agree: interpret
+module Test
+
+public union Own { Bad(at: Int) }
+public union Theirs { Gone }
+
+public fn own(_ n: Int) throws(Own) -> Int {
+    if n > 1 { throw .Bad(at: n) }
+    return n
+}
+
+public fn any(_ n: Int, _ body: () throws -> Int) rethrows -> Int {
+    do {
+        return try own(n) + body()
+    } catch let e as Own {
+        print("own \(e:?)")
+        return -1
+    } catch {
+        print("passed on")
+        throw error
+    }
+}
+
+public fn typed(_ n: Int, _ body: () throws(Theirs) -> Int) rethrows -> Int {
+    do {
+        return try own(n) + body()
+    } catch let e as Own {
+        print("typed \(e:?)")
+        return -3
+    }
+}
+
+public fn nested(_ n: Int, _ body: () throws -> Int) rethrows -> Int {
+    do {
+        do {
+            _ = try own(n)
+        } catch let e as Own where n > 5 {
+            print("large \(e:?)")
+        }
+
+        return try body()
+    } catch let e as Own {
+        print("outer \(e:?)")
+        return -2
+    }
+}
+
+fn main() {
+    print(any(1, { 10 }))
+    print(any(2, { 10 }))
+    print((try? any(1, { throw Theirs.Gone })) ?? -9)
+    print(typed(1, { 10 }))
+    print(typed(3, { 10 }))
+    print((try? typed(1, { throw .Gone })) ?? -9)
+    print(nested(6, { 10 }))
+    print(nested(3, { 10 }))
+    print((try? nested(1, { throw Theirs.Gone })) ?? -9)
+}
+//=== a-rethrows-functions-own-error-that-a-catch-may-leave-is-refused
+//@ run: check
+//@ view: claims
+module Test
+
+public union Own { Bad(at: Int), Worse }
+public union Theirs { Gone }
+
+public fn own() throws(Own) -> Int { throw .Worse }
+
+public fn guarded(_ yes: Bool, _ body: () throws -> Int) rethrows -> Int {
+    do {   //! S3049
+        return try own() + body()
+    } catch let e as Own where yes {
+        return 0
+    }
+}
+
+public fn oneCase(_ body: () throws(Own) -> Int) rethrows -> Int {
+    do {   //! S3049
+        return try own() + body()
+    } catch .Bad(let at) {
+        return at
+    }
+}
+
+public fn thrownOn(_ body: () throws -> Int) rethrows -> Int {
+    do {
+        return try own() + body()
+    } catch {
+        throw error   //! S3049
+    }
+}
+
+public fn another(_ body: () throws -> Int) rethrows -> Int {
+    do {
+        return try own() + body()
+    } catch let e as Own {
+        throw e   //! S3049
+    }
+}
+//=== a-catch-is-given-what-the-ones-before-leave
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+enum Own: Error { Denied, Late }
+union Far: Error { Lost(Int), Gone }
+fn f(_ n: Int) throws(Own | Far) -> Int {
+    switch n {
+        case 0: throw Own.Denied
+        case 1: throw Own.Late
+        case 2: throw Far.Lost(7)
+        case 3: throw Far.Gone
+        default: return n
+    }
+}
+fn far(_ e: Far) -> String => "far \(e)"
+fn typed(_ n: Int) -> String {
+    do { return "\(try f(n))" } catch let e as Own { return "own \(e)" } catch { return far(error) }
+}
+fn members(_ n: Int) -> String {
+    do { return "\(try f(n))" } catch .Denied { return "denied" } catch .Lost(let k) { return "lost \(k)" } catch { return "other \(error)" }
+}
+fn matched(_ e: Own | Far) -> String => match e {
+    case .Denied => "denied"
+    case .Late => "late"
+    case .Lost(let k) => "lost \(k)"
+    case .Gone => "gone"
+}
+fn left(_ n: Int) throws(Far) -> Int {
+    do { return try f(n) } catch let e as Own { return -1 }
+}
+fn main() {
+    for n in 0...4 { print((typed(n), members(n))) }
+    print((matched(Own.Late), matched(Far.Lost(3))))
+    do { print((try left(1), try left(2))) } catch { print(far(error)) }
+}
+//=== a-case-of-several-of-a-unions-types-says-which
+//@ view: claims
+module M
+enum A: Error { Denied }
+enum B: Error { Denied }
+fn f(_ e: A | B) -> Int => match e {
+    case .Denied => 1  //! S6000
+    case .Missing => 2  //! S6001
+    default => 3
+}

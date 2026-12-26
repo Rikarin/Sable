@@ -8,6 +8,7 @@ module BindingTests
 import Sable.Concurrency
 import Sable.DependencyInjection
 import Sable.Diagnostics
+import Sable.Globalization
 import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
@@ -205,6 +206,142 @@ fn aBodyThatBreaksItsRulesIsAnsweredWithTheirProblem() async throws {
     expect(bad.status == .badRequest && bad.contentType == "application/problem+json")
     let problem = try await bad.body.json(ProblemDetails.self)
     expect(problem.errors["name"] != none && problem.errors["age"] != none && problem.instance == "/signup")
+}
+
+fn posted(_ path: String, _ json: String) -> HttpServerRequest {
+    return HttpServerRequest(.post, path, headers: HttpHeaders([HttpField("Content-Type", "application/json")]), body: HttpBody(text: json))
+}
+
+struct Unreachable: Error { }
+
+async fn isTaken(_ name: String) throws -> Bool {
+    await Task.yield()
+    if name == "offline" {
+        throw Unreachable()
+    }
+
+    return name == "taken"
+}
+
+/// A body one of whose rules asks what may not answer, sent under other names.
+@serialize(renameAll: .SnakeCase)
+@derive(Serializable, Validatable)
+struct Account {
+    @notEmpty
+    var fullName: String
+
+    static fn moreRules(_ r: inout Rules<Account>) {
+        r.field(\.fullName).must { name in !(try await isTaken(name)) }.message("Taken.")
+    }
+}
+
+@controller("accounts")
+final class AccountsController {
+    @post
+    fn create(account: Account) -> String {
+        return account.fullName
+    }
+}
+
+@test
+fn aRuleThatThrowsIsTheServersFault() async throws {
+    let app = WebApplication()
+    app.post("/account") { (body: JsonBody<Account>) in body.value.fullName }
+    try app.mapControllers()
+    for path in ["/account", "/accounts"] {
+        expect((await app.handle(posted(path, #"{"full_name":"ada"}"#))).status == .ok)
+        let taken = await app.handle(posted(path, #"{"full_name":"taken"}"#))
+        expect(taken.status == .badRequest)
+        // Named by the key that was sent, and not by the field.
+        expect(try await taken.body.json(ProblemDetails.self).errors["full_name"] == ["Taken."])
+        expect((await app.handle(posted(path, #"{"full_name":"offline"}"#))).status == .internalServerError)
+    }
+}
+
+/// The application's own messages.
+struct Slovak: MessageCatalog {
+    fn template(for code: String, in locale: Locale) -> String? {
+        return locale.language == "sk" && code == "NotEmpty" ? "Pole {PropertyName} nesmie byť prázdne." : none
+    }
+}
+
+/// What Sable.Localization's does, which this module's tests do not import.
+@immutable
+final class InSlovak: Middleware {
+    async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        if context.request.headers["Accept-Language"] == "sk" {
+            context.locale = Locale.of("sk")
+        }
+
+        return try await next.run(context)
+    }
+}
+
+@test
+fn whatIsBoundIsValidatedInTheRequestsLanguage() async throws {
+    async fn message(_ path: String, _ language: String, _ services: ServiceProvider?) throws -> String {
+        let app = WebApplication(services: services)
+        app.use(InSlovak())
+        app.post("/account") { (body: JsonBody<Account>) in body.value.fullName }
+        try app.mapControllers()
+        let response = await app.handle(HttpServerRequest(
+            .post, path, headers: HttpHeaders([HttpField("Content-Type", "application/json"), HttpField("Accept-Language", language)]),
+            body: HttpBody(text: #"{"full_name":""}"#)))
+        expect(response.status == .badRequest)
+        return try await response.body.json(ProblemDetails.self).errors["full_name"]![0]
+    }
+
+    var services = ServiceCollection()
+    services.addSingleton((any MessageCatalog).self, value: Slovak())
+    let provider = try services.build()
+    for path in ["/account", "/accounts"] {
+        expect(try await message(path, "sk", provider) == "Pole Full Name nesmie byť prázdne.")
+        expect(try await message(path, "en", provider) == "'Full Name' must not be empty.")
+        expect(try await message(path, "sk", none) == "'Full Name' must not be empty.")
+    }
+}
+
+@test
+fn aCatalogThatCannotBeMadeIsTheServersFault() async throws {
+    var services = ServiceCollection()
+    services.addSingleton((any MessageCatalog).self) { scope in
+        throw Unreachable()
+    }
+
+    let app = WebApplication(services: try services.build())
+    app.post("/account") { (body: JsonBody<Account>) in body.value.fullName }
+    expect((await app.handle(posted("/account", #"{"full_name":"a"}"#))).status == .internalServerError)
+}
+
+struct SignupsValidator: Validator<Signup[]> {
+    fn rules(_ r: inout Rules<Signup[]>) {
+        r.model().maxLength(2)
+        r.each().validated()
+        r.each().must({ $0.name != "root" }).message("Not that one.")
+    }
+}
+
+/// Made once, for every request.
+private let signupsRules: CompiledRules<Signup[]> = Rules(SignupsValidator()).compiled()
+
+@test
+fn aBodyThatIsAnArrayHasRulesOfEachElement() async throws {
+    struct Signups: FromRequest {
+        let all: Signup[]
+
+        static fn extract(from context: RequestContext) async throws -> Signups {
+            return Signups(all: try await signupsRules.validated(try await context.json(Signup[].self)))
+        }
+    }
+
+    let app = WebApplication()
+    app.post("/signups") { (signups: Signups) in "\(signups.all.count)" }
+    let good = await app.handle(posted("/signups", #"[{"name":"ada","age":36}]"#))
+    expect(try await good.body.text() == "1")
+    let bad = await app.handle(posted("/signups", #"[{"name":"ada","age":36},{"name":"root","age":7}]"#))
+    expect(bad.status == .badRequest)
+    let errors = try await bad.body.json(ProblemDetails.self).errors
+    expect(errors["[1].age"] != none && errors["[1]"] == ["Not that one."] && errors.count == 2)
 }
 
 @test

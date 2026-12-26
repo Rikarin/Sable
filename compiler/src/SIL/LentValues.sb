@@ -312,30 +312,57 @@ public struct LentValues {
     }
 
     // ------------------------------------------------------------------
-    // A 'for' over an array of the function's own
+    // A 'for' or a pattern that lends what a variable of the function's own holds
     // ------------------------------------------------------------------
 
     /// Refuses the change of a local array of @noncopy values, or of one in
     /// 'self' or an 'inout' parameter, while a 'for' over it goes on and
-    /// reads the array, or the element it has, after.
+    /// reads the array, or the element it has, after; and the change of what
+    /// a 'match', an 'if case' or an 'if let' looks at where it is, while a
+    /// name of a pattern that is lent part of it is still used.
     static fn checkLoops(_ function: SilFunction, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         var uses: Uses? = none
+        var late: (borrow: LoadBorrowInst, values: SilValue[], ends: SilInstruction[])[] = []
         for block in function.blocks {
             for instruction in block.instructions {
-                guard let borrow = instruction as? LoadBorrowInst, borrow.type is ArrayType || borrow.type is FixedArrayType, SilGen.isMoveOnly(borrow.type),
-                    let path = LentValues.pathOf(borrow.address) else {
+                guard let borrow = instruction as? LoadBorrowInst, borrow.type is ArrayType || borrow.type is FixedArrayType || borrow.type is EnumType, SilGen.isMoveOnly(borrow.type) else {
+                    continue
+                }
+
+                // An object's field may be changed by any code, which is
+                // checked as it runs.
+                guard let path = LentValues.pathOf(borrow.address) else {
+                    if borrow.type is EnumType {
+                        let used = uses ?? Uses(function)
+                        uses = used
+                        if let values = LentValues.walked(borrow, used), let found = LentValues.ends(from: borrow, { ($0 as? EndBorrowInst)?.operands[0] === borrow }), found.runs.contains(where: { LentValues.runsCode($0) }) {
+                            late.append((borrow: borrow, values: values, ends: found.ends))
+                        }
+                    }
+
                     continue
                 }
 
                 let used = uses ?? Uses(function)
                 uses = used
-                guard let walk = LentValues.walked(borrow, used), let element = ArrayType.elementOf(borrow.type),
+                guard let walk = LentValues.walked(borrow, used),
                     let found = LentValues.ends(from: borrow, { ($0 as? EndBorrowInst)?.operands[0] === borrow }) else {
                     continue
                 }
 
+                // A loop asks for the next element with its counter, a pattern
+                // for one by its place.
+                let loops = used.of(borrow).contains(where: { ($0 as? BuiltinInst).map({ $0.name == "array_get_borrowed" && $0.operands[1] is LoadInst }) ?? false })
                 for changing in found.runs {
-                    if !LentValues.changes(changing, path, element) || !LentValues.usedAfter(changing, walk, used) {
+                    if !LentValues.changes(changing, path, ArrayType.elementOf(borrow.type)) {
+                        continue
+                    }
+
+                    if !LentValues.usedAfter(changing, walk, used) {
+                        if !late.contains(where: { $0.borrow === borrow }) {
+                            late.append((borrow: borrow, values: walk, ends: found.ends))
+                        }
+
                         continue
                     }
 
@@ -348,12 +375,105 @@ public struct LentValues {
                     diagnostics.error(
                         .ERR_OverlappingAccess,
                         span,
-                        "\(name) is changed while a 'for' goes over it, whose elements are @noncopy: they are lent to the loop where the array holds them, and one still in use would go. "
+                        loops ? "\(name) is changed while a 'for' goes over it, whose elements are @noncopy: they are lent to the loop where the array holds them, and one still in use would go. "
                         + "To fix it: change \(name) after the loop, or leave the loop with 'break' right after this"
+                        : "\(name) is changed while a pattern's name is lent part of it, which is @noncopy: it stays where \(name) holds it, and would go. "
+                        + "To fix it: change \(name) after the last use of that name"
                     )
                     break
                 }
             }
+        }
+
+        // Each changes what uses the next.
+        for each in late {
+            LentValues.shorten(each.borrow, each.values, each.ends, function, Uses(function))
+        }
+    }
+
+    /// Ends a borrow after the last use of what it lends, on each path, not
+    /// where the statement that made it ends: its place may be given another
+    /// value from there on.
+    static fn shorten(_ borrow: LoadBorrowInst, _ values: SilValue[], _ ends: SilInstruction[], _ function: SilFunction, _ uses: Uses) {
+        var users = Set<SilInstruction>()
+        for value in values {
+            for user in uses.of(value) where !(user is DeallocStackInst) && !ends.contains(where: { $0 === user }) {
+                users.insert(user)
+            }
+        }
+
+        let predecessors = PromoteSlots.predecessors(function.blocks)
+        let made = borrow.block!
+
+        // The blocks something is still used in or after, back to the borrow.
+        var liveIn = Set<SilBlock>()
+        var pending: SilBlock[] = []
+        for user in users {
+            let block = user.block!
+            if block !== made && liveIn.insert(block) {
+                pending.append(block)
+            }
+        }
+
+        while !pending.isEmpty {
+            for before in predecessors[pending.removeLast()] ?? [] where before !== made && liveIn.insert(before) {
+                pending.append(before)
+            }
+        }
+
+        var after: SilInstruction[] = []
+        var starts: SilBlock[] = []
+        var apart: (from: SilBlock, to: SilBlock)[] = []
+        let within = function.blocks.filter({ $0 === made || liveIn.contains($0) })
+        let goesOn = { (block: SilBlock) in
+            block.successors.contains(where: { liveIn.contains($0) }) || (block.instructions.last.map({ users.contains($0) }) ?? false)
+        }
+
+        for block in within {
+            if goesOn(block) {
+                for next in block.successors where !liveIn.contains(next) && !starts.contains(where: { $0 === next }) {
+                    let alone = next !== made && (predecessors[next] ?? []).allSatisfy({ ($0 === made || liveIn.contains($0)) && goesOn($0) })
+                    if alone {
+                        starts.append(next)
+                        continue
+                    }
+
+                    // Come to from where it has ended too: a block of its own.
+                    if !next.arguments.isEmpty || block.terminator is BranchInst {
+                        return
+                    }
+
+                    if !apart.contains(where: { $0.from === block && $0.to === next }) {
+                        apart.append((from: block, to: next))
+                    }
+                }
+
+                continue
+            }
+
+            // One before the borrow, in its block, is of the turn of a loop before.
+            let last = block.instructions.last(where: { users.contains($0) || $0 === borrow })
+            after.append(last ?? borrow)
+        }
+
+        for end in ends {
+            LentValues.remove(end)
+        }
+
+        for edge in apart {
+            let count = function.blocks.count
+            PromoteSlots.splitEdges(function, edge.from, edge.to)
+            starts.append(contentsOf: function.blocks.dropFirst(count).toArray())
+        }
+
+        for instruction in after {
+            let block = instruction.block!
+            let next = block.instructions[SilEdit.indexOf(block.instructions, instruction) + 1]
+            HeldStorage.insert([EndBorrowInst(borrow)], before: next)
+        }
+
+        for block in starts {
+            HeldStorage.insert([EndBorrowInst(borrow)], before: block.instructions[0])
         }
     }
 
@@ -379,7 +499,7 @@ public struct LentValues {
 
     static fn nameOf(_ path: (root: SilValue, steps: Int[]), _ function: SilFunction) -> String {
         if let slot = path.root as? AllocStackInst {
-            return slot.variableName.map({ "'\($0)'" }) ?? "the array"
+            return slot.variableName.map({ "'\($0)'" }) ?? "the value"
         }
 
         if let argument = path.root as? SilArgument, argument.block === function.entry {
@@ -388,7 +508,7 @@ public struct LentValues {
             }
         }
 
-        return "the array"
+        return "the value"
     }
 
     /// What a loop over a borrowed array has of it: the values lent out of it
@@ -410,8 +530,18 @@ public struct LentValues {
                     continue
                 }
 
+                if let chosen = user as? SwitchEnumInst {
+                    for (_, target) in chosen.cases {
+                        for argument in target.arguments where !values.contains(where: { $0 === argument }) {
+                            values.append(argument)
+                        }
+                    }
+
+                    continue
+                }
+
                 let lends = user is StructElementAddrInst || user is TupleElementAddrInst || user is EnumPayloadAddrInst || user is TupleExtractInst || user is StructExtractInst
-                    || user is LoadBorrowInst || (user as? BuiltinInst)?.name == "array_get_borrowed"
+                    || user is LoadBorrowInst || user is RefElementAddrInst || (user as? BuiltinInst)?.name == "array_get_borrowed"
                 if lends && !values.contains(where: { $0 === user }) {
                     values.append(user)
                 }
@@ -422,7 +552,7 @@ public struct LentValues {
     }
 
     /// Whether an instruction changes what is at the path, or what holds it.
-    static fn changes(_ instruction: SilInstruction, _ path: (root: SilValue, steps: Int[]), _ element: SilType) -> Bool {
+    static fn changes(_ instruction: SilInstruction, _ path: (root: SilValue, steps: Int[]), _ element: SilType?) -> Bool {
         for (i, operand) in instruction.operands.enumerated() where operand.type is AddressType {
             guard let given = LentValues.pathOf(operand), given.root === path.root else {
                 continue
@@ -437,7 +567,7 @@ public struct LentValues {
                 return load.kind == .Take
             }
 
-            if RootChecker.changes(instruction, i, [element]) {
+            if element.map({ RootChecker.changes(instruction, i, [$0]) }) ?? RootChecker.puts(instruction, i) {
                 return true
             }
         }
@@ -474,7 +604,7 @@ public struct LentValues {
                         return true
                     }
 
-                    if next === value || (slot != none && (next as? StoreInst)?.address === slot!) {
+                    if next === value || next === values[0] || (slot != none && (next as? StoreInst)?.address === slot!) {
                         over = true
                         break
                     }

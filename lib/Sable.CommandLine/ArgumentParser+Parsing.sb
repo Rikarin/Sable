@@ -70,6 +70,13 @@ extension ArgumentParser {
                         parsed.add(rest, token.text)
                     } else if dashes == "--" {
                         try readLong(name, value, levels, tokens, &i, &parsed)
+                    } else if name.isEmpty {
+                        // '-=x', which names nothing.
+                        guard let kept = level.keptName else {
+                            throw .UnknownOption(option: token.text, suggestion: none)
+                        }
+
+                        parsed.add(kept, token.text)
                     } else if token.isNegativeNumber && ArgumentParser.find(short: name.first!, in: levels) == none {
                         trailing = try ArgumentParser.place(token.text, in: level, at: &position, into: &parsed)
                     } else if let kept = level.keptName, isUnknown(short: name.first!, levels) {
@@ -86,12 +93,19 @@ extension ArgumentParser {
             throw .MissingCommand(command: parsed.command.joined(separator: " "))
         }
 
-        for level in levels {
+        // The innermost command's first, whose option a parent's of its name
+        // is not.
+        var completed: String[] = []
+        for level in levels.reversed() {
             for option in level.options {
-                try ArgumentParser.complete(option, environment, &parsed)
+                if !completed.contains(option.name) {
+                    completed.append(option.name)
+                    try ArgumentParser.complete(option, environment, &parsed)
+                }
             }
         }
 
+        last.share(&parsed)
         for (k, positional) in last.positionals.enumerated() {
             if k >= position && !parsed.contains(positional.name) {
                 if let fallback = positional.defaultValue {
@@ -108,11 +122,12 @@ extension ArgumentParser {
     // `--name` or `--name=value`.
     fn readLong(_ name: String, _ inline: String?, _ levels: ArgumentParser[], _ tokens: ArgumentToken[], _ i: inout Int, _ parsed: inout ParsedArguments) throws(ArgumentParseError) {
         let level = levels.last!
-        if name == "help" {
-            throw .HelpRequested(text: level.help(path: parsed.command, colors: helpColors))
+        let isDeclared = ArgumentParser.find(long: name, in: levels) != none
+        if name == "help" && !isDeclared {
+            throw .HelpRequested(text: ArgumentParser.help(of: levels, path: parsed.command, colors: helpColors))
         }
 
-        if name == "version" && versionText != none {
+        if name == "version" && versionText != none && !isDeclared {
             throw .VersionRequested(text: versionText! + "\n")
         }
 
@@ -177,7 +192,7 @@ extension ArgumentParser {
             let letter = letters[k]
             k += 1
             if letter == 'h' && ArgumentParser.find(short: 'h', in: levels) == none {
-                throw .HelpRequested(text: levels.last!.help(path: parsed.command, colors: helpColors))
+                throw .HelpRequested(text: ArgumentParser.help(of: levels, path: parsed.command, colors: helpColors))
             }
 
             if letter == versionShort && ArgumentParser.find(short: letter, in: levels) == none {
@@ -238,7 +253,7 @@ extension ArgumentParser {
             return name != "help" && !(name == "version" && versionText != none) && ArgumentParser.find(long: name, in: levels) == none
         }
 
-        return isUnknown(short: name.first!, levels)
+        return name.isEmpty || isUnknown(short: name.first!, levels)
     }
 
     // Whether a short switch's first letter is no option's, nor `-h`'s or
@@ -342,6 +357,28 @@ extension ArgumentParser {
         }
     }
 
+    // The last of a repeating argument's values given to the arguments
+    // after it, which it took as they came: it keeps one if it needs one.
+    fn share(_ parsed: inout ParsedArguments) {
+        guard let k = positionals.firstIndex(where: { $0.repeats }), k + 1 < positionals.count else {
+            return
+        }
+
+        let values = parsed.values(positionals[k].name)
+        let free = values.count - (positionals[k].isRequired ? 1 : 0)
+        let after = positionals.count - k - 1
+        let count = free < after ? free : after
+        if count <= 0 {
+            return
+        }
+
+        let kept = values.count - count
+        parsed.forget(positionals[k].name)
+        for (i, value) in values.enumerated() {
+            parsed.add(positionals[i < kept ? k : k + 1 + i - kept].name, value)
+        }
+    }
+
     // An argument by position: the next of the command's, or the last again
     // when it repeats. The name of the trailing one, when it is reached,
     // which takes the rest; otherwise none.
@@ -391,7 +428,14 @@ extension ArgumentParser {
         }
 
         if let fallback = option.defaultValue {
-            parsed.set(option.name, fallback)
+            if option.delimiters.isEmpty {
+                parsed.set(option.name, fallback)
+            } else {
+                parsed.mark(option.name)
+                for piece in ArgumentParser.pieces(of: fallback, at: option.delimiters) {
+                    parsed.add(option.name, piece)
+                }
+            }
         } else if option.isRequired {
             throw .MissingOption(option: "--" + option.name)
         }

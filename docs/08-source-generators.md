@@ -160,6 +160,7 @@ not the compiler's symbols:
 | `container` | For a nested type or a method, the type it is in, as `Outer.Inner`; otherwise `""` |
 | `moduleName` | The module of the file it is in |
 | `isPublic`, `isStatic` | Its modifiers |
+| `isPackage` | Whether every module of its package sees it: it and each type it is in is `public` or `package`. A `Member` has it too |
 | `typeParameters` | Its generic parameters' names, in order |
 | `conformances` | Its base list, each as written |
 | `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere |
@@ -199,6 +200,13 @@ compiler resolved it to:
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |
 | `conformances` | Every protocol it conforms to, by name |
 | `attributes` | The attributes on its declaration, by name |
+| `identity`, `short` | The type written with the modules its names are in, which tells it from every other, and without them, for a message |
+
+Code that names types is written with a `TypeWriter`, of the module the file
+is in: `source(type)` is the type as code there writes it, `name(type)` the
+same where more follows (`(any Clock).self`), `source(of: parameter)` a
+parameter's with its `@escaping`, `@Sendable` or `@autoclosure`, and
+`importLines()` the imports they need.
 
 With these, a JSON generator can tell that a field's type is itself `@json`
 (`field.resolved.has(attribute: "json")`), or that it is an array of

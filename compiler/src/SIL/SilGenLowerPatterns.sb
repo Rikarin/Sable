@@ -33,9 +33,24 @@ extension FunctionLowering {
             }
 
             let right = mark(function.addBlock(), decision, 0)
+            let depth = temporaries.count
             condition(conjunction.left, right, land(whenFalse, decision, 1))
             current = right
-            condition(conjunction.right, whenTrue, whenFalse)
+            let lent = temporaries.count
+            if lent == depth {
+                condition(conjunction.right, whenTrue, whenFalse)
+                return
+            }
+
+            // What the left side is lent ends where the right one fails.
+            let failed = function.addBlock()
+            condition(conjunction.right, whenTrue, failed)
+            let after = temporaries.dropFirst(lent).toArray()
+            temporaries.removeLast(after.count)
+            current = failed
+            destroyTemporaries(depth)
+            branch(whenFalse)
+            temporaries.append(contentsOf: after)
             return
         }
 
@@ -67,7 +82,8 @@ extension FunctionLowering {
             }
 
             // One only lent here lends what it holds.
-            let lent = lentUnion(binding.source)
+            let depth = temporaries.count
+            let lent = lentUnion(binding.source, beyond: lendsBeyond)
             if lent == none && !boxed.contains(local) {
                 endsWithScope(bindingSlot)
             }
@@ -85,7 +101,7 @@ extension FunctionLowering {
             let decision = decide(binding.syntax.span.start, "let", "some", "none")
             let bound = mark(function.addBlock(), decision, 0)
             let payload = FunctionLowering.payload(bound, optionalType.cases[someIndex].payload)
-            jump(SwitchEnumInst(optionalValue, [(caseIndex: someIndex, target: bound)], destroying(optionalValue, land(whenFalse, decision, 1))))
+            jump(SwitchEnumInst(optionalValue, [(caseIndex: someIndex, target: bound)], lent != none ? endingLoans(depth, land(whenFalse, decision, 1)) : destroying(optionalValue, land(whenFalse, decision, 1))))
             current = bound
             if lent != none {
                 lending(BoundBindingPattern(binding.syntax, local.type, local), payload, whenTrue, whenFalse)
@@ -107,9 +123,19 @@ extension FunctionLowering {
 
         // 'if case .Circle(let r) = shape'.
         if let binding = predicate as? BoundConditionBinding, let bindingPattern = binding.pattern {
-            if let lent = lentUnion(binding.source) {
+            let depth = temporaries.count
+            if let lent = lentUnion(binding.source, beyond: lendsBeyond) {
                 let decision = decide(binding.syntax.span.start, "case", "matched", "not matched")
-                lending(bindingPattern, lent, land(whenTrue, decision, 0), land(whenFalse, decision, 1))
+                let missed = endingLoans(depth, land(whenFalse, decision, 1))
+
+                // Nothing of it is lent on: it may be changed at once.
+                if bindsMoveOnly(bindingPattern) {
+                    lending(bindingPattern, lent, land(whenTrue, decision, 0), missed)
+                } else {
+                    lending(bindingPattern, lent, endingLoans(depth, land(whenTrue, decision, 0)), missed)
+                    temporaries.removeLast(temporaries.count - depth)
+                }
+
                 return
             }
 
@@ -153,19 +179,69 @@ extension FunctionLowering {
     /// value the subject is compared with.
     static fn isRangeBound(_ bound: BoundPattern?) -> Bool => bound == none || bound is BoundLiteralPattern || bound is BoundExpressionPattern
 
-    /// A @noncopy union or optional the function is only lent and nothing
-    /// changes while it runs, a parameter or 'self', as what a 'match', an
-    /// 'if case' or an 'if let' asks: it is looked at where it is, and what a
-    /// pattern names in it is lent too. None for anything else, which is
-    /// moved.
-    fn lentUnion(_ expression: BoundExpression) -> SilValue? {
+    /// A condition whose names live in the branch it chooses: what they are
+    /// lent stays on the temporaries, from the depth given back, for the
+    /// caller to end after the branch (endLoans).
+    fn binding(_ predicate: BoundExpression, _ whenTrue: SilBlock, _ whenFalse: SilBlock) -> Int {
+        let depth = temporaries.count
+        let outer = lendsBeyond
+        lendsBeyond = true
+        condition(predicate, whenTrue, whenFalse)
+        lendsBeyond = outer
+        return depth
+    }
+
+    /// Ends, where this goes on, the loans begun past a depth.
+    fn endLoans(_ depth: Int) {
+        if current != none {
+            destroyTemporaries(depth)
+        }
+    }
+
+    /// Forgets the loans begun past a depth, ended on each path.
+    fn forgetLoans(_ depth: Int) {
+        temporaries.removeLast(temporaries.count - depth)
+    }
+
+    /// A block that ends the loans begun past a depth, on the way to another;
+    /// that one, where there are none.
+    fn endingLoans(_ depth: Int, _ target: SilBlock) -> SilBlock {
+        if temporaries.count == depth {
+            return target
+        }
+
+        let from = current
+        let ending = function.addBlock()
+        current = ending
+        destroyTemporaries(depth)
+        branch(target)
+        current = from
+        return ending
+    }
+
+    /// A @noncopy union or optional the function is only lent, as what a
+    /// 'match', an 'if case' or an 'if let' asks: it is looked at where it
+    /// is, and what a pattern names in it is lent too. A parameter or 'self'
+    /// that nothing changes while the function runs is itself. One that may
+    /// be, an 'inout' parameter or a 'self' that is changed, and a field or
+    /// a tuple's element, is borrowed where it is, and the borrow left on the
+    /// temporaries ('beyond': the caller ends it). None for anything else,
+    /// which is moved.
+    fn lentUnion(_ expression: BoundExpression, beyond: Bool = true) -> SilValue? {
         var source = expression
         while let conversion = source as? BoundConversion, conversion.conversionKind == .Identity {
             source = conversion.operand
         }
 
-        guard source is BoundParameterAccess || source is BoundSelfAccess, let type = lowerType(source.type), type is EnumType, SilGen.isMoveOnly(type),
-            !SilType.mentionsOpaque(type), !SilType.isIndirect(type), moveOnlyPlace(source) == none, lentPlace(source) == none, capturedMoveOnly(source) == none else {
+        guard let type = lowerType(source.type), type is EnumType, SilGen.isMoveOnly(type), !SilType.mentionsOpaque(type), !SilType.isIndirect(type) else {
+            return none
+        }
+
+        if beyond && (lentPlace(source) != none || (source is BoundFieldAccess || source is BoundTupleElementAccess) && isInPlace(source)) {
+            return borrow(source)
+        }
+
+        guard source is BoundParameterAccess || source is BoundSelfAccess, moveOnlyPlace(source) == none, lentPlace(source) == none, capturedMoveOnly(source) == none else {
             return none
         }
 
@@ -178,6 +254,30 @@ extension FunctionLowering {
         }
 
         return isParameter(value) && !isOwned(value) ? value : none
+    }
+
+    /// Whether an expression names a place by reading nothing but places: a
+    /// variable, a parameter or 'self', or a stored field or an element of
+    /// what one holds.
+    fn isInPlace(_ expression: BoundExpression) -> Bool {
+        if let access = expression as? BoundFieldAccess {
+            guard let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, narrowedUnion(access) == none, narrowedUnion(receiver) == none else {
+                return false
+            }
+
+            let kind = sub(receiver.type).typeKind
+            return (kind == .Struct || kind == .Class || kind == .Actor) && isInPlace(receiver)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return isInPlace(element.receiver)
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return isInPlace(conversion.operand)
+        }
+
+        return expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundSelfAccess
     }
 
     /// Tests a value that is only lent here against a pattern: what a name

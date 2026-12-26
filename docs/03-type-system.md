@@ -287,7 +287,12 @@ value. It is not one where `P` has
 - a requirement that gives a type made of `Self`, a `(Self) -> Int`, a
   `Box<Self>` or a `(Self, Int)`, as a value of it is of one value's own type. A
   `Self`, a `Self?` and a `Self[]` are given, each `Self` as an existential;
-- an associated type a member is of, as each value has its own.
+- an associated type a member is of, as each value has its own;
+- a protocol it refines of its own `Self`, as `protocol Cannibal: Eats<Self>`
+  does: what `Eats<T>` says of `T` is said of the conforming type. A `Dog:
+  Cannibal` is an `Eats<Dog>`, and an `any Cannibal` is an `Eats` of a type
+  only the value knows. A class that conforms to such a protocol is `final`:
+  a subclass has its class's conformance, which is of the class.
 
 So an `any Shape` with `fn area() -> Int` is a `Shape`, and `total(shapes)` for
 `fn total<T: Shape>(_ all: T[])` runs with `T` the existential. An `any
@@ -491,7 +496,7 @@ Three optimizations, all required for the standard library to be efficient:
    (`alias J = Int | (J, J)`); one through an array or a dictionary
    (`alias J = Int | J[]`) holds it elsewhere and is fine.
 
-For a variable-mode union (`union X..`):
+For a variable-mode union (`union X..`), which is planned (S3003 until then):
 
 ```
   tag:     as above
@@ -580,11 +585,16 @@ Mitigations, in the order they should be implemented:
 |---|---|
 | `T: P` | conforms to protocol `P` |
 | `T: Widget` | is or inherits from class `Widget` |
-| `where T.Element == U` | same-type |
+| `where T.Element == U` | same-type: a value of either is one of the other, so after `T == Int?` a `T` is unwrapped, matched and tested as an `Int?` |
 | `T: Sized` | statically known size (excludes variable-size types) |
 | `T: Copyable` | not `@noncopy` — **implicit unless `~Copyable` is written** |
 | `T: Sendable` | safe to cross an isolation boundary |
 | `where N > 0` | const-generic predicate, evaluated at instantiation |
+
+A `where` clause is about a type parameter, or an associated type of one. One
+that names none, `where Int: P`, is an error (S3679), as is a function's or a
+type's about a type made of a parameter, `where T[]: P`; an extension's is
+asked of the type it extends.
 
 A generic parameter constrained to an integer type, `N: Int`, is a value
 parameter: it stands for a number rather than a type, is given one as
@@ -592,8 +602,14 @@ parameter: it stands for a number rather than a type, is given one as
 inline array's size: `fn first<N: Int>(_ xs: Int[N])` called with an `Int[3]`
 is given 3), reads as that number in the body, and sizes an array as `T[N]`.
 Each instance is a type of its own. A type's `where` predicates over its value parameters — whole numbers,
-`true`, `false` and operators — are evaluated for the numbers each
-instance written with them is given, and a false one is S3421. A number the
+`true`, `false` and operators, `&&` and `||` stopping at a left side that
+decides — are evaluated for the numbers each instance is given, and a false one
+is S3421. An instance written with numbers is checked where it is written; one
+a generic declaration makes with its own parameter, `H<N>`, where that
+declaration is given its numbers: at the call, for the types of a function's
+signature; at the type, for those of a type's fields, cases and superclass; and
+for those only a body names, at the call that leads to it, as the instance is
+lowered, which `sable check` does as a build does. A number the
 parameter's type does not hold, `Small<256>` of a `Small<N: U8>`, is S3420,
 written, given by a constant or inferred, and so is a value parameter of a type
 that holds others passed on to it. A number that sizes an inline array through a
@@ -739,7 +755,7 @@ subtyping family but deliberately more limited to keep it fast and predictable.
 | Inferred | Not inferred |
 |---|---|
 | Local `let`/`var` types from the initializer | Function parameter types |
-| Generic arguments at call sites | Function return types (except `=>` bodies) |
+| Generic arguments at call sites | Function return types, of a `=>` body too |
 | Closure parameter and return types from context | Stored property types |
 | Literal types from context | Public API signatures |
 | Union case from leading-dot syntax | |
@@ -890,8 +906,8 @@ They compose: `async fn f() throws(IoError) -> T` has type
 
 Typed throws are erased to `any Error` at `throws` with no type. Conversion
 between error types at a `try` site uses a `From` conformance, applied
-implicitly — this is the one implicit conversion in the language, and it is
-worth the exception because the alternative (`try map(f(), to: AppError.io)`
+implicitly by its `static fn from(_ error: Source) -> Self` — this is the one
+implicit conversion in the language, and it is worth the exception because the alternative (`try map(f(), to: AppError.io)`
 everywhere) is what makes Rust's `?` need `thiserror`.
 
 ---
@@ -931,7 +947,10 @@ The subtyping relation is deliberately small:
                                            a T?? boxes the T? it holds, and a T?
                                            where an 'any P' is wanted is boxed whole)
   T.Type       <: Type                    (metatype erasure)
-  T            <: A | B        when T ∈ {A, B}   (union injection)
+  T            <: A | B        when T ∈ {A, B}, or T derives from exactly one
+                                          class of them   (union injection)
+  A | B        <: A | B | C    each value under its own type, or the class it derives from
+  T?           <: (A | B)?     when T <: A | B            (none stays none)
   A | B        <: any Any                 (what the union holds, boxed: §3.1; not a @noncopy one)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)

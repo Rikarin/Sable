@@ -174,6 +174,15 @@ int64_t sable_task_statistic(int64_t which) {
 
 void sable_tasks_drain(void) {}
 
+int64_t sable_tasks_ending(void) {
+    return 0;
+}
+
+int64_t sable_task_background_sleep(int64_t background) {
+    (void)background;
+    return 0;
+}
+
 // One thread, and nothing that waits: whatever runs is alone.
 bool sable_task_on_actor(void *actor) {
     (void)actor;

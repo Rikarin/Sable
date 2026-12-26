@@ -525,3 +525,71 @@ fn anArchiveCutShortIsWrittenAgain() throws {
         expect(try Directory.list(Path.directory(blob)) == [require(FilePath(blob).fileName)])
     })
 }
+
+/// Tokens kept and forgotten at once are all kept, and forgotten: each
+/// 'sable login' reads the file, changes it and writes it alone.
+@test
+fn tokensSavedAtOnceAreAllKept() throws {
+    try withTemporaryDirectory({ home in
+        try Credentials.save(home, "http://127.0.0.1:1/", "gone")
+        var threads: JoinHandle<String, Never>[] = []
+        for i in 1...12 {
+            threads.append(Thread.spawn {
+                registryErrorOf({ () throws(PackageError) in
+                    if i == 1 {
+                        _ = try Credentials.remove(home, "http://127.0.0.1:1/")
+                    } else {
+                        try Credentials.save(home, "http://127.0.0.1:\(i)/", "token \(i)")
+                    }
+                })
+            })
+        }
+
+        for thread in threads {
+            expect(thread.join() == "")
+        }
+
+        expect(try Credentials.token(home, "http://127.0.0.1:1") == none)
+        for i in 2...12 {
+            expect(try Credentials.token(home, "http://127.0.0.1:\(i)") == "token \(i)")
+        }
+
+        // None of the files written beside it is left.
+        expect(try Directory.list(home).sorted() == [".lock", "credentials.json"])
+    })
+}
+
+/// The answer to a PUT of a body of `bytes` that takes `seconds` to send.
+fn answerAfter(_ seconds: Int, bytes: Int) async throws -> RegistryResponse {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.respond { _ in
+        do {
+            try await clock.sleep(for: .seconds(seconds))
+        } catch {
+            throw .Canceled
+        }
+
+        return HttpResponse(.ok, body: HttpBody(text: "{}"))
+    }
+
+    let answer = Task.spawn {
+        await HttpRegistry.answer("PUT", "http://127.0.0.1:1/x", none, " ".repeated(bytes), limit: 1000, through: fake, clock: clock)
+    }
+
+    // The sending and the client's limit.
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(seconds))
+    return await answer.value
+}
+
+/// The time a request has is for its body's sending too: a large package
+/// has longer than a small one, and neither has forever.
+@test(timeout: .seconds(120))
+fn aLargePackageHasTimeToBeSent() async throws {
+    let sent = try await answerAfter(300, bytes: 10_000_000)
+    expect(sent.failure == none && sent.status == 200, "\(sent.failure:?)")
+    expect(try await answerAfter(400, bytes: 10_000_000).failure != none)
+    expect(try await answerAfter(59, bytes: 100).failure == none)
+    expect(try await answerAfter(61, bytes: 100).failure != none)
+}

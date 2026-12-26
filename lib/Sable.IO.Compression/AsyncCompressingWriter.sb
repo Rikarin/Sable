@@ -7,6 +7,9 @@ import Sable.IO
 /// writes the end of the stream, and must be called: letting go of the writer
 /// cannot wait.
 ///
+/// Once the writer it writes to has thrown, the stream has a hole: the error
+/// is thrown again by every `write`, `flush` and `finish` after it.
+///
 /// ```sable
 /// let pipe = Pipe()
 /// let packed = AsyncGzipWriter(pipe.writer)
@@ -15,12 +18,15 @@ import Sable.IO
 /// await pipe.writer.complete()
 /// assert(try! await AsyncGzipReader(pipe.reader).read(upTo: 10) == [1, 2, 3])
 /// ```
-public final class AsyncCompressingWriter<Encoder: Compressor, Inner: AsyncWriter>: AsyncWriter {
+public final class AsyncCompressingWriter<Encoder: Compressor, Inner: AsyncWriter>: AsyncFinishableWriter {
     var encoder: Encoder
 
     /// The writer it writes to.
     public let inner: Inner
     var isFinished: Bool
+
+    // What the writer written to threw first.
+    var failure: IoError? = none
 
     /// Compressing by the encoder, and writing to the writer.
     public init(_ inner: Inner, encoder: Encoder = Encoder()) {
@@ -30,27 +36,51 @@ public final class AsyncCompressingWriter<Encoder: Compressor, Inner: AsyncWrite
     }
 
     public fn write(_ bytes: U8[:]) async throws(IoError) {
+        if let failure = failure {
+            throw failure
+        }
+
         precondition(!isFinished, "writing after the end of the stream")
         var buffer = ByteBuffer()
         encoder.compress(bytes, into: &buffer)
         if !buffer.isEmpty {
-            try await inner.write(buffer.bytes)
+            try await give(buffer.bytes)
+        }
+    }
+
+    // The bytes written on, or a failure to that is thrown from now on: how
+    // much of them the writer took is not known, so that neither they nor
+    // what comes after them can be written.
+    fn give(_ bytes: U8[:]) async throws(IoError) {
+        do {
+            try await inner.write(bytes)
+        } catch {
+            failure = error
+            throw error
         }
     }
 
     /// Everything written so far written on, so that it can be decompressed:
     /// at some cost in size.
     public fn flush() async throws(IoError) {
+        if let failure = failure {
+            throw failure
+        }
+
         if !isFinished {
             var buffer = ByteBuffer()
             encoder.flush(into: &buffer)
-            try await inner.write(buffer.bytes)
+            try await give(buffer.bytes)
         }
     }
 
     /// The end of the stream written. Nothing can be written after; finishing
     /// again does nothing.
     public fn finish() async throws(IoError) {
+        if let failure = failure {
+            throw failure
+        }
+
         if isFinished {
             return
         }
@@ -58,6 +88,6 @@ public final class AsyncCompressingWriter<Encoder: Compressor, Inner: AsyncWrite
         isFinished = true
         var buffer = ByteBuffer()
         encoder.finish(into: &buffer)
-        try await inner.write(buffer.bytes)
+        try await give(buffer.bytes)
     }
 }

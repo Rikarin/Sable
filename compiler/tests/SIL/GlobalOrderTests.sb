@@ -196,3 +196,65 @@ fn staticsOfTwoModulesThatNeedEachOtherThroughCallsAreAnError() {
     expect(message.contains("'Ring.first' reads 'Other.value' through 'next()'"), message)
     expect(message.contains("'Other.value' reads 'Ring.first' through 'read()'"), message)
 }
+
+/// How many bodies are walked to order the ends of globals that hold a
+/// closure, or an object of any type that conforms, in a program of as many
+/// closures and one 'deinit', which calls a closure.
+fn walked(_ count: Int) -> Int {
+    var text = """
+        protocol Drawn: Sendable { }
+        @immutable
+        final class Shape: Drawn {
+            let done: @Sendable () -> Void
+            init(_ done: @escaping @Sendable () -> Void) { self.done = done }
+            deinit { done() }
+        }
+        fn main() { }
+
+        """
+    for i in 0..<count {
+        text += "let drawn\(i): any Drawn = Shape({ })\nlet held\(i): @Sendable (Int) -> Int = { x in x + 1 }\n"
+        text += "fn made\(i)() -> () -> String => { held\(i)(1) > 0 ? name\(i) : \"\" }\nlet name\(i): String = \"text\".uppercased()\n"
+    }
+
+    return loweredFiles([text])?.silModule.walkedForOrder ?? 0
+}
+
+@test
+fn eachBodyIsWalkedOnceHoweverManyGlobalsMayHoldAClosure() {
+    // #6303: the bodies of the program's were walked again for each global.
+    let few = walked(20)
+    let many = walked(40)
+    expect(few > 0 && many <= 2 * few, "\(few) and \(many)")
+}
+
+@test
+fn whatADeinitThatAnyGlobalMayRunReadsGoesLast() {
+    // 'other' may hold an object whose closure reads it, so it is left.
+    let said = printed([
+        """
+        protocol Ending: Sendable { }
+        @immutable
+        final class Direct: Ending {
+            let id: Int
+            init(_ id: Int) { self.id = id }
+            deinit { print("direct \\(id) \\(first)") }
+        }
+        @immutable
+        final class Calls: Ending {
+            let run: @Sendable () -> Void
+            init(_ run: @escaping @Sendable () -> Void) { self.run = run }
+            deinit { run() }
+        }
+        let direct: Direct = Direct(1)
+        let other: any Ending = Direct(2)
+        let calls: Calls = Calls { print("calls \\(second) \\(third)") }
+        let held: @Sendable () -> Int = { other is Direct ? 1 : 0 }
+        let first: String = "first".uppercased()
+        let second: String = "second".uppercased()
+        let third: String = "third".uppercased()
+        fn main() { print("\\(direct.id) \\(held())") }
+        """,
+    ])
+    expect(said == "1 1\ncalls SECOND THIRD\ndirect 1 FIRST\n", said)
+}

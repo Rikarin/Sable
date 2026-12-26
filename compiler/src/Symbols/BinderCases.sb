@@ -529,9 +529,32 @@ extension Binder {
     /// existential of the protocols it is constrained to (erasedAssociated).
     /// A parameter that mentions one would need a value of a type only the
     /// opened value knows, and so would a result that is made of one.
-    fn speaksOfSelf(_ member: Symbol) -> ThroughExistential {
+    /// 'receiver' is the existential, and 'through' what the member's
+    /// protocol's own parameters are of it: 'any Cannibal' of 'protocol
+    /// Cannibal: Eats<Self>' has an Eats<Self>, whose 'eat(_ other: T)' takes
+    /// a Self as well (#2724).
+    fn speaksOfSelf(_ member: Symbol, _ receiver: TypeSymbol, _ through: TypeSubstitution) -> ThroughExistential {
         guard let proto = member.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol else {
             return .Callable
+        }
+
+        let ofSelf = selfGiven(proto, receiver, through)
+
+        if !ofSelf.isEmpty {
+            var types: TypeSymbol[] = []
+            if let function = member as? FunctionSymbol {
+                types = function.parameters.map({ $0.type }).toArray()
+                types.append(function.returnType)
+                if let thrown = function.thrownType {
+                    types.append(thrown)
+                }
+            } else if let field = member as? FieldSymbol {
+                types.append(field.type)
+            }
+
+            if types.contains(where: { Binder.mentionsOwn($0, ofSelf) }) {
+                return .SpeaksOfSelf
+            }
         }
 
         // The C#'s HashSet, searched with '==='.
@@ -573,6 +596,98 @@ extension Binder {
         }
 
         return notErasable ? .NotErasable : .Callable
+    }
+
+    /// The type parameters of 'proto' that a protocol of the existential
+    /// makes of its own Self, by the way it refines it: Eats's 'T', for an
+    /// 'any Cannibal'.
+    static fn parametersOfSelf(_ proto: NamedTypeSymbol, _ receiver: TypeSymbol) -> TypeParameterSymbol[] {
+        guard !proto.typeParameters.isEmpty, let existential = receiver as? ExistentialTypeSymbol else {
+            return []
+        }
+
+        var found: TypeParameterSymbol[] = []
+        var pending: (at: NamedTypeSymbol, own: TypeParameterSymbol[])[] = []
+        for part in CompositionTypeSymbol.partsOf(existential.constraint) {
+            if let named = part as? NamedTypeSymbol, named.typeKind == .Protocol {
+                pending.append((at: named.originalDefinition, own: []))
+            }
+        }
+
+        var next = 0
+        while next < pending.count {
+            let (at, ofSelf) = pending[next]
+            next += 1
+            if at === proto {
+                found.append(contentsOf: ofSelf)
+            }
+
+            var own = ofSelf
+            if let selfParameter = at.selfTypeParameter {
+                own.append(selfParameter)
+            }
+
+            for written in at.baseTypes {
+                guard let refined = written as? NamedTypeSymbol, refined.typeKind == .Protocol else {
+                    continue
+                }
+
+                let definition = refined.originalDefinition
+                var made: TypeParameterSymbol[] = []
+                for (i, argument) in refined.typeArguments.enumerated() where i < definition.typeParameters.count && Binder.mentionsOwn(argument, own) {
+                    made.append(definition.typeParameters[i])
+                }
+
+                // Each protocol once for each set of its parameters.
+                if !pending.contains(where: { $0.at === definition && Binder.sameParameters($0.own, made) }) {
+                    pending.append((at: definition, own: made))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The type parameters of 'proto' that are of the Self of what the
+    /// existential holds, as 'through' reads it.
+    fn selfGiven(_ proto: NamedTypeSymbol, _ receiver: TypeSymbol, _ through: TypeSubstitution) -> TypeParameterSymbol[] {
+        return Binder.parametersOfSelf(proto.originalDefinition, conversions.equivalence.canonical(receiver)).filter({ parameter in
+            Binder.mentionsSelf(through.apply(parameter), receiver)
+        }).toArray()
+    }
+
+    /// Of the instances of its protocol a member is read through, those known
+    /// of an existential: of an 'any Cannibal & Eats<Int>', the Eats<Int>.
+    /// All where none is.
+    fn knownInstances(_ through: TypeSubstitution, _ members: Symbol[], _ receiver: TypeSymbol) -> TypeSubstitution {
+        guard !through.instances.isEmpty, let proto = members.first?.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+            return through
+        }
+
+        let each = Binder.eachInstance(through)
+        let known = each.filter({ selfGiven(proto, receiver, $0).isEmpty }).toArray()
+        if known.isEmpty || known.count == each.count {
+            return through
+        }
+
+        let kept = TypeSubstitution(known[0].map)
+        for (i, instance) in known.enumerated() where i > 0 {
+            kept.instances.append(instance)
+        }
+
+        return kept
+    }
+
+    static fn sameParameters(_ a: TypeParameterSymbol[], _ b: TypeParameterSymbol[]) -> Bool {
+        return a.count == b.count && a.allSatisfy({ parameter in
+            b.contains(where: { $0 === parameter })
+        })
+    }
+
+    /// Whether a type is made of a protocol's Self, or of the existential
+    /// that stands for it where a member is looked up through one.
+    static fn mentionsSelf(_ type: TypeSymbol, _ receiver: TypeSymbol) -> Bool {
+        return type.equals(receiver) || AssociatedTypes.isProtocolSelf(type) || type.componentTypes.contains(where: { Binder.mentionsSelf($0, receiver) })
     }
 
     /// Or an optional of one, or an array: each value erased.

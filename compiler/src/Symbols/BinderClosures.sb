@@ -411,7 +411,7 @@ extension Binder {
         let savedEffects = saveEffects()
         let savedThrown = thrownInBody
         let savedUnsent = unsentErrors
-        let savedOwn = threwOwnError
+        let savedOwn = ownThrown
 
         containingSymbol = symbol
         returnType = given
@@ -458,7 +458,7 @@ extension Binder {
         // around it only if that is there: not for being written in it.
         thrownInBody = none
         unsentErrors = []
-        threwOwnError = false
+        ownThrown = none
 
         pushScope()
         for parameter in symbol.parameters {
@@ -535,7 +535,7 @@ extension Binder {
         // not throw is not a throwing closure, which is what 'rethrows'
         // reads.
         closureThrows = thrownInBody
-        closureRethrowsOnly = closureThrows != none && !threwOwnError
+        closureRethrowsOnly = closureThrows != none && ownThrown == none
         checkErased(closureThrows)
         if conversions.erasesUnsent(closureThrows, declaredThrows) {
             // Said above, or vouched for by an 'unsafe' block.
@@ -547,7 +547,7 @@ extension Binder {
         // And what it throws is not thrown around it: what else is, is.
         thrownInBody = savedThrown
         unsentErrors = savedUnsent
-        threwOwnError = savedOwn
+        ownThrown = savedOwn
 
         popScope()
         restoreEffects(savedEffects)
@@ -1002,6 +1002,7 @@ extension Binder {
         if let wanted = Binder.expand(expected) as? FunctionTypeSymbol {
             // One of the type wanted before one that converts to it.
             var cheapest = Int.max
+            var tied: FunctionSymbol[] = []
             for candidate in group.candidates {
                 // A generic function's own type parameters are what the type
                 // wanted makes them: 'let f: (Int) -> Int = id' is id<Int>.
@@ -1024,13 +1025,32 @@ extension Binder {
                         diagnosticBag.add(Visibility.givenTwice(other, candidate, group.syntax.span))
                         return BoundError(group.syntax)
                     }
-                } else if Conversions.cost(kind) >= cheapest {
+                } else if Conversions.cost(kind) > cheapest {
                     continue
+                } else if let other = chosen, Conversions.cost(kind) == cheapest {
+                    // The one a call would choose (SYNTAX.md §5).
+                    guard let preferred = Binder.preferredAsValue(other, candidate, substitution) else {
+                        tied.append(candidate)
+                        continue
+                    }
+
+                    if preferred === other {
+                        continue
+                    }
+
+                    tied = tied.filter { Binder.preferredAsValue($0, candidate, substitution) !== candidate }
+                } else {
+                    tied = []
                 }
 
                 chosen = candidate
                 substitution = inferred
                 cheapest = Conversions.cost(kind)
+            }
+
+            if let first = chosen, let second = tied.first {
+                diagnosticBag.add(Binder.ambiguousValue(first, second, group.syntax.span))
+                return BoundError(group.syntax)
             }
         } else if group.candidates.count == 1 {
             let only = group.candidates[0]
@@ -1148,6 +1168,11 @@ extension Binder {
 
         if let refusal = compilation.typeBinder.sizeRefusal(function, given) {
             error(.ERR_ArrayCapacity, span, refusal)
+            return false
+        }
+
+        if let refusal = compilation.typeBinder.predicateRefusal(function, given) {
+            error(.ERR_ConstGenericPredicateFails, span, refusal)
             return false
         }
 
@@ -1602,9 +1627,9 @@ extension Binder {
 
         // What its body throws is its own, thrown where it is called and not
         // by the closure it is declared in (#2496).
-        let savedThrown = (thrownInBody, threwOwnError, unsentErrors)
+        let savedThrown = (thrownInBody, ownThrown, unsentErrors)
         defer {
-            (thrownInBody, threwOwnError, unsentErrors) = savedThrown
+            (thrownInBody, ownThrown, unsentErrors) = savedThrown
         }
 
         let logMessage = Binder.logMessageOf(declaration)

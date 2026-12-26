@@ -131,7 +131,7 @@ extension FunctionLowering {
             placed[receiver] = receiverAddress
         }
 
-        let call = BoundCall(subscripted.syntax, receiver, modify, subscripted.indices, type: ReferenceTypeSymbol(subscripted.type))
+        let call = BoundCall(subscripted.syntax, receiver, modify, subscripted.indices, type: ReferenceTypeSymbol(subscripted.type), crosses: subscripted.crosses)
         call.substitution = subscripted.substitution
 
         // The indices are evaluated as any arguments are: a place in them is not this one's.
@@ -439,7 +439,7 @@ extension FunctionLowering {
     /// is before an inout one's: anything but a closure, which runs inside
     /// the call, a variadic pack, and what throws, waits or takes an address
     /// (#860).
-    static fn evaluatesAhead(_ argument: BoundExpression) -> Bool {
+    static fn evaluatesAhead(_ argument: BoundExpression, throwing: Bool = false) -> Bool {
         if FunctionLowering.unconverted(argument) is BoundClosure {
             return false
         }
@@ -453,7 +453,7 @@ extension FunctionLowering {
         }
 
         for node in SilGen.descendants(argument) {
-            if node is BoundTry {
+            if node is BoundTry && !throwing {
                 return false
             }
 
@@ -624,7 +624,7 @@ extension FunctionLowering {
             return none
         }
 
-        let read = BoundIndexAccess(subscripted.syntax, subscripted.type, receiver, indices)
+        let read = BoundIndexAccess(subscripted.syntax, subscripted.type, receiver, indices, crosses: subscripted.crosses)
         read.subscriptFunction = subscripted.subscriptFunction
         read.substitution = subscripted.substitution
         guard let currentValue = readOnOpened(receiver, opened.address, { self.expression(read) }) else {
@@ -639,7 +639,7 @@ extension FunctionLowering {
         let taken = BoundUnaryOperator(subscripted.syntax, subscripted.type, .Move, BoundLocalAccess(subscripted.syntax, temporary, narrowed: subscripted.type))
         var setterArguments = indices
         setterArguments.append(taken)
-        let setterCall = BoundCall(subscripted.syntax, receiver, setter, setterArguments)
+        let setterCall = BoundCall(subscripted.syntax, receiver, setter, setterArguments, crosses: subscripted.crosses)
         setterCall.substitution = subscripted.substitution
         // The indices are copied into the read and the setter's call, so
         // their slots are emptied once it is made: a loop fills them again.
@@ -914,7 +914,7 @@ extension FunctionLowering {
                 piece = BoundInterpolationHole(content.node, core.string, part, format)
             }
 
-            let pieceCall = BoundCall(call.syntax, call.receiver, call.function, [piece], type: call.type)
+            let pieceCall = BoundCall(call.syntax, call.receiver, call.function, [piece], type: call.type, crosses: call.crosses)
             pieceCall.substitution = call.substitution
             statement(BoundExpressionStatement(call.syntax, pieceCall))
             if current == none {
@@ -1522,7 +1522,7 @@ extension FunctionLowering {
             }
         }
 
-        let call = BoundCall(unary.syntax, none, callee, [operand], type: unary.type)
+        let call = BoundCall(unary.syntax, none, callee, [operand], type: unary.type, crosses: FunctionLowering.knownCrossing(unary))
         call.substitution = substitution
         return expression(call)
     }
@@ -1626,6 +1626,7 @@ extension FunctionLowering {
                     let opening = FunctionLowering.opening(.empty, opened)
                     let made = BoundBinaryOperator(binary.syntax, opening.apply(method.returnType), .UserDefined, selfExpression, right, method: method)
                     made.owners = binary.owners
+                    made.crosses = binary.crosses
                     return made
                 }, binary.type)
             }
@@ -1699,7 +1700,7 @@ extension FunctionLowering {
                 return operand
             }
 
-            let arrayCall = BoundCall(binary.syntax, none, callee, [viewed(first, 0), viewed(second, 1)], type: resultType)
+            let arrayCall = BoundCall(binary.syntax, none, callee, [viewed(first, 0), viewed(second, 1)], type: resultType, crosses: FunctionLowering.knownCrossing(binary))
             arrayCall.substitution = view
             guard let compared = expression(arrayCall) else {
                 return none
@@ -1709,7 +1710,7 @@ extension FunctionLowering {
         }
 
         // A protocol extension's, Comparable's '>=' of a type with only '<': Self is the operands' type.
-        let call = BoundCall(binary.syntax, none, callee, [first, second], type: resultType)
+        let call = BoundCall(binary.syntax, none, callee, [first, second], type: resultType, crosses: FunctionLowering.knownCrossing(binary))
         if let declaring = SilGen.ownerOf(callee), declaring.isGenericDefinition {
             call.substitution = .forType(owner)
         } else if let declaring = SilGen.ownerOf(callee), declaring.originalDefinition.typeKind == .Protocol, let selfParameter = declaring.originalDefinition.selfTypeParameter,
@@ -1922,7 +1923,7 @@ extension FunctionLowering {
             return (handled: false, result: none)
         }
 
-        let passed = BoundCall(call.syntax, call.receiver, callee, arguments, type: unbox ? resultType! : call.type)
+        let passed = BoundCall(call.syntax, call.receiver, callee, arguments, type: unbox ? resultType! : call.type, crosses: FunctionLowering.knownCrossing(call))
         passed.substitution = call.substitution
         guard let result = self.call(passed) else {
             return (handled: true, result: none)

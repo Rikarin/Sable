@@ -25,6 +25,13 @@ import Sable.Collections
 /// ('self.keys' in a mutating method): then the loop may do anything with
 /// the other fields, but must neither copy the struct nor lend it whole,
 /// either of which could share the buffer.
+///
+/// Making it unique copies an array another holds, so it is done before a
+/// loop that surely writes it ('surelyWrites'), and, where the loop's test
+/// at the top may let it have no turn, once that test, made first, says it
+/// has one. A write in some turns alone keeps its check, and an optimized
+/// build gives its loop a copy that checks nothing, for an array nobody
+/// shares (VersionWrites).
 public final class HoistUniqueness: SilFunctionPass {
     public init() { }
 
@@ -36,6 +43,96 @@ public final class HoistUniqueness: SilFunctionPass {
         }
 
         let dominators = DominatorTree(function)
+        let predecessors = HoistUniqueness.predecessors(function)
+        let loops = HoistUniqueness.loops(function, dominators, predecessors)
+        var uses = Uses(function)
+        _ = HoistUniqueness.uniqueViews(function, uses)
+        uses = Uses(function)
+
+        // Outermost first: a whole nest made unique once, before all of it.
+        // The checks are put in once every loop was looked at, as those
+        // after a test make blocks.
+        var ordered = loops
+        ordered.sort(by: { a, b in a.blocks.count > b.blocks.count })
+        var checks: (outsides: SilBlock[], place: ArrayPlace)[] = []
+        var tested: (header: SilBlock, body: NaturalLoop, outsides: SilBlock[], places: ArrayPlace[])[] = []
+        for body in ordered {
+            let header = body.header
+            var places: ArrayPlace[] = []
+            for block in body.blocks {
+                for instruction in block.instructions {
+                    if let write = instruction as? BuiltinInst, HoistUniqueness.isCheckedWrite(write.name), let place = HoistUniqueness.placeOf(write.operands[0]),
+                        !places.contains(where: { p in p.same(place) }) {
+                        places.append(place)
+                    }
+                }
+            }
+
+            if places.isEmpty {
+                continue
+            }
+
+            let outsides = HoistUniqueness.outsides(body, predecessors)
+            if outsides.isEmpty {
+                continue
+            }
+
+            var afterTest: ArrayPlace[] = []
+            for place in places {
+                if !HoistUniqueness.onlyFieldReadAndWritten(place.root, place.steps, 0, body, uses) {
+                    continue
+                }
+
+                if let slot = place.root as? AllocStackInst {
+                    let made = slot.block!
+                    if outsides.contains(where: { o in !dominators.dominates(made, o) }) {
+                        continue
+                    }
+                }
+
+                if HoistUniqueness.isFresh(place, uses) {
+                    checks.append((outsides: outsides, place: place))
+                } else {
+                    match HoistUniqueness.surelyWrites(place, body, predecessors, dominators) {
+                        case .No => continue
+                        case .OnceEntered => {
+                            guard HoistUniqueness.canEnterElsewhere(outsides, header), HoistUniqueness.canAskFirst(header, body) else {
+                                continue
+                            }
+
+                            afterTest.append(place)
+                        }
+                        case .Yes => checks.append((outsides: outsides, place: place))
+                    }
+                }
+
+                for block in body.blocks {
+                    for instruction in block.instructions {
+                        if let write = instruction as? BuiltinInst, HoistUniqueness.isCheckedWrite(write.name), let other = HoistUniqueness.placeOf(write.operands[0]), place.same(other) {
+                            write.rename(HoistUniqueness.inPlace(write.name))
+                        }
+                    }
+                }
+            }
+
+            if !afterTest.isEmpty {
+                tested.append((header: header, body: body, outsides: outsides, places: afterTest))
+            }
+        }
+
+        for check in checks {
+            for outside in check.outsides {
+                HoistUniqueness.makeUnique(check.place, outside, outside.instructions.count - 1, outside.terminator?.location)
+            }
+        }
+
+        for loop in tested {
+            HoistUniqueness.makeUniqueIfEntered(function, loop.header, loop.body, loop.outsides, loop.places)
+        }
+    }
+
+    /// The blocks that lead to each block of the function.
+    static fn predecessors(_ function: SilFunction) -> Dictionary<SilBlock, SilBlock[]> {
         var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
         for block in function.blocks {
             predecessors[block] = []
@@ -49,23 +146,22 @@ public final class HoistUniqueness: SilFunctionPass {
             }
         }
 
-        // Natural loops: a header, and every block that reaches a back edge into it without passing it.
+        return predecessors
+    }
+
+    /// The natural loops: a header, and every block that reaches a back edge into it without passing it.
+    static fn loops(_ function: SilFunction, _ dominators: DominatorTree, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> NaturalLoop[] {
         var loops: NaturalLoop[] = []
+        var known: Dictionary<SilBlock, NaturalLoop> = [:]
         for block in function.blocks {
             for header in block.successors {
                 guard dominators.dominates(header, block) else {
                     continue
                 }
 
-                var found: NaturalLoop? = none
-                for known in loops {
-                    if known.header === header {
-                        found = known
-                    }
-                }
-
-                let body = found ?? NaturalLoop(header)
-                if found == none {
+                let body = known[header] ?? NaturalLoop(header)
+                if known[header] == none {
+                    known[header] = body
                     loops.append(body)
                 }
 
@@ -81,87 +177,61 @@ public final class HoistUniqueness: SilFunctionPass {
             }
         }
 
-        var uses = Uses(function)
-        _ = HoistUniqueness.uniqueViews(function, uses)
-        uses = Uses(function)
-
-        // Outermost first: a whole nest made unique once, before all of it.
-        var ordered = loops
-        ordered.sort(by: { a, b in a.blocks.count > b.blocks.count })
-        for body in ordered {
-            let header = body.header
-            var places: ArrayPlace[] = []
-            for block in body.blocks {
-                for instruction in block.instructions {
-                    if let write = instruction as? BuiltinInst, HoistUniqueness.isCheckedWrite(write.name), let place = HoistUniqueness.placeOf(write.operands[0]),
-                        !places.contains(where: { p in p.same(place) }) {
-                        places.append(place)
-                    }
-                }
-            }
-
-            for place in places {
-                var outsides: SilBlock[] = []
-                for p in predecessors[header] ?? [] {
-                    if !body.contains(p) {
-                        outsides.append(p)
-                    }
-                }
-
-                if !HoistUniqueness.onlyFieldReadAndWritten(place.root, place.steps, 0, body, uses) {
-                    continue
-                }
-
-                if !place.steps.isEmpty && !HoistUniqueness.writtenBeforeLeaving(place, header, body, dominators) {
-                    continue
-                }
-
-                if let slot = place.root as? AllocStackInst {
-                    let made = slot.block!
-                    if outsides.contains(where: { o in !dominators.dominates(made, o) }) {
-                        continue
-                    }
-                }
-
-                for outside in outsides {
-                    var at = place.root
-                    let location = outside.terminator?.location
-                    for step in place.steps {
-                        let projection = step.kind == "t" ? TupleElementAddrInst(at, step.index) as SilInstruction : StructElementAddrInst(at, step.index) as SilInstruction
-                        projection.block = outside
-                        projection.location = location
-                        outside.instructions.insert(projection, at: outside.instructions.count - 1)
-                        uses.add(projection, at)
-                        at = projection
-                    }
-
-                    let unique = SilEdit.placed(BuiltinInst("array_make_unique", .unit, [at]), outside, location)
-                    outside.instructions.insert(unique, at: outside.instructions.count - 1)
-                    uses.add(unique, at)
-                }
-
-                var writes: BuiltinInst[] = []
-                for block in body.blocks {
-                    for instruction in block.instructions {
-                        if let write = instruction as? BuiltinInst, HoistUniqueness.isCheckedWrite(write.name), let other = HoistUniqueness.placeOf(write.operands[0]), place.same(other) {
-                            writes.append(write)
-                        }
-                    }
-                }
-
-                for write in writes {
-                    write.rename(HoistUniqueness.inPlace(write.name))
-                }
-            }
-        }
+        return loops
     }
 
-    /// Whether every way out of the loop but its test at the top comes after
-    /// a write of the place: a field's array is made unique before a loop
-    /// only where the loop goes on to write it, not where it mostly leaves
-    /// first — MessagePackParser's loop closing what is open returns at its
-    /// first turn, nearly always, before it writes.
-    static fn writtenBeforeLeaving(_ place: ArrayPlace, _ header: SilBlock, _ body: NaturalLoop, _ dominators: DominatorTree) -> Bool {
+    /// The blocks that lead into the loop from outside it.
+    static fn outsides(_ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> SilBlock[] => (predecessors[body.header] ?? []).filter({ !body.contains($0) })
+
+    /// Whether each block's branch to the target can be made one to another block.
+    static fn canEnterElsewhere(_ blocks: SilBlock[], _ target: SilBlock) -> Bool {
+        return blocks.allSatisfy({ block in
+            if block.terminator is BranchInst {
+                return true
+            }
+
+            if let branch = block.terminator as? CondBranchInst {
+                return branch.whenTrue !== branch.whenFalse
+            }
+
+            return false
+        })
+    }
+
+    /// The projection of an address by a step.
+    static fn projection(_ at: SilValue, _ step: PathStep) -> SilInstruction =>
+        step.kind == "t" ? TupleElementAddrInst(at, step.index) as SilInstruction : StructElementAddrInst(at, step.index) as SilInstruction
+
+    /// Puts the check of the place in the block, at the index.
+    static fn makeUnique(_ place: ArrayPlace, _ block: SilBlock, _ index: Int, _ location: SilLocation?) {
+        var next = index
+        var at = place.root
+        for step in place.steps {
+            at = InlineClosures.insert(block, &next, HoistUniqueness.projection(at, step), location)
+        }
+
+        _ = InlineClosures.insert(block, &next, BuiltinInst("array_make_unique", .unit, [at]), location)
+    }
+
+    /// Whether a loop writes a place before it goes round or is left.
+    enum Writes {
+        /// Whenever it is come to.
+        Yes
+
+        /// Whenever its test at the top lets it have a turn.
+        OnceEntered
+
+        /// In some turns, or in none.
+        No
+    }
+
+    /// Whether the loop surely writes the place: every way back to its top,
+    /// and every way out but its test there and those that end in a trap,
+    /// comes after a write. Only then is the array made unique before the
+    /// loop, which copies one that another holds: a loop that writes nothing
+    /// must not (#2068).
+    static fn surelyWrites(_ place: ArrayPlace, _ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree) -> Writes {
+        let header = body.header
         var writes: SilBlock[] = []
         for b in body.blocks {
             if b.instructions.contains(where: { i in
@@ -175,17 +245,189 @@ public final class HoistUniqueness: SilFunctionPass {
             }
         }
 
-        for exit in body.blocks {
-            if exit === header || !exit.successors.contains(where: { s in !body.contains(s) }) {
+        let writesBefore: (SilBlock) -> Bool = { block in
+            writes.contains(where: { w in dominators.dominates(w, block) })
+        }
+
+        for latch in predecessors[header] ?? [] where body.contains(latch) {
+            if !writesBefore(latch) {
+                return .No
+            }
+        }
+
+        for exit in body.blocks where exit !== header && exit.successors.contains(where: { s in !body.contains(s) && !(s.terminator is UnreachableInst) }) {
+            if !writesBefore(exit) {
+                return .No
+            }
+        }
+
+        if writes.contains(where: { $0 === header }) || !header.successors.contains(where: { s in !body.contains(s) && !(s.terminator is UnreachableInst) }) {
+            return .Yes
+        }
+
+        return .OnceEntered
+    }
+
+    /// The most instructions a loop's test at the top may have to be made before it too.
+    static let longestTest: Int = 24
+
+    /// Whether the loop's test at the top can be made once more before it:
+    /// it only reads, and gives there what it gives at the first turn.
+    static fn canAskFirst(_ header: SilBlock, _ body: NaturalLoop) -> Bool {
+        guard let test = header.terminator as? CondBranchInst, body.contains(test.whenTrue) != body.contains(test.whenFalse), header.instructions.count <= HoistUniqueness.longestTest else {
+            return false
+        }
+
+        for instruction in header.instructions.dropLast(1) {
+            if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is StructExtractInst || instruction is TupleExtractInst
+                || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is RefElementAddrInst || instruction is LoadBorrowInst
+                || instruction is EndBorrowInst {
                 continue
             }
 
-            guard writes.contains(where: { w in dominators.dominates(w, exit) }) else {
+            if let load = instruction as? LoadInst, load.kind == .Trivial {
+                continue
+            }
+
+            guard let builtin = instruction as? BuiltinInst, builtin.type.isTrivial else {
+                return false
+            }
+
+            // One that can trap does so there, before the loop does anything.
+            let reads = builtin.name == "array_count" || builtin.name == "array_get" || builtin.name.hasPrefix("add_") || builtin.name.hasPrefix("sub_") || builtin.name.hasPrefix("mul_")
+            if !reads && !Simplify.pure(builtin) {
                 return false
             }
         }
 
         return true
+    }
+
+    /// Makes the places unique before a loop that is surely to have a turn:
+    /// its test, made before it, says so. The loop makes it again, which
+    /// gives the same.
+    static fn makeUniqueIfEntered(_ function: SilFunction, _ header: SilBlock, _ body: NaturalLoop, _ outsides: SilBlock[], _ places: ArrayPlace[]) {
+        let location = outsides[0].terminator?.location
+        var asking: SilBlock
+        var given: SilValue[] = []
+        if outsides.count == 1, let entry = outsides[0].terminator as? BranchInst {
+            asking = outsides[0]
+            given = entry.operands
+            asking.instructions.removeLast()
+        } else {
+            asking = function.addBlock()
+            for argument in header.arguments {
+                given.append(asking.addArgument(argument.type, guaranteed: argument.isGuaranteed))
+            }
+
+            for outside in outsides {
+                CanonicalLoops.retarget(outside, header, asking, { $0 })
+            }
+        }
+
+        var values: Dictionary<SilValue, SilValue> = [:]
+        for i in 0..<header.arguments.count {
+            values[header.arguments[i]] = given[i]
+        }
+
+        for instruction in header.instructions.dropLast(1) {
+            let copy = instruction.clone({ values[$0] ?? $0 }, { $0 })
+            copy.inlinedSite = instruction.inlinedSite
+            copy.location = instruction.location
+            values[instruction] = asking.append(copy)
+        }
+
+        let test = header.terminator as! CondBranchInst
+        let making = function.addBlock()
+        let entering = function.addBlock()
+        let entersWhenTrue = body.contains(test.whenTrue)
+        let condition = values[test.condition] ?? test.condition
+        let asked = CondBranchInst(condition, entersWhenTrue ? making : entering, [], entersWhenTrue ? entering : making, [])
+        asked.location = location
+        _ = asking.append(asked)
+        for place in places {
+            HoistUniqueness.makeUnique(place, making, making.instructions.count, location)
+        }
+
+        let made = BranchInst(entering, [])
+        made.location = location
+        _ = making.append(made)
+        let onward = BranchInst(header, given)
+        onward.location = location
+        _ = entering.append(onward)
+    }
+
+    /// Whether the array in the place is the only reference to its buffer
+    /// wherever it is asked: a local slot that is only given arrays made in
+    /// the function, and never lends or copies what it holds. The check
+    /// before a loop then copies nothing, whatever the loop does.
+    static fn isFresh(_ place: ArrayPlace, _ uses: Uses) -> Bool {
+        guard place.steps.isEmpty, let slot = place.root as? AllocStackInst, !slot.unmanaged else {
+            return false
+        }
+
+        return HoistUniqueness.holdsOnlyFresh(slot, uses, 0)
+    }
+
+    static fn holdsOnlyFresh(_ slot: AllocStackInst, _ uses: Uses, _ depth: Int) -> Bool {
+        if depth > 4 || slot.unmanaged {
+            return false
+        }
+
+        for user in uses.of(slot) {
+            if let store = user as? StoreInst {
+                if store.address !== slot || !HoistUniqueness.makesArray(store.value, uses, depth) {
+                    return false
+                }
+
+                continue
+            }
+
+            if user is DestroyAddrInst || user is DeallocStackInst || (user as? LoadInst)?.kind == .Take {
+                continue
+            }
+
+            if let borrowed = user as? LoadBorrowInst {
+                if !uses.of(borrowed).allSatisfy({ $0 is EndBorrowInst || HoistUniqueness.isRead($0) }) {
+                    return false
+                }
+
+                continue
+            }
+
+            guard let builtin = user as? BuiltinInst, builtin.operands[0] === slot, HoistUniqueness.onlyFirst(builtin, slot) else {
+                return false
+            }
+
+            if HoistUniqueness.writesInView(builtin.name) {
+                if !HoistUniqueness.partsOnly(builtin, uses) {
+                    return false
+                }
+
+                continue
+            }
+
+            let changes = ["array_append", "array_append_repeating", "array_append_utf8", "array_make_unique", "array_remove_last", "array_clear", "array_truncate", "array_reserve"]
+            if !changes.contains(builtin.name) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether the value is an array nothing else refers to: made here, or
+    /// taken from a slot that holds only such.
+    static fn makesArray(_ value: SilValue, _ uses: Uses, _ depth: Int) -> Bool {
+        if let made = value as? BuiltinInst {
+            return made.name == "array_empty" || made.name == "array_literal" && !SilBuiltins.isConstantArray(made)
+        }
+
+        if let taken = value as? LoadInst, taken.kind == .Take, let slot = taken.address as? AllocStackInst {
+            return HoistUniqueness.holdsOnlyFresh(slot, uses, depth + 1)
+        }
+
+        return false
     }
 
     /// The step a projection of an address, or an extract from a borrowed value, takes; none for anything else.
@@ -559,6 +801,11 @@ public final class HoistUniqueness: SilFunctionPass {
             }
 
             if let write = user as? BuiltinInst {
+                // One before a loop inside, put there already.
+                if write.name == "array_make_unique" {
+                    continue
+                }
+
                 if !(HoistUniqueness.isCheckedWrite(write.name) || HoistUniqueness.writesInView(write.name)) || !HoistUniqueness.partsOnly(write, uses)
                     || !(write.operands[0] === address) || !HoistUniqueness.onlyFirst(write, address) {
                     return false

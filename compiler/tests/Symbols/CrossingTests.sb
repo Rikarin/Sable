@@ -1,0 +1,77 @@
+module Main
+
+// What the binder records of a use of an actor's member, and lowering places
+// its hops by: 'BoundExpression.crosses' (Symbols/BinderActors.sb, #2105).
+// What the hops then do is tests/compiler/codegen/isolation-tests.sb's. Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Testing
+
+fn addCrossings(_ node: BoundNode, _ to: inout String[]) {
+    if let use = node as? BoundExpression, let crosses = use.crosses {
+        to.append("\(use.syntax.text.trimmed()): \(crosses)")
+    }
+
+    for child in node.children {
+        addCrossings(child, &to)
+    }
+}
+
+/// What each use in the body of 'probe' records, in the tree's order.
+fn crossingsOf(_ source: String) -> String[] {
+    let (model, tree) = modelOf(source)
+    var found: FunctionDeclarationSyntax? = none
+    for node in tree.root.descendantNodes() {
+        if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == "probe" {
+            found = function
+        }
+    }
+
+    let body = require(model.getBoundBody(require(found, "no probe")), "probe has no body")
+    var uses: String[] = []
+    addCrossings(body, &uses)
+    return uses
+}
+
+let actors = """
+    actor Counter {
+        var n = 0
+        fn next() -> Int => n
+        subscript(_ i: Int) -> Int => n + i
+        nonisolated fn name() -> String => "c"
+    }
+    @MainActor var shown = 0
+    @MainActor fn show(_ n: Int) { }
+
+    """
+
+@test
+fn aUseFromElsewhereRecordsWhereItCrosses() {
+    let uses = crossingsOf(actors + """
+        async fn probe(_ c: Counter) {
+            _ = await c.next()
+            _ = await c.n
+            _ = await c[1]
+            _ = c.name()
+            _ = await shown
+            await show(2)
+        }
+        """)
+    expect(uses == ["c.next(): Actor", "c.n: Actor", "c[1]: Actor", "c.name(): None", "shown: Main", "show(2): Main"], "\(uses)")
+}
+
+@test
+fn aUseFromTheMainActorOnlyCrossesIntoAnActor() {
+    let uses = crossingsOf(actors + """
+        @MainActor async fn probe(_ c: Counter) {
+            _ = await c.next()
+            _ = shown
+            show(2)
+        }
+        """)
+    expect(uses == ["c.next(): Actor", "shown: None", "show(2): None"], "\(uses)")
+}

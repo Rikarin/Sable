@@ -49,11 +49,34 @@ fn aStatementRunningIsStoppedByTheDatabase() async throws {
 fn aStatementReleasedRunsToItsEnd() async throws {
     let driver = TestDriver()
     driver.hold(slow)
-    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString())
     let running = Task.spawn { await outcome { _ = try await pool.execute(slow) } }
     await driver.reached(slow)
     driver.release(slow)
     expect(await running.value == "ok" && driver.cancelCount == 0)
+}
+
+// #3876: whichever comes first, the statement or its release, it goes on.
+// One that missed its release was waiting for ever.
+@test
+fn aStatementReleasedAsItStartsGoesOn() async throws {
+    for round in 0..<2000 {
+        let driver = TestDriver()
+        driver.hold(slow)
+        let running = Task.spawn {
+            await outcome { _ = try await Connection.open(driver, ConnectionString()).execute(slow) }
+        }
+        while driver.statements.isEmpty {
+            await Task.yield()
+        }
+
+        for _ in 0..<round % 200 {
+            _ = driver.connectCount
+        }
+
+        driver.release(slow)
+        expect(await running.value == "ok")
+    }
 }
 
 @test
@@ -79,7 +102,7 @@ fn aTaskCanceledBeforeItsStatementRunsNothing() async throws {
 fn aCanceledTransactionRollsBack() async throws {
     let driver = TestDriver()
     driver.hold(slow)
-    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString())
     let running = Task.spawn {
         await outcome {
             _ = try await pool.transaction { transaction in try await transaction.connection.execute(slow) }
@@ -165,7 +188,7 @@ fn readingRowsIsCanceled() async throws {
 @test
 fn aDrainIsCanceled() async throws {
     let driver = TestDriver()
-    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString())
     let held = try await pool.open()
     let draining = Task.spawn { await outcome { try await pool.drain() } }
     await Task.settle()
@@ -173,4 +196,23 @@ fn aDrainIsCanceled() async throws {
     expect(await draining.value == "canceled")
     expect(pool.isClosed)
     _ = held
+}
+
+// #3865: a statement that ends well though its task was canceled as it ran
+// is the last of the batch.
+@test
+fn aCanceledBatchRunsNoMoreOfItsStatements() async throws {
+    let driver = PlainDriver()
+    let running = Task.spawn {
+        await outcome {
+            let connection = try await Connection.open(driver, ConnectionString())
+            _ = try await connection.executeBatch([Statement("FIRST"), Statement("LAST"), Statement("NEVER"), Statement("NOR THIS")])
+        }
+    }
+
+    _ = await driver.reached.value()
+    running.cancel()
+    driver.gate.succeed(true)
+    expect(await running.value == "canceled")
+    expect(driver.written == ["FIRST", "LAST"])
 }

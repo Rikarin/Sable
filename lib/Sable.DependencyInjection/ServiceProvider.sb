@@ -266,6 +266,15 @@ public final class ServiceProvider {
         }
     }
 
+    // Disposes as `dispose` does, from where nothing can be waited for: what
+    // must be is, by a task of its own.
+    fn disposeSoon() {
+        if !disposed.exchange(true) {
+            var disposals = takeDisposals()
+            disposals.disposeSoon()
+        }
+    }
+
     /// Whether it has been disposed.
     public var isDisposed: Bool => disposed.load()
 
@@ -333,7 +342,7 @@ public final class ServiceProvider {
             return found
         }
 
-        let answered = key.key == none ? [] : answering(key)
+        let answered = key.key == none ? [] : try answering(key)
         if !answered.isEmpty {
             return answered[answered.count - 1]
         }
@@ -349,7 +358,8 @@ public final class ServiceProvider {
     // arguments met the constraints: nothing else gives it either.
     fn unfit(_ key: ServiceKey) -> ServiceError? {
         if !generics.isEmpty {
-            if let implementation = (try? closed(key))?.unfit {
+            let anyKey = ServiceKey(key.type, key: key.key == none ? none : AnyKey())
+            if let implementation = (try? closed(key))?.unfit ?? (try? closed(anyKey))?.unfit {
                 return .Unconstructible(service: key, implementation: implementation)
             }
         }
@@ -402,7 +412,7 @@ public final class ServiceProvider {
             return all
         }
 
-        return answering(key)
+        return try answering(key)
     }
 
     fn registered(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry[] {
@@ -444,16 +454,22 @@ public final class ServiceProvider {
     }
 
     // Those registered for the key's type with AnyKey, the nearest
-    // provider's, each made the key's the first time: one of each for each
-    // key, as a registration of that key would be.
-    fn answering(_ key: ServiceKey) -> ServiceEntry[] {
+    // provider's, or, where there is none, the open generics', each made the
+    // key's the first time: one of each for each key, as a registration of
+    // that key would be.
+    fn answering(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry[] {
         if ServiceKey.isAny(key.key) {
             return []
         }
 
-        let any = entries[ServiceKey(key.type, key: AnyKey())] ?? []
+        let anyKey = ServiceKey(key.type, key: AnyKey())
+        var any = entries[anyKey] ?? []
+        if any.isEmpty && !generics.isEmpty {
+            any = try closed(anyKey).entries
+        }
+
         if any.isEmpty {
-            return parent?.answering(key) ?? []
+            return try parent?.answering(key) ?? []
         }
 
         if let found = state.withLock({ (held: inout ProviderState) in held.answered[key] }) {

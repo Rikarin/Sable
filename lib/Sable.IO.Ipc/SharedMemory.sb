@@ -11,8 +11,11 @@ import Sable.IO
 ///
 /// The name is up to 30 letters, digits, '.', '_' and '-' (macOS takes no
 /// more). Its maker's `close()` removes it (POSIX), and opening it then
-/// throws NotFound; a mapping already open stays until it is closed. On
-/// Windows it lives while any process has it.
+/// throws NotFound; a mapping already open stays until it is closed. A
+/// maker that ends without closing it, killed or trapped, leaves the name on
+/// macOS and Linux, where `create` then throws AlreadyExists until the
+/// machine restarts: `openOrCreate` takes it as it is, and `remove` frees it.
+/// On Windows it lives while any process has it.
 ///
 /// ```sable
 /// let maker = try! SharedMemory.create(name: "sable-shared-example", size: 4096)
@@ -28,13 +31,15 @@ public final class SharedMemory {
 
     // Its handle (Windows keeps it: the name lives while a handle does).
     var handle: Int
-    let made: Bool
+
+    /// Whether this object made it, and so removes its name as it closes.
+    public let isMaker: Bool
     var mapped: U8[]
 
     init(name: String, handle: Int, made: Bool) {
         self.name = name
         self.handle = handle
-        self.made = made
+        self.isMaker = made
         self.mapped = []
     }
 
@@ -59,6 +64,44 @@ public final class SharedMemory {
     /// up to whole pages on some systems.
     public static fn open(name: String) throws(IoError) -> SharedMemory {
         return try .opening(name, 0, create: false)
+    }
+
+    /// The shared memory of the name, made of the size, its bytes zero, if
+    /// there is none: `isMaker` says which. One that is there keeps its bytes;
+    /// InvalidData where they are fewer than the size.
+    ///
+    /// ```sable
+    /// let first = try! SharedMemory.openOrCreate(name: "sable-shared-either", size: 4096)
+    /// let second = try! SharedMemory.openOrCreate(name: "sable-shared-either", size: 4096)
+    /// assert(first.isMaker && !second.isMaker)
+    /// second.close()
+    /// first.close()
+    /// ```
+    public static fn openOrCreate(name: String, size: Int) throws(IoError) -> SharedMemory {
+        if size <= 0 {
+            throw .InvalidInput(path: name)
+        }
+
+        let memory = try openOrMake({ () throws(IoError) in try SharedMemory.open(name: name) }, { () throws(IoError) in try SharedMemory.create(name: name, size: size) })
+        if memory.count < size {
+            let count = memory.count
+            memory.close()
+            throw .InvalidData(what: "'\(name)' has \(count) bytes, not \(size)")
+        }
+
+        return memory
+    }
+
+    /// The name removed, whoever made it: what a maker that ended without
+    /// `close()` left on macOS and Linux. NotFound when there is none. Those
+    /// who have it open keep it; a maker that is still there removes the name
+    /// as it closes, though it is another's by then. On Windows, where a name
+    /// goes with its last holder, this does nothing.
+    public static fn remove(name: String) throws(IoError) {
+        try checkName(name, most: 30)
+        #if !os(windows)
+        try removeShared(name)
+        #endif
     }
 
     static fn opening(_ name: String, _ size: Int, create: Bool) throws(IoError) -> SharedMemory {
@@ -126,7 +169,7 @@ public final class SharedMemory {
             handle = -1
         }
 
-        if made && wasOpen {
+        if isMaker && wasOpen {
             _ = withBytes(name) { at, count in
                 unsafe {
                     return sharedRemove(at.address, count)

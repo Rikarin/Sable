@@ -77,11 +77,15 @@ public struct Metrics {
     /// How many exemplars an instrument made now keeps a point.
     public static var exemplarReservoirSize: Int => Metrics.reservoir.load()
 
-    static let views: Mutex<[String: HistogramBuckets]> = Mutex([:])
+    // What was said of the buckets of histograms by name: the views of
+    // OpenTelemetry's, asked first, and what `setBuckets` was given.
+    static let views: Mutex<BucketViews> = Mutex(BucketViews())
 
     /// Histograms of the name made from now on count in these buckets, in
-    /// place of those they are made with; none to leave them be. A view's
-    /// buckets (OpenTelemetry's), as `OpenTelemetry.configure` sets them.
+    /// place of those they are made with; none to leave them be. The name may
+    /// be a prefix of names, ending in '*'. Of several that name a histogram
+    /// the first given decides, and one given again keeps its place. The
+    /// views of `OpenTelemetry.configure` come before these, and go with it.
     ///
     /// ```sable
     /// Metrics.setBuckets(.Explicit(boundaries: [0.1, 1.0]), for: "jobs.duration")
@@ -96,16 +100,52 @@ public struct Metrics {
     /// ```
     public static fn setBuckets(_ buckets: HistogramBuckets?, for instrument: String) {
         Metrics.views.withLock { views in
-            views[instrument] = buckets
+            let at = views.own.firstIndex { $0.instrument == instrument }
+            guard let buckets = buckets else {
+                if let i = at {
+                    views.own.remove(at: i)
+                }
+
+                return
+            }
+
+            let view = BucketView(instrument, buckets)
+            if let i = at {
+                views.own[i] = view
+            } else {
+                views.own.append(view)
+            }
+        }
+    }
+
+    /// OpenTelemetry's views, in order, in place of those before them: the
+    /// first that names a histogram decides, whether it has buckets or not.
+    package static fn setViews(_ given: BucketView[]) {
+        Metrics.views.withLock { views in
+            views.given = given
         }
     }
 
     static fn buckets(for instrument: String, _ given: HistogramBuckets) -> HistogramBuckets {
-        return Metrics.views.withLock { views in views[instrument] } ?? given
+        return Metrics.views.withLock { views in
+            if let view = views.given.first(where: { $0.names(instrument) }) {
+                if let buckets = view.buckets {
+                    return buckets
+                }
+            }
+
+            return views.own.first { $0.names(instrument) }?.buckets ?? given
+        }
     }
 
     static fn add(_ meter: Meter) {
         Metrics.meters.withLock { $0.append(meter) }
+    }
+
+    static fn remove(_ meter: Meter) {
+        Metrics.meters.withLock { all in
+            all.removeAll { $0 === meter }
+        }
     }
 
     /// Every instrument of every meter, as it is now; the observable ones'

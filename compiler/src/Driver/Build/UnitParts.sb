@@ -79,11 +79,12 @@ final class UnitPartsContext {
     fn kept(_ key: String) -> Bool => File.exists(objectPath(key)) && File.exists(markerPath(key))
 
     /// What says a unit, by its name, was compiled before in this cache. A
-    /// unit compiled for the first time is compiled whole, as one object,
-    /// which costs less than its parts (each writes its own copies of the
-    /// metadata and witness tables it uses) when nothing of them can be
-    /// kept yet; it is split from its next compile on, once a change to it
-    /// can leave most of its parts as they were.
+    /// unit compiled for the first time is compiled whole, as one object, or
+    /// where it is large as a few groups of files (UnitParts.firstGroups),
+    /// which costs less than a part for each file (each writes its own
+    /// copies of the metadata and witness tables it uses) when nothing of
+    /// them can be kept yet; it is split so from its next compile on, once a
+    /// change to it can leave most of its parts as they were.
     fn seenPath(_ unit: String) -> String => Path.join(directory, CacheKey.checksum(unit) + ".unit")
 
     /// Whether the unit was compiled before ('seenPath').
@@ -109,6 +110,9 @@ final class PartsCompiler {
     let isFirst: Bool
     var objects: UnitObjects? = none
 
+    /// Whether it was given any parts to compile ('begin').
+    var began: Bool = false
+
     /// Every part's key and object, in order, those kept among them.
     var keys: String[] = []
     var paths: String[] = []
@@ -125,7 +129,16 @@ final class PartsCompiler {
 
     /// So many parts are about to be written.
     fn begin(_ written: Int) {
+        began = true
         objects = pool.unit(packageName, name, objects: written)
+    }
+
+    /// Every part of the unit, in order, written before (KeptParts.emit).
+    fn takeAll(_ parts: (part: UnitPart, ir: EmittedIr?)[], describers: String?) {
+        begin(parts.count(where: { $0.ir != none }))
+        for (part, emitted) in parts {
+            take(part, emitted, describers: describers)
+        }
     }
 
     /// The next part, in order: compiled to its object where it was written,
@@ -221,8 +234,11 @@ struct UnitParts {
                 text.append("entry file \(found.sourceFile ?? "")\n")
             }
 
-            if groups.isEmpty && !file.isEmpty, let hash = context.fileHashes[file] {
-                text.append("file \(hash)\n")
+            // Of a group with debug information, that of each of its files.
+            for own in groups.isEmpty ? [file] : described ? UnitParts.files(of: members) : [] {
+                if !own.isEmpty, let hash = context.fileHashes[own] {
+                    text.append("file \(hash)\n")
+                }
             }
 
             for function in members {
@@ -321,6 +337,9 @@ struct UnitParts {
         return text.build()
     }
 
+    /// The files the functions are in the parts of ('byFile'), in order.
+    static fn files(of members: SilFunction[]) -> String[] => Set(members.map { KeptParts.partOf($0) }).sorted()
+
     /// The source files the debug information of the functions names: each
     /// one's own, and those of the functions inlined into it.
     static fn files(_ functions: SilFunction[]) -> Set<String> {
@@ -358,10 +377,22 @@ struct UnitParts {
     /// large share of what the build holds (#3921).
     static var libraryMost: Int => 16
 
-    /// The instructions of a group of the parts of a test harness built for
-    /// the first time: few enough that what LLVM holds of those compiled at
-    /// once is not what a large package's build needs its memory for (#5896).
-    static var harnessSize: Int => Environment.variable("SABLE_HARNESS_PART_SIZE")?.toInt() ?? 40_000
+    /// The instructions of a group of the parts of a unit that is not
+    /// optimized, compiled for the first time: a test harness's, few enough
+    /// that what LLVM holds of those compiled at once is not what a large
+    /// package's build needs its memory for (#5896), or the program's
+    /// (firstGroups). A test sets it with SABLE_FIRST_PART_SIZE.
+    static var firstSize: Int => Environment.variable("SABLE_FIRST_PART_SIZE")?.toInt() ?? 40_000
+
+    /// The groups a unit of a dev build's program is written in the first
+    /// time it is compiled (#4329), so that LLVM compiles them side by side:
+    /// at most 8, each a run of its files; none for one too small to split,
+    /// which is written whole.
+    static fn firstGroups(_ silModule: SilModule) -> UnitGroup[]? {
+        LlvmEmitter.prepareParts(silModule)
+        let groups = UnitParts.groups(silModule, size: UnitParts.firstSize, most: UnitParts.optimizedMost)
+        return groups.isEmpty ? none : groups
+    }
 
     /// The unit's functions by the part they are in ('plan'), and the parts'
     /// files, the shared part's ("") first. With 'reached', those parts
@@ -741,19 +772,6 @@ struct UnitParts {
         }
 
         return true
-    }
-
-    /// Each part written ('emit') compiled to its object, on 'pool'
-    /// (PartsCompiler): every part's key and object, in order, those kept
-    /// among them.
-    static fn compile(_ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext, describers: String?, _ native: NativeOptions, _ packageName: String, _ name: String, _ pool: CodegenPool, fuzzing: FuzzEngine? = none) -> (keys: String[], paths: String[]) {
-        let compiler = PartsCompiler(context, native, packageName, name, pool, fuzzing: fuzzing)
-        compiler.begin(parts.count(where: { $0.ir != none }))
-        for (part, emitted) in parts {
-            compiler.take(part, emitted, describers: describers)
-        }
-
-        return (keys: compiler.keys, paths: compiler.paths)
     }
 
     /// Under SABLE_CHECK_PARTS, the IR's hash of a part just written: kept

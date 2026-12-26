@@ -1,5 +1,6 @@
 module Sable.Validation
 
+import Sable.Net.Http
 import Sable.Serialize
 import Sable.Serialize.Json
 
@@ -13,8 +14,9 @@ import Sable.Serialize.Json
 /// assert(try! Json.encode(problem) == "{\"type\":\"https://www.rfc-editor.org/rfc/rfc9110#section-15.5.1\",\"title\":\"One or more validation errors occurred.\",\"status\":400,\"instance\":\"/signup\",\"errors\":{\"age\":[\"Too young.\"]}}")
 /// ```
 ///
-/// A member that says nothing is not written; members of other names are
-/// ignored as it is read, as the RFC asks.
+/// A member that says nothing is not written. As it is read, a member whose
+/// value is not of its type is passed over, as the RFC asks, and one of
+/// another name is an extension.
 public struct ProblemDetails: Serializable {
     /// A URI of the kind of problem; `about:blank`, which is not written,
     /// for one its status says all of.
@@ -35,16 +37,40 @@ public struct ProblemDetails: Serializable {
     /// Each field's messages, by its path.
     public var errors: [String: String[]]
 
+    /// The members the problem's own type adds, written after the others: a
+    /// balance, a trace's id. One of an RFC 9457 member's name, or of
+    /// `errors` beside `errors`, is an error as it is written. An `errors`
+    /// that is read and is not messages by path, as in the RFC's own example,
+    /// is here.
+    ///
+    /// ```sable
+    /// var problem = ProblemDetails(type: "https://example.com/probs/out-of-credit", title: "You do not have enough credit.")
+    /// problem.extensions["balance"] = .integer(30)
+    /// let text = try! Json.encode(problem)
+    /// assert(text == "{\"type\":\"https://example.com/probs/out-of-credit\",\"title\":\"You do not have enough credit.\",\"balance\":30}")
+    /// assert(try! Json.decode(ProblemDetails.self, from: text).extensions["balance"]!.int == 30)
+    /// ```
+    public var extensions: [String: JsonValue]
+
     /// The media type it is sent as.
     public static var mediaType: String => "application/problem+json"
 
-    public init(type: String = "about:blank", title: String? = none, status: Int? = none, detail: String? = none, instance: String? = none, errors: [String: String[]] = [:]) {
+    public init(type: String = "about:blank", title: String? = none, status: Int? = none, detail: String? = none, instance: String? = none, errors: [String: String[]] = [:], extensions: [String: JsonValue] = [:]) {
         self.type = type
         self.title = title
         self.status = status
         self.detail = detail
         self.instance = instance
         self.errors = errors
+        self.extensions = extensions
+    }
+
+    /// The members RFC 9457 defines, whose names no extension has.
+    static fn isStandard(_ key: String) -> Bool {
+        return match key {
+            case "type", "title", "status", "detail", "instance" => true
+            default                                              => false
+        }
     }
 
     public fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
@@ -79,32 +105,73 @@ public struct ProblemDetails: Serializable {
             try errors.encode(to: encoder)
         }
 
+        for (key, value) in extensions {
+            if ProblemDetails.isStandard(key) || key == "errors" && !errors.isEmpty {
+                throw .InvalidValue(path: "$", reason: "'\(key)' is a problem's own member, so no extension has its name")
+            }
+
+            try encoder.encodeField(key)
+            try value.encode(to: encoder)
+        }
+
         try encoder.endStruct()
     }
 
     public static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> ProblemDetails {
         var problem = ProblemDetails()
         for member in try decoder.decodeMap() {
-            let value = member.value
-            if member.key == "type" {
-                problem.type = try Optional<String>.decode(from: value) ?? "about:blank"
-            } else if member.key == "title" {
-                problem.title = try Optional.decode(from: value)
-            } else if member.key == "status" {
-                problem.status = try Optional.decode(from: value)
-            } else if member.key == "detail" {
-                problem.detail = try Optional.decode(from: value)
-            } else if member.key == "instance" {
-                problem.instance = try Optional.decode(from: value)
-            } else if member.key == "errors" {
-                problem.errors = try .decode(from: value)
+            let value = try JsonValue.decode(from: member.value)
+            match member.key {
+                case "type"     => problem.type = value.string ?? problem.type
+                case "title"    => problem.title = value.string ?? problem.title
+                case "status"   => problem.status = value.int ?? problem.status
+                case "detail"   => problem.detail = value.string ?? problem.detail
+                case "instance" => problem.instance = value.string ?? problem.instance
+                case "errors" => {
+                    if let errors = ProblemDetails.messages(value) {
+                        problem.errors = errors
+                    } else if !value.isNull {
+                        problem.extensions["errors"] = value
+                    }
+                }
+                default => problem.extensions[member.key] = value
             }
         }
 
         return problem
     }
 
-    /// An object of the members, none of them required: what it writes.
+    /// The status's phrase; none for one that has none.
+    static fn phrase(_ status: Int) -> String? {
+        let phrase = HttpStatus(code: status).reasonPhrase
+        return phrase.isEmpty ? none : phrase
+    }
+
+    /// Messages by path, if that is what the value is.
+    static fn messages(_ value: JsonValue) -> [String: String[]]? {
+        guard let members = value.members else {
+            return none
+        }
+
+        var all: [String: String[]] = [:]
+        for member in members {
+            guard let items = member.value.items else {
+                return none
+            }
+
+            let texts = items.compactMap { $0.string }
+            if texts.count < items.count {
+                return none
+            }
+
+            all[member.key] = texts
+        }
+
+        return all
+    }
+
+    /// An object of the members, none of them required, and of any others:
+    /// what it writes.
     ///
     /// ```sable
     /// let schema = JsonSchema.of(ProblemDetails.self)
@@ -129,18 +196,43 @@ public struct ProblemDetails: Serializable {
         describer.describeString(format: none)
         describer.endSequence()
         describer.endMap()
+        describer.flattenNext()
+        describer.beginMap()
+        describer.describeAny()
+        describer.endMap()
         describer.endStruct()
     }
 }
 
 extension ValidationResult {
-    /// The failures as a response's problem: a 400, unless another status is given.
-    public fn problemDetails(status: Int = 400, title: String = "One or more validation errors occurred.", instance: String? = none) -> ProblemDetails {
+    /// The failures as a response's problem, a 400 unless another status is
+    /// given, their messages by the paths whoever sent the value knows
+    /// (`ValidationFailure.serializedPath`).
+    ///
+    /// Of a 400 the type is a bad request's and the title says that the
+    /// value is not valid. Of another status, with no type given, the type is
+    /// `about:blank`, which says no more than the status, and the title is
+    /// the status's phrase, as RFC 9457 asks.
+    ///
+    /// ```sable
+    /// let result = ValidationResult([ValidationFailure(path: "age", message: "Too young.")])
+    /// assert(result.problemDetails(status: 422).title == "Unprocessable Content")
+    /// let own = result.problemDetails(status: 422, type: "/problems/sign-up", detail: "Nobody was signed up.")
+    /// assert(own.title == "One or more validation errors occurred." && own.detail == "Nobody was signed up.")
+    /// ```
+    public fn problemDetails(status: Int = 400, type: String? = none, title: String? = none, detail: String? = none, instance: String? = none) -> ProblemDetails {
+        let kind = type ?? (status == 400 ? "https://www.rfc-editor.org/rfc/rfc9110#section-15.5.1" : "about:blank")
+        var errors: [String: String[]] = [:]
+        for failure in failures {
+            errors[failure.serializedPath, default: []].append(failure.message)
+        }
+
         return ProblemDetails(
-            type: status == 400 ? "https://www.rfc-editor.org/rfc/rfc9110#section-15.5.1" : "about:blank",
-            title: title,
+            type: kind,
+            title: title ?? (kind == "about:blank" ? ProblemDetails.phrase(status) : "One or more validation errors occurred."),
             status: status,
+            detail: detail,
             instance: instance,
-            errors: byPath)
+            errors: errors)
     }
 }

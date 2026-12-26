@@ -1,0 +1,135 @@
+module Sable.Validation
+
+/// The rules of a `T`, ready to be run and never changed again, which
+/// `Rules.compiled` makes. Making rules costs more than running them (a
+/// pattern is compiled, a closure kept, for each), so what checks many
+/// values keeps these: in a global, or wherever its tasks share them.
+///
+/// ```sable
+/// struct Order { var total: Int, var lines: String[] }
+/// struct OrderValidator: Validator<Order> {
+///     fn rules(_ r: inout Rules<Order>) {
+///         r.field(\.total).greaterThan(0)
+///         r.each(\.lines).notEmpty().matches("^[a-z]+$")
+///     }
+/// }
+///
+/// let orderRules = Rules(OrderValidator()).compiled()
+/// let result = try! await orderRules.validate(Order(total: 3, lines: ["a", ""]))
+/// assert(result.failures[0].path == "lines[1]")
+/// assert(try! orderRules.check(Order(total: 3, lines: ["a"])).isValid)
+/// ```
+public struct CompiledRules<T>: Sendable {
+    let all: CompiledRule<T>[]
+    let cascade: CascadeMode
+
+    /// Whether some rule may wait.
+    public let mayWait: Bool
+
+    /// Whether some rule is of the value itself.
+    let isOfWhole: Bool
+
+    init(_ all: CompiledRule<T>[], _ cascade: CascadeMode) {
+        self.all = all
+        self.cascade = cascade
+        mayWait = all.contains { $0.mayWait }
+        isOfWhole = all.contains { $0.isOfWhole }
+    }
+
+    /// What the rules say of the value. What a rule or a condition throws,
+    /// a database that is not there, is thrown as it is: nothing is known of
+    /// the value then.
+    ///
+    /// ```sable
+    /// struct Offline: Error { }
+    /// async fn isTaken(_ name: String) throws -> Bool { throw Offline() }
+    ///
+    /// var rules = Rules<String>()
+    /// rules.model().must { name in !(try await isTaken(name)) }
+    /// do {
+    ///     _ = try await rules.compiled().validate("ada")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error is Offline)
+    /// }
+    /// ```
+    public async fn validate(_ value: T, _ options: ValidationOptions = ValidationOptions()) throws -> ValidationResult {
+        let run = ValidationRun(options)
+        try await runWaiting(value, at: ValuePlace(), in: run)
+        return run.result
+    }
+
+    /// What the rules say of the value, with nothing waited for: an error
+    /// where a rule that applies waits.
+    public fn check(_ value: T, _ options: ValidationOptions = ValidationOptions()) throws(AsyncRuleError) -> ValidationResult {
+        let run = ValidationRun(options)
+        self.run(value, at: ValuePlace(), in: run)
+        if let path = run.waits {
+            throw AsyncRuleError(path: path)
+        }
+
+        return run.result
+    }
+
+    /// The value, if it is valid; else a `ValidationError` is thrown, or
+    /// what a rule threw.
+    public async fn validated(_ value: T, _ options: ValidationOptions = ValidationOptions()) throws -> T {
+        let result = try await validate(value, options)
+        if !result.isValid {
+            throw ValidationError(result)
+        }
+
+        return value
+    }
+
+    fn isSelected(at base: ValuePlace, in run: ValidationRun) -> Bool {
+        return all.contains { $0.isSelected(at: base, in: run) }
+    }
+
+    /// Whether a rule is of a sensitive field, here or nested.
+    fn holdsSecret(_ seen: inout Type[]) -> Bool {
+        for rule in all {
+            if rule.holdsSecret(&seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Before the rule is run: if it is of the value itself, whether that
+    /// has a sensitive field. A group's rules are asked with all beside it.
+    fn prepare(_ rule: CompiledRule<T>, _ run: ValidationRun) {
+        if rule.isOfWhole && !run.holdsSecret {
+            var seen: Type[] = []
+            run.holdsSecret = holdsSecret(&seen)
+        }
+    }
+
+    fn run(_ value: T, at base: ValuePlace, in run: ValidationRun) {
+        let before = run.failures.count
+        for rule in all {
+            prepare(rule, run)
+            rule.run(value, at: base, in: run)
+            if run.waits != none || cascade == .Stop && run.failures.count > before {
+                return
+            }
+        }
+    }
+
+    async fn runWaiting(_ value: T, at base: ValuePlace, in run: ValidationRun) throws {
+        let before = run.failures.count
+        for rule in all {
+            prepare(rule, run)
+            if rule.mayWait {
+                try await rule.runWaiting(value, at: base, in: run)
+            } else {
+                rule.run(value, at: base, in: run)
+            }
+
+            if cascade == .Stop && run.failures.count > before {
+                return
+            }
+        }
+    }
+}

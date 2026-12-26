@@ -43,7 +43,7 @@ public final class SerialPort: AsyncDuplex {
         let opened = withBytes(name) { at, count in
             return ends.withMutablePointer { into in
                 unsafe {
-                    return serialOpen(at.address, count, options.baudRate, options.dataBits, options.parityNumber, options.stopNumber, options.flowNumber, into.address)
+                    return serialOpen(at.address, count, options.baudRate, options.dataBits, options.parityNumber, options.stopNumber, options.openNumber, into.address)
                 }
             }
         }
@@ -129,22 +129,6 @@ public final class SerialPort: AsyncDuplex {
         }
     }
 
-    /// Exactly 'count' bytes, waiting for them all: UnexpectedEof if the
-    /// port is gone first.
-    public fn readExactly(_ count: Int) async throws(IoError) -> U8[] {
-        var all: U8[] = []
-        while all.count < count {
-            let bytes = try await read(upTo: count - all.count)
-            if bytes.isEmpty {
-                throw .UnexpectedEof
-            }
-
-            all.append(contentsOf: bytes)
-        }
-
-        return all
-    }
-
     /// Every one of the bytes written, waiting while the port is busy; they
     /// may still be on their way (`drain`).
     public fn write(_ bytes: U8[:]) async throws(IoError) {
@@ -159,8 +143,17 @@ public final class SerialPort: AsyncDuplex {
         }
     }
 
-    /// Waits until what was written has gone out of the port, looking again
-    /// in a while.
+    /// Waits until what was written has gone out of the port, its last bit
+    /// too: a line may be changed, a break sent or the rate set after it.
+    /// First until the driver's buffer is empty, looking again in a while;
+    /// then until the system says the transmitter is (`tcdrain`, on a
+    /// thread that may wait).
+    ///
+    /// What the driver does not know is not waited for: a USB adapter that
+    /// does not say when it has sent what it was given, and on Windows,
+    /// which has no call that tells, the few bytes (16 of a common UART)
+    /// the hardware itself may hold. After a drain, wait there as long as
+    /// those take before changing the line.
     public fn drain() async throws(IoError) {
         var times = 0
         while try bytesToWrite() > 0 {
@@ -172,9 +165,22 @@ public final class SerialPort: AsyncDuplex {
 
             times += 1
         }
+
+        // The system's reason is the thread's that asked.
+        let port = reader
+        let path = name
+        try await Task.blocking { () throws(IoError) in
+            if serialDrain(port) < 0 {
+                throw .lastSystemError(path)
+            }
+        }
     }
 
-    /// Set as the options say, from now on.
+    /// Set as the options say, from now on: its rate, frames and flow
+    /// control. DTR stays as it is, and RTS too unless flow control is
+    /// RTS/CTS, which drives it; without RTS/CTS any more it is as
+    /// `setRequestToSend` or the opening last had it, where the driver
+    /// leaves it so (Linux's and macOS's have it as they do).
     public fn configure(_ options: SerialOptions) throws(IoError) {
         try check(serialConfigure(reader, options.baudRate, options.dataBits, options.parityNumber, options.stopNumber, options.flowNumber))
     }
@@ -302,7 +308,7 @@ fn waitForPort(_ handle: Int, writable: Bool) async throws(IoError) {
 }
 
 @builtin("ipc_serial_open")
-unsafe fn serialOpen(_ name: Int, _ length: Int, _ baud: Int, _ dataBits: Int, _ parity: Int, _ stopBits: Int, _ flow: Int, _ ends: Int) -> Bool
+unsafe fn serialOpen(_ name: Int, _ length: Int, _ baud: Int, _ dataBits: Int, _ parity: Int, _ stopBits: Int, _ control: Int, _ ends: Int) -> Bool
 
 @builtin("ipc_serial_configure")
 fn serialConfigure(_ port: Int, _ baud: Int, _ dataBits: Int, _ parity: Int, _ stopBits: Int, _ flow: Int) -> Int
@@ -324,3 +330,7 @@ fn serialQueued(_ port: Int, _ output: Bool) -> Int
 
 @builtin("ipc_serial_names")
 unsafe fn serialNames(_ into: Int, _ room: Int) -> Int
+
+// Waits on this thread until the last bit has gone.
+@extern("c", "sable_ipc_serial_drain")
+fn serialDrain(_ port: Int) -> Int

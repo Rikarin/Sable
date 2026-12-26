@@ -346,10 +346,10 @@ public final class Binder {
     /// error where the union is an 'any Error' (checkErased, #2744).
     var unsentErrors: UnsentError[] = []
 
-    /// True when the innermost 'do' body throws something that did not come
+    /// Of what the innermost 'do' body throws, the errors that did not come
     /// from a closure parameter, which a 'rethrows' function may not let out
-    /// should its catches not take it.
-    var threwOwnError: Bool = false
+    /// should its catches not take them; none where all did.
+    var ownThrown: TypeSymbol? = none
 
     /// What the closure body just bound can let out, which is what its
     /// function type claims.
@@ -658,15 +658,7 @@ public final class Binder {
 
         // A subclass's object is the superclass's too, which only its own
         // initializer, called as 'super.init(…)', builds.
-        var superclass: NamedTypeSymbol? = none
-        if building.typeKind == .Class {
-            for base in building.baseTypes {
-                if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
-                    superclass = named
-                    break
-                }
-            }
-        }
+        let superclass = building.typeKind == .Class ? building.superclass : none
 
         var implicitInit = false
         if let parent = superclass {
@@ -733,6 +725,55 @@ public final class Binder {
         }
     }
 
+    /// The type of the value a '=>' body gives where nothing takes it; none
+    /// for one that is only done: an assignment, a call that gives nothing or
+    /// whose function is '@discardable', or a choice of those.
+    fn droppedValue(_ value: BoundExpression) -> TypeSymbol? {
+        if let attempt = value as? BoundTry {
+            return droppedValue(attempt.expression)
+        }
+
+        if let choice = value as? BoundConditional {
+            return droppedValue(choice.whenTrue) ?? droppedValue(choice.whenFalse)
+        }
+
+        if let call = value as? BoundCall, UnusedResultLint.isDiscardable(call.function) {
+            return none
+        }
+
+        var type = value.type
+        while let optional = type as? OptionalTypeSymbol {
+            type = optional.underlyingType
+        }
+
+        if value is BoundAssignment || value.hasError || TypeSubstitution.containsError(value.type) || type.equals(core.void) || type.equals(core.never) || (type as? TupleTypeSymbol)?.elementTypes.isEmpty == true {
+            return none
+        }
+
+        return value.type
+    }
+
+    /// Reports the value of a '=>' body whose function returns nothing, as
+    /// one given to its 'return' is (#2501).
+    fn reportDropped(_ function: FunctionSymbol, _ dropped: TypeSymbol, _ expression: ExpressionSyntax) {
+        guard let declared = function.declarations.first, let written = FunctionDeclarationSyntax.cast(declared) else {
+            return
+        }
+
+        let type = dropped.toDisplayString()
+        if written.returnClause != none {
+            error(.ERR_ReturnValueNotAllowed, expression.node.span, "this function returns nothing, so its '=>' body cannot give a value, and this is a '\(type)'")
+            return
+        }
+
+        var diagnostic = SableDiagnostic.error(
+            .ERR_ReturnValueNotAllowed, expression.node.span, "a function with no '->' returns nothing, and this '\(type)' would be lost; write '-> \(type)' to return it, or a body in braces to drop it"
+        )
+        let after = written.throwsSpec?.node.span.end ?? written.asyncKeyword?.span.end ?? written.parameters.node.span.end
+        diagnostic.fixes = [DiagnosticFix("Return the '\(type)'", [TextChange(TextSpan(start: after, length: 0), " -> \(type)")])]
+        diagnosticBag.add(diagnostic)
+    }
+
     /// Binds an expression-bodied function, as if it returned its value.
     public fn bindExpressionBody(_ function: FunctionSymbol, _ expression: ExpressionSyntax) -> BoundBlock {
         steps = 0
@@ -761,6 +802,8 @@ public final class Binder {
         if !returnType.equals(core.void) {
             checkOpaqueReturn(value, expression.node)
             value = convertResult(value, expression.node)
+        } else if let dropped = droppedValue(value) {
+            reportDropped(function, dropped, expression)
         }
 
         popScope()
@@ -2101,11 +2144,7 @@ public final class Binder {
         // An argument's array literal, its elements for the parameter to say:
         // each is converted, and a literal is what it is alone.
         if let writtenArray = expression as? BoundArray, let written = writtenArray.asWritten, !written.isEmpty, let boxed = Binder.boxedElement(target), fitsBoxed(writtenArray, target) {
-            var held = target
-            if let optional = target as? OptionalTypeSymbol {
-                held = optional.underlyingType
-            }
-
+            let held = Binder.arrayWanted(target) as TypeSymbol? ?? target
             var elements: BoundExpression[] = []
             for element in written {
                 elements.append(convertElement(element, boxed))
@@ -2113,6 +2152,14 @@ public final class Binder {
 
             let made = BoundArray(writtenArray.syntax, held, elements)
             bound[writtenArray.syntax] = made
+            expression = made
+        }
+
+        // A dictionary literal's keys and values likewise: '["a": "b"]' for a
+        // '[String: Int | String]', or for a Json.
+        if let written = expression as? BoundDictionary, conversions.classify(written.type, target, true) == none, let wanted = dictionaryWanted(target), fitsBoxed(written, target) {
+            let made = BoundDictionary(written.syntax, wanted, written.entries.map({ BoundDictionaryEntry(self.convertElement($0.key, wanted.typeArguments[0]), self.convertElement($0.value, wanted.typeArguments[1])) }))
+            bound[written.syntax] = made
             expression = made
         }
 
@@ -2228,10 +2275,16 @@ public final class Binder {
             return convert(read(expression, of: known.type), target, syntax)
         }
 
+        // A 'rest' narrowed to an 'Int | String', where the wider union it
+        // is declared is wanted: 'rest' as it is, not joined again.
+        if conversion == .UnionInjection, StructuralUnionTypeSymbol.of(expression.type) != none, let known = knownConversion(expression, target), known.kind == .Identity {
+            return convert(read(expression, of: known.type), target, syntax)
+        }
+
         guard let kind = conversion else {
             if !expression.hasError && !target.isError {
                 let hint = Binder.writtenClosureHint(expression.type, target) ?? (Binder.expand(target) is FunctionTypeSymbol ? "" : Binder.namedFunctionHint([expression]))
-                error(.ERR_TypeMismatch, syntax.span, (Binder.describeOpenLiteral(expression).map { "expected '\(target.toDisplayString())' but found \($0)" } ?? Binder.describeMismatch(target, expression.type)) + hint)
+                error(.ERR_TypeMismatch, syntax.span, (Binder.describeOpenLiteral(expression).map { "expected '\(target.toDisplayString())' but found \($0)" } ?? Binder.describeMismatch(target, expression.type)) + hint + severalBases(expression.type, target))
             }
 
             return BoundError(syntax, [expression])
@@ -2245,13 +2298,6 @@ public final class Binder {
             }
 
             checkLiteralFits(literal, fits)
-        }
-
-        // docs/02 §2.5: a variable-mode value is exactly its variant's size,
-        // so nothing can box it behind a fixed-size existential.
-        if kind == .Existential && target is ExistentialTypeSymbol, let variable = expression.type as? NamedTypeSymbol, variable.isVariableSize {
-            error(.ERR_VariableSizeNotAllowed, syntax.span, "'\(variable.toDisplayString())' is variable-size, so it cannot be held as '\(target.toDisplayString())'")
-            return BoundError(syntax, [expression])
         }
 
         if kind == .Identity {
@@ -2301,6 +2347,14 @@ public final class Binder {
             }
         }
 
+        // A Dog joins an 'Animal | Int' as the Animal it is.
+        if kind == .UnionInjection, let joined = StructuralUnionTypeSymbol.of(Binder.unwrapped(target)) {
+            let own = conversions.equivalence.canonical(Binder.unwrapped(expression.type))
+            if StructuralUnionTypeSymbol.of(own) == none, !joined.cases.contains(where: { $0.equals(own) }), let base = conversions.bases(of: own, among: joined).first {
+                expression = convert(expression, expression.type is OptionalTypeSymbol ? OptionalTypeSymbol(base) : base, syntax)
+            }
+        }
+
         // 'c ? a : b' refers to whichever place it picks: each arm becomes a
         // reference.
         if kind == .Reference, let choice = expression as? BoundConditional {
@@ -2325,6 +2379,21 @@ public final class Binder {
         }
 
         return converted
+    }
+
+    /// For a message that a value is of no one type of a union: the several
+    /// of them it derives from, or nothing.
+    fn severalBases(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
+        guard let joined = StructuralUnionTypeSymbol.of(Binder.unwrapped(target)) else {
+            return ""
+        }
+
+        let bases = conversions.bases(of: Binder.unwrapped(source), among: joined)
+        if bases.count < 2 {
+            return ""
+        }
+
+        return ": it is \(bases.map({ "'\(joined.shown($0))'".withArticle() }).joined(separator: " and ")), so say which with 'as'"
     }
 
     /// An array literal's element as written: the literal a conversion

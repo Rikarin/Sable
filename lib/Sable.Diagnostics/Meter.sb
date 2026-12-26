@@ -4,8 +4,8 @@ import Sable.Concurrency
 
 /// What makes instruments, named for the library or the part of the program
 /// they measure: OpenTelemetry's Meter, .NET's `Meter`. Made once, kept —
-/// the program's meters are what a reader collects — and used from any
-/// task. Its instruments' names follow OpenTelemetry's semantic conventions
+/// the program's meters are what a reader collects, until they are closed —
+/// and used from any task. Its instruments' names follow OpenTelemetry's semantic conventions
 /// where one fits; units are UCUM's ("s", "By", "{request}").
 ///
 /// ```sable
@@ -19,7 +19,9 @@ import Sable.Concurrency
 public final class Meter {
     public let name: String
     public let version: String
-    let instruments: Mutex<Instrument[]>
+
+    // None once it is closed.
+    let instruments: Mutex<Instrument[]?>
 
     public init(_ name: String, version: String = "") {
         self.name = name
@@ -29,8 +31,61 @@ public final class Meter {
     }
 
     fn made(_ instrument: Instrument) -> Instrument {
-        instruments.withLock { $0.append(instrument) }
+        let isKept = instruments.withLock { all in
+            if all == none {
+                return false
+            }
+
+            all!.append(instrument)
+            return true
+        }
+
+        if !isKept {
+            instrument.cancel()
+        }
+
         return instrument
+    }
+
+    fn remove(_ instrument: Instrument) {
+        instruments.withLock { all in
+            if all != none {
+                all!.removeAll { $0 === instrument }
+            }
+        }
+    }
+
+    /// Collected no more, nor any of its instruments, those made after too:
+    /// what is recorded with them goes nowhere, and the callbacks of the
+    /// observable ones are let go of. For what a program takes down again, as
+    /// a plugin or a tenant: the program holds every other meter until it
+    /// ends. .NET's `Meter.Dispose`. Closing it again does nothing.
+    ///
+    /// ```sable
+    /// let reader = MetricReader()
+    /// let meter = Meter("a tenant")
+    /// let orders = meter.counter("orders")
+    /// orders.add(1)
+    /// meter.close()
+    /// orders.add(1)
+    /// assert(!reader.collect().contains { $0.meter == "a tenant" })
+    /// reader.shutdown()
+    /// ```
+    public fn close() {
+        let all = instruments.withLock { held in
+            let before = held
+            held = none
+            return before
+        }
+
+        guard let mine = all else {
+            return
+        }
+
+        Metrics.remove(self)
+        for instrument in mine {
+            instrument.cancel()
+        }
     }
 
     /// A counter of integers.
@@ -94,18 +149,18 @@ public final class Meter {
     }
 
     fn observable<Value: MetricNumber>(_ name: String, _ unit: String, _ description: String, _ kind: InstrumentKind, _ observe: @escaping @Sendable () -> Measurement<Value>[]) -> ObservableInstrument<Value> {
-        return ObservableInstrument(made(Instrument(meter: self, name: name, unit: unit, description: description, kind: kind, isInteger: Value.isInteger, observe: {
+        return ObservableInstrument(made(Instrument(meter: self, name: name, unit: unit, description: description, kind: kind, isInteger: Value.isInteger, observe: Observation {
             var values: (F64, KeyValue[])[] = []
             for measurement in observe() {
                 values.append((measurement.value.metricNumber, measurement.attributes))
             }
 
             return values
-        })))
+        })), self)
     }
 
     fn collect(_ time: Int) -> MetricData[] {
-        let all = instruments.withLock { $0 }
+        let all = instruments.withLock { $0 } ?? []
         return all.map { $0.collect(time) }
     }
 }

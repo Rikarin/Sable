@@ -392,12 +392,7 @@ public struct ConformanceChecker {
                 }
             }
 
-            at = none
-            for base in here.baseTypes {
-                if let baseClass = base as? NamedTypeSymbol, baseClass.typeKind == .Class {
-                    at = baseClass.originalDefinition
-                }
-            }
+            at = here.superclassDefinition
         }
 
         return none
@@ -494,45 +489,43 @@ public struct ConformanceChecker {
 
     /// What a base class allows, per spec/SYNTAX.md §2.
     static fn checkInheritance(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
-        for baseType in type.baseTypes {
-            guard let baseClass = baseType as? NamedTypeSymbol, baseClass.typeKind == .Class else {
-                continue
-            }
+        guard let baseClass = type.superclass else {
+            return
+        }
 
-            // What a 'Cell<Int>' is declared as, its definition says.
-            let declared = baseClass.originalDefinition
-            if declared.isFinal {
-                ConformanceChecker.report(
-                    diagnostics,
-                    .ERR_NotOpen,
-                    type,
-                    "'\(baseClass.name)' is final, so '\(type.name)' cannot inherit from it"
-                )
-                continue
-            }
+        // What a 'Cell<Int>' is declared as, its definition says.
+        let declared = baseClass.originalDefinition
+        if declared.isFinal {
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotOpen,
+                type,
+                "'\(baseClass.name)' is final, so '\(type.name)' cannot inherit from it"
+            )
+            return
+        }
 
-            // An '@immutable' class is Sendable, and so is every object of
-            // it, of a subclass too: a subclass is held to the same rules.
-            if Sendability.has(baseClass, "immutable") && !Sendability.has(type, "immutable") {
-                ConformanceChecker.report(
-                    diagnostics,
-                    .ERR_NotDeeplyImmutable,
-                    type,
-                    "'\(baseClass.name)' is '@immutable', so '\(type.name)', which inherits from it, must be '@immutable' too"
-                )
-            }
+        // An '@immutable' class is Sendable, and so is every object of
+        // it, of a subclass too: a subclass is held to the same rules.
+        if Sendability.has(baseClass, "immutable") && !Sendability.has(type, "immutable") {
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotDeeplyImmutable,
+                type,
+                "'\(baseClass.name)' is '@immutable', so '\(type.name)', which inherits from it, must be '@immutable' too"
+            )
+        }
 
-            // 'open' is required to subclass across modules; inside one, a
-            // class is open to its own module.
-            if !declared.isOpen && !ModuleSymbol.areOne(declared.containingModule, type.containingModule) {
-                ConformanceChecker.report(
-                    diagnostics,
-                    .ERR_NotOpen,
-                    type,
-                    "'\(baseClass.name)' is not 'open', so it cannot be subclassed "
-                    + "outside the module that declares it"
-                )
-            }
+        // 'open' is required to subclass across modules; inside one, a
+        // class is open to its own module.
+        if !declared.isOpen && !ModuleSymbol.areOne(declared.containingModule, type.containingModule) {
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotOpen,
+                type,
+                "'\(baseClass.name)' is not 'open', so it cannot be subclassed "
+                + "outside the module that declares it"
+            )
         }
     }
 
@@ -542,7 +535,7 @@ public struct ConformanceChecker {
     static fn checkRequiredInitializers(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         let own = type.members(named: "init").compactMap { $0 as? FunctionSymbol }
         guard type.typeKind == .Class, own.contains(where: { !$0.isSynthesized }),
-            let superclass = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol)?.typeKind == .Class }) as? NamedTypeSymbol else {
+            let superclass = type.superclass else {
             return
         }
 
@@ -662,7 +655,7 @@ public struct ConformanceChecker {
                 given.insert(replaced)
             }
 
-            at = current.baseTypes.compactMap({ $0 as? NamedTypeSymbol }).first(where: { $0.typeKind == .Class })?.originalDefinition
+            at = current.superclassDefinition
         }
     }
 
@@ -880,26 +873,16 @@ public struct ConformanceChecker {
     /// one of the two is generic over its own type parameters: a base method
     /// of its name and arity, where either has type parameters.
     static fn genericNamesake(_ type: NamedTypeSymbol, _ function: FunctionSymbol) -> FunctionSymbol? {
-        var seen = Set<Symbol>()
-        var queue = [type]
-        var next = 0
-        while next < queue.count {
-            let current = queue[next]
-            next += 1
-            for baseType in current.baseTypes {
-                guard let baseClass = baseType as? NamedTypeSymbol, baseClass.typeKind == .Class, seen.insert(baseClass.originalDefinition) else {
-                    continue
+        var at = type.superclassDefinition
+        while let baseClass = at {
+            for member in baseClass.members(named: function.name) {
+                if let found = member as? FunctionSymbol, found.parameters.count == function.parameters.count,
+                    !found.typeParameters.isEmpty || !function.typeParameters.isEmpty {
+                    return found
                 }
-
-                for member in baseClass.originalDefinition.members(named: function.name) {
-                    if let found = member as? FunctionSymbol, found.parameters.count == function.parameters.count,
-                        !found.typeParameters.isEmpty || !function.typeParameters.isEmpty {
-                        return found
-                    }
-                }
-
-                queue.append(baseClass.originalDefinition)
             }
+
+            at = baseClass.superclassDefinition
         }
 
         return none
@@ -1185,26 +1168,20 @@ public struct ConformanceChecker {
     /// The nearest base-class property of this name, if any, and the base's
     /// type arguments as this type sees them. 'dispatched' and 'unseenBy':
     /// as in 'findOverridden', but that a stored one is found seen or not.
-    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, _ outer: TypeSubstitution? = none, dispatched: Bool = true, unseenBy subclass: NamedTypeSymbol? = none) -> OverriddenProperty? {
-        for baseType in type.baseTypes {
-            guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
-                continue
-            }
+    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, dispatched: Bool = true, unseenBy subclass: NamedTypeSymbol? = none) -> OverriddenProperty? {
+        guard let baseClass = type.superclass else {
+            return none
+        }
 
-            let seen = TypeSubstitution.forType(baseClass)
-            for member in baseClass.members(named: name) {
-                if let found = member as? FieldSymbol, ConformanceChecker.mayTakeSlot(found) == dispatched,
-                    subclass.map({ found.isComputed && !found.isStatic && !ConformanceChecker.isSeen(found, by: $0) }) ?? true {
-                    return OverriddenProperty(property: found, seen: seen)
-                }
-            }
-
-            if let inherited = ConformanceChecker.findOverriddenProperty(baseClass.originalDefinition, name, seen, dispatched: dispatched, unseenBy: subclass) {
-                return inherited
+        let seen = TypeSubstitution.forType(baseClass)
+        for member in baseClass.members(named: name) {
+            if let found = member as? FieldSymbol, ConformanceChecker.mayTakeSlot(found) == dispatched,
+                subclass.map({ found.isComputed && !found.isStatic && !ConformanceChecker.isSeen(found, by: $0) }) ?? true {
+                return OverriddenProperty(property: found, seen: seen)
             }
         }
 
-        return none
+        return ConformanceChecker.findOverriddenProperty(baseClass, name, dispatched: dispatched, unseenBy: subclass)
     }
 
     /// The member a method of a class finally overrides: the one a vtable
@@ -1322,54 +1299,51 @@ public struct ConformanceChecker {
     static fn findOverridden(
         _ type: NamedTypeSymbol,
         _ function: FunctionSymbol,
-        _ outer: TypeSubstitution? = none,
         dispatched: Bool = true,
         unseenBy subclass: NamedTypeSymbol? = none,
         seenBy viewer: NamedTypeSymbol? = none,
         byNames: Bool = true
     ) -> Overridden? {
-        for baseType in type.baseTypes {
-            guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
+        guard let baseClass = type.superclass else {
+            return none
+        }
+
+        let seen = TypeSubstitution.forType(baseClass)
+        var alike: FunctionSymbol[] = []
+
+        for candidate in baseClass.members(named: function.name) {
+            guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
+                ConformanceChecker.isSeen(other, by: subclass ?? viewer ?? type) == (subclass == none) else {
                 continue
             }
 
-            let seen = TypeSubstitution.forType(baseClass)
-            var alike: FunctionSymbol[] = []
-
-            for candidate in baseClass.members(named: function.name) {
-                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
-                    ConformanceChecker.isSeen(other, by: subclass ?? viewer ?? type) == (subclass == none) else {
-                    continue
-                }
-
-                // Its labels too: 'move(to:)' does not override 'move(by:)'
-                // (#812).
-                if !ConformanceChecker.takesSame(function, as: other, seen) || !(byNames ? function.acceptsLabels(of: other) : ConformanceChecker.sameLabels(function, other)) {
-                    continue
-                }
-
-                if byNames {
-                    return Overridden(method: other, seen: seen)
-                }
-
-                alike.append(other)
+            // Its labels too: 'move(to:)' does not override 'move(by:)'
+            // (#812).
+            if !ConformanceChecker.takesSame(function, as: other, seen) || !(byNames ? function.acceptsLabels(of: other) : ConformanceChecker.sameLabels(function, other)) {
+                continue
             }
 
-            if let only = alike.first {
-                let replacedByNames = (viewer ?? type).members(named: function.name).contains(where: { member in
-                    (member as? FunctionSymbol).map({ $0 !== function && $0.acceptsLabels(of: only) && ConformanceChecker.takesSame($0, as: only, seen) }) ?? false
-                })
-
-                return alike.count == 1 && !replacedByNames ? Overridden(method: only, seen: seen) : none
+            if byNames {
+                return Overridden(method: other, seen: seen)
             }
 
-            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type, byNames: byNames) {
-                return inherited
-            }
+            alike.append(other)
+        }
+
+        if let only = alike.first {
+            let replacedByNames = (viewer ?? type).members(named: function.name).contains(where: { member in
+                (member as? FunctionSymbol).map({ $0 !== function && $0.acceptsLabels(of: only) && ConformanceChecker.takesSame($0, as: only, seen) }) ?? false
+            })
+
+            return alike.count == 1 && !replacedByNames ? Overridden(method: only, seen: seen) : none
+        }
+
+        if let inherited = ConformanceChecker.findOverridden(baseClass, function, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type, byNames: byNames) {
+            return inherited
         }
 
         if byNames && viewer == none && function.functionKind == .Subscript {
-            return ConformanceChecker.findOverridden(type, function, outer, dispatched: dispatched, unseenBy: subclass, byNames: false)
+            return ConformanceChecker.findOverridden(type, function, dispatched: dispatched, unseenBy: subclass, byNames: false)
         }
 
         return none
@@ -1427,16 +1401,10 @@ public struct ConformanceChecker {
             }
         }
 
-        for baseType in conformer.baseTypes {
-            guard let baseClass = baseType as? NamedTypeSymbol, baseClass.typeKind != .Protocol else {
-                continue
-            }
-
-            // Said by the base's declaration, in its own parameters: 'T' of
-            // 'B<T>' is what this class gives it, 'class D: B<Int>'.
-            if let inherited = ConformanceChecker.workOutAssociated(baseClass, associated) {
-                return TypeSubstitution.forType(baseClass).apply(inherited)
-            }
+        // Said by the base's declaration, in its own parameters: 'T' of
+        // 'B<T>' is what this class gives it, 'class D: B<Int>'.
+        if let baseClass = conformer.originalDefinition.superclass, let inherited = ConformanceChecker.workOutAssociated(baseClass.originalDefinition, associated) {
+            return TypeSubstitution.forType(baseClass).apply(inherited)
         }
 
         return ConformanceChecker.inferAssociated(conformer, associated) ?? associated.defaultType
@@ -1687,7 +1655,7 @@ public struct ConformanceChecker {
     /// base class, which conforms to the protocol, does not: it is then held
     /// to what the extension conforms it to.
     static fn checkInheritedConditions(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ hasBuiltins: Bool, _ program: Compilation) {
-        guard type.typeKind == .Class, let base = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol).map({ $0.typeKind == .Class }) ?? false }) else {
+        guard type.typeKind == .Class, let base = type.superclass else {
             return
         }
 
@@ -1700,7 +1668,7 @@ public struct ConformanceChecker {
 
             let arguments = TypeSubstitution.forType(proto)
             for refined in proto.originalDefinition.baseTypes where proto.conditionOf(refined) != none {
-                if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol, !Conversions.satisfies(base, parent, .forSymbol(type)),
+                if let parent = Conversions.refined(refined, by: proto, arguments, of: type.extendedSelf) as? NamedTypeSymbol, parent.typeKind == .Protocol, !Conversions.satisfies(base, parent, .forSymbol(type)),
                     ConformanceChecker.mayHave(type, proto, refined, site) {
                     ConformanceChecker.checkProtocol(type, parent, site.through(proto.originalDefinition, refined), diagnostics, hasBuiltins, &seen)
                 }
@@ -1737,8 +1705,21 @@ public struct ConformanceChecker {
 
         let before = diagnostics.count
         for refined in proto.baseTypes {
-            if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol {
+            if let parent = Conversions.refined(refined, by: given, arguments, of: type.extendedSelf) as? NamedTypeSymbol, parent.typeKind == .Protocol {
                 if !ConformanceChecker.mayHave(type, given, refined, site) {
+                    continue
+                }
+
+                // A subclass has the conformance its class said, an
+                // Eats<Animal>, and would have to be an Eats<Cat> (#2724).
+                if ConformanceChecker.asksOfSubclasses(type, proto, refined) {
+                    ConformanceChecker.report(
+                        diagnostics,
+                        .ERR_DoesNotConform,
+                        site.at,
+                        "'\(site.name)' does not conform to '\(proto.name)', which refines '\(refined.toDisplayString())': '\(site.name)' is not 'final', and a subclass, whose 'Self' is another, "
+                        + "stays '\(parent.toDisplayString())'; make '\(site.name)' 'final'"
+                    )
                     continue
                 }
 
@@ -1767,6 +1748,7 @@ public struct ConformanceChecker {
             if let function = requirement as? FunctionSymbol, function.isAbstract {
                 ConformanceChecker.checkFunction(type, proto, arguments, site, function, diagnostics, hasBuiltins)
                 ConformanceChecker.checkDefaults(type, proto, function, site, diagnostics)
+                ConformanceChecker.checkValidate(type, proto, arguments, function, site, diagnostics)
                 continue
             }
 
@@ -1815,6 +1797,37 @@ public struct ConformanceChecker {
 
         if let ext = blamed, diagnostics.count > before {
             ext.refusedFor = site.name
+        }
+    }
+
+    /// Sable.Validation's 'Validatable.validate' is a requirement for its
+    /// place in the table, and the library's to write: a type's own would be
+    /// asked of the value itself, and be passed over where the type's rules
+    /// are what is run ('validated()' of a field, 'validationRules()').
+    static fn checkValidate(
+        _ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ arguments: TypeSubstitution, _ requirement: FunctionSymbol, _ site: ConformanceSite,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag
+    ) {
+        if requirement.name != "validate" || proto.name != "Validatable" || proto.containingSymbol?.name != "Sable.Validation" {
+            return
+        }
+
+        for member in ConformanceChecker.findMembers(type, proto, requirement.name) {
+            guard let own = member as? FunctionSymbol, own.functionKind == .Ordinary, ConformanceChecker.mismatch(requirement, own, proto, arguments, site.route) == none else {
+                continue
+            }
+
+            let owner = ((own.containingSymbol as? ExtensionSymbol)?.extendedType ?? own.containingSymbol as? NamedTypeSymbol)?.originalDefinition
+            if owner.map({ $0.typeKind != .Protocol || $0 !== proto && Binder.refines($0, proto) }) ?? false {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_DoesNotConform,
+                    own,
+                    "'\(site.name)' does not conform to 'Validatable' with a 'validate' of its own: that is the library's, which runs the type's rules, "
+                    + "and where only those are run this one would be passed over; what it checks is a rule, in 'moreRules'"
+                )
+                return
+            }
         }
     }
 
@@ -2237,7 +2250,7 @@ public struct ConformanceChecker {
             diagnostics,
             .ERR_DoesNotConform,
             witness,
-            "\(setter ? "the setter of " : "")'\(site.name).\(witness.name)' is \(ConformanceChecker.lowercased(accessibility)), but '\(site.name)' conforms to '\(proto.name)' \(ConformanceChecker.lowercased(conformedWhere))ly"
+            "\(setter ? "the setter of " : "")'\(site.name).\(witness.name)' is \(ConformanceChecker.lowercased(accessibility)), but '\(site.name)' conforms to '\(proto.name)' \(conformedWhere == .Package ? "within the package" : ConformanceChecker.lowercased(conformedWhere) + "ly")"
             + (setter ? ", which requires one that writes it" : "")
         )
         return false
@@ -3091,68 +3104,15 @@ public struct ConformanceChecker {
             return AssociatedTypes.throughBase(proto, asItself).apply(type)
         }
 
-        // 'Self.Type', 'Element.Type': the type of what it is here (#1761).
-        if let metatype = type as? MetatypeTypeSymbol {
-            return MetatypeTypeSymbol(ConformanceChecker.substituteSelf(metatype.instanceType, proto, conformer))
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return OptionalTypeSymbol(ConformanceChecker.substituteSelf(optional.underlyingType, proto, conformer))
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            let element = ConformanceChecker.substituteSelf(array.elementType, proto, conformer)
-            return ArrayTypeSymbol(element, array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
-        }
-
-        // '(Self, Bool)': each element.
-        if let tuple = type as? TupleTypeSymbol {
-            var elements: TypeSymbol[] = []
-            for element in tuple.elementTypes {
-                elements.append(ConformanceChecker.substituteSelf(element, proto, conformer))
-            }
-
-            return TupleTypeSymbol(elements, tuple.elementNames)
-        }
-
-        // '(Element, Element) -> Bool': its parameters, result and error.
-        if let function = type as? FunctionTypeSymbol {
-            var parameters: TypeSymbol[] = []
-            for parameter in function.parameterTypes {
-                parameters.append(ConformanceChecker.substituteSelf(parameter, proto, conformer))
-            }
-
-            var thrown: TypeSymbol? = none
-            if let declared = function.thrownType {
-                thrown = ConformanceChecker.substituteSelf(declared, proto, conformer)
-            }
-
-            let substituted = FunctionTypeSymbol(
-                parameters,
-                ConformanceChecker.substituteSelf(function.returnType, proto, conformer),
-                isAsync: function.isAsync,
-                thrownType: thrown
-            )
-            substituted.isRethrows = function.isRethrows
-            substituted.inOutParameters = function.inOutParameters
-            substituted.escapingParameters = function.escapingParameters
-            substituted.sendableParameters = function.sendableParameters
-            return substituted
-        }
-
-        // 'Decoded<Self>', 'Segment<Point>': Self or an associated type as a
-        // type argument, or deeper.
-        if let constructed = type as? NamedTypeSymbol, constructed.isConstructed {
-            return ConformanceChecker.substituteArguments(constructed, proto, conformer, asItself)
-        }
-
-        return type
+        // Any other is built of them, 'Decoded<Self>', 'Raw | Bool', 'any
+        // Hold<Item>', '(Element) -> Self.Type': each where it is.
+        return ConformanceChecker.substituteParts(type, proto, conformer, asItself)
     }
 
-    /// A constructed type of the requirement's, with Self and each
-    /// associated type its arguments mention as the conformer has them.
-    static fn substituteArguments(
-        _ constructed: NamedTypeSymbol,
+    /// A type built of others, whatever kind it is, with Self and each
+    /// associated type it mentions as the conformer has them.
+    static fn substituteParts(
+        _ type: TypeSymbol,
         _ proto: NamedTypeSymbol,
         _ conformer: NamedTypeSymbol,
         _ asItself: TypeSymbol
@@ -3163,12 +3123,12 @@ public struct ConformanceChecker {
         }
 
         for associated in AssociatedTypes.all(proto) {
-            if TypeSubstitution.mentions(constructed, associated), let bound = ConformanceChecker.resolveAssociated(conformer, associated) {
+            if TypeSubstitution.mentions(type, associated), let bound = ConformanceChecker.resolveAssociated(conformer, associated) {
                 map[associated] = bound
             }
         }
 
-        return map.isEmpty ? constructed : TypeSubstitution(map).apply(constructed)
+        return map.isEmpty ? type : TypeSubstitution(map).apply(type)
     }
 
     /// Members of a type or anything it inherits from that could implement

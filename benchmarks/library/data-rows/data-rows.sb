@@ -1,0 +1,80 @@
+module DataRowsBench
+
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+
+// The rows of a statement read as a struct of five fields: by columns named
+// as the fields are, and by the snake case names of a SQL database, which
+// each statement's names are matched to; and a column of bytes, as an image
+// is, read as 'U8[]', alone in its row and as a struct's field.
+
+@derive(Serializable)
+struct Order {
+    var orderId: Int
+    var customerId: Int
+    var partCount: Int
+    var unitPrice: Int
+    var createdAt: Int
+}
+
+@derive(Serializable)
+struct Image {
+    var id: Int
+    var imageData: U8[]
+}
+
+const rowCount = 10000
+
+fn orders(_ names: String[]) -> TestDriver {
+    let driver = TestDriver()
+    let rows = (0..<rowCount).map { i in [DataValue.Int(i), .Int(i % 100), .Int(i % 7), .Int(i % 1000), .Int(i * 60)] }.toArray()
+    driver.on("SELECT", columns: names, rows: rows)
+    return driver
+}
+
+async fn read(_ driver: TestDriver) throws -> Int {
+    let connection = try await Connection.open(driver, ConnectionString())
+    var sum = 0
+    for order in try await connection.query(Order.self, "SELECT") {
+        sum += order.orderId + order.customerId + order.partCount + order.unitPrice + order.createdAt
+    }
+
+    await connection.close()
+    return sum
+}
+
+async fn measureOrders(_ b: Bencher, _ names: String[]) {
+    let driver = orders(names)
+    b.check("\(await b.iterateAsync { try! await read(driver) })")
+}
+
+@bench
+async fn exact(_ b: Bencher) {
+    await measureOrders(b, ["orderId", "customerId", "partCount", "unitPrice", "createdAt"])
+}
+
+@bench
+async fn snake(_ b: Bencher) {
+    await measureOrders(b, ["order_id", "customer_id", "part_count", "unit_price", "created_at"])
+}
+
+fn images(_ row: Row, _ alone: Row) throws -> Int {
+    var sum = 0
+    for _ in 0..<100 {
+        let image = try row.decode(Image.self)
+        let bytes = try row.get(U8[].self, "image_data")
+        let only = try alone.decode(U8[].self)
+        sum += image.imageData.count + bytes.count + only.count
+    }
+
+    return sum
+}
+
+@bench
+fn blob(_ b: Bencher) {
+    let bytes = (0..<10000).map { i in U8(i % 251) }.toArray()
+    let row = Row([Column("id"), Column("image_data")], [.Int(7), .Bytes(bytes)])
+    let alone = Row([Column("image_data")], [.Bytes(bytes)])
+    b.check("\(b.iterate { try! images(row, alone) })")
+}

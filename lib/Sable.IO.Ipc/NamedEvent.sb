@@ -38,6 +38,9 @@ import Sable.Time
 /// digits, '.', '_' and '-', of the names SharedMemory's are (shared memory
 /// of the name is not an event, and opening it as one fails). Its maker's
 /// `close()` removes the name (POSIX); a process that has it open keeps it.
+/// A maker that ends without closing it, killed or trapped, leaves the name
+/// on macOS and Linux, where `create` then throws AlreadyExists until the
+/// machine restarts: `openOrCreate` takes it as it is, and `remove` frees it.
 /// On Windows it lives while any process has it. A process that ends while
 /// it waits on an auto-reset event may leave the set meant for it to the
 /// next waiter. Deeply immutable, so Sendable.
@@ -74,7 +77,9 @@ public final class NamedEvent: Sendable {
     // The mapping's handle on Windows, where the name lives while it does;
     // -1 elsewhere.
     let handle: Int
-    let made: Bool
+
+    /// Whether this object made it, and so removes its name as it closes.
+    public let isMaker: Bool
 
     init(name: String, manualReset: Bool, mapped: U8[], handle: Int, made: Bool) {
         self.name = name
@@ -83,7 +88,7 @@ public final class NamedEvent: Sendable {
         self.words = mapped.withPointer { at in at.address }
         self.live = Atomic(true)
         self.handle = handle
-        self.made = made
+        self.isMaker = made
     }
 
     deinit {
@@ -126,6 +131,33 @@ public final class NamedEvent: Sendable {
         return NamedEvent(name: name, manualReset: manual, mapped: mapped, handle: handle, made: false)
     }
 
+    /// The event of the name, made if there is none, set or not: `isMaker`
+    /// says which. One that is there is as it was made: `manualReset` says
+    /// how, and it may be set.
+    ///
+    /// ```sable
+    /// let first = try! NamedEvent.openOrCreate(name: "sable-event-either", manualReset: true, initiallySet: true)
+    /// let second = try! NamedEvent.openOrCreate(name: "sable-event-either", manualReset: true)
+    /// assert(first.isMaker && !second.isMaker && second.isSet)
+    /// second.close()
+    /// first.close()
+    /// ```
+    public static fn openOrCreate(name: String, manualReset: Bool, initiallySet: Bool = false) throws(IoError) -> NamedEvent {
+        return try openOrMake({ () throws(IoError) in try .open(name: name) }, { () throws(IoError) in try .create(name: name, manualReset: manualReset, initiallySet: initiallySet) })
+    }
+
+    /// The name removed, whoever made it: what a maker that ended without
+    /// `close()` left on macOS and Linux. NotFound when there is none. Those
+    /// who have it open keep it; a maker that is still there removes the name
+    /// as it closes, though it is another's by then. On Windows, where a name
+    /// goes with its last holder, this does nothing.
+    public static fn remove(name: String) throws(IoError) {
+        try checkName(name, most: 30)
+        #if !os(windows)
+        try removeShared(name)
+        #endif
+    }
+
     // The shared memory of the name, made or opened, and mapped; with its
     // handle on Windows (-1 elsewhere, closed once mapped).
     static fn mapping(_ name: String, create: Bool) throws(IoError) -> (U8[], Int) {
@@ -148,7 +180,7 @@ public final class NamedEvent: Sendable {
             let error = actual[0] > 0 ? .Os(path: name, code: Runtime.fileErrorCode()) : IoError.InvalidData(what: "'\(name)' is not an event")
             closeHandle(handle)
             if create {
-                NamedEvent.removeName(name)
+                try? removeShared(name)
             }
 
             throw error
@@ -161,14 +193,6 @@ public final class NamedEvent: Sendable {
         closeHandle(handle)
         return (bytes, -1)
         #endif
-    }
-
-    static fn removeName(_ name: String) {
-        _ = withBytes(name) { at, count in
-            unsafe {
-                return sharedRemove(at.address, count)
-            }
-        }
     }
 
     // The state word's address, while the event is open.
@@ -366,8 +390,8 @@ public final class NamedEvent: Sendable {
             closeHandle(handle)
         }
 
-        if made {
-            NamedEvent.removeName(name)
+        if isMaker {
+            try? removeShared(name)
         }
     }
 }

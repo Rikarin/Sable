@@ -18,6 +18,14 @@ let tableSize = 4096
 // The scale exponential histograms record at: 2^6 buckets an octave.
 let recordedScale = 6
 
+// A histogram's cells: its sum, min and max, how many were zero, and the first
+// of its buckets.
+let sumCell = 0
+let minCell = 1
+let maxCell = 2
+let zeroCell = 3
+let firstBucket = 4
+
 @immutable
 final class Instrument {
     let meter: String
@@ -47,9 +55,11 @@ final class Instrument {
     // The address of the table's cell, once there is one: 0 until a set of
     // attributes is first recorded.
     let tableCell: AtomicCells
-    let observe: @Sendable (() -> (F64, KeyValue[])[])?
 
-    init(meter: Meter, name: String, unit: String, description: String, kind: InstrumentKind, isInteger: Bool, buckets: HistogramBuckets = HistogramBuckets.standard, observe: @Sendable (() -> (F64, KeyValue[])[])? = none) {
+    // What an observable instrument is asked with, until it is canceled.
+    let observe: Mutex<Observation?>
+
+    init(meter: Meter, name: String, unit: String, description: String, kind: InstrumentKind, isInteger: Bool, buckets: HistogramBuckets = HistogramBuckets.standard, observe: Observation? = none) {
         self.meter = meter.name
         self.meterVersion = meter.version
         self.name = name
@@ -57,7 +67,7 @@ final class Instrument {
         self.description = description
         self.kind = kind
         self.isInteger = isInteger
-        self.observe = observe
+        self.observe = Mutex(observe)
         var boundaries: F64[] = []
         var maxSize = 0
         var maxScale = 0
@@ -109,12 +119,24 @@ final class Instrument {
         }
     }
 
+    // Asked no more, what it was asked with let go of.
+    fn cancel() {
+        // Outside the lock, as what the callback held may end with it.
+        _ = observe.withLock { held in
+            let before = held
+            held = none
+            return before
+        }
+    }
+
     // How many cells a series of the kind has: a sum; a gauge's value and
-    // whether it was set; a histogram's count, sum, min, max (and, for an
-    // exponential one, what was zero), then its buckets.
+    // whether it was set; a histogram's sum, min, max (and, for an
+    // exponential one, what was zero), then its buckets. How many values a
+    // histogram has is its buckets added up (`point`): a count kept beside
+    // them would not be theirs where it is collected as one is recorded.
     static fn cells(_ kind: InstrumentKind, _ boundaries: F64[]) -> Int {
         if kind == .Histogram {
-            return 5 + boundaries.count + 1
+            return firstBucket + boundaries.count + 1
         }
 
         return 2
@@ -205,30 +227,30 @@ final class Instrument {
         series.cells.store(1, 1)
     }
 
+    // The bucket is counted last, and read first (`point`), so that a value
+    // that is counted is in the sum, the min and the max. One that comes as
+    // they are read may be in these, and not counted until the next time.
     fn record(_ value: F64, _ series: MetricSeries) {
         if value.isNaN || value.isInfinite {
             return
         }
 
-        let cells = series.cells
-        if maxSize > 0 {
-            if value < 0.0 {
-                return
-            }
-
-            if value == 0.0 {
-                cells.add(4, 1)
-            } else {
-                series.countExponential(position(value))
-            }
-        } else {
-            cells.add(5 + bucket(value), 1)
+        if maxSize > 0 && value < 0.0 {
+            return
         }
 
-        cells.add(0, 1)
-        cells.addF64(1, value)
-        cells.boundF64(2, value, greater: false)
-        cells.boundF64(3, value, greater: true)
+        let cells = series.cells
+        cells.addF64(sumCell, value)
+        cells.boundF64(minCell, value, greater: false)
+        cells.boundF64(maxCell, value, greater: true)
+        if maxSize == 0 {
+            cells.count(firstBucket + bucket(value))
+        } else if value == 0.0 {
+            cells.count(zeroCell)
+        } else {
+            series.countExponential(position(value))
+        }
+
         if unlikely(.atomicLoad(Metrics.exemplarCell, 0) != 0) {
             offer(value, exemplarSlots > 1 ? bucket(value) : 0, series)
         }
@@ -287,8 +309,8 @@ final class Instrument {
 
     fn collect(_ time: Int) -> MetricData {
         var points: MetricPoint[] = []
-        if let observe = observe {
-            for (value, attributes) in observe() {
+        if let observation = observe.withLock({ $0 }) {
+            for (value, attributes) in observation.ask() {
                 points.append(MetricPoint(attributes: attributes, value: kind == .ObservableGauge ? .Gauge(value) : .Sum(value)))
             }
         } else {
@@ -315,24 +337,31 @@ final class Instrument {
     fn point(_ series: MetricSeries) -> MetricValue? {
         let cells = series.cells
         if kind == .Histogram {
-            let count = cells.load(0)
+            // Nothing was recorded yet, or the first value is about to be
+            // counted.
+            if cells.loadF64(minCell) == .infinity {
+                return none
+            }
+
+            if maxSize > 0 {
+                return series.exponential(maxSize: maxSize, maxScale: maxScale).map { MetricValue.ExponentialHistogram($0) }
+            }
+
+            var count = 0
+            var counts: Int[] = []
+            for i in 0...boundaries.count {
+                let n = cells.load(firstBucket + i)
+                counts.append(n)
+                count += n
+            }
+
             if count == 0 {
                 return none
             }
 
-            let sum = cells.loadF64(1)
-            let min = cells.loadF64(2)
-            let max = cells.loadF64(3)
-            if maxSize > 0 {
-                return .ExponentialHistogram(series.exponential(count: count, sum: sum, min: min, max: max, zeroCount: cells.load(4), maxSize: maxSize, maxScale: maxScale))
-            }
-
-            var counts: Int[] = []
-            for i in 0...boundaries.count {
-                counts.append(cells.load(5 + i))
-            }
-
-            return .Histogram(HistogramData { count: count, sum: sum, min: min, max: max, boundaries: boundaries, counts: counts })
+            return .Histogram(HistogramData {
+                count: count, sum: cells.loadF64(sumCell), min: cells.loadF64(minCell), max: cells.loadF64(maxCell), boundaries: boundaries, counts: counts,
+            })
         }
 
         if kind == .Gauge {
@@ -376,9 +405,9 @@ final class MetricSeries {
 
         self.exemplars = Mutex(slots)
         // A histogram's min and max start where any value passes them.
-        if cellCount > 4 {
-            cells.storeF64(2, .infinity)
-            cells.storeF64(3, -F64.infinity)
+        if cellCount > firstBucket {
+            cells.storeF64(minCell, .infinity)
+            cells.storeF64(maxCell, -F64.infinity)
         }
 
         self.chunks = exponential ? AtomicCells(count: 256) : none
@@ -431,13 +460,15 @@ final class MetricSeries {
             }
         }
 
-        _ = Int.atomicAdd(chunk + (place % size) * 8, 1, 0)
+        _ = Int.atomicAdd(chunk + (place % size) * 8, 1, 2)
     }
 
     // The buckets made coarser, each two one, until there are no more than
     // maxSize from the first counted to the last and the scale is no more
-    // than maxScale.
-    fn exponential(count: Int, sum: F64, min: F64, max: F64, zeroCount: Int, maxSize: Int, maxScale: Int) -> ExponentialHistogramData {
+    // than maxScale; none where nothing was counted.
+    fn exponential(maxSize: Int, maxScale: Int) -> ExponentialHistogramData? {
+        let zeroCount = cells.load(zeroCell)
+        var count = zeroCount
         let chunks = self.chunks!
         let size = 8 << recordedScale
         var indexes: Int[] = []
@@ -449,14 +480,23 @@ final class MetricSeries {
             }
 
             for i in 0..<size {
-                let n = Int.atomicLoad(chunk + i * 8, 0)
+                let n = Int.atomicLoad(chunk + i * 8, 1)
                 if n != 0 {
+                    count += n
                     indexes.append(c * size + i - (1023 << recordedScale))
                     counts.append(n)
                 }
             }
         }
 
+        if count == 0 {
+            return none
+        }
+
+        // Read once what they are of has been counted.
+        let sum = cells.loadF64(sumCell)
+        let min = cells.loadF64(minCell)
+        let max = cells.loadF64(maxCell)
         var scale = recordedScale
         if indexes.isEmpty {
             return ExponentialHistogramData { count: count, sum: sum, min: min, max: max, scale: scale < maxScale ? scale : maxScale, zeroCount: zeroCount, offset: 0, counts: [] }
@@ -603,5 +643,14 @@ final class SeriesTable {
         }
 
         return all
+    }
+}
+
+// What an observable instrument's values are asked for with.
+struct Observation: Sendable {
+    let ask: @Sendable () -> (F64, KeyValue[])[]
+
+    init(_ ask: @escaping @Sendable () -> (F64, KeyValue[])[]) {
+        self.ask = ask
     }
 }

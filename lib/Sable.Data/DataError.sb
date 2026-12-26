@@ -63,9 +63,25 @@ public struct DataError: Error {
     }
 
     /// Whether the same work may succeed if done again, on a new
-    /// connection or in a new transaction: a lost connection, a
-    /// serialization failure, a deadlock.
-    public var isTransient: Bool => kind == .Connection || kind == .Conflict
+    /// connection or in a new transaction: a lost connection, a server that
+    /// is shutting down or has too many connections, a serialization
+    /// failure, a deadlock. Refused credentials (class 28) are refused
+    /// again, and may lock the account; and a database that was dropped
+    /// (57P04) does not come back.
+    ///
+    /// ```sable
+    /// assert(DataError(sqlState: SqlState("57P01"), message: "terminating connection").isTransient)
+    /// assert(!DataError(sqlState: SqlState("28P01"), message: "password authentication failed").isTransient)
+    /// ```
+    public var isTransient: Bool {
+        get {
+            if let state = sqlState, state.classCode == "28" || state.code == "57P04" {
+                return false
+            }
+
+            return kind == .Connection || kind == .Conflict
+        }
+    }
 
     public fn description() -> String {
         if let state = sqlState {
@@ -76,11 +92,28 @@ public struct DataError: Error {
     }
 }
 
-// The kind a SQLSTATE's class says.
+// What a database says as it closes the connection, or will not open one,
+// though its class is of something else: PostgreSQL's shutdown by an
+// administrator or in a crash, "cannot connect now", database dropped and
+// session idle too long (57P01 to 57P05), idle too long in a transaction,
+// and too many connections.
+let connectionStates = ["57P01", "57P02", "57P03", "57P04", "57P05", "25P03", "53300"]
+
+// The kind a SQLSTATE's class says, but for the few that are not as the rest
+// of theirs.
 fn kindOf(_ state: SqlState) -> DataErrorKind {
     let code = state.code
     if code == "57014" {
         return .Canceled
+    }
+
+    if connectionStates.contains(code) {
+        return .Connection
+    }
+
+    // The transaction rolled back for a constraint fails the same way again.
+    if code == "40002" {
+        return .Constraint
     }
 
     let kind = state.classCode

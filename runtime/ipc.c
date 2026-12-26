@@ -127,6 +127,21 @@ int64_t sable_ipc_local_listen(const uint8_t *bytes, int64_t length, int64_t fla
     return pipe == IO_FAILED ? 0 : ipc_source(pipe);
 }
 
+// Whether the server of the name listens still (local_presence): its
+// handle, closed by sable_ipc_handle_close, or -1.
+int64_t sable_ipc_local_presence(const uint8_t *bytes, int64_t length, int64_t flags, const uint8_t *group, int64_t group_length) {
+    char *name = ipc_c_name(bytes, length);
+    char *owners = name == NULL ? NULL : ipc_c_name(group, group_length);
+    PlatformHandle presence = owners == NULL ? -1 : local_presence(name, (int)flags, owners);
+    free(name);
+    free(owners);
+    return presence < 0 ? -1 : (int64_t)presence;
+}
+
+void sable_ipc_local_absent(int64_t presence) {
+    local_absent((PlatformHandle)presence);
+}
+
 // The socket's file opened to the group (POSIX).
 bool sable_ipc_local_share(const uint8_t *path, int64_t length, const uint8_t *group, int64_t group_length) {
     char *name = ipc_c_name(path, length);
@@ -182,6 +197,52 @@ int64_t sable_ipc_local_connect(const uint8_t *bytes, int64_t length, int64_t fl
     PlatformPipe pipe = local_connect(name, (int)flags);
     free(name);
     return pipe == IO_WOULD_BLOCK ? -1 : pipe == IO_FAILED ? 0 : ipc_source(pipe);
+}
+
+// The next part of a message, there to be read: twice its bytes, and one
+// more where the message goes on after it; -1 at the end of what the other
+// end sends. Or 0, with net_status saying that it would block, or failed.
+int64_t sable_ipc_local_message(int64_t handle) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    bool more = false;
+    int64_t part = local_message_part((PlatformPipe)at, &more);
+    if (part == IO_WOULD_BLOCK) {
+        io_would_block(source, 0, ticks);
+    }
+
+    io_end(source);
+    if (part == LOCAL_MESSAGE_END) {
+        net_result(0);
+        return -1;
+    }
+
+    return net_result(part) < 0 ? 0 : part * 2 + (more ? 1 : 0);
+}
+
+// A message of nothing written, net_status saying how it went.
+void sable_ipc_local_write_empty(int64_t handle) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return;
+    }
+
+    int64_t sent = pipe_write((PlatformPipe)at, "", 0);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    net_result(sent);
 }
 
 int64_t sable_ipc_local_peer(int64_t handle, bool server) {
@@ -263,21 +324,22 @@ int64_t sable_ipc_lock(const uint8_t *bytes, int64_t length) {
 
 // ---- Serial ports --------------------------------------------------------------------
 
-static SerialSettings serial_settings(int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow) {
-    SerialSettings settings = { baud, (int)data_bits, (int)parity, (int)stop_bits, (int)flow };
+static SerialSettings serial_settings(int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow, int lines) {
+    SerialSettings settings = { baud, (int)data_bits, (int)parity, (int)stop_bits, (int)flow, lines };
     return settings;
 }
 
 // The port opened: its sources' handles in 'ends', to read and to write
-// by, the same one twice where one does both. False failing.
-bool sable_ipc_serial_open(const uint8_t *bytes, int64_t length, int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow,
+// by, the same one twice where one does both. False failing. 'control' is
+// the flow control, and above its low byte the lines as they begin.
+bool sable_ipc_serial_open(const uint8_t *bytes, int64_t length, int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t control,
     int64_t *ends) {
     char *name = ipc_c_name(bytes, length);
     if (name == NULL) {
         return false;
     }
 
-    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, flow);
+    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, control & 0xFF, (int)(control >> 8));
     PlatformPipe made[2];
     bool opened = serial_open(name, &settings, made);
     free(name);
@@ -317,7 +379,7 @@ bool sable_ipc_serial_open(const uint8_t *bytes, int64_t length, int64_t baud, i
     return result
 
 int64_t sable_ipc_serial_configure(int64_t handle, int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow) {
-    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, flow);
+    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, flow, -1);
     SERIAL_CALL(handle, serial_configure((PlatformPipe)at, &settings) ? 0 : -1);
 }
 
@@ -344,6 +406,19 @@ static void serial_errors_keep(int64_t port, int64_t errors);
 // machine has a port whose errors can be made.
 static int64_t serial_cleared_for_tests;
 
+// What waiting for a port to have sent all asks, in order, for the same
+// tests: once they begin, a base-4 digit after a 1 for each asking of what
+// is queued to go (1 for some, 2 for none) and each wait for the last bit
+// (3). So many first askings are told that a byte waits.
+static int64_t serial_waits_for_tests, serial_calls_for_tests;
+
+static void serial_called(int64_t digit) {
+    int64_t calls = __atomic_load_n(&serial_calls_for_tests, __ATOMIC_SEQ_CST);
+    if (calls != 0) {
+        __atomic_store_n(&serial_calls_for_tests, calls * 4 + digit, __ATOMIC_SEQ_CST);
+    }
+}
+
 int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
     PlatformSocket at;
     IoSource *source = io_begin(handle, &at, 0, NULL);
@@ -357,6 +432,14 @@ int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
     io_end(source);
     if (result >= 0) {
         cleared |= __atomic_exchange_n(&serial_cleared_for_tests, 0, __ATOMIC_SEQ_CST);
+        if (output) {
+            if (__atomic_load_n(&serial_waits_for_tests, __ATOMIC_SEQ_CST) > 0) {
+                __atomic_fetch_sub(&serial_waits_for_tests, 1, __ATOMIC_SEQ_CST);
+                result = 1;
+            }
+
+            serial_called(result > 0 ? 1 : 2);
+        }
     }
 
     if (cleared != 0) {
@@ -368,6 +451,40 @@ int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
 
 void sable_ipc_serial_clear_for_tests(int64_t errors) {
     __atomic_store_n(&serial_cleared_for_tests, errors, __ATOMIC_SEQ_CST);
+}
+
+void sable_ipc_serial_calls_begin_for_tests(int64_t waits) {
+    __atomic_store_n(&serial_waits_for_tests, waits, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_calls_for_tests, 1, __ATOMIC_SEQ_CST);
+}
+
+int64_t sable_ipc_serial_calls_end_for_tests(void) {
+    return __atomic_exchange_n(&serial_calls_for_tests, 0, __ATOMIC_SEQ_CST);
+}
+
+// Waits, on this thread, until the last bit has gone: called on one that
+// may block (Task.blocking). The port may be closed meanwhile, which the
+// wait, by a handle of its own, does not hold up. 0, or -1 failing.
+int64_t sable_ipc_serial_drain(int64_t handle) {
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, NULL);
+    if (source == NULL) {
+        net_closed();
+        return -1;
+    }
+
+    PlatformHandle port = serial_copy((PlatformPipe)at);
+    io_end(source);
+    if (port < 0) {
+        return -1;
+    }
+
+    bool drained = serial_drain(port);
+    NetFailure failure = net_last_failure;
+    handle_close(port);
+    net_last_failure = failure;
+    serial_called(3);
+    return drained ? 0 : -1;
 }
 
 #undef SERIAL_CALL

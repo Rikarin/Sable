@@ -1,0 +1,265 @@
+//@ run: run
+// What an async function makes and drops between two places it may suspend
+// is kept in its frame, as a plain function's is (#2048): an array literal,
+// a number's text, a closure's context and the variable it shares (#6287).
+//=== what-is-gone-before-an-await-is-not-on-the-heap
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn sum(_ xs: Int[]) -> Int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+
+    return total
+}
+
+@inline(never)
+async fn waits(_ n: Int) -> Int {
+    if n < 0 {
+        await Task.yield()
+    }
+
+    return sum([n, 1, 2])
+}
+
+@inline(never)
+async fn waitsText(_ n: Int) -> Int {
+    if n < 0 {
+        await Task.yield()
+    }
+
+    return "\(n)".count
+}
+
+@inline(never)
+async fn between(_ n: Int) -> Int {
+    var total = 0
+    for i in 0..<2 {
+        total += sum([n, i])
+        await Task.yield()
+        total += "\(n + i)".count
+    }
+
+    return total
+}
+
+@main
+async fn main() {
+    var total = 0
+    for i in 0..<1000 {
+        total += await waits(i)
+        total += await waitsText(i)
+        total += await between(i)
+    }
+
+    print("\(total)")
+}
+//=== what-is-used-after-an-await-is-on-the-heap
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn sum(_ xs: Int[]) -> Int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+
+    return total
+}
+
+@inline(never)
+async fn across(_ n: Int) -> Int {
+    let xs = [n, 1, 2]
+    await Task.yield()
+    return sum(xs)
+}
+
+@main
+async fn main() {
+    var total = 0
+    for i in 0..<1000 {
+        total += await across(i)
+    }
+
+    print("\(total)")
+}
+//=== what-an-await-parts-from-its-use-is-whole-after-it
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+@inline(never)
+fn sum(_ xs: Int[:]) -> Int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+
+    return total
+}
+
+@inline(never)
+fn same(_ xs: Int[]) -> Int => xs.count
+
+// Over the stack an awaited call's frames were.
+@inline(never)
+async fn deep(_ n: Int) -> Int {
+    let held = [n, n, n, n, n, n, n, n]
+    if n > 0 {
+        let below = await deep(n - 1)
+        await Task.yield()
+        return below + held[3]
+    }
+
+    return sum(held[0..<4])
+}
+
+// A view of the array, an element of it, a copy, and one of two arrays.
+@inline(never)
+async fn views(_ n: Int) -> String {
+    let xs = [n, n + 1, n + 2, n + 3]
+    let view = xs[1..<3]
+    let copy = xs
+    let nested = [[n], [n + 1, n + 2]]
+    let inner = nested[1]
+    let chosen = n % 2 == 0 ? [n, n] : [n]
+    let text = "\(n)"
+    let texts = [text, "\(n * 2)"]
+    _ = await deep(5)
+    return "\(sum(view)) \(copy) \(inner) \(chosen) \(text) \(texts)"
+}
+
+// Made in a loop, used on the next turn, after the wait.
+@inline(never)
+async fn loops(_ n: Int) -> Int {
+    var last: Int[] = []
+    var total = 0
+    for i in 0..<n {
+        total += same(last)
+        last = [i, i]
+        _ = await deep(2)
+        total += last[1]
+    }
+
+    return total
+}
+
+enum Bad: Error { now }
+
+@inline(never)
+fn check(_ xs: Int[], _ n: Int) throws -> Int {
+    if n == 3 {
+        throw Bad.now
+    }
+
+    return xs.count
+}
+
+@inline(never)
+async fn throwsBetween(_ n: Int) throws -> Int {
+    let before = try check([n, n], n)
+    await Task.yield()
+    return before + (try check([n], n + 1))
+}
+
+@main
+async fn main() {
+    print("\(await views(1)) / \(await views(2))")
+    print("\(await loops(5)) \(await deep(4))")
+    for i in 0..<4 {
+        do {
+            print("\(try await throwsBetween(i))")
+        } catch {
+            print("thrown")
+        }
+    }
+}
+//=== a-closure-given-to-a-lock-in-an-async-function-is-in-its-frame
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+import Sable.Concurrency
+enum Shared {
+    static let total: Mutex<Int> = Mutex(0)
+}
+
+@inline(never)
+fn guarded<T>(_ lock: Mutex<Int>, _ body: (inout Int) -> T) -> T => lock.withLock({ v in body(&v) })
+
+@inline(never)
+async fn locked(_ n: Int, _ k: Int) -> Int {
+    if n < 0 {
+        await Task.yield()
+    }
+
+    var seen = 0
+    var before = 0
+    let extra = n * k
+    guarded(Shared.total, { v in
+        before = v
+        v += n + extra
+        seen = v
+    })
+    return seen - before
+}
+
+@main
+async fn main() {
+    var total = 0
+    for i in 0..<1000 {
+        total += await locked(i, 2)
+    }
+
+    print("\(total) \(Shared.total.withLock({ $0 }))")
+}
+//=== what-was-in-the-frame-of-a-canceled-task-is-let-go-once
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+import Sable.Concurrency
+import Sable.Time
+final class Noisy {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("\(n) goes") }
+}
+
+@inline(never)
+fn sum(_ all: Noisy[]) -> Int {
+    var total = 0
+    for each in all {
+        total += each.n
+    }
+
+    return total
+}
+
+@inline(never)
+fn call(_ f: () throws -> Int) throws -> Int => try f()
+
+// Made in the frame, gone before the wait; made before it and used after;
+// and thrown past.
+@inline(never)
+async fn work(_ n: Int) throws -> Int {
+    var total = sum([Noisy(n), Noisy(n + 1)])
+    let held = [Noisy(n + 2)]
+    total += try call({
+        let own = Noisy(n + 3)
+        total += own.n
+        return total
+    })
+    await Task.yield()
+    try Task.checkCancellation()
+    total += sum(held) + sum([Noisy(n + 4)])
+    return total
+}
+
+@main
+async fn main() {
+    print("\((try? await work(10)) ?? -1)")
+    let task = Task.detached { (try? await work(20)) ?? -1 }
+    task.cancel()
+    print("\(await task.value)")
+}

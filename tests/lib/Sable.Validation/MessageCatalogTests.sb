@@ -22,11 +22,11 @@ struct Bare: MessageCatalog {
     fn template(for code: String, in locale: Locale) -> String? => locale == .invariant ? "[\(code)]" : none
 }
 
-async fn inSlovak(_ catalog: any MessageCatalog, _ tag: String?, _ add: @escaping (inout Rules<TestCustomer>) -> ()) -> String {
+async fn inSlovak(_ catalog: any MessageCatalog, _ tag: String?, _ add: @escaping @Sendable (inout Rules<TestCustomer>) -> ()) -> String {
     var customer = ada()
     customer.country = ""
     let locale = if let tag = tag { Locale.of(tag) } else { none }
-    return (await Of(add).validate(customer, ValidationOptions(messages: catalog, locale: locale))).toString()
+    return (try! await Of(add).validate(customer, ValidationOptions(messages: catalog, locale: locale))).toString()
 }
 
 @test
@@ -42,4 +42,101 @@ async fn aMessageIsLookedUpByCodeThenByRule() {
 @test
 async fn theLocaleIsTheInvariantOneUnlessGiven() {
     assertEqual(await inSlovak(Bare(), none) { $0.field(\.country).notEmpty() }, "[NotEmpty]")
+}
+
+@test
+fn aCustomRulesMessageIsLookedUpByItsCode() {
+    let locale = Locale.of("sk-SK")!
+    var rules = Rules<TestOrder>()
+    rules.each(\.lines).custom { (line, context) in
+        assertEqual(context.index, 1)
+        assertEqual(context.locale.language, "sk")
+        context.fail("line {CollectionIndex} is taken", code: "MyCode")
+        context.fail("line {CollectionIndex} is odd", code: "Odd")
+    }.filter { $0 == "x" }
+
+    let order = TestOrder(total: 0, lines: ["", "x"])
+    let failures = (try! rules.check(order, ValidationOptions(messages: Translations(), locale: locale))).failures
+    assertEqual(failures.map(\.message), ["Podľa kódu.", "line 1 is odd"])
+    assertEqual(failures.map(\.code), ["MyCode", "Odd"])
+}
+
+@test
+fn whatACustomRuleIsGivenWinsOverWhatWasSaidOfTheRule() {
+    var rules = Rules<Int>()
+    rules.model().custom { (n, context) in
+        assertEqual(context.index, none)
+        assertEqual(context.locale, Locale.invariant)
+        context.fail("a", code: "Own", severity: .Info)
+        context.fail("b")
+    }.code("Rule").severity(.Warning)
+
+    rules.model().custom { (n, context) in context.fail("c") }
+
+    let failures = (try! rules.check(1)).failures
+    assertEqual(failures.map(\.code), ["Own", "Rule", "Custom"])
+    assertEqual(failures.map(\.severity), [.Info, .Warning, .Error])
+}
+
+struct Fields: MessageCatalog {
+    fn template(for code: String, in locale: Locale) -> String? => "{PropertyName} a {ComparisonProperty} sa musia zhodovať."
+
+    fn name(of path: String, in locale: Locale) -> String? => ["email": "E-mail", "country": "Krajina"][path]
+}
+
+@test
+fn theFieldAValueIsComparedWithIsCalledAsTheCatalogSays() {
+    var rules = Rules<TestCustomer>()
+    rules.field(\.email).equal(\.country)
+    let options = ValidationOptions(messages: Fields())
+    assertEqual((try! rules.check(ada(), options)).toString(), "E-mail a Krajina sa musia zhodovať.")
+    // What the rules say is before it.
+    rules.field(\.country).named("Štát")
+    assertEqual((try! rules.check(ada(), options)).toString(), "E-mail a Štát sa musia zhodovať.")
+}
+
+@test
+fn aValueItselfIsCalledByTheFieldItIsIn() {
+    let empty = Of<String> { $0.model().notEmpty() }
+    var customer = ada()
+    customer.country = ""
+    customer.address.street = ""
+    customer.orders[0].lines = ["a", ""]
+    var rules = Rules<TestCustomer>()
+    rules.field(\.country).use(empty)
+    rules.field(\.country).named("Land").use(Of<String> { $0.model().use(empty) })
+    rules.field(\.address.street).use(empty)
+    rules.each(\.orders).use(orderRules { $0.each(\.lines).use(empty) })
+    rules.must { c in false }
+    let failures = (try! rules.check(customer)).failures
+    assertEqual(failures.map { $0.placeholders["PropertyName"]! }, ["Country", "Land", "Street", "Lines", "Test Customer"])
+    assertEqual(failures[4].message, "The specified condition was not met for 'Test Customer'.")
+    assertEqual((try! rules.check(customer, ValidationOptions(messages: Translations(), locale: Locale.of("sk")))).failures[0].message, "Pole Krajina nesmie byť prázdne.")
+
+    // A type that is not the program's says nothing of the value.
+    assertEqual((try! empty.check("")).toString(), "'The value' must not be empty.")
+    assertEqual((try! Of<String[]> { $0.each().notEmpty() }.check(["a", ""])).toString(), "'The value' must not be empty.")
+}
+
+@test
+fn aRuleOfTheValueItselfThatWaitsSaysSo() {
+    assertEqual(AsyncRuleError(path: "").description(), "a rule of the value itself is asynchronous, so it is run by 'await validate', not by 'check'")
+    assertEqual(AsyncRuleError(path: "age").description(), "a rule of 'age' is asynchronous, so it is run by 'await validate', not by 'check'")
+}
+
+@test
+async fn anIndexIsJoinedWithNoDot() {
+    var rules = Rules<TestOrder>()
+    rules.field(\.lines).custom { (lines, context) in
+        context.fail("bad", under: "[2]")
+        context.fail("bad", under: "last.name")
+    }
+
+    let result = try! rules.check(TestOrder(total: 0, lines: []))
+    assertEqual(result.failures.map(\.path), ["lines[2]", "lines.last.name"])
+    expect(result.has(failureAt: "lines[2]"))
+    let error = require(await expectThrows(ValidationError.self) {
+        _ = try await validatedOptions([""], named: "ports", by: Of<String[]> { $0.each().notEmpty() })
+    })
+    assertEqual(error.result.failures.map(\.path), ["ports[0]"])
 }

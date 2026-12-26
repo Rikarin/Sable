@@ -430,7 +430,7 @@ extension Binder {
         var arguments = call.arguments
         arguments[0] = capture.whole(call.arguments[0])
         arguments[at] = BoundLocalAccess(call.syntax, local)
-        let made = BoundCall(call.syntax, call.receiver, call.function, arguments, type: call.type)
+        let made = BoundCall(call.syntax, call.receiver, call.function, arguments, type: call.type, crosses: call.crosses)
         made.substitution = call.substitution
         let begin = BoundCall(call.syntax, BoundTypeExpression(call.syntax, type), members.begin, [], type: type)
         let arm = BoundMatchArm(call.syntax, [BoundBindingPattern(call.syntax, type, local)], none, made)
@@ -636,11 +636,12 @@ extension Binder {
             return BoundError(node)
         }
 
-        return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body), closure)
+        return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body), serialized: Binder.serializedKeyPathText(syntax.body, made), closure)
     }
 
-    /// 'KeyPath(path: …, read: …)', as the compiler writes it.
-    fn makeKeyPath(_ syntax: SyntaxNode, _ root: TypeSymbol, _ value: TypeSymbol, _ path: String, _ read: BoundExpression) -> BoundExpression {
+    /// 'KeyPath(path: …, read: …)', as the compiler writes it, with
+    /// 'serializedPath:' where that is another.
+    fn makeKeyPath(_ syntax: SyntaxNode, _ root: TypeSymbol, _ value: TypeSymbol, _ path: String, serialized: String, _ read: BoundExpression) -> BoundExpression {
         let keyPath = core.keyPath!
         let type = keyPath.construct([root, value])
         var initializers: FunctionSymbol[] = []
@@ -653,7 +654,12 @@ extension Binder {
         let group = BoundFunctionGroup(syntax, none, initializers)
         group.substitution = .forType(type)
         let text = BoundLiteral(syntax, core.string, .Token(.Text(path)))
-        return bindCallToGroup(syntax, group, [text, read], ["path", "read"], [], type)
+        if serialized == path {
+            return bindCallToGroup(syntax, group, [text, read], ["path", "read"], [], type)
+        }
+
+        let keys = BoundLiteral(syntax, core.string, .Token(.Text(serialized)))
+        return bindCallToGroup(syntax, group, [text, keys, read], ["path", "serializedPath", "read"], [], type)
     }
 
     /// The type of what a key path leads to from a root, as a question:
@@ -695,6 +701,12 @@ extension Binder {
     /// 'address.city' for '\.address?.city': the members' names, from the
     /// root on.
     static fn keyPathText(_ body: ExpressionSyntax) -> String {
+        return keyPathText(body, { access, name in name })
+    }
+
+    /// The same, of each member's name as the closure has it; one that is ""
+    /// is left out.
+    static fn keyPathText(_ body: ExpressionSyntax, _ said: (SyntaxNode, String) -> String) -> String {
         var names: String[] = []
         var expression = body
         while let access = MemberAccessExpressionSyntax.cast(expression.node) {
@@ -709,12 +721,52 @@ extension Binder {
                 }
             }
 
-            names.append(name)
+            name = said(access.node, name)
+            if !name.isEmpty {
+                names.append(name)
+            }
+
             expression = access.expression
         }
 
         names.reverse()
         return names.joined(separator: ".")
+    }
+
+    /// The path by the keys '@serialize' gives the members, from the closure
+    /// that reads it.
+    static fn serializedKeyPathText(_ body: ExpressionSyntax, _ read: BoundClosure) -> String {
+        var keys: (node: SyntaxNode, key: String)[] = []
+        Binder.collectKeys(read.body, &keys)
+        return keyPathText(body, { access, name in
+            keys.first(where: { $0.node == access })?.key ?? name
+        })
+    }
+
+    static fn collectKeys(_ node: BoundNode, _ keys: inout (node: SyntaxNode, key: String)[]) {
+        if let access = node as? BoundFieldAccess, let key = Binder.serializedKey(access.field) {
+            keys.append((node: access.syntax, key: key))
+        }
+
+        for child in node.children {
+            Binder.collectKeys(child, &keys)
+        }
+    }
+
+    /// The key a stored field of a type that derives 'Serializable' is
+    /// written under, "" for a flattened one, whose members are the type's
+    /// own; none for any other property, which has its name.
+    static fn serializedKey(_ field: FieldSymbol) -> String? {
+        guard let type = field.containingSymbol as? NamedTypeSymbol, type.typeKind == .Struct, SerializeOptions.derives(type) else {
+            return none
+        }
+
+        guard let stored = DerivedConformance.storedFields(type.originalDefinition).first(where: { $0.displayName == field.displayName }) else {
+            return none
+        }
+
+        let member = SerializeOptions.of(type.originalDefinition).ofField(stored)
+        return member.flatten ? "" : member.key
     }
 
     // -----------------------------------------------------------------------
@@ -932,13 +984,16 @@ final class ExpressionCapture {
             let right = operand(binary.right, whole)
             let made = BoundBinaryOperator(binary.syntax, binary.type, binary.operatorKind, left, right, method: binary.method)
             made.structural = binary.structural
+            made.crosses = binary.crosses
             return made
         }
 
         if let unary = expression as? BoundUnaryOperator {
             let kind = unary.operatorKind
             if kind == .Not || kind == .Negate || kind == .Plus || kind == .Complement || kind == .UserDefined {
-                return BoundUnaryOperator(unary.syntax, unary.type, kind, part(unary.operand), method: unary.method)
+                let made = BoundUnaryOperator(unary.syntax, unary.type, kind, part(unary.operand), method: unary.method)
+                made.crosses = unary.crosses
+                return made
             }
 
             if kind == .Await {
@@ -1009,7 +1064,7 @@ final class ExpressionCapture {
     }
 
     static fn withReceiver(_ field: BoundFieldAccess, _ receiver: BoundExpression) -> BoundExpression {
-        let made = BoundFieldAccess(field.syntax, receiver, field.field, type: field.type)
+        let made = BoundFieldAccess(field.syntax, receiver, field.field, type: field.type, crosses: field.crosses)
         made.substitution = field.substitution
         made.flattensChain = field.flattensChain
         return made
@@ -1036,7 +1091,7 @@ final class ExpressionCapture {
             receiver = read(written) ?? written
         }
 
-        let made = BoundCall(call.syntax, receiver, function, arguments, type: call.type)
+        let made = BoundCall(call.syntax, receiver, function, arguments, type: call.type, crosses: call.crosses)
         made.substitution = call.substitution
         return made
     }

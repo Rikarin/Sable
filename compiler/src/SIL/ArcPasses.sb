@@ -1246,7 +1246,9 @@ public final class BorrowLoads: SilFunctionPass {
     /// let', '??' and '!', whose none case only traps and need not destroy
     /// it, and of a call that can throw. Everything borrowed from the value,
     /// a payload included, must be used before its destroy, and nothing on
-    /// the way may write the storage.
+    /// the way may write the storage. A 'match' of several cases that hold
+    /// something asks for each in a block of its own, which does nothing
+    /// else: where those lead is where it is destroyed (#6287).
     static fn destroyersAcrossBranch(_ load: LoadInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> DestroyValueInst[]? {
         guard let terminator = block.terminator, terminator is SwitchEnumInst || terminator is CondBranchInst || terminator is TryApplyInst else {
             return none
@@ -1263,7 +1265,18 @@ public final class BorrowLoads: SilFunctionPass {
             }
         }
 
-        let successors = SilEdit.distinct(block.successors)
+        var successors: SilBlock[] = []
+        var asking = Set<SilBlock>()
+        var following = SilEdit.distinct(block.successors)
+        while let next = following.popLast() {
+            if BorrowLoads.asksOnly(next, load), (predecessors[next] ?? []).count == 1 {
+                asking.insert(next)
+                following.append(contentsOf: SilEdit.distinct(next.successors))
+            } else {
+                successors.append(next)
+            }
+        }
+
         var ends: Dictionary<SilBlock, DestroyValueInst> = [:]
         var endBlocks: SilBlock[] = []
         for user in uses.of(load) {
@@ -1326,7 +1339,7 @@ public final class BorrowLoads: SilFunctionPass {
                     if SilEdit.indexOf(block.instructions, user) <= index {
                         return none
                     }
-                } else {
+                } else if !asking.contains(userBlock) {
                     guard let end = ends[userBlock] else {
                         return none
                     }
@@ -1360,6 +1373,15 @@ public final class BorrowLoads: SilFunctionPass {
         }
 
         return found
+    }
+
+    /// Whether a block does nothing but ask which case a value is.
+    static fn asksOnly(_ block: SilBlock, _ value: SilValue) -> Bool {
+        guard block.instructions.count == 1, block.arguments.isEmpty, let asks = block.terminator as? SwitchEnumInst else {
+            return false
+        }
+
+        return !asks.takes && asks.value === value
     }
 
     /// The destroy of a load used in one later block, which every way on
@@ -3847,6 +3869,12 @@ public final class ForwardCopies: SilFunctionPass {
     /// over: the copy becomes the value, and the destroys go. The copy must
     /// run on every path to the destroys, and once: its block dominates
     /// theirs and is in no loop.
+    ///
+    /// The value may also leak, on the way to a trap. Where such a way
+    /// starts both before the copy and after it — two calls that fail to one
+    /// 'try!' — the value is held as they meet, whichever was taken, and
+    /// must be so still: it cannot be the copy, which may have ended on one
+    /// of them. The copy then goes only if it does nothing but borrow.
     static fn tryHandOver(_ copy: CopyValueInst, _ uses: KeptUses, _ flow: Flow) -> Bool {
         let source = copy.value
         if SilVerifier.ownershipOf(source) != .Owned {
@@ -3884,14 +3912,18 @@ public final class ForwardCopies: SilFunctionPass {
         // The value ends where the copy or the source does, whichever is the
         // later (docs/02 §2.2). A copy that ends first only borrows, as a
         // name bound in a block does: its ends go, and the source's stay.
-        if let silModule = copyBlock.function.owningModule, silModule.mayRunDeinit(copy.type) {
+        let leaks = ForwardCopies.leaksPast(copyBlock, destroys, dominators)
+        if leaks || (copyBlock.function.owningModule?.mayRunDeinit(copy.type) ?? false) {
             var ends: DestroyValueInst[] = []
             var outlives = false
             for user in uses.of(copy) where uses.consumes(user, copy) {
-                if !ForwardCopies.comesBefore(user, destroys) {
-                    outlives = true
-                } else if let end = user as? DestroyValueInst {
+                if let end = user as? DestroyValueInst, !destroys.contains(where: { d in ForwardCopies.comesBefore(d, [end]) }) {
+                    // The source is held here still, to its own end or to a trap.
                     ends.append(end)
+                } else if leaks {
+                    return false
+                } else if user is DestroyValueInst || !ForwardCopies.comesBefore(user, destroys) {
+                    outlives = true
                 } else {
                     // Given to something: only one that surely has it still
                     // where the source ends may have the source's hold.
@@ -3906,6 +3938,10 @@ public final class ForwardCopies: SilFunctionPass {
 
                     outlives = true
                 }
+            }
+
+            if leaks && ends.isEmpty {
+                return false
             }
 
             if !ends.isEmpty {
@@ -3932,6 +3968,34 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         return true
+    }
+
+    /// Whether a block that can be entered without the copy in 'copyBlock'
+    /// having run is reached from it with the source not destroyed: only a
+    /// trap can follow, as the copy runs before every destroy.
+    static fn leaksPast(_ copyBlock: SilBlock, _ destroys: DestroyValueInst[], _ dominators: DominatorTree) -> Bool {
+        if destroys.contains(where: { $0.block! === copyBlock }) {
+            return false
+        }
+
+        var seen = Set<SilBlock>()
+        var pending = copyBlock.successors
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if !seen.insert(next) {
+                continue
+            }
+
+            if !dominators.dominates(copyBlock, next) {
+                return true
+            }
+
+            if !destroys.contains(where: { $0.block! === next }) {
+                pending.append(contentsOf: next.successors)
+            }
+        }
+
+        return false
     }
 
     /// Whether one of the destroys may run after the instruction, which is in

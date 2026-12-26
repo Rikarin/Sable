@@ -916,6 +916,61 @@ fn aShortRecordHasNoFieldPastItsEnd() throws {
     expect(try row.decodeMap().count == 1)
 }
 
+// A field's number is read from its bytes, and is what its text is (#3713).
+@test(arguments: ["0", "-0", "007", "+5", "-12", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "18446744073709551615", "18446744073709551616", "1_000", " 1", "1 ", "0x1F", "-", "+", "1.", ".5", "-.5", "0.1", "16777217", "16777217.0000001", "3.4028236e38", "3.5e38", "1e400", "-1e400", "inf", "nan", "NaN", "1e", "340282366920938463463374607431768211456", "٣", "tru", "true", "a\"b"])
+fn aNumberIsWhatItsTextIs(_ text: String) throws {
+    for quoting in [CsvQuoting.Necessary, .Always] {
+        let written = Csv.write([["a"], [text]], dialect: CsvDialect(quoting: quoting))
+        let field = try CsvDecoder.parse(written).element(0).field("a")
+        expect((try? field.decodeInt()) == (try? Int.parse(text)))
+        expect((try? field.decodeUInt()) == (try? U64.parse(text)))
+        // A number past the range is no number, but for the one that is so.
+        let wide = try? F64.parse(text)
+        let narrow = try? F32.parse(text)
+        expect((try? field.decodeFloat())?.bits == (text != "inf" && (wide?.isInfinite ?? false) ? none : wide?.bits))
+        expect((try? field.decodeF32())?.bits == (text != "inf" && (narrow?.isInfinite ?? false) ? none : narrow?.bits))
+        expect(try field.decodeString() == text)
+    }
+}
+
+@test
+fn aFieldWithEscapesIsReadAsItsText() throws {
+    let dialect = CsvDialect(escape: 0x5C)
+    let row = try CsvDecoder.parse("a,b,c,d\n\"\\1\\2\",\"\\1.5\",\"tr\\ue\",\"\\,\"\n", dialect: dialect).element(0)
+    expect(try row.field("a").decodeInt() == 12 && row.field("a").decodeUInt() == 12)
+    expect(try row.field("b").decodeFloat() == 1.5 && row.field("b").decodeF32() == 1.5)
+    expect(try row.field("c").decodeBool() && row.field("d").decodeString() == ",")
+}
+
+// Of a name the header has twice the last is read, or the last that a
+// short record has; wherever a struct's fields are among the columns.
+@test
+fn theLastColumnOfANameIsRead() throws {
+    let dialect = CsvDialect(flexible: true)
+    let rows = try CsvDecoder.parse("id,by,id,count,id\n1,a,2,3,4\n1,a,2\n1\n", dialect: dialect).decodeSequence()
+    let ids = try rows.map({ try $0.field(FieldKey("id", at: 0)).decodeInt() })
+    expect(ids == [4, 2, 1])
+    expect(try rows[1].field(FieldKey("by", at: 1)).decodeString() == "a")
+    expect(rows[1].field(FieldKey("count", at: 1)).isMissing && rows[2].field("by").isMissing)
+    let audits = try Csv.decode(Audit[].self, from: "count,x,by\n2,,kim\n3,,lee\n")
+    expect(audits == [Audit(by: "kim", count: 2), Audit(by: "lee", count: 3)])
+}
+
+// More records than the first few say there are, and fewer.
+@test
+fn recordsOfAnyLengthAfterTheFirstAreRead() throws {
+    for lengths in [(1, 40), (40, 1)] {
+        var records: String[][] = []
+        for i in 0..<400 {
+            let count = i < 8 ? lengths.0 : lengths.1
+            records.append((0..<count).map({ "\(i)-\($0)" }).toArray())
+        }
+
+        let dialect = CsvDialect(hasHeader: false, flexible: true)
+        expect(try Csv.decode(String[][].self, from: Csv.write(records, dialect: dialect), dialect: dialect) == records)
+    }
+}
+
 // Bytes given to a task a chunk at a time; an empty chunk fails the read.
 final class AsyncChunks: AsyncReader {
     var left: U8[][]
@@ -959,6 +1014,275 @@ fn aReaderReadsFromATask() async throws {
     }
 
     expect(names == ["a\nb", "c"])
+}
+
+// ---- Columns a type has not (#3715) --------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Bloom {
+    @serialize(defaulted)
+    var levels: Int = 6
+
+    var tint: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(tag: "type")
+union Event {
+    Click(x: Int, y: Int)
+    Idle
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(untagged)
+union Either {
+    Pair(a: Int, b: Int)
+    Single(a: Int)
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Counted {
+    var name: String
+
+    @serialize(flatten)
+    var rest: [String: Int]
+}
+
+// What decoding says with unknown columns refused: "ok", or the error; read
+// whole, from text and from bytes, and a record at a time.
+fn strictly<T: Serializable>(_ type: T.Type, _ text: String, _ dialect: CsvDialect = CsvDialect()) -> (String, String) {
+    fn said(_ read: () throws -> Void) -> String {
+        do {
+            try read()
+            return "ok"
+        } catch {
+            return error.description()
+        }
+    }
+
+    var bytes: U8[] = []
+    bytes.append(utf8: text)
+    let whole = said { _ = try Csv.decode(T[].self, from: text, dialect: dialect, rejectUnknownMembers: true) }
+    expect(said { _ = try Csv.decode(T[].self, fromBytes: bytes, dialect: dialect, rejectUnknownMembers: true) } == whole)
+    // Without the option each is read.
+    expect((try? Csv.decode(T[].self, from: text, dialect: dialect)) != none)
+    let each = said {
+        var reader = CsvReader(text, dialect: dialect)
+        while try reader.next() {
+            _ = try reader.decode(type)
+            _ = try reader.decode(type, rejectUnknownMembers: true)
+        }
+    }
+
+    return (whole, each)
+}
+
+@test
+fn aColumnTheTypeHasNotIsRefusedWhereAsked() throws {
+    expect(try Csv.decode(Bloom[].self, from: "lvls\n3\n") == [Bloom(tint: none)])
+    for (text, name) in [("lvls\n3\n", "lvls"), ("tint,lvls,levels,more\na,3,4,5\n", "lvls"), ("levels,tint,\n1,,x\n", "")] {
+        let reason = "$[0]: '\(name)' is not a member of the type"
+        expect(strictly(Bloom.self, text) == (reason, reason))
+    }
+
+    for text in ["", "lvls\n", "levels\n3\n", "tint\n\"\"\n", "tint,levels\n,1\nx,2\n", "levels,levels\n1,2\n"] {
+        expect(strictly(Bloom.self, text) == ("ok", "ok"))
+    }
+
+    // A record at a time, at the first that has something there.
+    expect(strictly(Bloom.self, "levels,lvls\n1,\n2,3\n") == ("$[0]: 'lvls' is not a member of the type", "$[1]: 'lvls' is not a member of the type"))
+}
+
+@test
+fn whatReadsAColumnInAnyWayHasIt() throws {
+    let ok = ("ok", "ok")
+    expect(strictly(Counted.self, "a,name,b\n1,n,2\n") == ok)
+    expect(strictly([String: String].self, "a,b\n1,2\n") == ok && strictly(String[].self, "a,b\n1,2\n") == ok)
+    expect(strictly(Line.self, "data,by,id,count\nAQID,kim,1,2\n") == ok)
+    expect(strictly(Line.self, "data,by,id,count,x\nAQID,kim,1,2,3\n").0 == "$[0]: 'x' is not a member of the type")
+    // The columns of a union's cases, some of which each record reads.
+    expect(strictly(Event.self, "type,x,y\nIdle,,\nClick,1,2\n") == ok)
+    expect(strictly(Event.self, "type,x,y,z\nClick,1,2,3\n").0 == "$[0]: 'z' is not a member of the type")
+    // A case that was tried and did not fit has read nothing.
+    expect(strictly(Either.self, "a,b\n1,2\n") == ok)
+    expect(strictly(Either.self, "a,b\n1,x\n").1 == "$[0]: 'b' is not a member of the type")
+    let short = CsvDialect(flexible: true)
+    expect(strictly(Bloom.self, "levels,tint\n1\n2,b,more\n", short) == ok)
+}
+
+// ---- Records one at a time (#3714) ---------------------------------------------
+
+@test
+fn aReaderGivesItsRecordAsAType() throws {
+    let text = try Csv.encodeBytes(parts)
+    expect(.fromUtf8Lossy(text) == (try Csv.encode(parts)))
+    expect(try Csv.decode(Part[].self, fromBytes: text) == parts)
+    for size in [1, 7, 1000] {
+        var source = MemoryStream(text)
+        var reader = CsvReader.streaming()
+        var all: Part[] = []
+        while try reader.next(from: &source, upTo: size) {
+            all.append(try reader.decode(Part.self))
+            // And again, as often as it is asked.
+            expect(try reader.decode(Part.self) == all.last)
+        }
+
+        expect(all == parts)
+    }
+
+    var plain = CsvReader("1,2\n3,4\n", dialect: noHeader)
+    require(try plain.next())
+    expect(try plain.decode(Int[].self) == [1, 2])
+    expect(try plain.next() && plain.decode(String[].self) == ["3", "4"])
+}
+
+@test
+fn anErrorsPathHasTheRecordsNumber() throws {
+    var reader = CsvReader("id,qty\n1,2\n3,x\n5\n6,7\n", dialect: CsvDialect())
+    var said: String[] = []
+    expect((try? reader.decode(Int[].self)) == none)
+    while !reader.isAtEnd {
+        do {
+            if !(try reader.next()) {
+                break
+            }
+        } catch {
+            said.append(error.description())
+        }
+
+        do {
+            said.append("\(try reader.decode([String: Int].self)["qty"] ?? -1)")
+        } catch {
+            said.append(error.description())
+        }
+    }
+
+    expect(said == ["2", "$[1].qty: expected an integer, found the field \"x\"", "line 4, column 1: a record of 1 fields, where the first has 2", "-1", "7"])
+}
+
+// A decoder that outlives the record it is of still has it.
+struct Kept: Serializable {
+    let field: CsvDecoder?
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) { }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Kept {
+        return Kept { field: decoder.field("a") as? CsvDecoder }
+    }
+}
+
+@test
+fn aDecoderKeptHasItsRecord() throws {
+    var source = MemoryStream((try Csv.encodeBytes([["a": "first"], ["a": "second"], ["a": "third"]])))
+    var reader = CsvReader.streaming()
+    var kept: Kept[] = []
+    while try reader.next(from: &source, upTo: 4) {
+        kept.append(try reader.decode(Kept.self))
+    }
+
+    expect(try kept.map({ try $0.field!.decodeString() }) == ["first", "second", "third"])
+    expect(kept[2].field!.path == "$[2].a")
+}
+
+@test
+fn aWriterTakesValuesARecordEach() throws {
+    var file = MemoryStream()
+    var writer = CsvWriter()
+    for part in parts {
+        try writer.write(part)
+        try writer.flush(to: &file)
+        expect(writer.bytes.isEmpty)
+    }
+
+    expect(file.bytes == (try Csv.encodeBytes(parts)))
+    // A copy goes on by itself.
+    var one = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    var other = one
+    try one.write(["a": 1])
+    try other.write(["b": 2])
+    let copy = one
+    try one.write(["a": 3])
+    expect(one.toString() == "a\n1\n3\n" && other.toString() == "b\n2\n" && copy.toString() == "a\n1\n")
+}
+
+@test
+fn valuesAndFieldsAreWrittenByTheSameWriter() throws {
+    var writer = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    writer.writeRecord(["the id", "who"])
+    try writer.write(Audit(by: "kim", count: 2))
+    writer.writeRecord(["x", "y"])
+    try writer.write(Audit(by: "lee, m", count: 3))
+    expect(writer.toString() == "the id,who\nkim,2\nx,y\n\"lee, m\",3\n")
+    var plain = CsvWriter(dialect: CsvDialect(hasHeader: false, terminator: "\n"))
+    try plain.write([1, 2])
+    try plain.write("alone")
+    try plain.write(Audit(by: "kim", count: 2))
+    expect(plain.toString() == "1,2\nalone\nkim,2\n")
+}
+
+// Nothing of a value that cannot be written is, the header of the first
+// neither, and the next is written as if there had been none.
+@test
+fn aValueThatCannotBeWrittenLeavesNothing() throws {
+    var writer = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    let listed = Listed(id: 1, tags: ["a"])
+    expect(expectThrows(SerializeError.self) { try writer.write(listed) }?.description() == "$[0].tags: a record's field holds a sequence")
+    expect(writer.bytes.isEmpty)
+    expect(expectThrows(SerializeError.self) { try writer.write([1]) } != none)
+    try writer.write(["a": 1])
+    expect(expectThrows(SerializeError.self) { try writer.write(listed) }?.description() == "$[1].tags: a record's field holds a sequence")
+    expect(expectThrows(SerializeError.self) { try writer.write(["b": 1]) }?.description() == "$[1]: a record has the field 'b', which the first has not")
+    try writer.write(["a": 2])
+    expect(writer.toString() == "a\n1\n2\n")
+    writer.writeField("open")
+    expect(expectThrows(SerializeError.self) { try writer.write(["a": 3]) }?.description() == "$[2]: a record was begun with writeField and not ended")
+    writer.endRecord()
+    expect(writer.toString() == "a\n1\n2\nopen\n")
+}
+
+@test
+async fn recordsComeFromATask() throws {
+    let source = AsyncChunks(["by,co", "unt\n\"a\nb", "\",1\nlee,2", "\nkim,x\nkim,3"])
+    var all: Audit[] = []
+    var reason = ""
+    do {
+        for try await audit in Csv.records(of: Audit.self, reading: source) {
+            all.append(audit)
+        }
+    } catch {
+        reason = error.description()
+    }
+
+    expect(all == [Audit(by: "a\nb", count: 1), Audit(by: "lee", count: 2)])
+    expect(reason == "$[2].count: expected an unsigned integer, found the field \"x\"")
+    // The iterator goes on after an error, and ends.
+    var iterator = Csv.records(of: Int[].self, reading: AsyncChunks(["1\nx\n3\n"]), dialect: noHeader).makeAsyncIterator()
+    expect(try await iterator.next() == [1])
+    expect((try? await iterator.next()) == none)
+    expect(try await iterator.next() == [3])
+    expect(try await iterator.next() == none)
+    var strict = Csv.records(of: Bloom.self, reading: AsyncChunks(["lvls\n3\n"]), rejectUnknownMembers: true).makeAsyncIterator()
+    await expectThrows(saying: "$[0]: 'lvls' is not a member of the type") { _ = try await strict.next() }
+}
+
+final class AsyncSink: AsyncWriter {
+    var bytes: U8[] = []
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        self.bytes.append(contentsOf: bytes)
+    }
+}
+
+@test
+async fn aWriterFlushesToATask() throws {
+    let sink = AsyncSink()
+    var writer = CsvWriter()
+    for part in parts {
+        try writer.write(part)
+        try await writer.flush(to: sink)
+    }
+
+    expect(sink.bytes == (try Csv.encodeBytes(parts)))
 }
 
 @test

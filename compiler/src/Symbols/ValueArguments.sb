@@ -1,8 +1,9 @@
 module Compiler.Symbols
 
 // Whether a number may be given to a value parameter, the 'N' of 'Buf<T, N:
-// Int>': one its type holds (S3420), and where it sizes an inline array, one
-// that is a size (S3422).
+// Int>': one its type holds (S3420), where it sizes an inline array, one that
+// is a size (S3422), and one a type's predicates hold for, 'where N > 0'
+// (S3421).
 
 import Compiler.Syntax
 import Sable.Collections
@@ -91,6 +92,115 @@ extension TypeBinder {
         }
 
         return none
+    }
+
+    /// What the predicates of a type's 'where' clause say of the numbers an
+    /// instance is given: each that is false, or has no value. None inside a
+    /// generic declaration that passes its own value parameter on, whose
+    /// numbers are not known yet: they are where that is given them
+    /// ('predicateRefusal').
+    public static fn unmetPredicates(_ type: NamedTypeSymbol, _ arguments: TypeSymbol[]) -> String[] {
+        let definition = type.originalDefinition
+        if definition.valuePredicates.isEmpty {
+            return []
+        }
+
+        var values: Dictionary<String, I64> = [:]
+        var given: String[] = []
+        for (parameter, argument) in zip(definition.typeParameters, arguments) where TypeBinder.isValueParameter(parameter) {
+            guard let number = argument as? ValueTypeArgumentSymbol else {
+                return []
+            }
+
+            values[parameter.name] = number.value
+            given.append("\(parameter.name) = \(number.value)")
+        }
+
+        let numbers = given.joined(separator: ", ")
+        var unmet: String[] = []
+        for predicate in definition.valuePredicates {
+            let holds = predicate.evaluate(values)
+            if holds == false {
+                unmet.append("'\(definition.name)' requires '\(predicate.text)', which is false for \(numbers)")
+            } else if holds == none {
+                unmet.append("'\(definition.name)' requires '\(predicate.text)', which has no value for \(numbers): it divides by zero, overflows, or is not true or false")
+            }
+        }
+
+        return unmet
+    }
+
+    /// Why a declaration cannot be given its arguments: an instance it makes
+    /// with them, a function in its signature or a type in what it holds,
+    /// does not meet its type's predicates. None where all do. What bodies
+    /// alone make is known as each is lowered (SilGen.reportNotLowered).
+    fn predicateRefusal(_ declaration: Symbol, _ given: TypeSubstitution) -> String? {
+        if !given.parameters.contains(where: { given.lookup($0) is ValueTypeArgumentSymbol }) {
+            return none
+        }
+
+        var seen: NamedTypeSymbol[] = []
+        guard let found = unmetInstance(declaration, given, &seen) else {
+            return none
+        }
+
+        return "'\(declaration.name)' makes \("'\(found.made.toDisplayString())'".withArticle()) here, and \(found.why)"
+    }
+
+    fn unmetInstance(_ declaration: Symbol, _ given: TypeSubstitution, _ seen: inout NamedTypeSymbol[]) -> (made: NamedTypeSymbol, why: String)? {
+        for type in TypeBinder.typesMade(declaration) where PassedOn.mentionsParameter(type) {
+            if let found = unmetInstance(in: type, given, &seen) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    fn unmetInstance(in type: TypeSymbol, _ given: TypeSubstitution, _ seen: inout NamedTypeSymbol[]) -> (made: NamedTypeSymbol, why: String)? {
+        // One no parameter is in was checked where it is written.
+        if let named = type as? NamedTypeSymbol, named.isConstructed, PassedOn.mentionsParameter(named), let made = given.apply(named) as? NamedTypeSymbol {
+            if let why = TypeBinder.unmetPredicates(made, made.typeArguments).first {
+                return (made: made, why: why)
+            }
+
+            // Each instance once; one whose arguments grow each time round is
+            // given up after many.
+            if made.typeArguments.contains(where: { $0 is ValueTypeArgumentSymbol }) && seen.count < 200 && !seen.contains(where: { $0.equals(made) }) {
+                seen.append(made)
+                if let found = unmetInstance(made.originalDefinition, .forType(made), &seen) {
+                    return found
+                }
+            }
+        }
+
+        for part in type.componentTypes {
+            if let found = unmetInstance(in: part, given, &seen) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// The types there are values of where a function is called, those of its
+    /// signature, or where there is a value of a type, those it holds. A
+    /// type's methods make what they say only as they are called.
+    static fn typesMade(_ declaration: Symbol) -> TypeSymbol[] {
+        guard let type = declaration as? NamedTypeSymbol else {
+            return TypeBinder.typesIn(declaration)
+        }
+
+        var types = type.superclass.map({ [$0 as TypeSymbol] }) ?? []
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                types.append(field.type)
+            } else if let unionCase = member as? UnionCaseSymbol {
+                types.append(contentsOf: unionCase.payload.map({ $0.type }))
+            }
+        }
+
+        return types
     }
 
     /// The types a declaration's signature, or its members', says.

@@ -669,6 +669,9 @@ public final class TypeBinder {
             }
 
             TypeBinder.visitVisibility(function.returnType, &least)
+            if let thrown = function.thrownType {
+                TypeBinder.visitVisibility(thrown, &least)
+            }
         } else if let existential = part as? ExistentialTypeSymbol {
             TypeBinder.visitVisibility(existential.constraint, &least)
         } else if let opaque = part as? OpaqueTypeSymbol {
@@ -857,9 +860,10 @@ public final class TypeBinder {
             self.`defer`(about: field, { _ = field.type })
         }
 
-        if let written = declaration.declarator.typeAnnotation {
-            deferLate(about: field, { self.checkExposure(field, field.type, written.type.node.span, "its type") })
-        }
+        // One that is read off the value is as much a part of the signature
+        // as one written: said at the name (#3449).
+        let said = declaration.declarator.typeAnnotation?.type.node.span ?? declaration.declarator.pattern.node.span
+        deferLate(about: field, { self.checkExposure(field, field.type, said, "its type") })
     }
 
     /// The type of a binding of an interactive session, 'let x = f()' as an
@@ -1043,6 +1047,8 @@ public final class TypeBinder {
         }
 
         self.`defer`(about: field, { _ = field.type })
+        let said = declaration.typeAnnotation?.type.node.span ?? declaration.identifier.span
+        deferLate(about: field, { self.checkExposure(field, field.type, said, "its type") })
     }
 
     var inferringConstants: Set<Symbol> = Set()
@@ -1163,9 +1169,12 @@ public final class TypeBinder {
         }
 
         if let fileScope = scope {
+            // One private to another file is given only where nothing else has
+            // the name: whoever asks says that it is hidden (#2777).
             let own = TypeBinder.values(fileScope.moduleSymbol.members(named: name), false)
             if !own.isEmpty {
-                return own
+                let seen = own.filter({ Visibility.isVisible($0, scope, compilation) }).toArray()
+                return seen.isEmpty ? own : seen
             }
 
             let (named, whole) = fileScope.imported(name)
@@ -1368,7 +1377,7 @@ public final class TypeBinder {
         deferLate(about: type, { ConformanceChecker.check(type, self.diagnosticBag, self.compilation) })
         deferLate(about: type, { VarianceChecker.check(type, self.diagnosticBag) })
         deferLate(about: type, { LayoutChecker.check(type, self.diagnosticBag) })
-        deferLate(about: type, { self.cycles.check(type, self.diagnosticBag) })
+        deferLate(about: type, { self.cycles.check(type, self.diagnosticBag, imports: { self.compilation.imports($0, $1) }) })
     }
 
     /// An array extension's constraints: on its parameters, and in its
@@ -1780,6 +1789,13 @@ public final class TypeBinder {
                         )
                     } else if let bound = ValuePredicate.bind(predicate.expression) {
                         declaring.valuePredicates.append(bound)
+                    } else {
+                        let unread = ValuePredicate.unfitNumber(predicate.expression.node) ?? predicate.expression.node
+                        diagnosticBag.error(
+                            .ERR_ConstGenericPredicate,
+                            unread.span,
+                            "a const-generic predicate is worked out in numbers an Int holds, and '\(unread.text.trimmed())' is none of those"
+                        )
                     }
                 } else {
                     diagnosticBag.error(
@@ -1803,9 +1819,25 @@ public final class TypeBinder {
                 && (SuppressedTypeSyntax.cast(constraint.right.node) != none || CompositionTypeSyntax.cast(constraint.right.node) != none) {
                 // An extension's is the type's parameter, which only the
                 // type can let be move-only: the extension says it is for
-                // such instances too (ExtensionSymbol.liftedParameters).
+                // such instances too (ExtensionSymbol.liftedParameters). So
+                // is a method's, about a parameter that is not its own.
                 let before = lifted.allowsNoncopyable
                 let parts = TypeBinder.constraints(constraint.right, lifted)
+                let method = (context as? FunctionSymbol).flatMap { function in
+                    function.typeParameters.contains(where: { $0 === lifted }) || !(lifted.containingSymbol is NamedTypeSymbol) ? none : function
+                }
+
+                if let within = method, TypeBinder.liftsCopyable(constraint.right) {
+                    lifted.allowsNoncopyable = before
+                    if !before {
+                        diagnosticBag.error(
+                            .ERR_MisplacedSuppression,
+                            constraint.right.node.span,
+                            "'\(lifted.name)' of '\(lifted.containingSymbol!.name)' is Copyable, and '\(within.name)' cannot lift what its type asks: declare it '\(lifted.name): ~Copyable' where the type is"
+                        )
+                    }
+                }
+
                 if let ext = context as? ExtensionSymbol, TypeBinder.liftsCopyable(constraint.right) {
                     lifted.allowsNoncopyable = before
                     if before {
@@ -1820,13 +1852,16 @@ public final class TypeBinder {
                 }
 
                 if parts.count != 1 || parts[0].node != constraint.right.node {
-                    // An extension's are the extension's alone.
-                    if let ext = context as? ExtensionSymbol {
+                    // An extension's are the extension's alone, a method's
+                    // about its type's parameter the method's.
+                    let ext = context as? ExtensionSymbol
+                    if ext != none || method != none {
                         for asked in parts {
                             let bound = bindRequired(asked, of: lifted, context, scope)
                             exposes(context, bound, asked.node, "'where' clause")
                             for part in CompositionTypeSymbol.partsOf(bound) where !part.isError && !isCircular(lifted, part, context, constraint.right.node) {
-                                ext.conformanceRequirements.append(ConformanceRequirement(lifted, part))
+                                ext?.conformanceRequirements.append(ConformanceRequirement(lifted, part))
+                                method?.conformanceRequirements.append(ConformanceRequirement(lifted, part))
                             }
                         }
 
@@ -1857,6 +1892,11 @@ public final class TypeBinder {
 
             exposes(context, left, constraint.left.node, "'where' clause")
             exposes(context, right, constraint.right.node, "'where' clause")
+
+            if let why = TypeBinder.whyAsksNothing(left, isSame ? right : none, context) {
+                diagnosticBag.error(.ERR_ClauseAboutNoParameter, constraint.left.node.span, why)
+                continue
+            }
 
             // 'S.Element == T' makes two types one; it is not a conformance.
             if isSame {
@@ -1917,6 +1957,25 @@ public final class TypeBinder {
                 }
             }
         }
+    }
+
+    /// What is wrong with a clause that no use could be asked: one that names
+    /// no type parameter, 'where Int: P', whose answer is the same for each
+    /// use, and one that constrains a type made of one, 'where T[]: P',
+    /// anywhere but on an extension, which asks it of the type it extends.
+    /// 'same': the other side of '=='. None for any other clause (#2750).
+    static fn whyAsksNothing(_ left: TypeSymbol, _ same: TypeSymbol?, _ context: Symbol) -> String? {
+        let named = left.toDisplayString()
+        if !PassedOn.mentionsParameter(left) && !(same.map({ PassedOn.mentionsParameter($0) }) ?? false) {
+            return "a 'where' clause asks something of a type parameter, or of an associated type of one, and "
+                + (same.map({ "'\(named)' and '\($0.toDisplayString())' name none" }) ?? "'\(named)' names none")
+        }
+
+        if same != none || context is ExtensionSymbol || left is TypeParameterSymbol || left is DependentMemberTypeSymbol {
+            return none
+        }
+
+        return "a 'where' clause constrains a type parameter, or an associated type of one, and '\(named)' is a type made of one"
     }
 
     /// Checks that a constructed type's arguments meet the declaration's
@@ -2003,55 +2062,15 @@ public final class TypeBinder {
             return
         }
 
-        // 'Buf<Int, 0>' where 'N > 0': each predicate, with the numbers given.
-        // Inside a generic declaration that passes its own value parameter
-        // on, the numbers are not known yet; each instance is checked where
-        // it is written with them.
-        if !definition.valuePredicates.isEmpty {
-            var values: Dictionary<String, I64> = [:]
-            var order: String[] = []
-            i = 0
-            while i < arguments.count && i < definition.typeParameters.count {
-                if let value = arguments[i] as? ValueTypeArgumentSymbol {
-                    let name = definition.typeParameters[i].name
-                    if values[name] == none {
-                        order.append(name)
-                    }
+        // 'Buf<Int, 0>' where 'N > 0': each predicate, with the numbers given,
+        // and those of what an instance of it holds, 'Buf<T, N>' in a field.
+        let unmet = TypeBinder.unmetPredicates(definition, arguments)
+        for each in unmet {
+            diagnosticBag.error(.ERR_ConstGenericPredicateFails, span, each)
+        }
 
-                    values[name] = value.value
-                }
-
-                i += 1
-            }
-
-            var valueParameters = 0
-            for parameter in definition.typeParameters {
-                if TypeBinder.isValueParameter(parameter) {
-                    valueParameters += 1
-                }
-            }
-
-            if order.count == valueParameters {
-                for predicate in definition.valuePredicates {
-                    let holds = predicate.evaluate(values)
-                    if holds == true {
-                        continue
-                    }
-
-                    var given = ""
-                    for (n, name) in order.enumerated() {
-                        given += (n > 0 ? ", " : "") + "\(name) = \(values[name]!)"
-                    }
-
-                    diagnosticBag.error(
-                        .ERR_ConstGenericPredicateFails,
-                        span,
-                        holds == false
-                        ? "'\(definition.name)' requires '\(predicate.text)', which is false for \(given)"
-                        : "'\(definition.name)' requires '\(predicate.text)', which has no value for \(given): it divides by zero, overflows, or is not true or false"
-                    )
-                }
-            }
+        if unmet.isEmpty, let refusal = predicateRefusal(definition, substitution) {
+            diagnosticBag.error(.ERR_ConstGenericPredicateFails, span, refusal)
         }
 
         for requirement in definition.sameTypeRequirements {
@@ -2182,11 +2201,10 @@ public final class TypeBinder {
         if let reference = ReferenceTypeSyntax.cast(node) {
             let referenced = bindValueType(reference.elementType, context, scope)
             let spec = reference.relativeSpec
-            let result = ReferenceTypeSymbol(
-                referenced,
-                relativeWidth: spec.map { $0.widthToken.text },
-                pool: spec.flatMap { $0.poolToken }.map { $0.text }
-            )
+            let result = ReferenceTypeSymbol(referenced, relativeWidth: spec.map { $0.widthToken.text })
+            if let pool = spec?.poolToken {
+                _ = error(.ERR_VariableSizeNotAllowed, pool.span, "a reference measured from a pool is planned and not there yet: '&<u32>' is measured from the field itself")
+            }
 
             return reference.questionToken == none ? result : OptionalTypeSymbol(result)
         }
@@ -3498,7 +3516,7 @@ public final class TypeBinder {
     /// The constant a type argument names, 'lanes' or
     /// 'Platform.vectorBytes'; none for a type, or a value parameter of the
     /// declaration around.
-    fn constantNamed(_ syntax: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> FieldSymbol? {
+    fn constantNamed(_ syntax: TypeSyntax, _ context: Symbol, _ scope: FileScope?, report: Bool = true) -> FieldSymbol? {
         if let name = SimpleNameTypeSyntax.cast(syntax.node) {
             if name.typeArgumentList != none {
                 return none
@@ -3513,7 +3531,7 @@ public final class TypeBinder {
                 return none
             }
 
-            return field
+            return seenConstant(field, context, scope, reportAt: report ? name.node.span : none)
         }
 
         if let qualified = QualifiedNameSyntax.cast(syntax.node), let owner = SimpleNameTypeSyntax.cast(qualified.left.node) {
@@ -3526,13 +3544,24 @@ public final class TypeBinder {
             }
 
             for candidate in Visibility.reached(ownerType.members(named: qualified.right.identifier.name), scope) {
-                if let field = candidate as? FieldSymbol, field.isConstant && Visibility.isVisible(field, scope, compilation) {
-                    return field
+                if let field = candidate as? FieldSymbol, field.isConstant {
+                    return seenConstant(field, context, scope, reportAt: report ? qualified.right.node.span : none)
                 }
             }
         }
 
         return none
+    }
+
+    /// A constant that a type names, said to be hidden where it is private to
+    /// another type or file, or internal to another module, as anything else
+    /// a type names is (#2777).
+    fn seenConstant(_ constant: FieldSymbol, _ context: Symbol, _ scope: FileScope?, reportAt span: TextSpan?) -> FieldSymbol {
+        if let at = span, !Visibility.isAccessible(constant, constant.declaredAccessibility, from: context, scope, compilation) {
+            reportHidden(constant, at)
+        }
+
+        return constant
     }
 
     static fn isConstant(_ field: FieldSymbol) -> Bool {
@@ -3609,7 +3638,7 @@ public final class TypeBinder {
                 return none
             }
 
-            return found
+            return seenConstant(found, context, scope, reportAt: reportAt)
         }
 
         // 'Platform.vectorBytes / 4': a type's constant.
@@ -3620,7 +3649,7 @@ public final class TypeBinder {
 
             for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.name), scope) {
                 if let member = candidate as? FieldSymbol, TypeBinder.isConstant(member) {
-                    return member
+                    return seenConstant(member, context, scope, reportAt: reportAt.map { _ in memberName.node.span })
                 }
             }
         }

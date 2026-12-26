@@ -421,3 +421,233 @@ fn pointsSayWhatTheyHold() {
     expect(HistogramBuckets.exponential == .Exponential(maxSize: 160, maxScale: 20))
     expect("\(HistogramBuckets.exponential:?)".contains("Exponential"))
 }
+
+// NaN, the infinities and a number past Int's range, given to each kind that
+// sums or sets, end no program (#3373).
+@test
+fn anyNumberMayBeGivenToAnInstrumentOfNumbers() {
+    let reader = MetricReader()
+    let meter = Meter("any number")
+    let counter = meter.counter("c", of: F64.self)
+    let updown = meter.upDownCounter("u", of: F64.self)
+    let gauge = meter.gauge("g", of: F64.self)
+    let labeled = [KeyValue("a", 1)]
+    let counted = counter.series(labeled)
+    let gone = updown.series(labeled)
+    for value in [.nan, .infinity, -.infinity, 1e19] as F64[] {
+        counter.add(value)
+        counted.add(value)
+        counter.add(value, labeled)
+        updown.add(value)
+        gone.add(value)
+        updown.add(value, labeled)
+        gauge.record(value)
+        gauge.record(value, labeled)
+        // The last set is what a gauge has.
+        let set = data(reader, meter, "g").point()!.number
+        expect(value.isNaN ? set.isNaN : set == value, "\(set)")
+    }
+
+    // NaN and the infinities are left out of the sums.
+    expect(data(reader, meter, "c").point()!.number == 1e19)
+    expect(data(reader, meter, "c").point(labeled)!.number == 2e19)
+    expect(data(reader, meter, "u").point()!.number == 1e19)
+    expect(data(reader, meter, "u").point(labeled)!.number == 2e19)
+    reader.shutdown()
+}
+
+// Int.max is no number an F64 has, and the one it is nearest to is past Int.
+@test
+fn theLargestIntegerIsWritten() {
+    let reader = MetricReader()
+    let meter = Meter("largest")
+    meter.gauge("g", of: Int.self).record(.max)
+    let lines = Mutex<String[]>([])
+    ConsoleExporter({ line in
+        lines.withLock { $0.append(line) }
+    }).export([data(reader, meter, "g")])
+
+    reader.shutdown()
+    expect(lines.withLock { $0 }.contains("  {} value=9223372036854775807"), "\(lines.withLock { $0 })")
+}
+
+// While threads record, each collection's buckets add up to its count, and
+// its least and most are values recorded (#3375).
+@test
+fn aHistogramCollectedWhileItIsRecordedAddsUp() {
+    let reader = MetricReader()
+    let meter = Meter("collected meanwhile")
+    let explicit = meter.histogram("explicit", buckets: .Explicit(boundaries: [1.0, 2.0]))
+    let exponential = meter.histogram("exponential", buckets: .exponential)
+    let stop = Atomic(false)
+    let begun = CountdownLatch(count: 3)
+    let threads = (0..<3).map { t in
+        Thread.spawn {
+            begun.countDown()
+            var n = 0
+            while !stop.load() {
+                explicit.record(F64(t))
+                exponential.record(F64(t))
+                // A series of its own is new, and collected as it begins.
+                if n < 1000 {
+                    explicit.record(F64(t), [KeyValue("t", t), KeyValue("n", n)])
+                    n += 1
+                }
+            }
+        }
+    }
+
+    begun.wait()
+    var wrong: String[] = []
+    for _ in 0..<2000 {
+        for metric in reader.collect().filter({ $0.meter == "collected meanwhile" }) {
+            for point in metric.points {
+                match point.value {
+                    case .Histogram(let h) => {
+                        if countSum(h.counts) != h.count || !(h.min >= 0.0) || !(h.max <= 2.0) {
+                            wrong.append("\(h:?)")
+                        }
+                    }
+                    case .ExponentialHistogram(let h) => {
+                        if countSum(h.counts) + h.zeroCount != h.count || !(h.min >= 0.0) || !(h.max <= 2.0) {
+                            wrong.append("\(h:?)")
+                        }
+                    }
+                    default => { }
+                }
+            }
+        }
+    }
+
+    stop.store(true)
+    for thread in threads {
+        thread.join()
+    }
+
+    reader.shutdown()
+    expect(wrong.isEmpty, "\(wrong.count) did not add up, the first \(wrong.first ?? "")")
+}
+
+// The task of a reader that is not kept beside it (#3383).
+fn exporting(to exporter: any MetricExporter, on clock: TestClock<Instant>) -> Task<Void> {
+    return MetricReader().exportPeriodically(to: exporter, every: .seconds(60), clock: clock)
+}
+
+@test
+fn aReaderLetGoOfIsKeptByItsTask() async {
+    let clock = TestClock()
+    let kept = InMemoryMetrics()
+    let task = exporting(to: kept, on: clock)
+    expect(Metrics.isCollecting)
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(60))
+    try! await clock.waitForSleepers()
+    assertEqual(kept.exports.load(), 1)
+    task.cancel()
+    await task.value
+    // Once more, and the reader is let go of with the task.
+    assertEqual(kept.exports.load(), 2)
+}
+
+// A prefix names the histograms made from then on that it is one of, the
+// first given deciding (#3990).
+@test
+fn bucketsMayBeSetForAPrefix() {
+    Metrics.setBuckets(.Explicit(boundaries: [1.0]), for: "prefixed.*")
+    Metrics.setBuckets(.Explicit(boundaries: [2.0]), for: "prefixed.b")
+    Metrics.setBuckets(.Explicit(boundaries: [3.0]), for: "prefixed.*")
+    let reader = MetricReader()
+    let meter = Meter("prefixed")
+    meter.histogram("prefixed.b").record(1.0)
+    Metrics.setBuckets(none, for: "prefixed.*")
+    meter.histogram("prefixed.b2").record(1.0)
+    meter.histogram("prefixed.b").record(1.0)
+    Metrics.setBuckets(none, for: "prefixed.b")
+    let all = reader.collect().filter { $0.meter == "prefixed" }
+    reader.shutdown()
+    var bounds: F64[][] = []
+    for metric in all {
+        if case .Histogram(let h) = metric.points[0].value {
+            bounds.append(h.boundaries)
+        }
+    }
+
+    expect(bounds[0] == [3.0] && bounds[1].count == 15 && bounds[2] == [2.0], "\(bounds)")
+}
+
+// What a callback watches, which says when it is let go of.
+@immutable
+final class Watched {
+    let value = 7
+    let gone: Atomic<Int>
+
+    init(_ gone: Atomic<Int>) {
+        self.gone = gone
+    }
+
+    deinit {
+        gone.add(1)
+    }
+}
+
+fn watching(_ meter: Meter, _ name: String, _ gone: Atomic<Int>, _ asked: Atomic<Int>) -> ObservableInstrument<Int> {
+    let watched = Watched(gone)
+    return meter.observableGauge(name) { () in
+        asked.add(1)
+        return [Measurement(watched.value)]
+    }
+}
+
+fn namesOf(_ reader: MetricReader, _ meter: String) -> String[] {
+    return reader.collect().filter { $0.meter == meter }.map { $0.name }
+}
+
+// An observable instrument canceled is asked no more, and what its callback
+// held ends (#3385).
+@test
+fn aCanceledInstrumentIsAskedNoMore() {
+    let reader = MetricReader()
+    let gone = Atomic(0)
+    let asked = Atomic(0)
+    let meter = Meter("cancels")
+    let first = watching(meter, "first", gone, asked)
+    let second = watching(meter, "second", gone, asked)
+    expect(namesOf(reader, "cancels") == ["first", "second"])
+    first.cancel()
+    first.cancel()
+    assertEqual(gone.load(), 1)
+    expect(namesOf(reader, "cancels") == ["second"])
+    assertEqual(asked.load(), 3)
+    expect(second.name == "second")
+    meter.close()
+    reader.shutdown()
+}
+
+@test
+fn aClosedMeterIsCollectedNoMore() {
+    let reader = MetricReader()
+    let gone = Atomic(0)
+    let asked = Atomic(0)
+    let meter = Meter("closes")
+    let counter = meter.counter("counted")
+    counter.add(1)
+    let gauge = watching(meter, "watched", gone, asked)
+    // One of the same name is another.
+    let other = Meter("closes")
+    other.counter("other").add(1)
+    expect(namesOf(reader, "closes") == ["counted", "watched", "other"])
+    meter.close()
+    meter.close()
+    assertEqual(gone.load(), 1)
+    counter.add(1)
+    counter.add(1, [KeyValue("a", 1)])
+    gauge.cancel()
+    meter.counter("late").add(1)
+    _ = watching(meter, "late", gone, asked)
+    assertEqual(gone.load(), 2)
+    expect(namesOf(reader, "closes") == ["other"])
+    assertEqual(asked.load(), 1)
+    other.close()
+    expect(namesOf(reader, "closes").isEmpty)
+    reader.shutdown()
+}

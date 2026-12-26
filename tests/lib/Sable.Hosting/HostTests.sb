@@ -535,3 +535,40 @@ fn systemdIsToldOfAReloadOnlyWhileTheHostRuns() async {
     let all = told.joined(separator: " ")
     expect(all.hasPrefix("READY=1 RELOADING=1 READY=1 RELOADING=1 ") && all.hasSuffix("STOPPING=1"), all)
 }
+
+// What is logged, put down as a record's lines.
+@immutable
+final class RecordedLog: LogSink {
+    let record: Record
+
+    init(_ record: Record) {
+        self.record = record
+    }
+
+    fn write(_ entry: LogRecord) {
+        record.add(entry.message)
+    }
+}
+
+// #3898: as one after a SIGHUP, or 'Host.reload', does.
+@test
+fn aReloadAfterAFilesChangeThatFailsIsLogged() async {
+    let directory = try! Temp.directory()
+    let file = directory.path.appending("settings.toml")
+    try! File.write(file, "level = \"Info\"\n")
+    let record = Record()
+    let clock = FakeHostClock()
+    let builder = quietBuilder(clock)
+    builder.logging.minimumLevel = .Error
+    builder.logging.sinks = [RecordedLog(record)]
+    builder.configuration.addFile(file, reloadOnChange: true)
+    let host = try! await builder.build()
+    let running = Task.spawn { await outcome(host) }
+    _ = await host.lifetime.started.cancellationRequested()
+    try! File.write(file, "level = \n")
+    await clock.pass(.milliseconds(250))
+    await record.awaitLine("the configuration was not reloaded")
+    expect(host.configuration.refusal != none && host.configuration.value("level") == "Info")
+    host.lifetime.requestStop()
+    assertEqual(await running.value, "")
+}

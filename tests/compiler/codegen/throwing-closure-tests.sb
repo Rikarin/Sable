@@ -1,0 +1,139 @@
+//@ run: run
+// A closure that throws is taken apart where it is called, as one that does
+// not is (#2073): its errors go where the call's would.
+//=== a-closure-that-throws-costs-no-object
+//@ stderr: grep -o sable: allocations \d+, retains \d+
+//@ env: SABLE_STATS=1
+module Test
+union Bad: Error { Oops(Int) }
+final class Dog {
+    var name: String = "d"
+    var n: Int = 1
+}
+
+fn eachThrowing(_ n: Int, _ body: (Int) throws(Bad) -> ()) throws(Bad) {
+    try body(n)
+    try body(n + 1)
+}
+
+@inline(never)
+fn note(_ d: Dog, _ s: String) -> Int => d.n &+ s.count
+
+@inline(never)
+fn throwing(_ xs: Int[], _ d: Dog) throws(Bad) -> Int {
+    var total = 0
+    var names = ""
+    for i in 0..<xs.count {
+        try eachThrowing(i) { (k: Int) throws(Bad) -> () in
+            total &+= note(d, names) &+ k
+            if k < 0 {
+                names = "x\(k)"
+                throw .Oops(k)
+            }
+        }
+    }
+
+    return total + names.count
+}
+
+@main
+fn main() {
+    let dog = Dog()
+    let xs = Int[](repeating: 3, count: 100)
+    var total = 0
+    for _ in 0..<100 {
+        total += try! throwing(xs, dog)
+    }
+
+    print("\(total)")
+}
+//=== a-closure-that-throws-on-its-second-call-leaves-what-it-captured
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+@immutable
+final class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("item \(n) goes") }
+}
+
+union Bad: Error {
+    held(Item)
+    plain
+}
+
+enum Odd: Error { three }
+
+fn twice(_ body: (Int) throws(Bad) -> Item) throws(Bad) -> Int {
+    let first = try body(1)
+    let second = try body(2)
+    return first.n + second.n
+}
+
+fn ends(_ throwsAt: Int) -> String {
+    var names = ""
+    var last: Item? = none
+    var text = ""
+    do {
+        let sum = try twice { (k: Int) throws(Bad) -> Item in
+            names += "\(k)"
+            last = Item(k * 10)
+            if k == throwsAt {
+                throw .held(Item(k * 100))
+            }
+
+            return Item(k)
+        }
+        text = "sum \(sum)"
+    } catch .held(let item) {
+        text = "held \(item.n)"
+    } catch {
+        text = "plain"
+    }
+
+    return "\(text) \(names) \(last?.n ?? -1)"
+}
+
+// Called in a loop, and both kept whole and called.
+fn kept(_ n: Int) throws(Bad) -> Int {
+    var count = 0
+    let step = { (k: Int) throws(Bad) -> Int in
+        count += k
+        if count > 10 {
+            throw .plain
+        }
+
+        return count
+    }
+    var sum = 0
+    for i in 0..<n {
+        sum += try step(i)
+    }
+
+    return sum
+}
+
+// Rethrown through a helper of the library's, with a defer on the way.
+fn mapped(_ xs: Int[], _ log: inout String) -> Int[]? {
+    var seen = 0
+    defer { log += "seen \(seen) " }
+    return try? xs.map({ (x: Int) throws -> Int in
+        seen += 1
+        if x == 3 {
+            throw Odd.three
+        }
+
+        return x * 2
+    })
+}
+
+@main
+fn main() {
+    print(ends(0))
+    print(ends(1))
+    print(ends(2))
+    print("\((try? kept(4)) ?? -1) \((try? kept(9)) ?? -1)")
+    var log = ""
+    print("\(mapped([1, 2], &log) ?? []) \(mapped([1, 3, 5], &log) ?? []) \(log)")
+}

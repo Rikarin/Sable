@@ -6,6 +6,7 @@ module InMemoryFileSystemTests
 
 import Sable.Concurrency
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -114,10 +115,10 @@ fn whatTheDiskWouldRefuseIsRefused() {
     refuses("NotFound(path: \"/nope\")") { _ = try files.readBytes("nope") }
     refuses("IsDirectory(path: \"/a\")") { _ = try files.readBytes("a") }
     refuses("NotFound(path: \"/x\")") { try files.write("x/y.txt", "y") }
-    refuses("NotADirectory(path: \"/a/b.txt\")") { try files.write("a/b.txt/c", "c") }
+    refuses("NotFound(path: \"/a/b.txt\")") { try files.write("a/b.txt/c", "c") }
     refuses("IsDirectory(path: \"/a\")") { try files.write("a", "c") }
     refuses("AlreadyExists(path: \"/a\")") { try files.createDirectory("a") }
-    refuses("NotADirectory(path: \"/a/b.txt\")") { try files.createDirectory("a/b.txt/c", recursive: true) }
+    refuses("AlreadyExists(path: \"/a/b.txt\")") { try files.createDirectory("a/b.txt/c", recursive: true) }
     refuses("NotADirectory(path: \"/a/b.txt\")") { _ = try files.list("a/b.txt") }
     refuses("NotFound(path: \"/q\")") { _ = try files.list("q") }
     refuses("IsDirectory(path: \"/a\")") { try files.removeFile("a") }
@@ -125,7 +126,8 @@ fn whatTheDiskWouldRefuseIsRefused() {
     refuses("NotADirectory(path: \"/a/b.txt\")") { try files.removeDirectory("a/b.txt") }
     refuses("DirectoryNotEmpty(path: \"/a\")") { try files.removeDirectory("a") }
     refuses("InvalidInput(path: \"/\")") { try files.removeDirectory("/", recursive: true) }
-    refuses("InvalidInput(path: \"/a/b.txt\")") { try files.copy(from: "a/b.txt", to: "a/b.txt", overwrite: false) }
+    refuses("InvalidInput(path: \"/a/b.txt\")") { try files.copy(from: "a/b.txt", to: "a/b.txt", overwrite: true) }
+    refuses("AlreadyExists(path: \"/a/b.txt\")") { try files.copy(from: "a/b.txt", to: "a/b.txt", overwrite: false) }
     try! files.write("a/c.txt", "c")
     refuses("AlreadyExists(path: \"/a/c.txt\")") { try files.copy(from: "a/b.txt", to: "a/c.txt", overwrite: false) }
     refuses("AlreadyExists(path: \"/a/c.txt\")") { try files.rename(from: "a/b.txt", to: "a/c.txt", overwrite: false) }
@@ -250,6 +252,15 @@ fn aFileIsReplacedWhole() throws {
             expect((try files.metadata(path)).permissions.mode == 0o640)
         }
 
+        // Those of the file there are kept, unless others are given.
+        try files.replaceContents(path, "three")
+        try files.replaceBytes(path, "four".utf8Bytes())
+        try files.replaceContents(path, "five", sync: false)
+        expect(try files.read(path) == "five")
+        if Platform.operatingSystem != .Windows && Platform.operatingSystem != .Wasi || !(files is DiskFileSystem) {
+            expect((try files.metadata(path)).permissions.mode == 0o640)
+        }
+
         assertEqual(try files.list(directory), ["state"])
         // What cannot be replaced is left, and so is nothing of the new.
         try files.createDirectory(directory + "/taken")
@@ -260,7 +271,7 @@ fn aFileIsReplacedWhole() throws {
         expectThrows(IoError.self) { try files.replaceBytes(directory + "/none/state", [1], permissions: FilePermissions(mode: 0o600)) }
     }
 
-    assertEqual(try memory.read("/x/state"), "two!", "a composite writes to its first layer")
+    assertEqual(try memory.read("/x/state"), "five", "a composite writes to its first layer")
     // A name alone is of the working directory.
     let name = "sable-replaced-example.txt"
     try File.replaceBytes(name, [1, 2])
@@ -269,4 +280,376 @@ fn aFileIsReplacedWhole() throws {
     }
 
     expect(try File.readBytes(name) == [1, 2])
+}
+
+// ---- Appending -----------------------------------------------------------------
+
+@test
+fn whatWasReadBeforeAnAppendDoesNotChange() throws {
+    let files = InMemoryFileSystem(["log": "a"], now: { UtcDateTime.unixEpoch })
+    let first = try files.readBytes("log")
+    try files.append("log", "b")
+    let second = try files.readBytes("log")
+    try files.append("log", "c")
+    assertEqual(first, [97])
+    assertEqual(second, [97, 98])
+    assertEqual(try files.read("log"), "abc")
+}
+
+// The child's half of the test below, which has the program count the bytes
+// it allocates. Run as a test of its own it counts none, and does nothing.
+@test
+fn childSideOfManyAppends() throws {
+    guard Environment.variable("SABLE_TEST_APPENDS") != none else {
+        return
+    }
+
+    let files = InMemoryFileSystem()
+    let line = U8[](repeating: 65, count: 100)
+    let before = MemoryStatistics.current().bytesAllocated
+    for _ in 0..<2000 {
+        try files.appendBytes("log", line)
+    }
+
+    let made = MemoryStatistics.current().bytesAllocated - before
+    assertEqual(try files.readBytes("log").count, 200_000)
+    // A copy of the file for each would be 200 MB (#3370).
+    expect(made > 200_000 && made < 4_000_000, "\(made)")
+}
+
+@test
+fn manyAppendsCopyTheFileFewTimes() async throws {
+    let program = Environment.executablePath
+    try skip(if: program == none, "this program's path is not known")
+    let done = try await Command("\(program!)").arguments(["--run-test", "InMemoryFileSystemTests.childSideOfManyAppends"])
+        .environment("SABLE_TEST_APPENDS", "1").environment("SABLE_STATS", "1").output()
+    expect(done.succeeded, done.errors)
+}
+
+// ---- Paths the disk refuses ----------------------------------------------------
+
+// The name of the error the call throws, or what it gives.
+fn answer(_ call: () throws(IoError) -> String) -> String {
+    do {
+        return try call()
+    } catch {
+        return "\(error)".splitOnce("(")?.0 ?? "\(error)"
+    }
+}
+
+// What the file system answers, by call, for the path as it is written,
+// each in a directory of its own with a file 'f' and 'd/e/a'.
+fn answers(_ files: any FileSystem, _ root: String, _ path: String) throws -> [String: String] {
+    var said: [String: String] = [:]
+    var turns = 0
+    let ask = { (name: String, call: (String, String) throws(IoError) -> String) throws in
+        turns += 1
+        let own = "\(root)/\(turns)"
+        try files.createDirectory(own + "/d/e", recursive: true)
+        try files.write(own + "/f", "f")
+        try files.write(own + "/d/e/a", "a")
+        said[name] = answer { () throws(IoError) in try call(path.isEmpty ? "" : own + "/" + path, own) }
+    }
+
+    let mode = FilePermissions(mode: 0o644)
+    try ask("read", { (at, _) throws(IoError) in "\(try files.readBytes(at).count)" })
+    try ask("metadata", { (at, _) throws(IoError) in "\(try files.metadata(at).kind)" })
+    try ask("exists", { (at, _) throws(IoError) in "\(files.exists(at)) \(files.directoryExists(at))" })
+    try ask("list", { (at, _) throws(IoError) in "\(try files.list(at))" })
+    try ask("write", { (at, _) throws(IoError) in
+        try files.write(at, "x")
+        return "ok"
+    })
+
+    try ask("append", { (at, _) throws(IoError) in
+        try files.append(at, "x")
+        return "ok"
+    })
+
+    try ask("replace", { (at, _) throws(IoError) in
+        try files.replaceBytes(at, [1], permissions: mode)
+        return "ok"
+    })
+
+    try ask("create", { (at, _) throws(IoError) in
+        try files.createDirectory(at)
+        return "ok"
+    })
+
+    try ask("create all", { (at, _) throws(IoError) in
+        try files.createDirectory(at, recursive: true)
+        return "ok"
+    })
+
+    try ask("remove file", { (at, _) throws(IoError) in
+        try files.removeFile(at)
+        return "ok"
+    })
+
+    try ask("remove directory", { (at, _) throws(IoError) in
+        try files.removeDirectory(at)
+        return "ok"
+    })
+
+    try ask("remove all", { (at, _) throws(IoError) in
+        try files.removeDirectory(at, recursive: true)
+        return "ok"
+    })
+
+    try ask("rename from", { (at, own) throws(IoError) in
+        try files.rename(from: at, to: own + "/to")
+        return "ok"
+    })
+
+    try ask("rename to", { (at, own) throws(IoError) in
+        try files.rename(from: own + "/f", to: at)
+        return "ok"
+    })
+
+    try ask("copy from", { (at, own) throws(IoError) in
+        try files.copy(from: at, to: own + "/to")
+        return "ok"
+    })
+
+    try ask("copy to", { (at, own) throws(IoError) in
+        try files.copy(from: own + "/f", to: at, overwrite: false)
+        return "ok"
+    })
+
+    return said
+}
+
+// The same calls on the disk and in memory answer alike (#3369): those the
+// disk's calls refuse before they ask the system among them.
+@test(arguments: ["", "f", "f/", "d", "d/", "d/e/", "new", "new/", "no/x", "no/", "f/x", "f/x/", "a\u{0}b", "d\u{0}"])
+fn aPathIsRefusedAsTheDiskRefusesIt(path: String) throws {
+    let temp = try Temp.directory()
+    let memory = try answers(InMemoryFileSystem(), "/r", path)
+    // All that differ at once, for a system that is not at hand.
+    var differ: String[] = []
+    for (call, onDisk) in try answers(DiskFileSystem(), temp.path.string!, path) {
+        // A system's own words, which differ from one to the next.
+        let known = call == "copy to" && path.hasPrefix("d") && !path.contains("\u{0}") || call == "rename to" && path.hasPrefix("f/x")
+        // macOS does not find a directory to make where a file is, 'f/'.
+        let isMissing = path == "f/" && call.hasPrefix("create") && onDisk == "IoError.NotFound"
+        if !known && !isMissing && memory[call]! != onDisk {
+            differ.append("\(call): \(memory[call]!) in memory, \(onDisk) on the disk")
+        }
+    }
+
+    assertEqual(differ, [])
+}
+
+// One that ends in '.' or '..' names nothing to remove, replace, rename or
+// copy to; '..' within one is taken as it reads.
+@test(arguments: ["d/.", "d/e/.."])
+fn aPathThatEndsInADotNamesNothingToRemove(path: String) throws {
+    let temp = try Temp.directory()
+    let memory = try answers(InMemoryFileSystem(), "/r", path)
+    let disk = try answers(DiskFileSystem(), temp.path.string!, path)
+    for call in ["read", "metadata", "exists", "list", "write", "create", "create all", "remove file", "remove directory", "remove all", "rename from", "rename to", "copy from", "copy to", "replace"] {
+        assertEqual(memory[call]!, disk[call]!, call)
+    }
+
+    assertEqual(memory["remove all"], "IoError.InvalidInput")
+}
+
+/// A file system whose disk is full after two bytes of a file.
+struct Full: FileSystem {
+    let files: InMemoryFileSystem
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] => try files.readBytes(path)
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.writeBytes(path, bytes[..<2])
+        throw .Os(path: "full", code: 28)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        throw .Os(path: "full", code: 28)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata => try files.metadata(path, followLinks: followLinks)
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try files.list(path)
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken => try files.watch(filter)
+}
+
+// A write that fails half way leaves the old file, and nothing beside it
+// (#3342), where `write` leaves half of the new one.
+@test
+fn whatCannotBeWrittenWholeIsNotWritten() throws {
+    let full = Full(files: InMemoryFileSystem(["settings": "the old"]))
+    expectThrows(IoError.self) { try full.replaceContents("settings", "the new") }
+    expect(try full.read("settings") == "the old")
+    expectThrows(IoError.self) { try full.replaceBytes("made", "the new".utf8Bytes()) }
+    assertEqual(try full.list("."), ["settings"])
+    expectThrows(IoError.self) { try full.write("settings", "the new") }
+    expect(try full.read("settings") == "th")
+}
+
+/// Whose files keep a list of the names they were written by.
+@immutable
+final class Named: FileSystem {
+    let files: InMemoryFileSystem = InMemoryFileSystem()
+    let names: Mutex<String[]> = Mutex([])
+
+    init() { }
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] => try files.readBytes(path)
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        names.withLock { $0.append(path.filePath.string ?? "") }
+        try files.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata => try files.metadata(path, followLinks: followLinks)
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try files.list(path)
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken => try files.watch(filter)
+}
+
+// Two that write one file at once write two files beside it: the name was the
+// same for both.
+@test
+fn eachWritingHasANameOfItsOwn() throws {
+    let files = Named()
+    try files.replaceContents("a", "1")
+    try files.replaceContents("a", "2")
+    let names = files.names.withLock { $0 }
+    require(names.count == 2)
+    expect(names[0] != names[1])
+    expect(names.allSatisfy { $0.hasPrefix("a.") && $0.hasSuffix(".partial") })
+    assertEqual(try files.list("."), ["a"])
+}
+
+// The permissions of the file that was there, whatever the umask, which is
+// not applied to them a second time; others where they are given.
+@test(skip(if: Platform.operatingSystem == .Windows || Platform.operatingSystem == .Wasi, "it has no permissions like these"))
+fn aReplacedFileKeepsWhoMayDoWhat() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("run")
+    try File.write(path, "old")
+    for mode in [0o777, 0o600, 0o666, 0o440] {
+        try File.setPermissions(path, FilePermissions(mode: mode))
+        try File.replaceContents(path, "a", sync: false)
+        assertEqual((try File.metadata(path)).permissions.mode, mode)
+        try File.replaceBytes(path, [1])
+        assertEqual((try File.metadata(path)).permissions.mode, mode)
+    }
+
+    try File.replaceContents(path, "b", permissions: FilePermissions(mode: 0o600))
+    assertEqual((try File.metadata(path)).permissions.mode, 0o600)
+    // Run by its owner's rights it is not.
+    try File.setPermissions(path, FilePermissions(mode: 0o4755))
+    try File.replaceContents(path, "c")
+    assertEqual((try File.metadata(path)).permissions.mode, 0o755)
+    assertEqual(try Directory.list(temp.path), ["run"])
+}
+
+// A text longer than the pieces it is written in.
+@test
+fn aLongTextIsPutInPlaceWhole() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("long")
+    let text = String[](repeating: "seven é", count: 30_000).joined()
+    try File.replaceContents(path, text, sync: false)
+    expect(try File.read(path) == text)
+}
+
+// A directory of many names in several layers is listed in order, each name
+// once, and in a time that grows as they do.
+@test
+fn layersOfManyNamesAreListedOnce() throws {
+    let count = 30_000
+    var lower: [String: String] = [:]
+    var upper: [String: String] = [:]
+    for i in 0..<count {
+        lower["x/\(100_000 + i)"] = ""
+        upper["x/\(100_000 + i + count / 2)"] = ""
+    }
+
+    let files = CompositeFileSystem([InMemoryFileSystem(upper), InMemoryFileSystem(), InMemoryFileSystem(lower)])
+    let names = try files.list("x")
+    assertEqual(names.count, count + count / 2)
+    expect(names == (0..<names.count).map { "\(100_000 + $0)" }.toArray())
+}
+
+// Every file system says of a directory what it holds and what each is; and
+// one that has no way of its own asks for each.
+@test
+fn entriesHaveTheirKinds() throws {
+    let temp = try Temp.directory()
+    let memory = InMemoryFileSystem(["x/b": "b", "x/a/c": "c", "x/z": "z", "y": "y"])
+    let over = InMemoryFileSystem(["x/z/d": "d", "x/e": "e"])
+    let root = temp.path.appending("x")
+    try Directory.create(root.appending("a"), recursive: true)
+    try File.write(root.appending("b"), "b")
+    try File.write(root.appending("z"), "z")
+    let said = { (files: any FileSystem, path: FilePath) throws in
+        return (try files.entries(path)).map { "\($0.name) \($0.kind)" }
+    }
+
+    let all = ["a Directory", "b File", "z File"]
+    assertEqual(try said(memory, FilePath("x")), all)
+    assertEqual(try said(DiskFileSystem(), root), all)
+    assertEqual(try said(Plain(files: memory), FilePath("x")), all)
+    // What went since it was listed does not come.
+    assertEqual(try said(Plain(files: memory, gone: ["q"]), FilePath("x")), all)
+    // Of a name two layers have, the first says what it is.
+    assertEqual(try said(CompositeFileSystem([over, memory]), FilePath("x")), ["a Directory", "b File", "e File", "z Directory"])
+    assertEqual(try said(CompositeFileSystem([over, memory]), FilePath(".")), ["x Directory", "y File"])
+    for files in [memory, Plain(files: memory), CompositeFileSystem([over, memory])] as (any FileSystem)[] {
+        expectThrows(IoError.self) { _ = try files.entries("x/b") }
+        expectThrows(IoError.self) { _ = try files.entries("none") }
+        assertEqual((try files.entries("x")).map { $0.name }, try files.list("x"))
+    }
+
+    expectThrows(IoError.self) { _ = try DiskFileSystem().entries(root.appending("b")) }
 }

@@ -324,6 +324,9 @@ fn subcommandsHaveTheirOwnHelp() {
           -m, --message <message>
           -h, --help               Show this help
 
+        Global options:
+          -q, --quiet
+
         """)) {
         _ = try git().parse(["commit", "--help"])
     }
@@ -456,7 +459,7 @@ fn aCommandsHelpMayBeWrittenOut() {
     expectThrows(ArgumentParseError.HelpRequested(text: "usage: cc fmt [paths...]")) {
         _ = try driver().parse(["fmt", "-h"])
     }
-    expectThrows(ArgumentParseError.HelpRequested(text: "Usage: cc tool [options]\n\nOptions:\n  -h, --help  Show this help\n")) {
+    expectThrows(ArgumentParseError.HelpRequested(text: "Usage: cc tool [options]\n\nOptions:\n  -h, --help         Show this help\n\nGlobal options:\n  -v, --verbose\n  -j, --jobs <jobs>\n")) {
         _ = try driver().parse(["tool", "x", "--help"])
     }
     expect(driven(["fmt", "--check"]) == "fmt check")
@@ -664,4 +667,181 @@ fn aLongValueIsSplitWithoutAnAllocationForEachCharacter() {
     }
 
     assertEqual(counts[2], counts[1])
+}
+
+@test(arguments: [
+    (["x", "y", "z"], true, "x,y -> z"),
+    (["x", "-f", "z"], true, "x -> z"),
+    (["x", "--", "y", "-z"], true, "x,y -> -z"),
+    (["x"], true, "error: '<to>' is required"),
+    ([], true, "error: '<from>' is required"),
+    (["x"], false, " -> x"),
+    (["x", "y", "z"], false, "x,y -> z"),
+    ([], false, "error: '<to>' is required"),
+])
+fn whatFollowsARepeatingArgumentGetsTheLastValues(_ arguments: String[], _ needed: Bool, _ expected: String) {
+    let parser = ArgumentParser("cp").flag("force", short: 'f').argument("from", isRequired: needed, repeats: true).argument("to")
+    expect(parser.usage() == (needed ? "Usage: cp [options] <from>... <to>" : "Usage: cp [options] [<from>...] <to>"))
+    do {
+        let parsed = try parser.parse(arguments)
+        expect(parsed.values("from").joined(separator: ",") + " -> " + (parsed.value("to") ?? "none") == expected)
+        expect(parsed.contains("from") == (parsed.values("from").count > 0))
+    } catch {
+        expect("error: " + error.description() == expected)
+    }
+}
+
+@test
+fn eachArgumentAfterARepeatingOneGetsAValue() throws {
+    let parser = ArgumentParser("x").argument("first").argument("many", repeats: true).argument("a").argument("b")
+    let parsed = try parser.parse(["1", "2", "3", "4", "5"])
+    expect(parsed.value("first") == "1" && parsed.values("many") == ["2", "3"] && parsed.value("a") == "4" && parsed.value("b") == "5")
+    do {
+        _ = try parser.parse(["1", "2", "3"])
+        fail("'<b>' was given")
+    } catch {
+        expect(error.description() == "'<b>' is required")
+    }
+
+    let repeating = ArgumentParser("x").argument("many", repeats: true)
+    expectPanic("'<more>' cannot repeat after '<many>'") { _ = repeating.argument("more", repeats: true) }
+    expectPanic("'<rest>' cannot repeat after '<many>'") { _ = repeating.argument("rest", trailing: true) }
+    expectPanic("'<last>' cannot be left out after '<many>'") { _ = repeating.argument("last", isRequired: false) }
+    expectPanic("'<last>' cannot be left out after '<many>'") { _ = repeating.argument("last", defaultValue: "x") }
+}
+
+@test
+fn aSwitchWithNoNameIsNoOption() throws {
+    expect(try ArgumentParser("x").keepingUnknown("rest").parse(["-=x", "a"]).values("rest") == ["-=x", "a"])
+    expect(try ArgumentParser("x").argument("rest", trailing: true).parse(["-=x", "-v"]).values("rest") == ["-=x", "-v"])
+    expect(try ArgumentParser("x").option("eq").parse(["--eq=-=x"]).value("eq") == "-=x")
+    do {
+        _ = try ArgumentParser("x").flag("verbose", short: 'v').parse(["-=x"])
+        fail("'-=x' was taken")
+    } catch {
+        expect(error == .UnknownOption(option: "-=x", suggestion: none))
+    }
+}
+
+@test
+fn aSubcommandsOptionIsCompletedBeforeItsParentsOfTheName() throws {
+    let tool = ArgumentParser("tool")
+        .option("level", environment: "TOOL_LEVEL", defaultValue: "outer")
+        .option("dir", isRequired: true)
+        .option("mode", defaultValue: "outer")
+        .subcommand(ArgumentParser("run")
+            .option("level", environment: "RUN_LEVEL", defaultValue: "inner")
+            .option("dir")
+            .option("mode", isRequired: true))
+    let plain = try tool.parse(["run", "--mode", "m"])
+    expect(plain.value("level") == "inner" && !plain.contains("dir") && plain.value("mode") == "m")
+    expect(try tool.parse(["run", "--mode", "m"], environment: ["TOOL_LEVEL": "o"]).value("level") == "inner")
+    expect(try tool.parse(["run", "--mode", "m"], environment: ["TOOL_LEVEL": "o", "RUN_LEVEL": "i"]).value("level") == "i")
+    do {
+        _ = try tool.parse(["run"])
+        fail("the parent's default was taken")
+    } catch {
+        expect(error == .MissingOption(option: "--mode"))
+    }
+}
+
+@test
+fn aDefaultIsSplitAsAGivenValueIs() throws {
+    let parser = ArgumentParser("x").option("features", environment: "FEATURES", defaultValue: "a, b", delimiters: ",")
+    expect(try parser.parse([]).values("features") == ["a", "b"])
+    expect(try parser.parse([], environment: ["FEATURES": "a, b"]).values("features") == ["a", "b"])
+    expect(try parser.parse(["--features", "a, b"]).values("features") == ["a", "b"])
+    let empty = try ArgumentParser("x").option("features", defaultValue: "", delimiters: ",").parse([])
+    expect(empty.contains("features") && empty.values("features").isEmpty)
+}
+
+@test
+fn anOptionNamedVersionOrHelpIsTheCommands() throws {
+    let cargo = ArgumentParser("cargo").version("cargo 1.90")
+        .subcommand(ArgumentParser("install").option("version").argument("crate"))
+        .subcommand(ArgumentParser("topics").option("help"))
+        .subcommand(ArgumentParser("exec").flag("version").argument("rest", isRequired: false, trailing: true))
+    let parsed = try cargo.parse(["install", "--version", "1.2", "serde"])
+    expect(parsed.value("version") == "1.2" && parsed.value("crate") == "serde")
+    expect(try cargo.parse(["topics", "--help", "build"]).value("help") == "build")
+    let exec = try cargo.parse(["exec", "--version", "ls", "--version"])
+    expect(exec.flag("version") && exec.values("rest") == ["ls", "--version"])
+    for arguments in [["--version"], ["topics", "--version"]] {
+        do {
+            _ = try cargo.parse(arguments)
+            fail("no version was shown")
+        } catch {
+            expect(error == .VersionRequested(text: "cargo 1.90\n"))
+        }
+    }
+
+    let own = ArgumentParser("x").version("1").option("version").option("help")
+    expect(own.switches() == ["--version", "--help", "-h"])
+    expect(own.help() == """
+        Usage: x [options]
+
+        Options:
+              --version <version>
+              --help <help>
+          -h                       Show this help
+
+        """)
+    expect(!own.completionScript(for: .Fish).contains("Show the version"))
+}
+
+// The help `--help` gives after the arguments.
+fn helped(_ parser: ArgumentParser, _ arguments: String[]) -> String {
+    do {
+        var all = arguments
+        all.append("--help")
+        _ = try parser.parse(all)
+        return "no help"
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+fn aSubcommandsHelpHasItsParentsOptions() {
+    let git = ArgumentParser("git").flag("quiet", short: 'q', help: "Say less")
+        .subcommand(ArgumentParser("commit", about: "Records").option("message", short: 'm', isRequired: true))
+    expect(helped(git, ["commit"]) == """
+        Records
+
+        Usage: git commit [options] --message <message>
+
+        Options:
+          -m, --message <message>
+          -h, --help               Show this help
+
+        Global options:
+          -q, --quiet              Say less
+
+        """)
+}
+
+@test
+fn aSubcommandsUsageHasWhatItsParentsRequire() {
+    let git = ArgumentParser("git")
+        .option("dir", short: 'd', isRequired: true)
+        .option("level", short: 'l', help: "The outer")
+        .flag("secret", isHidden: true)
+        .subcommand(ArgumentParser("remote").flag("all", short: 'd')
+            .subcommand(ArgumentParser("add").option("level", help: "The inner").argument("name")))
+    // The nearest option of a name, and of a letter, is the one there is.
+    expect(helped(git, ["remote", "add"]) == """
+        Usage: git remote add [options] --dir <dir> <name>
+
+        Arguments:
+          <name>
+
+        Options:
+              --level <level>  The inner
+          -h, --help           Show this help
+
+        Global options:
+          -d, --all
+              --dir <dir>
+
+        """)
 }

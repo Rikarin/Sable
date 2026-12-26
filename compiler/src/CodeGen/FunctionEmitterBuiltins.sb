@@ -250,6 +250,7 @@ extension FunctionEmitter {
             // and the end of it: for the passes, not for the machine.
             case "address_to_int", "address_begin", "object_address" => define(builtin, builder.convert(.PointerToInteger, given(0), to: .i64))
             case "address_end", "slice_end", "forget"                => { }
+            case "enum_case"                                         => enumCase(builtin)
             case let moved where SilBuiltins.movesAddress(moved) => {
                 let from = builder.binary(.Subtract, builder.convert(.PointerToInteger, given(0), to: .i64), builder.convert(.PointerToInteger, given(1), to: .i64))
                 let size = LlvmEmitter.size((builtin.operands[1].type as! AddressType).pointee)
@@ -518,8 +519,8 @@ extension FunctionEmitter {
             // it, so that what it guards is laid out and allocated cold.
             case "unlikely" => define(builtin, builder.call("llvm.expect.i1", .i1, [given(0), builder.boolean(false)]))
             case "ref_is_unique" => {
-                if let address = builtin.operands[0].type as? AddressType, address.pointee is ArrayType {
-                    define(builtin, refIsUniqueArray(given(0)))
+                if let address = builtin.operands[0].type as? AddressType, let arrayType = address.pointee as? ArrayType {
+                    define(builtin, refIsUniqueArray(given(0), arrayType))
                 } else {
                     define(builtin, refIsUnique(builtin.operands[0]))
                 }
@@ -991,9 +992,12 @@ extension FunctionEmitter {
 
     /// Whether the buffer of the array in a place has no other reference to
     /// it: the empty array, which has none, is. An immortal one is not, as
-    /// its count is never 1.
-    fn refIsUniqueArray(_ slot: LlvmValue) -> LlvmValue {
+    /// its count is never 1; nor is one of another kind than the array's own,
+    /// a mapped file's bytes, which are read and never the array's to write
+    /// (makeUnique).
+    fn refIsUniqueArray(_ slot: LlvmValue, _ arrayType: ArrayType) -> LlvmValue {
         let builder = self.builder
+        let metadata = arrayMetadataOf(arrayType)
         let empty = builder.block("unique.empty")
         let check = builder.block("unique.check")
         let done = builder.block("unique.done")
@@ -1003,7 +1007,8 @@ extension FunctionEmitter {
         builder.branch(done)
         builder.start(check)
         let strong = builder.load(.i32, builder.partAddress(array, RuntimeRecord.objectHeader, [1]), align: 4, ordering: .Acquire)
-        let sole = builder.compare(.Equal, strong, builder.integer(.i32, 1))
+        let type = builder.load(.pointer, builder.partAddress(array, RuntimeRecord.objectHeader, [0]), facts: LoadFacts.header)
+        let sole = builder.binary(.And, builder.compare(.Equal, strong, builder.integer(.i32, 1)), builder.compare(.Equal, type, metadata))
         builder.branch(done)
         builder.start(done)
         return builder.phi(.i1, [(value: builder.boolean(true), from: empty), (value: sole, from: check)])

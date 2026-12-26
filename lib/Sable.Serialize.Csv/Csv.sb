@@ -1,12 +1,14 @@
 module Sable.Serialize.Csv
 
+import Sable.IO
 import Sable.Serialize
 
 /// CSV (RFC 4180, and the dialects of CsvDialect): records from text and
 /// back, and Serializable values as records, as Rust's `csv` with serde has
 /// them — a sequence of structs, the first one's fields' names the header,
-/// an optional's none an empty field. A record at a time, CsvReader and
-/// CsvWriter.
+/// an optional's none an empty field. A record at a time, for what is too
+/// long to hold, `records`, and the `decode` of a CsvReader and the `write`
+/// of a CsvWriter.
 ///
 /// ```sable
 /// @derive(Serializable)
@@ -64,11 +66,91 @@ public struct Csv {
         return try encoder.text()
     }
 
+    /// The same as its UTF-8.
+    public static fn encodeBytes<T: Serializable>(_ value: T, dialect: CsvDialect = CsvDialect()) throws(SerializeError) -> U8[] {
+        let encoder = CsvEncoder(dialect: dialect)
+        try value.encode(to: encoder)
+        return try encoder.bytes()
+    }
+
     /// The value of the type the CSV text holds: a sequence of records. Where
     /// the dialect has a header, the first record is that and no part of the
     /// value, whatever the type: records without names, as `String[][]` has
     /// them, are read whole with `hasHeader: false`.
-    public static fn decode<T: Serializable>(_ type: T.Type, from text: String, dialect: CsvDialect = CsvDialect()) throws(SerializeError) -> T {
-        return try T.decode(from: try CsvDecoder.parse(text, dialect: dialect))
+    ///
+    /// Where `rejectUnknownMembers`, a column of the header that nothing of
+    /// the type reads, in any of the records, is `SerializeError.UnknownMember`
+    /// at the first of them; otherwise it is passed over.
+    ///
+    /// ```sable
+    /// @derive(Serializable)
+    /// struct Bloom {
+    ///     @serialize(defaulted)
+    ///     var levels: Int = 6
+    /// }
+    /// do {
+    ///     _ = try Csv.decode(Bloom[].self, from: "lvls\n3\n", rejectUnknownMembers: true)
+    /// } catch {
+    ///     assert(error.description() == "$[0]: 'lvls' is not a member of the type")
+    /// }
+    /// ```
+    public static fn decode<T: Serializable>(
+        _ type: T.Type,
+        from text: String,
+        dialect: CsvDialect = CsvDialect(),
+        rejectUnknownMembers: Bool = false
+    ) throws(SerializeError) -> T {
+        return try decode(type, try CsvDecoder.parse(text, dialect: dialect, rejectUnknownMembers: rejectUnknownMembers))
+    }
+
+    /// The same of the records the bytes are, as UTF-8.
+    public static fn decode<T: Serializable>(
+        _ type: T.Type,
+        fromBytes bytes: U8[:],
+        dialect: CsvDialect = CsvDialect(),
+        rejectUnknownMembers: Bool = false
+    ) throws(SerializeError) -> T {
+        return try decode(type, try CsvDecoder.parse(bytes: bytes, dialect: dialect, rejectUnknownMembers: rejectUnknownMembers))
+    }
+
+    static fn decode<T: Serializable>(_ type: T.Type, _ root: CsvDecoder) throws(SerializeError) -> T {
+        let value = try T.decode(from: root)
+        try root.requireEveryMemberRead()
+        return value
+    }
+
+    /// Each record of what the source reads, decoded as the type once its
+    /// bytes have come: what `for try await` goes through, for CSV too long
+    /// to hold. One record is held at a time, of `maximumRecordBytes` at
+    /// most. From a Reader, and where the reader is wanted too, `next(from:)`
+    /// and `decode` of a CsvReader are the same. `rejectUnknownMembers` is
+    /// as in `CsvReader.decode`.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// @derive(Serializable)
+    /// struct Part {
+    ///     var sku: String
+    ///     var qty: Int
+    /// }
+    /// fn total<R: AsyncReader>(_ body: R) async throws(CsvError) -> Int {
+    ///     var sum = 0
+    ///     for try await part in Csv.records(of: Part.self, reading: body) {
+    ///         sum += part.qty
+    ///     }
+    ///     return sum
+    /// }
+    ///
+    /// var file = MemoryStream(try! Csv.encodeBytes([Part(sku: "A-1", qty: 3), Part(sku: "B-2", qty: 4)]))
+    /// var reader = CsvReader.streaming()
+    /// var sum = 0
+    /// while try! reader.next(from: &file) {
+    ///     sum += (try! reader.decode(Part.self)).qty
+    /// }
+    /// assert(sum == 7)
+    /// ```
+    public static fn records<T: Serializable, R: AsyncReader>(of type: T.Type, reading source: R, dialect: CsvDialect = CsvDialect(), rejectUnknownMembers: Bool = false) -> CsvRecordSequence<T, R> {
+        return CsvRecordSequence(source: source, dialect: dialect, rejectUnknownMembers: rejectUnknownMembers)
     }
 }

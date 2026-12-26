@@ -451,6 +451,7 @@ extension SilGen {
         // the other: SymbolPaths gives them two, and this is where it has
         // not (#2142).
         if let named = symbol as? NamedTypeSymbol {
+            nameBody(around: named)
             let definition = named.originalDefinition
             let first = definitionsByName.orInsert(type.name, definition)
             if first !== definition {
@@ -865,6 +866,11 @@ extension SilGen {
 
     /// A struct, class, actor, union or enum (SilGen.cs:2690-2851).
     fn lowerNamed(_ named: NamedTypeSymbol) -> SilType? {
+        if named.isConstructed, let why = TypeBinder.unmetPredicates(named, named.typeArguments).first {
+            unmetInstance = unmetInstance ?? (type: named, why: why)
+            return none
+        }
+
         if !named.isGenericDefinition && named.typeKind == .Struct {
             // A generator's sequence or iterator: what it captured, and the
             // body's state.
@@ -965,10 +971,11 @@ extension SilGen {
         classType.subclassedElsewhere = seen.subclassed || !named.originalDefinition.isFinal && SilType.mentionsOpaque(classType)
         classType.namedElsewhere = seen.named || SilType.mentionsOpaque(classType)
         classType.isOpen = named.originalDefinition.isOpen
+        classType.isAbstract = named.originalDefinition.isAbstract
 
         // A superclass's fields come first, where they are in it.
-        if let superclass = SilGen.superclassOf(named.originalDefinition) {
-            guard let superType = lower(TypeSubstitution.forType(named).apply(superclass)) as? ClassType else {
+        if let superclass = named.superclass {
+            guard let superType = lower(superclass) as? ClassType else {
                 return none
             }
 
@@ -1031,7 +1038,9 @@ extension SilGen {
     /// lowered whole sees every one. A unit sees those of its own files: an
     /// 'open' class may have others in any package that depends on its own,
     /// and one that is not final in the module's other files, where another
-    /// unit has them. What the other units declare is not looked at, though
+    /// unit has them. One a generic class inherits from, or a class of a
+    /// generic body, has such subclasses wherever an instance of that one
+    /// is made. What the other units declare is not looked at, though
     /// the compilation may have it: a unit is kept by what it depends on,
     /// and would not be compiled again as a subclass is added to it.
     fn seenElsewhere(_ named: NamedTypeSymbol) -> (subclassed: Bool, named: Bool) {
@@ -1048,7 +1057,7 @@ extension SilGen {
         let access = declared.declaredAccessibility
         let isOfFile = access == .Private && declared.containingSymbol is ModuleSymbol
         let whole = ownsOrWhole(tree) && (isOfFile || ownsModule(of: tree))
-        let isSubclassed = !declared.isFinal && (declared.isOpen || !whole)
+        let isSubclassed = !declared.isFinal && (declared.isOpen || !whole || madeElsewhere.contains(declared))
         return (subclassed: isSubclassed, named: !whole || access == .Public || access == .Package)
     }
 
@@ -1235,12 +1244,12 @@ extension SilGen {
     }
 
     fn inlineField(_ type: TypeSymbol) -> SilType? {
-        if let optional = type as? OptionalTypeSymbol, let reference = optional.underlyingType as? ReferenceTypeSymbol, reference.pool == none,
+        if let optional = type as? OptionalTypeSymbol, let reference = optional.underlyingType as? ReferenceTypeSymbol,
             let bytes = SilGen.width(reference.relativeWidth), let target = lower(reference.referencedType) as? StructType, target.isInline {
             return RelativeReferenceType(target, bytes, true)
         }
 
-        if let reference = type as? ReferenceTypeSymbol, reference.pool == none, let bytes = SilGen.width(reference.relativeWidth),
+        if let reference = type as? ReferenceTypeSymbol, let bytes = SilGen.width(reference.relativeWidth),
             let target = lower(reference.referencedType) as? StructType, target.isInline {
             return RelativeReferenceType(target, bytes, false)
         }
@@ -1577,7 +1586,7 @@ extension SilGen {
             }
 
             // 'class D<U>: C<U[]>': a D<Int>'s is a C<Int[]>.
-            at = SilGen.superclassHeld(type)
+            at = type.superclass
         }
 
         return none
@@ -1902,7 +1911,7 @@ extension SilGen {
         let pending = Deque<TypeSymbol>()
         SilGen.conformancesWritten(type, conditional, pending)
         if type.typeKind == .Class {
-            var above = SilGen.superclassOf(type)?.originalDefinition
+            var above = type.superclassDefinition
             while let base = above {
                 let inherited = Deque<TypeSymbol>()
                 SilGen.conformancesWritten(base, conditional, inherited)
@@ -1912,7 +1921,7 @@ extension SilGen {
                     }
                 }
 
-                above = SilGen.superclassOf(base)?.originalDefinition
+                above = base.superclassDefinition
             }
         }
 
@@ -2279,8 +2288,8 @@ extension SilGen {
 
         // And what its base classes have under no condition.
         var known = SilGen.protocolSymbols(type)
-        var at = SilGen.superclassOf(type)
-        while let base = at?.originalDefinition {
+        var at = type.superclassDefinition
+        while let base = at {
             for name in SilGen.declaredProtocols(base) {
                 asks[name] = []
             }
@@ -2289,7 +2298,7 @@ extension SilGen {
                 known[name] = protocolType
             }
 
-            at = SilGen.superclassOf(base)
+            at = base.superclassDefinition
         }
 
         for each in under {

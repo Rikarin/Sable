@@ -633,6 +633,15 @@ fn aCallNotAsTheMethodTakesIsRefused() async throws {
     await two.complete()
     let many = await expectThrows(GrpcStatus.self) { _ = try await two.receive() }
     expect(many == GrpcStatus(.internalError, "the call has more than one request"))
+
+    // One of a client's stream that ends within a field.
+    var cut = Demo.Number()
+    cut.unknownFields = [0x08]
+    let garbled = try await GrpcCall<Demo.Number, Demo.Total>.start(channel, "/demo.Calculator/Sum")
+    try await garbled.send(cut)
+    await garbled.complete()
+    let unread = await expectThrows(GrpcStatus.self) { _ = try await garbled.receive() }
+    expect(unread?.code == .internalError && (unread?.message ?? "").hasPrefix("a request cannot be read: "), "\(unread:?)")
     channel.close()
     await served.stop()
 }
@@ -1463,6 +1472,23 @@ fn interceptorsRunAroundACall(_ kind: String, _ fails: Bool) async throws {
 
 struct Silent: GrpcServerInterceptor {
     fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws { }
+}
+
+/// Nor is one run around what is no call of gRPC's, which the application
+/// answers beside its services.
+@test
+fn aRequestThatIsNoCallHasNoInterceptors() async throws {
+    let notes = Mutex<String[]>([])
+    let app = WebApplication()
+    app.use(Noting(name: "first", notes: notes))
+    app.mapGrpcService(Calculator())
+    app.post("/plain") { () in "seen" }
+    for headers in [HttpHeaders(), HttpHeaders([HttpField("content-type", "text/plain")])] {
+        let response = await app.handle(HttpServerRequest(.post, "/plain", headers: headers))
+        expect(try await response.body.text() == "seen")
+    }
+
+    expect(notes.withLock { $0.isEmpty })
 }
 
 /// One that neither runs the call nor says why leaves it no response.

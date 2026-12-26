@@ -307,3 +307,126 @@ async fn relativePathsStartFromTheBasePath() throws {
     expect(configuration.value("Http:Port") == "80" && configuration.value("Http:Host") == "a" && configuration.value("local") == "1")
     expect(configuration.value("Database:Password") == "hunter2")
 }
+
+// Each wait of the watch is over as soon as it begins, however many events
+// the system makes of one change.
+fn ticking(_ clock: TestClock<Instant>) -> Task<Void> {
+    return Task.detached {
+        while !Task.isCanceled && (try? await clock.waitForSleepers(1)) != none {
+            await clock.advance(by: .seconds(1))
+        }
+    }
+}
+
+// #3898: a watch that cannot reload says so.
+@test
+async fn aReloadOfAWatchThatFailsIsToldAndTheNextIsTaken() {
+    let directory = try! Temp.directory()
+    let file = directory.path.appending("settings.toml")
+    try! File.write(file, "level = \"Info\"\n")
+    var builder = ConfigurationBuilder()
+    builder.addFile(file, reloadOnChange: true)
+    let configuration = try! await builder.build()
+    expect(configuration.refusal == none)
+    let clock = TestClock()
+    let ticks = ticking(clock)
+    var changes = configuration.changes()
+    let told = Watch<ConfigurationError?>(none)
+    var failures = told.subscribe()
+    let watching = try! configuration.watch(delay: .seconds(1), clock: clock, onFailure: { told.send($0) })
+    try! File.write(file, "level = \n")
+    let failure = require(await failures.changed() ?? none)
+    expect(failure.description().hasPrefix("\(file): "), failure.description())
+    assertEqual(configuration.refusal, failure)
+    expect(configuration.value("level") == "Info" && configuration.version == 0)
+
+    try! File.write(file, "level = \"Debug\"\n")
+    assertEqual(await changes.next(), 1)
+    expect(configuration.value("level") == "Debug" && configuration.refusal == none)
+    watching.cancel()
+    await watching.value
+    ticks.cancel()
+    await ticks.value
+}
+
+@test
+async fn aReloadThatIsRefusedSaysWhyUntilOneIsNot() {
+    let failing = Failing()
+    let configuration = await builtWith(failing)
+    failing.fails.store(true)
+    _ = await expectThrows(ConfigurationError.self) { try await configuration.reload() }
+    assertEqual(configuration.refusal, .Unreadable(source: "failing", reason: "down"))
+    failing.fails.store(false)
+    try! await configuration.reload()
+    assertEqual(configuration.refusal, none)
+}
+
+// #3899: an optional file made later, in a directory that is watched for
+// nothing else.
+@test
+async fn aFileMadeAfterTheWatchBeganIsRead() {
+    let directory = try! Temp.directory()
+    let file = directory.path.appending("local.toml")
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Level": "Info"])
+    builder.addFile(file, optional: true, reloadOnChange: true)
+    let configuration = try! await builder.build()
+    let clock = TestClock()
+    let ticks = ticking(clock)
+    var changes = configuration.changes()
+    let watching = try! configuration.watch(delay: .seconds(1), clock: clock)
+    // Another file's making is none of its.
+    try! File.write(directory.path.appending("other.toml"), "level = \"Other\"\n")
+    try! File.write(file, "level = \"Local\"\n")
+    assertEqual(await changes.next(), 1)
+    expect(configuration.value("level") == "Local")
+    try! File.remove(file)
+    assertEqual(await changes.next(), 2)
+    expect(configuration.value("level") == "Info")
+    watching.cancel()
+    await watching.value
+    ticks.cancel()
+    await ticks.value
+}
+
+// As Kubernetes mounts a config map: the file a link into '..data', which is
+// replaced, so that nothing is said of the file's own name.
+@test
+async fn aFileThatIsALinkIsReloadedAfterAnotherLinkIsReplaced() throws {
+    let directory = try! Temp.directory()
+    let path = directory.path
+    for (version, value) in [("..1", "one"), ("..2", "two")] {
+        try! Directory.create(path.appending(version))
+        try! File.write(path.appending(version).appending("settings.toml"), "name = \"\(value)\"\n")
+    }
+
+    let data = path.appending("..data")
+    let next = path.appending("..data_tmp")
+    let linked = (try? File.createSymlink(at: data, to: "..1")) != none
+    try skip(if: !linked, "symbolic links may not be made here")
+    try! File.createSymlink(at: path.appending("settings.toml"), to: FilePath("..data").appending("settings.toml"))
+    var builder = ConfigurationBuilder()
+    builder.addFile(path.appending("settings.toml"), optional: true, reloadOnChange: true)
+    let configuration = try! await builder.build()
+    assertEqual(configuration.value("Name"), "one")
+    let clock = TestClock()
+    let ticks = ticking(clock)
+    let watching = try! configuration.watch(delay: .seconds(1), clock: clock)
+    var changes = configuration.changes()
+    try! File.createSymlink(at: next, to: "..2")
+    if (try? File.rename(from: next, to: data)) == none {
+        // Windows replaces no link to a directory by a rename.
+        try! File.rename(from: data, to: path.appending("..data_old"))
+        try! File.rename(from: next, to: data)
+    }
+
+    // Between the two renames nothing was there, which is a version too.
+    while configuration.value("Name") != "two" {
+        expect(await changes.next() != none)
+    }
+
+    watching.cancel()
+    await watching.value
+    ticks.cancel()
+    await ticks.value
+}

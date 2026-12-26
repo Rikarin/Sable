@@ -48,12 +48,25 @@ extension LanguageServer {
 
             plan.change(document, keyword.span, "fn")
             plan.change(document, TextSpan(from: syntax.declarator.pattern.node.span.end, to: type.type.node.span.start), "() -> ")
+            // A comment before the getter goes to the top of the body.
             let rest = TextSpan(from: type.type.node.span.end, to: accessors.node.span.end)
-            if let body = list[0].expressionBody {
+            let bodyStart = (list[0].body?.node ?? list[0].expressionBody?.node)?.span.start ?? rest.end
+            let above = LanguageServer.commentsBetween(document, rest.start, bodyStart)
+            let margin = LanguageServer.spaces(LanguageServer.indentAt(document, syntax.node.span.start))
+            let comments = above.map({ "\n\(margin)    " + plan.copy(document, $0) }).joined(separator: "")
+            if let body = list[0].expressionBody, !above.isEmpty {
+                plan.change(document, rest, " {\(comments)\n\(margin)    return \(plan.copy(document, body.node.span))\n\(margin)}")
+            } else if let body = list[0].expressionBody {
                 plan.change(document, rest, " => " + plan.copy(document, body.node.span))
             } else if let body = list[0].body {
                 let from = LanguageServer.indentAt(document, body.node.span.start)
-                plan.change(document, rest, " " + plan.copy(document, body.node.span, from: from, to: LanguageServer.indentAt(document, syntax.node.span.start)))
+                let to = LanguageServer.indentAt(document, syntax.node.span.start)
+                if above.isEmpty {
+                    plan.change(document, rest, " " + plan.copy(document, body.node.span, from: from, to: to))
+                } else {
+                    let inner = LanguageServer.inside(document, body).map { "\n\(margin)    " + plan.copy(document, $0, from: from, to: to) } ?? ""
+                    plan.change(document, rest, " {\(comments)\(inner)\n\(margin)}")
+                }
             } else {
                 plan.change(document, rest, "")
             }
@@ -147,7 +160,7 @@ extension LanguageServer {
                 }
 
                 plan.change(call.source.document, call.source.inDocument(list.node.span), "")
-                if ExpressionStatementSyntax.cast(call.syntax.node.parent ?? list.node) != none {
+                if let statement = call.syntax.node.parent, ExpressionStatementSyntax.cast(statement) != none, !LanguageServer.isValue(call.source.modelOf(statement), statement) {
                     plan.insert(call.source.document, call.source.inDocument(call.syntax.node.span.start), "_ = ")
                 }
             }
@@ -354,6 +367,23 @@ extension LanguageServer {
     static fn inside(_ document: LspDocument, _ from: Int, _ to: Int) -> TextSpan? {
         let span = LanguageServer.trimmedSpan(document.lines.bytes, TextSpan(from: from, to: to))
         return span.isEmpty ? none : span
+    }
+
+    /// The comments between two offsets of a document, in order.
+    static fn commentsBetween(_ document: LspDocument, _ from: Int, _ to: Int) -> TextSpan[] {
+        if from >= to {
+            return []
+        }
+
+        var found: TextSpan[] = []
+        for trivia in document.file.root.descendantTrivia(within: TextSpan(from: from, to: to)) {
+            let kind = trivia.kind as SableKind
+            if (kind == .LineCommentTrivia || kind == .BlockCommentTrivia || kind == .DocCommentTrivia) && trivia.span.start >= from && trivia.span.start < to {
+                found.append(TextSpan(start: trivia.span.start, length: trivia.text.trimmedEnd().utf8Count))
+            }
+        }
+
+        return found
     }
 
     /// Whether control never runs past the end of a block's statements.
@@ -578,6 +608,7 @@ extension LanguageServer {
         let margin = LanguageServer.spaces(own)
         var subject: SyntaxNode? = none
         var arms: String[] = []
+        var above: String[] = []
         var ending: String? = none
         var next: IfStatementSyntax? = statement
         while let each = next {
@@ -599,7 +630,14 @@ extension LanguageServer {
             subject = subject ?? found.subject
             arms.append("case \(found.patterns.joined(separator: ", ")) => \(plan.copy(document, each.body.node.span, from: own, to: own + 4))")
             next = none
+            if above.isEmpty {
+                above.append("")
+            }
+
             if let clause = each.elseClause {
+                // What is said of a branch before it is said of its arm.
+                let said = LanguageServer.commentsBetween(document, each.body.node.span.end, clause.body.node.span.start)
+                above.append(said.map({ "\(margin)    \(plan.copy(document, $0))\n" }).joined(separator: ""))
                 if let chained = IfStatementSyntax.cast(clause.body.node) {
                     next = chained
                 } else {
@@ -626,8 +664,13 @@ extension LanguageServer {
             arms.append("default => { }")
         }
 
-        plan.change(document, statement.node.span, "match \(plan.copy(document, compared.span)) {\n" + arms.map { "\(margin)    \($0)\n" }.joined(separator: "") + "\(margin)}")
+        plan.change(document, statement.node.span, "match \(plan.copy(document, compared.span)) {\n" + arms.enumerated().map({ i, arm in (i < above.count ? above[i] : "") + "\(margin)    \(arm)\n" }).joined(separator: "") + "\(margin)}")
         return plan
+    }
+
+    /// Whether an offset is on the line another is on.
+    static fn isOnLine(_ document: LspDocument, _ offset: Int, of other: Int) -> Bool {
+        return LanguageServer.lineStartOf(document.lines.bytes, offset) == LanguageServer.lineStartOf(document.lines.bytes, other)
     }
 
     fn matchToIf(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
@@ -657,15 +700,35 @@ extension LanguageServer {
             var condition: SyntaxNode? = none
             var body = ""
             var isDefault = false
+
+            // The comments before the arm go to the top of its branch, those
+            // after it on its line, and after the last one, to the end.
+            let start = i == 0 ? whole.openBraceToken.span.end : arms[i - 1].span.end
+            let before = LanguageServer.commentsBetween(document, start, arm.span.start).filter { i == 0 || !LanguageServer.isOnLine(document, $0.start, of: start) }
+            let after = LanguageServer.commentsBetween(document, arm.span.end, isLast ? whole.closeBraceToken.span.start : arms[i + 1].span.start).filter { isLast || LanguageServer.isOnLine(document, $0.start, of: arm.span.end) }
+            let braced = { (inner: String?) in
+                var lines = before.map { plan.copy(document, $0) }
+                if let text = inner {
+                    lines.append(text)
+                }
+
+                lines.append(contentsOf: after.map { plan.copy(document, $0) })
+                return "{\n" + lines.map({ "\(margin)    \($0)\n" }).joined(separator: "") + "\(margin)}"
+            }
+
             if let each = MatchArmSyntax.cast(arm) {
                 patterns = each.patterns.map { $0 }
                 condition = each.whereClause?.condition.node
                 isDefault = each.caseOrDefaultKeyword.kind == SableKind.DefaultKeyword.raw
                 let text = plan.copy(document, each.body.span, from: LanguageServer.indentAt(document, arm.span.start), to: own)
-                if BlockSyntax.cast(each.body) != none {
-                    body = text
+                if let block = BlockSyntax.cast(each.body) {
+                    if before.isEmpty && after.isEmpty {
+                        body = text
+                    } else {
+                        body = braced(LanguageServer.inside(document, block).map { plan.copy(document, $0, from: LanguageServer.indentAt(document, arm.span.start), to: own) })
+                    }
                 } else {
-                    body = "{\n\(margin)    \(text)\n\(margin)}"
+                    body = braced(text)
                 }
             } else if let each = MatchCaseBlockSyntax.cast(arm) {
                 patterns = each.patterns.map { $0 }
@@ -675,7 +738,7 @@ extension LanguageServer {
                     throw place.no("the arm at \(LanguageServer.placeText(document, arm.span.start)) is empty")
                 }
 
-                body = "{\n\(margin)    \(plan.copy(document, inner, from: LanguageServer.indentAt(document, inner.start), to: own + 4))\n\(margin)}"
+                body = braced(plan.copy(document, inner, from: LanguageServer.indentAt(document, inner.start), to: own + 4))
             } else {
                 throw place.no("the arm at \(LanguageServer.placeText(document, arm.span.start)) is not one an 'if' can be")
             }
@@ -752,6 +815,19 @@ extension LanguageServer {
             written.append(plan.copy(document, each.node.span))
         }
 
+        // The comments in the parentheses stay where they are, the comma
+        // after the last argument before those that follow it.
+        if let list = call.argumentList, let last = list.arguments.last(where: { _ in true }), !LanguageServer.commentsBetween(document, list.openToken.span.end, list.closeToken.span.start).isEmpty {
+            let kept = TextSpan(from: list.openToken.span.end, to: last.node.span.end)
+            let ending = LanguageServer.trimmedSpan(document.lines.bytes, TextSpan(from: last.node.span.end, to: list.closeToken.span.start))
+            let comma = last.node.lastToken?.next?.kind == SableKind.CommaToken.raw ? "" : ","
+            let margin = LanguageServer.spaces(LanguageServer.indentAt(document, last.node.span.start))
+            let gap = ending.isEmpty ? "" : (comma.isEmpty ? "" : " ") + plan.copy(document, ending)
+            let closures = written[list.arguments.count..<written.count].map({ String($0) }).joined(separator: ", ")
+            plan.change(document, TextSpan(from: call.expression.node.span.end, to: call.node.span.end), "(\(plan.copy(document, kept))\(comma)\(gap)\n\(margin)\(closures))")
+            return plan
+        }
+
         plan.change(document, TextSpan(from: call.expression.node.span.end, to: call.node.span.end), "(\(written.joined(separator: ", ")))")
         return plan
     }
@@ -774,7 +850,15 @@ extension LanguageServer {
         }
 
         let plan = EditPlan()
-        let before = arguments.count == 1 ? "" : "(\(plan.copy(document, TextSpan(from: arguments[0].node.span.start, to: arguments[arguments.count - 2].node.span.end))))"
+        var before = ""
+        if arguments.count > 1 {
+            // With the comments before the first, and after the last of them.
+            let end = arguments[arguments.count - 2].node.span.end
+            let first = LanguageServer.commentsBetween(document, list.openToken.span.end, arguments[0].node.span.start).first?.start ?? arguments[0].node.span.start
+            let said = LanguageServer.commentsBetween(document, end, last.node.span.start).map { " " + plan.copy(document, $0) + "\n" + LanguageServer.spaces(LanguageServer.indentAt(document, call.node.span.start)) }
+            before = "(\(plan.copy(document, TextSpan(from: first, to: end)))\(said.joined(separator: "")))"
+        }
+
         plan.change(document, list.node.span, "\(before) \(plan.copy(document, closure.node.span))")
         return plan
     }

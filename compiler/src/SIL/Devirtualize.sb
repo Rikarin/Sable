@@ -22,19 +22,21 @@ import Sable.Collections
 ///
 /// The method's self may be a superclass of the reference's class — an
 /// inherited method — and is then given the reference upcast; that is a
-/// borrow, so a method that consumes its self is left to the vtable. One
-/// unit of a program compiled separately cannot know the classes the
-/// others add, and is left alone.
+/// borrow, so a method that consumes its self is left to the vtable. So may
+/// it be a subclass, where every class the object may be of has that
+/// subclass's method: an override of an abstract one, given the reference
+/// cast. An abstract class is not one of those an object may be: its slots are not
+/// counted, only its subclasses'. One unit of a program compiled separately
+/// cannot know the classes the others add: there, only a call through a
+/// class all of whose subclasses are its own (ClassType.subclassesKnown) is
+/// made direct.
 public final class Devirtualize: SilPass {
     public init() { }
 
     public var name: String => "devirtualize"
 
     public fn runModule(_ silModule: SilModule) {
-        if silModule.unit != none {
-            return
-        }
-
+        Devirtualize.noteKnownSubclasses(silModule)
         let classes = Devirtualize.classesOf(silModule)
         for function in silModule.functions {
             Devirtualize.runFunction(function, silModule, classes)
@@ -42,9 +44,63 @@ public final class Devirtualize: SilPass {
     }
 
     public fn run(_ function: SilFunction) {
-        if let silModule = function.owningModule, silModule.unit == none {
+        if let silModule = function.owningModule {
             Devirtualize.runFunction(function, silModule, Devirtualize.classesOf(silModule))
         }
+    }
+
+    /// Says of a unit's classes which have every subclass in its module
+    /// (ClassType.subclassesKnown): those no other unit may inherit from,
+    /// nor from a class below it. Nor is one such that a generic class
+    /// inherits from, or one declared in a generic function: another unit
+    /// makes instances of it that this one never sees. Nor one with a
+    /// subclass no code of the module needed, whose vtable it would have to
+    /// make to know. Asked of the module as its passes start, it is the same
+    /// whether all the unit's bodies were lowered now or some were kept from
+    /// its last build (KeptParts.join).
+    static fn noteKnownSubclasses(_ silModule: SilModule) {
+        guard let subclasses = silModule.unit?.subclasses else {
+            return
+        }
+
+        let classes = Devirtualize.classesOf(silModule)
+        let names = Set(classes.map { $0.name })
+        var hidden = Set<String>()
+        for declared in subclasses where declared.isGeneric || !names.contains(declared.name) {
+            for ancestor in declared.ancestors {
+                hidden.insert(ancestor)
+            }
+        }
+
+        var open = Set<ClassType>()
+        for type in classes where type.subclassedElsewhere {
+            var at: ClassType? = type
+            while let ancestor = at, open.insert(ancestor) {
+                at = ancestor.superclass
+            }
+        }
+
+        for type in classes {
+            type.subclassesKnown = !open.contains(type) && !Devirtualize.isNamed(type.name, hidden)
+        }
+    }
+
+    /// Whether a class's name, or that of the generic class it is an
+    /// instance of ('M.Rule$of$Int'), is one of the names.
+    static fn isNamed(_ name: String, _ names: Set<String>) -> Bool {
+        if names.isEmpty {
+            return false
+        }
+
+        var before = ""
+        for part in name.split("$of$") {
+            before = before.isEmpty ? part : "\(before)$of$\(part)"
+            if names.contains(before) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// The module's classes, in its order.
@@ -58,6 +114,21 @@ public final class Devirtualize: SilPass {
 
         return classes
     }
+
+    /// Whether every class an object of a class may be is the module's. In
+    /// a program that loads plugins, one of them may derive from an 'open'
+    /// class, the class itself or one below it (SilModule.loadsImages).
+    public static fn knowsSubclasses(_ silModule: SilModule, _ type: ClassType) -> Bool {
+        if silModule.unit != none && !type.subclassesKnown {
+            return false
+        }
+
+        return !silModule.loadsImages || !silModule.types.contains(where: { ($0 as? ClassType).map({ $0.isOpen && $0.isSubclassOf(type) }) ?? false })
+    }
+
+    /// The classes an object given as one of 'owner' may be of: it and its
+    /// subclasses, but for the abstract ones.
+    static fn possible(_ owner: ClassType, _ classes: ClassType[]) -> ClassType[] => classes.filter({ !$0.isAbstract && $0.isSubclassOf(owner) })
 
     /// The function in a class's vtable slot for a method; none when it has none.
     static fn slot(_ classType: ClassType, _ method: String) -> String? {
@@ -73,18 +144,17 @@ public final class Devirtualize: SilPass {
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
-                guard let dispatch = block.instructions[i] as? ClassMethodInst, let owner = dispatch.reference.type as? ClassType else {
+                guard let dispatch = block.instructions[i] as? ClassMethodInst, let owner = dispatch.reference.type as? ClassType,
+                    Devirtualize.knowsSubclasses(silModule, owner) else {
                     i += 1
                     continue
                 }
 
                 var targets: String?[] = []
-                for c in classes {
-                    if c.isSubclassOf(owner) {
-                        let found = Devirtualize.slot(c, dispatch.method)
-                        if !targets.contains(where: { $0 == found }) {
-                            targets.append(found)
-                        }
+                for c in Devirtualize.possible(owner, classes) {
+                    let found = Devirtualize.slot(c, dispatch.method)
+                    if !targets.contains(where: { $0 == found }) {
+                        targets.append(found)
                     }
                 }
 
@@ -105,9 +175,9 @@ public final class Devirtualize: SilPass {
                     uses = Uses(function)
                 }
 
-                let upcast = !(target.type.parameters[0] == type.parameters[0])
+                let isCast = !(target.type.parameters[0] == type.parameters[0])
                 let calls = uses!.of(dispatch)
-                if upcast && (target.type.isOwned(0) || calls.contains(where: { c in Devirtualize.notSelfCall(c, dispatch) })) {
+                if isCast && (target.type.isOwned(0) || calls.contains(where: { c in Devirtualize.notSelfCall(c, dispatch) })) {
                     i += 1
                     continue
                 }
@@ -115,10 +185,13 @@ public final class Devirtualize: SilPass {
                 let direct = SilEdit.placed(FunctionRefInst(target.name, target.type), block, dispatch.location)
                 block.instructions[i] = direct
                 Uses.replace(function, dispatch, direct)
-                if upcast {
+                if isCast {
+                    let selfType = target.type.parameters[0] as! ClassType
+                    let isUpcast = (type.parameters[0] as! ClassType).isSubclassOf(selfType)
                     for call in calls {
                         let callBlock = call.block!
-                        let selfValue = SilEdit.placed(UpcastInst(call.operands[1], target.type.parameters[0] as! ClassType), callBlock, call.location)
+                        let cast: SilInstruction = isUpcast ? UpcastInst(call.operands[1], selfType) : UncheckedRefCastInst(call.operands[1], selfType)
+                        let selfValue = SilEdit.placed(cast, callBlock, call.location)
                         callBlock.instructions.insert(selfValue, at: SilEdit.indexOf(callBlock.instructions, call))
                         call.setOperand(1, selfValue)
                     }
@@ -179,7 +252,7 @@ public final class Devirtualize: SilPass {
 
     /// True when the function can be called where the vtable's would be:
     /// the same signature, but for a self of a class the reference's class
-    /// inherits from.
+    /// inherits from, or of a subclass of it, which the object is then of.
     static fn fits(_ target: FunctionType, _ call: FunctionType) -> Bool {
         if target.parameters.count != call.parameters.count || target.parameters.isEmpty || !(target.result == call.result)
             || !Devirtualize.same(target.thrown, call.thrown) || !Devirtualize.sameRest(target, call) {
@@ -191,7 +264,7 @@ public final class Devirtualize: SilPass {
         }
 
         if let selfType = call.parameters[0] as? ClassType, let inherited = target.parameters[0] as? ClassType {
-            return selfType.isSubclassOf(inherited)
+            return selfType.isSubclassOf(inherited) || inherited.isSubclassOf(selfType)
         }
 
         return false
@@ -208,12 +281,15 @@ public final class Devirtualize: SilPass {
 /// object's metadata) — at most 'mostGuesses', and only methods the
 /// inliner would take, since a direct call alone saves little over an
 /// indirect one. The test is exact, so a guess is never wrong; where none
-/// matches, the vtable decides as before.
+/// matches, the vtable decides as before. Where the guesses are all the
+/// classes the reference could be, an object that is none of the others is
+/// of the last: it is not tested for, and nothing is left to the vtable.
 ///
 /// The call must be an 'apply' of a method whose self is borrowed, so that
 /// the cast to the guessed class only borrows the reference. Only a whole
-/// program knows its classes; one unit of one compiled separately is left
-/// alone, as by Devirtualize.
+/// program knows its classes; in one unit of one compiled separately, only
+/// a class whose subclasses are all its own is guessed at, as by
+/// Devirtualize.
 public final class SpeculativeDevirtualize: SilPass {
     /// The most overrides one call guesses at.
     public static let mostGuesses: Int = 2
@@ -223,10 +299,6 @@ public final class SpeculativeDevirtualize: SilPass {
     public var name: String => "speculative-devirtualize"
 
     public fn runModule(_ silModule: SilModule) {
-        if silModule.unit != none {
-            return
-        }
-
         let classes = Devirtualize.classesOf(silModule)
         for function in silModule.functions {
             SpeculativeDevirtualize.runFunction(function, silModule, classes)
@@ -234,7 +306,7 @@ public final class SpeculativeDevirtualize: SilPass {
     }
 
     public fn run(_ function: SilFunction) {
-        if let silModule = function.owningModule, silModule.unit == none {
+        if let silModule = function.owningModule {
             SpeculativeDevirtualize.runFunction(function, silModule, Devirtualize.classesOf(silModule))
         }
     }
@@ -251,7 +323,7 @@ public final class SpeculativeDevirtualize: SilPass {
         }
 
         for dispatch in dispatches {
-            guard let owner = dispatch.reference.type as? ClassType else {
+            guard let owner = dispatch.reference.type as? ClassType, Devirtualize.knowsSubclasses(silModule, owner) else {
                 continue
             }
 
@@ -261,24 +333,18 @@ public final class SpeculativeDevirtualize: SilPass {
                 continue
             }
 
-            let guesses = SpeculativeDevirtualize.guesses(owner, dispatch, silModule, classes)
+            let possible = Devirtualize.possible(owner, classes)
+            let guesses = SpeculativeDevirtualize.guesses(possible, dispatch, silModule)
             if guesses.isEmpty {
                 continue
             }
 
-            SpeculativeDevirtualize.speculate(function, dispatch, call, guesses)
+            SpeculativeDevirtualize.speculate(function, dispatch, call, guesses, isAll: guesses.count == possible.count)
         }
     }
 
     /// The classes worth testing for, each with the method it would call.
-    static fn guesses(_ owner: ClassType, _ dispatch: ClassMethodInst, _ silModule: SilModule, _ classes: ClassType[]) -> (classType: ClassType, target: SilFunction)[] {
-        var possible: ClassType[] = []
-        for c in classes {
-            if c.isSubclassOf(owner) {
-                possible.append(c)
-            }
-        }
-
+    static fn guesses(_ possible: ClassType[], _ dispatch: ClassMethodInst, _ silModule: SilModule) -> (classType: ClassType, target: SilFunction)[] {
         var slots: (classType: ClassType, function: String)[] = []
         var distinct = Set<String>()
         for c in possible {
@@ -329,9 +395,10 @@ public final class SpeculativeDevirtualize: SilPass {
         && Devirtualize.sameRest(target, call)
 
     /// '%r = apply %m(%self, …)' becomes a test of each guess in turn, each
-    /// calling its method directly, the last falling back to the vtable;
-    /// all meet in a block that takes the result.
-    static fn speculate(_ function: SilFunction, _ dispatch: ClassMethodInst, _ call: ApplyInst, _ guesses: (classType: ClassType, target: SilFunction)[]) {
+    /// calling its method directly, the last falling back to the vtable, or
+    /// itself not tested for where the guesses are all there is; all meet in
+    /// a block that takes the result.
+    static fn speculate(_ function: SilFunction, _ dispatch: ClassMethodInst, _ call: ApplyInst, _ guesses: (classType: ClassType, target: SilFunction)[], isAll: Bool) {
         let block = call.block!
         let at = SilEdit.indexOf(block.instructions, call)
         let rest = function.addBlock()
@@ -363,11 +430,16 @@ public final class SpeculativeDevirtualize: SilPass {
 
         let location = call.location
         var testing = block
-        for (type, target) in guesses {
-            let isA = testing.append(SilEdit.placed(BuiltinInst("class_is:\(type.name)", .bool, [selfValue]), none, location))
-            let direct = function.addBlock()
-            let next = function.addBlock()
-            _ = testing.append(SilEdit.placed(CondBranchInst(isA, direct, [], next, []), none, location))
+        for (at, (type, target)) in guesses.enumerated() {
+            let isLast = isAll && at == guesses.count - 1
+            var direct = testing
+            if !isLast {
+                let isA = testing.append(SilEdit.placed(BuiltinInst("class_is:\(type.name)", .bool, [selfValue]), none, location))
+                direct = function.addBlock()
+                let next = function.addBlock()
+                _ = testing.append(SilEdit.placed(CondBranchInst(isA, direct, [], next, []), none, location))
+                testing = next
+            }
 
             let cast = direct.append(SilEdit.placed(UncheckedRefCastInst(selfValue, target.type.parameters[0] as! ClassType), none, location))
             let callee = direct.append(SilEdit.placed(FunctionRefInst(target.name, target.type), none, location))
@@ -375,7 +447,10 @@ public final class SpeculativeDevirtualize: SilPass {
             passed.append(contentsOf: arguments)
             let made = direct.append(SilEdit.placed(ApplyInst(callee, call.type, passed), none, location))
             _ = direct.append(SilEdit.placed(BranchInst(rest, call.hasResult ? [made as SilValue] : []), none, location))
-            testing = next
+        }
+
+        if isAll {
+            return
         }
 
         _ = testing.append(dispatch)

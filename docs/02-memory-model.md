@@ -381,9 +381,12 @@ what none names ending there. A part that can be copied may be matched by any
 pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
 `@noncopy` struct's fields, an array's elements and what an `indirect` case
 holds stay in it, and a pattern that would take one out says so (S3058).
-A union or an optional that the function is only lent, a parameter or `self`, is
-asked by `match`, `if case` and `if let` where it is: a name binds what it holds
-to read it, and nothing is taken.
+A union or an optional that the function is only lent, a parameter, `self`, an
+`inout` one, or a stored field or a tuple's element of a place, is asked by
+`match`, `if case`, `if let` and `while let` where it is: a name binds what it
+holds to read it, and nothing is taken. The place may be given another value
+meanwhile, `s = .Closed` in the arm, once no name that is lent part of the old
+one is used after it (S3062).
 `move t.0` takes one element, and the others stay usable. `t.0.n` and
 `look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
 A class and a closure share theirs, so it is lent out of them and never taken.
@@ -913,7 +916,7 @@ Consequences, all of them inherited from Goose:
 ```sable
 Order&              // machine address, 8 bytes
 Order&<u32>         // 4-byte offset from the field's own address
-Order&<u16 in pool> // 2-byte offset from the base of a named pool
+Order&<u16 in pool> // 2-byte offset from the base of a named pool (planned: S3003)
 Order&<u32>?        // offset 0 means null
 ```
 
@@ -971,6 +974,9 @@ takes only a `T: InlineLayout`.
 union Shape   { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[]) }
 union Shape.. { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[]) }
 ```
+
+Variable mode is planned: the compiler refuses the `..` (S3003) until it lays
+such a union out.
 
 - **Fixed mode** (`Shape`) reserves the largest payload. Values are indexable
   and the case may be reassigned in place. This is the default and what every

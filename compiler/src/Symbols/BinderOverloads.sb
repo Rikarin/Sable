@@ -220,7 +220,8 @@ extension Binder {
 
     /// True for an argument that waits for its parameter's type and could
     /// not be bound to it whatever is in it: an array literal where a
-    /// struct, a class, a union or a builtin type as String is wanted, a
+    /// struct, a class, a union, a builtin type as String, a 'T.Type', a
+    /// tuple or a function is wanted, a
     /// dictionary literal where a value that is no dictionary is, a leading
     /// dot where an array is, or where the type has no member of its name;
     /// or an array or dictionary literal, a conditional or a closure's one
@@ -279,7 +280,7 @@ extension Binder {
             }
 
             guard let named = type as? NamedTypeSymbol else {
-                return false
+                return type is MetatypeTypeSymbol || type is TupleTypeSymbol || type is FunctionTypeSymbol
             }
 
             return !named.isFlags && Binder.isValueKind(named.typeKind)
@@ -745,6 +746,14 @@ extension Binder {
     /// an '(any Any)[]', '[a, b]' a 'G?[]', '[circle, square]' a 'Shape[]',
     /// '[("uv", float2)]' a '(String, TypeSymbol)[]'.
     fn fitsBoxed(_ argument: BoundExpression, _ target: TypeSymbol) -> Bool {
+        if let dictionary = argument as? BoundDictionary {
+            guard let wanted = dictionaryWanted(target), !dictionary.entries.isEmpty, DictionaryExpressionSyntax.cast(dictionary.syntax) != none, !TypeSubstitution.containsError(dictionary.type) else {
+                return false
+            }
+
+            return dictionary.entries.allSatisfy({ self.fitsPart($0.key, wanted.typeArguments[0]) && self.fitsPart($0.value, wanted.typeArguments[1]) })
+        }
+
         guard let array = argument as? BoundArray, let written = array.asWritten, !written.isEmpty, let element = Binder.boxedElement(target) else {
             return false
         }
@@ -757,7 +766,7 @@ extension Binder {
                 // Its error has been reported, but for a literal's of no one type.
                 fits = !(each is BoundArray)
             } else {
-                fits = conversions.classify(each.type, element, Binder.isLiteral(each)) != none || writtenTuple(each, element) != none
+                fits = fitsPart(each, element)
             }
 
             if !fits {
@@ -768,12 +777,33 @@ extension Binder {
         return true
     }
 
+    /// Whether one element of a literal is taken for the element wanted.
+    fn fitsPart(_ each: BoundExpression, _ wanted: TypeSymbol) -> Bool {
+        return conversions.classify(each.type, wanted, Binder.isLiteral(each)) != none || writtenTuple(each, wanted) != none || fitsBoxed(each, wanted)
+    }
+
+    /// The dictionary a dictionary literal is where a type is wanted, as
+    /// 'arrayWanted' is an array literal's array.
+    fn dictionaryWanted(_ target: TypeSymbol) -> NamedTypeSymbol? {
+        guard let named = Binder.theCaseOf(Binder.expand(target), { core.isDictionary($0) }) as? NamedTypeSymbol, core.isDictionary(named), named.typeArguments.count == 2 else {
+            return none
+        }
+
+        return named
+    }
+
+    /// The array an array literal is where a type is wanted: the type, what
+    /// an optional holds, or the one array of a union's types, the 'Json[]'
+    /// of a Json.
+    static fn arrayWanted(_ target: TypeSymbol) -> ArrayTypeSymbol? {
+        return Binder.theCaseOf(Binder.unwrapped(target), { $0 is ArrayTypeSymbol }) as? ArrayTypeSymbol
+    }
+
     /// The element type of an array of an existential, of an optional, of
-    /// a class, of a tuple of one, or of such arrays: what an argument's
+    /// a class, of a union of types, of a tuple of one, or of such arrays: what an argument's
     /// literal is converted to element by element.
     static fn boxedElement(_ target: TypeSymbol) -> TypeSymbol? {
-        let unwrapped = (target as? OptionalTypeSymbol)?.underlyingType ?? target
-        guard let array = unwrapped as? ArrayTypeSymbol else {
+        guard let array = Binder.arrayWanted(target) else {
             return none
         }
 
@@ -782,10 +812,10 @@ extension Binder {
     }
 
     /// An element type that values of other types become, each by a
-    /// conversion of its own: an existential, an optional, a class, or a
-    /// tuple of one.
+    /// conversion of its own: an existential, an optional, a union of
+    /// types, a class, or a tuple of one.
     static fn widens(_ element: TypeSymbol) -> Bool {
-        if element is ExistentialTypeSymbol || element is OptionalTypeSymbol {
+        if element is ExistentialTypeSymbol || element is OptionalTypeSymbol || StructuralUnionTypeSymbol.of(element) != none {
             return true
         }
 
@@ -1062,7 +1092,7 @@ extension Binder {
         }
 
         if let expected = expectedType, Binder.anyUnsettled(inferrable, map) {
-            inferFromContext(outer.apply(function.returnType), expected, inferrable, &map)
+            inferFromContext(outer.apply(function.returnType), expected, outer, inferrable, &map)
         }
 
         Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
@@ -1499,13 +1529,14 @@ extension Binder {
     fn inferFromContext(
         _ returnType: TypeSymbol,
         _ expectedType: TypeSymbol,
+        _ outer: TypeSubstitution,
         _ inferrable: TypeParameterSymbol[],
         _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
     ) {
         var fromContext = map
         if TypeSubstitution.unify(returnType, expectedType, inferrable, &fromContext) {
             for (parameter, type) in fromContext {
-                if map[parameter] != none || type.isError || !satisfiesAll(type, parameter.constraints) {
+                if map[parameter] != none || type.isError || !mayBe(type, parameter, outer, inferrable, fromContext) {
                     continue
                 }
 
@@ -1519,7 +1550,7 @@ extension Binder {
             var wrapped = map
             if TypeSubstitution.unify(returnType, optional.underlyingType, inferrable, &wrapped) {
                 for (parameter, type) in wrapped {
-                    if map[parameter] == none && !type.isError && satisfiesAll(type, parameter.constraints) {
+                    if map[parameter] == none && !type.isError && mayBe(type, parameter, outer, inferrable, wrapped) {
                         map[parameter] = type
                     }
                 }
@@ -1532,7 +1563,7 @@ extension Binder {
             var wrapped = map
             if TypeSubstitution.unify(optional.underlyingType, expectedType, inferrable, &wrapped) {
                 for (parameter, type) in wrapped {
-                    if map[parameter] == none && !type.isError && satisfiesAll(type, parameter.constraints) {
+                    if map[parameter] == none && !type.isError && mayBe(type, parameter, outer, inferrable, wrapped) {
                         map[parameter] = type
                     }
                 }
@@ -1585,10 +1616,25 @@ extension Binder {
             + "Only a call that gives one existential for \("'\(parameter.name)'".withArticle()) alone opens it, to run with the value's own type: call it for each value"
     }
 
-    /// Whether a type meets every one of the constraints.
-    fn satisfiesAll(_ type: TypeSymbol, _ constraints: TypeSymbol[]) -> Bool {
-        for constraint in constraints {
-            if !Conversions.satisfies(type, constraint, conversions.equivalence) {
+    /// Whether a type meets every one of a parameter's constraints, each
+    /// read with what is known of the others: of 'C: Holds<T>' with T an
+    /// Int, 'Holds<Int>'. Where a T it names is not known yet, whether the
+    /// type is a 'Holds' of anything.
+    fn mayBe(_ type: TypeSymbol, _ parameter: TypeParameterSymbol, _ outer: TypeSubstitution, _ inferrable: TypeParameterSymbol[], _ known: Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        if parameter.constraints.isEmpty {
+            return true
+        }
+
+        var map = known
+        map[parameter] = type
+        let substitution = TypeSubstitution(map)
+        for constraint in parameter.constraints {
+            let asked = substitution.apply(outer.apply(constraint))
+            if Conversions.satisfies(type, asked, conversions.equivalence) {
+                continue
+            }
+
+            guard Binder.mentionsOpen(asked, inferrable, map), let named = asked as? NamedTypeSymbol, supertypesSaid(type).contains(where: { ($0 as? NamedTypeSymbol)?.originalDefinition === named.originalDefinition }) else {
                 return false
             }
         }
@@ -1805,14 +1851,15 @@ extension Binder {
         }
 
         if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty, isTypedByContext(syntax) {
-            guard let arrayType = target as? ArrayTypeSymbol else {
+            guard let arrayType = Binder.arrayWanted(target ?? wanted) else {
                 return none
             }
 
             // As far from the array as its farthest element: of 'T[:]' and
             // 'T?[:]', '[Length.of(1), .of(2)]' is the first's, as
-            // '[Length.of(1), Length.of(2)]' is (#1128).
-            var kind: ConversionKind = .Identity
+            // '[Length.of(1), Length.of(2)]' is (#1128). A Json's 'Json[]'
+            // joins it.
+            var kind: ConversionKind = StructuralUnionTypeSymbol.of(target) == none ? .Identity : .UnionInjection
             for k in 0..<array.elements.count {
                 guard let each = classifyPart(array.elements[k], arrayType.elementType) else {
                     return none
@@ -1827,11 +1874,11 @@ extension Binder {
         }
 
         if let dictionary = DictionaryExpressionSyntax.cast(node), !dictionary.entries.isEmpty, takesParameterType(syntax) {
-            guard let named = target as? NamedTypeSymbol, core.isDictionary(named), named.typeArguments.count == 2 else {
+            guard let named = dictionaryWanted(target ?? wanted) else {
                 return none
             }
 
-            var kind: ConversionKind = .Identity
+            var kind: ConversionKind = StructuralUnionTypeSymbol.of(target) == none ? .Identity : .UnionInjection
             for entry in dictionary.entries {
                 guard let key = classifyPart(entry.key, named.typeArguments[0]), let value = classifyPart(entry.value, named.typeArguments[1]) else {
                     return none
@@ -1867,12 +1914,12 @@ extension Binder {
         }
 
         if let found = bound[node] as? BoundExpression {
-            return conversions.classify(found.type, wanted, Binder.isLiteral(found) || Binder.isLiteralOnly(node))
+            return conversions.classify(found.type, wanted, Binder.isLiteral(found) || Binder.isNumberOfContext(node))
         }
 
         // One beside a part that waits, not bound yet: '"a"' of '["a": .end]'.
         let alone = speculate(syntax)
-        return TypeSubstitution.containsError(alone.type) ? none : conversions.classify(alone.type, wanted, Binder.isLiteral(alone) || Binder.isLiteralOnly(node))
+        return TypeSubstitution.containsError(alone.type) ? none : conversions.classify(alone.type, wanted, Binder.isLiteral(alone) || Binder.isNumberOfContext(node))
     }
 
     /// Of two conversions, the one that costs more.
@@ -2563,7 +2610,7 @@ extension Binder {
 
             var conversion = byContext
             if conversion == none && !keepsItsElements(arguments[i], wanted) {
-                conversion = conversions.classify(arguments[i].type, wanted, Binder.isLiteral(arguments[i]) || Binder.isLiteralOnly(arguments[i].syntax))
+                conversion = conversions.classify(arguments[i].type, wanted, Binder.isLiteral(arguments[i]) || Binder.isNumberOfContext(arguments[i].syntax))
             }
 
             // An '@autoclosure' parameter passed on bare is the overload it
@@ -3099,7 +3146,7 @@ extension Binder {
             return isTypedByContext(conditional.whenTrue) || isTypedByContext(conditional.whenFalse)
         }
 
-        return Binder.isLiteralOnly(node)
+        return Binder.isNumberOfContext(node)
     }
 
     /// The type an argument for 'parameter' is bound to, once the call is

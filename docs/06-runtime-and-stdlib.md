@@ -1668,8 +1668,10 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     TakeReader and ChainReader (take, chain), BinaryReader
                     and BinaryWriter (typed values over a stream, as
                     ByteReader and ByteBuffer over memory), File (bytes, text,
-                    lazy lines, copied, renamed, moved, replaced with a
-                    backup, linked, metadata — FileAttributes, inode,
+                    lazy lines, copied, renamed, moved, written whole or
+                    not at all (replaceContents, replaceBytes: beside it,
+                    synced, renamed, with the old file's permissions),
+                    replaced with a backup, linked, metadata — FileAttributes, inode,
                     device, links, owner — permissions, attributes and
                     times, made time too), DriveInfo (a path's file
                     system, or all of them: space, root, format and
@@ -1920,7 +1922,9 @@ Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     Strings only when asked; CsvWriter; CsvEncoder and
                     CsvDecoder for records of structs under a header, of
                     maps and of sequences; Csv.parse/write/encode/decode
-                    (csv-spectrum passes whole)
+                    from text and from bytes, and typed records one at a
+                    time: a CsvReader's decode, a CsvWriter's write, and
+                    Csv.records of an AsyncReader (csv-spectrum passes whole)
 Sable.Serialize.MessagePack MessagePack, with extensions and timestamps:
                     depth bounded, and a declared length checked before
                     anything is made of it; MessagePackReader reads values
@@ -2137,7 +2141,9 @@ Sable.Data          the database provider interface (ADO.NET's
                     driver implements); DataDrivers (by name); Connection
                     (execute, query as a RowStream or as Serializable
                     types, queryFirst, executeBatch, prepare,
-                    begin/transaction, cancellation), DataTransaction
+                    begin/transaction, cancellation), StatementRunner (the
+                    same of a DataSource and a PreparedStatement),
+                    DataTransaction
                     (savepoints, withSavepoint; enlisted in an ambient
                     Transaction, one phase or two), PreparedStatement,
                     Statement and Parameter (by place or by name),
@@ -2202,7 +2208,8 @@ Sable.Caching       MemoryCache (capacity, LRU or W-TinyLFU, expirations,
                     getOrCreate made once, statistics, metrics),
                     DistributedCache, MemoryDistributedCache, HybridCache
                     (two levels, CBOR, tags)
-Sable.Validation    Validator and Rules over key paths, FieldRules' built-in
+Sable.Validation    Validator and Rules over key paths, compiled to
+                    CompiledRules that tasks share, FieldRules' built-in
                     and custom rules, rule sets, MessageCatalog,
                     @derive(Validatable), ValidationResult, ProblemDetails
                     (RFC 9457), validatedOptions
@@ -2360,7 +2367,8 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     placeholders are their parameters, `@sensitive` ones
                     redacted),
                     Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
-                    startSpan, its parent a SpanParent), Span,
+                    startSpan, a parent a SpanParent), Span (made current
+                    by withCurrent),
                     SpanContext (W3C traceparent),
                     TextMapPropagator (TraceContextPropagator, B3Propagator,
                     JaegerPropagator, CompositePropagator), Baggage (W3C,
@@ -2369,9 +2377,9 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     BatchSpanProcessor (a bounded queue that drops and
                     counts), Sampler (AlwaysOn, AlwaysOff, TraceIdRatio,
                     ParentBased), SpanLimits, SpanExporter
-                    InMemorySpanExporter; metrics: Meter,
+                    InMemorySpanExporter; metrics: Meter (until its close),
                     Counter UpDownCounter Histogram (explicit or exponential
-                    buckets, a view's by `Metrics.setBuckets`) Gauge and
+                    buckets, by name or prefix by `Metrics.setBuckets`) Gauge and
                     observable ones, MetricReader MetricExporter MetricData,
                     Exemplar and ExemplarFilter; Instrumentation (what the
                     library records of itself, its propagator,
@@ -2830,6 +2838,40 @@ What was here and went, each for what gives its capability:
   persistent map can come back if a real need appears.
 - `LinkedList`: its one capability of its own was inserting in constant
   time at a node held, and nothing used it.
+
+#### Where a NaN goes
+
+A NaN is neither less than, equal to nor greater than any float, itself
+included, so `<` is no order of the floats once there is one: a sort by it
+leaves the numbers unsorted too, and a tree takes the NaN for whichever key
+its search ends at. The library therefore has one order that values are
+*put* in, `Comparable`'s `sortsBefore(_:)`. It is `<`, except for a float,
+where
+
+- a NaN goes after every number, +infinity too, whatever its sign bit (an
+  x86 processor's own NaN, of `0.0 / 0.0`, has it set);
+- every NaN is level with every other, so a set holds one;
+- `-0.0` and `0.0` stay level, as they are equal.
+
+An optional, an `Outcome`, an array, a `Reverse` (which puts NaNs first)
+and a `Prioritized` go by the `sortsBefore` of what they hold; a type of the
+program's own, a derived `<` included, goes by its `<` unless it declares
+`sortsBefore` itself.
+
+| What | By |
+|---|---|
+| `sort`, `sortUnstable`, `sorted`, `selectNth`, `partialSort`, each `byKey:`, `parallelSort`, `isSorted`, `binarySearch`, `merge(sorted:)`, the heaps, `PriorityQueue`, `SortedSet`, `SortedDictionary`, `compare`, `Comparator.by` and `.natural` | `sortsBefore`: NaNs last, found as any value is |
+| `min` and `max` of a sequence, by a key too | a NaN is passed over while there is a number, as the scalar `min` and `max` and a vector's do |
+| `<`, `==`, `clamped`, a range's `contains`, `lexicographicallyPrecedes` | IEEE 754: a NaN is less than nothing, equal to nothing and in no range. In an array, as in a struct whose `<` is derived, what follows is looked at only where all before it is equal, so of two that first differ in a NaN neither is less |
+| `Dictionary`, `Set`, `FrozenDictionary`, `FrozenSet` | `==`: no NaN is found, and each one added is another |
+| `totalCompare`, `isTotallyOrdered` | IEEE 754's total order, for one who asks for it: signs of zeros and of NaNs told apart |
+
+.NET's `CompareTo` puts a NaN before every number, which its sorts and
+sorted collections share; Rust sorts floats only by an order that is named,
+and its `total_cmp` puts a positive NaN last and a negative one first; Swift
+leaves the result of its `sort()` open. Here they go last, behind the
+least and all that is asked for by rank. The sign is not looked at, as no
+program means anything by it, and which it is depends on the processor.
 
 #### Frozen collections
 
@@ -3490,7 +3532,8 @@ runs the codecs in `CompressionTests`.
   same four bytes; chains of such places, the first long match taken (2 to
   4), or a better one awaited for a byte (5 to 7) or two (8); and at 9 the
   parse of least bits, by what the symbols took in the pass before, three
-  times. Blocks end where their symbols change. Its output is not zlib's,
+  times from each of two starts, the block before's codes and the block's own
+  bytes', of which the least is kept. Blocks end where their symbols change. Its output is not zlib's,
   byte for byte.
 - **Zstd** decodes a block at a time: its literals' four Huffman streams at
   once, five bytes of each a step, through one table of eleven bits; then its
@@ -3510,8 +3553,15 @@ runs the codecs in `CompressionTests`.
   and 11 its parse of least bits, by zstd's costs rather than brotli's), and
   codes of its own: a literal's chosen by the bytes before it, contexts alike
   sharing one (from 5), by the best of up to four modes; a distance's by the
-  copy's length. It does not split meta-blocks into block types, and uses two
+  copy's length. A meta-block all of the byte before it is one copy, with
+  nothing looked for. It does not split meta-blocks into block types, and uses two
   of the dictionary's transforms.
+- A program that chooses the format as it runs goes through `Compression`:
+  `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`
+  and `asyncWriter`, which give existentials (a writer is a
+  `FinishableWriter`); `reader(detecting:)` takes the format the bytes begin
+  as. Its `CompressionLevel` is `Fastest`, `Default` or `Smallest`, as the
+  formats' numbers differ.
 - A decoder says how much it consumed, exactly, so what follows a stream can
   be read; a gzip decoder reads every member. `DecompressionLimits` bound
   the length and the ratio.
@@ -4310,7 +4360,10 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   `BatchSpanProcessor` listening for spans, a `MetricReader` exporting every
   so often, and an `OtlpExporter` that is also the loggers' sink
   (`otel.logSink`), and sends the log records it holds every second, or as
-  often as `logInterval` says. `shutdown()` sends what is left.
+  often as `logInterval` says. `shutdown()` sends what is left. A program
+  that returns from its main without it ends all the same: what is held then
+  is sent, each request within its timeout, and once one fails the rest is
+  given up on.
 - **Nothing waits on the collector.** A processor and the exporter hold
   bounded queues; what finds one full is dropped and counted (`dropped`). The
   exporter encodes on the caller and sends on a task of its own, retrying
@@ -4504,6 +4557,9 @@ $row
   a `Logger`'s field, an enricher, `RequestLogContext`. The masks are applied
   after the enrichers and before the filters, and a `WriteTo.Logger` below
   has them too. What a program puts in a message's own text is not masked.
+- **One of a name.** An event, as a record of `Sable.Diagnostics`' loggers,
+  has each name once: the value given last, a call's over its scopes', the
+  inner one's over the outer one's, and those over the logger's.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
   context; `FilterExpression` is the part of Serilog.Expressions' language a
@@ -4512,7 +4568,7 @@ $row
   `@t`, `@tr`, `@sp`, `@p['any name']`). Its other functions, arithmetic,
   `if`, wildcards (`Items[?]`) and object literals are not there.
 - **Sinks never block the caller.** Each has a bounded queue and a task that
-  sends it batches (a size and a period), retries with backoff, and counts
+  sends it batches (a size and a period), retries with backoff and jitter, and counts
   what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
   sink is down loses nothing (a test ends a process with its sink down
@@ -4704,8 +4760,9 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   writer (a byte, or a would-block). Windows has none.
 - **LocalListener, LocalStream.** One name everywhere: on POSIX a Unix domain
   socket `<name>.socket` in a directory of the user's own
-  (`$XDG_RUNTIME_DIR`, else `/tmp/sable-<uid>`, made 0700 and refused if it
-  is anyone else's), or `/tmp`, writable by all, for `.AnyUser`, or
+  (`/tmp/sable-<uid>`, made 0700 and refused if it is anyone else's; not
+  `$XDG_RUNTIME_DIR`, which a session has and the same user's cron job or
+  service has not), or `/tmp`, writable by all, for `.AnyUser`, or
   `/tmp` with the file the group's and 0660 for `.Group(name:)`; a socket
   left by a server that ended is taken over (connecting to it is refused),
   and the listener removes its file. A server for this user alone lets go of
@@ -4717,21 +4774,32 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   `.Group`, or Authenticated Users' for `.AnyUser`: to read and write, without
   FILE_CREATE_PIPE_INSTANCE, by which a client could serve the pipe too, and
   which a client does not ask for), the next instance made as one is
-  accepted; the client checks the pipe's owner, and a connected pipe is two
+  accepted, by the one of the tasks accepting whose turn it is. A connection
+  keeps the pipe's name after its listener has closed, and every instance of
+  it is then busy: an event (`Global\sable.local.<name>`, held by the listener
+  and its connections) says whether the listener is there, so that a client
+  finds none (NotFound) instead of waiting for it; the client checks the pipe's owner, and a connected pipe is two
   sources over duplicated handles, one to read and one to write. Messages
-  are Windows' alone; a named pipe has no half-close.
+  are Windows' alone: a write is one, up to 16 MiB and an empty one too
+  (one `WriteFile`, from a buffer of its own above 64 KiB), and `readMessage`
+  gives one whole, where `read` gives bytes of one. A named pipe has no
+  half-close.
 - **SharedMemory, NamedSemaphore.** `shm_open` and `sem_open` with "/name"
   (macOS takes 31 bytes), mode 0600; on Windows `Local\sable.shm.name`, a
   paging file's mapping, and `Local\sable.sem.name`, a semaphore. Memory made
   on Linux is reserved (`posix_fallocate`), so that a full /dev/shm is an error
   of `create` and no SIGBUS of a write. The mapping is a U8 array as MappedFile's is
   (FILE_MAP_SHARED), written through `write(_:at:)`. The maker removes the
-  name as it closes (POSIX); on Windows a name lives while any handle does.
+  name as it closes (POSIX), and one that ends without closing leaves it:
+  `openOrCreate` takes what is there and `remove` frees the name, of a
+  NamedEvent too. On Windows a name lives while any handle does.
   A wait polls `sem_trywait` / `WaitForSingleObject(0)`, from 50 µs to 10 ms
   apart, so that a task never blocks its thread and a cancel or a timeout is
   heard; no system tells a waiter of another process's release.
-- **NamedMutex.** A file of the user's held by `flock` (POSIX) or opened to be
-  shared with no one (Windows): a holder that ends lets it go, as .NET's
+- **NamedMutex.** A file of the user's held by `flock` (POSIX, in the
+  directory of the user's sockets) or opened to be shared with no one
+  (Windows, in `AppData\Local\Sable` of the profile the system has for the
+  user, not `%TMP%`): a holder that ends lets it go, as .NET's
   abandoned mutex, and a thread-affine Windows mutex is no use to tasks that
   move between threads. Waiting polls as a semaphore's does.
 - **NamedEvent.** Shared memory of the name (64 bytes: a magic word, the
@@ -4750,7 +4818,11 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   or IXON/IXOFF; Linux takes termios's named rates and any other by
   termios2's BOTHER (TCSETS2, its layout asm-generic's: x86, Arm, RISC-V,
   LoongArch), macOS any by IOSSIOSPEED. Windows reads DTR and RTS by
-  IOCTL_SERIAL_GET_DTRRTS, or as last set where a driver will not say.
+  IOCTL_SERIAL_GET_DTRRTS, or as last set where a driver will not say, and
+  says both again as it configures a port, as they are (the DCB moves them);
+  they begin as `SerialOptions` says, on POSIX lowered once the opening has
+  raised them. `drain` asks `tcdrain` (FlushFileBuffers), on a thread that may
+  block, once the buffer is empty.
   Windows opens `\\.\COMn` overlapped, sets its DCB, and has a read return as
   soon as a byte has come (ReadIntervalTimeout and the multiplier MAXDWORD);
   like a pipe, a source reads and another writes. A read's limit is
@@ -4865,8 +4937,15 @@ the query layer, `sable-db`, which no driver is part of.
   `ExecuteScalar`. No reflection, no attributes of the module's own: what
   `@derive(Serializable)` writes is what reads a row. Date, TimeOfDay,
   LocalDateTime and Decimal became `Serializable` for it (Sable.Serialize).
+- **What runs a statement is a `StatementRunner`:** a `Connection`, a
+  `DataSource` (on a connection lent for each) and a `PreparedStatement`.
+  The protocol asks for `execute`, `executeBatch`, `query(T.self, …)` and
+  `queryFirst(T.self, …)` of a command, a `Statement` or a prepared one's
+  parameters; the ways to write one, as SQL and values, are said once, in
+  its extensions, and a function generic over it runs on any of them.
 - **Rows stream.** `query` gives a `RowStream`, an `AsyncSequence` of
-  rows read off the wire as they come; while one is open the connection
+  rows read off the wire as they come (`rows(as: T.self)`, of values of the
+  type); while one is open the connection
   runs nothing else (`DataErrorKind.Usage`), as a reader without MARS. Rows
   let go of before their end are closed, a transaction let go of while
   open rolled back, and a prepared statement closed meanwhile or let go of
@@ -4879,8 +4958,12 @@ the query layer, `sable-db`, which no driver is part of.
   no `DataError`, the connection is broken.
 - **Errors are typed.** `DataError` carries the database's `SqlState` and
   a `DataErrorKind` read from its class (08 and 28 `Connection`, 22
-  `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`, 57014
-  `Canceled`), and `isTransient` for what Sable.Resilience retries; one of
+  `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`), but for the states
+  that say otherwise than their class: 57014 `Canceled`, 40002
+  `Constraint`, and what a server says as it closes a connection or refuses
+  one, `Connection` (57P01 to 57P05, 25P03, 53300). `isTransient` is what
+  Sable.Resilience retries, a `Connection` or a `Conflict`, but no refused
+  credentials (28) and no dropped database (57P04); an error of
   kind `Connection` leaves the connection broken. Canceling a task throws
   `CancellationError` and a closed `DataSource` `PoolClosedError`, as the
   rest of Sable.Concurrency's do.
@@ -4909,14 +4992,20 @@ the query layer, `sable-db`, which no driver is part of.
   ROLLBACK once the statement has ended; rows being read are closed first.
   The scope throws once every resource has been told. A `DataSource` lends the
   connection that came back enlisted again within the same transaction, to
-  one closure at a time (another meanwhile has a second connection), so
+  one borrower at a time (another meanwhile has a second connection), so
   pooled work in one scope stays one connection and one phase, as .NET's
-  pools keep a transaction's connection aside.
+  pools keep a transaction's connection aside. Set aside, it is one of the
+  pool's still: it counts to the most there may be, `drain()` waits for it,
+  and as the transaction ends it goes back to be lent again. A scope inside
+  another that has a transaction of its own (`RequiresNew`) or none
+  (`Suppress`) so needs a second connection, and waits where the pool has
+  no room for it.
 - **Pooling** is `DataSource` over `AsyncPool`: at most so many
   connections, the rest waiting in turn; an idle timeout and a lifetime on
-  any clock; a ping before lending where asked (`PoolOptions`, which reads
-  ADO.NET's `Max Pool Size`, `Connection Idle Lifetime`, `Connection
-  Lifetime` keys); `clear()` (`ClearPool`) and `drain()`.
+  any clock; a ping before lending where asked (`PoolOptions`). A source given
+  no options reads them from its connection string, by ADO.NET's keys
+  (`Pooling`, `Max Pool Size`, `Min Pool Size`, `Connection Idle Lifetime`,
+  `Connection Lifetime`); `clear()` (`ClearPool`) and `drain()`.
 - **A session is reset by its driver.** What was let go of open (rows, a
   transaction begun by `begin`, prepared statements) the pool itself
   settles before it lends a connection again. What a program did by SQL
@@ -5061,7 +5150,9 @@ provider.withScope { scope in
   has a container build them, their graph checked with its own; an error there
   is at the container. A type the package keeps to itself is made by a
   function of the fragment, when it is registered as what is public, of what
-  is.
+  is. What a module of a package keeps to itself, neither `package` nor
+  `public`, only a container of that module has, and `Services` of that
+  module; an error at what needs it elsewhere names the module.
 - **`ServiceCollection`** is a value. `add` takes a container, a fragment or
   any `ServiceModule`; `addSingleton`, `addScoped` and `addTransient` a type,
   a closure or a value, `open:` a generic; `tryAdd`, `replace…` and `remove`
@@ -5081,7 +5172,8 @@ provider.withScope { scope in
   registration with it answers every key nothing is registered with, the
   provider making an entry of it for each key the first time it is asked
   for (so a singleton is one for each key), and its closure reads the key
-  it is made for in `scope.serviceKey`. `@injectable` and `@container` write
+  it is made for in `scope.serviceKey`; an open generic registered with it
+  does the same for each of its types. `@injectable` and `@container` write
   a key as the attribute writes it (`@keyed(Region.West)`), and a container
   compares keys by that text: a key is written as it is named where the
   container is. A service is kept as an `any Any` and given as the type
@@ -5105,8 +5197,8 @@ provider.withScope { scope in
   made (a `Lazy` read while its owner is being made, two threads that go into
   one from its two ends) is `ServiceError.Circular` too, where .NET waits for
   ever: the collection knows which thread makes which singleton and what each
-  waits for. A container's traps where one thread asks again, and does not see
-  one of two threads. A generic `@injectable(.Singleton)`
+  waits for. A container's `resolve` throws nothing, so there it is a trap,
+  which says the round as that error does. A generic `@injectable(.Singleton)`
   is registered for every type it is asked for as, so it is Sendable whatever
   its type arguments are (S3232), those its constraints allow. A container
   keeps each singleton in a `SingletonCell`, which is of a Sendable type only,
@@ -5155,7 +5247,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `RegisterDecorator<CachingRepo, IRepo>()` | `services.decorate((any Repo).self) { inner, scope in CachingRepo(inner) }`: every registration of the service, added before or after; the one said last is outermost, and what it wraps is disposed apart, after it |
 | `OnActivated(e => …)`, property injection | `services.onActivated(T.self) { value, scope in value.log = try scope.resolve(Log.self) }` |
 | `OnRelease(x => …)` | `services.onRelease(T.self) { value in … }`, called after it is disposed |
-| `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
+| `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`, and of a generic `Repository<Item>`, `InterceptedRepository<Order>.self` for `(any Repository<Order>).self`, an open generic's too. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
 | `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()`, `disposeAsync()` or letting go of it ends |
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
@@ -5265,8 +5357,16 @@ known only as `any Request`.
   says it is asked for more often than the one it would crowd out
   (Ristretto's door; .NET's keeps out whatever does not fit), and then past
   a small window by the same test, so that a scan does not empty it; the
-  sketch counts one read or write in sixteen. By `.Lru`, it lets go of the
-  entry used least lately.
+  sketch counts one read or write in sixteen, and widens as the entries
+  come to be more. By `.Lru`, it lets go of the
+  entry used least lately. What has expired goes before either asks which:
+  at the hand, whatever its mark. And a cache lets go of what has expired as
+  it is written, though nobody asks for it: from when the first of a part's
+  entries may have expired, each write there looks at four places of the ring,
+  until it was all looked over, and notes when the next one does. So a cache
+  of no capacity holds little more than what is good, with no timer that a
+  finished program would wait for; one that is not written lets go of them
+  only by `removeExpired`.
   `onEvicted` is told of each entry that leaves and why (`EvictionReason`),
   outside the lock. `getOrCreate(key) { … }` makes what is missing once,
   however many tasks ask at a time: they wait for one `Promise`, and what it
@@ -5280,28 +5380,56 @@ known only as `any Request`.
   `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
   A read takes no lock, as .NET's does: an entry is a node of raw memory
   whose key and value do not change once it is in its part's table, an
-  open-addressed one of the nodes' addresses. A reader pins its thread
-  (`Runtime.epochPin`), finds the node, copies the value out and marks the
-  node as read; LRU is CLOCK's, the entry set least lately going unless it
-  was read since. Writers set, remove and evict under the part's lock (a
+  open-addressed one of the nodes' addresses. A reader counts itself begun on
+  its thread's line of the part (`Runtime.threadIndex`), finds the node,
+  copies the value out, marks the node as read, and counts itself ended, as a
+  hit or a miss, which are the statistics; LRU is CLOCK's, the entry set
+  least lately going unless it was read since. Writers set, remove and evict under the part's lock (a
   large cache is in parts, each of a share of the keys and the capacity),
-  put a new node in the old one's place, and keep what they took out until
-  the runtime's epoch has moved on twice (`Runtime.epochAdvance`), when no
-  reader can still be copying from it, and then reuse it for a new entry.
+  put a new node in the old one's place, and let go of what they took out
+  once they have let go of the lock, so that a value's `deinit` may use the
+  cache: at once, if on each line of the part as many reads ended as began,
+  when no reader can still be copying from it. Where one stays, the next
+  writer of the part does it. So a write looks at the lines of its part's
+  readers alone, and not at each thread there is, as an epoch's end would.
+  The node is reused for a new entry. A key's `==` runs under the lock where
+  a key is set or removed, so it may not use the cache.
+  An entry larger than a quarter of its part's share, which the part has not
+  free, has room of the other parts, one lock held at a time: what they do not use, then what they let entries go
+  for; so an entry no larger than the capacity fits, however many cores and
+  so parts there are.
   A write touches the entries it sets and evicts, a slot of the table and
-  of the ring, and its part's words on one cache line; reads count their
-  hits and misses on their thread's line (`Runtime.threadIndex`).
+  of the ring, and its part's words on one cache line.
 - **`DistributedCache`** is bytes by string keys, with the same options:
   `MemoryDistributedCache` in the process, a network backend a package of
   its own.
 - **`HybridCache`** reads memory, then the distributed cache, then makes,
   once for all who ask; values are `Serializable` and go to the distributed
-  cache as CBOR (Sable.Serialize.Cbor), after their tags and the tags'
-  generations. `removeByTag` makes a tag's entries gone at once in memory
-  and for whoever reads the distributed cache next. An entry with tags asks
-  the distributed cache for their generations before it is made or set, one
-  read a tag, so that a removal by another process does not make it one
-  that every other misses.
+  cache as CBOR (Sable.Serialize.Cbor), after the moment they expire, their
+  tags and the tags' stamps. `removeByTag` makes a tag's entries gone at once
+  in memory and for whoever reads the distributed cache next.
+  - A tag's stamp is a moment and a random number, kept in the distributed
+    cache under a key of its own and made anew by each removal: an entry is
+    good while its tags have the stamps it was set with. A stamp the
+    distributed cache lost is not known to be that of the entries, so these
+    are gone, and a tag is given a new stamp as an entry of it is next made
+    or set. An entry with tags asks for their stamps before it is made or
+    set, and as it is read from there, one read a tag. In memory each entry
+    holds its tags, and compares stamps without a lock; a tag that no entry
+    holds is forgotten.
+  - What is read from the distributed cache stays in memory no longer than
+    the call's options say, nor than it had left there by its
+    `expiresAfter`, which the machines' clocks have to agree about. By
+    `sliding` the distributed entry may go before memory's does.
+  - `getOrCreate` goes on without a distributed cache that fails, and keeps
+    the value in memory; `onFailure` is told. `set`, `remove` and
+    `removeByTag` throw, memory changed. Its `logger`, which
+    `addHybridCache` takes from the services' LoggerFactory, is told once as
+    the distributed cache begins to fail, with the operation and the error
+    and never the key, and once as that has worked again for ten seconds.
+- **`getOrCreateWithOptions`**, of both, takes the options from the closure,
+  with the value: a token that says when it expires. It has a name of its
+  own, as a closure's result does not choose between two overloads.
 - **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
 
 Over `benchmarks/library/memory-cache` (four tasks, a million reads of
@@ -5319,9 +5447,16 @@ DataAnnotations' attributes as `@derive(Validatable)` (§6.5), which makes the
 same rules.
 
 - **A validator says its rules**, `fn rules(_ r: inout Rules<T>)`, and
-  `Rules<T>` runs them. `validate` on a validator makes them anew; kept in a
-  `Rules` they are made once. A nested validator's are made as the first
+  `Rules(validator).compiled()` makes them ready to be run: a
+  `CompiledRules<T>`, which nothing changes and any task may use, so that a
+  server makes them once, in a global. That asks something of what is written:
+  a rule's closures are `@Sendable`, and a value a field is compared with and a
+  validator given to `use` are Sendable. `validate` on a validator, a `Rules` or
+  a `Validatable` makes them anew. A nested validator's are made as the first
   value is checked by them, so a tree's may use itself.
+- **Rules of a part.** `each(\.lines)` is of each element of a field,
+  `computedEach("name") { … }` of what a closure reads, and `each()` of a value
+  that is a sequence itself, at `[0]`, `[1]`: a request's body that is an array.
 - **Optional fields.** `r.field(\.nick)` of a `String?` gives rules of a
   `String`: where the field is none, only the rules that ask whether it is
   (`notNull`, `null`, `notEmpty`, `empty`, `equal`, `notEqual`) are run.
@@ -5329,18 +5464,60 @@ same rules.
   closure. `validate` waits; `check` does not, and throws `AsyncRuleError`
   where a rule that applies would have to. Rules that cannot wait are run
   without suspending either way.
+- **Throwing.** The closures that wait may throw, and `validate` throws what
+  they do, as it is, with no result: a database that did not answer has said
+  neither that a value is right nor that it is wrong. `validated` and
+  `validatedOptions` throw that or a `ValidationError`, so neither says a type.
+  A web request that was being bound is then answered 500, and not 400.
+- **What is asked for.** `ValidationOptions.only` names paths, an element's
+  (`lines[1]`) among them, and `ruleSets` sets of rules. A path is asked for
+  with what is under it, and not with what is around it: of the value and the
+  fields it is in, only the rules nested there are run, and none of their own
+  (`Rules.must`). A rule another field's `dependentRules` has is run where that
+  field is right, which is checked and not reported. The condition of a
+  group none of whose rules is asked for is not asked either, so that `check`
+  does not refuse to run for one that waits.
+- **Cascades are of the rules they are said among.** What an included validator
+  or the body of `ruleSet`, `when` or `dependentRules` sets holds for its own
+  rules, and `cascade` and `ruleCascade` are then what they were; one that sets
+  none has the `cascade` of the rules around it, wherever that is set.
+- **A mistake in the rules ends the program** where it is written, with a
+  message that names the field, as a pattern that is none does: a condition
+  with no rule before it, `filter` on a rule that is not of each element,
+  `message` after `custom` (its closure says it), `message`, `code` or
+  `severity` after `use` or `validated` (the rules used say them), and
+  `precisionScale`, `exclusiveBetween` and lengths no value can meet.
 - **As FluentValidation has it**: `when` after several checks is of all of
-  them (`for: .LastOnly` of one); rule sets are run only where asked for, and
-  a nested validator is asked for the same ones; a warning is a failure
-  (`isValid`), and `hasErrors` says whether there is worse; placeholders have
-  its names. A string's length is its scalars, not UTF-16 units.
+  them (`for: .LastOnly` of one), and of the `dependentRules` before it, which
+  are run where no check of the field fails: one skipped has not failed. A
+  second `dependentRules` adds to the first. Rule sets are run only where
+  asked for, and a nested validator is asked for the same ones; a warning is a
+  failure (`isValid`), and `hasErrors` says whether there is worse; placeholders
+  have its names. A string's length is its scalars, not UTF-16 units.
 - **The parsers are the library's**: `url` is `Url`, `uuid` `UUID`, `decimal`
   and `precisionScale` `Decimal`, `matches` `Regex`, an address literal in an
   email address `IpAddress` and its domain `Idna`. There is no mail module to
   ask about email addresses (#227), so `EmailSyntax` has the HTML standard's
   grammar (the default), RFC 5321's with RFC 6531, and FluentValidation's.
 - **Messages.** A `MessageCatalog` is asked first, by code and locale; the
-  English ones are last. No translations come with the library.
+  English ones are last. No translations come with the library. What a `custom`
+  rule reports (`RuleContext.fail`) is looked up by its code too, and is what
+  the closure said where the catalog has none; a code or a severity given to
+  `fail` wins over what `code` and `severity` said of the rule.
+- **Names.** A field is called what `named` says, else what the catalog does,
+  else its path's words, and so is one it is compared with. A rule of the value
+  itself has the name of the field it is nested at, and at the top the words of
+  its type's; a type of the library's is "The value".
+- **Two paths.** A failure's `path` is of the program's names, and its
+  `serializedPath` of the keys `@serialize` gives them, as the key paths say
+  (`KeyPath.serializedPath`): `lines[2].postal_code`. `problemDetails()` uses
+  the second, which is what whoever sent the value wrote.
+- **Problems (RFC 9457).** `ProblemDetails.extensions` has the members of a
+  problem's own type. As one is read, a member of the wrong type is passed over
+  (§3.1), and an `errors` that is not messages by path, as in the RFC's own
+  example, is an extension. `problemDetails(status:)` of a status other than 400
+  is an `about:blank` with that status's phrase (§4.2.1), unless a type or a
+  title is given.
 - **What a failure says of values.** A comparison with another field names it
   (`'Repeated' must be equal to 'Password'.`), and never says what it holds,
   where FluentValidation's `{ComparisonValue}` is its value. The field's own
@@ -5348,10 +5525,11 @@ same rules.
   `sensitive()` (`@sensitive` of a `Validatable`), or has a field that is.
   `ValidationError.description()`, which goes to a log, names twenty failures
   and says how many more there are.
-- **What is not here**: binding to a web framework's requests (there is
-  none; `problemDetails()` is what one answers with) and registration in a
-  container (#81), which holds an `any Validator<T>` and asks
-  `Rules(erased:)`.
+- **Elsewhere**: a request's body is validated as Sable.Web binds it, and what
+  is wrong is answered with `problemDetails()`, in the messages of the
+  `any MessageCatalog` that is a service of the application, if one is, and in
+  the request's locale (`context.validationOptions()`); a container holds an
+  `any Validator<T>`, whose rules are `Rules(erased:)`.
 
 ### Localization
 
@@ -5394,7 +5572,9 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   the `.AspNetCore.Culture` cookie and `Accept-Language` (each may be
   renamed or turned off in its options), asks `RequestLocalization`, and
   leaves the locale and the localizer in the request's context
-  (`context.locale`, `context.localize(key)`); the response says the locale
+  (`context.locale`, which is Sable.Web's and any middleware's to set, and
+  `context.localize(key)`), and what is wrong with a body is said in it, by the
+  application's `MessageCatalog`; the response says the locale
   in `Content-Language` unless it says one of its own, and in `Vary` the
   fields it may be read from (`Accept-Language`, `Cookie`). An
   `OutputCacheMiddleware` after it keeps each locale's answers apart; one
@@ -5928,9 +6108,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `FromRequest` before calling it, which is decided as the program is
   compiled, as axum's extractors are, and its result is a `WebResult`. A
   binding that fails is a 400 (415 for a body of another type) of
-  `ProblemDetails`, one of rules broken a 400, a body past its limit a 413:
+  `ProblemDetails`, one of rules broken a 400 that names the fields by the
+  JSON's keys, a body past its limit a 413:
   the endpoint answers them, so that every middleware sees a response, logs
-  its status and answers no 500 for it; a handler that throws, a 500 that
+  its status and answers no 500 for it; a handler that throws, or a rule that
+  could not ask what it had to, a 500 that
   says nothing of why:
   the error is logged at `Error` under "Sable.Web" and is the request's
   span's "exception", its type `error.type`; what a WebSocket's handler or an
@@ -6190,7 +6372,9 @@ the usage and a pointer to `--help` to the standard error with 2.
   its parents'. An option that `repeats` keeps each occurrence's value;
   one that `takesSeveral` takes every value after one occurrence, up to the
   next option or `--` (`-D A B`, clap's `num_args(1..)`), and its help
-  writes it `<define>...`. `ArgumentToken.read` is the reading before any
+  writes it `<define>...`. A subcommand's help lists its parents' options
+  as global ones. The arguments after one that repeats take the last
+  values (`cp <from>... <to>`). `ArgumentToken.read` is the reading before any
   option is known, which Sable.Configuration's provider shares, and
   `ArgumentToken.isNegativeNumber` what both take for a negative number
   after an option: `-` and a digit (`-5`, `-0.5`, not `-.5`). The parser
@@ -6209,7 +6393,8 @@ the usage and a pointer to `--help` to the standard error with 2.
   (else ASCII), the steps, a message cut to the terminal's width (never the
   counts), the time and, once enough is done, how long is left; a spinner
   for a total not known. `ProgressGroup` draws several, one a line;
-  `println` and `suspend` write above them. They draw on a
+  `println` and `suspend` write above them, and what `suspend` runs may
+  move, read and print above them itself. They draw on a
   `ProgressTarget`: `standardError()` is the terminal's (a Windows
   console's escape sequences turned on), or `hidden`, which writes
   nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped
@@ -6256,9 +6441,14 @@ into a `Configuration`.
   to it; .NET keeps them. A file's tables and arrays are flattened
   into paths, an array's elements keyed by position, so a later provider
   overrides an array element by element, as .NET's does. Every value is
-  text; an empty table or array is "", which binds as an empty one.
+  text; an empty table or array is "", which binds as an empty one, and a
+  null is "" too, which an optional binds as none unless it is a value of
+  what it wraps ("" of a `String?`, no elements of an `Int[]?`; .NET's
+  binder has null of an empty value for a nullable type). So a later provider
+  takes a setting back by an empty value, but not the keys under one.
 - **Providers.** Files (`ConfigurationFormat`: TOML, JSON with comments,
-  YAML, `.env`), read through Sable.Serialize's decoders and flattened by a
+  YAML, INI, XML, `.env`; its name says which, `.env.local` too, and one that
+  says none, with none given, is an error rather than TOML), read through Sable.Serialize's decoders and flattened by a
   walk of `Decoder` that knows no format; the environment's variables, by
   prefix, `__` a ':'; the command line, as .NET's provider reads it, its
   arguments read by Sable.CommandLine's `ArgumentToken`;
@@ -6266,17 +6456,21 @@ into a `Configuration`.
   folder (`KnownFolder.Config`), outside any repository. A package's
   provider — a cloud secret store — is a conformance of its own.
 - **Binding.** `ConfigurationSection.bind` is `T.decode` from a
-  `ConfigurationDecoder`: a field is a key however cased, a number or a Bool
-  is parsed from text, and an error names the key, and shows the value where
+  `ConfigurationDecoder`: a field is a key however cased, and so is a case of
+  a union or an enum (`Decoder.ignoresCase`, false in the other formats), a
+  number or a Bool is parsed from text, and an error names the key, and shows the value where
   the view does ("Seeing it"). A field with no key
   keeps its initial value where it is `@serialize(defaulted)`, as for any
   format. No reflection.
 - **Versions.** The values are an immutable tree, replaced as a whole when
   `reload` finds a provider's values changed; `changes` gives the versions
   (a `Watch`), and `watch` reloads after a provider's files change
-  (`FileWatcher`), or anything in a directory one is made of
+  (`FileWatcher`), or are made, in a directory that is there, or anything
+  in the directory of one that is a link (a Kubernetes config map's), or in a directory one is made of
   (`KeyPerFileConfigurationProvider`), the delay after a change waited out on any `Clock`, so
-  a test does it with a `TestClock` and no sleep.
+  a test does it with a `TestClock` and no sleep. A reload that fails changes
+  nothing; `refusal` says why until one does not, and `watch` tells its
+  `onFailure`, by which a host logs it.
 - **Options.** `OptionsMonitor<T>` is bound from a section and checked —
   by a `Validator` (`validatedOptions`) or a closure — at once, and again
   at each new version, before `reload` returns, one that comes while it is
@@ -6292,7 +6486,8 @@ into a `Configuration`.
   with a password, a URL with a user), or a provider's that are all secrets,
   shows "[redacted]". The errors of binding go by the same rule
   (`ConfigurationNode.isHidden`), as they end in logs; what a type's own
-  `decode` says of such a value is kept only without it.
+  `decode` says of such a value, or of a section that has one in it, is kept
+  only without it.
 
 ### Cryptography
 
@@ -7262,11 +7457,10 @@ with a number. It is `key:`, not `number:` or `tag:`, because the number stands
 exactly where the name does, in place of it (so not beside a `rename:`), and
 `tag:` is taken by unions; a derived Protocol Buffers message, whose field
 numbers are its keys too, would read the same option rather than one of its
-own. The two kinds of key do not meet: a `SerializableKey` is a value of a
-map, whose text is worked out as the map is written, and is text in CBOR too,
-while a field's key is part of the type, known as it is compiled. So a
-`[Int: V]` reads a struct of numbered fields, by the rule below, but a struct
-does not read the text keys a `[Int: V]` writes.
+own. The two kinds of key are not one: a `SerializableKey` is a value of a
+map, worked out as the map is written, while a field's key is part of the type,
+known as it is compiled. What they write is the same, though, so a `[Int: V]`
+reads a struct of numbered fields, and the struct what a `[Int: V]` wrote.
 
 MessagePack has a second form of a struct, an array of its fields' values with no
 keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:
@@ -7286,10 +7480,12 @@ field that is no optional is.
 
 A missing optional reads as none; unknown keys are ignored, unless decoding is
 asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's
-`YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode` and
-`MessagePack.decode` — throws `SerializeError.UnknownMember`, with the path, for
-the first member of any object in the value that no field read. CSV and XML have
-no such option. What is
+`YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode`,
+`MessagePack.decode` and `Csv.decode` — throws `SerializeError.UnknownMember`, with the path, for
+the first member of any object in the value that no field read. Of CSV it is a
+column of the header that none of the records read; read one at a time, a
+column that nothing read where the record has something in it. XML has no such
+option. What is
 flattened is anything written as a struct or a map — a derived struct, an
 internally or adjacently tagged union, a dictionary, a type parameter's value,
 which is asked as it is encoded — and a field of another type, or one that
@@ -7316,14 +7512,19 @@ of numbers is read as one too. An array of any other type is a sequence, and a
 `Set<U8>` is one: `encodeArray` and `decodeArray` of `Serializable`, which `U8`
 has of its own, are what an array asks its elements' type.
 
-A map's keys are text in every format, those of a `[Int: V]` too: a
-`SerializableKey` says what a value's text is (`serializedKey`) and what a text
-is (`fromSerializedKey`). The integers, `Bool`, `Char`, `String`, `UUID`,
+A map's key is a text or an integer: a `SerializableKey` says which
+(`serializedKey`, a `SerializedKey`) and what key a text is
+(`fromSerializedKey`). The integers, `Bool`, `Char`, `String`, `UUID`,
 `Version`, `Url`, `IpAddress` and Sable.Time's dates and times are, and an enum
 that is `Serializable` is one for saying so, `enum Color: SerializableKey`: its
-key is the text of the one scalar it writes, so its case's name as renamed. A
-map of integer keys in CBOR or MessagePack, which other programs write, is read
-by the same rule. A key that is none of the type's is `InvalidValue` at the
+key is the one scalar it writes, so its case's name as renamed. A format whose
+keys are text has an integer's digits, `{"1": …}`. CBOR and MessagePack, whose
+keys may be any value, have the integer: RFC 8949 §5.6 and the MessagePack
+specification ask for nothing else, and serde's ciborium and rmp-serde write a
+map of integers so, as .NET's and Go's libraries do; a key written as text there
+is another key to them. Both are read, the integer and a text of its digits. An
+integer past 64 bits is a text everywhere, and so is any scalar that is not an
+integer. A key that is none of the type's is `InvalidValue` at the
 entry.
 
 `Validatable` (Sable.Validation) is made from a struct's attributes: each
@@ -7347,7 +7548,10 @@ struct Signup {
 The arguments are bound where they are written, so an error in one is
 reported there, and a program's own rule, an extension's method, is an
 attribute as the library's are. A name that is no rule of a field of that
-type is S3092.
+type is S3092. What no attribute says is written in `moreRules`: `validate` is
+the library's, and a type that writes its own is S3023, as it would be passed
+over wherever the rules are run without it, as another's field or by
+`validatedOptions`.
 
 `BitPackable` (Sable.Serialize.BitPacking) is a struct's fields in the order
 declared, each as its type packs itself, or as its `@bits(…)` says: the arguments are
@@ -7637,7 +7841,9 @@ actor or the task that started them may start or run any.
   throws, the join throws, and a trap stops the program as on any thread. A
   thread ends by returning, and a program waits for every one it started,
   joined or not, as it does for its tasks (so a detached one runs to its end;
-  .NET's foreground threads). What its closure captures is Sendable, and
+  .NET's foreground threads). What the library does every so often for as long
+  as the program runs, as exporting its metrics, keeps no program going: its
+  sleep ends as main has returned, for it to be done a last time. What its closure captures is Sendable, and
   shared as a task's is. `Thread.current` (`id`, `name`: the main thread's is
   `main`, a worker's `sable-worker-N`), `sleep`, `yield`, `park` and `unpark`
   (one token a thread), `availableParallelism`: the processors the process is

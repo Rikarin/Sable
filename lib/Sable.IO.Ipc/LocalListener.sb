@@ -1,5 +1,6 @@
 module Sable.IO.Ipc
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 
@@ -11,7 +12,7 @@ import Sable.Net
 /// By default only this user's programs may connect; a group's members, or
 /// anyone's, may be let in too (`LocalAccess`). The
 /// name is up to 64 letters, digits, '.', '_' and '-'. Deeply immutable, so
-/// Sendable; one task at a time accepts.
+/// Sendable: several tasks may accept, and each client is one's alone.
 ///
 /// ```sable
 /// import Sable.Text
@@ -48,7 +49,19 @@ public final class LocalListener: Sendable {
     // Windows: the instance of the pipe a client connects to next.
     let instance: Atomic<Int>
 
+    #if os(windows)
+    // Held by the one task that waits at the instance: once a client is
+    // connected to it, it is that task's stream, which no other may ask of.
+    let turn: AsyncMutex = AsyncMutex()
+
+    // Says to the clients whether it listens still.
+    let presence: LocalPresence
+    #endif
+
     init(name: String, path: String, access: LocalAccess, messages: Bool, unix: UnixListener?, instance: Int) {
+        #if os(windows)
+        presence = LocalPresence(name, access)
+        #endif
         self.name = name
         self.path = path
         self.access = access
@@ -61,10 +74,12 @@ public final class LocalListener: Sendable {
         close()
     }
 
-    /// Listening by the name: AddressInUse while another server has it. A
+    /// Listening by the name: AddressInUse while another server has it, and
+    /// on Windows, where a connection holds the name of the pipe it is of,
+    /// while a connection of a server that has closed is open still. A
     /// socket's file left by a server that ended is taken over. `messages`
-    /// keeps each write whole for its reader, which Windows' named pipes
-    /// alone do: elsewhere it throws Unsupported.
+    /// keeps each write whole for its reader (`LocalStream.readMessage`),
+    /// which Windows' named pipes alone do: elsewhere it throws Unsupported.
     public static fn bind(name: String, access: LocalAccess = .CurrentUserOnly, messages: Bool = false) throws(IoError) -> LocalListener {
         try checkName(name, most: 64)
         #if os(windows)
@@ -153,6 +168,16 @@ public final class LocalListener: Sendable {
     /// client of another user is let go of, not given.
     public fn accept() async throws(IoError) -> LocalStream {
         #if os(windows)
+        do {
+            try await turn.lock()
+        } catch {
+            throw .Canceled
+        }
+
+        defer {
+            turn.unlock()
+        }
+
         while true {
             let handle = instance.load()
             if handle == 0 {
@@ -167,8 +192,10 @@ public final class LocalListener: Sendable {
                     throw .lastSystemError(name)
                 }
 
+                // Closed meanwhile, and the client's instance with it.
                 if !instance.compareExchange(expected: handle, desired: next).exchanged {
                     Runtime.closeSocket(next)
+                    throw .Disconnected
                 }
 
                 let writer = localWriter(handle)
@@ -177,7 +204,7 @@ public final class LocalListener: Sendable {
                     throw .lastSystemError(name)
                 }
 
-                return LocalStream(unix: none, reader: handle, writer: writer, server: true)
+                return LocalStream(reader: handle, writer: writer, messages: messages, presence: presence)
             }
 
             if result == 2 {
@@ -195,12 +222,12 @@ public final class LocalListener: Sendable {
             let connection = try await unix!.accept()
             // The group's members are let in by the socket's file.
             if access != .CurrentUserOnly {
-                return LocalStream(unix: connection, reader: 0, writer: 0, server: true)
+                return LocalStream(unix: connection)
             }
 
             let peer = try connection.peerCredentials()
             if peer.userId == PeerCredentials.currentUserId {
-                return LocalStream(unix: connection, reader: 0, writer: 0, server: true)
+                return LocalStream(unix: connection)
             }
 
             connection.close()
@@ -208,12 +235,15 @@ public final class LocalListener: Sendable {
         #endif
     }
 
-    /// Stops listening: a task waiting in 'accept' wakes and throws. The
-    /// socket's file is removed.
+    /// Stops listening: a task waiting in 'accept' wakes and throws, and a
+    /// client that connects finds no server (NotFound). The connections
+    /// accepted go on. The socket's file is removed, and the name is free;
+    /// on Windows once those connections are closed too.
     public fn close() {
         #if os(windows)
         let handle = instance.exchange(0)
         if handle != 0 {
+            presence.end()
             Runtime.closeSocket(handle)
         }
         #else
@@ -227,3 +257,45 @@ public final class LocalListener: Sendable {
         #endif
     }
 }
+
+#if os(windows)
+
+// Whether a listener still listens, for clients to ask: a pipe all of whose
+// instances are taken is a busy server's, or that of one which has closed and
+// has connections open. The listener and each connection it accepted hold it;
+// none is had where the system refuses it, and a client then waits.
+@immutable
+final class LocalPresence: Sendable {
+    let handle: Int
+
+    init(_ name: String, _ access: LocalAccess) {
+        self.handle = withBytes(name) { at, count in
+            return withBytes(access.groupName ?? "") { group, length in
+                unsafe {
+                    return localPresence(at.address, count, access.flags, group.address, length)
+                }
+            }
+        }
+    }
+
+    deinit {
+        if handle >= 0 {
+            closeHandle(handle)
+        }
+    }
+
+    // The listener has closed.
+    fn end() {
+        if handle >= 0 {
+            localAbsent(handle)
+        }
+    }
+}
+
+@extern("c", "sable_ipc_local_presence")
+unsafe fn localPresence(_ name: Int, _ length: Int, _ flags: Int, _ group: Int, _ groupLength: Int) -> Int
+
+@extern("c", "sable_ipc_local_absent")
+fn localAbsent(_ presence: Int)
+
+#endif

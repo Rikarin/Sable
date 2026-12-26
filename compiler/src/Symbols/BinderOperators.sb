@@ -1891,8 +1891,9 @@ extension Binder {
             // does: 'v * 2' on a SIMD<F32, 4>. Comparable's '>', '<=' and
             // '>=' of a type that declares only '<' are its extension's
             // defaults, which say what follows from '<', as the derivation
-            // below does, with no call of the default.
-            if let own = findUserOperator(symbol, left.type, right.type, leftLiteral: left is BoundLiteral, rightLiteral: right is BoundLiteral), !(Binder.isDerivedFromLess(kind) && Binder.isProtocolExtensionMember(own.method) && !(left.type is TypeParameterSymbol)) {
+            // below does, with no call of the default. Another protocol's
+            // default says what it says, and is called (#2264).
+            if let own = findUserOperator(symbol, left.type, right.type, leftLiteral: left is BoundLiteral, rightLiteral: right is BoundLiteral), !core.followsFromLess(own.method) {
                 reportRivalOperators(syntax)
                 let (passedLeft, passedRight) = userOperands(own, left, right)
                 return used(own, BoundBinaryOperator(syntax, Binder.userResultType(own.method, passedLeft.type, own.owner), .UserDefined, passedLeft, passedRight, method: own.method))
@@ -1985,7 +1986,7 @@ extension Binder {
             return called
         }
 
-        if let method = findUserOperator(symbol, left.type, right.type) {
+        if let method = findUserOperator(symbol, left.type, right.type, leftLiteral: left is BoundLiteral, rightLiteral: right is BoundLiteral) {
             reportRivalOperators(syntax)
             let (passedLeft, passedRight) = userOperands(method, left, right)
             return used(method, BoundBinaryOperator(syntax, Binder.userResultType(method.method, passedLeft.type, method.owner), .UserDefined, passedLeft, passedRight, method: method.method))
@@ -2058,15 +2059,6 @@ extension Binder {
     /// '>', '<=' and '>=': what follows from '<'.
     static fn isDerivedFromLess(_ kind: BinaryOperatorKind) -> Bool {
         return kind == .GreaterThan || kind == .LessThanOrEqual || kind == .GreaterThanOrEqual
-    }
-
-    /// A member of an extension of a protocol.
-    static fn isProtocolExtensionMember(_ method: FunctionSymbol) -> Bool {
-        guard let extended = method.containingSymbol as? ExtensionSymbol else {
-            return false
-        }
-
-        return extended.extendedType.typeKind == .Protocol
     }
 
     /// '==' and '!=' on what has no comparison of its own but is made of
@@ -2378,15 +2370,20 @@ extension Binder {
         // requirement, met by whatever T turns out to be, as a binary
         // operator's is.
         if Binder.takesRequiredOperators(operand) {
+            var given: UserOperator? = none
             for proto in constraintProtocols(operand) {
                 for member in proto.members {
-                    if let function = isCandidate(member) {
-                        return UserOperator(function, none, none)
+                    if let function = isCandidate(member), function.isAbstract || given == none {
+                        if function.isAbstract {
+                            return UserOperator(function, none, none)
+                        }
+
+                        given = UserOperator(function, none, none)
                     }
                 }
             }
 
-            return none
+            return given
         }
 
         // A generic type's operator, seen through the operand's type
@@ -2444,11 +2441,10 @@ extension Binder {
 
         var given = OperatorChoice()
         for proto in protocolsConformedToBy(conformer) {
-            guard let own = proto.selfTypeParameter else {
+            guard let own = proto.originalDefinition.selfTypeParameter else {
                 continue
             }
 
-            let selfType: TypeSymbol = conformer
             for member in proto.members {
                 guard let function = isCandidate(member), !function.isAbstract, function.parameters[0].type === own else {
                     continue
@@ -2459,7 +2455,7 @@ extension Binder {
                 }
 
                 if Conversions.satisfies(conformer, proto, conversions.equivalence) {
-                    choose(UserOperator(function, none, none, TypeSubstitution([own: selfType])), 0, &given)
+                    choose(UserOperator(function, none, none, Binder.conforming(conformer, to: proto)), 0, &given)
                 }
             }
         }
@@ -2700,13 +2696,24 @@ extension Binder {
         // whatever T turns out to be. 'C.Item' with 'associatedtype Item:
         // Comparable' is the same: its constraints are as good as T's.
         if Binder.takesRequiredOperators(left) && left.equals(right) {
+            // The requirement before a default that meets it.
+            var given: UserOperator? = none
             for proto in constraintProtocols(left) {
                 for member in proto.members {
-                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, seesOperator(requirement),
-                        requirement.parameters.allSatisfy({ Binder.isSelf($0.type, of: proto) }) {
-                        return UserOperator(requirement, none, none, Binder.conforming(left, to: proto))
+                    if let found = member as? FunctionSymbol, Binder.isInfixOperator(found), found.name == symbol, !found.isGenericOperator, found.isAbstract || given == none, seesOperator(found),
+                        found.parameters.allSatisfy({ Binder.isSelf($0.type, of: proto) }) {
+                        let used = UserOperator(found, none, none, Binder.conforming(left, to: proto))
+                        if found.isAbstract {
+                            return used
+                        }
+
+                        given = used
                     }
                 }
+            }
+
+            if let found = given {
+                return found
             }
         }
 
@@ -2819,42 +2826,58 @@ extension Binder {
             }
         }
 
-        // An operator a protocol's extension gives every conformer, on two
-        // of one conforming type: 'a &+ b' on two Ints is FixedWidthInteger's.
-        if let conformer = left as? NamedTypeSymbol, conformer.typeKind != .Protocol, left.equals(right) {
-            var choice = OperatorChoice()
+        return givenOperator(symbol, left, right, swapped, leftLiteral, rightLiteral)
+    }
+
+    /// The infix operator of the name that an extension of a protocol gives
+    /// its conformers, found by either operand that is one: 'a &+ b' on two
+    /// Ints is FixedWidthInteger's, and 'v * 2.0' and '2.0 * v' are those of
+    /// an 'operator * (a: Self, b: F64)' and an 'operator * (a: F64, b:
+    /// Self)'. The other operand is converted to what its parameter says,
+    /// read through the conforming type (#2268).
+    fn givenOperator(_ symbol: String, _ left: TypeSymbol, _ right: TypeSymbol, _ swapped: Bool, _ leftLiteral: Bool, _ rightLiteral: Bool) -> UserOperator? {
+        var choice = OperatorChoice()
+        for isLeft in left.equals(right) ? [true] : [true, false] {
+            guard let conformer = (isLeft ? left : right) as? NamedTypeSymbol, conformer.typeKind != .Protocol else {
+                continue
+            }
+
             for proto in protocolsConformedToBy(conformer) {
                 for member in proto.members {
-                    guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol, !given.isGenericOperator, seesOperator(given) else {
+                    guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol, !given.isGenericOperator, let own = proto.originalDefinition.selfTypeParameter,
+                        seesOperator(given) else {
                         continue
-                    }
-
-                    if let extended = given.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(by: conformer, through: proto, conversions.equivalence) != none {
-                        continue
-                    }
-
-                    var allSelf = true
-                    for parameter in given.parameters {
-                        var isSelf = false
-                        if let own = proto.selfTypeParameter, let selfParameter = parameter.type as? TypeParameterSymbol {
-                            isSelf = selfParameter === own
-                        }
-
-                        allSelf = allSelf && isSelf
                     }
 
                     // Where it has the conformance, and not only under a
                     // condition it does not meet.
-                    if allSelf && Conversions.satisfies(conformer, proto, conversions.equivalence) {
-                        choose(UserOperator(given, conformer, conformer), 0, &choice)
+                    if let extended = given.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(by: conformer, through: proto, conversions.equivalence) != none {
+                        continue
+                    }
+
+                    if !given.parameters.contains(where: { $0.type === own }) || !Conversions.satisfies(conformer, proto, conversions.equivalence) {
+                        continue
+                    }
+
+                    let owners = Binder.conforming(conformer, to: proto)
+                    let first = conversions.equivalence.canonical(owners.apply(given.parameters[0].type))
+                    let second = conversions.equivalence.canonical(owners.apply(given.parameters[1].type))
+                    let leftParameter = swapped ? second : first
+                    let rightParameter = swapped ? first : second
+
+                    // The operand it is found by is the Self.
+                    if given.parameters[isLeft == swapped ? 1 : 0].type !== own && !left.equals(right) {
+                        continue
+                    }
+
+                    if let cost = passingCost(left, leftParameter, leftLiteral, right, rightParameter, rightLiteral) {
+                        choose(UserOperator(given, leftParameter, rightParameter, owners), cost, &choice)
                     }
                 }
             }
-
-            return chosen(choice)
         }
 
-        return none
+        return chosen(choice)
     }
 
     /// The infix operator of the name that the protocols one operand is
@@ -2869,6 +2892,7 @@ extension Binder {
             }
 
             let own = isLeft == swapped ? 1 : 0
+            var found: (method: FunctionSymbol, owners: TypeSubstitution, other: TypeSymbol)[] = []
             for proto in constraintProtocols(conformer) {
                 for member in proto.members {
                     guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, seesOperator(requirement),
@@ -2879,6 +2903,14 @@ extension Binder {
                     let owners = Binder.conforming(conformer, to: proto)
                     let written = requirement.parameters[1 - own].type
                     let other = Binder.isSelf(written, of: proto) ? conformer : conversions.equivalence.canonical(owners.apply(written))
+                    found.append((method: requirement, owners: owners, other: other))
+                }
+            }
+
+            // Of a requirement and the default that meets it, the
+            // requirement: which of them runs is the type's to say (#2267).
+            for (requirement, owners, other) in found {
+                if requirement.isAbstract || !found.contains(where: { $0.method.isAbstract && $0.other.equals(other) }) {
                     if let cost = isLeft ? passingCost(right, other, isLiteral: rightLiteral) : passingCost(left, other, isLiteral: leftLiteral) {
                         choose(UserOperator(requirement, isLeft ? none : other, isLeft ? other : none, owners), cost, &choice)
                     }
@@ -3009,13 +3041,17 @@ extension Binder {
         return owners
     }
 
-    /// Every protocol the type conforms to as this file sees it, also under a
-    /// condition it may not meet, and every one those refine.
+    /// Every protocol the type, or a class it derives from, conforms to as
+    /// this file sees it, with its type arguments, also under a condition it
+    /// may not meet, and every one those refine.
     fn protocolsConformedToBy(_ type: NamedTypeSymbol) -> NamedTypeSymbol[] {
         var start: NamedTypeSymbol[] = []
-        for base in basesHere(type.originalDefinition) {
-            if let proto = base as? NamedTypeSymbol, proto.typeKind == .Protocol {
-                start.append(proto)
+        for owner in Binder.operatorOwners(type) {
+            let arguments = TypeSubstitution.forType(owner)
+            for base in basesHere(owner.originalDefinition) {
+                if let proto = arguments.apply(base) as? NamedTypeSymbol, proto.typeKind == .Protocol {
+                    start.append(proto)
+                }
             }
         }
 

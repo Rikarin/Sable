@@ -378,6 +378,26 @@ An operator the type declares, or a protocol it conforms to requires, is the
 one used, not derived; `Comparable`'s extension gives the three in terms of
 `<` for any conformer.
 
+One rule says who answers an operator, whatever the code that uses it knows of
+the type (`Level(1) > Level(2)`, a `T: Ranked`, an `any Ranked`, a `Type`
+opened):
+
+1. the type's own, declared in it or in an extension of it. The operators
+   the language gives a number, a `Bool`, a `Char`, a `String` and an enum
+   or a union without payloads are their own as declared ones are: a
+   program's `protocol Negates { prefix operator ! (operand: Self) -> Self }`
+   is met by `Bool` (#2263);
+2. a protocol's default, from an extension of it. It is called, not replaced
+   by what would follow from the type's `<` or `==`; only `Comparable`'s own
+   defaults, which say the same, are not called at all (#2264). A requirement
+   and its default are one operator, not two to choose between (#2267);
+3. what follows from `==` or `<`.
+
+An operator a protocol's extension declares is found by either operand that
+conforms, as a member of the extension is by its receiver, and the other
+operand is converted to what its parameter says: `L() + 5` and `5 * L()`, of
+`operator + (a: Self, b: Int)` and `operator * (a: Int, b: Self)` (#2268).
+
 An operator a protocol requires is used wherever a member of the protocol
 is: on a `T: P`, on a `some P` (a parameter's is a type parameter), and on
 an `any P` where the same requirement written as a method could be called

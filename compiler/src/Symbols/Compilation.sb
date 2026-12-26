@@ -104,6 +104,10 @@ public final class Compilation {
     /// and those taken from a library's symbols, checked there without it.
     public internal(set) var checkedForExtensions = Set<NamedTypeSymbol>()
 
+    /// The extensions reported for a conformance that is not theirs to
+    /// declare: that it is a second one too is not said.
+    var misplaced = Set<ExtensionSymbol>()
+
     public let syntaxTrees: SourceFile[]
     public let options: ParseOptions
 
@@ -2876,8 +2880,9 @@ public final class Compilation {
         recordDeclaration(declaration.node, ext)
         typeBinder.bindExtensionWhereClause(ext, declaration, scope)
 
-        // Once, however many extensions it has.
-        let undeclared = extended.extendedOptional != none ? declaration.baseTypes != none : isTakenFromInterface(extended)
+        // Once, however many extensions it has. A builtin type is declared
+        // nowhere, and what an extension conforms it to is checked here.
+        let undeclared = extended.extendedOptional != none || extended.typeKind == .Builtin ? declaration.baseTypes != none : isTakenFromInterface(extended)
         if undeclared && checkedForExtensions.insert(extended) {
             typeBinder.deferConformanceCheck(extended)
         }
@@ -2891,7 +2896,10 @@ public final class Compilation {
             typeBinder.defer(about: ext, [unowned self] {
                 for baseType in baseTypes.types {
                     let bound = self.typeBinder.bindType(baseType, ext, written)
-                    self.checkCoherence(extended, bound, written, baseType.node.span)
+                    if !self.checkCoherence(extended, bound, written, baseType.node.span) {
+                        self.misplaced.insert(ext)
+                    }
+
                     // Another extension's, whatever the conditions: a type
                     // that meets both would have two. (A named type's is
                     // found where its conformances are checked.)
@@ -2953,28 +2961,29 @@ public final class Compilation {
     /// third.
     ///
     /// docs/03 §3.2 takes the rule from Rust: it guarantees at most one
-    /// conformance per (type, protocol) pair globally.
-    fn checkCoherence(_ extended: NamedTypeSymbol, _ conformance: TypeSymbol, _ scope: FileScope?, _ span: TextSpan) {
+    /// conformance per (type, protocol) pair globally. False where it was
+    /// reported.
+    fn checkCoherence(_ extended: NamedTypeSymbol, _ conformance: TypeSymbol, _ scope: FileScope?, _ span: TextSpan) -> Bool {
         guard let proto = conformance as? NamedTypeSymbol, proto.typeKind == .Protocol else {
-            return
+            return true
         }
 
         guard let fileScope = scope else {
-            return
+            return true
         }
 
         let here = fileScope.moduleSymbol
         if let moduleSymbol = extended.containingModule, moduleSymbol === here {
-            return
+            return true
         }
 
         if let moduleSymbol = proto.containingModule, moduleSymbol === here {
-            return
+            return true
         }
 
         // The entries of a session are one module to this rule.
         if ModuleSymbol.areOne(extended.containingModule, here) || ModuleSymbol.areOne(proto.containingModule, here) {
-            return
+            return true
         }
 
         // Both may be of one module.
@@ -2990,6 +2999,8 @@ public final class Compilation {
             + "\(homes.map({ "'\($0)'" }).joined(separator: " or ")), "
             + "not here; wrap the type in a struct of your own instead"
         )
+
+        return false
     }
 
     /// Resolves the name an extension extends, without its arguments: the

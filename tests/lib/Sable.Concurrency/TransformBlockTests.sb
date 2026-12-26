@@ -1462,3 +1462,71 @@ fn aCanceledWaitForABlocksCompletionLeavesTheBlock() async throws {
     assertEqual(try await doubled.receive(), 2)
     try await doubled.completion()
 }
+
+// ---- A join one of whose targets is over (#3267) --------------------------------
+
+/// The pairs the join gives until it completes.
+fn pairs(_ join: JoinBlock<Int, Int>) -> Task<Int[]> {
+    return Task.spawn {
+        var sums: Int[] = []
+        while let pair = try? await join.receive() {
+            sums.append(pair.0 * 10 + pair.1)
+        }
+
+        try! await join.completion()
+        return sums
+    }
+}
+
+@test(arguments: [false, true], [0, 1, 2], timeout: .seconds(60))
+fn aJoinEndsWithEitherOfItsTargets(isFirst: Bool, others: Int) async {
+    let join = JoinBlock<Int, Int>()
+    let taken = pairs(join)
+    await Task.settle()
+    // The one that completes has one item, and the other as many as said.
+    await (isFirst ? join.first : join.second).send(1)
+    let other = isFirst ? join.second : join.first
+    for n in 0..<others {
+        await other.send(n + 2)
+    }
+
+    await Task.settle()
+    (isFirst ? join.first : join.second).complete()
+    if others == 0 {
+        // The one item is still to be paired.
+        await Task.settle()
+        assertEqual(await other.send(2), .Sent)
+    }
+
+    assertEqual(await taken.value, [isFirst ? 12 : 21])
+    assertEqual(await other.send(3), .Closed)
+}
+
+@test(arguments: [false, true], [false, true], timeout: .seconds(60))
+fn aJoinEndsWithATargetThatHadNothing(isFirst: Bool, holdsOther: Bool) async {
+    let join = JoinBlock<Int, Int>()
+    let other = isFirst ? join.second : join.first
+    if holdsOther {
+        await other.send(1)
+    }
+
+    let taken = pairs(join)
+    await Task.settle()
+    (isFirst ? join.first : join.second).complete()
+    assertEqual(await taken.value, [])
+    assertEqual(await other.send(2), .Closed)
+}
+
+@test
+fn aFullJoinHasItsFaultAtOnce() async {
+    let join = JoinBlock<Int, Int>(capacity: 1)
+    for n in 0..<2 {
+        await join.first.send(n)
+        await join.second.send(n)
+    }
+
+    await Task.settle()
+    join.fault(Broken.Down)
+    expect(join.failure is Broken)
+    await expectThrows(Broken.Down) { try await join.completion() }
+}

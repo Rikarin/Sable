@@ -6272,7 +6272,11 @@ into a `Configuration`.
   to it; .NET keeps them. A file's tables and arrays are flattened
   into paths, an array's elements keyed by position, so a later provider
   overrides an array element by element, as .NET's does. Every value is
-  text; an empty table or array is "", which binds as an empty one.
+  text; an empty table or array is "", which binds as an empty one, and a
+  null is "" too, which an optional binds as none unless it is a value of
+  what it wraps ("" of a `String?`, no elements of an `Int[]?`; .NET's
+  binder has null of an empty value for a nullable type). So a later provider
+  takes a setting back by an empty value, but not the keys under one.
 - **Providers.** Files (`ConfigurationFormat`: TOML, JSON with comments,
   YAML, `.env`), read through Sable.Serialize's decoders and flattened by a
   walk of `Decoder` that knows no format; the environment's variables, by

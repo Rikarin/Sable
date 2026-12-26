@@ -333,9 +333,24 @@ extension LanguageServer {
         plan.insert(document, node.span.start, "@derive(\(names.joined(separator: ", ")))\n\(LanguageServer.spaces(LanguageServer.indentAt(document, node.span.start)))")
     }
 
-    /// A class's stored properties, for what is written of them.
-    static fn storedNames(_ place: RefactoringPlace, _ parts: TypeDeclarationParts) -> String[] {
-        return parts.members.filter({ LanguageServer.isStored(place.analysis, $0) }).map { LanguageServer.memberName(place.analysis, $0) }
+    /// A class's stored properties, for what is written of them: those of
+    /// the classes above it first (#3202).
+    static fn storedNames(_ place: RefactoringPlace, _ parts: TypeDeclarationParts, of type: NamedTypeSymbol) throws(LspError) -> String[] {
+        var names: String[] = []
+        var above = LanguageServer.baseOf(type)
+        while let base = above {
+            let fields = base.members.compactMap({ $0 as? FieldSymbol }).filter { !$0.isStatic && !$0.isConstant && !$0.isAbstract && !$0.isLazy && (!$0.isComputed || $0.backingField != none) && $0.backedProperty == none }
+            let isElsewhere = base.originalDefinition.containingModule?.name != LanguageServer.moduleOf(place.document)
+            for field in fields where field.declaredAccessibility == .Private || isElsewhere && field.declaredAccessibility != .Public {
+                throw place.no("'\(base.name)', which it derives from, stores '\(field.name)', which '\(type.name)' cannot read")
+            }
+
+            names.insert(contentsOf: fields.map { $0.name }.filter { !names.contains($0) }, at: 0)
+            above = LanguageServer.baseOf(base)
+        }
+
+        names.append(contentsOf: parts.members.filter({ LanguageServer.isStored(place.analysis, $0) }).map { LanguageServer.memberName(place.analysis, $0) }.filter { !names.contains($0) })
+        return names
     }
 
     fn generateEquatable(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
@@ -376,7 +391,7 @@ extension LanguageServer {
         }
 
         // A class's are written: '@derive' is for values.
-        let stored = LanguageServer.storedNames(place, parts)
+        let stored = try LanguageServer.storedNames(place, parts, of: type)
         let access = type.declaredAccessibility == .Public ? "public " : ""
         let shown = parts.typeParameters.map { "\(type.name)<\($0.parameters.map { $0.identifier.text }.joined(separator: ", "))>" } ?? type.name
         var written: String[] = []

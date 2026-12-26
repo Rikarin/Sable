@@ -238,95 +238,160 @@ final class AsyncLowerer {
         return (callee.type as! ThickFunctionType).signature
     }
 
-    /// Whether an object promoted to the stack is gone before the function
-    /// can suspend: it, and whatever is made of it (a field's address, a
-    /// closure of it as its context, a copy, a cast, an optional, a struct or
-    /// a tuple holding it, and what is taken out of those), stored nowhere — not
-    /// in a slot, which is the frame's — passed on by no branch, and with no
-    /// suspension on any way from it to a use. Its uses may be in other
-    /// blocks: a closure called by a try_apply is let go where the call goes
-    /// on, and where it throws. PromoteToStack has shown nothing keeps it
-    /// past the call.
-    static fn goneBeforeItSuspends(_ alloc: AllocRefInst) -> Bool {
-        let block = alloc.block!
-        let function = block.function
-        let start = block.instructions.firstIndex(where: { $0 === alloc }) ?? -1
-        var held = Set<SilValue>()
-        held.insert(alloc)
-        var grew = true
-        while grew {
-            grew = false
-            for each in function.blocks {
-                for instruction in each.instructions {
-                    if instruction is RefElementAddrInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst || instruction is PartialApplyInst
-                        || instruction is CopyValueInst || instruction is UncheckedRefCastInst || instruction is UpcastInst || instruction is OwnedUpcastInst || instruction is LoadBorrowInst
-                        || instruction is EnumInst || instruction is StructInst || instruction is TupleInst || instruction is StructExtractInst || instruction is StructTakeInst
-                        || instruction is TupleExtractInst {
-                        if instruction.operands.contains(where: { held.contains($0) }) && held.insert(instruction) {
-                            grew = true
-                        }
+    /// What 'goneBeforeItSuspends' asks of a function, worked out once for
+    /// all it asks about.
+    final class Suspensions {
+        let uses: Uses
+        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
+
+        /// The places it may suspend, in the function's order.
+        var at: (block: SilBlock, index: Int)[] = []
+
+        init(_ function: SilFunction) {
+            uses = Uses(function)
+            for block in function.blocks {
+                for s in block.successors {
+                    predecessors[s, default: []].append(block)
+                }
+
+                for i in 0..<block.instructions.count {
+                    if AsyncLowering.isSuspension(block.instructions[i]) {
+                        at.append((block: block, index: i))
                     }
                 }
             }
         }
+    }
 
-        // Where it is used, and in its own block how far.
+    /// Whether what an instruction makes of an object, an array or a text
+    /// may still be it, or lead to it: a field's address, a closure of it as
+    /// its context, a copy, a cast, an optional, a struct or a tuple holding
+    /// it, what is taken out of those, and what a builtin gives that is not
+    /// a plain number: a view of an array, an element's address.
+    static fn leadsTo(_ instruction: SilInstruction) -> Bool {
+        if let builtin = instruction as? BuiltinInst {
+            return builtin.type != .unit && builtin.type != .bool && !SilType.isInteger(builtin.type) && !SilType.isFloat(builtin.type)
+        }
+
+        return instruction is RefElementAddrInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst || instruction is PartialApplyInst
+            || instruction is CopyValueInst || instruction is UncheckedRefCastInst || instruction is UpcastInst || instruction is OwnedUpcastInst || instruction is LoadBorrowInst
+            || instruction is EnumInst || instruction is StructInst || instruction is TupleInst || instruction is StructExtractInst || instruction is StructTakeInst
+            || instruction is TupleExtractInst
+    }
+
+    /// Whether an object promoted to the stack, an array literal, a block or
+    /// a number's text is gone before the function can suspend: it, and
+    /// whatever leads to it (leadsTo), stored nowhere but in a closure's
+    /// context made here, or a slot, which is a field of the frame: that is
+    /// then asked about with it, and what is read out of it may be it. Passed
+    /// on by no branch, and with no suspension on any way from it to a use
+    /// that does not make it again first. Its uses may be in other blocks: a
+    /// closure called by a try_apply is let go where the call goes on, and
+    /// where it throws. PromoteToStack has shown nothing keeps it past the
+    /// call.
+    static fn goneBeforeItSuspends(_ made: SilInstruction, _ suspensions: Suspensions) -> Bool {
+        if suspensions.at.isEmpty {
+            return true
+        }
+
+        let block = made.block!
+        let start = block.instructions.firstIndex(where: { $0 === made }) ?? -1
+        var held = Set<SilValue>()
+        held.insert(made)
+        var pending: SilValue[] = [made]
+
+        // Once it is stored, what is read out of where it is may be it. A
+        // context made here before what it holds is used before that too.
+        var isStored = false
+        var contextStart = start
         var lastUse: Dictionary<SilBlock, Int> = [:]
         var usedBlocks: SilBlock[] = []
-        for used in function.blocks {
-            for i in 0..<used.instructions.count {
-                let instruction = used.instructions[i]
-                if instruction === alloc || !instruction.operands.contains(where: { held.contains($0) }) {
-                    continue
-                }
-
+        var loads: LoadInst[] = []
+        while let value = pending.popLast() {
+            for instruction in suspensions.uses.of(value) {
                 if AsyncLowering.isSuspension(instruction) {
                     return false
                 }
 
-                if let store = instruction as? StoreInst, held.contains(store.value) {
-                    return false
+                if let store = instruction as? StoreInst, store.value === value {
+                    guard let field = store.address as? RefElementAddrInst else {
+                        return false
+                    }
+
+                    isStored = true
+                    if (field.reference.type as? ClassType)?.isCoroutineFrame ?? false {
+                        // A slot: each has its one address (slotsToFields).
+                        if held.insert(field) {
+                            pending.append(field)
+                        }
+
+                        continue
+                    }
+
+                    guard let context = field.reference as? AllocRefInst, context.onStack else {
+                        return false
+                    }
+
+                    if context.block! === block, let at = block.instructions.firstIndex(where: { $0 === context }) {
+                        contextStart = contextStart.min(other: at)
+                    }
+
+                    if held.insert(context) {
+                        pending.append(context)
+                    }
                 }
 
                 if instruction.isTerminator && !(instruction is TryApplyInst) {
                     return false
                 }
 
-                if used === block && i < start {
+                if let load = instruction as? LoadInst, !load.type.isTrivial {
+                    loads.append(load)
+                }
+
+                if AsyncLowerer.leadsTo(instruction) && held.insert(instruction) {
+                    pending.append(instruction)
+                }
+
+                // Where it is used, and in its own block how far.
+                let used = instruction.block!
+                let i = used.instructions.firstIndex(where: { $0 === instruction })!
+                if used === block && i < start && i < contextStart {
                     return false
                 }
 
-                if lastUse[used] == none {
+                if let last = lastUse[used] {
+                    lastUse[used] = last.max(other: i)
+                } else {
                     usedBlocks.append(used)
+                    lastUse[used] = i
+                }
+            }
+
+            if pending.isEmpty && isStored {
+                for load in loads where held.insert(load) {
+                    pending.append(load)
                 }
 
-                lastUse[used] = i
+                loads.removeAll()
             }
         }
 
-        // The blocks after it, and the blocks from which a use can be reached.
+        // The blocks after it, and those from which a use can be reached with
+        // it not made again on the way: not through its own block.
         let after = AsyncLowerer.reach(block.successors, { $0.successors })
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for b in function.blocks {
-            for s in b.successors {
-                predecessors[s, default: []].append(b)
+        let beforeUse = AsyncLowerer.reach(usedBlocks.filter({ $0 !== block }), { (suspensions.predecessors[$0] ?? []).filter({ $0 !== block }) })
+        for (at, i) in suspensions.at {
+            if at === block ? i < start : !after.contains(at) {
+                continue
             }
-        }
 
-        let beforeUse = AsyncLowerer.reach(usedBlocks, { predecessors[$0] ?? [] })
-        for at in function.blocks {
-            for i in 0..<at.instructions.count {
-                if !AsyncLowering.isSuspension(at.instructions[i]) || !(at === block && i > start || after.contains(at)) {
-                    continue
-                }
+            if let last = lastUse[at], last > i {
+                return false
+            }
 
-                if let last = lastUse[at], last > i {
-                    return false
-                }
-
-                if at.successors.contains(where: { beforeUse.contains($0) }) {
-                    return false
-                }
+            if at.successors.contains(where: { beforeUse.contains($0) }) {
+                return false
             }
         }
 
@@ -829,17 +894,36 @@ final class AsyncLowerer {
         CoroutineSplit.slotsToFields(function, fields)
 
         // An object, an array, a block or a number's text made in the frame would be gone when it suspends —
-        // but for an object made and gone between two places it may (#343).
+        // but for one made and gone between two places it may (#343, #2048).
+        var suspensionsKnown: Suspensions? = none
         for block in function.blocks {
             for inFrame in block.instructions {
-                if let alloc = inFrame as? AllocRefInst, alloc.onStack, !AsyncLowerer.goneBeforeItSuspends(alloc) {
-                    alloc.onStack = false
-                } else if let literal = inFrame as? BuiltinInst, literal.name == "array_literal_stack" {
-                    literal.rename("array_literal")
-                } else if let made = inFrame as? BuiltinInst, made.name == "inline_new_stack" {
-                    made.rename("inline_new")
-                } else if let text = inFrame as? BuiltinInst, text.name.hasPrefix(SilBuiltins.textInFramePrefix) {
-                    text.rename(SilBuiltins.textPrefix + text.operands[0].type.description)
+                let builtin = inFrame as? BuiltinInst
+                var heaps: String? = none
+                if let made = builtin {
+                    if made.name == "array_literal_stack" {
+                        heaps = "array_literal"
+                    } else if made.name == "inline_new_stack" {
+                        heaps = "inline_new"
+                    } else if made.name.hasPrefix(SilBuiltins.textInFramePrefix) {
+                        heaps = SilBuiltins.textPrefix + made.operands[0].type.description
+                    }
+                }
+
+                let alloc = inFrame as? AllocRefInst
+                if heaps == none && alloc?.onStack != true {
+                    continue
+                }
+
+                let known = suspensionsKnown ?? Suspensions(function)
+                suspensionsKnown = known
+                if AsyncLowerer.goneBeforeItSuspends(inFrame, known) {
+                    continue
+                }
+
+                alloc?.onStack = false
+                if let name = heaps {
+                    builtin!.rename(name)
                 }
             }
         }

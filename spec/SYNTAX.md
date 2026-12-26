@@ -1633,8 +1633,9 @@ extension<Element, N: Int> Element[N] {
   it (`protocol Delegate: AnyObject`) or to a class — not an existential, which
   is a box, and not a struct or an enum, even one that names it (S3023). Such a
   parameter compares with `===`, is held `weak` or `unowned`
-  (`weak var key: Key?`), and has an `ObjectIdentity`, the object's identity as
-  a `Hashable` value (#578). An `any Delegate`, of a protocol limited to
+  (`weak var key: Key?`), has its properties and subscripts set through a `let`
+  as an object has, and has an `ObjectIdentity`, the object's identity as a
+  `Hashable` value (#578). An `any Delegate`, of a protocol limited to
   classes, can be held `weak` or `unowned` too: its object is, and makes an
   `any Delegate` again when it is read. Of a protocol that is not limited so it
   cannot (S3055, S3056).

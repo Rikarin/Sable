@@ -636,6 +636,26 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
     return true;
 }
 
+static PlatformHandle serial_copy(PlatformPipe port) {
+    int copy = fcntl((int)port, F_DUPFD_CLOEXEC, 0);
+    return copy < 0 ? (PlatformHandle)ipc_fail() : copy;
+}
+
+// tcdrain asks the driver whether its transmitter is empty (Linux's
+// tx_empty), which TIOCOUTQ, the buffer's count, does not.
+static bool serial_drain(PlatformHandle port) {
+    int result;
+    do {
+        result = tcdrain((int)port);
+    } while (result != 0 && errno == EINTR);
+    if (result != 0) {
+        ipc_fail();
+        return false;
+    }
+
+    return true;
+}
+
 static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared) {
     *cleared = 0;
     int count = 0;

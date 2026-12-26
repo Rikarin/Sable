@@ -344,6 +344,19 @@ static void serial_errors_keep(int64_t port, int64_t errors);
 // machine has a port whose errors can be made.
 static int64_t serial_cleared_for_tests;
 
+// What waiting for a port to have sent all asks, in order, for the same
+// tests: once they begin, a base-4 digit after a 1 for each asking of what
+// is queued to go (1 for some, 2 for none) and each wait for the last bit
+// (3). So many first askings are told that a byte waits.
+static int64_t serial_waits_for_tests, serial_calls_for_tests;
+
+static void serial_called(int64_t digit) {
+    int64_t calls = __atomic_load_n(&serial_calls_for_tests, __ATOMIC_SEQ_CST);
+    if (calls != 0) {
+        __atomic_store_n(&serial_calls_for_tests, calls * 4 + digit, __ATOMIC_SEQ_CST);
+    }
+}
+
 int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
     PlatformSocket at;
     IoSource *source = io_begin(handle, &at, 0, NULL);
@@ -357,6 +370,14 @@ int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
     io_end(source);
     if (result >= 0) {
         cleared |= __atomic_exchange_n(&serial_cleared_for_tests, 0, __ATOMIC_SEQ_CST);
+        if (output) {
+            if (__atomic_load_n(&serial_waits_for_tests, __ATOMIC_SEQ_CST) > 0) {
+                __atomic_fetch_sub(&serial_waits_for_tests, 1, __ATOMIC_SEQ_CST);
+                result = 1;
+            }
+
+            serial_called(result > 0 ? 1 : 2);
+        }
     }
 
     if (cleared != 0) {
@@ -368,6 +389,40 @@ int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
 
 void sable_ipc_serial_clear_for_tests(int64_t errors) {
     __atomic_store_n(&serial_cleared_for_tests, errors, __ATOMIC_SEQ_CST);
+}
+
+void sable_ipc_serial_calls_begin_for_tests(int64_t waits) {
+    __atomic_store_n(&serial_waits_for_tests, waits, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_calls_for_tests, 1, __ATOMIC_SEQ_CST);
+}
+
+int64_t sable_ipc_serial_calls_end_for_tests(void) {
+    return __atomic_exchange_n(&serial_calls_for_tests, 0, __ATOMIC_SEQ_CST);
+}
+
+// Waits, on this thread, until the last bit has gone: called on one that
+// may block (Task.blocking). The port may be closed meanwhile, which the
+// wait, by a handle of its own, does not hold up. 0, or -1 failing.
+int64_t sable_ipc_serial_drain(int64_t handle) {
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, NULL);
+    if (source == NULL) {
+        net_closed();
+        return -1;
+    }
+
+    PlatformHandle port = serial_copy((PlatformPipe)at);
+    io_end(source);
+    if (port < 0) {
+        return -1;
+    }
+
+    bool drained = serial_drain(port);
+    NetFailure failure = net_last_failure;
+    handle_close(port);
+    net_last_failure = failure;
+    serial_called(3);
+    return drained ? 0 : -1;
 }
 
 #undef SERIAL_CALL

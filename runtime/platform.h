@@ -1230,6 +1230,12 @@ static int serial_lines(PlatformPipe port);
 static bool serial_set_line(PlatformPipe port, int line, bool on);
 static bool serial_break(PlatformPipe port, bool on);
 static bool serial_discard(PlatformPipe port, bool input, bool output);
+// A handle of its own to the port, to wait by without holding the port; -1
+// failing. By it, and on the thread that asks: until the system says that
+// the last bit has gone, out of the hardware's own buffer too where the
+// driver knows of it.
+static PlatformHandle serial_copy(PlatformPipe port);
+static bool serial_drain(PlatformHandle port);
 // Bytes waiting to be read, or (output) to go; -1 failing. 'cleared' is
 // set to the port's errors (SERIAL_ERROR_) the asking cleared, which the
 // port's events are then told of (Windows' ClearCommError says both at once;

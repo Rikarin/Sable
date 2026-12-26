@@ -720,6 +720,28 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
     return true;
 }
 
+static PlatformHandle serial_copy(PlatformPipe port) {
+    HANDLE handle = serial_handle(port), copy = NULL;
+    if (handle == NULL) {
+        return -1;
+    }
+
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return ipc_fail();
+    }
+
+    return (PlatformHandle)copy;
+}
+
+static bool serial_drain(PlatformHandle port) {
+    if (!FlushFileBuffers((HANDLE)port)) {
+        ipc_fail();
+        return false;
+    }
+
+    return true;
+}
+
 // What waits to be read is the driver's and what the pipe has read already.
 // ClearCommError, which says it, clears the port's errors too: those are
 // handed back, for the port's events to be told of what their own

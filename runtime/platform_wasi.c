@@ -1906,6 +1906,17 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
     return false;
 }
 
+static PlatformHandle serial_copy(PlatformPipe port) {
+    (void)port;
+    return ipc_unsupported();
+}
+
+static bool serial_drain(PlatformHandle port) {
+    (void)port;
+    ipc_unsupported();
+    return false;
+}
+
 static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared) {
     (void)port;
     (void)output;

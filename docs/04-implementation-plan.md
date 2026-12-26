@@ -3351,7 +3351,10 @@ member at a time.
   error, where a name in what it changed or moved would name another
   declaration than it did, a closure's `$0` among them, where a literal, a
   closure or a local would be of another type, where a comment would be lost,
-  or where a doc example that mentions what changed no longer compiles. A
+  or where a doc example that mentions what changed no longer compiles. Where a
+  member it writes takes another's place, an override or an initializer, a name
+  may lead to that. Of a script's body, the statements it changed are held to
+  this, and the others as another file is. A
   package of more than a megabyte is lowered only where a member written has
   an `&`, a value that cannot be copied, a reference or a slice.
 

@@ -105,3 +105,108 @@ fn call(_ n: Int) -> Int => try! use(Noisy("one \(n)"), [Noisy("first \(n)"), No
 fn main() {
     print("\(call(3))")
 }
+//=== a-value-copied-between-two-calls-that-fail-to-one-trap
+//@ run: run -O2
+//@ agree: interpret
+module Test
+// Both calls fail to the one 'try!' of 'write'. The closure's text is held
+// there whichever failed, so the copy made between the calls, which ends
+// where the second fails, is not the text itself: the program did not
+// verify.
+union Bad: Error {
+    Full(Int)
+}
+
+final class Writer {
+    var count: Int = 0
+    let most: Int
+    init(_ most: Int) { self.most = most }
+
+    @inline(never)
+    fn begin() throws(Bad) {
+        if count > most {
+            throw .Full(count)
+        }
+
+        count += 1
+    }
+
+    @inline(never)
+    fn put(_ text: String) throws(Bad) {
+        if text.utf8Count > most {
+            throw .Full(text.utf8Count)
+        }
+
+        count += text.utf8Count
+    }
+}
+
+fn write(_ most: Int, _ body: (Writer) throws(Bad) -> ()) -> Int {
+    let writer = Writer(most)
+    try! body(writer)
+    return writer.count
+}
+
+@inline(never)
+fn info(_ most: Int, _ text: String) -> Int {
+    return write(most) { (writer) throws(Bad) in
+        try writer.begin()
+        let mine = text
+        try writer.put(mine)
+        try writer.begin()
+    }
+}
+
+@main
+fn main() {
+    print("\(info(10, "a\(1)")) \(info(10, "ab\(2)"))")
+    print("\(info(3, "text \(3)"))")
+}
+//=== an-object-copied-between-two-calls-that-fail-to-one-trap
+//@ run: run -O2
+//@ agree: interpret
+module Test
+// The same of an object whose 'deinit' is seen: it goes once where nothing
+// fails, and is still held where the program stops.
+union Bad: Error {
+    Full(Int)
+}
+
+final class Noisy {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("\(n) goes") }
+}
+
+@inline(never)
+fn check(_ n: Int, _ most: Int) throws(Bad) {
+    if n > most {
+        throw .Full(n)
+    }
+}
+
+@inline(never)
+fn use(_ one: Noisy, _ most: Int) throws(Bad) {
+    try check(one.n, most)
+}
+
+fn all(_ body: () throws(Bad) -> ()) {
+    try! body()
+}
+
+@inline(never)
+fn call(_ n: Int, _ most: Int) {
+    let made = Noisy(n)
+    all { () throws(Bad) in
+        try check(n - 1, most)
+        let mine = made
+        try use(mine, most)
+        print("used \(mine.n)")
+    }
+}
+
+@main
+fn main() {
+    call(1, 5)
+    call(6, 5)
+}

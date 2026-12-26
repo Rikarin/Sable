@@ -18,8 +18,10 @@ module Sable.Core
 /// are alternatives, one of which must. NuGet's interval notation is read
 /// as a comparator in both syntaxes: `[1.0,2.0)` is `>=1.0.0, <2.0.0`,
 /// `(,1.5]` is `<=1.5.0` and `[1.2]` is `=1.2.0`. An upper bound excludes
-/// the pre-releases of its version too (`<2.0.0` refuses `2.0.0-rc.1`), and
-/// a pre-release matches only when a comparator names one.
+/// the pre-releases of its version too (`<2.0.0` and `2.0.0)` refuse
+/// `2.0.0-rc.1`), and a pre-release matches only when a comparator names
+/// one. An interval that ends in `2.0.0-*]` goes up to all of 2.0.0's
+/// pre-releases, and not to 2.0.0, which no comparator says.
 ///
 /// ```sable
 /// let req = try! VersionRequirement.parse("^1.2, <1.8")
@@ -149,9 +151,11 @@ public struct VersionRequirement {
         return best
     }
 
-    /// What both allow: the two written as one in Cargo's syntax, joined by
-    /// `,` (each alternative of one with each of the other's, when they have
-    /// alternatives).
+    /// What both allow: it matches a version just when each of the two does,
+    /// a pre-release too. It is the two written as one in Cargo's syntax,
+    /// joined by `,` (each alternative of one with each of the other's, when
+    /// they have alternatives); but where one lets in pre-releases that the
+    /// other does not, which a `,` would let in, it is written anew.
     ///
     /// ```sable
     /// let both = (try! VersionRequirement.parse("^1.2")).intersection(try! VersionRequirement.parse("<1.5"))
@@ -159,6 +163,8 @@ public struct VersionRequirement {
     /// assert(both.matches(Version(1, 4, 0)) && !both.matches(Version(1, 5, 0)))
     /// let spread = (try! VersionRequirement.parse("1 || 3")).intersection(try! VersionRequirement.parse("<3.2"))
     /// assert(spread.toString() == "1, <3.2 || 3, <3.2")
+    /// let stable = (try! VersionRequirement.parse("^1.0.0-beta")).intersection(try! VersionRequirement.parse("^1.0"))
+    /// assert(stable.toString() == ">=1.0.0, <2.0.0" && !stable.matches(try! Version.parse("1.5.0-rc.1")))
     /// ```
     public fn intersection(_ other: VersionRequirement) -> VersionRequirement {
         var result: VersionBounds[] = []
@@ -389,7 +395,8 @@ public struct VersionRequirement {
         return !last.numbers.isEmpty ? result.naming(last.low, npm: true) : result
     }
 
-    // NuGet's interval from..<to: '[1.0,2.0)', '(,1.5]', '[1.2]'.
+    // NuGet's interval from..<to: '[1.0,2.0)', '(,1.5]', '[1.2]'; or one
+    // that ends with the last of a version's pre-releases, '[1.0,2.0.0-*]'.
     static fn interval(_ scalars: Char[], _ from: Int, _ to: Int, npm: Bool) throws(ParseError) -> VersionBounds {
         let opening = scalars[from]
         let close = scalars[to - 1]
@@ -412,7 +419,21 @@ public struct VersionRequirement {
             return VersionBounds.bounded(only, true, only, true).naming(only, npm: npm)
         }
 
-        let upper = try VersionRequirement.intervalEnd(scalars, comma + 1, to - 1)
+        var end = to - 1
+        while end > comma + 1 && scalars[end - 1].isWhitespace {
+            end -= 1
+        }
+
+        let endsBelow = close == ']' && end - comma > 2 && scalars[end - 1] == '*' && scalars[end - 2] == '-'
+        let upper = try VersionRequirement.intervalEnd(scalars, comma + 1, endsBelow ? end - 2 : end)
+        if endsBelow {
+            guard let release = upper, scalars[(comma + 1)..<end].allSatisfy({ $0 != '+' }) && scalars[(comma + 1)..<end].count(where: { $0 == '.' }) == 2 && !release.isPreRelease else {
+                throw .Malformed(at: end - 1, reason: "'-*' is after a major.minor.patch, for all of its pre-releases")
+            }
+
+            return VersionBounds.bounded(lower, opening == '[', release, false).naming(lower ?? release, npm: npm).naming(release.firstPreRelease, npm: npm)
+        }
+
         if lower == none && upper == none {
             throw .Malformed(at: from, reason: "an interval needs at least one end")
         }
@@ -424,6 +445,11 @@ public struct VersionRequirement {
 
         if let high = upper {
             result = result.naming(high, npm: npm)
+            if !npm && close == ')' && !high.isPreRelease {
+                // As '<' has it: without the version's pre-releases, which
+                // npm's leaves to its rule for them.
+                result.upper = high.firstPreRelease
+            }
         }
 
         return result
@@ -679,7 +705,7 @@ extension VersionRequirement: Formattable {
     /// ```sable
     /// assert((try! VersionRequirement.parse(npm: "1.2.3")).toString() == "=1.2.3")
     /// let req = try! VersionRequirement.parse(npm: ">=1.0.0-rc.1 <2")
-    /// assert(req.toString() == ">=1.0.0, <2.0.0 || [1.0.0-rc.1,1.0.0)")
+    /// assert(req.toString() == ">=1.0.0, <2.0.0 || [1.0.0-rc.1,1.0.0-*]")
     /// ```
     public fn toString() -> String {
         for bounds in alternatives {
@@ -717,7 +743,7 @@ struct PartialVersion {
 // ('none' for no bound), and which of their pre-releases it lets in.
 struct VersionBounds {
     // The alternative as it was written in Cargo's syntax, or none for one
-    // read in npm's.
+    // read in npm's, or that no comparators joined by ',' say.
     var text: String?
     var lower: Version?
     var lowerInclusive: Bool
@@ -862,23 +888,13 @@ struct VersionBounds {
 
     // These bounds in Cargo's syntax: the releases between them, then, for
     // each release whose pre-releases they let in as in npm's syntax, those
-    // alone, an interval that ends before it. A comparator's '<1.0.0' would
-    // leave out the pre-releases of 1.0.0, and an interval's does not.
+    // alone, an interval that ends before it. Bounds that let in every
+    // pre-release have the text of their comparators, and are not written so.
     fn written() -> String {
-        if anyPreRelease {
-            // An interval, and where neither of its ends names a pre-release,
-            // a comparator that does: the lowest version there is.
-            let isNamed = (lower?.isPreRelease ?? false) || (upper?.isPreRelease ?? false)
-            if lower == none && upper == none {
-                return ">=0.0.0-0"
-            }
-
-            return isNamed ? interval() : "\(interval()), >=0.0.0-0"
-        }
-
         var texts: String[] = []
         for release in preReleases.map({ $0.0 }).sorted() {
-            let own = intersection(.bounded(release.firstPreRelease, true, release, false))
+            var own = self
+            own.narrow(release.firstPreRelease, true, release, false)
             if !own.isEmptyInterval {
                 texts.append(own.interval())
             }
@@ -912,22 +928,36 @@ struct VersionBounds {
         return texts.isEmpty ? "*" : texts.joined(separator: ", ")
     }
 
-    // The bounds, one of which there is, as NuGet's interval.
+    // The bounds, between pre-releases of one release and up to it, as
+    // NuGet's interval.
     fn interval() -> String {
-        if let low = lower, let high = upper, low == high && lowerInclusive && upperInclusive {
+        guard let low = lower, let high = upper else {
+            return "*"
+        }
+
+        if low == high && lowerInclusive && upperInclusive {
             return "=\(low)"
         }
 
-        return "\(lowerInclusive ? "[" : "(")\(lower.map { "\($0)" } ?? ""),\(upper.map { "\($0)" } ?? "")\(upperInclusive ? "]" : ")")"
+        return "\(lowerInclusive ? "[" : "(")\(low),\(VersionBounds.end(high, included: upperInclusive))"
     }
 
-    // What both hold, written as the two joined by ',' where both were
-    // written in Cargo's syntax.
+    // An upper bound as an interval's end: a release left out, and its
+    // pre-releases not, is '1.0.0-*]'.
+    static fn end(_ upper: Version, included: Bool) -> String {
+        return included ? "\(upper)]" : upper.isPreRelease ? "\(upper))" : "\(upper)-*]"
+    }
+
+    // What both hold: a pre-release where each lets it in. Written as the
+    // two joined by ',' where both were written in Cargo's syntax and let in
+    // the same pre-releases, all or none, as the two read as one would.
     fn intersection(_ other: VersionBounds) -> VersionBounds {
         var both = self
-        both.narrow(to: other)
+        both.narrow(other.lower, other.lowerInclusive, other.upper, other.upperInclusive)
+        both.anyPreRelease = anyPreRelease && other.anyPreRelease
+        both.preReleases = anyPreRelease ? other.preReleases : other.anyPreRelease ? preReleases : preReleases.filter { (release, _) in other.preReleases.contains(release) }
         both.text = none
-        if let ours = text, let theirs = other.text {
+        if let ours = text, let theirs = other.text, anyPreRelease == other.anyPreRelease {
             both.text = "\(ours), \(theirs)"
         }
 
@@ -936,7 +966,7 @@ struct VersionBounds {
 
     // Holds what the other does too, in place, and written as it was: as
     // each comparator of a text is read, whose bounds are named by the text
-    // once all are.
+    // once all are. A comparator that names a pre-release does so for all.
     mutating fn narrow(to other: VersionBounds) {
         narrow(other.lower, other.lowerInclusive, other.upper, other.upperInclusive)
         anyPreRelease = anyPreRelease || other.anyPreRelease

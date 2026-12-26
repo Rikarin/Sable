@@ -10,7 +10,7 @@ module Compiler.Symbols
 // assigned", so a loop's back edge settles by iteration rather than by
 // guessing — and a path that cannot be reached constrains nothing.
 //
-// A block's state is a 'Bool[]', a bit for each tracked binding (the C#'s
+// A block's state is a bit for each tracked binding (FlowBits; the C#'s
 // BitArray); the bindings are numbered by a Symbol-keyed dictionary.
 
 import Compiler.Syntax
@@ -22,6 +22,45 @@ import Sable.Syntax
 struct UnassignedRead {
     let node: BoundNode
     let message: String
+}
+
+/// A bit for each of so many bindings, 64 to a word.
+struct FlowBits: Equatable {
+    var words: U64[]
+
+    init(_ value: Bool, _ count: Int) {
+        words = U64[](repeating: value ? .max : 0, count: (count + 63) / 64)
+    }
+
+    subscript(_ bit: Int) -> Bool {
+        get {
+            return (words[bit / 64] & (1 as U64) << U64(bit % 64)) != 0
+        }
+        set {
+            let mask = (1 as U64) << U64(bit % 64)
+            if newValue {
+                words[bit / 64] |= mask
+            } else {
+                words[bit / 64] &= ~mask
+            }
+        }
+    }
+
+    static operator == (_ a: FlowBits, _ b: FlowBits) -> Bool => a.words == b.words
+
+    /// Leaves the bits set in both.
+    mutating fn meet(_ other: FlowBits) {
+        for i in 0..<words.count {
+            words[i] &= other.words[i]
+        }
+    }
+
+    /// Sets the bits set in either.
+    mutating fn join(_ other: FlowBits) {
+        for i in 0..<words.count {
+            words[i] |= other.words[i]
+        }
+    }
 }
 
 /// What an initializer's body does with the object as a whole: whether it
@@ -73,7 +112,7 @@ final class SelfFlow {
 
     /// Why self, or this field of it, cannot be used here, if it cannot;
     /// 'name' is what is used.
-    fn refusal(_ name: String, _ field: FieldSymbol?, _ state: Bool[], _ index: Dictionary<Symbol, Int>) -> String? {
+    fn refusal(_ name: String, _ field: FieldSymbol?, _ state: FlowBits, _ index: Dictionary<Symbol, Int>) -> String? {
         if !state[alive] {
             return "'\(name)' is used here after the initializer called on this object threw, which let the object go"
         }
@@ -102,8 +141,10 @@ public struct DefiniteAssignment {
     /// is the fields its body has to set, built into the graph as steps: each
     /// is tracked as a local is, every use of self as a whole needs them all,
     /// and so does every way out but a throw. 'initializer' is where an
-    /// initializer that leaves a field unset is reported.
-    public static fn analyze(_ graph: ControlFlowGraph, _ diagnostics: Compiler.Syntax.DiagnosticBag, owner: Symbol? = none, within: TextSpan? = none, initialized: InitializedSelf? = none, initializer: TextSpan = TextSpan(start: 0, length: 0)) {
+    /// initializer that leaves a field unset is reported. Gives how often a
+    /// block was gone through: the work done.
+    @discardable
+    public static fn analyze(_ graph: ControlFlowGraph, _ diagnostics: Compiler.Syntax.DiagnosticBag, owner: Symbol? = none, within: TextSpan? = none, initialized: InitializedSelf? = none, initializer: TextSpan = TextSpan(start: 0, length: 0)) -> Int {
         // Locals, an initializer's fields, and 'out' parameters, which come
         // in with no value and must go out with one. Any other parameter has
         // a value.
@@ -150,15 +191,16 @@ public struct DefiniteAssignment {
         }
 
         if index.isEmpty && initialized == none {
-            return
+            return 0
         }
 
-        var start = Bool[](repeating: false, count: index.count)
+        // An initializer's two of the object as a whole after them (SelfFlow).
+        let count = index.count + 2
+        var start = FlowBits(false, count)
         var flow: SelfFlow? = none
         if let tracked = initialized {
             let object = SelfFlow(graph, tracked, index.count)
-            start.append(false)
-            start.append(true)
+            start[object.alive] = true
 
             // Never called: its 'init()' ran first, or the missing call is
             // reported once, at the initializer.
@@ -171,32 +213,14 @@ public struct DefiniteAssignment {
 
         let reachable = graph.reachable()
         let blocks = graph.blocks
-        let count = start.count
+        let order = graph.inOrder()
 
-        var assignedOut: Bool[][] = []
-        for _ in 0..<blocks.count {
-            assignedOut.append(Bool[](repeating: true, count: count))
-        }
-
-        // Iterate to a fixpoint, in block order — which is roughly source
-        // order, so most bodies settle in one or two passes.
+        var assignedOut = FlowBits[](repeating: FlowBits(true, count), count: blocks.count)
         var silent: Dictionary<Symbol, UnassignedRead> = [:]
-        var changed = true
-        while changed {
-            changed = false
-            for block in blocks {
-                if !reachable[block.ordinal] {
-                    continue
-                }
-
-                var state = DefiniteAssignment.entering(block, graph, assignedOut, start, reachable)
-                DefiniteAssignment.transfer(block, &state, index, flow, false, &silent)
-
-                if state != assignedOut[block.ordinal] {
-                    assignedOut[block.ordinal] = state
-                    changed = true
-                }
-            }
+        var visits = DefiniteAssignment.settle(order, &assignedOut) { block, left in
+            var held = DefiniteAssignment.entering(block, graph, left, start, reachable)
+            DefiniteAssignment.transfer(block, &held, index, flow, false, &silent)
+            return held
         }
 
         // Then once more, reporting the first read of each unassigned
@@ -227,7 +251,7 @@ public struct DefiniteAssignment {
             diagnostics.error(.ERR_UseBeforeAssignment, read.node.syntax.span, read.message)
         }
 
-        DefiniteAssignment.reportReassigned(graph, index, flow, reachable, diagnostics)
+        visits += DefiniteAssignment.reportReassigned(graph, order, index, flow, reachable, diagnostics)
 
         if let object = flow {
             DefiniteAssignment.reportUnset(graph, assignedOut, start, index, object, reachable, diagnostics, initializer)
@@ -248,6 +272,44 @@ public struct DefiniteAssignment {
                 diagnostics.error(.ERR_OutNotAssigned, at, "'out' parameter '\(parameter.name)' is not assigned on every path that returns; the caller reads it afterwards")
             }
         }
+
+        return visits
+    }
+
+    /// Goes through the blocks till what each leaves no longer changes:
+    /// 'leaving' gives it, from what the others leave. In an order where a
+    /// block comes after those that lead to it, and again only where one
+    /// before it changed since, so that code with no loops takes one round.
+    /// Gives how often a block was gone through.
+    static fn settle(_ order: BasicBlock[], _ left: inout FlowBits[], _ leaving: (BasicBlock, FlowBits[]) -> FlowBits) -> Int {
+        var waiting = Bool[](repeating: true, count: left.count)
+        var visits = 0
+        var again = true
+        while again {
+            again = false
+            var passed = Bool[](repeating: false, count: left.count)
+            for block in order {
+                passed[block.ordinal] = true
+                if !waiting[block.ordinal] {
+                    continue
+                }
+
+                waiting[block.ordinal] = false
+                visits += 1
+                let state = leaving(block, left)
+                if state == left[block.ordinal] {
+                    continue
+                }
+
+                left[block.ordinal] = state
+                for next in block.successors {
+                    waiting[next.ordinal] = true
+                    again = again || passed[next.ordinal]
+                }
+            }
+        }
+
+        return visits
     }
 
     /// Each assignment to a 'let' declared with no value that some path
@@ -257,7 +319,8 @@ public struct DefiniteAssignment {
     /// An initializer's own 'let' fields are held to the same, one with an
     /// initial value having it from the start, and so are its calls of
     /// 'self.init' and 'super.init', the last bit: once on each path.
-    static fn reportReassigned(_ graph: ControlFlowGraph, _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+    /// Gives how often a block was gone through.
+    static fn reportReassigned(_ graph: ControlFlowGraph, _ order: BasicBlock[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag) -> Int {
         var later: Dictionary<Symbol, Int> = [:]
         for (symbol, _) in index {
             if let local = symbol as? LocalSymbol, local.isAssignedLater {
@@ -267,46 +330,36 @@ public struct DefiniteAssignment {
             }
         }
 
-        var start = Bool[](repeating: false, count: later.count)
+        var given: Int[] = []
         if let object = flow {
             for field in object.tracked.given {
+                given.append(later.count)
                 later[field] = later.count
-                start.append(!object.delegates)
             }
 
             if object.delegates || object.callsSuper {
                 later[object.tracked.type] = later.count
-                start.append(false)
             }
         }
 
         if later.isEmpty {
-            return
+            return 0
+        }
+
+        var start = FlowBits(false, later.count)
+        if let object = flow, !object.delegates {
+            for bit in given {
+                start[bit] = true
+            }
         }
 
         let blocks = graph.blocks
-        let count = later.count
-        var assignedOut: Bool[][] = []
-        for _ in 0..<blocks.count {
-            assignedOut.append(Bool[](repeating: false, count: count))
-        }
-
-        var changed = true
-        while changed {
-            changed = false
-            for block in blocks {
-                if !reachable[block.ordinal] {
-                    continue
-                }
-
-                var state = DefiniteAssignment.mayEnter(block, graph, assignedOut, start, reachable)
-                var ignored: BoundNode[] = []
-                DefiniteAssignment.mayTransfer(block, &state, later, flow, &ignored)
-                if state != assignedOut[block.ordinal] {
-                    assignedOut[block.ordinal] = state
-                    changed = true
-                }
-            }
+        var assignedOut = FlowBits[](repeating: FlowBits(false, later.count), count: blocks.count)
+        let visits = DefiniteAssignment.settle(order, &assignedOut) { block, left in
+            var held = DefiniteAssignment.mayEnter(block, graph, left, start, reachable)
+            var ignored: BoundNode[] = []
+            DefiniteAssignment.mayTransfer(block, &held, later, flow, &ignored)
+            return held
         }
 
         var reassigned: BoundNode[] = []
@@ -334,24 +387,21 @@ public struct DefiniteAssignment {
                 diagnostics.error(.ERR_MissingSuperInit, node.syntax.span, "'\(called)' is called here where this object may already have been built: an initializer calls one of 'self.init' and 'super.init' once on each path, and not again in a loop")
             }
         }
+
+        return visits
     }
 
     /// What may hold on entry to a block: the union of what its reachable
     /// predecessors leave.
-    static fn mayEnter(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ reachable: Bool[]) -> Bool[] {
+    static fn mayEnter(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: FlowBits[], _ start: FlowBits, _ reachable: Bool[]) -> FlowBits {
         if block === graph.entry {
             return start
         }
 
-        let count = start.count
-        var state = Bool[](repeating: false, count: count)
-
+        var state = FlowBits(false, start.words.count * 64)
         for predecessor in block.predecessors {
             if reachable[predecessor.ordinal] {
-                let left = assignedOut[predecessor.ordinal]
-                for i in 0..<count {
-                    state[i] = state[i] || left[i]
-                }
+                state.join(assignedOut[predecessor.ordinal])
             }
         }
 
@@ -388,7 +438,7 @@ public struct DefiniteAssignment {
         return written is BoundIndexAccess || written is BoundTupleElementAccess || written is BoundConversion
     }
 
-    static fn mayTransfer(_ block: BasicBlock, _ state: inout Bool[], _ later: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reassigned: inout BoundNode[]) {
+    static fn mayTransfer(_ block: BasicBlock, _ state: inout FlowBits, _ later: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reassigned: inout BoundNode[]) {
         for op in block.ops {
             if let object = flow, let bit = later[object.tracked.type] {
                 if op.kind == .Delegate {
@@ -430,18 +480,22 @@ public struct DefiniteAssignment {
 
     /// The names of the fields some way out of an initializer, but a throw,
     /// leaves unset. One that delegates leaves them all to 'self.init(…)'.
-    static fn unsetFields(_ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reachable: Bool[]) -> String[] {
+    static fn unsetFields(_ graph: ControlFlowGraph, _ assignedOut: FlowBits[], _ start: FlowBits, _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reachable: Bool[]) -> String[] {
         var missing: String[] = []
         if flow.delegates {
             return missing
         }
 
+        var leaving = FlowBits(true, start.words.count * 64)
+        for exit in [graph.end, graph.returnBlock] {
+            if reachable[exit.ordinal] {
+                leaving.meet(DefiniteAssignment.entering(exit, graph, assignedOut, start, reachable))
+            }
+        }
+
         for field in flow.tracked.fields {
-            for exit in [graph.end, graph.returnBlock] {
-                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, start, reachable)[index[field]!] {
-                    missing.append(field.displayName)
-                    break
-                }
+            if !leaving[index[field]!] {
+                missing.append(field.displayName)
             }
         }
 
@@ -450,7 +504,7 @@ public struct DefiniteAssignment {
 
     /// The fields an initializer leaves unset on some way out of it: off the
     /// end, or by a 'return'. A throw builds nothing, so it need not.
-    static fn reportUnset(_ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag, _ at: TextSpan) {
+    static fn reportUnset(_ graph: ControlFlowGraph, _ assignedOut: FlowBits[], _ start: FlowBits, _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag, _ at: TextSpan) {
         let tracked = flow.tracked
         let missing = DefiniteAssignment.unsetFields(graph, assignedOut, start, index, flow, reachable)
         var returns = false
@@ -528,26 +582,22 @@ public struct DefiniteAssignment {
 
     /// What holds on entry to a block: the meet of what its reachable
     /// predecessors leave.
-    static fn entering(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ reachable: Bool[]) -> Bool[] {
+    static fn entering(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: FlowBits[], _ start: FlowBits, _ reachable: Bool[]) -> FlowBits {
         if block === graph.entry {
             return start
         }
 
-        let count = start.count
-        var state = Bool[](repeating: true, count: count)
+        var state = FlowBits(true, start.words.count * 64)
         for predecessor in block.predecessors {
             if reachable[predecessor.ordinal] {
-                let left = assignedOut[predecessor.ordinal]
-                for i in 0..<count {
-                    state[i] = state[i] && left[i]
-                }
+                state.meet(assignedOut[predecessor.ordinal])
             }
         }
 
         return state
     }
 
-    static fn transfer(_ block: BasicBlock, _ state: inout Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) {
+    static fn transfer(_ block: BasicBlock, _ state: inout FlowBits, _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) {
         for op in block.ops {
             if let object = flow, DefiniteAssignment.transferSelf(op, &state, index, object, reporting, &report) {
                 continue
@@ -576,7 +626,7 @@ public struct DefiniteAssignment {
     /// overrides; self, and a superclass's fields, are used only after it;
     /// and nothing of self is used, a field written included, before
     /// 'self.init(…)'. False for a step still to be taken as a binding's is.
-    static fn transferSelf(_ op: FlowOp, _ state: inout Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) -> Bool {
+    static fn transferSelf(_ op: FlowOp, _ state: inout FlowBits, _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) -> Bool {
         let tracked = flow.tracked
         if op.kind == .Abandon {
             state[flow.built] = false
@@ -652,7 +702,7 @@ public struct DefiniteAssignment {
     }
 
     /// The names of the fields with no value yet.
-    static fn unset(_ tracked: InitializedSelf, _ state: Bool[], _ index: Dictionary<Symbol, Int>) -> String[] {
+    static fn unset(_ tracked: InitializedSelf, _ state: FlowBits, _ index: Dictionary<Symbol, Int>) -> String[] {
         var unset: String[] = []
         for field in tracked.fields {
             if !state[index[field]!] {

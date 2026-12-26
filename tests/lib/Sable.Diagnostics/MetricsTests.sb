@@ -470,3 +470,60 @@ fn theLargestIntegerIsWritten() {
     reader.shutdown()
     expect(lines.withLock { $0 }.contains("  {} value=9223372036854775807"), "\(lines.withLock { $0 })")
 }
+
+// While threads record, each collection's buckets add up to its count, and
+// its least and most are values recorded (#3375).
+@test
+fn aHistogramCollectedWhileItIsRecordedAddsUp() {
+    let reader = MetricReader()
+    let meter = Meter("collected meanwhile")
+    let explicit = meter.histogram("explicit", buckets: .Explicit(boundaries: [1.0, 2.0]))
+    let exponential = meter.histogram("exponential", buckets: .exponential)
+    let stop = Atomic(false)
+    let begun = CountdownLatch(count: 3)
+    let threads = (0..<3).map { t in
+        Thread.spawn {
+            begun.countDown()
+            var n = 0
+            while !stop.load() {
+                explicit.record(F64(t))
+                exponential.record(F64(t))
+                // A series of its own is new, and collected as it begins.
+                if n < 1000 {
+                    explicit.record(F64(t), [KeyValue("t", t), KeyValue("n", n)])
+                    n += 1
+                }
+            }
+        }
+    }
+
+    begun.wait()
+    var wrong: String[] = []
+    for _ in 0..<2000 {
+        for metric in reader.collect().filter({ $0.meter == "collected meanwhile" }) {
+            for point in metric.points {
+                match point.value {
+                    case .Histogram(let h) => {
+                        if countSum(h.counts) != h.count || !(h.min >= 0.0) || !(h.max <= 2.0) {
+                            wrong.append("\(h:?)")
+                        }
+                    }
+                    case .ExponentialHistogram(let h) => {
+                        if countSum(h.counts) + h.zeroCount != h.count || !(h.min >= 0.0) || !(h.max <= 2.0) {
+                            wrong.append("\(h:?)")
+                        }
+                    }
+                    default => { }
+                }
+            }
+        }
+    }
+
+    stop.store(true)
+    for thread in threads {
+        thread.join()
+    }
+
+    reader.shutdown()
+    expect(wrong.isEmpty, "\(wrong.count) did not add up, the first \(wrong.first ?? "")")
+}

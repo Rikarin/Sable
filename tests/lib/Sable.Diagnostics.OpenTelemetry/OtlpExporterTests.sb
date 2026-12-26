@@ -361,3 +361,74 @@ fn attemptsAreDrawnApartByTheNumbersGiven() async throws {
     expect(times.withLock { $0 } == [0, 500, 2000, 4500])
     await exporter.shutdown(timeout: none)
 }
+
+fn metric(_ kind: InstrumentKind, _ points: (KeyValue[], MetricValue)[]) -> MetricData {
+    return MetricData {
+        meter: "m", meterVersion: "", name: "requests", unit: "", description: "", kind: kind, isInteger: true,
+        points: points.map { MetricPoint { attributes: $0.0, value: $0.1 } }, time: 10,
+    }
+}
+
+fn measured(_ values: Int[]) -> MetricValue {
+    var sum = 0
+    for value in values {
+        sum += value
+    }
+
+    return .Histogram(HistogramData { count: values.count, sum: F64(sum), min: 1, max: 1, boundaries: [], counts: [values.count] })
+}
+
+// What each export of deltas has of its counter's and its histogram's points.
+fn sentDeltas(_ rounds: ((KeyValue[], MetricValue)[], (KeyValue[], MetricValue)[])[]) async throws -> (Int[], Int[])[] {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(resource: resource, temporality: .Delta, pipeline: fake)
+    for (counts, histograms) in rounds {
+        exporter.export([metric(.Counter, counts), metric(.Histogram, histograms)])
+    }
+
+    await exporter.shutdown()
+    var all: (Int[], Int[])[] = []
+    for request in fake.requests {
+        let metrics = Message(try await request.body!.bytes()).one(1).one(2).all(2)
+        all.append((metrics[0].one(7).all(1).map { Int($0.number(6)) }, metrics[1].one(9).all(1).map { Int($0.number(4)) }))
+    }
+
+    return all
+}
+
+// Attributes that are written alike are not the same.
+@test
+fn aDeltaIsOfTheSameAttributesAlone() async throws {
+    let alike = [
+        [KeyValue("code", 200)], [KeyValue("code", "200")], [KeyValue("on", true)], [KeyValue("on", "true")], [KeyValue("a", "1\nb=2")],
+        [KeyValue("a", "1"), KeyValue("b", "2")],
+    ]
+    var rounds: ((KeyValue[], MetricValue)[], (KeyValue[], MetricValue)[])[] = []
+    for round in 1...3 {
+        var counts: (KeyValue[], MetricValue)[] = []
+        var histograms: (KeyValue[], MetricValue)[] = []
+        for (i, attributes) in alike.enumerated() {
+            // The same attributes, in another order each time.
+            let given = round == 2 ? attributes.reversed().toArray() : attributes
+            counts.append((given, .Sum(F64(round * (i + 1)))))
+            histograms.append((given, measured(Int[](repeating: 1, count: round * (i + 1)))))
+        }
+
+        rounds.append((counts, histograms))
+    }
+
+    let sent = try await sentDeltas(rounds)
+    expect(sent.count == 3)
+    for (counts, histograms) in sent {
+        expect(counts == [1, 2, 3, 4, 5, 6] && histograms == [1, 2, 3, 4, 5, 6], "\(counts) \(histograms)")
+    }
+}
+
+@test
+fn anInstrumentThatBeganAnewIsSentWhole() async throws {
+    let sent = try await sentDeltas([
+        ([([], .Sum(10))], [([KeyValue("a", 1)], measured([1, 1, 1]))]), ([([], .Sum(4))], [([KeyValue("a", 1)], measured([1]))]),
+    ])
+    expect(sent[1].0 == [4] && sent[1].1 == [1])
+}

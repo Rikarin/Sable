@@ -134,6 +134,26 @@ struct GenerationInput {
     /// 'generatorStepLimit', or the default (docs/08 §8.5).
     var stepLimit: Int = SourceGenerators.stepLimit
 
+    /// The steps a declaration may take beside them, for the inputs a
+    /// generator is given with it: one that reads a document has as much to
+    /// do as the document is long.
+    var inputSteps: Int {
+        get {
+            var bytes = 0
+            for file in inputs {
+                bytes += file.text.utf8Count
+            }
+
+            for dependency in dependencyInputs {
+                for file in dependency.files {
+                    bytes += file.text.utf8Count
+                }
+            }
+
+            return bytes > SourceGenerators.mostSteps / SourceGenerators.stepsOfByte ? SourceGenerators.mostSteps : bytes * SourceGenerators.stepsOfByte
+        }
+    }
+
     /// Whether its runs are kept on disk and taken from there (GeneratorRuns):
     /// a build's are; the editor's, whose files change as they are typed,
     /// are kept for the process alone. The standard library's are always.
@@ -256,6 +276,9 @@ struct SourceGenerators {
     /// manifest says 'generatorStepLimit': far more than most need.
     static let stepLimit: Int = 50_000_000
 
+    /// The steps it may take beside for each byte of its inputs.
+    static let stepsOfByte: Int = 100
+
     /// The memory a run of generators, or a build script, may take: both are
     /// a dependency's as well as the user's own (#3085).
     static var memoryLimit: Int => 1024 * 1024 * 1024
@@ -354,7 +377,7 @@ struct SourceGenerators {
                 }
 
                 let running = BuildTimings.start(input.timings)
-                outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, &diagnostics)
+                outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, input.inputSteps, &diagnostics)
                 BuildTimings.end(input.timings, "generate: run", running)
                 if keep {
                     for i in 0..<group.count {
@@ -941,7 +964,9 @@ struct SourceGenerators {
     /// Each request's output: from the cache, or from running the program
     /// over those it does not have, all in one run. A request whose run
     /// traps is reported, and the run goes on from the one after it.
-    static fn execute(_ compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[], _ stepLimit: Int, _ diagnostics: inout PlacedDiagnostic[]) -> RunOutput?[] {
+    static fn execute(_ compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[], _ stepLimit: Int, _ inputSteps: Int, _ diagnostics: inout PlacedDiagnostic[]) -> RunOutput?[] {
+        // No more than a run may take, so that nothing below is past an Int.
+        let limit = stepLimit > SourceGenerators.mostSteps - inputSteps ? SourceGenerators.mostSteps : stepLimit + inputSteps
         var outputs: RunOutput?[] = []
         var pending: Int[] = []
         for i in 0..<requests.count {
@@ -962,7 +987,7 @@ struct SourceGenerators {
                 input.append("R\(SourceGenerators.fieldSeparator)\(request.generator.name)\(SourceGenerators.fieldSeparator)\(i)\(SourceGenerators.fieldSeparator)\(request.input)")
                 // As many steps for each declaration given, up to the most a run may take.
                 let each = request.items.count > 1 ? request.items.count : 1
-                steps = stepLimit > (SourceGenerators.mostSteps - steps) / each ? SourceGenerators.mostSteps : steps + stepLimit * each
+                steps = limit > (SourceGenerators.mostSteps - steps) / each ? SourceGenerators.mostSteps : steps + limit * each
             }
 
             let given = input.build()
@@ -1008,7 +1033,7 @@ struct SourceGenerators {
             let said = reason == "memory limit reached"
                 ? "the generator '\(request.generator.name)' took more than \(SourceGenerators.memoryLimit / (1024 * 1024)) MB of memory for \(request.subject), and was stopped (docs/08 §8.5)"
                 : reason.contains("step limit")
-                ? "the generator '\(request.generator.name)' ran \(SourceGenerators.grouped(steps)) steps for \(request.subject), its limit, and was stopped: a run may take \(SourceGenerators.grouped(stepLimit)) steps for each declaration it is given; if it does not loop forever, raise that with 'generatorStepLimit:' in the package's manifest (docs/08 §8.5)"
+                ? "the generator '\(request.generator.name)' ran \(SourceGenerators.grouped(steps)) steps for \(request.subject), its limit, and was stopped: a run may take \(SourceGenerators.grouped(stepLimit)) steps for each declaration it is given\(inputSteps > 0 ? ", and \(SourceGenerators.stepsOfByte) for each byte of its package's 'generatorInputs'" : ""); if it does not loop forever, raise that with 'generatorStepLimit:' in the package's manifest (docs/08 §8.5)"
                 : "the generator '\(request.generator.name)' trapped on \(request.subject): \(reason)"
             let (tree, span) = SourceGenerators.defaultPlace(request)
             diagnostics.append((diagnostic: .error(.ERR_GeneratorFailed, span, said), tree: tree))

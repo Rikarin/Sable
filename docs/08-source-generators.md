@@ -328,11 +328,17 @@ checked the same way:
   depends on the platform belongs in the generated output, behind its own
   `#if`.
 - **Bounded.** Each run is limited in steps: 50,000,000 for each declaration
-  it is given, or for the package where a package generator is given none.
+  it is given, or for the package where a package generator is given none,
+  and 100 more for each byte of the package's `generatorInputs`, so that a
+  generator that reads a document has the steps a long one takes.
   A generator that loops forever stops with S3231 at the attribute that
   started it, which says how many steps it ran and what its limit was. A
-  generator whose work grows with the package, such as one that reads many
-  input files, may need more. The package that uses it raises the limit
+  step is an operation of the interpreter: a call of the library's that
+  searches or copies text (`split`, `firstIndex(ofAny:)`, `+=`) is a few,
+  however long the text, and a loop over its bytes some ten for each.
+  `@openApiClient`, written so, takes some 40 for a byte of its document, a
+  megabyte in well under a minute. A generator that does more may need a
+  higher limit. The package that uses it raises the limit
   for every generator run over its files, up to 2,147,483,647 for one run:
 
   ```sable

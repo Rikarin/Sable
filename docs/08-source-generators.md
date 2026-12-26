@@ -199,6 +199,13 @@ compiler resolved it to:
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |
 | `conformances` | Every protocol it conforms to, by name |
 | `attributes` | The attributes on its declaration, by name |
+| `identity`, `short` | The type written with the modules its names are in, which tells it from every other, and without them, for a message |
+
+Code that names types is written with a `TypeWriter`, of the module the file
+is in: `source(type)` is the type as code there writes it, `name(type)` the
+same where more follows (`(any Clock).self`), `source(of: parameter)` a
+parameter's with its `@escaping`, `@Sendable` or `@autoclosure`, and
+`importLines()` the imports they need.
 
 With these, a JSON generator can tell that a field's type is itself `@json`
 (`field.resolved.has(attribute: "json")`), or that it is an array of

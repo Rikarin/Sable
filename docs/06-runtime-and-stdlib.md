@@ -7460,7 +7460,10 @@ struct Signup {
 The arguments are bound where they are written, so an error in one is
 reported there, and a program's own rule, an extension's method, is an
 attribute as the library's are. A name that is no rule of a field of that
-type is S3092.
+type is S3092. What no attribute says is written in `moreRules`: `validate` is
+the library's, and a type that writes its own is S3023, as it would be passed
+over wherever the rules are run without it, as another's field or by
+`validatedOptions`.
 
 `BitPackable` (Sable.Serialize.BitPacking) is a struct's fields in the order
 declared, each as its type packs itself, or as its `@bits(…)` says: the arguments are

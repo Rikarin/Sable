@@ -37,6 +37,14 @@ import Sable.Time
 // So a write touches the entries it sets and lets go of, and its own words,
 // and not their neighbors, as a list's links would.
 //
+// A part's share of the capacity is its own until an entry larger than that
+// is set: then it has room of the others' (`lend`, and `yield`, which lets
+// entries go for it), one part's lock held at a time, and is owed its share
+// and the sizes of such entries (`owed`). What it has beyond that goes to
+// what the parts have in common, from where one that has less than it is owed
+// takes it back (`settle`). What the parts may hold, what they have in common
+// and what a writer is moving come to the capacity, whatever the order.
+//
 // The part's own words — the table, the counts, the rings, the nodes kept —
 // are on the writers' lines of its head (`words`); times are how long
 // after the cache was made, in nanoseconds.
@@ -63,29 +71,30 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // lets go.
     var changed: Bool = false
 
-    let capacity: Int?
-    let windowCapacity: Int
+    // Its share of the cache's capacity, and that; and where the room that
+    // the parts have in common is.
+    let share: Int
+    let whole: Int
+    let common: Int
     let eviction: CacheEviction
 
     // Whether letting go of a key and a value does nothing: then it may wait
     // until there are more of them.
     let plain: Bool
 
-    init(capacity: Int?, eviction: CacheEviction, head: Int) {
-        self.capacity = capacity
+    init(share: Int?, of whole: Int?, common: Int, eviction: CacheEviction, head: Int) {
+        self.share = share ?? .max
+        self.whole = whole ?? .max
+        self.common = common
         self.eviction = eviction
         self.head = head
         plain = (Key.self).isTrivial && (Value.self).isTrivial
         words = head + headWriters * 8
-        var window = 0
-        if let capacity = capacity {
-            if eviction == .WTinyLfu {
-                window = capacity / 100 < 1 ? 1 : capacity / 100
-                sketch = FrequencySketch(width: 16)
-            }
+        if share != none && eviction == .WTinyLfu {
+            sketch = FrequencySketch(width: 16)
         }
 
-        windowCapacity = window
+        CacheStore.setWord(words, wordRoom, self.share)
         let table = CacheStore.newTable(16)
         CacheStore.setWord(words, wordTable, table)
         for list in 0..<2 {
@@ -109,6 +118,21 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     fn add(_ i: Int, _ value: Int) {
         CacheStore.setWord(words, i, CacheStore.word(words, i) + value)
+    }
+
+    // The most its entries' sizes may come to: Int.max for no limit.
+    fn capacity() -> Int {
+        return at(wordRoom)
+    }
+
+    // A hundredth of that is the window's.
+    fn windowCapacity() -> Int {
+        return at(wordRoom) < 200 ? 1 : at(wordRoom) / 100
+    }
+
+    // How much of its capacity is not used.
+    fn free() -> Int {
+        return at(wordRoom) - at(wordSize)
     }
 
     var statistics: CacheStatistics {
@@ -415,6 +439,9 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let size = CacheStore.word(node, nodeSize)
         setRing(list, ringUsed, used(list) + size)
         add(wordSize, size)
+        if size > share {
+            add(wordLarge, size)
+        }
     }
 
     // Out of its list, leaving a hole; where the holes come to be most of
@@ -430,6 +457,10 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let size = CacheStore.word(node, nodeSize)
         setRing(list, ringUsed, used(list) - size)
         add(wordSize, -size)
+        if size > share {
+            add(wordLarge, -size)
+        }
+
         let holes = ring(list, ringHoles)
         let kept = ring(list, ringLength) - holes
         if holes > kept * 3 + 64 {
@@ -550,23 +581,19 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let hash = key.hashValue
         let size = options.size
         // What would not fit were it alone crowds nothing out.
-        if let capacity = capacity {
-            if size > capacity {
-                let node = probe(key, hash).1
-                if node != 0 {
-                    drop(node, .Replaced)
-                }
-
-                note(key, value, .Capacity)
-                add(wordEvictions, 1)
-                return
+        if size > capacity() {
+            let node = probe(key, hash).1
+            if node != 0 {
+                drop(node, .Replaced)
             }
+
+            note(key, value, .Capacity)
+            add(wordEvictions, 1)
+            return
         }
 
-        if let capacity = capacity {
-            if now != .zero && used(0) + used(1) + size > capacity {
-                sweep(now)
-            }
+        if now != .zero && size > free() {
+            sweep(now)
         }
 
         // A key new to a full W-TinyLFU cache comes in only past the door:
@@ -600,7 +627,9 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
             // In the old one's place, and as lately used as a read makes it.
             let list = CacheStore.word(old, nodeList)
-            let difference = size - CacheStore.word(old, nodeSize)
+            let before = CacheStore.word(old, nodeSize)
+            let difference = size - before
+            add(wordLarge, (size > share ? size : 0) - (before > share ? before : 0))
             CacheStore.setWord(made, nodeAccessed, 1)
             setNode(list, CacheStore.word(old, nodePlace), made)
             setRing(list, ringUsed, used(list) + difference)
@@ -614,7 +643,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             if eviction == .Lru {
                 makeRoom(size, &chances, now)
             } else {
-                while used(0) > 0 && used(0) + size > windowCapacity {
+                while used(0) > 0 && used(0) + size > windowCapacity() {
                     let candidate = atHand(0)
                     passed(0)
                     unplace(candidate)
@@ -648,7 +677,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         let width = sketch.mask() + 1
-        if at(wordCount) <= width || width >= FrequencySketch.width(capacity!) {
+        if at(wordCount) <= width || width >= FrequencySketch.width(share) {
             return
         }
 
@@ -684,7 +713,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // what was read since, is asked for as often as it is, or more. What
     // has expired goes instead.
     mutating fn refused(_ hash: Int, _ size: Int, _ sketch: FrequencySketch, _ now: Duration) -> Bool {
-        if used(0) + used(1) + size <= capacity! {
+        if size <= free() {
             return false
         }
 
@@ -692,7 +721,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         var victim = atHand(1)
         while victim != 0 {
             if expired(victim, now) {
-                if used(0) + used(1) + size <= capacity! {
+                if size <= free() {
                     return false
                 }
             } else if !spared(victim, &chances) {
@@ -727,11 +756,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // Under an LRU cache's capacity, with room for so much more.
     mutating fn makeRoom(_ room: Int, _ chances: inout Int, _ now: Duration) {
-        guard let capacity = capacity else {
-            return
-        }
-
-        while used(1) > 0 && used(1) + room > capacity {
+        while used(1) > 0 && used(1) + room > capacity() {
             let victim = atHand(1)
             if !expired(victim, now) && !spared(victim, &chances) {
                 passed(1)
@@ -958,7 +983,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // it holds are given a second chance, however often readers mark them
     // meanwhile.
     mutating fn enforce(_ now: Duration) {
-        if capacity == none {
+        if capacity() == .max {
             return
         }
 
@@ -968,7 +993,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             return
         }
 
-        while used(0) > windowCapacity {
+        while used(0) > windowCapacity() {
             let candidate = atHand(0)
             passed(0)
             unplace(candidate)
@@ -976,7 +1001,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         // An entry of the main list set again larger makes room in it.
-        while used(1) > 0 && used(0) + used(1) > capacity! {
+        while used(1) > 0 && used(0) + used(1) > capacity() {
             let victim = atHand(1)
             if !expired(victim, now) && !spared(victim, &chances) {
                 passed(1)
@@ -995,7 +1020,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             return
         }
 
-        let room = capacity! - used(0) - coming
+        let room = capacity() - used(0) - coming
         let size = CacheStore.word(candidate, nodeSize)
         if size > room {
             forget(candidate, .Capacity)
@@ -1019,6 +1044,93 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         place(candidate, 1)
+    }
+
+    // ---- Room of the other parts', under the lock ----------------------------
+
+    // What it is owed: its share, and the entries larger than that.
+    fn owed() -> Int {
+        return share + at(wordLarge)
+    }
+
+    // Whether an entry of the size fits in the cache, and not in what the
+    // part may hold now.
+    fn isShort(_ size: Int) -> Bool {
+        return size > at(wordRoom) && size <= whole
+    }
+
+    // How much room an entry of the size and the key's hash wants of the
+    // other parts, which its own has not, and how often its key is asked
+    // for: 0 where it needs none any more.
+    fn wants(_ size: Int, _ hash: Int) -> (Int, Int) {
+        if !isShort(size) {
+            return (0, 0)
+        }
+
+        return (size - free(), sketch?.frequency(hash) ?? 0)
+    }
+
+    // Room it does not use, no more than so much, given away.
+    fn lend(_ most: Int) -> Int {
+        let given = free() < most ? free() : most
+        add(wordRoom, -given)
+        return given
+    }
+
+    // As much room given away, for an entry asked for so often, letting go
+    // of entries until it has so much free, as it does for one of its own.
+    mutating fn yield(_ least: Int, _ most: Int, _ wanted: Int, _ now: Duration) -> Int {
+        var chances = at(wordCount)
+        while at(wordSize) > 0 && free() < least {
+            let list = used(1) > 0 ? 1 : 0
+            let victim = atHand(list)
+            if expired(victim, now) || spared(victim, &chances) {
+                continue
+            }
+
+            if let sketch = sketch {
+                if !admits(wanted, sketch.frequency(CacheStore.word(victim, nodeHash))) {
+                    break
+                }
+            }
+
+            passed(list)
+            drop(victim, .Capacity)
+        }
+
+        return lend(most)
+    }
+
+    // What it has beyond what it is owed, and does not use, given to what
+    // the parts have in common; or what it is short of taken from there.
+    fn settle() {
+        let room = at(wordRoom)
+        let owed = owed()
+        if room > owed {
+            let kept = at(wordSize) > owed ? at(wordSize) : owed
+            if room > kept {
+                put(wordRoom, kept)
+                _ = Int.atomicAdd(common, room - kept, relaxed)
+            }
+        } else if room < owed {
+            add(wordRoom, CacheStore.take(owed - room, common))
+        }
+    }
+
+    // No more than so much of what the parts have in common.
+    static fn take(_ most: Int, _ common: Int) -> Int {
+        var there = Int.atomicLoad(common, relaxed)
+        while there > 0 {
+            let taken = there < most ? there : most
+            let (found, done) = Int.atomicCompareExchange(common, there, there - taken, relaxed)
+            if done {
+                return taken
+            }
+
+            there = found
+        }
+
+        return 0
     }
 
     // Every entry, each list's in its ring's order.
@@ -1153,7 +1265,8 @@ const stripes = 16
 // of nodes kept for entries to come, and how many; the main list's ring. On
 // the second, the chains of nodes given back, emptied and not, which are
 // written without the lock, where the main list was last looked over for
-// what has expired, and the window's ring.
+// what has expired, how much its entries may come to and what those larger
+// than its share do, and the window's ring.
 const wordTable = 0
 const wordTombstones = 1
 const wordCount = 2
@@ -1167,6 +1280,8 @@ const wordMainRing = 9
 const wordEmptied = 16
 const wordReturned = 17
 const wordSwept = 18
+const wordRoom = 19
+const wordLarge = 20
 const wordWindowRing = 24
 const wordWrites = 31
 

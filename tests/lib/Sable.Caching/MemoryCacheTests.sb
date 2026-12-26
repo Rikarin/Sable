@@ -765,3 +765,104 @@ fn aCacheOfManyThenFewKeepsItsOrder() {
 
     expect((0..<20_000).allSatisfy { all.get($0) == -$0 })
 }
+
+// ---- An entry larger than a part's share ---------------------------------
+
+// Whatever the cores, and so the parts, an entry no larger than the capacity
+// is kept (#3854); it used to be let go of at once where it was more than a
+// sixteenth.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu], [1, 6_000, 7_000, 50_000, 99_999, 100_000])
+fn anEntryNoLargerThanTheCapacityIsKept(eviction: CacheEviction, size: Int) {
+    let departures = Departures()
+    let cache = watched(departures, capacity: 100_000, eviction: eviction)
+    for round in 0..<3 {
+        cache.set("a", round, options: CacheEntryOptions(size: size))
+        assertEqual(cache.get("a"), round)
+        assertEqual(cache.size, size)
+        cache.set("a", -1, options: CacheEntryOptions(size: 100_001))
+        expect(!cache.contains("a"))
+        assertEqual(cache.size, 0)
+    }
+
+    // The room it had is the others' again.
+    for i in 0..<1000 {
+        cache.set("small\(i)", i, options: CacheEntryOptions(size: 50))
+    }
+
+    expect(cache.count >= 990, "\(cache.count)")
+    cache.set("a", 7, options: CacheEntryOptions(size: 40_000))
+    expect(cache.contains("a") && cache.size <= 100_000 && cache.count >= 950, "\(cache.count)")
+}
+
+// In a full LRU cache it has the room of entries of every part, and those
+// of its own, which come after, do not take it back at once.
+@test
+fn aLargeEntryHasRoomOfEveryPart() {
+    let cache = watched(Departures(), capacity: 100_000)
+    for i in 0..<20_000 {
+        cache.set("small\(i)", i, options: CacheEntryOptions(size: 10))
+    }
+
+    cache.set("large", 1, options: CacheEntryOptions(size: 50_000))
+    expect(cache.contains("large") && cache.size <= 100_000)
+    expect(cache.count >= 4000, "\(cache.count)")
+    for i in 0..<300 {
+        cache.set("after\(i)", i, options: CacheEntryOptions(size: 10))
+        _ = cache.get("large")
+    }
+
+    expect(cache.contains("large") && cache.size <= 100_000)
+    // The whole of it, and then small ones again, wherever they belong.
+    cache.set("whole", 2, options: CacheEntryOptions(size: 100_000))
+    assertEqual(cache.count, 1)
+    for i in 0..<20_000 {
+        cache.set("small\(i)", i, options: CacheEntryOptions(size: 10))
+        expect(cache.contains("small\(i)"))
+    }
+
+    expect(cache.count >= 9_000 && cache.size <= 100_000, "\(cache.count)")
+}
+
+// An entry of some size set, or removed: the next number.
+fn changed(_ cache: MemoryCache<Int, Int>, _ round: Int, _ from: Int) -> Int {
+    let x = (from * 1103515245 + 12345) % 2147483648
+    if round % 5 == 4 {
+        cache.remove(x % 50)
+    } else {
+        cache.set(x % 50, x, options: CacheEntryOptions(size: x / 64 % (round % 3 == 0 ? 10_000 : 300)))
+    }
+
+    return x
+}
+
+// Large entries of every size set, removed and read from many tasks at a
+// time never come to more than the capacity, and leave it whole.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
+async fn roomMovedBetweenPartsIsNeitherMadeNorLost(eviction: CacheEviction) {
+    let cache = MemoryCache<Int, Int>(capacity: 10_000, eviction: eviction)
+    await withTaskGroup(of: Int.self) { group in
+        for worker in 0..<4 {
+            group.spawn {
+                var x = worker * 7919 + 1
+                for round in 0..<2000 {
+                    x = changed(cache, round, x)
+                }
+
+                return 0
+            }
+        }
+
+        await group.waitForAll()
+    }
+
+    // One task's own writes, after each of which it can be told.
+    var x = 1
+    for round in 0..<2000 {
+        x = changed(cache, round, x)
+        require(cache.size <= 10_000, "\(cache.size) after \(round)")
+    }
+
+    cache.clear()
+    cache.set(-1, 1, options: CacheEntryOptions(size: 10_000))
+    assertEqual(cache.get(-1), 1)
+}

@@ -20,7 +20,8 @@ import Sable.Time
 /// many entries, is kept in parts, each of a share of the keys and of the
 /// capacity, and with a lock of its own, so that tasks on many cores seldom
 /// wait for each other, and which entry goes is the choice of the key's
-/// part. By default it is W-TinyLFU's, as Caffeine's is: a full cache keeps
+/// part. An entry larger than that share has room of the other parts, which
+/// takes a little longer: any no larger than the capacity fits. By default it is W-TinyLFU's, as Caffeine's is: a full cache keeps
 /// a new key out unless it is asked for more often than what it would
 /// crowd out, as .NET's keeps out what does not fit (`CacheEviction`).
 ///
@@ -63,10 +64,14 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     // lock, and in the room before it, on its cache line, the part's store,
     // as ConcurrentDictionary has its shards, so that no object is retained
     // to reach one; and its head (CacheStore's), where its readers find its
-    // table and its writers keep their words.
+    // table and its writers keep their words. After the heads, on a line of
+    // its own, is the room the parts have in common.
     let locks: RawPtr<Int>
     let heads: Int
     let mask: Int
+
+    // A part's share of the capacity, but for what is left of dividing it.
+    let share: Int
 
     // Hits and misses, counted by each thread on a cache line of its own
     // (Runtime.threadIndex), of `stripes`, so that reads write nothing
@@ -117,13 +122,13 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
         unsafe {
             locks = .allocate(count: parts)
-            heads = NativeMemory.allocate(byteCount: parts * headBytes, alignment: 128).address
-            RawPtr<Int>(address: heads).initialize(repeating: 0, count: parts * headBytes / 8)
+            heads = NativeMemory.allocate(byteCount: parts * headBytes + 128, alignment: 128).address
+            RawPtr<Int>(address: heads).initialize(repeating: 0, count: (parts * headBytes + 128) / 8)
             counts = NativeMemory.allocate(byteCount: stripes * 128, alignment: 128).address
             RawPtr<Int>(address: counts).initialize(repeating: 0, count: stripes * 16)
             for i in 0..<parts {
                 let share = capacity.map { $0 / parts + (i < $0 % parts ? 1 : 0) }
-                var store = CacheStore<Key, Value>(capacity: share, eviction: eviction, head: heads + i * headBytes)
+                var store = CacheStore<Key, Value>(share: share, of: capacity, common: heads + parts * headBytes, eviction: eviction, head: heads + i * headBytes)
                 store.records = onEvicted != none || meter != none
                 let part = CacheShard(move store)
                 Runtime.share(part)
@@ -134,6 +139,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         mask = parts - 1
+        share = capacity.map { $0 / parts } ?? 0
         timed = Atomic(entryOptions.expiresAfter != none || entryOptions.sliding != none)
         let start = clock.now()
         now = { clock.now().durationSince(start) }
@@ -263,8 +269,32 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let time = self.time()
         Runtime.share(key)
         Runtime.share(value)
-        let tokens = entry.expiresWhen
-        let (left, stamp) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+        let i = shard(key)
+        var (left, stamp) = place(i, key, value, entry, flight, time, none)
+        if stamp < 0 {
+            tell(left)
+            (left, stamp) = place(i, key, value, entry, flight, time, gather(entry.size, key.hashValue, i, time))
+        }
+
+        CacheLink.note(entry)
+        if stamp != 0 {
+            trigger(key, stamp, entry.expiresWhen)
+        }
+
+        tell(left)
+    }
+
+    // Sets it in its part, given the room gathered for it: what left, and
+    // the setting's stamp, if it has tokens; -1 where nothing is done yet,
+    // as there is room to be gathered first.
+    fn place(_ i: Int, _ key: Key, _ value: Value, _ entry: CacheEntryOptions, _ flight: SharedFlight<Value>?, _ time: Duration, _ room: Int?) -> (CacheLeft<Key, Value>, Int) {
+        return withShard(i) { (held: inout CacheStore<Key, Value>) in
+            if let room = room {
+                held.add(wordRoom, room)
+            } else if held.isShort(entry.size) {
+                return (held.taken(), -1)
+            }
+
             if let flight = flight {
                 if !held.land(key, flight) {
                     return (held.taken(), 0)
@@ -274,16 +304,54 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             }
 
             held.set(key, value, entry, time)
-            let stamp = tokens.isEmpty ? 0 : held.trigger(key)
+            let stamp = entry.expiresWhen.isEmpty ? 0 : held.trigger(key)
             return (held.taken(), stamp)
         }
+    }
 
-        CacheLink.note(entry)
-        if stamp != 0 {
-            trigger(key, stamp, tokens)
+    // Room for an entry larger than what its part may hold (`isShort`), taken
+    // from the others for the part to have: first what they do not use, from
+    // each alike, and so much more that what the part has of its own need not
+    // go for it; then what they let entries go for, as they would for one of
+    // their own. It may not be enough, and the entry is then kept out.
+    fn gather(_ size: Int, _ hash: Int, _ own: Int, _ time: Duration) -> Int {
+        let (lacking, wanted) = withShard(own) { (held: inout CacheStore<Key, Value>) in
+            held.settle()
+            return held.wants(size, hash)
         }
 
-        tell(left)
+        // Its part may have been given room meanwhile.
+        if lacking == 0 {
+            return 0
+        }
+
+        var got = CacheStore<Key, Value>.take(lacking + share, heads + (mask + 1) * headBytes)
+        for each in [(lacking + share - got + mask - 1) / mask, Int.max] {
+            for k in 1...mask where got < lacking + share {
+                let most = lacking + share - got
+                got += withShard(own ^ k) { (held: inout CacheStore<Key, Value>) in held.lend(each < most ? each : most) }
+            }
+        }
+
+        while got < lacking {
+            let each = (lacking - got + mask - 1) / mask
+            let before = got
+            for k in 1...mask where got < lacking {
+                let (given, left) = withShard(own ^ k) { (held: inout CacheStore<Key, Value>) in
+                    let given = held.yield(each, lacking - got, wanted, time)
+                    return (given, held.taken())
+                }
+
+                got += given
+                tell(left)
+            }
+
+            if got == before {
+                break
+            }
+        }
+
+        return got
     }
 
     // The tokens told to expire the setting of the key: each one's handler
@@ -449,7 +517,8 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// How many entries it holds, those expired and not yet gone among them.
     public var count: Int => statistics.count
 
-    /// The entries' sizes, together.
+    /// The entries' sizes, together: counted part by part, so that while
+    /// others write it may be a little off what they came to at any moment.
     public var size: Int => statistics.size
 
     /// What it has done so far, and holds now.
@@ -531,6 +600,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             if part.store.changed {
                 part.store.changed = false
                 Runtime.share(part.store)
+            }
+
+            if part.store.at(wordRoom) != part.store.share {
+                part.store.settle()
             }
 
             let words = part.store.words

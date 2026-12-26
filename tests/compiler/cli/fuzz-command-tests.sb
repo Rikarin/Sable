@@ -954,3 +954,59 @@ fn target(_ data: U8[:]) {
 @main
 fn main() {
 }
+//=== a-fuzz-build-is-linked-again-when-what-a-build-script-wrote-changes
+//@ steps
+//@ requires: sanitizers clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #2373: only the C file changes, and with it the library its package's build
+// script writes, whose name stays the same; the program run had the old one,
+// so that a crash that was fixed was found again.
+sable fuzz small --replay input | grep -o the C side gives \d|\d+ fails?$
+write side.c "int side_value(void) { return 2; }\n"
+sable fuzz small --replay input | grep -o the C side gives \d|\d+ fails?$
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "demo",
+    version: "0.1.0",
+    targets: [.library("Demo")],
+    build: .script("build.sb", allowExec: ["clang", "llvm-ar", "ar"]),
+}
+//--- build.sb
+module Build
+
+import Sable.IO
+import Sable.Process
+
+fn main() {
+    let outDir = Environment.variable("OUT_DIR")!
+    let windows = Environment.variable("SABLE_TARGET_OS") == "windows"
+    let object = Path.join(outDir, "side.o")
+    let compiled = try! Process.run("clang", ["-c", "side.c", "-o", object])
+    precondition(compiled.succeeded, compiled.errors)
+    let archived = try! Process.run(windows ? "llvm-ar" : "ar", ["rcs", Path.join(outDir, windows ? "side.lib" : "libside.a"), object])
+    precondition(archived.succeeded, archived.errors)
+    print("sable:link-search=\(outDir)")
+    print("sable:link-lib=side")
+    print("sable:rerun-if-changed=side.c")
+}
+//--- side.c
+int side_value(void) { return 1; }
+//--- input
+x
+//--- src/demo.sb
+module Demo
+
+import Sable.Testing
+
+@extern("c")
+fn side_value() -> I32
+
+@fuzz
+fn small(data: U8[]) {
+    if side_value() == 1 {
+        fatalError("the C side gives 1")
+    }
+}

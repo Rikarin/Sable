@@ -269,22 +269,25 @@ static int compare_names(const void *a, const void *b) {
 // '.' and '..' left out.
 SableArray *sable_io_list_directory(const SableString *path) {
     char *name = c_string(path);
-    size_t count = 0;
-    char **names = list_directory(name, &count);
+    NameList list = { 0 };
+    bool read = list_directory(name, &list);
     free(name);
     SableArray *entries = NULL;
-    if (names == NULL) {
+    if (!read) {
         io_last_failed = true;
         return entries;
     }
 
-    qsort(names, count, sizeof(char *), compare_names);
-    for (size_t i = 0; i < count; i++) {
-        *(SableString **)sable_array_append_slot(&entries, &string_array_metadata) = make_ctext(names[i]);
-        free(names[i]);
+    if (list.count > 0) {
+        qsort(list.names, list.count, sizeof(char *), compare_names);
     }
 
-    free(names);
+    for (size_t i = 0; i < list.count; i++) {
+        *(SableString **)sable_array_append_slot(&entries, &string_array_metadata) = make_ctext(list.names[i]);
+        free(list.names[i]);
+    }
+
+    free(list.names);
     io_last_failed = false;
     return entries;
 }

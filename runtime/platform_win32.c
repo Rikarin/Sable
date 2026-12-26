@@ -2330,7 +2330,7 @@ static bool make_directory(const char *name) {
     return made;
 }
 
-static char **list_directory(const char *name, size_t *count) {
+static bool list_directory(const char *name, NameList *list) {
     size_t length = strlen(name);
     char *pattern = malloc(length + 3);
     if (pattern == NULL) {
@@ -2351,26 +2351,19 @@ static char **list_directory(const char *name, size_t *count) {
     free(wide);
     // A directory has '.' at least: nothing at all is no directory.
     if (search == INVALID_HANDLE_VALUE) {
-        return NULL;
+        return false;
     }
 
-    size_t capacity = 16;
-    char **names = malloc(capacity * sizeof(char *));
     do {
         if (wcscmp(found.cFileName, L".") == 0 || wcscmp(found.cFileName, L"..") == 0) {
             continue;
         }
 
-        if (*count == capacity) {
-            capacity *= 2;
-            names = realloc(names, capacity * sizeof(char *));
-        }
-
-        names[(*count)++] = from_wide(found.cFileName);
+        name_list_add(list, from_wide(found.cFileName));
     } while (FindNextFileW(search, &found));
 
     FindClose(search);
-    return names;
+    return true;
 }
 
 static char *environment_variable(const char *name) {

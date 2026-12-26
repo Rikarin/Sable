@@ -1392,30 +1392,23 @@ static bool make_directory(const char *name) {
     return mkdir(name, 0777) == 0;
 }
 
-static char **list_directory(const char *name, size_t *count) {
+static bool list_directory(const char *name, NameList *list) {
     DIR *directory = opendir(name);
     if (directory == NULL) {
-        return NULL;
+        return false;
     }
 
-    size_t capacity = 16;
-    char **names = malloc(capacity * sizeof(char *));
     struct dirent *entry;
     while ((entry = readdir(directory)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
 
-        if (*count == capacity) {
-            capacity *= 2;
-            names = realloc(names, capacity * sizeof(char *));
-        }
-
-        names[(*count)++] = strdup(entry->d_name);
+        name_list_add(list, strdup(entry->d_name));
     }
 
     closedir(directory);
-    return names;
+    return true;
 }
 
 static char *environment_variable(const char *name) {

@@ -6,7 +6,7 @@ import Sable.Time
 /// The Decoder that reads MessagePack, as MessagePackEncoder writes it: a
 /// value of an indexed document, at a path (`$.items[3].name`) that every
 /// error names. A map's keys are strings, or integers, which are read as
-/// their digits; a timestamp reads as the string a UtcDateTime is in other
+/// their digits; a struct may be an array of its fields' values; a timestamp reads as the string a UtcDateTime is in other
 /// formats, too. What `MessagePack.decode` uses.
 ///
 /// ```sable
@@ -40,9 +40,15 @@ public final class MessagePackDecoder: Decoder {
     /// A decoder of the one value the bytes are; SerializeError.Syntax when
     /// they are not one, or nest arrays and maps deeper than that. Where
     /// unknown members are to be refused, `requireEveryMemberRead()` says
-    /// whether there was one.
-    public static fn parse(_ bytes: U8[], maximumDepth: Int = SerializeLimits.maximumDepth, rejectUnknownMembers: Bool = false) throws(SerializeError) -> MessagePackDecoder {
+    /// whether there was one. `structs` is as in `MessagePack.decode`.
+    public static fn parse(
+        _ bytes: U8[],
+        maximumDepth: Int = SerializeLimits.maximumDepth,
+        rejectUnknownMembers: Bool = false,
+        structs: MessagePackStructs = .Maps
+    ) throws(SerializeError) -> MessagePackDecoder {
         let document = try MessagePackParser.parse(bytes, maximumDepth)
+        document.structs = structs
         return MessagePackDecoder(document, 0, parent: none, key: none, index: -1, scope: .root(rejectUnknownMembers: rejectUnknownMembers))
     }
 
@@ -72,8 +78,10 @@ public final class MessagePackDecoder: Decoder {
     }
 
     /// Where reading stands: how much has been read, where unknown members
-    /// are refused.
+    /// are refused. An array tried so is not a struct, unless it was parsed
+    /// with `structs: .Arrays`.
     public fn checkpoint() -> Int {
+        document.tried = node
         return scope?.checkpoint ?? 0
     }
 
@@ -314,17 +322,22 @@ public final class MessagePackDecoder: Decoder {
         return all
     }
 
-    public fn element(_ index: Int) -> MessagePackDecoder {
-        var found = -1
-        if holds(.Array) && index >= 0 && index < document.count(node) {
-            found = node + 1
-            var i = 0
-            while i < index {
-                found = document.afters[found]
-                i += 1
-            }
+    // The array's element, or -1.
+    fn node(at index: Int) -> Int {
+        if !holds(.Array) || index < 0 || index >= document.count(node) {
+            return -1
         }
 
+        var found = node + 1
+        for _ in 0..<index {
+            found = document.afters[found]
+        }
+
+        return found
+    }
+
+    public fn element(_ index: Int) -> MessagePackDecoder {
+        let found = self.node(at: index)
         return MessagePackDecoder(document, found, parent: self, key: none, index: index, scope: found < 0 ? none : scope?.element(index))
     }
 
@@ -354,8 +367,13 @@ public final class MessagePackDecoder: Decoder {
         return all
     }
 
-    /// Throws unless the value is a map.
+    /// Throws unless the value is a map, or an array of the fields' values.
     public fn beginStruct(_ name: String) throws(SerializeError) {
+        if isArrayStruct {
+            scope?.readAsStruct()
+            return
+        }
+
         try expect(.Map, "a map (\(name))")
     }
 
@@ -372,9 +390,19 @@ public final class MessagePackDecoder: Decoder {
         return MessagePackDecoder(document, -1, parent: self, key: key, index: -1)
     }
 
+    // Whether the value is an array that a struct may be: not where keys are
+    // left out, as a flattened field's has no place of its own.
+    var isArrayStruct: Bool => holds(.Array) && !(document.tried == node && document.structs == .Maps) && !(scope?.leavesOut ?? false)
+
     /// The value of the last entry of that number, an integer, where the key
-    /// has one; the text of its digits is another key.
+    /// has one; the text of its digits is another key. In an array, the
+    /// element in the key's place.
     public fn field(_ key: FieldKey) -> MessagePackDecoder {
+        if let place = key.place, isArrayStruct {
+            let found = self.node(at: place)
+            return MessagePackDecoder(document, found, parent: self, key: key.name, index: -1, scope: found < 0 ? none : scope?.element(place))
+        }
+
         guard let number = key.number else {
             return field(key.name)
         }

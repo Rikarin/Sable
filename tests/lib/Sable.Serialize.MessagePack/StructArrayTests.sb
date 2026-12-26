@@ -1,0 +1,198 @@
+module StructArrayTests
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.MessagePack
+import Sable.Testing
+import Sable.Text
+
+// Structs as arrays of their fields' values, rmp-serde's and
+// MessagePack-CSharp's default (`MessagePackStructs.Arrays`).
+
+@derive(Serializable, Equatable, Debug)
+struct User {
+    var role: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Item {
+    @serialize(key: 0)
+    var id: Int
+
+    @serialize(skip)
+    var cached: Int = 0
+
+    @serialize(skipNone)
+    var note: String?
+
+    @serialize(defaulted)
+    var count: Int = 7
+
+    @serialize(skipNone)
+    var owner: User?
+}
+
+@derive(Serializable, Equatable, Debug)
+union Shape {
+    Circle(radius: Int)
+    Point(Int, Int)
+    Empty
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(tag: "type")
+union Event {
+    Move(x: Int, y: Int)
+    Idle
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(tag: "t", content: "c")
+union Beside {
+    Text(String)
+    Nothing
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(untagged)
+union Either {
+    Named(Pair)
+    List(Int[])
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Pair {
+    var a: Int
+    var b: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Around {
+    var first: Int
+
+    @serialize(flatten)
+    var pair: Pair
+}
+
+fn thereAndBack<T: Serializable & Equatable>(_ value: T) throws -> Bool {
+    let bytes = try MessagePack.encode(value, structs: .Arrays)
+    return try MessagePack.decode(T.self, from: bytes, rejectUnknownMembers: true, structs: .Arrays) == value
+}
+
+fn hex<T: Serializable>(_ value: T) throws -> String {
+    return Hex.encode(try MessagePack.encode(value, structs: .Arrays))
+}
+
+@test
+fn aStructIsAnArrayOfItsValues() throws {
+    expect(try hex(User { role: "a" }) == "91a161")
+    expect(try MessagePack.decode(User.self, from: [0x91, 0xA1, 0x61]) == User { role: "a" })
+    let users = [User { role: "a" }, User { role: "b" }]
+    expect(try hex(users) == "9291a16191a162")
+    expect(try thereAndBack(users))
+    expect(try thereAndBack(["x": Pair { a: 1, b: 2 }]))
+}
+
+@test
+fn aFieldLeftOutIsANullInItsPlace() throws {
+    let bare = Item { id: 1, cached: 0, note: none, count: 2, owner: none }
+    expect(try hex(bare) == "9401c002c0")
+    expect(try thereAndBack(bare))
+    let whole = Item { id: 1, cached: 0, note: "n", count: 2, owner: User { role: "r" } }
+    expect(try hex(whole) == "9401a16e0291a172")
+    expect(try thereAndBack(whole))
+    expect(try thereAndBack([bare, whole, bare]))
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(skipNone)
+struct Wide {
+    var a: Int?
+    var b: Int?
+    var c: Int?
+    var d: Int?
+    var e: Int?
+    var f: Int?
+    var g: Int?
+    var h: Int?
+    var i: Int?
+    var j: Int?
+    var k: Int?
+    var l: Int?
+    var m: Int?
+    var n: Int?
+    var o: Int?
+    var p: Int = 3
+}
+
+@test
+fn aHeaderGrowsWithTheFieldsLeftOut() throws {
+    var wide = try MessagePack.decode(Wide.self, from: Hex.decode("81a17003"))
+    wide.o = 1
+    // Two fields are counted, and sixteen are written.
+    expect(try hex(wide) == "dc0010" + "c0".repeated(14) + "0103")
+    expect(try thereAndBack([wide, wide]))
+}
+
+@test
+fn anArrayThatEndsEarlyLacksTheLastFields() throws {
+    expect(try MessagePack.decode(Item.self, from: [0x91, 0x05]) == Item { id: 5, cached: 0, note: none, count: 7, owner: none })
+    expect(expectThrows(SerializeError.self) { _ = try MessagePack.decode(Pair.self, from: [0x91, 0x05]) } == .MissingField(path: "$.b"))
+    expect(expectThrows(SerializeError.self) { _ = try MessagePack.decode(Pair.self, from: [0x92, 0x05, 0xC3]) } == .TypeMismatch(path: "$.b", expected: "an integer", found: "a Bool"))
+}
+
+@test
+fn anElementNoFieldReadsIsUnknown() throws {
+    expect(try MessagePack.decode(Pair.self, from: [0x93, 1, 2, 3]) == Pair { a: 1, b: 2 })
+    let error = expectThrows(SerializeError.self) { _ = try MessagePack.decode(Pair.self, from: [0x93, 1, 2, 3], rejectUnknownMembers: true) }
+    expect(error == .UnknownMember(path: "$", name: "2"))
+}
+
+@test
+fn unionsHaveTheirStructsAsArrays() throws {
+    expect(try hex(Shape.Circle(radius: 1)) == "81a6436972636c65" + "9101")
+    for shape in [Shape.Circle(radius: 1), .Point(1, 2), .Empty] {
+        expect(try thereAndBack(shape))
+    }
+
+    expect(try hex(Event.Move(x: 1, y: 2)) == "93a44d6f76650102")
+    expect(try thereAndBack([Event.Move(x: 1, y: 2), .Idle]))
+    expect(try hex(Beside.Text("a")) == "92a454657874a161")
+    expect(try thereAndBack([Beside.Text("a"), .Nothing]))
+}
+
+@test
+fn anUntaggedUnionsArrayIsAStructOnlyWhereSaid() throws {
+    let list = Either.List([1, 2])
+    // Written with its structs as maps, an array is no struct.
+    expect(try MessagePack.decode(Either.self, from: MessagePack.encode(list)) == list)
+    let named = Either.Named(Pair { a: 1, b: 2 })
+    expect(try MessagePack.decode(Either.self, from: MessagePack.encode(named)) == named)
+    expect(try thereAndBack(named))
+}
+
+@test
+fn aFlattenedFieldHasNoPlace() throws {
+    let around = Around { first: 1, pair: Pair { a: 2, b: 3 } }
+    let error = expectThrows(SerializeError.self) { _ = try MessagePack.encode(around, structs: .Arrays) }
+    expect(error == .InvalidValue(path: "$[1]", reason: "a struct written as an array has no members to flatten another's among"))
+    let read = expectThrows(SerializeError.self) { _ = try MessagePack.decode(Around.self, from: [0x93, 1, 2, 3]) }
+    expect(read == .TypeMismatch(path: "$", expected: "a map (Pair)", found: "an array"))
+}
+
+@test
+fn whatIsBegunIsEndedAsItWas() throws {
+    let encoder = MessagePackEncoder(structs: .Arrays)
+    try encoder.beginStruct("S", count: 1)
+    try encoder.encodeField("a")
+    expectThrows(SerializeError.self) { try encoder.endSequence() }
+    expectThrows(SerializeError.self) { try encoder.endStruct() }
+
+    let open = MessagePackEncoder(structs: .Arrays)
+    try open.beginStruct("S", count: none)
+    try open.encodeField(FieldKey(3))
+    try open.encodeInt(1)
+    try open.omitField()
+    try open.endStruct()
+    expect(try open.bytes() == [0x92, 1, 0xC0])
+}

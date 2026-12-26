@@ -7255,6 +7255,16 @@ while a field's key is part of the type, known as it is compiled. So a
 `[Int: V]` reads a struct of numbered fields, by the rule below, but a struct
 does not read the text keys a `[Int: V]` writes.
 
+MessagePack has a second form of a struct, an array of its fields' values with no
+keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:
+`MessagePack.encode(value, structs: .Arrays)`, read by `MessagePack.decode` as it
+is. The derived conformance gives the decoder each field's place, from 0 in the
+order they are declared, beside its key (`FieldKey.place`), and tells the encoder
+of a `skipNone` field it leaves out (`omitField`), which is a null there. A
+field's number is its key, not its place. A flattened field is an error in that
+form, and an untagged union reads an array as a case's struct only where
+`structs` says so.
+
 A field that is none is written as a null. One that is `skipNone` is left out
 instead, as is every optional of a struct that is `@serialize(skipNone)`
 itself, but one that is `defaulted`: read back, that would be its initial

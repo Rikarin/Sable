@@ -5,7 +5,8 @@ import Sable.Time
 
 /// The Encoder that writes MessagePack, each value in its shortest form: an
 /// integer in as few bytes as hold it, a float in four bytes when that loses
-/// nothing. A struct or a map is a map, a sequence an array, a case that
+/// nothing. A struct or a map is a map (a struct an array, by `.Arrays`), a
+/// sequence an array, a case that
 /// carries nothing its name and one that does a map of one entry. A map's
 /// key may be any value: where a key would be, encode it. What
 /// `MessagePack.encode` uses; alone, a writer of any MessagePack.
@@ -32,8 +33,12 @@ public final class MessagePackEncoder: Encoder {
     // The keys written, for what is flattened to write none again.
     var names: MemberNames = MemberNames()
 
+    let structs: MessagePackStructs
+
     /// An encoder that has written nothing.
-    public init() { }
+    public init(structs: MessagePackStructs = .Maps) {
+        self.structs = structs
+    }
 
     /// The MessagePack written: an array or a map still open is an error.
     public fn bytes() throws(SerializeError) -> U8[] {
@@ -233,7 +238,7 @@ public final class MessagePackEncoder: Encoder {
     }
 
     fn close(_ isMap: Bool) throws(SerializeError) {
-        if frames.isEmpty || frames[frames.count - 1].isMap != isMap {
+        if frames.isEmpty || frames[frames.count - 1].isMap != isMap || isInArrayStruct {
             throw invalid("ended what was not begun")
         }
 
@@ -244,6 +249,15 @@ public final class MessagePackEncoder: Encoder {
 
         if frame.count == none {
             insertBytes(&written, try header(isMap, isMap ? frame.written / 2 : frame.written), at: frame.start)
+        } else if let count = frame.count, frame.omitted > 0 {
+            // The header that was written, of the fields that were counted.
+            let before = (try header(false, count)).count
+            let all = try header(false, frame.written)
+            for i in 0..<before {
+                written[frame.start - before + i] = all[i]
+            }
+
+            insertBytes(&written, all[before...].toArray(), at: frame.start)
         }
     }
 
@@ -311,25 +325,55 @@ public final class MessagePackEncoder: Encoder {
         try closeMap()
     }
 
-    /// A map, its keys the fields' names.
+    // Whether the innermost of what is open is a struct written as an array.
+    var isInArrayStruct: Bool => !frames.isEmpty && frames[frames.count - 1].isStruct
+
+    /// A map, its keys the fields' names; by `.Arrays` an array of the
+    /// fields' values, but for one flattened into a map.
     public fn beginStruct(_ name: String, count: Int?) throws(SerializeError) {
-        try openMap(count)
+        if structs == .Arrays && !flattening {
+            try begin(false, count)
+            frames[frames.count - 1].isStruct = true
+        } else {
+            try openMap(count)
+        }
     }
 
     public fn encodeField(_ key: String) throws(SerializeError) {
-        try self.key(key)
+        if !isInArrayStruct {
+            try self.key(key)
+        }
+    }
+
+    /// Nothing, or a null in the field's place in an array.
+    public fn omitField() throws(SerializeError) {
+        if isInArrayStruct {
+            try encodeNull()
+            frames[frames.count - 1].omitted += 1
+        }
     }
 
     /// A field by its number, an integer, where its key has one.
     public fn encodeField(_ key: FieldKey) throws(SerializeError) {
-        try self.key(key.name, key.number)
+        if !isInArrayStruct {
+            try self.key(key.name, key.number)
+        }
     }
 
     public fn endStruct() throws(SerializeError) {
-        try closeMap()
+        if isInArrayStruct {
+            frames[frames.count - 1].isStruct = false
+            try close(false)
+        } else {
+            try closeMap()
+        }
     }
 
     public fn flattenNext() throws(SerializeError) {
+        if isInArrayStruct {
+            throw invalid("a struct written as an array has no members to flatten another's among")
+        }
+
         if !names.flattenNext() {
             throw invalid(MemberNames.counted)
         }

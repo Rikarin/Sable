@@ -3743,6 +3743,12 @@ no metadata or witness table folds, as each names its type or points to its
 metadata), but not in a debug build, linked with `/OPT:NOICF` so that a
 debugger and a backtrace tell them apart (#762); wasm-ld leaves out what
 nothing reaches unasked.
+The witnesses of the library's errors — of `Error` and what it refines, for
+each type of its that is one and is not generic — are its units' too
+(#4312): a program that holds a `CryptoError` as `any Error`, as a failed
+`try!` does to say it, makes the witness table, whose entries name them, and
+reads neither the error's file nor those of `Error`'s defaults.
+
 What the units' constructors register (witness tables, error erasers; the
 describers where a unit may ask for one, #928) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs

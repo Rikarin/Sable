@@ -1,0 +1,82 @@
+module Compiler.SIL
+
+// The witnesses of the standard library's errors, which the library's own
+// units have (#4312).
+//
+// A failed 'try!' says its error, and a program holds one as 'any Error': its
+// type's witness table is made there, and each witness is code that knows the
+// type, lowered from the source of the type, of 'Error' and of the defaults
+// it takes. For a type of the library, that had a program built again read
+// the library's files. The unit that has the type makes them instead, for
+// every unit linked with it, and the others name them: what they are called
+// says the type, the protocol and the place in its table alone.
+
+import Compiler.Symbols
+
+extension SilGen {
+    /// Whether the unit that declares the type has its witnesses for the
+    /// protocol: Error's, and those of what Error refines, for an error of
+    /// the standard library that is not generic. Only the type's own module
+    /// can have made it one (S3046), so that its unit sees that it is.
+    fn isWitnessedByItsUnit(_ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol) -> Bool {
+        guard unit != none, let type = concrete as? NamedTypeSymbol, type.typeParameters.isEmpty, !type.isConstructed,
+            errorProtocols.contains(where: { $0 === protocolType.originalDefinition }), let tree = compilation.fileOf(type) else {
+            return false
+        }
+
+        return CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) && Conversions.satisfies(type, core.error)
+    }
+
+    /// Whether another unit has this witness: declared then, as that unit
+    /// defines it, and not lowered here.
+    fn isWitnessElsewhere(_ name: String, _ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol, _ type: FunctionType) -> Bool {
+        if externalTypes[name] != none {
+            return true
+        }
+
+        guard isWitnessedByItsUnit(concrete, protocolType), let tree = compilation.fileOf(concrete as! NamedTypeSymbol), !ownsOrWhole(tree) else {
+            return false
+        }
+
+        externalTypes[name] = type
+        return true
+    }
+
+    /// In a library's unit, the witnesses of its errors (isWitnessedByItsUnit),
+    /// for every unit linked with it. The functions alone: a table is made,
+    /// and registered, where a value of the type is held.
+    fn errorWitnesses() {
+        guard let owner = unit, owner.compilesGenerics, !checking, let info = silModule.unit else {
+            return
+        }
+
+        fn visit(_ members: Symbol[]) {
+            for member in members {
+                guard let type = member as? NamedTypeSymbol else {
+                    continue
+                }
+
+                visit(type.members)
+                guard type.typeKind != .Protocol, let tree = compilation.fileOf(type), owner.owns(tree), isWitnessedByItsUnit(type, core.error), let value = lower(type) else {
+                    continue
+                }
+
+                for protocolType in errorProtocols {
+                    for requirement in genericRequirements(protocolType) {
+                        if let entry = genericEntryType(protocolType, requirement.member),
+                            let made = genericWitness(type, value, protocolType, requirement.key, requirement.member, entry, type.declarations[0]) {
+                            info.owned.insert(made)
+                        }
+                    }
+                }
+            }
+        }
+
+        for declared in compilation.modules {
+            visit(declared.members)
+        }
+    }
+
+    /// Error, and the protocols it refines.
+    var errorProtocols: NamedTypeSymbol[] => SilGen.protocolClosure([core.error])
+}

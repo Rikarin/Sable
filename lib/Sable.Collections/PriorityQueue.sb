@@ -1,46 +1,66 @@
 module Sable.Collections
 
 /// The element that goes first, in logarithmic time: a binary heap in an
-/// array, each element ahead of — or level with — its two children. By
-/// default the smallest goes first, in the order of `sort()`, where a NaN is
-/// after every number; an initializer takes the ordering
-/// instead, as a closure that says whether its first argument goes ahead
-/// of its second. Elements that tie come out in no particular order.
+/// array, each element ahead of — or level with — its two children. Of a
+/// type that is Comparable the smallest goes first by default, in the order
+/// of `sort()`, where a NaN is after every number. An initializer takes the
+/// ordering instead, of elements of any type: a closure that says whether its
+/// first argument goes ahead of its second, or a `Comparator`. Elements that
+/// tie come out in no particular order.
 ///
-/// That closure is asked before anything is moved: where it panics, and the
+/// That ordering is asked before anything is moved: where it panics, and the
 /// panic is caught, the queue is as it was.
-public final class PriorityQueue<Element: Comparable> {
+///
+/// ```sable
+/// struct Job { let name: String; let urgency: Int }
+/// let jobs = PriorityQueue<Job>(by: (a, b) => a.urgency > b.urgency)
+/// jobs.push(Job(name: "write", urgency: 1))
+/// jobs.push(Job(name: "ship", urgency: 2))
+/// assert(jobs.pop()!.name == "ship")
+/// ```
+public final class PriorityQueue<Element> {
     var items: Element[] = []
 
-    // Whether one goes ahead of another; none when 'sortsBefore' says so, which is
-    // then compiled in rather than called through a closure.
-    let before: ((Element, Element) -> Bool)?
-
-    /// Smallest first.
-    public init() {
-        before = none
-    }
-
-    /// The sequence's values, smallest first, made a heap at once — in
-    /// O(n), not a push at a time. What going through them throws, it
-    /// throws.
-    public init<S: Sequence>(_ values: S) throws(S.Failure) where S.Element == Element {
-        before = none
-        items = try values.toArray()
-        PriorityQueue.heapify(&items, before)
-    }
+    // What goes ahead of what.
+    let order: HeapOrder<Element>
 
     /// The sequence's values, first whatever the comparator puts first,
     /// made a heap at once.
+    ///
+    /// ```sable
+    /// let longest = PriorityQueue(["fig", "banana"], using: Comparator<String>.by { $0.count }.reversed())
+    /// assert(longest.peek() == "banana")
+    /// ```
     public init<S: Sequence>(_ values: S, using comparator: Comparator<Element>) throws(S.Failure) where S.Element == Element {
-        before = (a, b) => comparator.areInIncreasingOrder(a, b)
+        order = .Given((a, b) => comparator.areInIncreasingOrder(a, b))
         items = try values.toArray()
-        PriorityQueue.heapify(&items, before)
+        PriorityQueue.heapify(&items, order)
+    }
+
+    /// The sequence's values, first whatever 'before' puts ahead, made a
+    /// heap at once.
+    ///
+    /// ```sable
+    /// let largest = PriorityQueue([3, 9, 5], by: (a, b) => a > b)
+    /// assert(largest.pop() == 9)
+    /// ```
+    public init<S: Sequence>(_ values: S, by before: @escaping (Element, Element) -> Bool) throws(S.Failure) where S.Element == Element {
+        order = .Given(before)
+        items = try values.toArray()
+        PriorityQueue.heapify(&items, order)
     }
 
     /// First whatever 'before' puts ahead: '(a, b) => a > b' for largest first.
     public init(by before: @escaping (Element, Element) -> Bool) {
-        self.before = before
+        order = .Given(before)
+    }
+
+    // By the elements' own order: what the initializers of a Comparable
+    // element's queue call.
+    init(natural items: Element[], _ change: @escaping (inout Element[], HeapChange<Element>) -> Element?) {
+        order = .Natural(change)
+        self.items = items
+        PriorityQueue.heapify(&self.items, order)
     }
 
     /// First whatever the comparator puts first.
@@ -52,7 +72,7 @@ public final class PriorityQueue<Element: Comparable> {
     /// assert(words.pop() == "banana")
     /// ```
     public init(using comparator: Comparator<Element>) {
-        before = (a, b) => comparator.areInIncreasingOrder(a, b)
+        order = .Given((a, b) => comparator.areInIncreasingOrder(a, b))
     }
 
     public var count: Int => items.count
@@ -69,13 +89,22 @@ public final class PriorityQueue<Element: Comparable> {
 
     /// Adds the value: at the end, then up past every parent it goes ahead of.
     public fn push(_ value: Element) {
-        let end = items.count
-        guard let before = before else {
-            items.append(value)
-            PriorityQueue.siftUpAscending(&items, end)
-            return
+        match order {
+            case .Natural(let change) => {
+                let end = items.count
+                items.append(value)
+                _ = change(&items, .Up(end))
+            }
+            case .Given(let before) => {
+                pushGiven(value, before)
+            }
         }
+    }
 
+    // A call of its own, so that 'push' of Comparable elements is short.
+    @inline(never)
+    fn pushGiven(_ value: Element, _ before: (Element, Element) -> Bool) {
+        let end = items.count
         let to = above(end, value, before)
         items.append(value)
         PriorityQueue.put(&items, value, at: end, to)
@@ -101,7 +130,7 @@ public final class PriorityQueue<Element: Comparable> {
             made.reserveCapacity(held + added.count)
             made.append(contentsOf: items)
             made.append(contentsOf: added)
-            PriorityQueue.heapify(&made, before)
+            PriorityQueue.heapify(&made, order)
             items = made
             return
         }
@@ -137,7 +166,7 @@ public final class PriorityQueue<Element: Comparable> {
     public fn retain(where keep: (Element) throws -> Bool) rethrows {
         var kept = try items.filter(keep)
         if kept.count < items.count {
-            PriorityQueue.heapify(&kept, before)
+            PriorityQueue.heapify(&kept, order)
             items = kept
         }
     }
@@ -158,20 +187,29 @@ public final class PriorityQueue<Element: Comparable> {
     /// Removes the element that goes first and gives it back; none when
     /// empty. The last element takes its place and sinks to where it belongs.
     public fn pop() -> Element? {
-        if items.isEmpty {
-            return none
-        }
+        match order {
+            case .Natural(let change) => {
+                let end = items.count - 1
+                if end < 1 {
+                    return end < 0 ? none : items.removeLast()
+                }
 
+                let last = items.removeLast()
+                let first = items[0]
+                _ = change(&items, .Sink(last))
+                return first
+            }
+            case .Given(let before) => {
+                return popGiven(before)
+            }
+        }
+    }
+
+    @inline(never)
+    fn popGiven(_ before: (Element, Element) -> Bool) -> Element? {
         let end = items.count - 1
-        if end == 0 {
-            return items.removeLast()
-        }
-
-        guard let before = before else {
-            let last = items.removeLast()
-            let first = items[0]
-            PriorityQueue.sinkAscending(&items, last)
-            return first
+        if end < 1 {
+            return end < 0 ? none : items.removeLast()
         }
 
         let to = PriorityQueue.below(items, 0, items[end], among: end, before)
@@ -192,13 +230,24 @@ public final class PriorityQueue<Element: Comparable> {
     /// assert(queue.sortedElements() == [4, 5])
     /// ```
     public fn pushPop(_ value: Element) -> Element {
-        if items.isEmpty || !goesAhead(items[0], value) {
+        if items.isEmpty {
             return value
         }
 
-        let first = items[0]
-        replace(0, value, among: items.count)
-        return first
+        match order {
+            case .Natural(let change) => {
+                return change(&items, .PushPop(value)) ?? value
+            }
+            case .Given(let before) => {
+                if !before(items[0], value) {
+                    return value
+                }
+
+                let first = items[0]
+                replace(0, value, among: items.count)
+                return first
+            }
+        }
     }
 
     /// The first element popped and the value pushed, in one step: the
@@ -283,26 +332,16 @@ public final class PriorityQueue<Element: Comparable> {
     // toward the root, or toward the leaves of the first 'count' elements,
     // to where the heap's order puts it.
     fn replace(_ at: Int, _ value: Element, among count: Int) {
-        let up = at > 0 && goesAhead(value, items[(at - 1) / 2])
-        if let before = before {
-            PriorityQueue.put(&items, value, at: at, up ? above(at, value, before) : PriorityQueue.below(items, at, value, among: count, before))
-            return
+        match order {
+            case .Natural(let change) => {
+                _ = change(&items, .Replace(at, value, among: count))
+            }
+            case .Given(let before) => {
+                let up = at > 0 && before(value, items[(at - 1) / 2])
+                let to = up ? above(at, value, before) : PriorityQueue.below(items, at, value, among: count, before)
+                PriorityQueue.put(&items, value, at: at, to)
+            }
         }
-
-        items[at] = value
-        if up {
-            PriorityQueue.siftUpAscending(&items, at)
-        } else {
-            PriorityQueue.siftDownAscending(&items, at, count)
-        }
-    }
-
-    fn goesAhead(_ a: Element, _ b: Element) -> Bool {
-        if let before = before {
-            return before(a, b)
-        }
-
-        return a.sortsBefore(b)
     }
 
     // Where the value belongs on the way from 'start' to the root: past every
@@ -373,9 +412,193 @@ public final class PriorityQueue<Element: Comparable> {
         items[at] = held
     }
 
-    // The same three, comparing with 'sortsBefore'. The array is theirs alone while they
-    // run, so that it is checked once for another reference to it, not at
-    // each element moved.
+    // Floyd's: each parent sifted down, the last first.
+    static fn heapify(_ items: inout Element[], _ order: HeapOrder<Element>) {
+        match order {
+            case .Natural(let change) => {
+                _ = change(&items, .Make)
+            }
+            case .Given(let before) => {
+                var at = items.count / 2 - 1
+                while at >= 0 {
+                    let value = items[at]
+                    let to = PriorityQueue.below(items, at, value, among: items.count, before)
+                    PriorityQueue.put(&items, value, at: at, to)
+                    at -= 1
+                }
+            }
+        }
+    }
+
+    /// Removes every element; with `keepingCapacity: true` the room is kept,
+    /// for as many again.
+    public fn removeAll(keepingCapacity: Bool = false) {
+        items.removeAll(keepingCapacity: keepingCapacity)
+    }
+
+    /// The elements in the order they would come out, leaving the queue as it is.
+    public fn sortedElements() -> Element[] {
+        var result = items
+        match order {
+            case .Natural(let change) => {
+                // The first of the heap put behind it, again and again.
+                var end = result.count - 1
+                var sorted: Element[] = []
+                sorted.reserveCapacity(result.count)
+                while end >= 0 {
+                    let last = result.removeLast()
+                    if end == 0 {
+                        sorted.append(last)
+                    } else {
+                        sorted.append(result[0])
+                        _ = change(&result, .Sink(last))
+                    }
+
+                    end -= 1
+                }
+
+                return sorted
+            }
+            case .Given(let before) => {
+                result.sort(by: before)
+                return result
+            }
+        }
+    }
+}
+
+// What a queue goes by: the ordering it was given, or its elements' own.
+// The second is a function made where they are known to be Comparable, so
+// that its comparisons are compiled into it, and are not a call each.
+union HeapOrder<Element> {
+    Natural((inout Element[], HeapChange<Element>) -> Element?)
+    Given((Element, Element) -> Bool)
+}
+
+// What a queue asks that function to do to its heap.
+union HeapChange<Element> {
+    // The element at the position, the last, moved up to where it belongs.
+    Up(Int)
+
+    // The first replaced by the value, which was the last.
+    Sink(Element)
+
+    // The value in place of the element at the position, among so many.
+    Replace(Int, Element, among: Int)
+
+    // The value in place of the first, which is given back, if that goes
+    // ahead of it.
+    PushPop(Element)
+
+    // The elements, in any order, made a heap.
+    Make
+}
+
+extension PriorityQueue where Element: Comparable {
+    /// An empty queue, smallest first.
+    public convenience init() {
+        self.init(natural: [], (items, change) => PriorityQueue.changed(&items, change))
+    }
+
+    /// The sequence's values, smallest first, made a heap at once — in
+    /// O(n), not a push at a time. What going through them throws, it
+    /// throws.
+    public convenience init<S: Sequence>(_ values: S) throws(S.Failure) where S.Element == Element {
+        self.init(natural: try values.toArray(), (items, change) => PriorityQueue.changed(&items, change))
+    }
+
+    /// Adds the value: at the end, then up past every parent it goes ahead of.
+    // The queue's own 'push', but for the one call it saves: what is mostly
+    // called of a queue in its elements' order.
+    public fn push(_ value: Element) {
+        match order {
+            case .Natural(_) => {
+                let end = items.count
+                items.append(value)
+                PriorityQueue.siftUpAscending(&items, end)
+            }
+            case .Given(let before) => {
+                pushGiven(value, before)
+            }
+        }
+    }
+
+    /// Removes the element that goes first and gives it back; none when
+    /// empty. The last element takes its place and sinks to where it belongs.
+    public fn pop() -> Element? {
+        match order {
+            case .Natural(_) => {
+                let end = items.count - 1
+                if end < 1 {
+                    return end < 0 ? none : items.removeLast()
+                }
+
+                let last = items.removeLast()
+                let first = items[0]
+                PriorityQueue.sinkAscending(&items, last)
+                return first
+            }
+            case .Given(let before) => {
+                return popGiven(before)
+            }
+        }
+    }
+
+    /// The elements in the order they would come out, leaving the queue as it is.
+    // Not a change of 'changed', which would bring the code of a sort into
+    // every program with a queue.
+    public fn sortedElements() -> Element[] {
+        var result = items
+        match order {
+            case .Natural(_)        => { result.sort() }
+            case .Given(let before) => { result.sort(by: before) }
+        }
+
+        return result
+    }
+
+    // A change to a heap in the order of 'sortsBefore'.
+    static fn changed(_ items: inout Element[], _ change: HeapChange<Element>) -> Element? {
+        match change {
+            case .Up(let at) => {
+                PriorityQueue.siftUpAscending(&items, at)
+            }
+            case .Sink(let value) => {
+                PriorityQueue.sinkAscending(&items, value)
+            }
+            case .Replace(let at, let value, let count) => {
+                items[at] = value
+                if at > 0 && value.sortsBefore(items[(at - 1) / 2]) {
+                    PriorityQueue.siftUpAscending(&items, at)
+                } else {
+                    PriorityQueue.siftDownAscending(&items, at, count)
+                }
+            }
+            case .PushPop(let value) => {
+                let first = items[0]
+                if !first.sortsBefore(value) {
+                    return none
+                }
+
+                items[0] = value
+                PriorityQueue.siftDownAscending(&items, 0, items.count)
+                return first
+            }
+            case .Make => {
+                var at = items.count / 2 - 1
+                while at >= 0 {
+                    PriorityQueue.siftDownAscending(&items, at, items.count)
+                    at -= 1
+                }
+            }
+        }
+
+        return none
+    }
+
+    // An element moved to its place, comparing with 'sortsBefore'. The array
+    // is theirs alone while these run, so that it is checked once for another
+    // reference to it, not at each element moved.
     static fn siftUpAscending(_ items: inout Element[], _ start: Int) {
         let value = items[start]
         var child = start
@@ -449,43 +672,12 @@ public final class PriorityQueue<Element: Comparable> {
 
         items[gap] = value
     }
-
-    // Floyd's: each parent sifted down, the last first.
-    static fn heapify(_ items: inout Element[], _ before: ((Element, Element) -> Bool)?) {
-        var at = items.count / 2 - 1
-        while at >= 0 {
-            if let before = before {
-                let value = items[at]
-                let to = PriorityQueue.below(items, at, value, among: items.count, before)
-                PriorityQueue.put(&items, value, at: at, to)
-            } else {
-                PriorityQueue.siftDownAscending(&items, at, items.count)
-            }
-
-            at -= 1
-        }
-    }
-
-    /// Removes every element; with `keepingCapacity: true` the room is kept,
-    /// for as many again.
-    public fn removeAll(keepingCapacity: Bool = false) {
-        items.removeAll(keepingCapacity: keepingCapacity)
-    }
-
-    /// The elements in the order they would come out, leaving the queue as it is.
-    public fn sortedElements() -> Element[] {
-        var result = items
-        if let before = before {
-            result.sort(by: before)
-        } else {
-            result.sort()
-        }
-
-        return result
-    }
 }
 
-extension PriorityQueue: Sequence, FromSequence<Element> {
+// Smallest first, as 'init(_:)' makes it.
+extension PriorityQueue: FromSequence<Element> where Element: Comparable { }
+
+extension PriorityQueue: Sequence {
     /// An iterator over the elements in no particular order: not the order
     /// they come out in, which 'sortedElements()' gives.
     public fn makeIterator() -> ArrayIterator<Element> {
@@ -493,8 +685,8 @@ extension PriorityQueue: Sequence, FromSequence<Element> {
     }
 }
 
-/// An element with the priority it goes by: what a PriorityQueue of things
-/// that are not Comparable themselves holds — .NET's
+/// An element with the priority it goes by, where that is not in the element:
+/// what a PriorityQueue then holds — .NET's
 /// PriorityQueue<TElement, TPriority>. Ordered, and equal, by the priority
 /// alone.
 ///

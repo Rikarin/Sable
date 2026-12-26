@@ -326,6 +326,9 @@ struct GifImage {
     // Where its LZW code size is: its sub-blocks follow.
     var data: Int = 0
 
+    // Where those end, after the empty one.
+    var dataEnd: Int = 0
+
     // In hundredths of a second.
     var delay: Int = 0
 
@@ -336,6 +339,13 @@ struct GifImage {
     // Whether the frame shown ends with it.
     var endsFrame: Bool = true
 }
+
+/// The most pixels a GIF's images decode to together, and the most they
+/// clear, unless `ImageLimits.maximumBytes` is more: an image that no frame
+/// ends with is held nowhere, so that nothing else bounds how many there
+/// are. A true-color image made of images of 256 colors each decodes each
+/// of its pixels some times over.
+let leastGifWork: Int = 1 << 26
 
 /// What a GIF's blocks say, read without decompressing its images.
 struct GifHeader {
@@ -407,6 +417,7 @@ struct GifHeader {
 
                     image.data = at
                     at = try skipBlocks(bytes, at + 1)
+                    image.dataEnd = at
                 }
 
                 if image.transparent >= image.tableCount {
@@ -493,8 +504,15 @@ struct GifHeader {
             return
         }
 
-        var indices: U8[] = []
+        let most = limits.maximumBytes > leastGifWork ? limits.maximumBytes : leastGifWork
+        var allDecoded = 0
+        var allCleared = 0
+        var lzw = GifLzw()
         var colors: P[] = []
+        // The pixels an image of disposal 3 is drawn over, row by row.
+        var before: P[] = []
+        // The part of the screen drawn on since it was cleared.
+        var drawn = GifArea()
         for image in images {
             try limits.check(width: image.width, height: image.height, bytesPerPixel: 1)
             if image.tableCount == 0 && image.data >= 0 {
@@ -503,24 +521,28 @@ struct GifHeader {
 
             var decoded = 0
             if image.data >= 0 {
-                let read = try lzwDecode(bytes, image.data, image.width * image.height)
-                indices = read.0
-                decoded = read.1
+                decoded = try lzw.decode(bytes, image.data, image.dataEnd, image.width * image.height)
+                allDecoded += decoded
+                if allDecoded > most {
+                    throw .Corrupt("images of more than \(most) pixels together")
+                }
             }
 
-            colors.removeAll(keepingCapacity: true)
-            for k in 0..<image.tableCount {
-                let at = image.table + 3 * k
-                colors.append(P(rgba8: Rgba8(r: bytes[at], g: bytes[at + 1], b: bytes[at + 2])))
+            if decoded > 0 {
+                colors.removeAll(keepingCapacity: true)
+                for k in 0..<image.tableCount {
+                    let at = image.table + 3 * k
+                    colors.append(P(rgba8: Rgba8(r: bytes[at], g: bytes[at + 1], b: bytes[at + 2])))
+                }
+
+                // Of 256, whatever the table's count, so that a row's bytes
+                // index it checked once, before the row.
+                while colors.count < 256 {
+                    colors.append(clear)
+                }
             }
 
-            // Of 256, whatever the table's count, so that a row's bytes index
-            // it checked once, before the row.
-            while colors.count < 256 {
-                colors.append(clear)
-            }
-
-            let before = image.disposal == 3 ? screen : []
+            before.removeAll(keepingCapacity: true)
             // Where the codes' roots are all in the table, no index can be
             // out of it.
             let plain = image.transparent < 0 && image.data >= 0 && (1 << Int(bytes[image.data])) <= image.tableCount
@@ -529,14 +551,22 @@ struct GifHeader {
             var bottom = image.top + image.height > height ? height : image.top + image.height
             right = right < image.left ? image.left : right
             bottom = bottom < image.top ? image.top : bottom
-            for row in 0..<image.height {
+            // The rows its data reaches.
+            let rows = decoded == 0 ? 0 : (decoded - 1) / image.width + 1
+            for row in 0..<rows {
                 let y = image.top + (image.interlaced ? interlacedRow(row, image.height) : row)
                 let start = row * image.width
-                if y >= bottom || start >= decoded {
+                if y >= bottom || right == image.left {
                     continue
                 }
 
                 let end = start + image.width > decoded ? decoded : start + image.width
+                let across = right - image.left < end - start ? right - image.left : end - start
+                drawn.add(image.left, y, image.left + across, y + 1)
+                if image.disposal == 3 {
+                    before.append(contentsOf: screen[(y * width + image.left)..<(y * width + image.left + across)])
+                }
+
                 var x = image.left
                 var i = start
                 let line = y * width
@@ -546,14 +576,14 @@ struct GifHeader {
                     let n = right - x < end - i ? right - x : end - i
                     let to = line + x
                     for k in 0..<n {
-                        screen[to + k] = colors[Int(indices[i + k])]
+                        screen[to + k] = colors[Int(lzw.output[i + k])]
                     }
 
                     continue
                 }
 
                 while x < right && i < end {
-                    let index = Int(indices[i])
+                    let index = Int(lzw.output[i])
                     if index >= image.tableCount {
                         throw .Corrupt("color \(index) of a table of \(image.tableCount)")
                     }
@@ -575,15 +605,71 @@ struct GifHeader {
             }
 
             if image.disposal == 2 {
-                for y in image.top..<bottom {
-                    for x in image.left..<right {
+                // What nothing was drawn on is clear already.
+                let area = drawn.within(image.left, image.top, right, bottom)
+                allCleared += area.count
+                if allCleared > most {
+                    throw .Corrupt("images that clear more than \(most) pixels together")
+                }
+
+                for y in area.top..<area.bottom {
+                    for x in area.left..<area.right {
                         screen[y * width + x] = clear
                     }
                 }
+
+                if area == drawn {
+                    drawn = GifArea()
+                }
             } else if image.disposal == 3 {
-                screen = before
+                // Each row put back as it was, in the order they were kept.
+                var from = 0
+                for row in 0..<rows {
+                    let y = image.top + (image.interlaced ? interlacedRow(row, image.height) : row)
+                    if y >= bottom || right == image.left {
+                        continue
+                    }
+
+                    let left = decoded - row * image.width
+                    let across = right - image.left < left ? right - image.left : left
+                    for x in 0..<across {
+                        screen[y * width + image.left + x] = before[from + x]
+                    }
+
+                    from += across
+                }
             }
         }
+    }
+}
+
+/// A part of the screen, empty where it has no pixels.
+@derive(Equatable)
+struct GifArea {
+    var left: Int = 0
+    var top: Int = 0
+    var right: Int = 0
+    var bottom: Int = 0
+
+    var count: Int => (right - left) * (bottom - top)
+
+    /// Grown to hold the area given, of some pixels.
+    mutating fn add(_ l: Int, _ t: Int, _ r: Int, _ b: Int) {
+        if count == 0 {
+            self = GifArea(left: l, top: t, right: r, bottom: b)
+            return
+        }
+
+        left = left.min(l)
+        top = top.min(t)
+        right = right.max(r)
+        bottom = bottom.max(b)
+    }
+
+    /// The part of it in the area given.
+    fn within(_ l: Int, _ t: Int, _ r: Int, _ b: Int) -> GifArea {
+        let area = GifArea(left: left.max(l), top: top.max(t), right: right.min(r), bottom: bottom.min(b))
+        return area.right <= area.left || area.bottom <= area.top ? GifArea() : area
     }
 }
 
@@ -626,20 +712,39 @@ fn skipBlocks(_ bytes: U8[:], _ start: Int) throws(ImageError) -> Int {
     }
 }
 
-/// The indices of the LZW data at `start` (its code size, then sub-blocks),
-/// at most `count` of them, and how many it holds, fewer where the data ends
-/// first. Codes past them are not read.
-fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int) throws(ImageError) -> (U8[], Int) {
-    let minimumBits = Int(bytes[start])
-    if minimumBits < 1 || minimumBits > 11 {
-        throw .Corrupt("an LZW code size of \(minimumBits)")
-    }
+/// The LZW decoder's buffers, used again for each image of a file.
+struct GifLzw {
+    /// The indices decoded last.
+    var output: U8[] = []
+    var starts: U32[] = []
+    var lengths: U16[] = []
 
-    var output = U8[](repeating: 0, count: count)
-    var starts = U32[](repeating: 0, count: 4096)
-    var lengths = U16[](repeating: 0, count: 4096)
-    let made = try lzwRun(bytes, start + 1, minimumBits, &output, &starts, &lengths)
-    return (output, made)
+    /// The indices of the LZW data from `start` (its code size, then
+    /// sub-blocks) to before `end` put in `output`, at most `count` of them:
+    /// how many it holds, fewer where the data ends first. Codes past them
+    /// are not read.
+    mutating fn decode(_ bytes: U8[:], _ start: Int, _ end: Int, _ count: Int) throws(ImageError) -> Int {
+        let minimumBits = Int(bytes[start])
+        if minimumBits < 1 || minimumBits > 11 {
+            throw .Corrupt("an LZW code size of \(minimumBits)")
+        }
+
+        // The data's room, not the size the image says: a code's string is
+        // at most one longer than the one's before it, and than the table.
+        let codes = (end - start) * 8 / (minimumBits + 1)
+        let longest = codes < 4096 ? (codes + 1) / 2 : 4096
+        let room = count < (codes + 1) * longest ? count : (codes + 1) * longest
+        if output.count < room {
+            output = U8[](repeating: 0, count: room)
+        }
+
+        if starts.isEmpty {
+            starts = U32[](repeating: 0, count: 4096)
+            lengths = U16[](repeating: 0, count: 4096)
+        }
+
+        return try lzwRun(bytes, start + 1, minimumBits, &output[0..<room], &starts, &lengths)
+    }
 }
 
 /// The indices of the LZW codes in the sub-blocks from `from` written to

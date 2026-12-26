@@ -575,11 +575,14 @@ fn messageTypesAreTold() {
 /// An HTTP/2 server of prior knowledge that writes `first` after the
 /// client's preface, `then` once the client's request (a HEADERS frame) has
 /// come, so the client knows the stream answered, and reads what the client
-/// sends until it closes.
-fn http2AtOnce(_ listener: TcpListener, _ first: U8[], _ then: U8[]) async {
+/// sends until it closes: the request's block of fields.
+@discardable
+fn http2AtOnce(_ listener: TcpListener, _ first: U8[], _ then: U8[]) async -> U8[] {
     guard let tcp = try? await listener.accept() else {
-        return
+        return []
     }
+
+    var asked: U8[] = []
 
     let frames = Http2FrameReader(tcp)
     do {
@@ -589,6 +592,7 @@ fn http2AtOnce(_ listener: TcpListener, _ first: U8[], _ then: U8[]) async {
             while let frame = try await frames.next() {
                 if !answered && frame.type == .headers {
                     answered = true
+                    asked = frame.payload
                     try await tcp.write(then)
                 }
             }
@@ -596,6 +600,7 @@ fn http2AtOnce(_ listener: TcpListener, _ first: U8[], _ then: U8[]) async {
     } catch { }
 
     tcp.close()
+    return asked
 }
 
 fn http2Frames(_ list: Http2Frame[:]) -> U8[] {
@@ -611,6 +616,37 @@ fn overHttp2() -> WebSocketOptions {
     var options = plain()
     options.version = .Http2
     return options
+}
+
+// A secret put in the connection's table could be guessed by whoever can
+// send requests on it (RFC 7541 §7.1, #4631).
+@test
+fn aSecretHeaderOfAWebSocketIsSentNeverIndexedOverHttp2() async throws {
+    let listener = listen()
+    var settings = Http2Settings()
+    settings.enableConnectProtocol = true
+    let first = http2Frames([settings.frame()])
+    let then = http2Frames([
+        Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])),
+        Http2Frame(.data, streamId: 1, payload: [0x88, 0x02, 0x03, 0xE8]),
+    ])
+    let server = Task.spawn { await http2AtOnce(listener, first, then) }
+    var options = overHttp2()
+    options.headers.add("X-Api-Key", "s3cret")
+    options.headers.add("X-Room", "lobby")
+    options.secretHeaders = ["x-api-key"]
+    let socket = try await WebSocket.connect(url(listener), options: options)
+    expect(try await socket.receive() == none)
+    try await socket.close()
+    listener.close()
+    let asked = await server.value
+    // The same literal but for its first byte: 0x10 is never indexed.
+    var secret = block(["x-api-key", "s3cret"])
+    require(secret[0] == 0x40)
+    expect(asked.firstRange(of: secret) == none)
+    secret[0] = 0x10
+    expect(asked.firstRange(of: secret) != none)
+    expect(asked.firstRange(of: block(["x-room", "lobby"])) != none)
 }
 
 @test(arguments: ["tunnel", "no extended connect", "refused", "no settings"])

@@ -5069,9 +5069,11 @@ the declarations but cannot read, write or run anything.
   that start on that line; on a line of its own, the statement or
   declaration after it; `// sable:allow-file <lint>` among a file's first
   comments, before `module`, the whole file. `sable:warn` and `sable:deny`
-  (an error) are written the same, to raise a lint's level. The innermost
+  (an error) are written the same, to raise a lint's level. What follows a
+  `:` after the names is the reason, `// sable:allow unused_private: it keeps
+  the timer alive`, for whoever reads it. The innermost
   wins: a line's over a statement's, a statement's over the one around it,
-  any over the file's. A name no lint has is S3399. The editor's quick fix
+  any over the file's. A name no lint has is S3399, once for a comment. The editor's quick fix
   writes the comment for the line, the declaration or the file.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.

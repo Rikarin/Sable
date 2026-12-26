@@ -47,6 +47,13 @@ enum CompletionPlace {
     /// After '@'.
     Attribute
 
+    /// After a value, a pattern or a block, on its line: only what may go
+    /// on from it.
+    After
+
+    /// Where a 'match' or a 'switch' has its next 'case'.
+    Arm
+
     /// Nowhere known: everything is offered.
     Anywhere
 }
@@ -290,9 +297,10 @@ extension LanguageServer {
     ]
 
     /// The keywords that begin a statement; 'break' and 'continue' are
-    /// added in a loop, 'yield' in an accessor.
+    /// added in a loop, 'yield' in an accessor, 'case' and 'default' in an
+    /// arm of a 'match'.
     static var statementKeywords: String[] => [
-        "let", "var", "if", "guard", "for", "while", "repeat", "return", "defer", "match", "do", "throw", "try", "await", "unsafe", "region", "fn",
+        "let", "var", "if", "guard", "for", "while", "repeat", "return", "defer", "match", "do", "throw", "try", "await", "unsafe", "region", "fn", "using",
     ]
 
     /// The keywords that are, or begin, a value.
@@ -342,13 +350,23 @@ extension LanguageServer {
             return .Type
         }
 
+        // Its statements begin after an arm's ':'.
+        let opensArm = kind == .ColonToken && (parent.map({ MatchCaseBlockSyntax.cast($0) != none || SwitchCaseSyntax.cast($0) != none }) ?? false)
+
         // After '{', '}' or ';', or after a line that ends a statement or a
         // declaration: what the caret starts is decided by what holds it.
-        let ended = kind == .OpenBraceToken || kind == .CloseBraceToken || kind == .SemicolonToken
-        if !ended && !(LanguageServer.endsOperand(before) && LanguageServer.newLineBetween(bytes, before.span.end, start)) {
+        let ended = kind == .OpenBraceToken || kind == .CloseBraceToken || kind == .SemicolonToken || opensArm
+        let sameLine = !LanguageServer.newLineBetween(bytes, before.span.end, start)
+        if sameLine && !LanguageServer.wordsAfter(before).isEmpty {
+            return .After
+        }
+
+        if !ended && (sameLine || !LanguageServer.endsOperand(before)) {
             return .Expression
         }
 
+        // An arm 'case p: ...' the caret is after, whose statements go on.
+        var arm = false
         var at = parent
         while let node = at {
             let span = node.span
@@ -364,13 +382,23 @@ extension LanguageServer {
                 }
 
                 if BlockSyntax.cast(node) != none || MatchCaseBlockSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none
-                    || ClosureExpressionSyntax.cast(node) != none {
+                    || ClosureExpressionSyntax.cast(node) != none || SwitchCaseSyntax.cast(node) != none {
                     return .Statement
+                }
+
+                if MatchExpressionSyntax.cast(node) != none || SwitchStatementSyntax.cast(node) != none {
+                    return arm ? .Statement : .Arm
+                }
+
+                // Between a block and the 'else' or the 'while' after it.
+                if kind == .CloseBraceToken && (IfStatementSyntax.cast(node) != none || RepeatStatementSyntax.cast(node) != none) {
+                    return .After
                 }
 
                 return .Anywhere
             }
 
+            arm = arm || MatchCaseBlockSyntax.cast(node) != none || SwitchCaseSyntax.cast(node) != none
             at = LanguageServer.syntaxParent(node)
         }
 
@@ -408,13 +436,13 @@ extension LanguageServer {
     }
 
     /// Whether names are offered at a place: not where a member or a
-    /// declaration starts, nor after '@'; at the top level only of the
-    /// entry file, where statements are.
+    /// declaration starts, nor after '@' or a value; at the top level only
+    /// of the entry file, where statements are.
     static fn offersNames(_ place: CompletionPlace, statements: Bool) -> Bool {
         match place {
-            case .Member, .Attribute => return false
-            case .TopLevel           => return statements
-            case _                   => return true
+            case .Member, .Attribute, .After, .Arm => return false
+            case .TopLevel                         => return statements
+            case _                                 => return true
         }
     }
 
@@ -659,6 +687,8 @@ extension LanguageServer {
             case .Expression => trailing = LanguageServer.expressionKeywords
             case .Type       => trailing = LanguageServer.typeKeywords
             case .Attribute  => leading = offered
+            case .After      => leading = LanguageServer.tokenBefore(root, start).map({ LanguageServer.wordsAfter($0) }) ?? []
+            case .Arm        => leading = LanguageServer.lacksDefault(LanguageServer.armsAround(root, start)) ? ["case", "default"] : ["case"]
             case .Anywhere   => trailing = LanguageServer.keywords
         }
 
@@ -683,12 +713,41 @@ extension LanguageServer {
                 leading.append("yield")
             }
 
-            for keyword in LanguageServer.expressionKeywords where !leading.contains(keyword) {
+            if let arm = LanguageServer.armAround(root, start) {
+                leading.append(contentsOf: arm.last ? ["case", "default"] : ["case"])
+                if arm.falls {
+                    leading.append(contentsOf: around.loop ? ["fallthrough"] : ["break", "fallthrough"])
+                }
+            }
+
+            // 'else' on the line after an 'if''s '}'.
+            if let before = LanguageServer.tokenBefore(root, start), before.kind == SableKind.CloseBraceToken.raw {
+                trailing.append(contentsOf: LanguageServer.wordsAfterBlock(before) ?? [])
+            }
+
+            for keyword in LanguageServer.expressionKeywords where !leading.contains(keyword) && !trailing.contains(keyword) {
                 trailing.append(keyword)
             }
         }
 
         return (leading: leading, trailing: trailing)
+    }
+
+    /// The keywords that may follow a declaration's modifiers or attributes
+    /// at a place: those that begin one there, but the modifiers written.
+    static fn declarationKeywords(_ place: CompletionPlace, after modifiers: String[]) -> String[] {
+        if place == .Statement {
+            return modifiers.contains("using") ? ["let", "var"] : ["let", "var", "fn"]
+        }
+
+        let access = ["public", "private", "internal"]
+        var dropped = ["module", "deinit"]
+        dropped.append(contentsOf: modifiers)
+        if modifiers.contains(where: { access.contains($0) }) {
+            dropped.append(contentsOf: access)
+        }
+
+        return (place == .Member ? LanguageServer.memberKeywords : LanguageServer.topLevelKeywords).filter { !dropped.contains($0) }
     }
 
     /// Whether an offset is in a loop's body and whether in an accessor's,
@@ -876,10 +935,22 @@ extension LanguageServer {
             // offered, the keywords that start a declaration or a statement
             // first where one starts; of the attributes, those the
             // declaration after the caret takes (#1240).
-            let place = LanguageServer.completionPlace(root, bytes, start)
+            // A declaration's modifiers and attributes written already, the
+            // rest of it goes there, and no name.
+            var place = LanguageServer.completionPlace(root, bytes, start)
+            let head = LanguageServer.declarationHead(root, start)
+            var begun = false
+            if head.start < start && place != .Attribute {
+                let around = LanguageServer.completionPlace(root, bytes, head.start)
+                if around == .Member || around == .TopLevel || around == .Statement {
+                    begun = true
+                    place = around
+                }
+            }
+
             let statements = LanguageServer.runsStatements(context.analysis, document)
             var attributes: String[] = []
-            if place == .Attribute || place == .Member || place == .TopLevel {
+            if place == .Attribute || (head.modifiers.isEmpty && (place == .Member || place == .TopLevel)) {
                 var sets = LibraryGenerators.visibleTo([document.file])
                 if let project = snapshot.layout.project(snapshot.keyOf(document)) {
                     sets.append(contentsOf: project.generatorSets)
@@ -896,7 +967,11 @@ extension LanguageServer {
             leading = offered.leading
             trailing = offered.trailing
             keywords = false
-            if LanguageServer.offersNames(place, statements: statements) {
+            if begun {
+                leading = LanguageServer.declarationKeywords(place, after: head.modifiers)
+                leading.append(contentsOf: attributes.filter({ !head.attributes.contains($0) }).map({ "@" + $0 }))
+                trailing = []
+            } else if LanguageServer.offersNames(place, statements: statements) {
                 labels.append(contentsOf: LanguageServer.argumentLabels(context.model, root, start, offset))
                 let typesOnly = place == .Type
                 var rank = 0

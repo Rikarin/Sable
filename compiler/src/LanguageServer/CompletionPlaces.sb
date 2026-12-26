@@ -1,0 +1,242 @@
+module Main
+
+// What completion reads off the tree around the caret: the modifiers and
+// attributes of the declaration being written, what may go on from a value
+// or a block, and a 'match''s next arm.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension LanguageServer {
+    // -----------------------------------------------------------------------
+    // Before the caret
+    // -----------------------------------------------------------------------
+
+    /// Where the declaration whose name or keyword starts at 'start' does,
+    /// back over the modifiers and the attributes written already, with
+    /// those: 'public static |' is a place where 'public' is.
+    static fn declarationHead(_ root: SyntaxNode, _ start: Int) -> (start: Int, modifiers: String[], attributes: String[]) {
+        var head: (start: Int, modifiers: String[], attributes: String[]) = (start: start, modifiers: [], attributes: [])
+        var before = LanguageServer.tokenBefore(root, start)
+        while let token = before {
+            if LanguageServer.declarationModifiers.contains(token.text), token.kind != SableKind.UnsafeKeyword.raw, token.kind != SableKind.AsyncKeyword.raw,
+                token.parent.map({ ArgumentSyntax.cast($0) == none && IdentifierNameSyntax.cast($0) == none && MemberAccessExpressionSyntax.cast($0) == none }) ?? true {
+                head.modifiers.append(token.text)
+                head.start = token.span.start
+            } else if let attribute = LanguageServer.attributeEndedBy(token) {
+                head.start = attribute.node.span.start
+                head.attributes.append(LanguageServer.written(attribute.name.node))
+            } else {
+                break
+            }
+
+            before = LanguageServer.tokenBefore(root, head.start)
+        }
+
+        return head
+    }
+
+    /// The attribute a token is the last of, written whole.
+    static fn attributeEndedBy(_ token: SyntaxToken) -> AttributeSyntax? {
+        var at = LanguageServer.tokenParent(token)
+        while let node = at, LanguageServer.endsWith(node, token) {
+            if let attribute = AttributeSyntax.cast(node) {
+                // '@available(macOS|' is still in it.
+                return attribute.argumentList.map({ $0.closeToken.isMissing }) ?? false ? none : attribute
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+
+    /// Whether a token is the last one written of a node.
+    static fn endsWith(_ node: SyntaxNode, _ token: SyntaxToken) -> Bool {
+        var last = node.lastToken
+        while let each = last, each.isMissing || each.span.length == 0 {
+            if each.span.start < token.span.start {
+                return false
+            }
+
+            last = each.previous
+        }
+
+        return last.map({ $0.span.start == token.span.start }) ?? false
+    }
+
+    /// Whether a node holds an offset, or would if its end were written.
+    static fn holds(_ node: SyntaxNode, _ start: Int) -> Bool {
+        return node.span.start < start && (start < node.span.end || (node.lastToken?.isMissing ?? false))
+    }
+
+    /// The keywords that may follow a value, a pattern or a block on its
+    /// line, where 'token' is the last of one: 'as' and 'is' after a value,
+    /// 'else' after a 'guard''s conditions and an 'if''s block, 'in' after
+    /// a 'for''s pattern, 'where' after what it goes over and after an
+    /// arm's pattern, 'catch' after a 'do''s block. Empty where the token
+    /// ends none.
+    static fn wordsAfter(_ token: SyntaxToken) -> String[] {
+        if token.kind == SableKind.CloseBraceToken.raw, let words = LanguageServer.wordsAfterBlock(token) {
+            return words
+        }
+
+        // 'move' and the like are read as names while nothing is after them.
+        if ["move", "await", "try", "throw", "yield", "unsafe", "some", "any", "inout", "consuming"].contains(token.text) || !LanguageServer.endsOperand(token) {
+            return []
+        }
+
+        if LanguageServer.isClosureName(token) {
+            return ["in"]
+        }
+
+        var words: String[] = []
+        var at = LanguageServer.tokenParent(token)
+        var child: SyntaxNode? = none
+        while let node = at {
+            let ended = LanguageServer.endsWith(node, token)
+            if ExpressionSyntax.cast(node) != none {
+                if !ended {
+                    break
+                }
+
+                words = ["as", "is"]
+            } else if PatternSyntax.cast(node) != none {
+                if !ended {
+                    break
+                }
+
+                words = []
+                if let binding = BindingPatternSyntax.cast(node), binding.letOrVarKeyword != none {
+                    words = ["as"]
+                }
+            } else if let guarded = GuardStatementSyntax.cast(node) {
+                if !words.isEmpty && !LanguageServer.isWritten(guarded.elseKeyword) {
+                    words.append("else")
+                }
+
+                break
+            } else if let loop = ForStatementSyntax.cast(node) {
+                if child == loop.pattern.node {
+                    return LanguageServer.isWritten(loop.inKeyword) ? [] : ["in"]
+                }
+
+                if child == loop.sequence.node && loop.whereClause == none {
+                    words.append("where")
+                }
+
+                break
+            } else if MatchArmSyntax.cast(node) != none || MatchCaseBlockSyntax.cast(node) != none || CatchClauseSyntax.cast(node) != none {
+                if let written = child, PatternSyntax.cast(written) != none {
+                    words.append("where")
+                }
+
+                break
+            } else if BlockSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                break
+            }
+
+            child = node
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return words
+    }
+
+    /// What may follow the block a '}' closes: 'else', 'catch', a
+    /// 'repeat''s 'while'; none where the '}' closes something else, or a
+    /// block nothing follows.
+    static fn wordsAfterBlock(_ brace: SyntaxToken) -> String[]? {
+        guard let block = LanguageServer.tokenParent(brace), BlockSyntax.cast(block) != none, let holder = LanguageServer.syntaxParent(block) else {
+            return none
+        }
+
+        if let condition = IfStatementSyntax.cast(holder), condition.elseClause == none {
+            return ["else"]
+        }
+
+        if DoStatementSyntax.cast(holder) != none || CatchClauseSyntax.cast(holder) != none {
+            return ["catch"]
+        }
+
+        if let loop = RepeatStatementSyntax.cast(holder), !LanguageServer.isWritten(loop.whileKeyword) {
+            return ["while"]
+        }
+
+        return none
+    }
+
+    /// Whether a token is the last of the names a closure starts with,
+    /// '{ a, b |', which 'in' ends.
+    static fn isClosureName(_ token: SyntaxToken) -> Bool {
+        var at: SyntaxToken? = token
+        var name = true
+        while let each = at {
+            let kind = each.kind as SableKind
+            if kind == .OpenBraceToken {
+                return !name && (LanguageServer.tokenParent(each).map({ BraceClosureExpressionSyntax.cast($0) != none || ClosureExpressionSyntax.cast($0) != none }) ?? false)
+            }
+
+            if (name && kind != .IdentifierToken) || (!name && kind != .CommaToken) {
+                return false
+            }
+
+            name = !name
+            at = each.previous
+        }
+
+        return false
+    }
+
+    /// The arm of a 'match' or a 'switch' whose statements an offset is
+    /// among: whether a 'default' may follow it, and whether it is a
+    /// 'switch''s, which 'fallthrough' leaves.
+    static fn armAround(_ root: SyntaxNode, _ start: Int) -> (last: Bool, falls: Bool)? {
+        var at = LanguageServer.tokenBefore(root, start).flatMap({ LanguageServer.tokenParent($0) })
+        while let node = at {
+            if MatchCaseBlockSyntax.cast(node) != none || SwitchCaseSyntax.cast(node) != none {
+                return (last: LanguageServer.lacksDefault(LanguageServer.syntaxParent(node)), falls: SwitchCaseSyntax.cast(node) != none)
+            }
+
+            if LanguageServer.holds(node, start)
+                && (BlockSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || ClosureExpressionSyntax.cast(node) != none) {
+                return none
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+
+    /// Whether a 'match' or a 'switch' has no 'default' yet.
+    static fn lacksDefault(_ node: SyntaxNode?) -> Bool {
+        guard let whole = node else {
+            return true
+        }
+
+        for arm in LanguageServer.childNodes(whole) {
+            if arm.firstToken.map({ $0.kind == SableKind.DefaultKeyword.raw }) ?? false {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The 'match' or the 'switch' among whose arms an offset is.
+    static fn armsAround(_ root: SyntaxNode, _ start: Int) -> SyntaxNode? {
+        var at = LanguageServer.tokenBefore(root, start).flatMap({ LanguageServer.tokenParent($0) })
+        while let node = at {
+            if MatchExpressionSyntax.cast(node) != none || SwitchStatementSyntax.cast(node) != none, LanguageServer.holds(node, start) {
+                return node
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+}

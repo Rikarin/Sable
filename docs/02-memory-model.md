@@ -391,7 +391,8 @@ pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
 `@noncopy` struct's fields, an array's elements and what an `indirect` case
 holds stay in it, and a pattern that would take one out says so (S3058).
 A union or an optional that the function is only lent, a parameter, `self`, an
-`inout` one, or a stored field or a tuple's element of a place, is asked by
+`inout` one, what a reference refers to, or a stored field or a tuple's element
+of a place, is asked by
 `match`, `if case`, `if let` and `while let` where it is: a name binds what it
 holds to read it, and nothing is taken. The place may be given another value
 meanwhile, `s = .Closed` in the arm, once no name that is lent part of the old

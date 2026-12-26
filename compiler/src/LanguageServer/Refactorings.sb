@@ -78,7 +78,7 @@ extension LanguageServer {
             return none
         }
 
-        guard !bound.local.type.isError, let shown = LanguageServer.writtenType(bound.local.type) else {
+        guard !bound.local.type.isError, let shown = LanguageServer.writtenType(bound.local.type, at: TypePlace(place.model, statement.node.span.start)) else {
             return none
         }
 
@@ -88,9 +88,12 @@ extension LanguageServer {
         return plan
     }
 
-    /// A type as it can be written in a declaration, or none for one that
-    /// cannot: an opaque type, or one with an error in it.
-    static fn writtenType(_ type: TypeSymbol) -> String? {
+    /// A type as it can be written in a declaration at a place, or none for
+    /// one that cannot: an opaque type, or one with an error in it. By its
+    /// own name where that is the type's there; with the types it is
+    /// declared in where it is not, and its module where the outermost of
+    /// them is hidden by another (#3152).
+    static fn writtenType(_ type: TypeSymbol, at place: TypePlace) -> String? {
         if type.isError {
             return none
         }
@@ -100,7 +103,12 @@ extension LanguageServer {
             return none
         }
 
-        return shown
+        return match place.reach(type) {
+            case .Name    => shown
+            case .Path    => type.spelled(.Path)
+            case .Module  => type.spelled(.ModulePath)
+            case .Nowhere => none
+        }
     }
 
     /// The local declaration a position is on, before its '=': where the
@@ -292,7 +300,7 @@ extension LanguageServer {
         var annotation = ""
         let unconverted = (LanguageServer.unconverted(bound) as? BoundExpression)?.type ?? bound.type
         if SymbolDisplay.type(unconverted) != shown || LanguageServer.takesItsTypeFromContext(chosen) || LanguageServer.naturalType(model, chosen) != shown {
-            guard let written = LanguageServer.writtenType(bound.type) else {
+            guard let written = LanguageServer.writtenType(bound.type, at: TypePlace(model, chosen.span.start)) else {
                 throw place.no("its type cannot be written")
             }
 
@@ -640,7 +648,7 @@ extension LanguageServer {
         }
 
         let plan = written(none)
-        if value.descendantTokens().contains(where: { LanguageServer.isTypedLiteral($0.kind as SableKind) }), let shown = LanguageServer.writtenType(local.type) {
+        if value.descendantTokens().contains(where: { LanguageServer.isTypedLiteral($0.kind as SableKind) }), let shown = LanguageServer.writtenType(local.type, at: TypePlace(model, use.span.start)) {
             plan.otherwise = written(shown)
         }
 
@@ -913,10 +921,11 @@ extension LanguageServer {
             return EditPlan.declaring(tag, symbol.name)
         }
 
+        let typePlace = TypePlace.beside(member, place.source.model)
         var declared: String[] = []
         var arguments: String[] = []
         for parameter in parameters {
-            guard let type = LanguageServer.typeOf(parameter.symbol) else {
+            guard let type = LanguageServer.typeOf(parameter.symbol, at: typePlace) else {
                 throw place.no("the type of '\(parameter.symbol.name)' cannot be written")
             }
 
@@ -930,7 +939,7 @@ extension LanguageServer {
         var mutable = false
         for symbol in usedAfter {
             // A reference to what the function has would outlive it.
-            guard let local = symbol as? LocalSymbol, !(local.type is ReferenceTypeSymbol), let type = LanguageServer.typeOf(symbol) else {
+            guard let local = symbol as? LocalSymbol, !(local.type is ReferenceTypeSymbol), let type = LanguageServer.typeOf(symbol, at: typePlace) else {
                 throw place.no("'\(symbol.name)', used after them, cannot be given back")
             }
 
@@ -1094,13 +1103,13 @@ extension LanguageServer {
     }
 
     /// The type of a local or parameter, as it can be written.
-    static fn typeOf(_ symbol: Symbol) -> String? {
+    static fn typeOf(_ symbol: Symbol, at place: TypePlace) -> String? {
         if let local = symbol as? LocalSymbol {
-            return LanguageServer.writtenType(local.type)
+            return LanguageServer.writtenType(local.type, at: place)
         }
 
         if let parameter = symbol as? ParameterSymbol {
-            return LanguageServer.writtenType(parameter.type)
+            return LanguageServer.writtenType(parameter.type, at: place)
         }
 
         return none

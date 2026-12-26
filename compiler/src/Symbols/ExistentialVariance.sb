@@ -12,6 +12,22 @@ module Compiler.Symbols
 // on the way, as a function's are (docs/03 §3.8).
 
 import Sable.Collections
+import Sable.Concurrency
+
+/// The instances of protocols being asked about on this thread, each whether
+/// it converts to the other, by the one before ('Conversions.converts').
+final class VarianceQuestions {
+    static let perThread: ThreadLocal<VarianceQuestions> = ThreadLocal { VarianceQuestions() }
+
+    static var current: VarianceQuestions => perThread.held
+
+    /// How many instances of one protocol are asked about within one another.
+    static let mostInstances: Int = 8
+
+    var asked: (had: NamedTypeSymbol, wanted: NamedTypeSymbol)[] = []
+
+    init() { }
+}
 
 extension Conversions {
     /// True when a type conforms to a protocol its existential may be used
@@ -134,6 +150,29 @@ extension Conversions {
         }
 
         let definition = had.originalDefinition
+
+        // A requirement that gives the protocol again, 'child() -> any
+        // Tree<T>', converts where this one does: the same question, asked in
+        // the middle of itself, says no to nothing (#2616). One whose
+        // arguments grow each time has no end, and does not convert.
+        let questions = VarianceQuestions.current
+        var instances = 0
+        for question in questions.asked where question.had.originalDefinition === definition {
+            instances += 1
+            if question.had.equals(had) && question.wanted.equals(asked) {
+                return true
+            }
+        }
+
+        if instances >= VarianceQuestions.mostInstances {
+            return false
+        }
+
+        questions.asked.append((had: had, wanted: asked))
+        defer {
+            questions.asked.removeLast()
+        }
+
         let from = TypeSubstitution.forType(had)
         let to = TypeSubstitution.forType(asked)
         for member in definition.members where member.containingSymbol is NamedTypeSymbol {

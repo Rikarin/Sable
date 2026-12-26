@@ -3804,9 +3804,12 @@ profile's library — `-O3`, ThinLTO bitcode, no debug information, no
 release build leaves its code generation to the link, which does it for what
 the program uses alone, and on every thread. So a large one is split after
 its SIL passes (`UnitParts.emitLibrary`), as an optimized unit compiled again
-is (`UnitParts.groups`, above): at most 8 parts of 60,000 SIL instructions or
+is (`UnitParts.groups`, above): at most 16 parts of 60,000 SIL instructions or
 more, each a run of its files, compiled side by side to objects of the one
-archive (`std.o`, `std.1.o`, …). How it is split hangs on its code alone,
+archive (`std.o`, `std.1.o`, …). Each is compiled as soon as it is written
+(`LibraryCompiler`), and the next is written once fewer than `-j` compile, so
+that the IR of a few is held at once and not of all (#3921); the last one done
+writes the entry. How it is split hangs on its code alone,
 not on `-j`. A linker takes from an archive the objects something names, and
 the shared part registers what the library has for the whole of it, so each
 other part names it (`EmitPart.anchor`) and it is never left out. The SIL

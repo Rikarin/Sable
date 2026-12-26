@@ -6,6 +6,7 @@ module InMemoryFileSystemTests
 
 import Sable.Concurrency
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -269,4 +270,48 @@ fn aFileIsReplacedWhole() throws {
     }
 
     expect(try File.readBytes(name) == [1, 2])
+}
+
+// ---- Appending -----------------------------------------------------------------
+
+@test
+fn whatWasReadBeforeAnAppendDoesNotChange() throws {
+    let files = InMemoryFileSystem(["log": "a"], now: { UtcDateTime.unixEpoch })
+    let first = try files.readBytes("log")
+    try files.append("log", "b")
+    let second = try files.readBytes("log")
+    try files.append("log", "c")
+    assertEqual(first, [97])
+    assertEqual(second, [97, 98])
+    assertEqual(try files.read("log"), "abc")
+}
+
+// The child's half of the test below, which has the program count the bytes
+// it allocates. Run as a test of its own it counts none, and does nothing.
+@test
+fn childSideOfManyAppends() throws {
+    guard Environment.variable("SABLE_TEST_APPENDS") != none else {
+        return
+    }
+
+    let files = InMemoryFileSystem()
+    let line = U8[](repeating: 65, count: 100)
+    let before = MemoryStatistics.current().bytesAllocated
+    for _ in 0..<2000 {
+        try files.appendBytes("log", line)
+    }
+
+    let made = MemoryStatistics.current().bytesAllocated - before
+    assertEqual(try files.readBytes("log").count, 200_000)
+    // A copy of the file for each would be 200 MB (#3370).
+    expect(made > 200_000 && made < 4_000_000, "\(made)")
+}
+
+@test
+fn manyAppendsCopyTheFileFewTimes() async throws {
+    let program = Environment.executablePath
+    try skip(if: program == none, "this program's path is not known")
+    let done = try await Command("\(program!)").arguments(["--run-test", "InMemoryFileSystemTests.childSideOfManyAppends"])
+        .environment("SABLE_TEST_APPENDS", "1").environment("SABLE_STATS", "1").output()
+    expect(done.succeeded, done.errors)
 }

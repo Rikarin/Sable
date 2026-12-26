@@ -2018,35 +2018,51 @@ extension SilGen {
         }
     }
 
-    /// Says of a unit's classes which have every subclass in its module
-    /// (ClassType.subclassesKnown): those the unit alone may inherit from
-    /// (seenElsewhere), where each class that does, in a body too, was lowered
-    /// here. One with a generic subclass is not such, as that has instances
-    /// elsewhere. Nor is one with a subclass no code here needed, whose vtable
-    /// it would have to make to know. A unit of which parts are kept from its
-    /// last build does not see the classes in their bodies, and says nothing.
-    fn noteKnownSubclasses() {
-        guard let unit = unit, !checking, unit.keeps == none, unit.keepsBody == none else {
+    /// Says which classes of the unit's files inherit from another
+    /// (SilUnitInfo.subclasses), for its passes to tell which classes have
+    /// every subclass in the module (Devirtualize.noteKnownSubclasses): the
+    /// module may yet be given the SIL of bodies kept from the last build.
+    /// Of a class in such a body, which is not bound, the last build said it.
+    fn noteSubclasses() {
+        guard let unit = unit, !checking, let info = silModule.unit else {
             return
         }
 
-        var lowered = Set<NamedTypeSymbol>()
-        for (_, symbol) in classes {
-            lowered.insert(symbol.originalDefinition)
+        // What was typed in a session may be inherited from by what is
+        // typed next.
+        for (_, symbol) in classes where (symbol.originalDefinition.containingModule?.sessionEntry ?? 0) != 0 {
+            return
         }
 
-        var hidden = Set<NamedTypeSymbol>()
-        for type in subclasses where !lowered.contains(type.originalDefinition) {
+        var said: UnitSubclass[] = []
+        for type in subclasses {
+            guard let tree = compilation.fileOf(type), unit.owns(tree) else {
+                continue
+            }
+
+            var ancestors: String[] = []
             var at = type.superclassDefinition
-            while let ancestor = at, hidden.insert(ancestor.originalDefinition) {
+            while let ancestor = at {
+                ancestors.append(SilGen.qualifiedName(ancestor))
                 at = ancestor.superclassDefinition
+            }
+
+            said.append(UnitSubclass(name: SilGen.qualifiedName(type), ancestors: ancestors, isGeneric: SilGen.isGenericHere(type), file: SilGen.isInBody(type) ? tree.path : ""))
+        }
+
+        // A file kept whole is not looked through; of another, the classes
+        // its bodies kept still declare.
+        if !unit.keptSubclasses.isEmpty {
+            let names = Set(said.map { $0.name })
+            let whole = Set(compilation.syntaxTrees.filter { unit.owns($0) && unit.keeps?($0) == true }.map { $0.path })
+            for before in unit.keptSubclasses where !names.contains(before.name) {
+                if whole.contains(before.file) || unboundClasses.contains("\(before.file)\t\(before.simpleName)") {
+                    said.append(before)
+                }
             }
         }
 
-        for (type, symbol) in classes {
-            let declared = symbol.originalDefinition
-            type.subclassesKnown = declared.isFinal || !type.subclassedElsewhere && !hidden.contains(declared) && (declared.containingModule?.sessionEntry ?? 0) == 0
-        }
+        info.subclasses = said
     }
 
     fn buildVTable(_ type: ClassType) {

@@ -36,6 +36,7 @@ public final class Devirtualize: SilPass {
     public var name: String => "devirtualize"
 
     public fn runModule(_ silModule: SilModule) {
+        Devirtualize.noteKnownSubclasses(silModule)
         let classes = Devirtualize.classesOf(silModule)
         for function in silModule.functions {
             Devirtualize.runFunction(function, silModule, classes)
@@ -46,6 +47,60 @@ public final class Devirtualize: SilPass {
         if let silModule = function.owningModule {
             Devirtualize.runFunction(function, silModule, Devirtualize.classesOf(silModule))
         }
+    }
+
+    /// Says of a unit's classes which have every subclass in its module
+    /// (ClassType.subclassesKnown): those no other unit may inherit from,
+    /// nor from a class below it. Nor is one such that a generic class
+    /// inherits from, or one declared in a generic function: another unit
+    /// makes instances of it that this one never sees. Nor one with a
+    /// subclass no code of the module needed, whose vtable it would have to
+    /// make to know. Asked of the module as its passes start, it is the same
+    /// whether all the unit's bodies were lowered now or some were kept from
+    /// its last build (KeptParts.join).
+    static fn noteKnownSubclasses(_ silModule: SilModule) {
+        guard let subclasses = silModule.unit?.subclasses else {
+            return
+        }
+
+        let classes = Devirtualize.classesOf(silModule)
+        let names = Set(classes.map { $0.name })
+        var hidden = Set<String>()
+        for declared in subclasses where declared.isGeneric || !names.contains(declared.name) {
+            for ancestor in declared.ancestors {
+                hidden.insert(ancestor)
+            }
+        }
+
+        var open = Set<ClassType>()
+        for type in classes where type.subclassedElsewhere {
+            var at: ClassType? = type
+            while let ancestor = at, open.insert(ancestor) {
+                at = ancestor.superclass
+            }
+        }
+
+        for type in classes {
+            type.subclassesKnown = !open.contains(type) && !Devirtualize.isNamed(type.name, hidden)
+        }
+    }
+
+    /// Whether a class's name, or that of the generic class it is an
+    /// instance of ('M.Rule$of$Int'), is one of the names.
+    static fn isNamed(_ name: String, _ names: Set<String>) -> Bool {
+        if names.isEmpty {
+            return false
+        }
+
+        var before = ""
+        for part in name.split("$of$") {
+            before = before.isEmpty ? part : "\(before)$of$\(part)"
+            if names.contains(before) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// The module's classes, in its order.

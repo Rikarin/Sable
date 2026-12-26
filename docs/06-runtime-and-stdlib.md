@@ -4199,7 +4199,7 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   #embed(directory: "wwwroot", bytes: true))`, spec/SYNTAX.md §21.1), its
   composite `CompositeFileSystem`, and FileSystemGlobbing's `Matcher`
   `FileMatcher`. A provider's root is its user's: `StaticFileMiddleware`
-  and `StaticAssets` take one, so `DiskFileSystem` has none of its own. A
+  and `StaticAssets` take one (a String or a `FilePath`), so `DiskFileSystem` has none of its own. A
   provider's change tokens (`Watch(filter)`) are not on `FileSystem`
   (#608): the disk's changes are `FileWatcher`'s, which configuration's
   reload already uses, and memory and what is embedded do not change but

@@ -26,6 +26,15 @@ struct IsoDateTime {
     let isOffsetUnknown: Bool
 }
 
+/// What a pair of brackets after a date and time holds.
+struct IsoBracket {
+    let text: Substring
+    let isCritical: Bool
+
+    /// Where it begins, in bytes.
+    let at: Int
+}
+
 /// Steps over a text's bytes: everything a date or a time is written in is
 /// ASCII, but for the minus sign an offset may have.
 struct IsoScanner {
@@ -339,6 +348,90 @@ struct IsoScanner {
         }
 
         return UtcOffset(seconds: sign * (hours * 3600 + minutes * 60 + seconds))
+    }
+
+    /// The next of the brackets after a date and time (RFC 9557), with
+    /// whether a '!' first says it must be understood.
+    mutating fn bracket() throws(ParseError) -> IsoBracket {
+        try expect('[')
+        let isCritical = isAt('!')
+        skip('!')
+        let start = at
+        while at < count && bytes[at] != 93 {
+            at += 1
+        }
+
+        let end = at
+        try expect(']')
+        return IsoBracket { text: text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)], isCritical: isCritical, at: start }
+    }
+
+    /// The tags after the zone, to the text's end: each a key and values,
+    /// `[u-ca=iso8601]`. One marked critical must be the ISO 8601 calendar's,
+    /// the only one known here, and then no other calendar may be named.
+    mutating fn tags() throws(ParseError) {
+        var calendars = 0
+        var isCalendarCritical = false
+        while !atEnd {
+            let tag = try bracket()
+            let start = tag.at
+            guard let equals = tag.text.firstIndex(of: '=') else {
+                throw .Invalid(at: position(start))
+            }
+
+            try tagKey(from: start, to: equals.utf8Offset)
+            try tagValues(from: equals.utf8Offset + 1, to: at - 1)
+            let isCalendar = tag.text[..<equals] == "u-ca"
+            if tag.isCritical && !(isCalendar && tag.text[tag.text.index(after: equals)...] == "iso8601") {
+                throw .Invalid(at: position(start))
+            }
+
+            if isCalendar {
+                calendars += 1
+                isCalendarCritical = isCalendarCritical || tag.isCritical
+                if calendars > 1 && isCalendarCritical {
+                    throw .Invalid(at: position(start))
+                }
+            }
+        }
+    }
+
+    /// A tag's key: small letters, digits, '-' and '_', a letter or '_' first.
+    fn tagKey(from start: Int, to end: Int) throws(ParseError) {
+        var i = start
+        while i < end {
+            let c = bytes[i]
+            let isFirst = c >= 97 && c <= 122 || c == 95
+            if !isFirst && (i == start || !(c >= 48 && c <= 57 || c == 45)) {
+                throw .Invalid(at: position(i))
+            }
+
+            i += 1
+        }
+
+        if start == end {
+            throw .Invalid(at: position(end))
+        }
+    }
+
+    /// Its values: letters and digits, with a '-' between two.
+    fn tagValues(from start: Int, to end: Int) throws(ParseError) {
+        var isBetween = true
+        var i = start
+        while i < end {
+            let c = bytes[i]
+            let isValue = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+            if !isValue && (c != 45 || isBetween) {
+                throw .Invalid(at: position(i))
+            }
+
+            isBetween = !isValue
+            i += 1
+        }
+
+        if isBetween {
+            throw .Invalid(at: position(end))
+        }
     }
 
     /// A date, then 'T' (or a space) and a time; a date alone its midnight.

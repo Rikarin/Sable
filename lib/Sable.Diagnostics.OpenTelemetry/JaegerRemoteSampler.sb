@@ -189,6 +189,7 @@ public final class JaegerRemoteSampler: Sampler {
 
     // The strategy in place of the last one. A lower bound that is as it was
     // goes on: anew at each poll, every operation would have a trace more.
+    // So does a rate limit, and one of another rate has the credits left.
     fn take(_ told: JaegerStrategy) {
         strategy.withLock { held in
             if case .PerOperation(let operations, let fallback, let lowerBound) = told {
@@ -198,6 +199,14 @@ public final class JaegerRemoteSampler: Sampler {
                         return
                     }
                 }
+            }
+
+            if case .Limited(let limiter) = told, case .Limited(let last) = held {
+                if limiter.perSecond != last.perSecond {
+                    held = .Limited(JaegerRateLimiter(limiter.perSecond, now(), after: last))
+                }
+
+                return
             }
 
             held = told
@@ -371,13 +380,24 @@ final class JaegerRateLimiter: Sendable {
         state = Mutex((perSecond > 0.0 ? full : 0.0, time))
     }
 
+    // The limit in place of another: with the credits that one has now, and
+    // no more than its own most.
+    init(_ perSecond: F64, _ time: Int, after last: JaegerRateLimiter) {
+        self.perSecond = perSecond
+        let (credits, since) = last.state.withLock { $0 }
+        let left = credits + F64(time - since) / 1e9 * last.perSecond
+        state = Mutex((left.min(last.most).min(perSecond < 1.0 ? 1.0 : perSecond), time))
+    }
+
+    // The most credits it may have.
+    var most: F64 => perSecond < 1.0 ? 1.0 : perSecond
+
     fn take(_ time: Int) -> Bool {
         if perSecond <= 0.0 {
             return false
         }
 
         return state.withLock { held in
-            let most = perSecond < 1.0 ? 1.0 : perSecond
             let passed = F64(time - held.1) / 1e9
             var credits = held.0 + passed * perSecond
             if credits > most {

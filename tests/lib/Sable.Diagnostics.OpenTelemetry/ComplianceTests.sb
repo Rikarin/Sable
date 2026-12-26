@@ -436,3 +436,40 @@ fn theSdkPollsTheRemoteSamplerItIsGiven() async {
     let otel = OpenTelemetry(given)
     await otel.shutdown()
 }
+
+fn limit(_ perSecond: Int) -> String => "{\"strategyType\":\"RATE_LIMITING\",\"rateLimitingSampling\":{\"maxTracesPerSecond\":\(perSecond)}}"
+
+// A poll that tells the same rate gives no trace more, and one that tells
+// another has the credits there were.
+@test
+fn aRateLimitGoesOnFromPollToPoll() {
+    let time = TestTime()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+    fn taken(_ spans: Int) -> Int {
+        var count = 0
+        for i in 0..<spans {
+            count += sample(sampler, "a", U64(i)) == .RecordAndSample ? 1 : 0
+        }
+
+        return count
+    }
+
+    // One a second over 10 s, told every quarter of one.
+    var all = 0
+    for _ in 0..<40 {
+        expect(sampler.apply(limit(1)))
+        all += taken(3)
+        time.now.add(250_000_000)
+    }
+
+    expect(all == 10)
+    // Of the 5 now possible there is what one second gave.
+    expect(sampler.apply(limit(5)) && taken(9) == 1)
+    time.now.add(400_000_000)
+    expect(sampler.apply(limit(5)) && taken(9) == 2)
+    // And no more than the new most of what is left.
+    time.now.add(10_000_000_000)
+    expect(sampler.apply(limit(2)) && taken(9) == 2)
+    expect(sampler.apply(limit(0)) && taken(9) == 0)
+    expect(sampler.description == "JaegerRemoteSampler{RateLimitingSampler{0.0}}")
+}

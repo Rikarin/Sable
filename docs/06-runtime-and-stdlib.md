@@ -5556,7 +5556,8 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   is not settled. Fluent has one (`.ftl`: messages, terms, attributes,
   comments), parsers in several languages and translation tools that read
   it, and its messages refer to one another and to terms, which a
-  translator needs for grammatical case. The reader is strict where
+  translator needs for grammatical case. A placeable goes on with a
+  pattern at any indentation, the first column too. The reader is strict where
   Fluent's keep junk: a mistake is found as the file is loaded, or built.
 - **The library's plurals.** A number chooses `[one]`, `[few]`, `[many]` by
   `PluralRules` (docs/09) of the bundle's locale, and `NUMBER($n, type:

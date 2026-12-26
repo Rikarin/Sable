@@ -17,13 +17,15 @@ final class ConnectionEnlistment: TransactionResource {
     // tasks.
     let held: Mutex<DataTransaction>
     let turn: ConnectionTurn
+    let ambient: Int
     let id: String
 
-    init(_ transaction: DataTransaction, _ turn: ConnectionTurn, _ id: String) {
+    init(_ transaction: DataTransaction, _ turn: ConnectionTurn, _ ambient: Int, _ id: String) {
         // The connection has it too, and leaves it to the ambient transaction
         // from here on.
         held = Mutex(unsafe { transaction })
         self.turn = turn
+        self.ambient = ambient
         self.id = id
     }
 
@@ -31,6 +33,14 @@ final class ConnectionEnlistment: TransactionResource {
     // else ending it.
     var transaction: DataTransaction => unsafe {
         held.withLock { $0 }
+    }
+
+    // The turn given back for good, and the connection with it to its data
+    // source, if it was set aside: only now, as the next borrower has it at
+    // once.
+    fn end() {
+        turn.give()
+        transaction.connection.forget(ambient)
     }
 
     fn prepare() async throws -> PrepareVote {
@@ -46,7 +56,7 @@ final class ConnectionEnlistment: TransactionResource {
     fn commit() async {
         await turn.take()
         defer {
-            turn.give()
+            end()
         }
 
         await transaction.commitEnlisted()
@@ -58,7 +68,7 @@ final class ConnectionEnlistment: TransactionResource {
         let transaction = self.transaction
         await turn.take(stopping: transaction.connection.link)
         defer {
-            turn.give()
+            end()
         }
 
         await transaction.rollBackEnlisted()
@@ -67,7 +77,7 @@ final class ConnectionEnlistment: TransactionResource {
     fn commitSinglePhase() async throws {
         await turn.take()
         defer {
-            turn.give()
+            end()
         }
 
         let transaction = self.transaction

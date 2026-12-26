@@ -74,12 +74,8 @@ public final class Connection {
     // where only the one task that has the connection uses it.
     var turn: ConnectionTurn? = none
 
-    // The data source's list that keeps it for that transaction, if one
-    // does.
-    var keeper: Mutex<EnlistedConnection[]>? = none
-
-    // Whether a data source has kept it so, which takes it out of its pool.
-    var isKept: Bool = false
+    // The connections of its data source that are enlisted, if it is one's.
+    var keeper: EnlistedConnections? = none
 
     // The rows being read, by their serial, or 0, and the driver's; and rows
     // whose closing threw, to close before the next statement.
@@ -424,8 +420,8 @@ public final class Connection {
 
         closed = true
         transactionSerial = 0
+        forget(enlistedIn)
         enlistedIn = 0
-        forget()
         streamSerial = 0
         openResult = none
         abandonedResults = []
@@ -526,12 +522,14 @@ public final class Connection {
         self.turn = turn
         enlistedIn = current.id
         do {
-            try current.enlist(ConnectionEnlistment(transaction, turn, "sable-" + UUID.random().toString()), durability: .Durable)
+            try current.enlist(ConnectionEnlistment(transaction, turn, current.id, "sable-" + UUID.random().toString()), durability: .Durable)
         } catch {
             await transaction.rollBackQuietly()
             self.turn = none
             throw error
         }
+
+        keeper?.add(ObjectIdentity(self), current.id)
     }
 
     /// Whether the connection's transaction is enlisted in an ambient
@@ -700,10 +698,15 @@ public final class Connection {
     // No longer the ambient transaction's.
     fn unlist() {
         enlistedIn = 0
-        forget()
+    }
+
+    // Its transaction in the ambient one ended, and whoever ended it done
+    // with it: its data source, if it has one, may lend it to others.
+    fn forget(_ ambient: Int) {
+        keeper?.remove(ObjectIdentity(self), ambient)
     }
 
     // Whether a pool may lend it again as it is: open, with no transaction
-    // or rows open, and not kept for a transaction.
-    var isReusable: Bool => isOpen && !isKept && transactionSerial == 0 && enlistedIn == 0 && !isReading
+    // or rows open.
+    var isReusable: Bool => isOpen && transactionSerial == 0 && enlistedIn == 0 && !isReading
 }

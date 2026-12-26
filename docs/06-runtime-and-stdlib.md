@@ -4929,9 +4929,14 @@ the query layer, `sable-db`, which no driver is part of.
   ROLLBACK once the statement has ended; rows being read are closed first.
   The scope throws once every resource has been told. A `DataSource` lends the
   connection that came back enlisted again within the same transaction, to
-  one closure at a time (another meanwhile has a second connection), so
+  one borrower at a time (another meanwhile has a second connection), so
   pooled work in one scope stays one connection and one phase, as .NET's
-  pools keep a transaction's connection aside.
+  pools keep a transaction's connection aside. Set aside, it is one of the
+  pool's still: it counts to the most there may be, `drain()` waits for it,
+  and as the transaction ends it goes back to be lent again. A scope inside
+  another that has a transaction of its own (`RequiresNew`) or none
+  (`Suppress`) so needs a second connection, and waits where the pool has
+  no room for it.
 - **Pooling** is `DataSource` over `AsyncPool`: at most so many
   connections, the rest waiting in turn; an idle timeout and a lifetime on
   any clock; a ping before lending where asked (`PoolOptions`). A source given

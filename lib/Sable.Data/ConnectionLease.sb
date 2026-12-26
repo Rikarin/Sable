@@ -1,0 +1,154 @@
+module Sable.Data
+
+import Sable.Concurrency
+
+/// A connection a `DataSource` has lent (`open()`), the holder's alone until
+/// the lease goes, when it comes back: to the pool, or, enlisted in an
+/// ambient transaction that is open, set aside for what that transaction
+/// runs next. Moved, never copied.
+///
+/// ```sable
+/// let source = try! DataSource(driver: TestDriver(), connectionString: ConnectionString())
+/// if true {
+///     var lease = try! await source.open()
+///     assert(try! await lease.withValue { connection in try await connection.execute("SELECT 1") } == 0)
+///     assert(source.count == 1 && source.idleCount == 0)
+/// }
+/// assert(source.idleCount == 1)
+/// ```
+@noncopy
+public struct ConnectionLease {
+    // The pool's, until it goes back.
+    var lease: AsyncLease<Connection>?
+    let enlisted: EnlistedConnections
+    let id: ObjectIdentity
+
+    init(_ lease: consuming AsyncLease<Connection>, _ enlisted: EnlistedConnections) {
+        var mine = move lease
+        id = mine.withValue { ObjectIdentity($0) }
+        self.lease = move mine
+        self.enlisted = enlisted
+    }
+
+    deinit {
+        if enlisted.holds(id) {
+            var mine: AsyncLease<Connection>? = none
+            Memory.swap(&mine, &lease)
+            enlisted.setAside(id, LentConnection(move mine))
+        }
+    }
+
+    /// What the closure makes of the connection. The connection is the data
+    /// source's again once the lease goes, so the closure gives out nothing of
+    /// it that is not Sendable (S3207).
+    public mutating fn withValue<R, E: Error>(_ body: (Connection) throws(E) -> R) throws(E) -> R {
+        return unsafe {
+            try lease!.withValue { (connection: inout Connection) throws(E) in try body(connection) }
+        }
+    }
+
+    /// As `withValue`, for a closure that waits: the connection is its alone
+    /// until it returns.
+    public mutating fn withValue<R, E: Error>(_ body: async (Connection) throws(E) -> R) async throws(E) -> R {
+        return unsafe {
+            try await lease!.withValue { (connection: inout Connection) throws(E) in try await body(connection) }
+        }
+    }
+}
+
+// A lease set aside, which many may name: it goes as the last of them does.
+final class LentConnection {
+    var lease: AsyncLease<Connection>?
+
+    init(_ lease: consuming AsyncLease<Connection>?) {
+        self.lease = move lease
+    }
+
+    // The lease, for one to have.
+    fn take() -> AsyncLease<Connection>? {
+        var taken: AsyncLease<Connection>? = none
+        Memory.swap(&taken, &lease)
+        return taken
+    }
+}
+
+// The connections of a data source that are enlisted in ambient transactions,
+// by which connection it is and by its transaction's id. A connection is in it
+// from its enlisting until the task that ends the transaction has done so and
+// given up its turn; what comes of the lease is decided in the lock, as that
+// may be another task than the borrower.
+@immutable
+final class EnlistedConnections {
+    let all: Mutex<EnlistedConnection[]> = Mutex([])
+
+    init() { }
+
+    fn add(_ connection: ObjectIdentity, _ transaction: Int) {
+        all.withLock { $0.append(EnlistedConnection { connection: connection, transaction: transaction }) }
+    }
+
+    fn holds(_ connection: ObjectIdentity) -> Bool {
+        return all.withLock { (all: inout EnlistedConnection[]) in
+            all.contains { $0.connection == connection }
+        }
+    }
+
+    // A connection come back: kept with its transaction, the last it
+    // enlisted in, unless that has ended meanwhile, when its lease goes here.
+    fn setAside(_ connection: ObjectIdentity, _ lent: LentConnection) {
+        all.withLock { (all: inout EnlistedConnection[]) in
+            if let at = all.lastIndex(where: { $0.connection == connection }) {
+                // The list alone has it.
+                unsafe {
+                    all[at].lent = lent
+                }
+            }
+        }
+    }
+
+    // One set aside for the transaction, if there is one: the caller's alone
+    // until it is set aside again. Its fields are not looked at, as the task
+    // that ends the transaction may be changing them.
+    fn take(_ transaction: Int) -> ConnectionLease? {
+        let lent = unsafe {
+            all.withLock { (all: inout EnlistedConnection[]) -> LentConnection? in
+                guard let at = all.firstIndex(where: { $0.transaction == transaction && $0.lent != none }) else {
+                    return none
+                }
+
+                let taken = all[at].lent
+                all[at].lent = none
+                return taken
+            }
+        }
+
+        guard let lease = lent?.take() else {
+            return none
+        }
+
+        return ConnectionLease(lease, self)
+    }
+
+    // The connection's part in the transaction has ended: one set aside goes
+    // back to the pool, whose next borrower may have it at once.
+    fn remove(_ connection: ObjectIdentity, _ transaction: Int) {
+        let ended = unsafe {
+            all.withLock { (all: inout EnlistedConnection[]) -> EnlistedConnection? in
+                guard let at = all.firstIndex(where: { $0.connection == connection && $0.transaction == transaction }) else {
+                    return none
+                }
+
+                return all.remove(at: at)
+            }
+        }
+
+        // Out of the lock: what is woken may ask for it.
+        _ = ended
+    }
+}
+
+struct EnlistedConnection {
+    let connection: ObjectIdentity
+    let transaction: Int
+    var lent: LentConnection? = none
+}

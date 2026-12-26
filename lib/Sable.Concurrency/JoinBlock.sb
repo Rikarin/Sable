@@ -38,13 +38,15 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
     /// A block pairing its targets' items, each holding at most so many
     /// (none: as many as come), as many pairs as that held not yet taken.
     public init(capacity: Int? = none) {
-        let outlet = BlockOutlet<(A, B)>(capacity, toEvery: false)
+        // Nobody takes its pairs: the task stops, whatever it waits for.
+        let running = Mutex<Task<Void>?>(none)
+        let outlet = BlockOutlet<(A, B)>(capacity, toEvery: false, onAbandon: { running.withLock { $0 }?.cancel() })
         self.outlet = outlet
-        let pairing = JoinPairing(outlet)
+        let pairing = JoinPairing(outlet, running)
         self.pairing = pairing
-        taker = OutletTaker(outlet, ends: { pairing.abandon() })
-        first = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
-        second = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
+        taker = OutletTaker(outlet)
+        first = BufferBlock(pairedIn: capacity, faulted: { pairing.stop($0) })
+        second = BufferBlock(pairedIn: capacity, faulted: { pairing.stop($0) })
         // Not the targets themselves, which complete as they are let go of.
         let first = self.first.items
         let second = self.second.items
@@ -119,7 +121,7 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
         where Target.Input == (A, B), Target: Sendable {
         let (first, second, pairing) = (self.first.items, self.second.items, self.pairing)
         let options = DataflowLinkOptions { propagateCompletion: propagateCompletion, maxMessages: maxMessages }
-        outlet.link(DataflowLink(target, options, accepts), taker: taker, fault: { error in
+        outlet.link(DataflowLink(target, options, accepts), fault: { error in
             if pairing.stop(error) {
                 first.fault(error)
                 second.fault(error)
@@ -148,10 +150,10 @@ final class JoinPairing<Pair: Sendable> {
     let status: BlockStatus
     let task: Mutex<Task<Void>?>
 
-    init(_ outlet: BlockOutlet<Pair>) {
+    init(_ outlet: BlockOutlet<Pair>, _ task: Mutex<Task<Void>?>) {
         self.outlet = outlet
         status = BlockStatus()
-        task = Mutex(none)
+        self.task = task
     }
 
     // Whether it was this that stopped it.
@@ -164,11 +166,6 @@ final class JoinPairing<Pair: Sendable> {
         outlet.finish(error)
         task.withLock { $0 }?.cancel()
         return true
-    }
-
-    // Nobody takes its pairs: the task stops, whatever it waits for.
-    fn abandon() {
-        task.withLock { $0 }?.cancel()
     }
 
     // The task is done, and let go: it holds the targets, which hold this.

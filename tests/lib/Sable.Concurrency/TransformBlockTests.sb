@@ -1090,16 +1090,39 @@ fn anItemItsTargetEndedWithoutIsReceived() async throws {
 }
 
 @test(timeout: .seconds(60))
-fn aBroadcastItemNoTargetTakesIsReceived() async throws {
-    let source = BroadcastBlock<Int>(capacity: 2)
-    let evens = BufferBlock<Int>()
-    source.link(to: evens, where: { $0 % 2 == 0 })
-    await source.send(1)
-    await source.send(2)
+fn aBroadcastItemNoTargetTakesIsDropped() async throws {
+    let events = BroadcastBlock<Int>(capacity: 2)
+    let seen = Mutex<Int[]>([])
+    let evens = ActionBlock<Int> { n in
+        seen.withLock { $0.append(n) }
+    }
+
+    events.link(to: evens, propagateCompletion: true, where: { $0 % 2 == 0 })
+    for i in 1...5 {
+        await events.send(i)
+    }
+
+    events.complete()
+    try await evens.completion()
+    try await events.completion()
+    expect(seen.withLock { $0 } == [2, 4])
+    assertEqual(events.count, 0)
+}
+
+@test(timeout: .seconds(60))
+fn aBroadcastWithNoTargetKeepsItsItems() async throws {
+    let events = BroadcastBlock<Int>()
+    await events.send(1)
+    await events.send(2)
     await Task.settle()
-    assertEqual(source.count, 2)
-    assertEqual(try await source.receive(), 1)
-    assertEqual(try await evens.receive(), 2)
+    assertEqual(events.count, 2)
+    assertEqual(try await events.receive(), 1)
+    let odds = BufferBlock<Int>()
+    events.link(to: odds, propagateCompletion: true, where: { $0 % 2 == 1 })
+    await events.send(3)
+    events.complete()
+    assertEqual(try await odds.receive(), 3)
+    try await odds.completion()
 }
 
 // ---- Blocks nobody has any more (#4735) --------------------------------------
@@ -1316,6 +1339,83 @@ fn aBlockNobodyTakesFromEndsItsWorkers(_ kind: LetGoWork, _ block: String) async
     expect(left.load() == 0)
     // What it held is worked on all the same.
     expect(worked.load() >= 3)
+}
+
+/// A block whose links refuse the first of what it holds, and which nobody has
+/// any more, or only an iterator of it.
+@test(arguments: ["buffer", "transform", "many", "batch", "join"], [false, true], timeout: .seconds(60))
+fn whatTheLinksOfABlockLetGoOfRefuseIsDropped(_ block: String, isRead: Bool) async {
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    let given = Mutex<Int[]>([])
+    let target = ActionBlock<Int> { n in
+        given.withLock { $0.append(n) }
+    }
+
+    var items: DataflowIterator<Int>? = none
+    do {
+        match block {
+            case "buffer" => {
+                let buffer = BufferBlock<Int>()
+                buffer.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+                items = isRead ? buffer.makeAsyncIterator() : none
+                await fourTo(buffer)
+            }
+            case "many" => {
+                let many = TransformManyBlock<Int, Int> { [$0] }
+                many.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+                items = isRead ? many.makeAsyncIterator() : none
+                await fourTo(many)
+            }
+            case "batch" => {
+                let batches = BatchBlock<Int>(size: 1)
+                let first = TransformBlock<Int[], Int> { $0[0] }
+                batches.link(to: first, propagateCompletion: true, where: { $0[0] % 2 == 0 })
+                first.link(to: target, propagateCompletion: true)
+                await fourTo(batches)
+            }
+            case "join" => {
+                let join = JoinBlock<Int, Int>()
+                let first = TransformBlock<(Int, Int), Int> { $0.0 }
+                join.link(to: first, propagateCompletion: true, where: { $0.0 % 2 == 0 })
+                first.link(to: target, propagateCompletion: true)
+                await fourTo(join.first)
+                await fourTo(join.second)
+                await Task.settle()
+            }
+            case _ => {
+                let transform = TransformBlock<Int, Int> { $0 }
+                transform.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+                items = isRead ? transform.makeAsyncIterator() : none
+                await fourTo(transform)
+            }
+        }
+    }
+
+    await Task.settle()
+    if var reader = items {
+        // The iterator may take the first, so it stays there.
+        expect(given.withLock { $0 } == [])
+        items = none
+        assertEqual(try? await reader.next(), 1)
+        await Task.settle()
+        expect(given.withLock { $0 } == [2])
+    }
+
+    await Task.settle()
+    expect(given.withLock { $0 } == [2, 4])
+    expect(target.failure == none)
+    expect((try? await target.completion()) != none)
+
+    await Task.settle()
+    expect(TaskStatistics.current().alive == before)
+}
+
+/// The numbers from one to four sent to the block.
+fn fourTo<Block: DataflowTarget>(_ block: Block) async where Block.Input == Int, Block: Sendable {
+    for n in 1...4 {
+        await block.send(n)
+    }
 }
 
 /// As many items as a block takes with nobody to read them: one made, one that

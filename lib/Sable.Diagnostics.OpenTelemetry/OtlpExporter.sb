@@ -99,10 +99,11 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// `FakeHttpHandler`), each request within the timeout, at most
     /// 'maxQueueSize' requests waiting to be sent; after a failure sent
     /// again as 'retry' (HTTP) or 'grpcRetry' says, by default up to 5
-    /// times, 1, 2, 4 and 8 seconds apart. The timeout holds for a request
-    /// and all its attempts: one whose next would come after it, the
-    /// collector asking for a longer wait, has failed. The timeouts and the
-    /// waits are measured on the clock.
+    /// times, 1, 2, 4 and 8 seconds apart at most (`RetryDecision.BackOff`).
+    /// The timeout holds for a request and all its attempts: one whose next
+    /// would come after it, the collector asking for a longer wait, has
+    /// failed. The timeouts and the waits are measured on the clock, and the
+    /// waits drawn by `random`, which gives numbers in 0..<1.
     public init<C: Clock>(
         endpoint: String? = none, headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
         exportProtocol: OtlpProtocol = .HttpProtobuf, resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[] = [],
@@ -110,7 +111,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
         pipeline: any HttpHandler = HttpClientHandler(),
         retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
-        grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy, clock: C
+        grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy,
+        random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) }, clock: C
     ) {
         let base = OtlpExporter.trimmed(endpoint ?? exportProtocol.defaultEndpoint)
         let grpc = exportProtocol == .Grpc
@@ -130,12 +132,12 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         deltas = MetricDeltas(start: start)
         let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize)
         let counts = OtlpCounts()
-        let client = HttpClient(RetryHandler(pipeline, clock: clock, within: timeout, policy: retry), timeout: timeout, clock: clock)
+        let client = HttpClient(RetryHandler(pipeline, clock: clock, within: timeout, random: random, policy: retry), timeout: timeout, clock: clock)
         let began = clock.now()
         let calls = OtlpGrpcCalls(
             grpc ? [self.tracesEndpoint, self.metricsEndpoint, self.logsEndpoint] : [], pipeline,
             GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), timeout, grpcRetry,
-            elapsed: { clock.now().durationSince(began) }, sleep: { delay in try await clock.sleep(for: delay) }
+            elapsed: { clock.now().durationSince(began) }, sleep: { delay in try await clock.sleep(for: delay) }, random: random
         )
         let ended = Oneshot<Bool>()
         endedWithin = { limit in
@@ -209,28 +211,28 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     public var failed: Int => counts.failed.load()
 
     /// After the attempt (1 for the first) and what it came to, whether to
-    /// send the request again: OTLP's retryable statuses, and a failed
-    /// connection, up to 5 attempts, waiting twice as long each time, or as
-    /// long as the collector's `Retry-After` says. The
-    /// request is a POST, which OTLP has sent again where it may have come:
+    /// send the request again: OTLP's retryable statuses, and an error
+    /// another attempt may not meet (`HttpError.isTransient`), up to 5
+    /// attempts, backing off twice as long each time, or waiting as long as
+    /// the collector's `Retry-After` says. The request is a POST, which OTLP has sent again where it may have come:
     /// the protocol prefers a span told twice to one lost.
     public static fn retryPolicy(_ _request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpResponse, HttpError>) -> RetryDecision {
         if attempt >= 5 {
             return .Stop
         }
 
-        let delay = Duration.seconds(1 << (attempt - 1))
+        let backOff = RetryDecision.BackOff(.seconds(1 << (attempt - 1)))
         match outcome {
             case .Ok(let response) => {
                 let code = response.status.code
-                return code == 429 || code == 502 || code == 503 || code == 504 ? .RetryAfter(response.headers.retryDelay ?? delay) : .Stop
-            }
-            case .Err(let error) => {
-                if case .Io(_) = error {
-                    return .RetryAfter(delay)
+                if code == 429 || code == 502 || code == 503 || code == 504 {
+                    return response.headers.retryDelay.map { RetryDecision.RetryAfter($0) } ?? backOff
                 }
 
                 return .Stop
+            }
+            case .Err(let error) => {
+                return error.isTransient ? backOff : .Stop
             }
             default => {
                 return .Stop
@@ -246,8 +248,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// twice as long each time.
     ///
     /// ```sable
-    /// assert(OtlpExporter.grpcRetryPolicy(1, GrpcStatus(.unavailable)) == .RetryAfter(.seconds(1)))
-    /// assert(OtlpExporter.grpcRetryPolicy(3, GrpcStatus(.aborted)) == .RetryAfter(.seconds(4)))
+    /// assert(OtlpExporter.grpcRetryPolicy(1, GrpcStatus(.unavailable)) == .BackOff(.seconds(1)))
+    /// assert(OtlpExporter.grpcRetryPolicy(3, GrpcStatus(.aborted)) == .BackOff(.seconds(4)))
     /// assert(OtlpExporter.grpcRetryPolicy(5, GrpcStatus(.unavailable)) == .Stop)
     /// assert(OtlpExporter.grpcRetryPolicy(1, GrpcStatus(.invalidArgument)) == .Stop)
     /// assert(OtlpExporter.grpcRetryPolicy(1, GrpcStatus(.resourceExhausted)) == .Stop)
@@ -257,10 +259,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
             return .Stop
         }
 
-        let delay = Duration.seconds(1 << (attempt - 1))
+        let backOff = RetryDecision.BackOff(.seconds(1 << (attempt - 1)))
         let code = status.code
         if code == .canceled || code == .deadlineExceeded || code == .aborted || code == .outOfRange || code == .unavailable || code == .dataLoss {
-            return .RetryAfter(delay)
+            return backOff
         }
 
         if code == .resourceExhausted {
@@ -729,10 +731,13 @@ final class OtlpGrpcCalls: Sendable {
     let elapsed: @Sendable () -> Duration
     let sleep: @Sendable async (Duration) throws -> ()
 
+    // A number in 0..<1.
+    let random: @Sendable () -> F64
+
     init(
         _ endpoints: String[], _ pipeline: any HttpHandler, _ options: GrpcCallOptions, _ timeout: Duration,
         _ retry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision, elapsed: @escaping @Sendable () -> Duration,
-        sleep: @escaping @Sendable async (Duration) throws -> ()
+        sleep: @escaping @Sendable async (Duration) throws -> (), random: @escaping @Sendable () -> F64
     ) {
         var channels: GrpcChannel[] = []
         for endpoint in endpoints {
@@ -747,6 +752,7 @@ final class OtlpGrpcCalls: Sendable {
         self.retry = retry
         self.elapsed = elapsed
         self.sleep = sleep
+        self.random = random
     }
 
     // The signal's service called with the request, again while the policy
@@ -766,26 +772,19 @@ final class OtlpGrpcCalls: Sendable {
             do {
                 return .answered(items, rejected: try await call(signal, body, within: left))
             } catch {
-                match retry(attempt, error) {
-                    case .RetryAfter(let delay) => {
-                        // One past the end is not waited for: it has failed.
-                        left = timeout - (elapsed() - start)
-                        if delay >= left {
-                            return .Unsent("\(error)")
-                        }
+                guard let delay = retry(attempt, error).delay(drawn: random()) else {
+                    return error.code == .invalidArgument ? .Refused(items, "\(error)") : .Unsent("\(error)")
+                }
 
-                        if (try? await sleep(delay)) == none {
-                            return .Unsent("\(error)")
-                        }
+                // One past the end is not waited for: it has failed.
+                left = timeout - (elapsed() - start)
+                if delay >= left || (try? await sleep(delay)) == none {
+                    return .Unsent("\(error)")
+                }
 
-                        left = timeout - (elapsed() - start)
-                        if left <= .zero {
-                            return .Unsent("\(error)")
-                        }
-                    }
-                    default => {
-                        return error.code == .invalidArgument ? .Refused(items, "\(error)") : .Unsent("\(error)")
-                    }
+                left = timeout - (elapsed() - start)
+                if left <= .zero {
+                    return .Unsent("\(error)")
                 }
             }
 

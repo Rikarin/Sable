@@ -4329,7 +4329,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   `tools/otlp-protos.py`: the library cannot run a generator itself); the
   request's bytes ride as the message's unknown fields, not decoded and
   written again. Its retries are OTLP/gRPC's (unavailable, aborted, ...,
-  and resourceExhausted where a `google.rpc.RetryInfo` says when), the
+  and resourceExhausted where a `google.rpc.RetryInfo` says when), its
+  waits, as over HTTP, drawn from half of 1, 2, 4 s to all of it, the
   headers its metadata, gzip its messages'. Each signal may have its own
   endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...), and the connections
   their own authority and client certificate
@@ -5505,7 +5506,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   its answer as any other, unless `repeats` says otherwise. `RetryHandler`
   (Sable.Net.Http) stays for the core library's own use, which cannot
   import an extension: its policy is given the response, its standard one
-  waits as `Retry-After` says too (`HttpHeaders.retryDelay`), and `within`
+  waits as `Retry-After` says too (`HttpHeaders.retryDelay`), or a time
+  drawn from half of 1, 2, 4 s to all of it (`RetryDecision.BackOff`), after
+  an error another attempt may not meet (`HttpError.isTransient`), and `within`
   is the time all its attempts have, a delay past which is not waited.
 - **What is not here**: strategies of the program's own, an action of its
   own for each hedged attempt, and registering pipelines by key in a

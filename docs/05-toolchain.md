@@ -2171,7 +2171,7 @@ import `env` by the name `requestFrame` (`env` when only the name is
 written), lowered to LLVM's `wasm-import-module` and `wasm-import-name`,
 for which wasm-ld needs no definition. `@export("js", "frame") public fn
 frame(_ milliseconds: F64)` is a function the page calls: on WebAssembly
-every `@export` is an export of the module by its name (`wasm-export-name`,
+every `@export` function is an export of the module by its name (`wasm-export-name`,
 and `llvm.compiler.used`, without which link-time optimization drops it
 before wasm-ld sees it is exported). What crosses is what crosses to C —
 integers, floats, `Bool`, a `RawPtr` (an address in the module's memory,

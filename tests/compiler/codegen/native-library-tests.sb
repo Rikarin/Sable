@@ -377,6 +377,164 @@ $ ./host ./libquiet.dylib
 //@ steps: faults-macos.steps
 //@ source: a-library-leaves-a-c-programs-fault-handlers-on-linux
 //@ requires: os:macos clang
+//=== a-dynamic-library-gives-c-its-variables-on-windows
+//@ steps: variables-windows.steps
+//@ requires: os:windows clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 600
+// (#2365) An '@export' variable is in the DLL's exports and its import
+// library, as a function is: a program that links the library reads and
+// writes it by its name, and so does one that loads it. From a file and from
+// a package, whose library is of units, in either profile.
+//--- lib.sb
+module Counter
+
+@export("sable_counter")
+unsafe var counter: Int = 5
+
+@export("counter_step")
+let step: I32 = 3
+
+// Nothing of the library uses it.
+@export("counter_ratio")
+unsafe var ratio: F64 = 0.5
+
+@export("counter_bump")
+public fn bump() -> Int {
+    unsafe {
+        counter += Int(step)
+        return counter
+    }
+}
+//--- host.c
+#include <stdio.h>
+#include <stdint.h>
+#ifdef _WIN32
+#define SHARED __declspec(dllimport)
+#else
+#define SHARED
+#endif
+extern SHARED int64_t sable_counter;
+extern SHARED const int32_t counter_step;
+extern SHARED double counter_ratio;
+int64_t counter_bump(void);
+int main(void) {
+    printf("%lld %d %g\n", (long long)sable_counter, counter_step, counter_ratio);
+    printf("%lld\n", (long long)counter_bump());
+    sable_counter = 40;
+    counter_ratio *= 3;
+    printf("%lld", (long long)counter_bump());
+    printf(" %lld %g\n", (long long)sable_counter, counter_ratio);
+    return 0;
+}
+//--- loads.c
+#include <stdio.h>
+#include <stdint.h>
+#ifdef _WIN32
+#include <windows.h>
+#define OPEN(path) ((void *)LoadLibraryA(path))
+#define FIND(library, name) ((void *)GetProcAddress((HMODULE)library, name))
+#else
+#include <dlfcn.h>
+#define OPEN(path) dlopen(path, RTLD_NOW)
+#define FIND(library, name) dlsym(library, name)
+#endif
+int main(int count, char **arguments) {
+    (void)count;
+    void *library = OPEN(arguments[1]);
+    int64_t *counter = library ? FIND(library, "sable_counter") : NULL;
+    if (!counter) {
+        printf("not found\n");
+        return 1;
+    }
+
+    int64_t (*bump)(void) = (int64_t (*)(void))FIND(library, "counter_bump");
+    *counter = 10;
+    printf("%lld", (long long)bump());
+    printf(" %lld\n", (long long)*counter);
+    return 0;
+}
+//--- variables-windows.steps
+$ clang loads.c -o loads | -
+sable build lib.sb --emit dylib -O0 -o counter.dll | -
+$ clang host.c counter.lib -o host | -
+$ ./host
+$ ./loads counter.dll
+sable build lib.sb --emit dylib -O3 -o fast.dll | -
+$ clang host.c fast.lib -o fast | -
+$ ./fast
+$ ./loads fast.dll
+//--- variables-linux.steps
+$ clang loads.c -ldl -o loads | -
+sable build lib.sb --emit dylib -O2 -o libcounter.so | -
+$ clang host.c libcounter.so -Wl,-rpath,$ORIGIN -o host | -
+$ ./host
+$ ./loads ./libcounter.so
+//--- variables-macos.steps
+$ clang loads.c -o loads | -
+sable build lib.sb --emit dylib -O2 -o libcounter.dylib | -
+$ clang host.c libcounter.dylib -Wl,-rpath,@executable_path -o host | -
+$ ./host
+$ ./loads ./libcounter.dylib
+//=== a-dynamic-library-gives-c-its-variables-on-linux
+//@ steps: variables-linux.steps
+//@ source: a-dynamic-library-gives-c-its-variables-on-windows
+//@ requires: os:linux clang
+//=== a-dynamic-library-gives-c-its-variables-on-macos
+//@ steps: variables-macos.steps
+//@ source: a-dynamic-library-gives-c-its-variables-on-windows
+//@ requires: os:macos clang
+//=== a-packages-dynamic-library-gives-c-its-variables-on-windows
+//@ steps: packaged.steps
+//@ requires: os:windows clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 600
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "packed",
+    version: "0.1.0",
+    targets: [.library(path: "src/lib.sb", native: .dynamicLibrary)],
+}
+//--- src/lib.sb
+module Packed
+
+@export("packed_count")
+unsafe var count: Int = 5
+
+@export("packed_name")
+let step: I32 = 3
+
+@export("packed_bump")
+public fn bump() -> Int {
+    unsafe {
+        count += Int(step)
+        return count
+    }
+}
+//--- host.c
+#include <stdio.h>
+#include <stdint.h>
+extern __declspec(dllimport) int64_t packed_count;
+extern __declspec(dllimport) const int32_t packed_name;
+int64_t packed_bump(void);
+int main(void) {
+    printf("%lld %d\n", (long long)packed_count, packed_name);
+    packed_count = 40;
+    printf("%lld", (long long)packed_bump());
+    printf(" %lld\n", (long long)packed_count);
+    return 0;
+}
+//--- packaged.steps
+sable build -q | -
+$ clang host.c target/dev/packed.lib -o dev | -
+copy target/dev/packed.dll packed.dll
+$ ./dev
+sable build -q --release | -
+$ clang host.c target/release/packed.lib -o release | -
+copy target/release/packed.dll packed.dll
+$ ./release
 //=== a-program-exports-no-main
 //@ run: check
 // C starts the program with it; a library may have one, as for a C program

@@ -6965,8 +6965,9 @@ What holds it together:
   or an `I64` is a BigInt in JavaScript, an `I32` a number. A string or an
   object goes as bytes and an address, or as a handle the page keeps a
   table of — or, waited for, as text (below).
-- **Every `@export` is the module's.** On wasm32, `@export("c")` is exported
-  too: the module's host is what calls it.
+- **Every `@export` function is the module's.** On wasm32, `@export("c")` is
+  exported too: the module's host is what calls it. An `@export` variable is
+  not: only the C linked into the module sees it by its name.
 
 #### Waiting for the page
 

@@ -4044,7 +4044,8 @@ C's, and a struct that holds one beside other fields does not cross by value.)
 `@export("name") unsafe var count: Int = 0` names a stored variable of the
 module for C, which reads and writes its storage by that name; it holds its
 initial value once the program has started. It is `unsafe` (§3), since C may
-write it from any thread.
+write it from any thread. A Windows DLL exports it as it does a function, and
+a C program that links the DLL declares it `__declspec(dllimport)`.
 A variadic C function takes `CVarArg...` (Sable.Core: the integers of up to 64
 bits, the floats, `Bool` and `RawPtr`; no other type can conform, S3224) after
 at least one fixed parameter, and an `@extern` alone may: each
@@ -4079,8 +4080,9 @@ On WebAssembly the module's host is the other side: a page's JavaScript
 (docs/05 §5.2.16). `@extern("js", "module.name")` declares a function the
 host gives, imported from `module` by `name`; `@extern("js", "name")` and
 `@extern("js")` alone import from `env`. `@export("js", "name")` is a
-function the host calls by `name`; on WebAssembly every `@export` is an
-export of the module. Both are what `"c"` is in every other way — what
+function the host calls by `name`; on WebAssembly every `@export` function is
+an export of the module, and an `@export` variable is seen by the C linked
+into it but not by the host, which calls a function to read or write it. Both are what `"c"` is in every other way — what
 crosses, `unsafe fn` for a pointer, no generics, `async` or `throws` — and
 are for wasm32 alone (S3223 elsewhere).
 

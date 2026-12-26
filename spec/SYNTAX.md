@@ -305,7 +305,7 @@ T?                  // optional
 T!                  // implicitly-unwrapped optional (interop only, discouraged)
 T&                  // reference (machine address); the one way to write one
 T&<u32>             // relative reference, 4-byte offset from the field
-T&<u16 in pool>     // relative reference from a named pool base
+T&<u16 in pool>     // relative reference from a named pool base: planned (S3003)
 T&?                 // optional reference
 T[]                 // the array: on the heap, grows and shrinks, copy-on-write;
                     // an array literal's type where nothing asks for another
@@ -1265,6 +1265,8 @@ public union Node.. {           // '..' = each value is exactly its variant's si
 }
 ```
 
+Planned: the compiler refuses the `..` (S3003) until it lays such a union out.
+
 Variable-mode values are compact and sequential in arrays, references may point
 into a payload, but the case of an existing value cannot be changed. See
 [../docs/02-memory-model.md §2.5](../docs/02-memory-model.md).
@@ -1401,8 +1403,7 @@ the C ABI story and the "just give me a bitfield" story both worse. So:
   by name, may be a set (`@flags`), and have C's layout where the integer's
   type is given. From another module a `match` on it needs no `default`.
 - **`union`** where a case carries values, if only one does, or where the
-  type is what an enum cannot be: generic, sized by its variant
-  (`union Node..`), `@noncopy` or `@inline_layout`.
+  type is what an enum cannot be: generic, `@noncopy` or `@inline_layout`.
 
 A union none of whose cases carries a value is reported by the lint
 `union_without_payload` (S3341). Changing one to an enum changes the text

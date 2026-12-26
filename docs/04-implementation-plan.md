@@ -796,7 +796,7 @@ block passed by value, is rejected (a `T&` parameter's is fine); and a
 change to a block — copied on write, or grown and moved — makes every
 view taken from it before stale, as a region's reset does its references,
 so `let kept = &bag.items[0]; bag.items.append(…); kept.value`, or
-appending to an array while iterating it, is rejected. Deferred: variant-sized unions (`union X..`), `&<u16 in pool>`
+appending to an array while iterating it, is rejected. Deferred: variant-sized unions (`union X..`), `&<u16 in pool>`, both refused until then (S3003)
 (pools are regions of inline values, which wait on them), fixed `T[k]`
 and the slice and shrink kinds inside inline structs, indexing elements
 that vary in size (they are iterated; docs/02 says so), and generic

@@ -118,8 +118,9 @@ relative link before returning, exactly as Goose does, so hostile input yields
 `None` rather than a wild reference.
 
 See [02-memory-model.md §5](02-memory-model.md) for the array family and the
-restrictions (variable-size elements are iterable but not indexable, a
-variant-sized union's case cannot be reassigned in place, etc.).
+restrictions (variable-size elements are iterable but not indexable,
+etc.). Variant-sized unions, whose case cannot be reassigned in place, are
+planned.
 
 ### Pillar 6 — Reflection you pay for by the slice
 
@@ -146,7 +147,7 @@ plugin" stories alive while keeping hello-world under a megabyte.
 | **TypeScript** | Structural unions, `type` aliases, flow-sensitive narrowing, `satisfies`, declaration-merging-free module model | Structural typing everywhere, `any` |
 | **Swift** | Protocols with associated types, `some`/`any`, ARC, value semantics, extensions, labeled arguments, `guard`, typed `throws` | Objective-C interop baggage, source-breaking evolution, whole-module optimization as a correctness crutch |
 | **Rust** | Move semantics for `@noncopy` types, exhaustive matching, `Result`-shaped errors, Cargo's manifest/lock/workspace design, trait coherence rules | Lifetime annotations, affine-by-default, `unsafe` as the universal escape hatch |
-| **Goose** | Inline recursive data layout, relative references, variant-sized unions, root inference for borrow checking, in-place construction, zero-copy load | The no-heap mandate, the single-resizable-value-per-stack constraint, C as the only backend |
+| **Goose** | Inline recursive data layout, relative references, variant-sized unions (planned), root inference for borrow checking, in-place construction, zero-copy load | The no-heap mandate, the single-resizable-value-per-stack constraint, C as the only backend |
 | **Go** | Build speed as a design requirement, one formatter with no options, toolchain as a single binary | Interface satisfaction by accident, nil zero values |
 
 ### 1.4 On Goose's benchmark claims

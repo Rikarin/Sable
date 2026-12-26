@@ -916,7 +916,7 @@ Consequences, all of them inherited from Goose:
 ```sable
 Order&              // machine address, 8 bytes
 Order&<u32>         // 4-byte offset from the field's own address
-Order&<u16 in pool> // 2-byte offset from the base of a named pool
+Order&<u16 in pool> // 2-byte offset from the base of a named pool (planned: S3003)
 Order&<u32>?        // offset 0 means null
 ```
 
@@ -974,6 +974,9 @@ takes only a `T: InlineLayout`.
 union Shape   { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[]) }
 union Shape.. { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[]) }
 ```
+
+Variable mode is planned: the compiler refuses the `..` (S3003) until it lays
+such a union out.
 
 - **Fixed mode** (`Shape`) reserves the largest payload. Values are indexable
   and the case may be reassigned in place. This is the default and what every

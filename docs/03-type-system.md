@@ -496,7 +496,7 @@ Three optimizations, all required for the standard library to be efficient:
    (`alias J = Int | (J, J)`); one through an array or a dictionary
    (`alias J = Int | J[]`) holds it elsewhere and is fine.
 
-For a variable-mode union (`union X..`):
+For a variable-mode union (`union X..`), which is planned (S3003 until then):
 
 ```
   tag:     as above

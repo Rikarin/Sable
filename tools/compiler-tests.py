@@ -287,15 +287,28 @@ def markdown_blocks(markdown):
 BATCH_LINE = 24000
 
 
+def takes_files(case):
+    """Whether the case's file goes at the end of its command line, where a
+    batch's go: not where the line says what it runs on, its own file or a
+    folder (`run: check .`), nor with `no-file`."""
+    if "no-file" in case.directives:
+        return False
+    folders = {".", "./"} | {path[:at] for path, _ in case.files for at in range(len(path)) if path[at] == "/"}
+    for argument in shlex.split(case.directives.get("run", ""))[1:]:
+        if "{file}" in argument or "{case}" in argument or argument in folders or os.path.isdir(argument.replace("{root}", ROOT)):
+            return False
+    return True
+
+
 def units(cases):
     """The runs to make: a case each, or for `batch: N`, up to N cases of a file
-    that are run alike (one file each, not on standard input) to a run, and
-    no more than fit on a command line."""
+    that are run alike (one file each, at the end of the command line, not on
+    standard input) to a run, and no more than fit on a command line."""
     found, batches, lengths = [], {}, {}  # lengths: of the paths of each file's last run
     for case in cases:
         d = case.directives
         size = int(d.get("batch") or 0)
-        if size and case.unreadable is None and (case.text is not None or len(case.files) == 1) and "stdin" not in d:
+        if size and case.unreadable is None and (case.text is not None or len(case.files) == 1) and "stdin" not in d and takes_files(case):
             alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
             group = batches.setdefault((case.test, alike), [[]])
             length = len(case_path(case)) + 3  # with its quotes and a space

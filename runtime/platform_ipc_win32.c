@@ -538,6 +538,66 @@ static PlatformHandle lock_try(const char *path) {
 
 // ---- Serial ports ----------------------------------------------------------------
 
+// IOCTL_SERIAL_GET_DTRRTS of ntddser.h, which the lean windows.h leaves
+// out: CTL_CODE(FILE_DEVICE_SERIAL_PORT, 30, METHOD_BUFFERED,
+// FILE_ANY_ACCESS). What it gives: SERIAL_DTR_STATE 1, SERIAL_RTS_STATE 2.
+#define SERIAL_GET_DTRRTS 0x001B0078u
+
+// DTR and RTS as the driver has them (this end's: GetCommModemStatus says
+// the other's lines alone), or -1 where it will not say.
+static int serial_own_lines(HANDLE handle) {
+    OVERLAPPED operation;
+    memset(&operation, 0, sizeof operation);
+    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (operation.hEvent == NULL) {
+        return -1;
+    }
+
+    ULONG state = 0;
+    DWORD got = 0;
+    BOOL done = DeviceIoControl(handle, SERIAL_GET_DTRRTS, NULL, 0, &state, (DWORD)sizeof state, &got, &operation);
+    if (!done && GetLastError() == ERROR_IO_PENDING) {
+        done = GetOverlappedResult(handle, &operation, &got, TRUE);
+    }
+
+    CloseHandle(operation.hEvent);
+    if (!done || got < sizeof state) {
+        return -1;
+    }
+
+    return (state & 1 ? SERIAL_DTR : 0) | (state & 2 ? SERIAL_RTS : 0);
+}
+
+// How the DCB is to hold the two lines this end drives, and which are up
+// after: as the settings begin them, or as they are now ('own': as the
+// driver has them; 'last': as this program last set them, RTS among them
+// while the driver drove it, under RTS/CTS). SetCommState moves both to what
+// the DCB says, which is never what SetDataTerminalReady did, so each is
+// said each time.
+static int serial_hold_lines(DCB *control, const SerialSettings *settings, int own, int last) {
+    int lines = settings->lines;
+    if (lines < 0) {
+        bool driven = control->fRtsControl == RTS_CONTROL_HANDSHAKE || control->fRtsControl == RTS_CONTROL_TOGGLE;
+        lines = driven ? (own & SERIAL_DTR) | (last & SERIAL_RTS) : own;
+    }
+
+    control->fDtrControl = lines & SERIAL_DTR ? DTR_CONTROL_ENABLE : DTR_CONTROL_DISABLE;
+    control->fRtsControl = settings->flow == 1 ? RTS_CONTROL_HANDSHAKE : lines & SERIAL_RTS ? RTS_CONTROL_ENABLE : RTS_CONTROL_DISABLE;
+    return lines & (SERIAL_DTR | SERIAL_RTS);
+}
+
+// For Sable.IO.Ports' tests, where no machine has a port: the DCB's DTR
+// control, and its RTS control times four, after a port with these controls
+// before is configured so.
+int64_t sable_ipc_serial_lines_for_tests(int64_t rts_control, int64_t own, int64_t last, int64_t flow, int64_t lines) {
+    DCB control;
+    memset(&control, 0, sizeof control);
+    control.fRtsControl = (DWORD)rts_control & 3;
+    SerialSettings settings = { 9600, 8, 0, 1, (int)flow, (int)lines };
+    serial_hold_lines(&control, &settings, (int)own, (int)last);
+    return (int64_t)control.fDtrControl | (int64_t)control.fRtsControl << 2;
+}
+
 static bool serial_configure(PlatformPipe port, const SerialSettings *settings) {
     HANDLE handle = ((WinPipe *)port)->handle;
     DCB control;
@@ -563,9 +623,10 @@ static bool serial_configure(PlatformPipe port, const SerialSettings *settings) 
     control.fParity = settings->parity != 0;
     control.fOutxCtsFlow = settings->flow == 1;
     control.fOutxDsrFlow = FALSE;
-    control.fDtrControl = DTR_CONTROL_ENABLE;
     control.fDsrSensitivity = FALSE;
-    control.fRtsControl = settings->flow == 1 ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
+    int last = ((WinPipe *)port)->lines;
+    int own = settings->lines < 0 ? serial_own_lines(handle) : 0;
+    int lines = serial_hold_lines(&control, settings, own < 0 ? last : own, last);
     control.fOutX = control.fInX = settings->flow == 2;
     control.XonChar = 0x11;
     control.XoffChar = 0x13;
@@ -583,9 +644,7 @@ static bool serial_configure(PlatformPipe port, const SerialSettings *settings) 
         return false;
     }
 
-    // Both set by the DCB (RTS by the driver, under RTS/CTS, as it may be
-    // sent to).
-    ((WinPipe *)port)->lines = SERIAL_DTR | SERIAL_RTS;
+    ((WinPipe *)port)->lines = lines;
     return true;
 }
 
@@ -626,36 +685,6 @@ static HANDLE serial_handle(PlatformPipe port) {
     }
 
     return handle;
-}
-
-// IOCTL_SERIAL_GET_DTRRTS of ntddser.h, which the lean windows.h leaves
-// out: CTL_CODE(FILE_DEVICE_SERIAL_PORT, 30, METHOD_BUFFERED,
-// FILE_ANY_ACCESS). What it gives: SERIAL_DTR_STATE 1, SERIAL_RTS_STATE 2.
-#define SERIAL_GET_DTRRTS 0x001B0078u
-
-// DTR and RTS as the driver has them (this end's: GetCommModemStatus says
-// the other's lines alone), or -1 where it will not say.
-static int serial_own_lines(HANDLE handle) {
-    OVERLAPPED operation;
-    memset(&operation, 0, sizeof operation);
-    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (operation.hEvent == NULL) {
-        return -1;
-    }
-
-    ULONG state = 0;
-    DWORD got = 0;
-    BOOL done = DeviceIoControl(handle, SERIAL_GET_DTRRTS, NULL, 0, &state, (DWORD)sizeof state, &got, &operation);
-    if (!done && GetLastError() == ERROR_IO_PENDING) {
-        done = GetOverlappedResult(handle, &operation, &got, TRUE);
-    }
-
-    CloseHandle(operation.hEvent);
-    if (!done || got < sizeof state) {
-        return -1;
-    }
-
-    return (state & 1 ? SERIAL_DTR : 0) | (state & 2 ? SERIAL_RTS : 0);
 }
 
 static int serial_lines(PlatformPipe port) {

@@ -580,6 +580,17 @@ static bool serial_open(const char *name, const SerialSettings *settings, Platfo
         return false;
     }
 
+    // Opening it has raised DTR and RTS: down again first of all, where
+    // they are to begin so. A device without them (a pseudo-terminal) has
+    // none to lower.
+    int down = (settings->lines & SERIAL_DTR ? 0 : TIOCM_DTR) | (settings->lines & SERIAL_RTS || settings->flow == 1 ? 0 : TIOCM_RTS);
+    if (down != 0 && ioctl(fd, TIOCMBIC, &down) != 0 && errno != ENOTTY && errno != EINVAL) {
+        int code = errno;
+        close(fd);
+        ipc_fail_with(code);
+        return false;
+    }
+
     if (!make_nonblocking(fd) || !serial_configure(fd, settings)) {
         NetFailure failure = net_last_failure;
         close(fd);

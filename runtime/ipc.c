@@ -263,21 +263,22 @@ int64_t sable_ipc_lock(const uint8_t *bytes, int64_t length) {
 
 // ---- Serial ports --------------------------------------------------------------------
 
-static SerialSettings serial_settings(int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow) {
-    SerialSettings settings = { baud, (int)data_bits, (int)parity, (int)stop_bits, (int)flow };
+static SerialSettings serial_settings(int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow, int lines) {
+    SerialSettings settings = { baud, (int)data_bits, (int)parity, (int)stop_bits, (int)flow, lines };
     return settings;
 }
 
 // The port opened: its sources' handles in 'ends', to read and to write
-// by, the same one twice where one does both. False failing.
-bool sable_ipc_serial_open(const uint8_t *bytes, int64_t length, int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow,
+// by, the same one twice where one does both. False failing. 'control' is
+// the flow control, and above its low byte the lines as they begin.
+bool sable_ipc_serial_open(const uint8_t *bytes, int64_t length, int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t control,
     int64_t *ends) {
     char *name = ipc_c_name(bytes, length);
     if (name == NULL) {
         return false;
     }
 
-    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, flow);
+    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, control & 0xFF, (int)(control >> 8));
     PlatformPipe made[2];
     bool opened = serial_open(name, &settings, made);
     free(name);
@@ -317,7 +318,7 @@ bool sable_ipc_serial_open(const uint8_t *bytes, int64_t length, int64_t baud, i
     return result
 
 int64_t sable_ipc_serial_configure(int64_t handle, int64_t baud, int64_t data_bits, int64_t parity, int64_t stop_bits, int64_t flow) {
-    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, flow);
+    SerialSettings settings = serial_settings(baud, data_bits, parity, stop_bits, flow, -1);
     SERIAL_CALL(handle, serial_configure((PlatformPipe)at, &settings) ? 0 : -1);
 }
 

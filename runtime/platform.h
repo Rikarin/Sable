@@ -1219,6 +1219,7 @@ typedef struct SerialSettings {
     int parity;    // none, odd, even, mark, space
     int stop_bits; // 1, 2; 3 for one and a half
     int flow;      // none, RTS/CTS, XON/XOFF
+    int lines;     // DTR and RTS (SERIAL_) as the port begins; -1 leaves them
 } SerialSettings;
 
 enum { SERIAL_DTR = 1, SERIAL_RTS = 2, SERIAL_CTS = 4, SERIAL_DSR = 8, SERIAL_RING = 16, SERIAL_CARRIER = 32 };

@@ -4750,7 +4750,11 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   or IXON/IXOFF; Linux takes termios's named rates and any other by
   termios2's BOTHER (TCSETS2, its layout asm-generic's: x86, Arm, RISC-V,
   LoongArch), macOS any by IOSSIOSPEED. Windows reads DTR and RTS by
-  IOCTL_SERIAL_GET_DTRRTS, or as last set where a driver will not say.
+  IOCTL_SERIAL_GET_DTRRTS, or as last set where a driver will not say, and
+  says both again as it configures a port, as they are (the DCB moves them);
+  they begin as `SerialOptions` says, on POSIX lowered once the opening has
+  raised them. `drain` asks `tcdrain` (FlushFileBuffers), on a thread that may
+  block, once the buffer is empty.
   Windows opens `\\.\COMn` overlapped, sets its DCB, and has a read return as
   soon as a byte has come (ReadIntervalTimeout and the multiplier MAXDWORD);
   like a pipe, a source reads and another writes. A read's limit is

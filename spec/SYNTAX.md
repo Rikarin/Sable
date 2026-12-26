@@ -2874,7 +2874,9 @@ expression of literals alone (`29 << 112`, `-(1 + 2)`, `~0`): the type of a
 `let` with one, a parameter's once the call's overload is chosen
 (`Decimal.fromBits(29 << 112)` shifts a U128), the other operand's, and an
 operand of `-`, `+` or `~` the operator's. With no context they are `Int` and
-`F64`. An array literal's literals take the element type its context asks for,
+`F64`. A shift's operands need not be of one type, so a literal that is shifted
+takes nothing from the count: `1 << n` is of the type the context asks for, or
+else an `Int`, whatever integer `n` is. An array literal's literals take the element type its context asks for,
 or else the type of its other elements: `[0x54, 0x5A, version]` with
 `version: U8` is a `U8` array. A dictionary literal's keys do so among
 themselves, and its values among theirs. Where every element is numbers written

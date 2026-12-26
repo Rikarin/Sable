@@ -734,3 +734,81 @@ fn aCursiveChainOfAnyLengthIsTurnedRound() {
         expect(glyphs.enumerated().allSatisfy { k, g in g.yOffset == 7 * k }, "\(count): \(glyphs[..<5].map { $0.yOffset })")
     }
 }
+
+// ---- Fonts whose offsets all name one table ------------------------------
+
+/// A GSUB as `gsubOf` makes one, of two lookups: the first of the type
+/// with `subtables` offsets of the one subtable, the second glyph 17 made 33.
+fn sharedGsub(_ type: Int, _ subtables: Int, _ subtable: U8[]) -> U8[] {
+    var t = gsubOf([], feature: [0, 1])
+    let list = Int(t.readU16(at: 8, endian: .Big))
+    t.removeLast(t.count - list)
+    // The second lookup first, where an offset reaches it.
+    for v in [2, 28, 6, 1, 0, 1, 8, 2, 8, 1, 33, 1, 1, 17] {
+        put16(&t, v)
+    }
+
+    for v in [type, 0, subtables] {
+        put16(&t, v)
+    }
+
+    for _ in 0..<subtables {
+        put16(&t, 6 + 2 * subtables)
+    }
+
+    t.append(contentsOf: subtable)
+    return t
+}
+
+/// A subtable of glyph 17 and one set of `rules` offsets of the one rule.
+fn sharedRules(_ rules: Int, _ rule: Int[]) -> U8[] {
+    var s: U8[] = []
+    for v in [1, 8, 1, 14, 1, 1, 17, rules] {
+        put16(&s, v)
+    }
+
+    for _ in 0..<rules {
+        put16(&s, 2 + 2 * rules)
+    }
+
+    for v in rule {
+        put16(&s, v)
+    }
+
+    return s
+}
+
+/// The rules a program tries, of a context, a chained context and a
+/// ligature, each of a glyph 99 that no text here has.
+let ruleOfType: (Int, Int[])[] = [(5, [2, 0, 99]), (6, [0, 2, 99, 0, 0]), (4, [40, 2, 99])]
+
+@test(arguments: ruleOfType)
+fn everyRuleTriedIsCounted(_ type: Int, _ rule: Int[]) {
+    let test = OpenTypeShaper(features: [Feature("test"): true])
+    // A few rules: the second lookup is applied after them.
+    let few = withGsub(sharedGsub(type, 20, sharedRules(20, rule)))
+    expect(test.shape("\u{11}\u{11}", font: few).map { Int($0.glyph.value) } == [33, 33])
+    // 18 million of a font of some 12 KB: given up long before they end,
+    // so that no lookup is applied after them either.
+    let many = withGsub(sharedGsub(type, 3000, sharedRules(3000, rule)))
+    var glyphs: ShapedGlyph[] = []
+    let made = allocations { glyphs = test.shape("\u{11}\u{11}", font: many) }
+    expect(glyphs.map { Int($0.glyph.value) } == [17, 17])
+    expect(made < 1000, "\(made) allocations")
+}
+
+@test
+fn everySubtableTriedOfAReversedLookupIsCounted() {
+    // 17 after a 99 is 33, by 30,000 subtables that are one.
+    var subtable: U8[] = []
+    for v in [1, 14, 1, 20, 0, 1, 33] {
+        put16(&subtable, v)
+    }
+
+    subtable.append(contentsOf: coverage([17]))
+    subtable.append(contentsOf: coverage([99]))
+    let test = OpenTypeShaper(features: [Feature("test"): true])
+    let text = "\u{11}".repeated(30)
+    expect(test.shape(text, font: withGsub(sharedGsub(8, 30, subtable))).allSatisfy { $0.glyph.value == 33 })
+    expect(test.shape(text, font: withGsub(sharedGsub(8, 30000, subtable))).allSatisfy { $0.glyph.value == 17 })
+}

@@ -334,6 +334,17 @@ let removedGlyph = 0xFF
 /// The deepest nesting of contextual lookups applied.
 let layoutNesting = 16
 
+/// The work a text of so many glyphs may take of a font's lookups, all its
+/// runs together: a font's offsets may all name one table, so that some
+/// kilobytes of it say they are billions of rules. Of Windows' fonts and the
+/// tests', the most a text of some hundred glyphs takes is 246 a glyph (of
+/// Segoe Script), and one glyph alone 644 (of Cascadia Code).
+fn shapingWork(_ glyphs: Int) -> Int => 4096 * glyphs + (1 << 18)
+
+/// The most glyphs of Coverage tables gone through to say where a lookup
+/// may apply: past them, it may anywhere.
+let maximumDigestEntries = 4096
+
 /// Applies GSUB's and GPOS's lookups to a run of glyphs.
 struct LayoutEngine {
     var glyphs: LayoutGlyph[]
@@ -345,6 +356,11 @@ struct LayoutEngine {
     var nextLigature: Int
     var budget: Int
     var limit: Int
+
+    /// What is left of the work the text may take (`shapingWork`): one for
+    /// each subtable and rule tried and each glyph stepped over in trying
+    /// it. At none, no lookup is applied any more.
+    var work: Int
     var removed: Bool
     var matched: Int[]
 
@@ -386,6 +402,7 @@ struct LayoutEngine {
         nextLigature = 1
         budget = 64 * glyphs.count + 4096
         limit = 32 * glyphs.count + 1024
+        work = shapingWork(glyphs.count)
         removed = false
         matched = []
         lookupMask = 0
@@ -440,30 +457,34 @@ struct LayoutEngine {
 
     /// The next glyph after `from` a lookup of the flags does not pass
     /// over, default ignorables passed too; -1 where there is none.
-    fn next(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
+    mutating fn next(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
         var j = from + 1
         while j < glyphs.count {
             if !skips(j, flag, markSet) && !glyphs[j].ignorable {
+                work -= j - from
                 return j
             }
 
             j += 1
         }
 
+        work -= j - from
         return -1
     }
 
     /// The glyph before `from` that `next` would stop at; -1 where none.
-    fn previous(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
+    mutating fn previous(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
         var j = from - 1
         while j >= 0 {
             if !skips(j, flag, markSet) && !glyphs[j].ignorable {
+                work -= from - j
                 return j
             }
 
             j -= 1
         }
 
+        work -= from - j
         return -1
     }
 
@@ -511,18 +532,11 @@ struct LayoutEngine {
         return value != 0 && data.coverage(m.base + value, glyph) >= 0
     }
 
-    /// Where the input's glyphs are, from `start` (taken as matched) and
-    /// then `count - 1` more matched by the matcher, glyphs the flags pass
-    /// over skipped (and ignorables that do not match); empty where the
-    /// input does not match.
-    fn matchInput(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Int[] {
-        var result: Int[] = []
-        return matchInput(start, count, m, flag, markSet, into: &result) ? result : []
-    }
-
-    /// Whether the input matches from `start`, where its glyphs are put in
-    /// `result` (emptied first), so that a buffer is used again.
-    fn matchInput(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int, into result: inout Int[]) -> Bool {
+    /// Whether the input matches: its glyphs, from `start` (taken as
+    /// matched) and then `count - 1` more matched by the matcher, glyphs the
+    /// flags pass over skipped (and ignorables that do not match), are put
+    /// in `result` (emptied first), so that a buffer is used again.
+    mutating fn matchInput(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int, into result: inout Int[]) -> Bool {
         result.removeAll(keepingCapacity: true)
         result.append(start)
         var j = start
@@ -549,18 +563,20 @@ struct LayoutEngine {
             }
 
             if !found {
+                work -= 1 + j - start
                 return false
             }
 
             result.append(j)
         }
 
+        work -= 1 + j - start
         return true
     }
 
     /// Whether the `count` glyphs before `start` are the backtrack
     /// sequence, the nearest first.
-    fn matchBacktrack(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Bool {
+    mutating fn matchBacktrack(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Bool {
         var j = start
         for k in 0..<count {
             j -= 1
@@ -585,15 +601,17 @@ struct LayoutEngine {
             }
 
             if !found {
+                work -= start - j
                 return false
             }
         }
 
+        work -= start - j
         return true
     }
 
     /// Whether the `count` glyphs after `end` are the lookahead sequence.
-    fn matchLookahead(_ end: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Bool {
+    mutating fn matchLookahead(_ end: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Bool {
         var j = end
         for k in 0..<count {
             j += 1
@@ -618,18 +636,25 @@ struct LayoutEngine {
             }
 
             if !found {
+                work -= j - end
                 return false
             }
         }
 
+        work -= j - end
         return true
     }
 
     /// The glyphs of the Coverage table at the offset added to the digest.
-    fn addCoverage(_ digest: inout LayoutDigest, _ at: Int) {
+    /// `entries` counts them, and the digest is of every glyph where they
+    /// are more than `maximumDigestEntries`.
+    fn addCoverage(_ digest: inout LayoutDigest, _ at: Int, _ entries: inout Int) {
         let format = data.u16(at)
         let count = data.u16(at + 2)
-        if format == 1 {
+        entries += count
+        if entries > maximumDigestEntries {
+            digest = .all
+        } else if format == 1 {
             for k in 0..<count {
                 let g = data.u16(at + 4 + 2 * k)
                 digest.add(g, g)
@@ -648,21 +673,22 @@ struct LayoutEngine {
 
     /// The digest of the glyphs the lookup's subtables may apply at: those
     /// of the coverage of each one's first glyph.
-    fn digestOf(_ lookup: LayoutLookup) -> LayoutDigest {
+    mutating fn digestOf(_ lookup: LayoutLookup) -> LayoutDigest {
         var digest = LayoutDigest.empty
+        var entries = 0
         for s in lookup.subtables {
             let type = lookup.type
             let format = data.u16(s)
             let context = substituting ? (type == 5 || type == 6) : (type == 7 || type == 8)
             if context && format == 3 {
                 if (substituting && type == 5) || (!substituting && type == 7) {
-                    addCoverage(&digest, s + data.u16(s + 6))
+                    addCoverage(&digest, s + data.u16(s + 6), &entries)
                 } else {
                     let inputAt = s + 4 + 2 * data.u16(s + 2)
-                    addCoverage(&digest, s + data.u16(inputAt + 2))
+                    addCoverage(&digest, s + data.u16(inputAt + 2), &entries)
                 }
             } else {
-                addCoverage(&digest, s + data.u16(s + 2))
+                addCoverage(&digest, s + data.u16(s + 2), &entries)
             }
 
             if digest.low == ~0 && digest.middle == ~0 && digest.high == ~0 {
@@ -670,6 +696,8 @@ struct LayoutEngine {
             }
         }
 
+        // Read some 64 times as fast as a rule is tried.
+        work -= entries / 64
         return digest
     }
 
@@ -678,6 +706,10 @@ struct LayoutEngine {
     /// not 0), passing over joiners as `featureManualJoiners` there says.
     mutating fn applyLookups(_ lookups: Int[:], masks: U16[:] = []) {
         for (n, index) in lookups.enumerated() {
+            if work <= 0 {
+                break
+            }
+
             let given = n < masks.count ? masks[n] : 0
             lookupMask = given & ~(featureManualJoiners | featurePerSyllable | featureManualNonJoiners | featureRandom)
             random = (given & featureRandom) != 0
@@ -686,19 +718,25 @@ struct LayoutEngine {
             perSyllable = (given & featurePerSyllable) != 0
             lookupSyllable = 0
             let lookup = table.lookup(index)
+            work -= 1 + lookup.subtables.count
             if lookup.subtables.isEmpty {
                 continue
             }
 
             if substituting && lookup.type == 8 {
                 var i = glyphs.count - 1
-                while i >= 0 {
+                while i >= 0 && work > 0 {
                     if masked(i) && !skips(i, lookup.flag, lookup.markSet) {
                         if perSyllable {
                             lookupSyllable = glyphs[i].syllable
                         }
 
                         for s in lookup.subtables {
+                            work -= 1
+                            if work <= 0 {
+                                break
+                            }
+
                             if reverseSubstitute(s, i, lookup.flag, lookup.markSet) {
                                 break
                             }
@@ -754,6 +792,11 @@ struct LayoutEngine {
         let type = lookup.type
         let flag = lookup.flag
         for k in 0..<lookup.subtables.count {
+            work -= 1
+            if work <= 0 {
+                return -1
+            }
+
             let s = lookup.subtables[k]
             let next = substituting ? substitute(type, s, i, flag, lookup.markSet, depth) : position(type, s, i, flag, lookup.markSet, depth)
             if next >= 0 {
@@ -776,6 +819,11 @@ struct LayoutEngine {
         }
 
         for r in 0..<count {
+            work -= 1
+            if work <= 0 {
+                break
+            }
+
             let index = data.u16(records + 4 * r)
             let lookupIndex = data.u16(records + 4 * r + 2)
             if index >= at.count {
@@ -789,6 +837,7 @@ struct LayoutEngine {
             }
 
             let lookup = table.lookup(lookupIndex)
+            work -= lookup.subtables.count
             if lookup.subtables.isEmpty {
                 continue
             }
@@ -818,6 +867,7 @@ struct LayoutEngine {
                 next -= delta
             }
 
+            work -= count
             var shifted: Int[] = []
             for j in 0..<(next + delta) {
                 shifted.append(j < at.count ? at[j] : 0)
@@ -869,6 +919,11 @@ struct LayoutEngine {
 
             let ruleSet = s + setOffset
             for r in 0..<data.u16(ruleSet) {
+                work -= 1
+                if work <= 0 {
+                    return -1
+                }
+
                 let rule = ruleSet + data.u16(ruleSet + 2 + 2 * r)
                 let count = data.u16(rule)
                 let records = data.u16(rule + 2)
@@ -877,12 +932,13 @@ struct LayoutEngine {
                 }
 
                 let m = SequenceMatcher(mode: format == 2 ? 1 : 0, array: rule + 4, base: 0, classDef: classDef)
-                let matched = matchInput(i, count, m, flag, markSet)
-                if matched.isEmpty {
-                    continue
+                var buffer = Memory.replace(&matched, with: [])
+                let found = matchInput(i, count, m, flag, markSet, into: &buffer)
+                let next = found ? applyRecords(buffer, rule + 4 + 2 * (count - 1), records, depth) : -1
+                matched = buffer
+                if found {
+                    return next
                 }
-
-                return applyRecords(matched, rule + 4 + 2 * (count - 1), records, depth)
             }
 
             return -1
@@ -896,12 +952,11 @@ struct LayoutEngine {
             }
 
             let m = SequenceMatcher(mode: 2, array: s + 8, base: s, classDef: 0)
-            let matched = matchInput(i, count, m, flag, markSet)
-            if matched.isEmpty {
-                return -1
-            }
-
-            return applyRecords(matched, s + 6 + 2 * count, records, depth)
+            var buffer = Memory.replace(&matched, with: [])
+            let found = matchInput(i, count, m, flag, markSet, into: &buffer)
+            let next = found ? applyRecords(buffer, s + 6 + 2 * count, records, depth) : -1
+            matched = buffer
+            return next
         }
 
         return -1
@@ -935,6 +990,11 @@ struct LayoutEngine {
             let ruleSet = s + setOffset
             let mode = format == 2 ? 1 : 0
             for r in 0..<data.u16(ruleSet) {
+                work -= 1
+                if work <= 0 {
+                    return -1
+                }
+
                 let rule = ruleSet + data.u16(ruleSet + 2 + 2 * r)
                 let backtrack = data.u16(rule)
                 let inputAt = rule + 2 + 2 * backtrack
@@ -946,20 +1006,15 @@ struct LayoutEngine {
                 let lookaheadAt = inputAt + 2 + 2 * (input - 1)
                 let lookahead = data.u16(lookaheadAt)
                 let recordsAt = lookaheadAt + 2 + 2 * lookahead
-                let matched = matchInput(i, input, SequenceMatcher(mode: mode, array: inputAt + 2, base: 0, classDef: inputDef), flag, markSet)
-                if matched.isEmpty {
-                    continue
+                var buffer = Memory.replace(&matched, with: [])
+                let found = matchInput(i, input, SequenceMatcher(mode: mode, array: inputAt + 2, base: 0, classDef: inputDef), flag, markSet, into: &buffer)
+                    && matchBacktrack(i, backtrack, SequenceMatcher(mode: mode, array: rule + 2, base: 0, classDef: backtrackDef), flag, markSet)
+                    && matchLookahead(buffer[buffer.count - 1], lookahead, SequenceMatcher(mode: mode, array: lookaheadAt + 2, base: 0, classDef: lookaheadDef), flag, markSet)
+                let next = found ? applyRecords(buffer, recordsAt + 2, data.u16(recordsAt), depth) : -1
+                matched = buffer
+                if found {
+                    return next
                 }
-
-                if !matchBacktrack(i, backtrack, SequenceMatcher(mode: mode, array: rule + 2, base: 0, classDef: backtrackDef), flag, markSet) {
-                    continue
-                }
-
-                if !matchLookahead(matched[matched.count - 1], lookahead, SequenceMatcher(mode: mode, array: lookaheadAt + 2, base: 0, classDef: lookaheadDef), flag, markSet) {
-                    continue
-                }
-
-                return applyRecords(matched, recordsAt + 2, data.u16(recordsAt), depth)
             }
 
             return -1
@@ -976,20 +1031,13 @@ struct LayoutEngine {
             let lookaheadAt = inputAt + 2 + 2 * input
             let lookahead = data.u16(lookaheadAt)
             let recordsAt = lookaheadAt + 2 + 2 * lookahead
-            let matched = matchInput(i, input, SequenceMatcher(mode: 2, array: inputAt + 4, base: s, classDef: 0), flag, markSet)
-            if matched.isEmpty {
-                return -1
-            }
-
-            if !matchBacktrack(i, backtrack, SequenceMatcher(mode: 2, array: s + 4, base: s, classDef: 0), flag, markSet) {
-                return -1
-            }
-
-            if !matchLookahead(matched[matched.count - 1], lookahead, SequenceMatcher(mode: 2, array: lookaheadAt + 2, base: s, classDef: 0), flag, markSet) {
-                return -1
-            }
-
-            return applyRecords(matched, recordsAt + 2, data.u16(recordsAt), depth)
+            var buffer = Memory.replace(&matched, with: [])
+            let found = matchInput(i, input, SequenceMatcher(mode: 2, array: inputAt + 4, base: s, classDef: 0), flag, markSet, into: &buffer)
+                && matchBacktrack(i, backtrack, SequenceMatcher(mode: 2, array: s + 4, base: s, classDef: 0), flag, markSet)
+                && matchLookahead(buffer[buffer.count - 1], lookahead, SequenceMatcher(mode: 2, array: lookaheadAt + 2, base: s, classDef: 0), flag, markSet)
+            let next = found ? applyRecords(buffer, recordsAt + 2, data.u16(recordsAt), depth) : -1
+            matched = buffer
+            return next
         }
 
         return -1

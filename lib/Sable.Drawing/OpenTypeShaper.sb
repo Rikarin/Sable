@@ -217,8 +217,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
         var result: ShapedGlyph[] = []
         result.reserveCapacity(glyphs.count)
+        var work = shapingWork(glyphs.count)
         if starts.count == 1 {
-            shapeRun(&glyphs, scripts[0] == 0 ? 0x44464C54 : scripts[0], rightToLeft, needs, languageTags, layout, gdef, font, &result)
+            shapeRun(&glyphs, scripts[0] == 0 ? 0x44464C54 : scripts[0], rightToLeft, needs, languageTags, layout, gdef, font, &work, &result)
             return result
         }
 
@@ -232,7 +233,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
 
             bounds.append(result.count)
-            shapeRun(&run, scripts[k], rightToLeft, needs, languageTags, layout, gdef, font, &result)
+            shapeRun(&run, scripts[k], rightToLeft, needs, languageTags, work > 0 ? layout : none, gdef, font, &work, &result)
         }
 
         if !rightToLeft {
@@ -681,8 +682,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// The glyphs of a run of the script shaped and appended to `result`,
     /// in the order they are drawn from the left: right to left
     /// (`rightToLeft`) or left to right. `needs` is what the text has, as
-    /// `runNeeds` says.
-    fn shapeRun(_ glyphs: inout LayoutGlyph[], _ scriptTag: U32, _ rightToLeft: Bool, _ needs: Int, _ languageTags: U32[:], _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ result: inout ShapedGlyph[]) {
+    /// `runNeeds` says, and `work` what is left to the text of
+    /// `shapingWork`.
+    fn shapeRun(_ glyphs: inout LayoutGlyph[], _ scriptTag: U32, _ rightToLeft: Bool, _ needs: Int, _ languageTags: U32[:], _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ work: inout Int, _ result: inout ShapedGlyph[]) {
         var shaper = shaperOf(scriptTag)
         if (shaper == myanmarShaper || shaper == universalShaper), let l = layout, l.hasSubstitutions {
             // Myanmar's and the Universal Shaping Engine's are for a font
@@ -745,6 +747,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         // The engine's are then the only reference to them, and are changed
         // where they are.
         glyphs = []
+        engine.work = work
         engine.rightToLeft = backward
         engine.vertical = vertical
         engine.scale = LayoutScale(size: size ?? 0, units: font.metrics.unitsPerEm)
@@ -811,7 +814,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                         engine.applyLookups(lookups, masks: masks)
                         for name in stage {
                             if name.hasPrefix("@") {
-                                syllabicPause(&engine.glyphs, name, shaper, &broken, forms, indic, font)
+                                syllabicPause(&engine.glyphs, name, shaper, &broken, forms, indic, font, &engine.work)
                             }
                         }
 
@@ -848,7 +851,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     applyFallback(&engine, f)
                 }
             } else if isSyllabic(shaper) {
-                syllabicPauses(&engine.glyphs, shaper, indic, font)
+                syllabicPauses(&engine.glyphs, shaper, indic, font, &engine.work)
             }
 
             engine.positions = vertical ? verticalAdvances(engine.glyphs, font, engine.scale) : advances(engine.glyphs, font, engine.scale)
@@ -888,12 +891,13 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     applyFallback(&engine, f)
                 }
             } else if isSyllabic(shaper) {
-                syllabicPauses(&engine.glyphs, shaper, indic, font)
+                syllabicPauses(&engine.glyphs, shaper, indic, font, &engine.work)
             }
 
             engine.positions = vertical ? verticalAdvances(engine.glyphs, font, engine.scale) : advances(engine.glyphs, font, engine.scale)
         }
 
+        work = engine.work
         // The `kern` table's pairs are across the page.
         if kernOn && !gposKern && !vertical && font.hasKerning {
             engine.kernPairs(font)
@@ -1088,10 +1092,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
     /// What the syllabic shaper does between GSUB's stages for a font
     /// without them: its syllables found, reordered and cleared.
-    fn syllabicPauses(_ glyphs: inout LayoutGlyph[], _ shaper: Int, _ indic: IndicPlan?, _ font: Font) {
+    fn syllabicPauses(_ glyphs: inout LayoutGlyph[], _ shaper: Int, _ indic: IndicPlan?, _ font: Font, _ work: inout Int) {
         var broken = false
         for name in ["@syllables", "@reorder", "@final", "@clear"] {
-            syllabicPause(&glyphs, name, shaper, &broken, false, indic, font)
+            syllabicPause(&glyphs, name, shaper, &broken, false, indic, font, &work)
         }
     }
 
@@ -1127,7 +1131,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// `@substituted` forgets which glyphs were substituted, `@repha` and
     /// `@pref` record those that `rphf` and `pref` substituted. The Indic
     /// shaper's (`indic` its plan) reorders again at `@final`.
-    fn syllabicPause(_ glyphs: inout LayoutGlyph[], _ name: String, _ shaper: Int, _ broken: inout Bool, _ forms: Bool, _ indic: IndicPlan?, _ font: Font) {
+    fn syllabicPause(_ glyphs: inout LayoutGlyph[], _ name: String, _ shaper: Int, _ broken: inout Bool, _ forms: Bool, _ indic: IndicPlan?, _ font: Font, _ work: inout Int) {
         if name == "@syllables" {
             if shaper == indicShaper {
                 broken = findSyllables(&glyphs, indicMachine, indicKinds, indicCategories, broken: 4, other: 5)
@@ -1140,7 +1144,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
         } else if name == "@reorder" {
             if let plan = indic {
-                reorderIndic(&glyphs, plan, broken: broken, font)
+                reorderIndic(&glyphs, plan, broken: broken, font, &work)
             } else if shaper == universalShaper {
                 if broken {
                     insertDottedCircles(&glyphs, broken: universalBroken, category: universalBase, repha: universalRepha, font)

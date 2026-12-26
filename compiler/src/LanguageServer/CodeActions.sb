@@ -149,7 +149,7 @@ extension LanguageServer {
             }
 
             actions.append(LanguageServer.action(document, "Allow '\(lintNamed)' in this file", diagnostic,
-                [LanguageServer.textEdit(document, TextSpan(start: 0, length: 0), "// sable:allow-file \(lintNamed)\n")], false))
+                [LanguageServer.textEdit(document, TextSpan(start: LanguageServer.fileStart(document), length: 0), "// sable:allow-file \(lintNamed)\n")], false))
         }
 
         actions.append(contentsOf: refactorings)
@@ -366,8 +366,20 @@ extension LanguageServer {
         return LanguageServer.textEdit(document, TextSpan(start: start, length: 0), "// sable:allow \(lint)\n\(indent)")
     }
 
+    /// Where a file's first line may be written: after its '#!' line, which
+    /// is one only at the very start (#3110).
+    static fn fileStart(_ document: LspDocument) -> Int {
+        guard document.text.hasPrefix("#!") else {
+            return 0
+        }
+
+        return document.lines.offsetOf(LspPosition(1, 0))
+    }
+
     /// The line an import goes on: after the last import, or the module
-    /// declaration, or the first (Completion.cs ImportLineOf).
+    /// declaration; else below the '#!' line and the comments the file
+    /// starts with, those a blank line sets apart from its code, as others
+    /// are the first declaration's.
     static fn importLineOf(_ document: LspDocument) -> Int {
         guard let unit = CompilationUnitSyntax.cast(document.file.root) else {
             return 0
@@ -382,11 +394,26 @@ extension LanguageServer {
             last = declared.node
         }
 
-        guard let node = last else {
-            return 0
+        if let node = last {
+            return document.lines.positionOf(node.span.end).line + 1
         }
 
-        return document.lines.positionOf(node.span.end).line + 1
+        let start = document.lines.positionOf(LanguageServer.fileStart(document)).line
+        guard let first = document.file.root.firstToken else {
+            return start
+        }
+
+        var header = start
+        for trivia in first.leadingTrivia {
+            let kind = trivia.kind as SableKind
+            if kind == .LineCommentTrivia || kind == .BlockCommentTrivia || kind == .ModuleDocCommentTrivia {
+                header = document.lines.positionOf(trivia.span.end).line + 1
+            } else if kind == .DocCommentTrivia || kind == .DirectiveTrivia {
+                break
+            }
+        }
+
+        return document.lines.positionOf(first.span.start).line > header ? header : start
     }
 
     /// The first fix of each diagnostic of a document — its type errors'

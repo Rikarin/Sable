@@ -5358,8 +5358,13 @@ known only as `any Request`.
   sketch counts one read or write in sixteen, and widens as the entries
   come to be more. By `.Lru`, it lets go of the
   entry used least lately. What has expired goes before either asks which:
-  at the hand, whatever its mark, and in the few places of the ring a write
-  to a full cache looks at besides.
+  at the hand, whatever its mark. And a cache lets go of what has expired as
+  it is written, though nobody asks for it: from when the first of a part's
+  entries may have expired, each write there looks at four places of the ring,
+  until it was all looked over, and notes when the next one does. So a cache
+  of no capacity holds little more than what is good, with no timer that a
+  finished program would wait for; one that is not written lets go of them
+  only by `removeExpired`.
   `onEvicted` is told of each entry that leaves and why (`EvictionReason`),
   outside the lock. `getOrCreate(key) { … }` makes what is missing once,
   however many tasks ask at a time: they wait for one `Promise`, and what it

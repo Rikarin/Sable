@@ -109,6 +109,8 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         CacheStore.setWord(words, wordRoom, self.share)
+        CacheStore.setWord(words, wordDue, .max)
+        CacheStore.setWord(words, wordDueNext, .max)
         let table = CacheStore.newTable(16)
         CacheStore.setWord(words, wordTable, table)
         for list in 0..<2 {
@@ -262,6 +264,18 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         // not.
         let sliding = CacheStore.word(node, nodeSliding)
         return sliding != .max && now.totalNanoseconds - Int.atomicLoad(node + nodeTouched * 8, relaxed) >= sliding
+    }
+
+    // When it goes, unless it is read before; Int.max for never.
+    static fn expiry(_ node: Int) -> Int {
+        let deadline = CacheStore.word(node, nodeDeadline)
+        let sliding = CacheStore.word(node, nodeSliding)
+        if sliding == .max {
+            return deadline
+        }
+
+        let unread = Int.atomicLoad(node + nodeTouched * 8, relaxed).saturatingAdd(sliding)
+        return unread < deadline ? unread : deadline
     }
 
     // The node read: its sliding expiration put off, and marked as read,
@@ -538,6 +552,10 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         setNode(list, i, node)
+        if list == 1 {
+            due(node)
+        }
+
         let size = CacheStore.word(node, nodeSize)
         setRing(list, ringUsed, used(list) + size)
         add(wordSize, size)
@@ -615,6 +633,11 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         CacheStore.free(old)
+        if list == 1 {
+            // The places are others now: looked at from the first.
+            put(wordSwept, 0)
+        }
+
         setRing(list, ringLength, kept)
         setRing(list, ringHand, 0)
         setRing(list, ringHoles, 0)
@@ -702,8 +725,8 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             return
         }
 
-        if now != .zero && size > free() {
-            sweep(now)
+        if at(wordDue) <= now.totalNanoseconds {
+            sweep(now.totalNanoseconds)
         }
 
         // A key new to a full W-TinyLFU cache comes in only past the door:
@@ -744,6 +767,10 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             add(wordLarge, (size > share ? size : 0) - (before > share ? before : 0))
             CacheStore.setWord(made, nodeAccessed, 1)
             setNode(list, CacheStore.word(old, nodePlace), made)
+            if list == 1 {
+                due(made)
+            }
+
             setRing(list, ringUsed, used(list) + difference)
             add(wordSize, difference)
             publish(i, made)
@@ -800,21 +827,50 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     // Some places of the main list's ring looked at, further on each time,
-    // and what has expired there let go of: what a full cache does as it is
-    // written, so that those it need not keep go before one it is asked for,
-    // though the hand comes to them later.
-    fn sweep(_ now: Duration) {
+    // and what has expired there let go of: what a cache does as it is
+    // written, so that those it need not keep go though nobody asks for them,
+    // and before one that is asked for. From when the first of them may have
+    // expired (`wordDue`) the ring is looked over once, a few places a write;
+    // what is then found to go the soonest is when it is next. As a write adds
+    // no more than one, and looks at more, what has expired and is still there
+    // is a part of what is good.
+    fn sweep(_ now: Int) {
         for _ in 0..<sweptAtOnce {
-            var i = at(wordSwept)
+            let i = at(wordSwept)
+            if i == 0 {
+                put(wordDueNext, .max)
+            }
+
             if i >= ring(1, ringLength) {
-                i = 0
+                put(wordSwept, 0)
+                put(wordDue, at(wordDueNext))
+                return
             }
 
             put(wordSwept, i + 1)
-            let node = i < ring(1, ringLength) ? self.node(1, i) : 0
-            if node != 0 && CacheStore.isExpired(node, now) {
-                drop(node, .Expired)
+            let node = self.node(1, i)
+            if node != 0 {
+                let goes = CacheStore.expiry(node)
+                if goes <= now {
+                    drop(node, .Expired)
+                } else if goes < at(wordDueNext) {
+                    put(wordDueNext, goes)
+                }
             }
+        }
+    }
+
+    // When an entry new in the main list goes, unless it is read, noted for
+    // `sweep`; the window's soon come there or go.
+    @inline(always)
+    fn due(_ node: Int) {
+        let goes = CacheStore.expiry(node)
+        if goes < at(wordDue) {
+            put(wordDue, goes)
+        }
+
+        if goes < at(wordDueNext) {
+            put(wordDueNext, goes)
         }
     }
 
@@ -1439,7 +1495,8 @@ const quietTries = 4
 // the second, the chains of nodes given back, emptied and not, which are
 // written without the lock, where the main list was last looked over for
 // what has expired, how much its entries may come to and what those larger
-// than its share do, and the window's ring.
+// than its share do, when the first of them may expire, and the first of
+// those looked over so far, and the window's ring.
 const wordTable = 0
 const wordTombstones = 1
 const wordCount = 2
@@ -1455,6 +1512,8 @@ const wordReturned = 17
 const wordSwept = 18
 const wordRoom = 19
 const wordLarge = 20
+const wordDue = 21
+const wordDueNext = 22
 const wordWindowRing = 24
 const wordWrites = 31
 
@@ -1472,7 +1531,8 @@ const ringUsed = 4
 const ringFreed = 5
 const ringHoles = 6
 
-// How many places a write to a full cache looks at for what has expired.
+// How many places a write looks at for what has expired, once something may
+// have.
 const sweptAtOnce = 4
 
 // How many nodes are kept beyond what the entries use, and how many taken

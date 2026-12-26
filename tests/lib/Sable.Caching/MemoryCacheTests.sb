@@ -866,3 +866,49 @@ async fn roomMovedBetweenPartsIsNeitherMadeNorLost(eviction: CacheEviction) {
     cache.set(-1, 1, options: CacheEntryOptions(size: 10_000))
     assertEqual(cache.get(-1), 1)
 }
+
+// Entries that expired, and that nobody asks for, go as others are set, a few
+// each time: a cache of no capacity holds little more than what is good
+// (#3886). By a sliding expiration too, but for those read meanwhile.
+@test(arguments: [false, true], [none, 100_000] as Int?[])
+async fn whatExpiresGoesAsOthersAreSet(isSliding: Bool, capacity: Int?) {
+    let clock = TestClock()
+    let gone = Atomic(0)
+    let minute = isSliding ? CacheEntryOptions(sliding: .minutes(1)) : CacheEntryOptions(expiresAfter: .minutes(1))
+    let cache = MemoryCache<Int, Int>(capacity: capacity, entryOptions: minute, clock: clock) { (_key, _value, reason) in
+        if reason == .Expired {
+            gone.add(1)
+        }
+    }
+
+    cache.set(-1, -1, options: CacheEntryOptions())
+    cache.set(-2, -2, options: CacheEntryOptions(sliding: .hours(2)))
+    for round in 0..<8 {
+        for i in 0..<1000 {
+            cache.set(round * 1000 + i, i)
+        }
+
+        // Those of the round before are expired, and all but a few gone;
+        // where some stay in W-TinyLFU's window, they are its share.
+        expect(cache.count <= 2100, "\(round): \(cache.count)")
+        assertEqual(cache.get(-2), -2)
+        assertEqual(cache.get(round * 1000 + 7), 7)
+        await clock.advance(by: .hours(1))
+    }
+
+    assertEqual(cache.get(-1), -1)
+    expect(gone.load() > 5000)
+    // What there is set in place of an old one, longer or shorter, is let go
+    // of when it says.
+    for i in 0..<100 {
+        cache.set(-10 - i, 0, options: CacheEntryOptions(expiresAfter: .days(1)))
+        cache.set(-10 - i, 1)
+    }
+
+    await clock.advance(by: .hours(1))
+    for i in 0..<20_000 {
+        cache.set(100_000 + i, i, options: CacheEntryOptions())
+    }
+
+    expect(cache.count >= 20_001 && cache.count <= 21_100, "\(cache.count)")
+}

@@ -667,6 +667,39 @@ extension LanguageServer {
         return plan
     }
 
+    /// What a property stored under another name says to stay as it was in
+    /// what its type derives (#3203): its key in a format, as an attribute.
+    /// What else is made of the names of the stored properties is refused.
+    static fn keptKey(_ place: RefactoringPlace, _ field: FieldSymbol, _ type: NamedTypeSymbol) throws(LspError) -> String {
+        if field.isStatic {
+            return ""
+        }
+
+        let known = Set(Compilation.knownAttributeNames)
+        var kept = ""
+        for attribute in type.declarations.compactMap({ GeneratorRequests.typeParts($0) }).flatMap({ $0.attributes.map { $0 } }) {
+            let name = attribute.name.node.text.trimmed()
+            if name == "reflectable" || !known.contains(name) {
+                throw place.no("'@\(name)' of '\(type.name)' may use the name of '\(field.name)', which would be stored under another")
+            }
+
+            guard name == "derive", let list = attribute.argumentList else {
+                continue
+            }
+
+            for argument in list.arguments {
+                let derived = argument.expression.node.text.trimmed()
+                if derived == "Serializable" {
+                    kept = "@serialize(rename: \"\(SerializeOptions.key(of: field, in: type))\") "
+                } else if !["Equatable", "Comparable", "Hashable", "Arbitrary", "BitPackable"].contains(derived) {
+                    throw place.no("'\(type.name)' derives '\(derived)', which uses the name of '\(field.name)', and it would be stored under another")
+                }
+            }
+        }
+
+        return kept
+    }
+
     fn encapsulateField(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
         guard let (syntax, field, type) = LanguageServer.storedAt(place), field.declaredAccessibility != .Private, let keyword = syntax.letOrVarKeyword, let binding = BindingPatternSyntax.cast(syntax.declarator.pattern.node) else {
             return none
@@ -681,6 +714,7 @@ extension LanguageServer {
             throw place.no("the type of '\(field.name)' cannot be written")
         }
 
+        let kept = try LanguageServer.keptKey(place, field, type)
         let storage = try place.name("name", "_" + field.name)
         if type.members.contains(where: { $0.name == storage }) {
             throw place.no("'\(type.name)' has a '\(storage)' already")
@@ -697,7 +731,7 @@ extension LanguageServer {
         let modifiers = syntax.modifiers.map { $0.text + " " }.joined(separator: "").replacing("( ", with: "(").replacing(" )", with: ")").replacing(" (", with: "(")
         let rest = TextSpan(from: binding.identifier.span.end, to: syntax.declarator.node.span.end)
         plan.change(document, TextSpan(from: syntax.node.span.start, to: syntax.declarator.node.span.end),
-            "private \(isStatic ? "static " : "")\(plan.copy(document, keyword.span)) \(EditPlan.declaring("storage", storage))\(plan.copy(document, rest))\n\n\(margin)\(modifiers)var \(plan.copy(document, binding.identifier.span)): \(shown) {\n\(margin)    get => \(prefix)\(EditPlan.using("storage", storage))\(setter)\n\(margin)}")
+            "\(kept)private \(isStatic ? "static " : "")\(plan.copy(document, keyword.span)) \(EditPlan.declaring("storage", storage))\(plan.copy(document, rest))\n\n\(margin)\(modifiers)var \(plan.copy(document, binding.identifier.span)): \(shown) {\n\(margin)    get => \(prefix)\(EditPlan.using("storage", storage))\(setter)\n\(margin)}")
 
         // An initializer sets what is stored.
         for node in document.file.root.descendantNodes() where InitDeclarationSyntax.cast(node) != none && place.analysis.compilation.getDeclaredSymbol(node)?.containingSymbol === type {

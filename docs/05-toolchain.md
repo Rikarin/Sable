@@ -175,6 +175,15 @@ written over. The files are changed all or none: each new text is written
 beside its file first, and where one cannot be written, or replaced, the
 others are as they were.
 
+*What is derived* from a type's stored properties by their names (#3203) is no
+reason to change it without a word. `encapsulate-field` stores the property
+under another name: where the type derives `Serializable`, with
+`@serialize(rename:)`, so that its key in files and messages is what it was;
+where it derives `Debug` or `Validatable`, is `@reflectable`, or has a
+generator's attribute, a package's own among them, it is refused, as the names
+would be other ones there. The text `"\(value)"` gives of a type that derives
+no `Debug` has the new name.
+
 *For a coding agent*, in place of what it would do with text:
 
 | To | Instead of | Call |

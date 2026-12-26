@@ -4604,7 +4604,14 @@ by what was found. What is said of an instance is the same wherever it is
 made, and what one keeps of an argument it is given is an error, said at a
 call or in the instance (`RootChecker.reportKept`), after which what that
 module lowered is lowered again in each module that reaches it
-(`CheckedFunctions.refuse`), to be said at each call. A module is lowered
+(`CheckedFunctions.refuse`), to be said at each call. An instance of a
+library function is not lowered at all where one alike was (#4302,
+SilGenAlike.sb): of types of the program's the checks on SIL can tell no
+difference between, which hold data alone (no reference, closure, region or
+object), are of no generic type, can be copied, and conform to the same
+protocols of the library, whose requirements are plain functions of such
+values. Its root summary is the other's. One given a reference or a closure
+is lowered for each type, as what it keeps is said at its calls. A module is lowered
 as the whole is, of its own files: nothing a build's unit makes only for
 another unit to ask for (no `SilUnitInfo`: its classes' describers, the
 tables and answers other units ask about), and each file's declarations

@@ -1,0 +1,262 @@
+module Compiler.SIL
+
+// The instances of the library's generic functions a check does not lower:
+// those whose type arguments the checks on SIL can tell from no others' it
+// lowered (#4302). '[K0: Int]' and '[K1: Int]' of two structs of numbers
+// have some forty functions each, of which root inference finds the same.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+/// What a check knows of the instances that are alike.
+struct AlikeInstances {
+    /// The first instance of each function lowered for arguments alike, by
+    /// the function and what the checks look at of its arguments.
+    var lowered: Dictionary<String, String> = [:]
+
+    /// What the checks look at of each of the program's types ('looksOf');
+    /// "" for one that is like no other.
+    var looks: Dictionary<NamedTypeSymbol, String> = [:]
+
+    /// Whether each protocol of the library has requirements a type can
+    /// meet only with functions that keep nothing ('keepsNothing').
+    var plain: Dictionary<NamedTypeSymbol, Bool> = [:]
+}
+
+extension SilGen {
+    /// The instance lowered already whose root summary is this one's too,
+    /// where there is one: of a function of the library, which checks
+    /// clean, so that it is lowered for the summary alone. This one is the
+    /// next's otherwise. None for one no other is like, always lowered.
+    fn alike(_ symbol: FunctionSymbol, _ model: SemanticModel, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) -> String? {
+        guard checking, evaluation == none, unspecialized[name] == none, !substitution.isEmpty, onDemand?(model.tree) == true,
+            CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(model.tree)), let baseName = names[symbol] else {
+            return none
+        }
+
+        var key = baseName
+        var ofProgram = false
+        for parameter in substitution.parameters.sorted(by: { $0.serial < $1.serial }) {
+            guard let argument = substitution.lookup(parameter), let looks = looksOf(argument, &ofProgram) else {
+                return none
+            }
+
+            key += " \(parameter.serial):" + looks
+        }
+
+        // What an instance keeps of a reference it is given is said at the
+        // calls of that instance (RootChecker.reportKept).
+        if !ofProgram || !SilGen.isGivenPlain(symbol, type) {
+            return none
+        }
+
+        if let first = instancesAlike.lowered[key] {
+            return first
+        }
+
+        instancesAlike.lowered[key] = name
+        return none
+    }
+
+    /// Whether a function is given no reference, closure or region but the
+    /// variables lent to it.
+    static fn isGivenPlain(_ symbol: FunctionSymbol, _ type: FunctionType) -> Bool {
+        let first = type.parameters.count - symbol.parameters.count
+        for (i, given) in type.parameters.enumerated() {
+            var held = given
+            let lent = i < first || symbol.parameters[i - first].modifier == .InOut || symbol.parameters[i - first].modifier == .Out
+            if lent, let address = given as? AddressType {
+                held = address.pointee
+            }
+
+            if RootChecker.holdsReference(held) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What the checks look at of a type argument: the type itself, or for a
+    /// type of the program's what they can tell of it. None for one that may
+    /// be like no other. 'ofProgram' is set where one of the program's is in it.
+    fn looksOf(_ type: TypeSymbol, _ ofProgram: inout Bool) -> String? {
+        if let array = type as? ArrayTypeSymbol {
+            if array.arrayKind != .Grow {
+                return none
+            }
+
+            return looksOf(array.elementType, &ofProgram).map { $0 + "[]" }
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return looksOf(optional.underlyingType, &ofProgram).map { $0 + "?" }
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            var parts: String[] = []
+            for element in tuple.elementTypes {
+                guard let looks = looksOf(element, &ofProgram) else {
+                    return none
+                }
+
+                parts.append(looks)
+            }
+
+            return "(" + parts.joined(separator: ", ") + ")"
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return none
+        }
+
+        if SilGen.isStandardLibraryMember(named) {
+            var parts: String[] = []
+            for argument in named.typeArguments {
+                guard let looks = looksOf(argument, &ofProgram) else {
+                    return none
+                }
+
+                parts.append(looks)
+            }
+
+            return SilGen.qualifiedName(named.originalDefinition) + (parts.isEmpty ? "" : "<" + parts.joined(separator: ", ") + ">")
+        }
+
+        ofProgram = true
+        if let known = instancesAlike.looks[named] {
+            return known.isEmpty ? none : known
+        }
+
+        let found = looksOfOwn(named)
+        instancesAlike.looks[named] = found ?? ""
+        return found
+    }
+
+    /// Of a type of the program's: a struct or an enum that holds data alone,
+    /// no reference, closure, region or object, and may be copied. What the
+    /// library asks of it is a protocol's requirement, whose witness is lowered
+    /// whoever calls it, being no generic function, and has nothing it could
+    /// keep. With it, which protocols of the library it conforms to.
+    fn looksOfOwn(_ type: NamedTypeSymbol) -> String? {
+        if type.typeKind != .Struct && type.typeKind != .Enum && type.typeKind != .Union || SilGen.isGenericHere(type) {
+            return none
+        }
+
+        guard let held = lower(type), ForwardCopies.holdsNoObject(held), !RootChecker.holdsReference(held) else {
+            return none
+        }
+
+        if let structType = held as? StructType, structType.isNoncopyable || structType.isInline || structType.deinitFunction != none || SilGen.deinitOf(type) != none {
+            return none
+        }
+
+        var protocols: String[] = []
+        for supertype in Conversions.supertypes(type) {
+            guard let asked = (supertype as? NamedTypeSymbol)?.originalDefinition, asked.typeKind == .Protocol, SilGen.isStandardLibraryMember(asked) else {
+                continue
+            }
+
+            if !keepsNothing(asked) {
+                return none
+            }
+
+            for member in asked.members {
+                guard let requirement = member as? FunctionSymbol, SilGen.isStandardLibraryMember(requirement), !SilGen.isExtensionOnly(requirement) else {
+                    continue
+                }
+
+                // One the program has for many types is lowered for what asks
+                // for it, which may be this instance alone.
+                if let witness = implementationOf(type, requirement), SilGen.isGeneric(witness) && !SilGen.isStandardLibraryMember(witness) {
+                    return none
+                }
+            }
+
+            protocols.append(asked.name)
+        }
+
+        protocols.sort()
+        return "\(type.typeKind) \(held.isTrivial) " + protocols.joined(separator: "&")
+    }
+
+    /// Whether the type, or one it is declared in, has type parameters.
+    static fn isGenericHere(_ type: NamedTypeSymbol) -> Bool {
+        var at: Symbol? = type
+        while let here = at {
+            if let owner = here as? NamedTypeSymbol, !owner.originalDefinition.typeParameters.isEmpty {
+                return true
+            }
+
+            if let function = here as? FunctionSymbol, SilGen.isGeneric(function) {
+                return true
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// Whether what meets a protocol's requirements can keep nothing it is
+    /// given: each is a function of values of the type and the library's
+    /// plain structs, which hold no reference and no object, and no function
+    /// of the program's extends the protocol by its name.
+    fn keepsNothing(_ asked: NamedTypeSymbol) -> Bool {
+        if let known = instancesAlike.plain[asked] {
+            return known
+        }
+
+        var plain = asked.typeParameters.isEmpty
+        for member in asked.members {
+            if member is TypeParameterSymbol {
+                plain = false
+                break
+            }
+
+            if !SilGen.isStandardLibraryMember(member) {
+                // It may be the default of a requirement.
+                if asked.members(named: member.name).contains(where: { SilGen.isStandardLibraryMember($0) }) {
+                    plain = false
+                    break
+                }
+
+                continue
+            }
+
+            if SilGen.isExtensionOnly(member) {
+                continue
+            }
+
+            guard let requirement = member as? FunctionSymbol, requirement.typeParameters.isEmpty else {
+                plain = false
+                break
+            }
+
+            var types = requirement.parameters.map { $0.type }
+            types.append(requirement.returnType)
+            if !types.allSatisfy({ self.isPlain($0, asked) }) {
+                plain = false
+                break
+            }
+        }
+
+        instancesAlike.plain[asked] = plain
+        return plain
+    }
+
+    /// The protocol's 'Self', or a builtin type or struct of the library's
+    /// that holds data alone.
+    fn isPlain(_ type: TypeSymbol, _ asked: NamedTypeSymbol) -> Bool {
+        if let own = asked.selfTypeParameter, type === own || type.equals(core.void) {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeArguments.isEmpty, SilGen.isStandardLibraryMember(named), named.typeKind == .Struct || named.typeKind == .Builtin, let held = lower(named) else {
+            return false
+        }
+
+        return ForwardCopies.holdsNoObject(held) && !RootChecker.holdsReference(held)
+    }
+}

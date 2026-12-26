@@ -307,3 +307,74 @@ fn whatAHandlerOfAnyNotificationThrowsIsThrown(_ publishing: PublishStrategy) as
         await expectThrows(Refused.Once) { try await mediator.publish(event) }
     }
 }
+
+// Counts down from one more each time it is asked: not Sendable.
+@injectable
+final class Growing: StreamRequestHandler {
+    alias Handled = Countdown
+    var asked: Int = 0
+    init() { }
+
+    fn handle(_ request: Countdown) -> AsyncThrowingStream<Int, any Error> {
+        asked += 1
+        return Counter().handle(Countdown(from: request.from + asked))
+    }
+}
+
+// Refuses every stream after its first: not Sendable.
+@injectable
+final class Once: StreamPipelineBehavior {
+    var asked: Int = 0
+    init() { }
+
+    fn handle<R: StreamRequest>(_ request: R, next: () throws -> AsyncThrowingStream<R.Element, any Error>) throws -> AsyncThrowingStream<R.Element, any Error> {
+        asked += 1
+        if asked > 1 {
+            throw Refused.Twice
+        }
+
+        return try next()
+    }
+}
+
+@test(arguments: [false, true])
+fn aStreamsHandlerAndBehaviorThatAreNotSendableAreTheirScopes(_ made: Bool) async throws {
+    var services = services(Trace())
+    if made {
+        services.addStreamHandler(Growing.self, lifetime: .Scoped) { _scope in Growing() }
+        services.addStreamPipelineBehavior(Once.self, lifetime: .Scoped) { _scope in Once() }
+    } else {
+        services.addStreamHandler(Growing.self, lifetime: .Scoped)
+        services.addStreamPipelineBehavior(Once.self, lifetime: .Scoped)
+    }
+
+    let provider = try services.build()
+    for _ in 0..<2 {
+        try await provider.withAsyncScope { scope in
+            let mediator = Mediator(scope)
+            var seen: Int[] = []
+            for try await n in try mediator.stream(Countdown(from: 1)) {
+                seen.append(n)
+            }
+
+            expect(seen == [2, 1])
+            expect(expectThrows(Refused.self) { _ = try mediator.stream(Countdown(from: 1)) } == .Twice)
+        }
+    }
+}
+
+@test
+fn aStreamsHandlerOrBehaviorThatIsNotSendableIsNoSingleton() {
+    let registrations: ((inout ServiceCollection) -> Void)[] = [
+        { $0.addStreamHandler(Growing.self, lifetime: .Singleton) },
+        { $0.addStreamHandler(Growing.self, lifetime: .Singleton) { _scope in Growing() } },
+        { $0.addStreamPipelineBehavior(Once.self, lifetime: .Singleton) },
+        { $0.addStreamPipelineBehavior(Once.self, lifetime: .Singleton) { _scope in Once() } },
+    ]
+    for register in registrations {
+        expectPanic("is registered as a singleton, which any thread may use, and is not Sendable") {
+            var services = ServiceCollection()
+            register(&services)
+        }
+    }
+}

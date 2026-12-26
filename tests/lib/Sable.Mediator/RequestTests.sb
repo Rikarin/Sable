@@ -310,3 +310,57 @@ fn aHandlerThatIsNotSendableIsNoSingleton() {
         services.addRequestHandler(Remembering.self, lifetime: .Singleton) { _scope in Remembering() }
     }
 }
+
+// Counts the requests it has seen, so it is no thread's but its scope's.
+@injectable
+final class Counting: PipelineBehavior {
+    var seen: Int = 0
+    init() { }
+
+    async fn handle<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
+        seen += 1
+        let answer = try await next()
+        if let number = answer as? Int, let counted = (number + 1000 * seen) as? R.Response {
+            return counted
+        }
+
+        return answer
+    }
+}
+
+// A behavior that is not Sendable is made for each scope that sends, or each
+// request, and wraps the handler as any other does.
+@test(arguments: [(ServiceLifetime.Scoped, 2001), (ServiceLifetime.Transient, 1001)])
+fn aBehaviorThatIsNotSendableIsItsScopes(_ lifetime: ServiceLifetime, _ second: Int) async throws {
+    for made in [false, true] {
+        var services = services(Trace())
+        services.addRequestHandler(Remembering.self)
+        if made {
+            services.addPipelineBehavior(Counting.self, lifetime: lifetime) { _scope in Counting() }
+        } else {
+            services.addPipelineBehavior(Counting.self, lifetime: lifetime)
+        }
+
+        let provider = try services.build()
+        for _ in 0..<2 {
+            try await provider.withAsyncScope { scope in
+                let mediator = Mediator(scope)
+                expect(try await mediator.send(Increment(1)) == 1001)
+                expect(try await mediator.send(Increment(1)) == second)
+            }
+        }
+    }
+}
+
+@test
+fn aBehaviorThatIsNotSendableIsNoSingleton() {
+    expectPanic("PipelineBehavior is registered as a singleton, which any thread may use, and is not Sendable") {
+        var services = ServiceCollection()
+        services.addPipelineBehavior(Counting.self, lifetime: .Singleton)
+    }
+
+    expectPanic("is registered as a singleton, which any thread may use, and is not Sendable") {
+        var services = ServiceCollection()
+        services.addPipelineBehavior(Counting.self, lifetime: .Singleton) { _scope in Counting() }
+    }
+}

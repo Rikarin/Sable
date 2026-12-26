@@ -239,22 +239,29 @@ extension Binder {
         return TypeBinder.rethrownType(types)
     }
 
-    /// True when one of the throwing arguments is a parameter of the
-    /// function being bound, which is what lets one 'rethrows' function
-    /// pass its closure on to another.
+    /// True when what the throwing arguments throw comes from the parameters
+    /// of the function being bound, which is what lets one 'rethrows'
+    /// function pass its closure on to another. One that throws an error of
+    /// its own beside it makes the call throw that.
     fn passesOwnParameter(_ arguments: BoundExpression[]) -> Bool {
+        var passes = false
         for argument in arguments {
-            if let function = argument.type as? FunctionTypeSymbol, function.thrownType != none, isRethrowSource(argument) {
-                return true
+            if let thrown = (argument.type as? FunctionTypeSymbol)?.thrownType, !throwsNothing(thrown) {
+                if !isRethrowSource(argument) {
+                    return false
+                }
+
+                passes = true
             }
         }
 
-        return false
+        return passes
     }
 
     /// Whether an expression is one of the throwing closures a 'rethrows'
-    /// body is allowed to throw through: its own parameters, and the
-    /// locals that hold one.
+    /// body is allowed to throw through: its own parameters, the locals
+    /// that hold one, and a closure that throws only what those throw,
+    /// '{ try body($0) }' (#2521).
     fn isRethrowSource(_ expression: BoundExpression) -> Bool {
         if let conversion = expression as? BoundConversion {
             return isRethrowSource(conversion.operand)
@@ -268,13 +275,17 @@ extension Binder {
             return rethrowSources.contains(where: { $0 === access.local })
         }
 
+        if let closure = expression as? BoundClosure {
+            return closure.rethrowsOnly || (closure.wrapped.map { isRethrowSource($0) } ?? false)
+        }
+
         return false
     }
 
     /// Notes that a name now holds a closure the body may rethrow from,
     /// when the value it was given was one.
     fn trackRethrowSource(_ name: Symbol, _ value: BoundExpression?) {
-        guard rethrowing, let given = value else {
+        guard !rethrowSources.isEmpty, let given = value else {
             return
         }
 
@@ -726,6 +737,12 @@ extension Binder {
                 errorLocal = caught
             }
 
+            // What the closure parameters threw, under the name it has here.
+            let named = errorLocal ?? (pattern as? BoundBindingPattern)?.local ?? (pattern as? BoundTypeTestPattern)?.local
+            if thrownByBody != none && !threwOwn, let caught = named {
+                rethrownErrors.append(caught)
+            }
+
             var guardExpression: BoundExpression? = none
             if let clauseWhere = clause.whereClause {
                 guardExpression = bindWhere(clauseWhere.condition)
@@ -868,7 +885,11 @@ extension Binder {
         effects += 1
         thrownInBody = TypeBinder.errorUnion(thrownInBody, value.type)
         noteThrown(value.type, expression.node.span)
-        threwOwnError = true
+
+        // 'throw error', what a 'catch' was given by a 'do' that threw only
+        // what the closure parameters throw, is no error of its own (#2521).
+        let passesOn = passesErrorOn(value)
+        threwOwnError = threwOwnError || !passesOn
         if tryDepth > 0 && canThrowHere() {
             threwInTry = true
         }
@@ -878,13 +899,27 @@ extension Binder {
             checkErrorFits(value.type, expression.node.span, "this")
         }
 
-        if rethrowing && catchDepth == 0 && !rethrownAlso {
+        if rethrowing && catchDepth == 0 && !rethrownAlso && !passesOn {
             error(.ERR_RethrowsThrowsItsOwn, throwKeyword.span, "a 'rethrows' function may only throw what one of its own closure parameters throws")
         } else if !canThrowHere() {
             reportNowhere(throwKeyword.span, "this function does not declare 'throws', so it cannot throw")
         }
 
         return BoundThrow(statement, value)
+    }
+
+    /// Whether what is thrown is the error of a 'catch' whose 'do' threw
+    /// only what a rethrow source throws.
+    fn passesErrorOn(_ value: BoundExpression) -> Bool {
+        if let conversion = value as? BoundConversion {
+            return passesErrorOn(conversion.operand)
+        }
+
+        guard let access = value as? BoundLocalAccess else {
+            return false
+        }
+
+        return rethrownErrors.contains(where: { $0 === access.local })
     }
 
     // -----------------------------------------------------------------------

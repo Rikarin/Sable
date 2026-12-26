@@ -3265,7 +3265,10 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   function that `throws`, in a closure or a `do` that throws an `any Error`
   as well, and a function that `throws(Counter)` is no value of a type that
   `throws`. A `throws(Counter)` keeps the type, so it may throw any.
-- `rethrows` means "throws iff a closure parameter throws". `rethrows(E)`
+- `rethrows` means "throws iff a closure parameter throws". Its body may throw
+  what a closure of its own throws that throws only what the parameters do,
+  `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given
+  by a `do` that threw nothing else. `rethrows(E)`
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an
   array with closures that cannot throw it needs no `try`.

@@ -6,6 +6,7 @@ module FilterTests
 import Sable.Diagnostics
 import Sable.Logging
 import Sable.Testing
+import Sable.Time
 
 fn sample() -> LogEvent {
     let order = LogValue.Structure(type: "Order", properties: [LogProperty("Total", .Float(120.5)), LogProperty("Customer", .Structure(type: none, properties: [LogProperty("Name", .Text("Ann"))]))])
@@ -75,4 +76,53 @@ fn whatIsNotAnExpressionIsAnError(_ text: String) {
     } catch {
         expect(error.text == text && !error.reason.isEmpty && error.description().contains(error.reason), error.description())
     }
+}
+
+fn request() -> LogEvent {
+    var event = LogEvent(level: .Error, template: "{StatusCode}", properties: [
+        LogProperty("StatusCode", .Int(503)), LogProperty("Path", .Text("/api/orders")), LogProperty("http.route", .Text("/api/{id}")),
+        LogProperty("http", .Structure(type: none, properties: [LogProperty("route", .Text("inner")), LogProperty("method", .Text("GET"))])),
+        LogProperty("Tags", .Sequence([.Text("a"), .Text("b")])), LogProperty("Nothing", .Null), LogProperty("Full", .Text("50%")),
+        LogProperty("Half", .Text("50 of 100")), LogProperty("Low", .Text("a_b")), LogProperty("odd name", .Structure(type: none, properties: [LogProperty("x y", .Int(1))])),
+    ], timestamp: try! UtcDateTime.parse("2026-01-31T08:00:00Z"))
+    event.traceId = TraceId(high: 0, low: 0xAB)
+    event.spanId = none
+    return event
+}
+
+// Lists, functions, the time, the ids, and a name of any kind (#4091).
+@test(arguments: [
+    ("StatusCode in [500, 503]", true), ("StatusCode in [500, 502]", false), ("StatusCode not in [500, 502]", true), ("StatusCode not in [503]", false),
+    ("StatusCode in []", false), ("StatusCode not in []", true), ("Missing in [1]", false), ("Missing not in [1]", false),
+    ("Path in ['/API/ORDERS']", false), ("Path in ['x', '/API/ORDERS'] ci", true), ("Path IN ['x'] ci or true", true), ("Level in [Error, Fatal]", true),
+    ("@l in ['Warning']", false), ("StatusCode in [StatusCode]", true),
+    ("StartsWith(Path, '/api')", true), ("StartsWith(Path, '/API')", false), ("startswith(Path, '/API') ci", true), ("EndsWith(Path, 'orders')", true),
+    ("Contains(Path, 'pi/o')", true), ("Contains(Path, 'x')", false), ("not Contains(Path, 'x') and Contains(@m, '503')", true),
+    ("Contains(StatusCode, '5')", false), ("Contains(Path, 5)", false), ("Contains(Missing, '')", false),
+    ("Length(Path) > 3", true), ("Length(Tags) = 2", true), ("Length(StatusCode) = 3", false), ("Length(Path) in [11]", true),
+    ("Has(Nothing)", true), ("Has(Missing)", false), ("Has(Nothing) and Nothing is null", true),
+    ("@t > '2026-01-30T00:00:00Z'", true), ("@t = '2026-01-31T08:00:00Z'", true), ("'2026-01-31T09:00:00Z' <= @t", false), ("@t is not null", true),
+    ("@t in ['2026-01-31T08:00:00Z']", true), ("@t = Path", false),
+    ("@tr = '000000000000000000000000000000ab'", true), ("@tr is null", false), ("@sp is null", true),
+    ("http.route = '/api/{id}'", true), ("http.method = 'GET'", true), ("http.none is null", true), ("@p['http.route'] = '/api/{id}'", true),
+    ("@p['http']['route'] = 'inner'", true), ("@p['odd name']['x y'] = 1", true), ("@p['Error'] is null", true), ("Has(@p['http'])", true),
+    ("Full like '50%%'", true), ("Half like '50%%'", false), ("Half like '50%'", true), ("Full like '%%%'", false), ("Full like '50_'", true),
+    ("Low like 'a__b'", true), ("Path like '/api__orders'", false), ("Path like '/api_orders'", true), ("Path not like '%x%'", true),
+])
+fn whatAFilterNeedsIsThere(_ text: String, _ matches: Bool) {
+    expect(try! FilterExpression.parse(text).matches(request()) == matches, text)
+}
+
+@test(arguments: [
+    ("StatusCode in 500", "'in' not followed by a list: [1, 2]"), ("StatusCode in [500", "a ',' or a ']' expected in a list, and the end found"),
+    ("StatusCode in [500 503]", "a ',' or a ']' expected in a list, and 503 found"), ("StatusCode in [500,]", "an operand expected, and ] found"),
+    ("StatusCode not 5", "'not' after an operand, and no 'like' or 'in'"), ("Upper(Path) = 'A'", "no function 'Upper'"),
+    ("Contains(Path)", "Contains is of two: Contains(text, part)"), ("Length(Path, 1) = 1", "a ')' expected after what Length is of"),
+    ("Length(Path) ci > 1", "more after the expression's end: ci"), ("@t > 'yesterday'", "'yesterday' is not a time, as '2026-01-31T08:00:00Z' is"),
+    ("@p = 1", "'@p' not followed by a property's name: @p['name']"), ("@p['a' = 1", "'@p' not followed by a property's name: @p['name']"),
+    ("@p[1] = 1", "'@p' not followed by a property's name: @p['name']"), ("Path, 1", "more after the expression's end: ,"), ("[1]", "an operand expected, and [ found"),
+])
+fn whatIsWrongIsSaid(_ text: String, _ reason: String) {
+    let error = expectThrows(FilterError.self) { _ = try FilterExpression.parse(text) }
+    expect(error?.reason == reason, "\(error:?)")
 }

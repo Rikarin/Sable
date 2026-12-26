@@ -4506,8 +4506,11 @@ $row
   has them too. What a program puts in a message's own text is not masked.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
-  context; `FilterExpression` is Serilog.Expressions' language
-  (`@l = 'Error' and StatusCode >= 500`, `like`, `in`, `ci`, functions).
+  context; `FilterExpression` is the part of Serilog.Expressions' language a
+  filter needs (`@l = 'Error' and StatusCode >= 500`; `like`, `in [..]`,
+  `is null`, `ci`; `Contains`, `StartsWith`, `EndsWith`, `Length`, `Has`;
+  `@t`, `@tr`, `@sp`, `@p['any name']`). Its other functions, arithmetic,
+  `if`, wildcards (`Items[?]`) and object literals are not there.
 - **Sinks never block the caller.** Each has a bounded queue and a task that
   sends it batches (a size and a period), retries with backoff, and counts
   what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`

@@ -182,14 +182,10 @@ extension SilGen {
         }
 
         if let constructed = type as? NamedTypeSymbol, constructed.isConstructed, let endless = endlessType(constructed) {
-            let definition = constructed.originalDefinition
-            if endlessTypes.insert(definition) {
-                var at: SyntaxNode? = none
-                if !definition.declarations.isEmpty {
-                    at = definition.declarations[0]
-                }
-
-                addAnchored(.error(.ERR_EndlessInstantiation, definition.location ?? TextSpan(start: 0, length: 0), endless), at)
+            if endlessTypes.insert(constructed.originalDefinition) {
+                let place = writtenByProgram(constructed.originalDefinition)
+                addAnchored(.error(.ERR_EndlessInstantiation, place.location ?? TextSpan(start: 0, length: 0), endless), place.declarations.first)
+                laysOutEndless = laysOutEndless || !diagnosticBag.isSuppressed
             }
 
             types.set(type, none)
@@ -290,6 +286,26 @@ extension SilGen {
         return none
     }
 
+    /// The type an endless one is reported at: itself, or, of the standard
+    /// library's, the last of the program's that needs it, which is the
+    /// program's to change.
+    fn writtenByProgram(_ definition: NamedTypeSymbol) -> NamedTypeSymbol {
+        var at = loweringTypes.count
+        var type = definition
+        while let file = compilation.fileOf(type), SilGen.isStandardLibrary(file) {
+            if at == 0 {
+                return definition
+            }
+
+            at -= 1
+            if let outer = loweringTypes[at] as? NamedTypeSymbol {
+                type = outer.originalDefinition
+            }
+        }
+
+        return type
+    }
+
     /// Why a copy of a generic type would be one of an endless series, or
     /// none: lowering it is needed by lowering a copy of the same type
     /// whose type arguments it grows from — 'Tree<T>' with a case that
@@ -298,17 +314,13 @@ extension SilGen {
     /// is laid out once for each set of type arguments, so its layout would
     /// never be finished.
     fn endlessType(_ type: NamedTypeSymbol) -> String? {
-        if loweringTypes.count >= SilGen.maxInstanceDepth {
-            return "'\(type.toDisplayString())' is reached through more than \(SilGen.maxInstanceDepth) types, each needing the next to be laid out: "
-                + "a generic type is laid out once for each set of type arguments it is used with, so this would not finish compiling"
-        }
-
         // Only the types lowered since the last that is generic in nothing
         // count: such a type is entered before anything it reaches is
         // lowered, so it is never lowered twice in one chain, and what comes
         // after it has type arguments it wrote, not ones grown from those
         // before it. 'RawPtr<Item>' naming 'Item', whose table of functions
-        // takes a 'RawPtr<RawPtr<Item>>', is no growth (#1190).
+        // takes a 'RawPtr<RawPtr<Item>>', is no growth (#1190); nor is a
+        // chain of any length of classes that refer to one another (#2228).
         var start = loweringTypes.count
         while start > 0 {
             if let plain = loweringTypes[start - 1] as? NamedTypeSymbol, plain.typeParameters.isEmpty {
@@ -316,6 +328,11 @@ extension SilGen {
             }
 
             start -= 1
+        }
+
+        if loweringTypes.count - start >= SilGen.maxInstanceDepth {
+            return "'\(type.toDisplayString())' is reached through more than \(SilGen.maxInstanceDepth) types, each needing the next to be laid out: "
+                + "a generic type is laid out once for each set of type arguments it is used with, so this would not finish compiling"
         }
 
         for at in start..<loweringTypes.count {

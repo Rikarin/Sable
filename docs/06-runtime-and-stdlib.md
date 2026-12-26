@@ -5023,7 +5023,9 @@ provider.withScope { scope in
   which each service is a function that calls initializers and functions by
   name. Each is a `Provides<Service>` for what it gives — the provider, what
   needs no scope — and `resolve` is a `ServiceContainer`'s `where Self:
-  Provides<Service>`, so asking for anything else does not compile. Keyed
+  Provides<Service>`, so asking for anything else does not compile. A public
+  container is no `Provides` of a service its module keeps to itself: such a
+  one is resolved in the module alone. Keyed
   services are got by `find(_:key:)`, and those with several registrations by
   `resolveAll`.
 - **Checked at compile time**, each error with the way to it and where it

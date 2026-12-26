@@ -2152,8 +2152,9 @@ Sable.Data          the database provider interface (ADO.NET's
                     SqlState and DataErrorKind, ConnectionString,
                     TransactionOptions; DataSource (pooled on AsyncPool,
                     PoolOptions); TestDriver, scripted, in memory (below)
-Sable.Process       Command (arguments, rawArgument, environment,
-                    directory, streams;
+Sable.Process       Command (program and directory by text or
+                    path, arguments, rawArgument, environment, all of
+                    which can be read back, streams;
                     detached, processGroup, noWindow, userId, groupId,
                     user(_:password:), priority, affinity, terminal; spawn,
                     output, status), Child (piped

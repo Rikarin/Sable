@@ -383,6 +383,9 @@ by a closure that changes it, wherever that may be called from (docs/03 §3.5);
 `if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
 are lowered to a nominal tagged union.
+A union that mentions itself, as `Json` does, is one type and uses no type
+parameter of what it is declared in (S2005): a generic `union` is a type for
+each.
 
 ---
 

@@ -468,6 +468,13 @@ fn hexValue(_ byte: U8) -> U8? {
     return none
 }
 
+/// The root as the file system's calls take it: an empty one is the current
+/// directory, which they know as ".".
+fn rootText(_ root: some PathLike) -> String {
+    let text = root.systemText
+    return text.isEmpty ? "." : text
+}
+
 /// The rest of the request's path under the prefix; none if it is not
 /// under it.
 fn underPrefix(_ path: String, _ under: String) -> String? {
@@ -517,17 +524,19 @@ public final class StaticFileMiddleware: Middleware {
     public let options: StaticFileOptions
 
     /// The root as the file system's calls take it, to which each request's
-    /// names are added.
+    /// names are added; "." for an empty one.
     let base: String
 
     /// The options' `Cache-Control`, written once.
     let cacheControl: String?
 
+    /// The middleware of the file system's files under the root: a
+    /// directory's path, the current one for an empty path.
     public init(_ files: any FileSystem, root: some PathLike, options: StaticFileOptions = StaticFileOptions()) {
         cacheControl = options.cacheControl.map { "\($0)" }
         self.files = files
         self.root = root.filePath
-        base = root.systemText
+        base = rootText(root)
         self.options = options
     }
 
@@ -548,7 +557,7 @@ public final class StaticFileMiddleware: Middleware {
 
         var path = base
         for segment in segments {
-            path += "/" + segment
+            path = pathInside(path, segment)
         }
 
         guard let found = try? files.metadata(path), haveOwnNames(segments) else {
@@ -562,7 +571,7 @@ public final class StaticFileMiddleware: Middleware {
                 var headers = HttpHeaders()
                 headers.add("Location", localUrl(request.path + "/", request.query))
                 headers.add("Content-Length", "0")
-                if (options.defaultFiles.contains { (try? self.files.metadata(path + "/" + $0))?.isFile ?? false }) || options.directoryBrowsing {
+                if (options.defaultFiles.contains { (try? self.files.metadata(pathInside(path, $0)))?.isFile ?? false }) || options.directoryBrowsing {
                     return HttpResponse(.movedPermanently, headers: headers)
                 }
 
@@ -570,9 +579,10 @@ public final class StaticFileMiddleware: Middleware {
             }
 
             for name in options.defaultFiles {
-                if let file = try? files.metadata(path + "/" + name) {
+                let own = pathInside(path, name)
+                if let file = try? files.metadata(own) {
                     if file.isFile {
-                        return try serve(request, path + "/" + name, name, file)
+                        return try serve(request, own, name, file)
                     }
                 }
             }
@@ -609,7 +619,7 @@ public final class StaticFileMiddleware: Middleware {
                 }
             }
 
-            directory += "/" + segment
+            directory = pathInside(directory, segment)
         }
 
         return true
@@ -692,7 +702,7 @@ public final class StaticFileMiddleware: Middleware {
                 continue
             }
 
-            let isDirectory = (try? files.metadata(path + "/" + name))?.isDirectory ?? false
+            let isDirectory = (try? files.metadata(pathInside(path, name)))?.isDirectory ?? false
             let end = isDirectory ? "/" : ""
             page += "<li><a href=\"\(PercentEncoding.encode(name, .Component))\(end)\">\(Html.escape(name))\(end)</a></li>\n"
         }
@@ -786,24 +796,26 @@ public final class StaticAssets: Middleware {
         byFingerprinted = printed
     }
 
-    /// The assets of the files under the root, read and fingerprinted now.
+    /// The assets of the files under the root, read and fingerprinted now;
+    /// an empty root is the current directory.
     public static fn scan(
         _ files: any FileSystem, root: some PathLike, requestPath: String = "", options: StaticFileOptions = StaticFileOptions()
     ) throws(IoError) -> StaticAssets {
         var found: StaticAsset[] = []
         var pending = [""]
-        let base = root.systemText
+        let base = rootText(root)
         let compression = ResponseCompressionOptions()
         while !pending.isEmpty {
             let directory = pending.removeLast()
-            let full = directory.isEmpty ? base : base + "/" + directory
+            let full = directory.isEmpty ? base : pathInside(base, directory)
             for name in try files.list(full) {
                 if !options.serveHiddenFiles && name.hasPrefix(".") {
                     continue
                 }
 
                 let relative = directory.isEmpty ? name : directory + "/" + name
-                let metadata = try files.metadata(full + "/" + name)
+                let path = pathInside(full, name)
+                let metadata = try files.metadata(path)
                 if metadata.isDirectory {
                     pending.append(relative)
                     continue
@@ -822,7 +834,7 @@ public final class StaticAssets: Middleware {
                     continue
                 }
 
-                let bytes = try files.readBytes(full + "/" + name)
+                let bytes = try files.readBytes(path)
                 let print = StaticAssets.fingerprint(bytes)
                 var brotli: U8[]? = none
                 var gzip: U8[]? = none

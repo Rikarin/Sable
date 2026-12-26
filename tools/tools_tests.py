@@ -5,8 +5,8 @@ tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
-on; how tools/compiler-tests.py sends a console event; and how tools/spelling/ respells files and
-a branch's commits.
+on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
+a branch's commits; and what tools/conformance/grpc/run.py makes of a client that ends early.
 
     python -I tools/tools_tests.py
 """
@@ -498,6 +498,46 @@ class ALanguageServerThatAnswersWrongly(unittest.TestCase):
 
     def test_one_late_answer_is_not_the_percentile(self):
         self.assertEqual(lsp_bench.percentile([1.0] * 38 + [50.0] * 2, 95), 1.0)
+
+
+class AGrpcClientThatEndsEarly(unittest.TestCase):
+    """conformance/grpc/run.py's tally of the cases it asked for."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.grpc = load("conformance/grpc/run.py")
+
+    def tallied(self, lines, status):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            result = self.grpc.tally(["empty_unary", "large_unary", "ping_pong"], lines, status)
+        return result, said.getvalue()
+
+    def test_every_case_passed(self):
+        self.assertEqual(self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 0), (0, "interop: 3 passed, 0 failed\n"))
+
+    def test_a_case_nothing_is_said_of_has_failed(self):
+        for status in (0, 134):
+            result, said = self.tallied(["ok empty_unary"], status)
+            self.assertEqual(result, 1)
+            self.assertIn("failed large_unary: ", said)
+            self.assertIn("failed ping_pong: ", said)
+            self.assertIn("interop: 1 passed, 2 failed", said)
+
+    def test_a_client_that_said_nothing_has_failed_every_case(self):
+        result, said = self.tallied([], 134)
+        self.assertEqual(result, 1)
+        self.assertIn("interop: 0 passed, 3 failed", said)
+
+    def test_a_case_that_failed_is_counted_once(self):
+        result, said = self.tallied(["ok empty_unary", "failed large_unary: a: b", "ok ping_pong"], 1)
+        self.assertEqual(result, 1)
+        self.assertEqual(said, "failed large_unary: a: b\ninterop: 2 passed, 1 failed\n")
+
+    def test_an_end_that_is_no_cases_has_failed(self):
+        result, said = self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 134)
+        self.assertEqual(result, 1)
+        self.assertIn("the client ended with 134 after its last case", said)
 
 
 if __name__ == "__main__":

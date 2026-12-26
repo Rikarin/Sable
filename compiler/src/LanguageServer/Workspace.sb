@@ -29,6 +29,7 @@ final class LspDocument {
     let version: Int?
     let isOpen: Bool
     let linesKnown: OnceCell<LineIndex> = OnceCell()
+    let isScriptKnown: OnceCell<Bool> = OnceCell()
 
     init(_ uri: String, _ file: SourceFile, _ version: Int?, _ isOpen: Bool) {
         self.uri = uri
@@ -40,6 +41,32 @@ final class LspDocument {
     var text: String => file.parsed.text
 
     var lines: LineIndex => linesKnown.getOrInit { LineIndex(file.parsed.text) }
+
+    /// Whether a file of no package read is a program of its own, as 'sable
+    /// run' compiles one: it has top-level statements (#3140). A file with a
+    /// 'package.sb' above it is none: that package cannot be read just now,
+    /// and its 'main.sb' uses its other files all the same.
+    var isScript: Bool => isScriptKnown.getOrInit {
+        guard let unit = CompilationUnitSyntax.cast(file.root), Compilation.firstTopLevelStatement(unit) != none else {
+            return false
+        }
+
+        var at = LspWorkspace.pathOf(uri).map { Path.directory(LspWorkspace.fullPath($0)) } ?? ""
+        while !at.isEmpty {
+            if ManifestFiles.has(at, ManifestFiles.packageFile) {
+                return false
+            }
+
+            let up = Path.directory(at)
+            if up == at {
+                break
+            }
+
+            at = up
+        }
+
+        return true
+    }
 
     /// The same document with another tree or version.
     fn with(file: SourceFile, version: Int?) -> LspDocument => LspDocument(uri, file, version, isOpen)
@@ -65,8 +92,21 @@ struct LspSnapshot {
 
     fn find(_ uri: String) -> LspDocument? => documents[LspWorkspace.keyOf(uri)]
 
-    /// Which compilation a document is in (ProjectLayout.keyOf).
-    fn keyOf(_ document: LspDocument) -> String => layout.keyOf(LspWorkspace.pathOf(document.uri))
+    /// Which compilation a document is in: its package's directory; in no
+    /// package, a script's own key, and 'loose' for the files with no
+    /// top-level statements, which are compiled together.
+    fn keyOf(_ document: LspDocument) -> String {
+        if let project = layout.projectOf(LspWorkspace.pathOf(document.uri)) {
+            return project.directory
+        }
+
+        return document.isScript ? LspWorkspace.keyOf(document.uri) : ProjectLayout.loose
+    }
+
+    /// Whether a compilation is that of a script that is not open.
+    fn isClosedScript(_ key: String) -> Bool {
+        return key != ProjectLayout.loose && layout.project(key) == none && !(documents[key]?.isOpen ?? false)
+    }
 
     /// The documents ordered by URI, as the C# orders them.
     var byUri: LspDocument[] {

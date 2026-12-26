@@ -3183,8 +3183,12 @@ under the root — found by its manifest, `package.sb` or `workspace.sb`, and
 resolved as `sable check` resolves it — is a compilation of its own: its
 files, parsed with the features it is built with by default, and every
 library file of every package it depends on (path, registry or vendored,
-with theirs), so the members of a workspace are compiled apart. Files in no
-package are one loose program, as before. Each compilation has the library
+with theirs), so the members of a workspace are compiled apart. A script,
+a file in no package that has top-level statements, is a compilation of its
+own, as `sable run` compiles it (#3140); the other files in no package, and
+those of a package whose manifest cannot be read, are one loose program.
+Scripts nobody opened are analyzed one at a time, after everything else, and
+their analyses are not kept. Each compilation has the library
 modules its trees import (the library's trees are shared, parsed once). A
 change to a manifest or to `sable.lock` reads the packages again. Edits are incremental
 (`TextDocumentSyncKind.Incremental`) and reparsed by the incremental parser;

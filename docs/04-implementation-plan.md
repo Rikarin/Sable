@@ -3318,11 +3318,14 @@ member at a time.
   `initializationOptions` say `prompts`.
 
   No edit is given untried: the plan is made into new texts, the packages it
-  reaches are compiled with them, and it is refused where there is a new
+  reaches are compiled with them, the files it changes are lowered for the
+  checks of moves and references, and it is refused where there is a new
   error, where a name in what it changed or moved would name another
   declaration than it did, a closure's `$0` among them, where a literal, a
   closure or a local would be of another type, where a comment would be lost,
-  or where a doc example that mentions what changed no longer compiles.
+  or where a doc example that mentions what changed no longer compiles. A
+  package of more than a megabyte is lowered only where a member written has
+  an `&`, a value that cannot be copied, a reference or a slice.
 
   That compares names and types, not what happens when. So a refactoring that
   writes an expression elsewhere first asks what evaluating it may do and what

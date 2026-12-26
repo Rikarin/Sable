@@ -14,6 +14,7 @@ module Compiler.Symbols
 // 'Value.GetType().Name') is the LiteralValue or SyntaxValue case's name.
 
 import Compiler.Syntax
+import Sable.Collections
 import Sable.Math
 import Sable.Syntax
 
@@ -152,6 +153,9 @@ public final class Exhaustiveness {
 
     var steps: Int = 0
     var opaqueCount: Int = 0
+
+    /// How many patterns of rows have been looked at, which a test counts.
+    var looked: Int = 0
 
     /// True when a lowered pattern had an error, already reported, that
     /// makes "not covered" a cascade.
@@ -543,24 +547,31 @@ public final class Exhaustiveness {
     /// Cuts 'low'...'high' wherever an interval in the column begins or
     /// ends, so each piece is inside every interval it touches.
     static fn split(_ low: BigInt, _ high: BigInt, _ column: LoweredPattern[], _ min: BigInt, _ max: BigInt) -> PatternConstructor[] {
-        var cuts = [low, high + BigInt(1)]
+        var found = [low, high + BigInt(1)]
         for pattern in column {
             guard let constructed = pattern as? ConstructorPattern, constructed.constructor.kind == .Interval else {
                 continue
             }
 
             let interval = constructed.constructor
-            if interval.low > low && interval.low <= high && !cuts.contains(interval.low) {
-                cuts.append(interval.low)
+            if interval.low > low && interval.low <= high {
+                found.append(interval.low)
             }
 
-            let after = interval.high + BigInt(1)
-            if interval.high >= low && interval.high < high && !cuts.contains(after) {
-                cuts.append(after)
+            if interval.high >= low && interval.high < high {
+                found.append(interval.high + BigInt(1))
             }
         }
 
-        cuts.sort()
+        // Each once, in order.
+        found.sort()
+        var cuts: BigInt[] = []
+        for cut in found {
+            if cuts.isEmpty || cuts[cuts.count - 1] != cut {
+                cuts.append(cut)
+            }
+        }
+
         var pieces: PatternConstructor[] = []
         var start = low
         for i in 1..<cuts.count {
@@ -892,9 +903,12 @@ public final class Exhaustiveness {
             all = signature(types[0], firstColumn)
         }
 
-        if let constructors = all, Exhaustiveness.coversAll(firstColumn, constructors) {
-            for constructor in constructors {
-                if let witness = usefulThrough(rows, constructor, Exhaustiveness.prepend(Exhaustiveness.wilds(constructor.arity), rest), types) {
+        let named = all.map { self.covered(firstColumn, $0) } ?? []
+        if let constructors = all, !named.contains(false) {
+            let sorted = SortedRows(rows, constructors)
+            for i in 0..<constructors.count {
+                let constructor = constructors[i]
+                if let witness = usefulThrough(sorted.rows(of: i), constructor, Exhaustiveness.prepend(Exhaustiveness.wilds(constructor.arity), rest), types) {
                     return witness
                 }
             }
@@ -918,49 +932,75 @@ public final class Exhaustiveness {
         // The head of the witness: a constructor nothing names, when the
         // type has a list of them, and otherwise any value at all.
         var witnessHead: LoweredPattern = WildPattern()
-        if let constructors = all, namedCount > 0 {
-            for constructor in constructors {
-                var named = false
-                for pattern in firstColumn {
-                    if Exhaustiveness.covers(pattern, constructor) {
-                        named = true
-                        break
-                    }
-                }
-
-                if !named {
-                    witnessHead = ConstructorPattern(constructor, Exhaustiveness.wilds(constructor.arity))
-                    break
-                }
-            }
+        if let constructors = all, let i = named.firstIndex(of: false) {
+            witnessHead = ConstructorPattern(constructors[i], Exhaustiveness.wilds(constructors[i].arity))
         }
 
         return Exhaustiveness.prepend([witnessHead], tail)
     }
 
-    /// Whether every constructor is matched by some pattern of the column.
-    static fn coversAll(_ column: LoweredPattern[], _ constructors: PatternConstructor[]) -> Bool {
-        for constructor in constructors {
-            var covered = false
-            for pattern in column {
-                let matches = pattern is SlicePattern ? Exhaustiveness.specialize(pattern, constructor) != none : Exhaustiveness.covers(pattern, constructor)
-                if matches {
-                    covered = true
-                    break
-                }
-            }
-
-            if !covered {
-                return false
+    /// Whether each constructor is matched by some pattern of the column
+    /// that is no wildcard.
+    fn covered(_ column: LoweredPattern[], _ constructors: PatternConstructor[]) -> Bool[] {
+        looked += column.count + constructors.count
+        if Exhaustiveness.areLengths(constructors) {
+            return constructors.map { constructor in
+                column.contains(where: { !($0 is WildPattern) && Exhaustiveness.specialize($0, constructor) != none })
             }
         }
 
-        return true
+        if Exhaustiveness.arePieces(constructors) {
+            // The pieces are in order, and each is inside every interval it
+            // touches: covered by the one that reaches furthest of those
+            // that begin before it does.
+            var intervals: PatternConstructor[] = []
+            for pattern in column {
+                if let constructed = pattern as? ConstructorPattern, constructed.constructor.kind == .Interval {
+                    intervals.append(constructed.constructor)
+                }
+            }
+
+            intervals.sort(by: { $0.low < $1.low })
+            var next = 0
+            var reach: BigInt? = none
+            var answers: Bool[] = []
+            for piece in constructors {
+                while next < intervals.count && intervals[next].low <= piece.low {
+                    if reach.map({ $0 < intervals[next].high }) ?? true {
+                        reach = intervals[next].high
+                    }
+
+                    next += 1
+                }
+
+                answers.append(reach.map({ $0 >= piece.high }) ?? false)
+            }
+
+            return answers
+        }
+
+        var keys = Set<String>()
+        for pattern in column {
+            if let constructed = pattern as? ConstructorPattern {
+                keys.insert(constructed.constructor.key)
+            }
+        }
+
+        return constructors.map { keys.contains($0.key) }
     }
+
+    /// Whether the constructors are an array's lengths, few and matched by
+    /// slices too.
+    static fn areLengths(_ constructors: PatternConstructor[]) -> Bool =>
+        constructors.contains(where: { $0.kind == .Length || $0.kind == .LengthAtLeast })
+
+    /// Whether they are the pieces of an integer's domain, in order (split).
+    static fn arePieces(_ constructors: PatternConstructor[]) -> Bool => constructors.first?.kind == .Interval
 
     /// Usefulness of a vector whose head is 'constructor', its arguments
     /// already spread into 'q'.
     fn usefulThrough(_ rows: LoweredPattern[][], _ constructor: PatternConstructor, _ q: LoweredPattern[], _ types: TypeSymbol[]) -> LoweredPattern[]? {
+        looked += rows.count
         var specialized: LoweredPattern[][] = []
         for row in rows {
             for expanded in Exhaustiveness.expandRow(row) {
@@ -982,14 +1022,6 @@ public final class Exhaustiveness {
         }
 
         return Exhaustiveness.prepend([ConstructorPattern(constructor, arguments)], witness, from: constructor.arity)
-    }
-
-    static fn covers(_ pattern: LoweredPattern, _ constructor: PatternConstructor) -> Bool {
-        guard let constructed = pattern as? ConstructorPattern else {
-            return false
-        }
-
-        return Exhaustiveness.includes(constructed.constructor, constructor)
     }
 
     /// Whether every value 'constructor' builds is one 'pattern' matches:
@@ -1111,5 +1143,249 @@ public final class Exhaustiveness {
         }
 
         return "\(constructor.name) { \(named.joined(separator: ", ")) }"
+    }
+}
+
+/// The rows of a matrix by which of a type's constructors their first
+/// patterns match, so that asking about each constructor in turn goes
+/// through each row once, not once for every constructor.
+struct SortedRows {
+    /// Every row, one with an or-pattern first as one for each alternative.
+    var all: LoweredPattern[][] = []
+
+    /// The rows each constructor is given, but for those of 'wild'; none
+    /// where every row is asked, as of an array's lengths.
+    var own: Int[][]? = none
+
+    /// The rows that begin with a wildcard, which every constructor is given.
+    var wild: Int[] = []
+
+    init(_ rows: LoweredPattern[][], _ constructors: PatternConstructor[]) {
+        for row in rows {
+            all.append(contentsOf: Exhaustiveness.expandRow(row))
+        }
+
+        if Exhaustiveness.areLengths(constructors) {
+            return
+        }
+
+        let pieces = Exhaustiveness.arePieces(constructors)
+        var places: Dictionary<String, Int> = [:]
+        if !pieces {
+            for i in 0..<constructors.count {
+                places[constructors[i].key] = i
+            }
+        }
+
+        var given = Int[][](repeating: [], count: constructors.count)
+        for i in 0..<all.count {
+            guard let constructed = all[i][0] as? ConstructorPattern else {
+                wild.append(i)
+                continue
+            }
+
+            let constructor = constructed.constructor
+            if !pieces {
+                if let place = places[constructor.key] {
+                    given[place].append(i)
+                }
+
+                continue
+            }
+
+            if constructor.kind != .Interval {
+                continue
+            }
+
+            // The first piece that does not begin before it, and those on
+            // from there that it holds.
+            var from = 0
+            var to = constructors.count
+            while from < to {
+                let middle = (from + to) / 2
+                if constructors[middle].low < constructor.low {
+                    from = middle + 1
+                } else {
+                    to = middle
+                }
+            }
+
+            while from < constructors.count && constructors[from].high <= constructor.high {
+                given[from].append(i)
+                from += 1
+            }
+        }
+
+        own = given
+    }
+
+    /// The rows the constructor at the place is asked with, in their order.
+    fn rows(of place: Int) -> LoweredPattern[][] {
+        guard let given = own else {
+            return all
+        }
+
+        let named = given[place]
+        if wild.isEmpty {
+            return named.map { all[$0] }
+        }
+
+        var merged: LoweredPattern[][] = []
+        var next = 0
+        for i in named {
+            while next < wild.count && wild[next] < i {
+                merged.append(all[wild[next]])
+                next += 1
+            }
+
+            merged.append(all[i])
+        }
+
+        while next < wild.count {
+            merged.append(all[wild[next]])
+            next += 1
+        }
+
+        return merged
+    }
+}
+
+/// What the arms of a match so far cover, kept as they are added, so that
+/// whether the next one's pattern is useful after them is looked up where
+/// that is plain, not asked of them all: a literal, an enum's case or a
+/// union's, an integer or a range of them, and one of those in an optional
+/// or a case with one value. Any other is asked of the rows it can meet.
+final class CoveredRows {
+    let checker: Exhaustiveness
+    let type: TypeSymbol
+
+    /// The patterns added, until one covers everything.
+    var rows: LoweredPattern[] = []
+    var whole: Bool = false
+
+    /// What is covered of the values of a constructor with one argument, or
+    /// none, by its key.
+    var inside: Dictionary<String, CoveredRows> = [:]
+
+    /// The rows of a constructor with several arguments, by its key.
+    var several: Dictionary<String, LoweredPattern[]> = [:]
+
+    /// The integers covered, as runs in order that neither meet nor touch.
+    var runs: (low: BigInt, high: BigInt)[] = []
+
+    init(_ checker: Exhaustiveness, _ type: TypeSymbol) {
+        self.checker = checker
+        self.type = type
+    }
+
+    fn add(_ pattern: LoweredPattern) {
+        if whole {
+            return
+        }
+
+        if let either = pattern as? AlternativesPattern {
+            for alternative in either.alternatives {
+                add(alternative)
+            }
+
+            return
+        }
+
+        checker.looked += 1
+        rows.append(pattern)
+        if pattern is WildPattern {
+            whole = true
+            return
+        }
+
+        guard let constructed = pattern as? ConstructorPattern, constructed.constructor.kind != .Length else {
+            return
+        }
+
+        let constructor = constructed.constructor
+        if constructor.kind == .Interval {
+            cover(constructor.low, constructor.high)
+        } else if constructor.arity > 1 {
+            several[constructor.key, default: []].append(pattern)
+        } else {
+            let known = inside[constructor.key] ?? CoveredRows(checker, constructor.argumentTypes.first ?? type)
+            inside[constructor.key] = known
+            if constructor.arity == 0 {
+                known.whole = true
+            } else {
+                known.add(constructed.arguments[0])
+            }
+        }
+    }
+
+    /// Whether the pattern matches a value that none added does.
+    fn isUseful(_ pattern: LoweredPattern) -> Bool {
+        checker.looked += 1
+        if whole {
+            return false
+        }
+
+        if let either = pattern as? AlternativesPattern {
+            return either.alternatives.contains(where: { self.isUseful($0) })
+        }
+
+        guard let constructed = pattern as? ConstructorPattern, constructed.constructor.kind != .Length else {
+            return checker.isUseful(rows, pattern, type)
+        }
+
+        let constructor = constructed.constructor
+        if constructor.kind == .Interval {
+            let next = place(constructor.low)
+            return next == runs.count || runs[next].low > constructor.low || runs[next].high < constructor.high
+        }
+
+        if constructor.arity > 1 {
+            return checker.isUseful(several[constructor.key] ?? [], pattern, type)
+        }
+
+        guard let known = inside[constructor.key] else {
+            return true
+        }
+
+        return constructor.arity == 1 && known.isUseful(constructed.arguments[0])
+    }
+
+    /// The first run that does not end before the value.
+    fn place(_ value: BigInt) -> Int {
+        var from = 0
+        var to = runs.count
+        while from < to {
+            let middle = (from + to) / 2
+            if runs[middle].high < value {
+                from = middle + 1
+            } else {
+                to = middle
+            }
+        }
+
+        return from
+    }
+
+    /// Adds the integers from 'low' to 'high', as one run with those they
+    /// meet or touch.
+    fn cover(_ low: BigInt, _ high: BigInt) {
+        let one = BigInt(1)
+        let first = place(low - one)
+        var after = first
+        var from = low
+        var to = high
+        while after < runs.count && runs[after].low <= high + one {
+            if runs[after].low < from {
+                from = runs[after].low
+            }
+
+            if runs[after].high > to {
+                to = runs[after].high
+            }
+
+            after += 1
+        }
+
+        runs.replaceSubrange(first..<after, with: [(low: from, high: to)])
     }
 }

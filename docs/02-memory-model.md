@@ -548,6 +548,29 @@ what it is given. An object is a place apart from the variable it is found by:
 `b` the object it was; `with(&b.items) { b = Box() }` is refused. What a method
 the closure calls does to the object is checked as it runs.
 
+A reference beside what a call changes is held to the same. Where it is to is
+known of one made by `&` of a variable or a part of one, and of a `let` of it, so
+`let r = &xs; replace(&xs, r)` and `replace(&xs) { r = [] }` are **refused**
+(S3062), as `replace(&xs, xs)` is; two variables, or two fields, need nothing.
+Where it is to is not known of one that a function, a property or a subscript
+gave, or that was in a field, a tuple, an optional or a `var`: it may be to a
+global the call changes, whether the call is given that `inout` or names it
+itself. What such a reference is to is **copied** for the call
+(`replace(&Shared.names, place())`), so the callee reads what was there as the
+call began. Nothing `@noncopy` is copied, nor what the call may give a
+reference to: that is lent as it is, and the call **traps** with "overlapping
+accesses to the same storage" where it overlaps what the call is given to
+change. So does one that a closure given to the call uses through such a
+reference. These compare two addresses, only where the types allow an overlap,
+in every build. What is lent so also counts as read until the call ends, as
+`f(Files.open)` does, for a call that changes the global by its own name.
+
+A closure given to a call that changes a global by its name, with no reference,
+while the call is given that global `inout`, is checked as it runs, as any
+access is: it traps where the build has the checks. Where it has not, what the
+call was lent is kept until it ends, so what it read before the change stays
+what it was.
+
 **When a place is evaluated.** What is written is evaluated from left to right,
 each part once, and an access begins after all of it:
 

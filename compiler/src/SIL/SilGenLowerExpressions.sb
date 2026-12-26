@@ -2111,7 +2111,6 @@ extension FunctionLowering {
         // variable's slot, or this closure's context, holds the box, or a
         // slot of the reference's own the object.
         if isShared(bound), let held = sharedPlace(bound), (held.type as? AddressType)?.pointee == lowerType(bound.type) {
-            refersToShared = true
             refersToAnyones = refersToAnyones || isAnyones(bound)
             return held
         }
@@ -2307,6 +2306,7 @@ extension FunctionLowering {
                 let referred = referenceTo(named)
                 if let place = referred {
                     borrows.append(AccessMarker(place, false))
+                    borrows.append(CallPlace({ place }, modify: false))
                 }
 
                 return referred
@@ -2314,6 +2314,10 @@ extension FunctionLowering {
 
             copiedSlot = none
             let referred = expression(argument)
+            if let base = ClosureAccessWalk.referenceOn(named), !isKnown(base), let place = referred, place !== copiedSlot {
+                return elsewhereArgument(place, type, &borrows)
+            }
+
             if let place = referred, place.type is AddressType {
                 beginAccess(place, modify: false, &borrows)
                 if place === copiedSlot {
@@ -2329,16 +2333,31 @@ extension FunctionLowering {
         }
 
         // A reference made before, which may be to such a place.
-        if refersToShared, let address = reference.type as? AddressType {
-            if passesCopy(address.pointee, type, refersToAnyones) {
-                let slot = newSlot(address.pointee, none)
-                store(emit(LoadInst(reference)), slot)
-                return endedAfter(slot, type, &borrows)
-            }
+        return isKnown(argument) ? reference : elsewhereArgument(reference, type, &borrows)
+    }
 
-            borrows.append(AccessMarker(reference, false))
+    /// A reference given to a call, to storage that the call may be given to
+    /// change, or may change itself, and nobody here can tell (#6315): a copy
+    /// of what it is to, or, where that cannot be, the reference, compared
+    /// with what the call changes (keepApart).
+    fn elsewhereArgument(_ reference: SilValue, _ type: FunctionType, _ borrows: inout SilValue[]) -> SilValue? {
+        guard let address = reference.type as? AddressType else {
+            return reference
         }
 
+        if passesCopy(address.pointee, type, refersToAnyones) {
+            let slot = newSlot(address.pointee, none)
+            store(emit(LoadInst(reference)), slot)
+            // The reference is still in use while the call runs: a change of
+            // the variable it is known to be into is the error it was.
+            borrows.append(WriteBack({ _ = self.emit(BuiltinInst(SharedStorage.referred, .unit, [reference])) }))
+            return endedAfter(slot, type, &borrows)
+        }
+
+        // Read for the length of the call, as a global named here is: the
+        // call may change it by its own name.
+        borrows.append(AccessMarker(reference, false))
+        borrows.append(CallPlace({ reference }, modify: false, isElsewhere: true))
         return reference
     }
 

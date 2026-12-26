@@ -27,6 +27,8 @@ extension DerivedBodies {
 
     var decoderType: NamedTypeSymbol => compilation.serializeType("Decoder")!
 
+    var fieldKeyType: NamedTypeSymbol => compilation.serializeType("FieldKey")!
+
     fn serializeRequirement(_ name: String) -> FunctionSymbol {
         return DerivedBodies.memberOf(compilation.serializeType("Serializable")!, name)
     }
@@ -39,6 +41,27 @@ extension DerivedBodies {
         }
 
         fatalError("'\(type.name)' has no function '\(name)'")
+    }
+
+    /// The overload whose one parameter is a FieldKey.
+    fn byFieldKey(_ type: NamedTypeSymbol, _ name: String) -> FunctionSymbol {
+        for member in type.members(named: name) {
+            if let function = member as? FunctionSymbol, function.parameters[0].type.equals(fieldKeyType) {
+                return function
+            }
+        }
+
+        fatalError("'\(type.name)' has no function '\(name)' of a FieldKey")
+    }
+
+    /// 'FieldKey { name: …, number: … }', known as the program is compiled.
+    fn fieldKey(_ member: SerializeMember) -> BoundExpression {
+        var fields: BoundRecordField[] = []
+        for stored in DerivedConformance.storedFields(fieldKeyType) {
+            fields.append(BoundRecordField(stored, stored.name == "name" ? literal(member.key) : count(member.number)))
+        }
+
+        return BoundRecordExpression(at, fieldKeyType, fields)
     }
 
     /// The member's own 'E: Encoder' or 'D: Decoder': the format, whatever it is.
@@ -55,7 +78,10 @@ extension DerivedBodies {
     /// A call to a requirement of Encoder's or Decoder's, on a value of the
     /// format's type, which is its Self.
     fn call(_ receiver: BoundExpression, _ proto: NamedTypeSymbol, _ name: String, _ arguments: BoundExpression[] = []) -> BoundExpression {
-        let called = DerivedBodies.memberOf(proto, name)
+        return call(receiver, proto, DerivedBodies.memberOf(proto, name), arguments)
+    }
+
+    fn call(_ receiver: BoundExpression, _ proto: NamedTypeSymbol, _ called: FunctionSymbol, _ arguments: BoundExpression[]) -> BoundExpression {
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
         map[proto.selfTypeParameter!] = receiver.type
         let substitution = TypeSubstitution(map)
@@ -108,6 +134,15 @@ extension DerivedBodies {
     /// 'try value.encode(to: encoder)', through the requirement.
     fn encodeValue(_ value: BoundExpression) -> BoundStatement {
         return statement(tried(callRequirement(value, "encode", encoderParameter(), core.void)))
+    }
+
+    /// The key of a field, by its number where it has one.
+    fn encodeField(_ member: SerializeMember) -> BoundStatement {
+        if member.number == none {
+            return write("encodeField", [literal(member.key)])
+        }
+
+        return statement(tried(call(encoderParameter(), encoderType, byFieldKey(encoderType, "encodeField"), [fieldKey(member)])))
     }
 
     /// How many values follow, as 'Int?': none when that is known only as
@@ -211,7 +246,7 @@ extension DerivedBodies {
         var statements = [write("beginStruct", [literal(type.name), counted])]
         for (stored, member) in fields {
             let value = fieldAccess(BoundSelfAccess(at, selfType), stored)
-            let parts = [member.flatten ? write("flattenNext") : write("encodeField", [literal(member.key)]), encodeValue(value)]
+            let parts = [member.flatten ? write("flattenNext") : encodeField(member), encodeValue(value)]
             if member.skipNone {
                 statements.append(statement(ifSome(value, core.void, BoundBlock(at, [], parts), BoundBlock(at, [], []))))
             } else {
@@ -272,6 +307,16 @@ extension DerivedBodies {
 
     fn fieldOf(_ decoder: BoundExpression, _ key: String) -> BoundExpression {
         return call(decoder, decoderType, "field", [literal(key)])
+    }
+
+    /// The field, or whether there is one ('hasField'), by its number where
+    /// it has one.
+    fn ask(_ name: String, _ member: SerializeMember) -> BoundExpression {
+        if member.number == none {
+            return call(decoderParameter(), decoderType, name, [literal(member.key)])
+        }
+
+        return call(decoderParameter(), decoderType, byFieldKey(decoderType, name), [fieldKey(member)])
     }
 
     fn stringPattern(_ key: String) -> BoundPattern {
@@ -387,13 +432,13 @@ extension DerivedBodies {
                 continue
             }
 
-            let read = decodeValue(fieldType, fieldOf(decoderParameter(), member.key))
+            let read = decodeValue(fieldType, ask("field", member))
             var value = read
             if let given = initial {
                 if member.skip {
                     value = given
                 } else {
-                    value = BoundConditional(at, fieldType, call(decoderParameter(), decoderType, "hasField", [literal(member.key)]), read, given)
+                    value = BoundConditional(at, fieldType, ask("hasField", member), read, given)
                 }
             }
 

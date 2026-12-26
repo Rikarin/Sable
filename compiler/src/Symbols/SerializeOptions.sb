@@ -7,7 +7,8 @@ module Compiler.Symbols
 // bare name), internally ('tag: "type"', the tag a member beside the
 // payload's fields) or adjacently ('tag: "t", content: "c"') or not at all
 // ('untagged': the first case whose payload decodes); on a field or a
-// case, 'rename:' its key, and on a field 'skip' (never written, its
+// case, 'rename:' its key, on a field 'key:' a number for one, 'skip'
+// (never written, its
 // initial value on reading) or 'defaulted' (its initial value when the key
 // is missing) or 'flatten' (its members are the enclosing struct's) or, for
 // an optional, 'skipNone' (its key is left out where it is none, rather than
@@ -22,13 +23,17 @@ import Sable.Text
 /// defaulted, flattened or, where it is none, left out.
 struct SerializeMember {
     let key: String
+
+    // The key's number, where 'key:' says one; 'key' is its digits then.
+    let number: Int?
     let skip: Bool
     let defaulted: Bool
     let flatten: Bool
     let skipNone: Bool
 
-    init(_ key: String, _ skip: Bool, _ defaulted: Bool, _ flatten: Bool, _ skipNone: Bool = false) {
+    init(_ key: String, _ skip: Bool, _ defaulted: Bool, _ flatten: Bool, _ skipNone: Bool = false, number: Int? = none) {
         self.key = key
+        self.number = number
         self.skip = skip
         self.defaulted = defaulted
         self.flatten = flatten
@@ -102,6 +107,21 @@ final class SerializeOptions {
         return Compilation.stringLiteral(argument.expression.node)
     }
 
+    /// The number a 'key:' says; none for what is no integer literal, with a
+    /// '-' or without, or fits no Int.
+    static fn keyNumber(_ argument: ArgumentSyntax) -> Int? {
+        let node = argument.expression.node
+        if let negative = PrefixUnaryExpressionSyntax.cast(node) {
+            guard negative.operatorToken.kind == SableKind.MinusToken.raw, let size = Compilation.integerLiteral(negative.operand.node) else {
+                return none
+            }
+
+            return Int.exactly(-I128(size))
+        }
+
+        return Compilation.integerLiteral(node).flatMap({ Int.exactly($0) })
+    }
+
     /// What is said of a 'rename:', 'tag:' or 'content:' that is no key.
     static fn notKey(_ label: String, _ argument: ArgumentSyntax) -> String {
         let interpolated = InterpolatedStringExpressionSyntax.cast(argument.expression.node) != none
@@ -136,6 +156,7 @@ final class SerializeOptions {
     /// A field's or a case's key, after its own rename or the type's policy.
     fn memberOf(_ member: Symbol, _ name: String) -> SerializeMember {
         var rename: String? = none
+        var number: Int? = none
         var skip = false
         var defaulted = false
         var flatten = false
@@ -145,6 +166,8 @@ final class SerializeOptions {
             let written = argument.expression.node.text.trimmed()
             if label == "rename" {
                 rename = SerializeOptions.stringValue(argument)
+            } else if label == "key" {
+                number = SerializeOptions.keyNumber(argument)
             } else if label == "" && written == "skip" {
                 skip = true
             } else if label == "" && written == "defaulted" {
@@ -162,7 +185,8 @@ final class SerializeOptions {
             omits = omits || !defaulted
         }
 
-        return SerializeMember(rename ?? SerializeOptions.apply(renameAll, name), skip, defaulted, flatten, omits)
+        let key = number.map({ "\($0)" }) ?? rename ?? SerializeOptions.apply(renameAll, name)
+        return SerializeMember(key, skip, defaulted, flatten, omits, number: number)
     }
 
     /// What is asked of a struct's field: a property kept in a field of the
@@ -387,6 +411,15 @@ final class SerializeOptions {
                 if label == "rename" && SerializeOptions.stringValue(argument) == none {
                     report(span, SerializeOptions.notKey(label, argument))
                     ok = false
+                } else if label == "key" && !isField {
+                    report(span, "'key:' numbers a field; a case is written by its name, which 'rename:' gives")
+                    ok = false
+                } else if label == "key" && SerializeOptions.keyNumber(argument) == none {
+                    report(span, "'key' is a field's number, written as an integer literal that fits an Int")
+                    ok = false
+                } else if label == "key" && SerializeOptions.allArguments(member).contains(where: { SerializeOptions.label($0) == "rename" }) {
+                    report(span, "'key:' and 'rename:' both say what the field's key is; one is enough")
+                    ok = false
                 } else if label == "rename" && !isField && options.untagged {
                     report(span, "an untagged case's name is never written, so '\(member.name)' has nothing to rename")
                     ok = false
@@ -399,9 +432,9 @@ final class SerializeOptions {
                 } else if label.isEmpty && value == "skipNone", let field = member as? FieldSymbol, !(field.type is OptionalTypeSymbol) {
                     report(span, "'skipNone' leaves a field out where it is none, and '\(field.displayName)' is not an optional")
                     ok = false
-                } else if !(label == "rename" || label.isEmpty && (modifier || value == "flatten")) {
+                } else if !(label == "rename" || label == "key" || label.isEmpty && (modifier || value == "flatten")) {
                     let what = isField ? "field" : "case"
-                    let others = isField ? ", 'skip', 'defaulted', 'flatten' and 'skipNone'" : ""
+                    let others = isField ? ", 'key:', 'skip', 'defaulted', 'flatten' and 'skipNone'" : ""
                     report(span, "'@serialize' on a \(what) takes 'rename:'\(others); not '\(argument.node.text)'")
                     ok = false
                 }
@@ -411,8 +444,8 @@ final class SerializeOptions {
                 let asks = options.ofField(flattened)
                 if asks.flatten {
                     let at = SerializeOptions.serializeAttributes(flattened)[0].node.span
-                    if asks.skip || asks.defaulted || SerializeOptions.allArguments(flattened).contains(where: { SerializeOptions.label($0) == "rename" }) {
-                        report(at, "'\(flattened.displayName)' is flattened, so it has no key of its own: 'flatten' does not go with 'rename:', 'skip' or 'defaulted'")
+                    if asks.skip || asks.defaulted || SerializeOptions.allArguments(flattened).contains(where: { SerializeOptions.label($0) == "rename" || SerializeOptions.label($0) == "key" }) {
+                        report(at, "'\(flattened.displayName)' is flattened, so it has no key of its own: 'flatten' does not go with 'rename:', 'key:', 'skip' or 'defaulted'")
                         ok = false
                     } else if let why = SerializeOptions.unflattenable(flattened.type) {
                         report(at, "'\(flattened.displayName)' cannot be flattened: only what is written as a struct or a map has members to write into '\(type.name)', and it is \(why)")
@@ -499,7 +532,7 @@ final class SerializeOptions {
                     return false
                 }
 
-                let own = SerializeOptions.allArguments(member).first(where: { SerializeOptions.label($0) == "rename" })
+                let own = SerializeOptions.allArguments(member).first(where: { SerializeOptions.label($0) == "rename" || SerializeOptions.label($0) == "key" })
                 report(
                     own?.node.span ?? SerializeOptions.spanOf(member, type),
                     "'\(field?.displayName ?? member.name)' is written as \"\(key)\", and so is '\(otherField?.displayName ?? other.name)', so what is written could not be read back; rename one of them"

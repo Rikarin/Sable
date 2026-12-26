@@ -7201,6 +7201,8 @@ struct Account {
     var userName: String            // "user_name"
     @serialize(rename: "id")
     var accountNumber: Int
+    @serialize(key: 3)              // the integer 3 in CBOR and MessagePack, "3" in the others
+    var region: Int
     @serialize(skip)                // never written; its initial value when read
     var session: String = ""
     @serialize(defaulted)           // its initial value when the key is missing
@@ -7235,6 +7237,21 @@ the compiler's (`field`, `willSet`, `didSet`). A `lazy` property is left out:
 its value is made when it is first asked for, which a value being written
 cannot do, so it is neither written nor read, and one read back makes it anew;
 `@serialize` on one says nothing but `skip` (S3071).
+
+A field's key may be a number, as COSE, CWT and CTAP2 have theirs:
+`@serialize(key: 1)`, negative ones too. CBOR and MessagePack write the integer
+and look for it, not for the text of its digits; a format whose keys are text has
+the digits. A conformance by hand says the same with a `FieldKey`, which
+`encodeField`, `field` and `hasField` take. This is the one spelling for a field
+with a number. It is `key:`, not `number:` or `tag:`, because the number stands
+exactly where the name does, in place of it (so not beside a `rename:`), and
+`tag:` is taken by unions; a derived Protocol Buffers message, whose field
+numbers are its keys too, would read the same option rather than one of its
+own. The two kinds of key do not meet: a `SerializableKey` is a value of a
+map, whose text is worked out as the map is written, and is text in CBOR too,
+while a field's key is part of the type, known as it is compiled. So a
+`[Int: V]` reads a struct of numbered fields, by the rule below, but a struct
+does not read the text keys a `[Int: V]` writes.
 
 A field that is none is written as a null. One that is `skipNone` is left out
 instead, as is every optional of a struct that is `@serialize(skipNone)`

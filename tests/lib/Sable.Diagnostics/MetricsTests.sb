@@ -421,3 +421,52 @@ fn pointsSayWhatTheyHold() {
     expect(HistogramBuckets.exponential == .Exponential(maxSize: 160, maxScale: 20))
     expect("\(HistogramBuckets.exponential:?)".contains("Exponential"))
 }
+
+// NaN, the infinities and a number past Int's range, given to each kind that
+// sums or sets, end no program (#3373).
+@test
+fn anyNumberMayBeGivenToAnInstrumentOfNumbers() {
+    let reader = MetricReader()
+    let meter = Meter("any number")
+    let counter = meter.counter("c", of: F64.self)
+    let updown = meter.upDownCounter("u", of: F64.self)
+    let gauge = meter.gauge("g", of: F64.self)
+    let labeled = [KeyValue("a", 1)]
+    let counted = counter.series(labeled)
+    let gone = updown.series(labeled)
+    for value in [.nan, .infinity, -.infinity, 1e19] as F64[] {
+        counter.add(value)
+        counted.add(value)
+        counter.add(value, labeled)
+        updown.add(value)
+        gone.add(value)
+        updown.add(value, labeled)
+        gauge.record(value)
+        gauge.record(value, labeled)
+        // The last set is what a gauge has.
+        let set = data(reader, meter, "g").point()!.number
+        expect(value.isNaN ? set.isNaN : set == value, "\(set)")
+    }
+
+    // NaN and the infinities are left out of the sums.
+    expect(data(reader, meter, "c").point()!.number == 1e19)
+    expect(data(reader, meter, "c").point(labeled)!.number == 2e19)
+    expect(data(reader, meter, "u").point()!.number == 1e19)
+    expect(data(reader, meter, "u").point(labeled)!.number == 2e19)
+    reader.shutdown()
+}
+
+// Int.max is no number an F64 has, and the one it is nearest to is past Int.
+@test
+fn theLargestIntegerIsWritten() {
+    let reader = MetricReader()
+    let meter = Meter("largest")
+    meter.gauge("g", of: Int.self).record(.max)
+    let lines = Mutex<String[]>([])
+    ConsoleExporter({ line in
+        lines.withLock { $0.append(line) }
+    }).export([data(reader, meter, "g")])
+
+    reader.shutdown()
+    expect(lines.withLock { $0 }.contains("  {} value=9223372036854775807"), "\(lines.withLock { $0 })")
+}

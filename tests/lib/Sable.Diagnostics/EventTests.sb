@@ -8,7 +8,13 @@ module EventTests
 
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Serialize.Json
 import Sable.Testing
+import Sable.Text
 
 let checkout = EventSource("Tests.Checkout")
 let other = EventSource("Tests.Other")
@@ -141,6 +147,51 @@ fn anEventsProtocolWritesEachCallAsAnEvent() {
     listening.cancel()
     assertEqual(listener.events.map { $0.description() }, ["Tests.Generated/OrderPlaced items=2 currency=EUR", "Tests.Generated/refunded amount=1.5 partial=true"])
     assertEqual(events.source.name, "Tests.Generated")
+}
+
+// ---- Traced by a tool --------------------------------------------------------
+
+// What the process's own endpoint answers to a command, as 'sable diag' asks
+// it.
+fn asked(_ command: String) async throws -> String {
+    let name = "sable-diagnostics-\(Process.id())"
+    #if os(windows)
+    let connection = try await LocalStream.connect(name: name)
+    #else
+    let connection = try await UnixStream.connect("\(Environment.temporaryDirectory.appending("\(name).sock"))")
+    #endif
+    try await connection.write("\(command)\n".utf8Bytes())
+    return .fromUtf8Lossy(try await connection.readAll())
+}
+
+// With nothing in the program listening, an event is written for the tool
+// that traces it, each attribute as its kind and whole. The endpoint is there
+// from the start of a program that is told so: the test is run again.
+@test(skip(if: Runtime.executablePath().isEmpty || Platform.os == "wasi", "no program to run again, or no endpoint"))
+fn aToolThatTracesTheProgramIsGivenItsEvents() async throws {
+    if Runtime.environment("SABLE_DIAGNOSTICS") == none {
+        let done = try await Command(Runtime.executablePath()).arguments(["--run-test", "EventTests.aToolThatTracesTheProgramIsGivenItsEvents"]).environment("SABLE_DIAGNOSTICS", "1").output()
+        expect(done.succeeded, done.errors)
+        return
+    }
+
+    checkout.write("Before")
+    require(!checkout.isEnabled)
+    require(try await asked("trace-start") == "ok\n")
+    require(checkout.isEnabled && !Events.isListening)
+    checkout.write("Placed: 1", [KeyValue("items", -3), KeyValue("total", 9.5), KeyValue("ratio", .infinity), KeyValue("gift", true), KeyValue("paid", false), KeyValue("a:\"é", "x\n7:y\u{1f}")])
+    other.write("Started")
+    let said = try await asked("trace-stop")
+    checkout.write("After")
+    require(!checkout.isEnabled)
+
+    let lines = said.split("\n").map { $0.toString() }.filter { $0.hasPrefix("{") }
+    require(lines.count == 2, said)
+    let placed = try JsonValue.parse(lines[0])
+    require(placed["cat"]!.string == "Tests.Checkout" && placed["name"]!.string == "Placed: 1", said)
+    require(try JsonValue.parse(#"{"items": -3, "total": 9.5, "ratio": "inf", "gift": true, "paid": false, "a:\"é": "x\n7:y\u001f"}"#) == placed["args"]!, said)
+    let started = try JsonValue.parse(lines[1])
+    require(started["cat"]!.string == "Tests.Other" && started["name"]!.string == "Started" && started["args"]!.count == 0, said)
 }
 
 // ---- Listeners let go of (#3391) --------------------------------------------

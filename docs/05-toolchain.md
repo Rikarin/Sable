@@ -370,7 +370,9 @@ the script. Listing resolves, builds and fetches nothing, so that it is
 instant and works offline: it reads the manifests on disk alone, so a tool's
 command is listed when its `executables` names it or the tool is a `.path`
 package. A registry or git tool that names none is left out, though `sable
-<name>` still runs it. A name found nowhere is `sable: no command '<name>'`, as for any
+<name>` still runs it. Where the workspace or its tools cannot be read, a
+command of `$SABLE_HOME/bin` is not run in the place of one the workspace may
+have: that error is said, and the exit status is 1. A name found nowhere is `sable: no command '<name>'`, as for any
 unknown command, followed by where it was looked for.
 
 `PATH` is not looked in. Build scripts refuse `PATH` on purpose (§5.6,

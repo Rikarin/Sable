@@ -199,16 +199,28 @@ extension LanguageServer {
         }
 
         // The statement it is in, for what goes before it.
-        let around = LanguageServer.statementAround(call.syntax.node, false)
+        // What goes there is evaluated before what the statement evaluates
+        // first, so that may be nothing that could tell (#3125).
+        let evaluation = Evaluation(model, around: call.syntax.node)
         var statement: SyntaxNode? = none
-        if let (found, _) = around, LanguageServer.startsLine(source.document.lines.bytes, found.span.start) {
-            statement = found
+        var first = Effects()
+        if let (found, _) = LanguageServer.statementAround(call.syntax.node, false), LanguageServer.startsLine(source.document.lines.bytes, found.span.start), !LanguageServer.isSoleValue(model, found),
+            LocalDeclarationStatementSyntax.cast(found)?.asyncKeyword == none {
+            let (effects, isDelayed) = evaluation.before(call.syntax.node, in: found)
+            if !isDelayed {
+                statement = found
+                first = effects
+            }
         }
 
         let isStatement = ExpressionStatementSyntax.cast(LanguageServer.outermost(call.syntax.node).parent ?? member) != none
         if !body.statements.isEmpty {
-            guard let known = statement, LanguageServer.isFirstCall(call.syntax.node, in: known) else {
+            if statement == none {
                 throw place.no("the call at \(at) is where its statements cannot go")
+            }
+
+            if LanguageServer.isCaughtInside(call.syntax.node, statement!), let throwing = body.statements.first(where: { LanguageServer.throwsOn($0) }) {
+                throw place.no("the statement at \(body.source.place(throwing)) may throw, and would no more be in the 'try' of the call at \(at)")
             }
 
             // What waits or throws in the statements does so there.
@@ -243,15 +255,64 @@ extension LanguageServer {
         }
 
         let tokens = bodyNodes.flatMap { $0.descendantTokens().map { $0 } }
+
+        // What each argument does, and the body: in its statements, and in
+        // all of it.
+        let inBody = Evaluation(body.model, around: body.syntax.node)
+        var statementsDo = Effects()
+        for each in body.statements {
+            statementsDo.add(inBody.effects(of: each))
+        }
+
+        var bodyDoes = statementsDo
+        if let value = body.value {
+            bodyDoes.add(inBody.effects(of: value))
+        }
+
+        let isKept = { (argument: SyntaxNode, uses: SyntaxToken[]) in
+            // '$0' is another's in a closure of the body (#3128).
+            let isImplicit = argument.descendantNodesAndSelf().contains(where: { ImplicitParameterExpressionSyntax.cast($0) != none })
+            let isInClosure = uses.contains(where: { use in
+                use.parent.flatMap({ LanguageServer.closureAround($0) }).map({ body.syntax.node.span.contains($0.span) }) ?? false
+            })
+
+            return LanguageServer.isSteady(model, argument) && !(isImplicit && isInClosure)
+        }
+
+        let usesOf = { (parameter: ParameterSymbol) in
+            tokens.filter { $0.text == parameter.name && SemanticModel.sameSymbol(body.model.getSymbolOfToken($0), parameter) }
+        }
+
         var unsteady = 0
-        for argument in given {
-            if let node = argument, !LanguageServer.isSteady(model, node) {
-                unsteady += 1
+        var argumentsDo: Effects[] = []
+        for (i, argument) in given.enumerated() {
+            guard let node = argument else {
+                argumentsDo.append(Effects())
+                continue
+            }
+
+            if i < function.parameters.count, isKept(node, usesOf(function.parameters[i])) {
+                argumentsDo.append(Effects())
+                continue
+            }
+
+            unsteady += 1
+            argumentsDo.append(evaluation.effects(of: node))
+            for (j, other) in given.enumerated() where j < i && (other?.span.start ?? 0) > node.span.start {
+                if argumentsDo[j].clashes(with: argumentsDo[i]) {
+                    throw place.no("the arguments of the call at \(at) are in another order than its parameters")
+                }
             }
         }
 
-        // The receiver.
+        // What may throw stays in the 'try' it is in (#3127).
+        let isHeldByTry = statement.map({ LanguageServer.isCaughtInside(call.syntax.node, $0) }) ?? false
+
+        // The receiver: its name, where the variable of it is the same all
+        // through the body, or a 'let' of it, evaluated once as the call
+        // evaluates it (#3126).
         var receiver: String? = none
+        var receiverIsHeld = false
         if !function.isStatic, let access = MemberAccessExpressionSyntax.cast(call.syntax.expression.node), SelfExpressionSyntax.cast(access.expression.node) == none {
             let written = access.expression.node
             if access.operatorToken.kind == SableKind.QuestionDotToken.raw {
@@ -262,26 +323,48 @@ extension LanguageServer {
                 throw place.no("the call at \(at) is through 'super'")
             }
 
-            let bound = model.getBoundNode(written) as? BoundExpression
-            let isName = IdentifierNameSyntax.cast(written) != none
-            if isName {
-                receiver = plan.copy(source.document, written.span)
-            } else if function.isMutating || statement == none {
-                throw place.no("the receiver of the call at \(at) would be evaluated more than once")
-            } else {
-                let name = fresh("receiver")
-                before.append("let \(EditPlan.declaring("\(at) \(name)", name)) = \(plan.copy(source.document, written.span))\n\(margin)")
-                receiver = EditPlan.using("\(at) \(name)", name)
-                unsteady += 1
+            guard let bound = model.getBoundNode(written) as? BoundExpression else {
+                throw place.no("the call at \(at) is of a type")
             }
 
-            if bound == none {
-                throw place.no("the call at \(at) is of a type")
+            let does = evaluation.effects(of: written)
+            var after = bodyDoes
+            after.readsSelf = false
+            after.writesSelf = false
+            for each in argumentsDo {
+                after.add(each)
+            }
+
+            let isPlace = IdentifierNameSyntax.cast(written) != none && !does.calls
+            if isPlace && (function.isMutating || !does.clashes(with: after)) {
+                receiver = plan.copy(source.document, written.span)
+                if statementsDo.readsSelf || statementsDo.writesSelf {
+                    statementsDo.readsSelf = false
+                    statementsDo.writesSelf = false
+                    statementsDo.add(does)
+                    statementsDo.add(evaluation.changing(bound))
+                }
+            } else if function.isMutating || statement == none || Copyability.isNoncopyable(bound.type) {
+                throw place.no("the receiver of the call at \(at) would be evaluated more than once")
+            } else if does.clashes(with: first) {
+                throw place.no("the receiver of the call at \(at) would be evaluated in another order")
+            } else {
+                if isHeldByTry && LanguageServer.throwsOn(written) {
+                    throw place.no("the receiver of the call at \(at) may throw, and would no more be in the 'try' it is in")
+                }
+
+                receiver = EditPlan.using("\(at) receiver", fresh("receiver"))
+                receiverIsHeld = true
+                unsteady += 1
             }
         }
 
+        if statementsDo.clashes(with: first) {
+            throw place.no("the call at \(at) is where its statements cannot go: they would run before what comes first in its statement")
+        }
+
         for (i, parameter) in function.parameters.enumerated() {
-            let uses = tokens.filter { $0.text == parameter.name && SemanticModel.sameSymbol(body.model.getSymbolOfToken($0), parameter) }
+            let uses = usesOf(parameter)
             guard i < given.count, let argument = given[i] ?? LanguageServer.defaultOf(parameter) else {
                 throw place.no("the call at \(at) leaves '\(parameter.name)' out")
             }
@@ -290,7 +373,7 @@ extension LanguageServer {
             let from = isDefault ? body.source : source
             let argumentModel = isDefault ? body.source.model : model
             let written = plan.copy(from.document, argument.span)
-            if !isDefault && LanguageServer.isSteady(argumentModel, argument) || (isDefault && LiteralExpressionSyntax.cast(argument) != none) || LanguageServer.isLiteral(argument),
+            if !isDefault && isKept(argument, uses) || (isDefault && LiteralExpressionSyntax.cast(argument) != none) || LanguageServer.isLiteral(argument),
                 let text = LanguageServer.converted(written, argument, argumentModel, to: parameter.type) {
                 for use in uses {
                     let isAlone = text != written || LanguageServer.isPrimary(argument) || LanguageServer.isDelimited(use.parent!)
@@ -301,19 +384,28 @@ extension LanguageServer {
             }
 
             // Written once, where it is first of all to be evaluated.
-            if uses.count == 1 && unsteady == 1 && body.statements.isEmpty && receiver == none, let value = body.value, LanguageServer.runsFirst(uses[0], in: value),
+            if uses.count == 1 && unsteady == 1 && body.statements.isEmpty && receiver == none, let value = body.value, LanguageServer.runsFirst(uses[0], in: value), !inBody.before(uses[0].parent!, in: value).isDelayed,
                 let text = LanguageServer.converted(written, argument, argumentModel, to: parameter.type) {
                 let isAlone = text != written || LanguageServer.isPrimary(argument) || LanguageServer.isDelimited(uses[0].parent!)
                 replaced.append((span: uses[0].span, text: isAlone ? text : "(\(text))"))
                 continue
             }
 
-            guard statement != none, LanguageServer.isFirstCall(call.syntax.node, in: statement!) else {
+            let does = isDefault ? .unknown : evaluation.effects(of: argument)
+            if statement == none && LanguageServer.isSteady(model, argument) {
+                throw place.no("'\(argument.text.trimmed())', given for '\(parameter.name)' at \(at), would name a parameter of a closure in the body, and a 'let' for it cannot go before the call")
+            }
+
+            guard statement != none, !does.clashes(with: first) else {
                 throw place.no("the argument for '\(parameter.name)' of the call at \(at) would be evaluated \(uses.count == 1 ? "in another order" : "\(uses.count) times"), and a 'let' for it cannot go before it")
             }
 
-            if uses.isEmpty && !LanguageServer.callsAnything(argument) {
+            if uses.isEmpty && !does.mayBeTold {
                 continue
+            }
+
+            if isHeldByTry && LanguageServer.throwsOn(argument) {
+                throw place.no("the argument for '\(parameter.name)' of the call at \(at) may throw, and would no more be in the 'try' it is in")
             }
 
             let name = fresh(parameter.name)
@@ -385,6 +477,18 @@ extension LanguageServer {
             }
         }
 
+        // The receiver's 'let', or its evaluation alone where nothing in
+        // the body uses it.
+        var held = ""
+        if receiverIsHeld, let named = receiver, let access = MemberAccessExpressionSyntax.cast(call.syntax.expression.node) {
+            let written = plan.copy(source.document, access.expression.node.span)
+            if replaced.contains(where: { $0.text.contains(named) }) {
+                held = "let \(named.replacing("\u{1}U", with: "\u{1}D")) = \(written)\n\(margin)"
+            } else if evaluation.effects(of: access.expression.node).mayBeTold {
+                held = "_ = \(written)\n\(margin)"
+            }
+        }
+
         // The statements, then the value in the call's place.
         for each in body.statements {
             before.append(LanguageServer.copied(plan, body.source, LanguageServer.declarationSpan(body.source.document, each), replaced,
@@ -398,7 +502,7 @@ extension LanguageServer {
                 throw place.no("the value of the call at \(at) is used, and '\(function.name)' gives none")
             }
 
-            let written = before.build()
+            let written = held + before.build()
             if written.isEmpty {
                 plan.remove(source.document, LanguageServer.removalSpan(source.document, known))
             } else {
@@ -408,12 +512,13 @@ extension LanguageServer {
             return
         }
 
-        if let known = statement, !before.isEmpty {
-            plan.insert(source.document, known.span.start, before.build())
+        let lines = held + before.build()
+        if let known = statement, !lines.isEmpty {
+            plan.insert(source.document, known.span.start, lines)
         }
 
         var text = LanguageServer.copied(plan, body.source, value.span, replaced)
-        if isStatement {
+        if isStatement && !LanguageServer.isValue(model, LanguageServer.outermost(call.syntax.node).parent!) {
             if InvocationExpressionSyntax.cast(LanguageServer.innermost(value)) == none && AssignmentExpressionSyntax.cast(value) == none {
                 text = "_ = " + text
             }
@@ -467,29 +572,27 @@ extension LanguageServer {
         return node
     }
 
-    /// Whether nothing before a call in its statement calls anything, or
-    /// reads what the call may change.
-    static fn isFirstCall(_ call: SyntaxNode, in statement: SyntaxNode) -> Bool {
-        if LocalDeclarationStatementSyntax.cast(statement) != none || ReturnStatementSyntax.cast(statement) != none || ExpressionStatementSyntax.cast(statement) != none {
-            if let value = LocalDeclarationStatementSyntax.cast(statement)?.declarator.initializer?.value.node ?? ReturnStatementSyntax.cast(statement)?.expression?.node ?? ExpressionStatementSyntax.cast(statement)?.expression.node,
-                LanguageServer.innermost(value) == call {
+    /// Whether an error thrown at a call stays in its statement: it is in a
+    /// 'try?', a 'try!' or a 'try … catch' there.
+    static fn isCaughtInside(_ call: SyntaxNode, _ statement: SyntaxNode) -> Bool {
+        var at = call.parent
+        while let node = at, node != statement {
+            if let attempt = TryExpressionSyntax.cast(node), attempt.questionOrBangToken != none || attempt.catchKeyword != none {
                 return true
             }
+
+            at = node.parent
         }
 
-        for token in statement.descendantTokens() where token.span.end <= call.span.start && SyntaxFacts.canName(token.kind as SableKind) {
-            if let parent = token.parent, IdentifierNameSyntax.cast(parent) != none, AssignmentExpressionSyntax.cast(parent.parent ?? parent)?.left.node != parent {
-                return false
-            }
-        }
+        return false
+    }
 
-        for node in statement.descendantNodes() where node.span.end <= call.span.start {
-            if InvocationExpressionSyntax.cast(node) != none || ElementAccessExpressionSyntax.cast(node) != none {
-                return false
-            }
-        }
-
-        return true
+    /// Whether evaluating a node may throw on what is thrown in it.
+    static fn throwsOn(_ node: SyntaxNode) -> Bool {
+        return node.descendantNodesAndSelf(descendInto: { !LanguageServer.isClosure($0) && FunctionDeclarationSyntax.cast($0) == none }).contains(where: { each in
+            ThrowStatementSyntax.cast(each) != none || ThrowExpressionSyntax.cast(each) != none || ForStatementSyntax.cast(each)?.tryKeyword != none
+                || (TryExpressionSyntax.cast(each).map { $0.questionOrBangToken == none && $0.catchKeyword == none } ?? false)
+        })
     }
 
     /// Whether a use in an expression is evaluated always, once, and before

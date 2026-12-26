@@ -323,16 +323,22 @@ extension LanguageServer {
         }
 
         let order = parameters.compactMap { $0.from }.filter { given[$0] != none }
+        let evaluation = Evaluation(source.modelOf(call.syntax.node), around: call.syntax.node)
         for (i, node) in given.enumerated() {
-            if let argument = node, !order.contains(i), LanguageServer.callsAnything(argument) {
+            if let argument = node, !order.contains(i), LanguageServer.callsAnything(argument) || !LanguageServer.isClosure(argument) && evaluation.effects(of: argument).mayBeTold {
                 throw place.no("the argument for '\(function.parameters[i].name)' of the call at \(at) calls something, and would be gone")
             }
         }
 
-        // What calls anything stays in its order.
-        let calling = order.filter { LanguageServer.callsAnything(given[$0]!) && !LanguageServer.isClosure(given[$0]!) }
-        if calling != calling.sorted() {
-            throw place.no("the arguments of the call at \(at) call something, and would be evaluated in another order")
+        // What could be told from its order stays in it: two calls, and a
+        // call that changes what another argument reads.
+        if order != order.sorted() {
+            let does = order.map { LanguageServer.isClosure(given[$0]!) ? Effects() : evaluation.effects(of: given[$0]!) }
+            for i in 0..<order.count {
+                for j in i + 1..<order.count where order[j] < order[i] && does[i].clashes(with: does[j]) {
+                    throw place.no("the arguments of the call at \(at) call something, and would be evaluated in another order")
+                }
+            }
         }
 
         // The closures after the parentheses stay there while they are the
@@ -463,7 +469,8 @@ extension LanguageServer {
             }
         }
 
-        return none
+        // An operator or a description of the program's.
+        return Evaluation(model, around: value).effects(of: value).isNone ? none : "it runs code that may give something else each time"
     }
 
     fn extractParameter(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {

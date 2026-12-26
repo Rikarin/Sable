@@ -966,3 +966,95 @@ import Sable.Build
 let manifest = Package { name: "alice/over", version: "1.0.0" }
 //--- over/src/lib.sb
 module Over
+//=== a-second-build-asks-the-registry-nothing
+// #3106: the packages are locked and on disk. The proxy says what is asked of
+// it; a changed requirement and 'sable update' ask again, and so does a
+// build whose package is gone from the cache.
+start token sable registry token --root server --user alice | -
+wait token ^(?P<alice>sbl_\S+)$
+end token
+start server sable registry serve --root server --listen http://127.0.0.1:0/
+wait server Serving the registry in .* at (?P<url>http://\S+)
+sable login --registry {url} --token {alice}
+start proxy $ {python} -I asked.py {url} asked.txt
+wait proxy ^proxy at (?P<proxy>http://\S+)
+cd numbers
+sable publish --registry {url} --allow-dirty --allow-untagged --no-verify -q | -
+env SABLE_REGISTRY={proxy}
+cd app
+sable run -q
+$ {python} -I {case}/count.py {case}/asked.txt
+sable run -q
+sable check -q
+write app/src/main.sb "module App\n\nimport Numbers\n\nfn main() {\n    print(\"changed \\(numbersValue())\")\n}\n"
+sable run -q
+$ {python} -I {case}/count.py {case}/asked.txt
+sable update
+$ {python} -I {case}/count.py {case}/asked.txt
+sable run -q
+$ {python} -I {case}/count.py {case}/asked.txt
+delete home/cache
+sable run -q
+$ {python} -I {case}/count.py {case}/asked.txt
+kill proxy
+kill server
+//--- asked.py
+import http.server, sys, urllib.error, urllib.request
+
+upstream, kept = sys.argv[1], sys.argv[2]
+open(kept, "w").close()
+
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(kept, "a") as asked:
+            asked.write(self.path + "\n")
+        try:
+            with urllib.request.urlopen(upstream.rstrip("/") + self.path) as response:
+                status, content = response.status, response.read()
+        except urllib.error.HTTPError as e:
+            status, content = e.code, e.read()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+print(f"proxy at http://127.0.0.1:{server.server_address[1]}/", flush=True)
+server.serve_forever()
+//--- count.py
+# What was asked since the last time.
+import sys
+
+with open(sys.argv[1], "r+") as asked:
+    print(" ".join(path.split("/")[1] for path in asked.read().split()) or "nothing")
+    asked.seek(0)
+    asked.truncate()
+//--- numbers/package.sb
+import Sable.Build
+
+let manifest = Package { name: "alice/numbers", version: "1.0.0" }
+//--- numbers/src/lib.sb
+module Numbers
+
+public fn numbersValue() -> Int => 10
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.registry("alice/numbers", "1")],
+}
+//--- app/src/main.sb
+module App
+
+import Numbers
+
+fn main() {
+    print("\(numbersValue())")
+}

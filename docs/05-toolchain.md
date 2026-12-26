@@ -4905,7 +4905,10 @@ each change of the owners with its signature (`changes`), and a client follows
 them. The lock file gains the new keys when it takes such a version. A version
 by any other key is an error of `sable update`, and of every command that
 resolves; so is an entry whose signature does not verify, whether or not the
-package is in the cache already.
+package is in the cache already. A build whose manifests and lock file are as
+they were at the last one keeps that one's resolution, and asks the registry
+nothing (#3106): it builds what the lock file names, each package on disk held
+to its checksum.
 
 Where a package's owner truly is another, or has lost the key, the error is
 right to ask: find out from the owner you know, take the package's

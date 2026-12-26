@@ -1164,7 +1164,8 @@ type can be used there (`x.same(x)`); a result of that type is put back in an
 A protocol's associated types may be given in angle brackets after a `some`,
 in the order the protocol declares them: `some Sequence<Int>` is a sequence
 whose `Element` is `Int`, which its users may rely on, and `some
-Iterator<String>` an iterator of strings. The constraint of a type parameter
+Iterator<String>` an iterator of strings. Each protocol of a composition may be
+given its own: `some Named & Sequence<Int>`. The constraint of a type parameter
 takes them too, and says the same: `<S: Sequence<Int>>` and `where S:
 Sequence<Int>` are `S: Sequence` with `S.Element == Int`, and with what the
 protocol gives as the default of each it leaves out, `S.Failure == Never` (§18).

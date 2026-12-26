@@ -2334,9 +2334,27 @@ public final class TypeBinder {
         if let opaque = OpaqueTypeSyntax.cast(node) {
             // 'some Sequence<Int>': the arguments are the protocol's
             // associated types, in the order it declares them.
-            let (constraint, arguments) = bindPrimary(opaque.constraintType, context, scope)
+            // Each part of a composition may be given its own.
+            var written: TypeSyntax[] = []
+            TypeBinder.partsWritten(opaque.constraintType, &written)
+            let bound = written.map { bindPrimary($0, context, scope) }
+            let constraint = bound.count == 1 ? bound[0].0 : CompositionTypeSymbol(bound.map { $0.0 })
             if requireProtocol(constraint, "some", opaque.constraintType.node.span) {
-                return OpaqueTypeSymbol(constraint, arguments: arguments)
+                let parts = CompositionTypeSymbol.partsOf(constraint)
+                let given = parts.map { part in
+                    bound.filter { $0.0.equals(part) && !$0.1.isEmpty }.map { $0.1 }
+                }
+
+                for (part, several) in zip(parts, given) where several.count > 1 && !several.allSatisfy({ TypeSymbol.same($0, several[0]) }) {
+                    return error(
+                        .ERR_WrongTypeArgumentCount,
+                        opaque.node.span,
+                        "'\(part.toDisplayString())' is written twice here, with associated types that are not the same: no type is both"
+                    )
+                }
+
+                let arguments = given.flatMap { $0.first ?? [] }
+                return OpaqueTypeSymbol(constraint, arguments: arguments, argumentCounts: parts.count == 1 || arguments.isEmpty ? [] : given.map { $0.first?.count ?? 0 })
             }
 
             return ErrorTypeSymbol.instance
@@ -3252,6 +3270,17 @@ public final class TypeBinder {
         TypeBinder.primaryWanted.value = wanted
         TypeBinder.primaryArguments.held = given
         return (constraint, arguments)
+    }
+
+    /// The parts of a composition as they are written, 'A & B & C'.
+    static fn partsWritten(_ type: TypeSyntax, _ into: inout TypeSyntax[]) {
+        guard let composition = CompositionTypeSyntax.cast(type.node) else {
+            into.append(type)
+            return
+        }
+
+        TypeBinder.partsWritten(composition.left, &into)
+        TypeBinder.partsWritten(composition.right, &into)
     }
 
     /// What a declaration asks of a type: 'S: Sequence<Int>' is 'S: Sequence'

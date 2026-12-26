@@ -1490,6 +1490,9 @@ each followed by a note of why that file was read. `sable build`, `check`,
 packages and `sable new`'s search for a workspace to join all look this
 one way.
 
+A folder of a package's sources that cannot be listed is an error that names
+it.
+
 An error in one member's manifest is that member's (#1204). A command on
 another member goes on where that one's own manifest, and those of the
 packages on disk it depends on, are well; the lock file keeps what it holds

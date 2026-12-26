@@ -22,22 +22,32 @@ extension LanguageServer {
         return text.build()
     }
 
-    /// A declaration with the comments right above it, and what follows it
-    /// on its last line.
+    /// A declaration with the comments right above it, however many lines
+    /// one has, and what follows it on its last line.
     static fn declarationSpan(_ document: LspDocument, _ node: SyntaxNode) -> TextSpan {
         let bytes = document.lines.bytes
         var start = LanguageServer.lineStartOf(bytes, node.span.start)
         if LanguageServer.firstSolid(bytes, start) < node.span.start {
             start = node.span.start
         } else {
-            while start > 0 {
+            // The last comment first: each has to end on the line above what
+            // is taken so far, and to start one that has no code on it.
+            let after = node.firstToken?.previous?.span.end ?? 0
+            for comment in LanguageServer.commentsBetween(document, after, node.span.start).reversed() {
+                if comment.start >= start {
+                    continue
+                }
+
                 let above = LanguageServer.lineStartOf(bytes, start - 1)
-                let solid = LanguageServer.firstSolid(bytes, above)
-                guard solid + 1 < start, bytes[solid] == 0x2F, bytes[solid + 1] == 0x2F || bytes[solid + 1] == 0x2A else {
+                guard comment.end > above, LanguageServer.isBlank(bytes, comment.end, start), LanguageServer.lineStartOf(bytes, comment.start) >= after else {
                     break
                 }
 
-                start = above
+                // '/* a */ /* b */': the line starts with the one before.
+                start = LanguageServer.lineStartOf(bytes, comment.start)
+                if LanguageServer.firstSolid(bytes, start) < comment.start {
+                    start = comment.start
+                }
             }
 
             start = LanguageServer.firstSolid(bytes, start)
@@ -47,6 +57,11 @@ extension LanguageServer {
         let lineEnd = LanguageServer.lineEndOf(bytes, end)
         if let next = node.lastToken?.next, next.span.start > lineEnd || next.kind == SableKind.EndOfFile.raw {
             end = lineEnd
+
+            // One that starts there may go on.
+            if let last = LanguageServer.commentsBetween(document, node.span.end, next.span.start).first(where: { $0.start < lineEnd && $0.end > lineEnd }) {
+                end = last.end
+            }
         }
 
         return TextSpan(from: start, to: end)

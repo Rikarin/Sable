@@ -1922,7 +1922,9 @@ Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     Strings only when asked; CsvWriter; CsvEncoder and
                     CsvDecoder for records of structs under a header, of
                     maps and of sequences; Csv.parse/write/encode/decode
-                    (csv-spectrum passes whole)
+                    from text and from bytes, and typed records one at a
+                    time: a CsvReader's decode, a CsvWriter's write, and
+                    Csv.records of an AsyncReader (csv-spectrum passes whole)
 Sable.Serialize.MessagePack MessagePack, with extensions and timestamps:
                     depth bounded, and a declared length checked before
                     anything is made of it; MessagePackReader reads values

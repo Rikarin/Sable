@@ -1016,6 +1016,179 @@ fn aReaderReadsFromATask() async throws {
     expect(names == ["a\nb", "c"])
 }
 
+// ---- Records one at a time (#3714) ---------------------------------------------
+
+@test
+fn aReaderGivesItsRecordAsAType() throws {
+    let text = try Csv.encodeBytes(parts)
+    expect(.fromUtf8Lossy(text) == (try Csv.encode(parts)))
+    expect(try Csv.decode(Part[].self, fromBytes: text) == parts)
+    for size in [1, 7, 1000] {
+        var source = MemoryStream(text)
+        var reader = CsvReader.streaming()
+        var all: Part[] = []
+        while try reader.next(from: &source, upTo: size) {
+            all.append(try reader.decode(Part.self))
+            // And again, as often as it is asked.
+            expect(try reader.decode(Part.self) == all.last)
+        }
+
+        expect(all == parts)
+    }
+
+    var plain = CsvReader("1,2\n3,4\n", dialect: noHeader)
+    require(try plain.next())
+    expect(try plain.decode(Int[].self) == [1, 2])
+    expect(try plain.next() && plain.decode(String[].self) == ["3", "4"])
+}
+
+@test
+fn anErrorsPathHasTheRecordsNumber() throws {
+    var reader = CsvReader("id,qty\n1,2\n3,x\n5\n6,7\n", dialect: CsvDialect())
+    var said: String[] = []
+    expect((try? reader.decode(Int[].self)) == none)
+    while !reader.isAtEnd {
+        do {
+            if !(try reader.next()) {
+                break
+            }
+        } catch {
+            said.append(error.description())
+        }
+
+        do {
+            said.append("\(try reader.decode([String: Int].self)["qty"] ?? -1)")
+        } catch {
+            said.append(error.description())
+        }
+    }
+
+    expect(said == ["2", "$[1].qty: expected an integer, found the field \"x\"", "line 4, column 1: a record of 1 fields, where the first has 2", "-1", "7"])
+}
+
+// A decoder that outlives the record it is of still has it.
+struct Kept: Serializable {
+    let field: CsvDecoder?
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) { }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Kept {
+        return Kept { field: decoder.field("a") as? CsvDecoder }
+    }
+}
+
+@test
+fn aDecoderKeptHasItsRecord() throws {
+    var source = MemoryStream((try Csv.encodeBytes([["a": "first"], ["a": "second"], ["a": "third"]])))
+    var reader = CsvReader.streaming()
+    var kept: Kept[] = []
+    while try reader.next(from: &source, upTo: 4) {
+        kept.append(try reader.decode(Kept.self))
+    }
+
+    expect(try kept.map({ try $0.field!.decodeString() }) == ["first", "second", "third"])
+    expect(kept[2].field!.path == "$[2].a")
+}
+
+@test
+fn aWriterTakesValuesARecordEach() throws {
+    var file = MemoryStream()
+    var writer = CsvWriter()
+    for part in parts {
+        try writer.write(part)
+        try writer.flush(to: &file)
+        expect(writer.bytes.isEmpty)
+    }
+
+    expect(file.bytes == (try Csv.encodeBytes(parts)))
+    // A copy goes on by itself.
+    var one = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    var other = one
+    try one.write(["a": 1])
+    try other.write(["b": 2])
+    let copy = one
+    try one.write(["a": 3])
+    expect(one.toString() == "a\n1\n3\n" && other.toString() == "b\n2\n" && copy.toString() == "a\n1\n")
+}
+
+@test
+fn valuesAndFieldsAreWrittenByTheSameWriter() throws {
+    var writer = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    writer.writeRecord(["the id", "who"])
+    try writer.write(Audit(by: "kim", count: 2))
+    writer.writeRecord(["x", "y"])
+    try writer.write(Audit(by: "lee, m", count: 3))
+    expect(writer.toString() == "the id,who\nkim,2\nx,y\n\"lee, m\",3\n")
+    var plain = CsvWriter(dialect: CsvDialect(hasHeader: false, terminator: "\n"))
+    try plain.write([1, 2])
+    try plain.write("alone")
+    try plain.write(Audit(by: "kim", count: 2))
+    expect(plain.toString() == "1,2\nalone\nkim,2\n")
+}
+
+// Nothing of a value that cannot be written is, the header of the first
+// neither, and the next is written as if there had been none.
+@test
+fn aValueThatCannotBeWrittenLeavesNothing() throws {
+    var writer = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    let listed = Listed(id: 1, tags: ["a"])
+    expect(expectThrows(SerializeError.self) { try writer.write(listed) }?.description() == "$[0].tags: a record's field holds a sequence")
+    expect(writer.bytes.isEmpty)
+    expect(expectThrows(SerializeError.self) { try writer.write([1]) } != none)
+    try writer.write(["a": 1])
+    expect(expectThrows(SerializeError.self) { try writer.write(listed) }?.description() == "$[1].tags: a record's field holds a sequence")
+    expect(expectThrows(SerializeError.self) { try writer.write(["b": 1]) }?.description() == "$[1]: a record has the field 'b', which the first has not")
+    try writer.write(["a": 2])
+    expect(writer.toString() == "a\n1\n2\n")
+    writer.writeField("open")
+    expect(expectThrows(SerializeError.self) { try writer.write(["a": 3]) }?.description() == "$[2]: a record was begun with writeField and not ended")
+    writer.endRecord()
+    expect(writer.toString() == "a\n1\n2\nopen\n")
+}
+
+@test
+async fn recordsComeFromATask() throws {
+    let source = AsyncChunks(["by,co", "unt\n\"a\nb", "\",1\nlee,2", "\nkim,x\nkim,3"])
+    var all: Audit[] = []
+    var reason = ""
+    do {
+        for try await audit in Csv.records(of: Audit.self, reading: source) {
+            all.append(audit)
+        }
+    } catch {
+        reason = error.description()
+    }
+
+    expect(all == [Audit(by: "a\nb", count: 1), Audit(by: "lee", count: 2)])
+    expect(reason == "$[2].count: expected an unsigned integer, found the field \"x\"")
+    // The iterator goes on after an error, and ends.
+    var iterator = Csv.records(of: Int[].self, reading: AsyncChunks(["1\nx\n3\n"]), dialect: noHeader).makeAsyncIterator()
+    expect(try await iterator.next() == [1])
+    expect((try? await iterator.next()) == none)
+    expect(try await iterator.next() == [3])
+    expect(try await iterator.next() == none)
+}
+
+final class AsyncSink: AsyncWriter {
+    var bytes: U8[] = []
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        self.bytes.append(contentsOf: bytes)
+    }
+}
+
+@test
+async fn aWriterFlushesToATask() throws {
+    let sink = AsyncSink()
+    var writer = CsvWriter()
+    for part in parts {
+        try writer.write(part)
+        try await writer.flush(to: sink)
+    }
+
+    expect(sink.bytes == (try Csv.encodeBytes(parts)))
+}
+
 @test
 fn aTaskThatCannotReadIsAnError() async {
     var reader = CsvReader.streaming()

@@ -82,3 +82,64 @@ fn aLinkStaysAndTheFileItLeadsToIsChanged() throws {
     expect(try File.read(file) == "new")
     expect(try File.metadata(link, followLinks: false).isSymlink)
 }
+
+// ---- One file (FileChanges.write) ----------------------------------------------
+
+/// What writes over a user's file as a whole.
+enum Overwriting {
+    Change
+    Manifest
+}
+
+fn overwrite(_ how: Overwriting, _ path: String) throws {
+    match how {
+        case .Change   => try FileChanges.write(path, "let a = 1\n")
+        case .Manifest => try Scaffold.writeText(path, "let a = 1\n")
+    }
+}
+
+// The file is replaced and never emptied first, so that a program ended
+// meanwhile leaves the old text: another name of the old file still has it.
+@test(arguments: [Overwriting.Change, .Manifest])
+fn aFileIsReplacedAndNotEmptied(_ how: Overwriting) throws {
+    let temp = try Temp.directory()
+    let root = "\(temp.path)"
+    let file = joinedPath([root, "file.sb"])
+    let old = joinedPath([root, "old.sb"])
+    try File.write(file, "let  a=1\n")
+    try skip(if: (try? File.createHardLink(at: old, to: file)) == none, "this file system makes no hard link")
+    try overwrite(how, file)
+    expect(try File.read(file) == "let a = 1\n" && File.read(old) == "let  a=1\n")
+    expect(try namesIn(root) == ["file.sb", "old.sb"])
+}
+
+@test(arguments: [Overwriting.Change, .Manifest])
+fn aLinkToAFileStays(_ how: Overwriting) throws {
+    let temp = try Temp.directory()
+    let root = "\(temp.path)"
+    let file = joinedPath([root, "file.sb"])
+    let link = joinedPath([root, "link.sb"])
+    try File.write(file, "let  a=1\n")
+    try skip(if: (try? File.createSymlink(at: link, to: file)) == none, "this user may make no symbolic link")
+    try overwrite(how, link)
+    expect(try File.read(file) == "let a = 1\n")
+    expect(try File.metadata(link, followLinks: false).isSymlink)
+}
+
+@test
+fn aNewFileIsMadeAndAReadOnlyOneLeft() throws {
+    let temp = try Temp.directory()
+    let file = joinedPath(["\(temp.path)", "file.sb"])
+    try FileChanges.write(file, "a")
+    expect(try File.read(file) == "a")
+    try File.setPermissions(file, FilePermissions(mode: 0o444))
+    defer {
+        _ = try? File.setPermissions(file, FilePermissions(mode: 0o644))
+    }
+
+    var options = OpenOptions()
+    options.write = true
+    try skip(if: (try? File.open(file, options: options)) != none, "this user may write any file")
+    expect(expectThrows(FileChangesError.self) { try FileChanges.write(file, "b") }?.reason == "permission denied")
+    expect(try File.read(file) == "a")
+}

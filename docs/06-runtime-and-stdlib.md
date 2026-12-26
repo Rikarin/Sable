@@ -5701,8 +5701,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   day, as soon as a gap that skipped it is over and the first time in a
   fold; any other follows the clock as it goes. It is computed from the
   zone's transitions, between which local time and elapsed time go together,
-  not by trying times. Missed times are not made up for, and a clock set
-  back does not hold a job up. A run that falls due during another is
+  not by trying times. Missed times are not made up for. A clock set back
+  by up to an hour loses a job no run and gives it none twice: it waits for
+  the same time again; one set back further starts it anew. A run that falls due during another is
   skipped, queued or run beside it (`OverlapPolicy`).
 - **Service managers.** `Systemd.notify` sends a datagram to NOTIFY_SOCKET
   (`process_notify`; a path, or an abstract name on Linux; not vsock), and

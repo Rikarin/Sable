@@ -432,3 +432,42 @@ fn anInstrumentThatBeganAnewIsSentWhole() async throws {
     ])
     expect(sent[1].0 == [4] && sent[1].1 == [1])
 }
+
+// The JSON of each export's one histogram point, of an instrument that
+// measured the values of an interval before each.
+fn intervals(_ values: F64[][], exponential: Bool) async throws -> String[] {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let reader = MetricReader()
+    let scope = exponential ? "intervals.exponential" : "intervals"
+    let meter = Meter(scope)
+    let size = exponential ? meter.histogram("size", buckets: .exponential) : meter.histogram("size")
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: resource, temporality: .Delta, pipeline: fake)
+    for interval in values {
+        for value in interval {
+            size.record(value)
+        }
+
+        exporter.export(reader.collect().filter { $0.meter == scope })
+    }
+
+    await exporter.shutdown()
+    var all: String[] = []
+    for request in fake.requests {
+        all.append(try await request.body!.text())
+    }
+
+    return all
+}
+
+// The least and the most are of the interval, or not said.
+@test(arguments: [false, true])
+fn aDeltasLeastAndMostAreOfItsInterval(_ exponential: Bool) async throws {
+    let sent = try await intervals([[1000.0, 10.0], [20.0], [2.0], [3000.0, 30.0]], exponential: exponential)
+    expect(sent.count == 4)
+    let said = [("10.0", "1000.0"), ("", ""), ("2.0", ""), ("", "3000.0")]
+    for (i, (least, most)) in said.enumerated() {
+        expect(sent[i].contains("\"min\":") == !least.isEmpty && (least.isEmpty || sent[i].contains("\"min\":" + least)), sent[i])
+        expect(sent[i].contains("\"max\":") == !most.isEmpty && (most.isEmpty || sent[i].contains("\"max\":" + most)), sent[i])
+    }
+}

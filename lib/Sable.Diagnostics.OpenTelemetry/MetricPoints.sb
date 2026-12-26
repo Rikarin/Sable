@@ -13,8 +13,7 @@ struct MetricPoints {
     }
 
     // What 'now' adds to 'before': a sum's and a histogram's counts less
-    // those before (a histogram's min and max are 'now''s, as no others are
-    // known); a gauge's is its value. None where they are not of one kind, or
+    // those before; a gauge's is its value. None where they are not of one kind, or
     // 'now' is less: what counts up began anew.
     static fn delta(_ now: MetricValue, _ before: MetricValue) -> MetricValue? {
         guard let value = combine(now, before, -1) else {
@@ -27,6 +26,13 @@ struct MetricPoints {
             case .ExponentialHistogram(let h) => h.count < 0 || h.zeroCount < 0 || h.counts.contains { $0 < 0 } ? none : value
             default                           => value
         }
+    }
+
+    // The least (or the most) of the values measured since 'before', where it
+    // can be told: they are all there are, or one of them is a new one. NaN
+    // where it cannot, which is not sent (`Otlp`): OTLP has it left out.
+    static fn since(_ now: F64, _ before: F64, _ counted: Int, isLess: Bool) -> F64 {
+        return counted == 0 || (isLess ? now < before : now > before) ? now : .nan
     }
 
     static fn combine(_ a: MetricValue, _ b: MetricValue, _ sign: Int) -> MetricValue? {
@@ -49,8 +55,13 @@ struct MetricPoints {
                             counts.append(x.counts[i] + sign * y.counts[i])
                         }
 
-                        let min = sign > 0 && y.count > 0 && (x.count == 0 || y.min < x.min) ? y.min : x.min
-                        let max = sign > 0 && y.count > 0 && (x.count == 0 || y.max > x.max) ? y.max : x.max
+                        var min = y.count > 0 && (x.count == 0 || y.min < x.min) ? y.min : x.min
+                        var max = y.count > 0 && (x.count == 0 || y.max > x.max) ? y.max : x.max
+                        if sign < 0 {
+                            min = MetricPoints.since(x.min, y.min, y.count, isLess: true)
+                            max = MetricPoints.since(x.max, y.max, y.count, isLess: false)
+                        }
+
                         return .Histogram(HistogramData {
                             count: x.count + sign * y.count, sum: x.sum + F64(sign) * y.sum, min: min, max: max, boundaries: x.boundaries,
                             counts: counts,
@@ -94,8 +105,13 @@ struct MetricPoints {
             counts[y.offset + i - low] += sign * y.counts[i]
         }
 
-        let min = sign > 0 && b.count > 0 && (a.count == 0 || b.min < a.min) ? b.min : a.min
-        let max = sign > 0 && b.count > 0 && (a.count == 0 || b.max > a.max) ? b.max : a.max
+        var min = b.count > 0 && (a.count == 0 || b.min < a.min) ? b.min : a.min
+        var max = b.count > 0 && (a.count == 0 || b.max > a.max) ? b.max : a.max
+        if sign < 0 {
+            min = MetricPoints.since(a.min, b.min, b.count, isLess: true)
+            max = MetricPoints.since(a.max, b.max, b.count, isLess: false)
+        }
+
         return ExponentialHistogramData {
             count: a.count + sign * b.count, sum: a.sum + F64(sign) * b.sum, min: min, max: max, scale: scale,
             zeroCount: a.zeroCount + sign * b.zeroCount, offset: low, counts: counts,

@@ -5634,6 +5634,13 @@ share one model of who is calling.
   undecided too, an "all" is where no part is not met, and an "any" where
   no part is met. So a policy allows only what it would whatever the
   missing handler had said, and the reason names the requirement.
+- **A role that changes as a user is added to it.** `UserManager.addToRole`
+  looks the role up again once the user is saved: renamed meanwhile, the user
+  has its new name, and deleted, they are out of it again and the call throws
+  `RoleNotFound`. `deleteRole` first saves the role as one being deleted
+  (`Role.isBeingDeleted`, which a store keeps), so that nobody is put in it
+  while its users are taken out; one that failed half way is finished by the
+  same call. `RoleStore.delete` takes the stamp of the role it deletes.
 - **What is not here**: attribute-based (Cedar-style) policies and a
   `BootstrapContext`. The web layer's schemes and middleware, which bind
   the principal and call an authorizer, are `Sable.Web`'s (#102, below).

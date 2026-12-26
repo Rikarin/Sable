@@ -37,8 +37,8 @@ extension UserManager {
 
     /// The role, changed, saved over the copy it was made from; if its name
     /// changed, its users' `roles` say the new one, each a new security
-    /// stamp. Throws as `createRole` does, and `ConcurrencyFailure` if it was
-    /// changed meanwhile.
+    /// stamp. Throws as `createRole` does, `ConcurrencyFailure` if it was
+    /// changed meanwhile, and `RoleNotFound` if it is being deleted.
     ///
     /// The role is saved first, and then its users, each as the store has
     /// them. Where that fails half way, the store's failure is thrown, and
@@ -63,6 +63,10 @@ extension UserManager {
             throw .ConcurrencyFailure
         }
 
+        if before.isBeingDeleted {
+            throw .RoleNotFound(name: role.name)
+        }
+
         // The call that did not finish, made again: of the copy from before
         // it, and asking for what is stored.
         let isAgain = !before.formerNames.isEmpty && role.name == before.name && role.claims == before.claims
@@ -71,6 +75,7 @@ extension UserManager {
             // A name that differs in case alone is another: a sign-in's
             // role is asked for as it is written.
             saved.formerNames = before.formerNames
+            saved.isBeingDeleted = false
             if before.name != saved.name && !saved.formerNames.contains(before.normalizedName) {
                 saved.formerNames.append(before.normalizedName)
             }
@@ -124,8 +129,9 @@ extension UserManager {
     /// The role taken out of the store, and out of each of its users'
     /// `roles` (each a new security stamp). Throws `ConcurrencyFailure` if
     /// it was changed, or deleted, since the copy given was read, and takes
-    /// no user out of a role then. The role is deleted last: where it fails
-    /// half way, the same call made again finishes it.
+    /// no user out of a role then. The role is saved first as one being
+    /// deleted, which nobody is put in (`Role.isBeingDeleted`), and deleted
+    /// last: where it fails half way, the same call made again finishes it.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -136,12 +142,16 @@ extension UserManager {
     /// ```
     public fn deleteRole(_ role: Role) async throws(IdentityError) {
         let roles = roleStoreOrTrap()
-        guard let stored = try await roles.findById(role.id) else {
+        guard var stored = try await roles.findById(role.id) else {
             throw .ConcurrencyFailure
         }
 
-        if stored.concurrencyStamp != role.concurrencyStamp {
-            throw .ConcurrencyFailure
+        // One being deleted already is nobody's to change: any copy of it is
+        // of the call that did not finish.
+        if !stored.isBeingDeleted {
+            stored.isBeingDeleted = true
+            stored.concurrencyStamp = "\(UUID.random())"
+            try await roles.update(stored, expectedStamp: role.concurrencyStamp)
         }
 
         var names = stored.formerNames
@@ -152,15 +162,19 @@ extension UserManager {
             }
         }
 
-        try await roles.delete(id: stored.id)
+        try await roles.delete(id: stored.id, expectedStamp: stored.concurrencyStamp)
     }
 
     // ---- Users in roles ----------------------------------------------------------------
 
     /// The user in the role, saved, a new security stamp: the role as the
     /// role store names it, where there is one. Throws `RoleNotFound` for a
-    /// role the store does not have, `InvalidRoleName` for an empty name,
-    /// and `UserAlreadyInRole`.
+    /// role the store does not have, or that is being deleted,
+    /// `InvalidRoleName` for an empty name, and `UserAlreadyInRole`.
+    ///
+    /// The role is looked up again once the user is saved: renamed
+    /// meanwhile, the user is in it by its new name, and deleted, they are
+    /// out of it again and `RoleNotFound` is thrown.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -171,12 +185,14 @@ extension UserManager {
     /// ```
     public fn addToRole(_ user: User, _ role: String) async throws(IdentityError) -> User {
         var name = role
+        var found: Role? = none
         if let roles = roleStore {
-            guard let found = try await roles.findByName(normalizedName(role)) else {
+            found = try await roles.findByName(normalizedName(role))
+            if found?.isBeingDeleted ?? true {
                 throw .RoleNotFound(name: role)
             }
 
-            name = found.name
+            name = found!.name
         } else if role.trimmed().isEmpty {
             throw .InvalidRoleName(name: role)
         }
@@ -188,7 +204,37 @@ extension UserManager {
         var changed = user
         changed.roles.append(name)
         changed.securityStamp = newStamp()
-        return try await save(changed)
+        let saved = try await save(changed)
+        guard let role = found else {
+            return saved
+        }
+
+        return try await settled(saved, in: role)
+    }
+
+    // The user just saved in the role, by the name it has now. A rename and
+    // a deletion save the role before they look for its users, so either
+    // they found this one, or the role read here is as they saved it.
+    fn settled(_ user: User, in role: Role) async throws(IdentityError) -> User {
+        var user = user
+        var name = role.name
+        while true {
+            let current = try await roleStoreOrTrap().findById(role.id)
+            if let current, !current.isBeingDeleted {
+                if current.name == name {
+                    return user
+                }
+
+                let former = normalizedName(name)
+                name = current.name
+                user = try await saving(user) { renamed($0, former, name) } ?? try await store.findById(user.id) ?? user
+                continue
+            }
+
+            let former = normalizedName(name)
+            _ = try await saving(user) { $0.isInRole(former) ? without($0, former) : none }
+            throw .RoleNotFound(name: name)
+        }
     }
 
     /// The user out of the role, saved, a new security stamp. Throws

@@ -35,8 +35,9 @@ async fn aRoleStoreKeepsRolesByIdAndName() throws {
     var clash = renamed
     clash.name = "editor"
     await expectThrows(IdentityError.DuplicateRoleName(name: "editor")) { try await roles.update(clash, expectedStamp: "next") }
-    try await roles.delete(id: "r1")
-    try await roles.delete(id: "r1")
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await roles.delete(id: "r1", expectedStamp: admin.concurrencyStamp) }
+    try await roles.delete(id: "r1", expectedStamp: "next")
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await roles.delete(id: "r1", expectedStamp: "next") }
     assertEqual(roles.all.map { $0.name }, ["Editor"])
 }
 
@@ -354,4 +355,173 @@ async fn aRoleRenamedOnlyInCaseIsSoForItsUsers() throws {
     stored.claims = [Claim("permission", "all")]
     expect(try await users.updateRole(stored).formerNames.isEmpty)
     expect(try await users.findByName("eve")!.securityStamp == stamp)
+}
+
+// ---- A user added to a role while it is renamed or deleted ---------------------------------
+
+/// Where in a call another is made.
+enum Moment: Sendable {
+    /// Before the user is saved, whose role was looked up already.
+    BeforeTheUserIsSaved
+
+    /// After that, before the role is looked at again.
+    AfterTheUserIsSaved
+
+    /// Before a role is deleted, whose users were taken out already.
+    BeforeTheRoleIsDeleted
+}
+
+@immutable
+final class Interruption: Sendable {
+    let moment: Moment
+    let body: @Sendable async () throws -> Void
+
+    init(_ moment: Moment, _ body: @escaping @Sendable async () throws -> Void) {
+        self.moment = moment
+        self.body = body
+    }
+}
+
+/// What is done once at the moment, in the middle of a store's call.
+@immutable
+final class Between: Sendable {
+    let work: Mutex<Interruption?> = Mutex(none)
+
+    init() { }
+
+    fn at(_ moment: Moment, _ body: @escaping @Sendable async () throws -> Void) {
+        let next = Interruption(moment, body)
+        work.withLock { $0 = next }
+    }
+
+    async fn reached(_ moment: Moment) {
+        let due = work.withLock { (all: inout Interruption?) -> Interruption? in
+            guard let next = all, next.moment == moment else {
+                return none
+            }
+
+            all = none
+            return next
+        }
+
+        if let due {
+            try! await due.body()
+        }
+    }
+}
+
+@immutable
+final class InterruptedUsers: UserStore {
+    let inner: MemoryUserStore = MemoryUserStore()
+    let between: Between
+
+    init(_ between: Between) {
+        self.between = between
+    }
+
+    async fn create(_ user: User) throws(IdentityError) {
+        try await inner.create(user)
+    }
+
+    async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
+        await between.reached(.BeforeTheUserIsSaved)
+        try await inner.update(user, expectedStamp: expectedStamp)
+        await between.reached(.AfterTheUserIsSaved)
+    }
+
+    async fn delete(id: String) throws(IdentityError) {
+        try await inner.delete(id: id)
+    }
+
+    async fn findById(_ id: String) throws(IdentityError) -> User? => try await inner.findById(id)
+
+    async fn findByName(_ normalized: String) throws(IdentityError) -> User? => try await inner.findByName(normalized)
+
+    async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? => try await inner.findByEmail(normalized)
+
+    async fn findByPasskey(_ credentialId: U8[]) throws(IdentityError) -> User? => try await inner.findByPasskey(credentialId)
+
+    async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] => try await inner.usersInRole(normalized)
+}
+
+@immutable
+final class InterruptedRoles: RoleStore {
+    let inner: MemoryRoleStore = MemoryRoleStore()
+    let between: Between
+
+    init(_ between: Between) {
+        self.between = between
+    }
+
+    async fn create(_ role: Role) throws(IdentityError) {
+        try await inner.create(role)
+    }
+
+    async fn update(_ role: Role, expectedStamp: String) throws(IdentityError) {
+        try await inner.update(role, expectedStamp: expectedStamp)
+    }
+
+    async fn delete(id: String, expectedStamp: String) throws(IdentityError) {
+        await between.reached(.BeforeTheRoleIsDeleted)
+        try await inner.delete(id: id, expectedStamp: expectedStamp)
+    }
+
+    async fn findById(_ id: String) throws(IdentityError) -> Role? => try await inner.findById(id)
+
+    async fn findByName(_ normalized: String) throws(IdentityError) -> Role? => try await inner.findByName(normalized)
+}
+
+fn interrupted() -> (UserManager, Between) {
+    let between = Between()
+    return (UserManager(store: InterruptedUsers(between), roleStore: InterruptedRoles(between), hasher: .pbkdf2Sha256(iterations: 100), clock: TestClock(at: start)), between)
+}
+
+@test(arguments: [Moment.BeforeTheUserIsSaved, .AfterTheUserIsSaved])
+async fn aUserAddedToARoleAsItIsRenamedIsInItByItsNewName(_ moment: Moment) throws {
+    let (users, between) = interrupted()
+    var admin = try await users.createRole("Admin")
+    let ada = try await users.create(userName: "ada")
+    admin.name = "Owner"
+    let renamed = admin
+    between.at(moment) {
+        _ = try await users.updateRole(renamed)
+        // The old name is free, and another role's.
+        _ = try await users.createRole("Admin")
+    }
+
+    let added = try await users.addToRole(ada, "admin")
+    assertEqual(added.roles, ["Owner"])
+    let stored = try await users.findById(ada.id)!
+    expect(stored.roles == ["Owner"] && stored.concurrencyStamp == added.concurrencyStamp && stored.securityStamp != ada.securityStamp)
+    assertEqual(try await users.usersInRole("Admin").count, 0)
+}
+
+@test(arguments: [Moment.BeforeTheUserIsSaved, .AfterTheUserIsSaved])
+async fn aUserAddedToARoleAsItIsDeletedIsNotInIt(_ moment: Moment) throws {
+    let (users, between) = interrupted()
+    let admin = try await users.createRole("Admin")
+    let ada = try await users.create(userName: "ada")
+    between.at(moment) { try await users.deleteRole(admin) }
+    await expectThrows(IdentityError.RoleNotFound(name: "Admin")) { _ = try await users.addToRole(ada, "Admin") }
+    assertEqual(try await users.findById(ada.id)!.roles, [])
+}
+
+@test
+async fn nobodyIsPutInARoleBeingDeletedNorIsItChanged() throws {
+    let (users, between) = interrupted()
+    let admin = try await users.createRole("Admin")
+    let ada = try await users.create(userName: "ada")
+    between.at(.BeforeTheRoleIsDeleted) {
+        await expectThrows(IdentityError.RoleNotFound(name: "Admin")) { _ = try await users.addToRole(ada, "Admin") }
+        // Of the copy from before, and of the role as it is.
+        var renamed = admin
+        renamed.name = "Owner"
+        await expectThrows(IdentityError.RoleNotFound(name: "Owner")) { _ = try await users.updateRole(renamed) }
+        renamed = try await users.findRole("Admin")!
+        renamed.isBeingDeleted = false
+        await expectThrows(IdentityError.RoleNotFound(name: "Admin")) { _ = try await users.updateRole(renamed) }
+    }
+
+    try await users.deleteRole(admin)
+    expect(try await users.findRole("Admin") == none && try await users.findById(ada.id)!.roles.isEmpty)
 }

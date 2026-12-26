@@ -927,6 +927,9 @@ The subtyping relation is deliberately small:
   () -> T      <: () throws -> T          (effects: one that throws less,
   () throws(E) -> T  <: () throws -> T     or does not suspend, is one
   () -> T      <: async () -> T            that may)
+  () throws(E) -> T  <: () throws(F) -> T  when each E is an F: a class derived
+                                          from it, E ∈ F of a union, an 'any P'
+                                          that E conforms to
   F?           <: G?           when F <: G, both function types   (none stays none)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
@@ -935,7 +938,10 @@ Function variance applies each rule above to the parts: a parameter the
 other way round from the result, and a function type inside another by the
 same rule, so `(() -> Animal) -> ()` is a `(() -> Dog) -> ()` but not the
 reverse. An `inout` parameter is invariant. It composes with the effects:
-a `(Animal) throws(E) -> Dog` is an `async (Dog) throws -> Animal?`. Where
+a `(Animal) throws(E) -> Dog` is an `async (Dog) throws -> Animal?`. A
+function that throws an error of any other type is not one, even where the
+error wanted is `From` it, nor is one with a bare `throws` where `throws(E)`
+is wanted: a closure that catches says what becomes of the error. Where
 the parts differ only in classes, each object passed as the same pointer
 either way, the function is used as it is. Otherwise it is wrapped in a
 closure that holds it and converts each argument on the way in and the

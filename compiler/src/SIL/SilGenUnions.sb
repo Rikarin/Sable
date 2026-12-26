@@ -130,6 +130,12 @@ extension FunctionLowering {
 
         let narrowed = sub(expression.type)
         var held = sub(binding.declared)
+        // 'encoder is Json' of an 'E' only its metadata knows, in code
+        // compiled once for every type: taken out as 'as!' takes it (#6312).
+        if narrowedFromOpaque(narrowed, held) {
+            return binding.whole
+        }
+
         // 'puppy is Dog?' of a 'Puppy?', which 'none' is as well (#1043).
         if narrowedToOptional(expression, held), !held.equals(narrowed) {
             return isExistential(held) ? none : binding.whole
@@ -195,6 +201,21 @@ extension FunctionLowering {
         return narrowedNever(narrowed, held) ? binding.whole : none
     }
 
+    /// Whether a binding declared 'held', a type only its metadata knows here
+    /// or an optional of one, was narrowed to a type known here.
+    fn narrowedFromOpaque(_ narrowed: TypeSymbol, _ held: TypeSymbol) -> Bool {
+        if genericMetadata.isEmpty {
+            return false
+        }
+
+        var inner = held
+        while let optional = inner as? OptionalTypeSymbol {
+            inner = sub(optional.underlyingType)
+        }
+
+        return isOpaqueHere(inner) && !SilGen.mentions(narrowed, metadataParameters())
+    }
+
     /// Whether a test that narrowed a binding can never hold where it is
     /// lowered: 'held', what the binding holds, made by this specialization
     /// a type that is not, and cannot be, 'narrowed' — 'g is Derived' of a
@@ -256,6 +277,15 @@ extension FunctionLowering {
         held = owned(held)
 
         let narrowed = sub(expression.type)
+        if let opaque = held.type as? OpaqueType, narrowedFromOpaque(narrowed, heldType) {
+            let cast = BoundConversion(expression.syntax, expression.type, expression, .Explicit)
+            guard let metadata = metadataOf(heldType) else {
+                return missing(expression, "a read of '\(expression.type.toDisplayString())'")
+            }
+
+            return opaqueAs(cast, heldType, metadata, held, opaque)
+        }
+
         if StructuralUnionTypeSymbol.of(heldType) != none || StructuralUnionTypeSymbol.of(narrowed) != none || ClassBound.isAnyObjectProtocol(narrowed) {
             return unionForced(held, heldType, narrowed, expression, "a narrowed value that is not '\(castTarget(narrowed).toDisplayString())'")
         }
@@ -494,7 +524,22 @@ extension FunctionLowering {
             return at
         }
 
-        guard let pointer = at.type as? AddressType, let kind = Conversions(core).classify(narrowed, held, false) else {
+        // 'if v is Point { v.x += 5 }' of a 'T' that is a Color here, or an
+        // 'any P' no Point is: never reached, and nothing to store back.
+        let isValue = narrowed is NamedTypeSymbol && !isExistential(narrowed) && narrowed.typeKind != .Class && narrowed.typeKind != .Actor
+        let isNever = narrowedNever(narrowed, held) || held is ExistentialTypeSymbol && isValue && Conversions(core).classify(narrowed, held, false) == none
+        if isNever, let pointer = at.type as? AddressType {
+            guard let value = neverNarrowed(place, emit(LoadInst(at, pointer.pointee.isTrivial ? .Trivial : .Copy)), narrowed) else {
+                return none
+            }
+
+            let unreached = newSlot(value.type, "$narrowed")
+            _ = emit(StoreInst(owned(value), unreached, .Init))
+            return unreached
+        }
+
+        let fromOpaque = narrowedFromOpaque(narrowed, held)
+        guard let pointer = at.type as? AddressType, let kind = fromOpaque ? .Explicit : Conversions(core).classify(narrowed, held, false) else {
             return missing(place, "changing a '\(held.toDisplayString())' as the '\(narrowed.toDisplayString())' it is known to be")
         }
 
@@ -510,7 +555,7 @@ extension FunctionLowering {
         let changed = BoundUnaryOperator(place.syntax, place.type, .Move, BoundLocalAccess(place.syntax, temporary, narrowed: place.type))
         let stored = BoundConversion(place.syntax, held, changed, kind)
         borrows.append(WriteBack({
-            if let made = self.expression(stored) {
+            if let made = fromOpaque ? self.knownToOpaqueCast(stored) : self.expression(stored) {
                 _ = self.emit(StoreInst(self.owned(made), at, .Assign))
             }
         }))

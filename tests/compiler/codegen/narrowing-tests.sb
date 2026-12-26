@@ -449,3 +449,301 @@ fn main() {
 //@ source: a-value-narrowed-to-a-union-is-made-one
 //@ run: run -O0
 //@ agree: run -O3
+//=== a-type-parameters-value-narrowed-is-the-type-known-where-the-body-is-compiled-once
+//@ agree: interpret
+//@ agree: run -O0
+//@ agree: run -O3
+// 'encoder is Json' in a body compiled once for every type gave Json's method
+// the value of the unknown type as it was (#6312).
+module Test
+
+protocol Encoder: AnyObject {
+    fn write(_ text: String)
+}
+
+final class Json: Encoder {
+    var all = ""
+
+    init() {}
+
+    fn write(_ text: String) {
+        all += text
+    }
+}
+
+final class Other: Encoder {
+    init() {}
+
+    fn write(_ text: String) {
+        print("other \(text)")
+    }
+}
+
+protocol Value {
+    fn encode<E: Encoder>(_ value: Int, to encoder: E)
+}
+
+struct Number: Value {
+    fn encode<E: Encoder>(_ value: Int, to encoder: E) {
+        if value == 0 && encoder is Json {
+            encoder.write("-0")
+        } else {
+            encoder.write("\(value)")
+        }
+    }
+}
+
+@main
+fn main() {
+    let values: (any Value)[] = [Number()]
+    let json = Json()
+    let encoders: (any Encoder)[] = [json, Other()]
+    for value in values {
+        for encoder in encoders {
+            value.encode(0, to: encoder)
+            value.encode(7, to: encoder)
+        }
+    }
+    print(json.all)
+}
+//=== a-type-parameters-value-narrowed-each-way-is-one-thing-copied-and-compiled-once
+//@ agree: interpret
+//@ agree: run -O0
+//@ agree: run -O3
+// Each value once through the functions copied for its type ('tell') and once
+// through those compiled once ('through'): the two lines are one (#6312).
+module Test
+
+import Sable.Collections
+
+protocol Named { var name: String { get } }
+
+class Base: Named {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    fn say() -> String => "base \(n)"
+    var name: String => "Base"
+}
+
+final class Leaf: Base {
+    override fn say() -> String => "leaf \(n)"
+    fn only() -> Int => n * 10
+}
+
+struct Point: Named {
+    var x: Int
+    var tag: String
+    fn sum() -> Int => x + 1
+    mutating fn move(_ by: Int) { x += by; tag += "!" }
+    var name: String => "Point"
+}
+
+enum Color: Named {
+    Red, Green
+    fn next() -> Color => self == .Red ? .Green : .Red
+    var name: String => "Color"
+}
+
+fn takesPoint(_ p: Point) -> String => "\(p.x)\(p.tag)"
+fn takesLeaf(_ l: Leaf) -> Int => l.only()
+
+protocol Way {
+    fn calls<T>(_ v: T) -> String
+    fn early<T>(_ v: T) -> String
+    fn both<T>(_ v: T, _ on: Bool) -> String
+    fn binds<T>(_ v: T) -> String
+    fn matches<T>(_ v: T) -> String
+    fn loops<T>(_ v: T) -> String
+    fn gives<T>(_ v: T) -> Point
+    fn captures<T>(_ v: T) -> () -> String
+    fn changes<T>(_ v: inout T) -> String
+    fn local<T>(_ v: T) -> (String, T)
+    fn asProtocol<T>(_ v: T) -> String
+    fn either<T>(_ v: T) -> String
+    fn constrained<T: Named>(_ v: T) -> String
+}
+
+struct Plain: Way {
+    fn calls<T>(_ v: T) -> String {
+        if v is Leaf { return "\(v.say()) \(v.only()) \(v.n) \(takesLeaf(v))" }
+        if v is Base { v.n += 1; return "\(v.say()) \(v.n)" }
+        if v is Point { return "\(v.sum()) \(v.x) \(v.tag) \(takesPoint(v))" }
+        if v is Color { return "\(v.next().name) \(v == .Red)" }
+        if v is String { return v + "?" }
+        if v is Int { return "\(v + 1)" }
+        return "other"
+    }
+
+    fn early<T>(_ v: T) -> String {
+        if !(v is Point) { return "no point" }
+        return "\(v.sum()) \(v.tag)"
+    }
+
+    fn both<T>(_ v: T, _ on: Bool) -> String {
+        if on && v is Leaf && v.n > 0 { return "leaf \(v.only())" }
+        guard v is Point && on else { return "neither" }
+        return on && v.x > 1 ? "big \(v.x)" : "small \(v.sum())"
+    }
+
+    fn binds<T>(_ v: T) -> String {
+        if let p = v as? Point { return "p\(p.x)" }
+        guard let l = v as? Base else { return "none" }
+        return l.say()
+    }
+
+    fn matches<T>(_ v: T) -> String {
+        match v {
+            case let p as Point => return "p \(p.sum())"
+            case let l as Leaf  => return "l \(l.only())"
+            case is Color       => return "color \(v is Color)"
+            default             => return "default"
+        }
+    }
+
+    fn loops<T>(_ v: T) -> String {
+        var all = ""
+        var turns = 0
+        while v is Point && turns < v.x {
+            all += "\(v.x)"
+            turns += 1
+        }
+        return all
+    }
+
+    fn gives<T>(_ v: T) -> Point {
+        if v is Point { return v }
+        return Point(x: 0, tag: "none")
+    }
+
+    fn captures<T>(_ v: T) -> () -> String {
+        if v is Point { return { "in \(v.sum()) \(v.tag)" } }
+        if v is Leaf { return { "in \(v.only())" } }
+        return { "in none" }
+    }
+
+    fn changes<T>(_ v: inout T) -> String {
+        if v is Point {
+            v.x += 5
+            v.move(2)
+            return "\(v.x) \(v.tag)"
+        }
+        if v is Base {
+            v.n += 7
+            return v.say()
+        }
+        if v is Int { v += 1; return "\(v)" }
+        return "same"
+    }
+
+    fn local<T>(_ v: T) -> (String, T) {
+        var w = v
+        var said = ""
+        if w is Point {
+            w.move(1)
+            said = "\(w.x)"
+        }
+        return (said, w)
+    }
+
+    fn asProtocol<T>(_ v: T) -> String {
+        if v is any Named { return v.name }
+        return "unnamed"
+    }
+
+    fn either<T>(_ v: T) -> String {
+        if v is (Point | Color) {
+            match v {
+                case let p as Point => return p.name
+                case let c as Color => return c.name
+            }
+        }
+        return "neither"
+    }
+
+    fn constrained<T: Named>(_ v: T) -> String {
+        if v is Point { return "\(v.sum()) \(v.name)" }
+        return v.name
+    }
+}
+
+fn tell<W: Way, T>(_ w: W, _ v: T) {
+    var u = v
+    var o: String[] = []
+    o.append(w.calls(v)); o.append(w.early(v)); o.append(w.both(v, true)); o.append(w.both(v, false))
+    o.append(w.binds(v)); o.append(w.matches(v)); o.append(w.loops(v)); o.append(w.gives(v).tag)
+    o.append(w.captures(v)()); o.append(w.changes(&u)); o.append(w.calls(u))
+    let (said, back) = w.local(v)
+    o.append(said); o.append(w.calls(back)); o.append(w.asProtocol(v)); o.append(w.either(v))
+    print(o.joined(separator: " | "))
+}
+
+fn through<T>(_ w: any Way, _ v: T) {
+    var u = v
+    var o: String[] = []
+    o.append(w.calls(v)); o.append(w.early(v)); o.append(w.both(v, true)); o.append(w.both(v, false))
+    o.append(w.binds(v)); o.append(w.matches(v)); o.append(w.loops(v)); o.append(w.gives(v).tag)
+    o.append(w.captures(v)()); o.append(w.changes(&u)); o.append(w.calls(u))
+    let (said, back) = w.local(v)
+    o.append(said); o.append(w.calls(back)); o.append(w.asProtocol(v)); o.append(w.either(v))
+    print(o.joined(separator: " | "))
+}
+
+@main
+fn main() {
+    let p = Point(x: 2, tag: "a")
+    tell(Plain(), p); through(Plain(), p)
+    tell(Plain(), Leaf(3)); through(Plain(), Leaf(3))
+    tell(Plain(), Base(3)); through(Plain(), Base(3))
+    tell(Plain(), Color.Red); through(Plain(), Color.Red)
+    tell(Plain(), "s"); through(Plain(), "s")
+    tell(Plain(), 4); through(Plain(), 4)
+    let named: any Named = p
+    tell(Plain(), named); through(Plain(), named)
+    let maybe: Point? = p
+    tell(Plain(), maybe); through(Plain(), maybe)
+    let w: any Way = Plain()
+    print("\(Plain().constrained(p)) \(w.constrained(p)) \(w.constrained(Color.Red))")
+}
+//=== a-narrowed-value-read-where-only-one-path-goes-ends-there
+//@ agree: interpret
+//@ agree: run -O0
+//@ agree: run -O3
+// 'on && v.x > 1' made the Point the test had found on one path and ended it
+// on both (#6312).
+module Test
+
+protocol Named { }
+struct Point: Named {
+    var x: Int
+    var tag: String
+}
+
+fn optional(_ v: Point?, _ on: Bool) -> String {
+    guard v != none else { return "none" }
+    return on && v.x > 1 ? "big" : "small"
+}
+
+fn either(_ v: Point | Int, _ on: Bool) -> String {
+    guard v is Point else { return "none" }
+    let b = on && v.x > 1
+    return "\(b)" + (on || v.x > 1 ? " big" : " small")
+}
+
+fn existential(_ v: any Named, _ on: Bool) -> String {
+    guard v is Point else { return "none" }
+    return on && v.x > 1 ? "big \(v.x)" : "small \(v.tag)"
+}
+
+fn generic<T>(_ v: T, _ on: Bool) -> String {
+    guard v is Point else { return "none" }
+    return on && v.x > 1 ? "big \(v.x)" : "small \(v.tag)"
+}
+
+@main
+fn main() {
+    let p = Point(x: 2, tag: "a".repeated(20))
+    for on in [true, false] {
+        print("\(optional(p, on)) \(optional(none, on)) \(either(p, on)) \(either(1, on))")
+        print("\(existential(p, on)) \(generic(p, on)) \(generic(p as any Named, on)) \(generic(4, on))")
+    }
+}

@@ -4388,7 +4388,7 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   A `DataSource`'s pool is `db.client.connection.count`, `.limit` and
   `.pending_requests`.
 - **Resource detectors** read the process, the host, the container's id
-  (cgroup), Kubernetes' downward API and its service account's namespace,
+  (its cgroup, or under cgroup v2 its mounts), Kubernetes' downward API and its service account's namespace,
   and, from their environment variables and files, AWS Lambda, ECS and
   Elastic Beanstalk, Azure App Service, Functions and Container Apps, Google
   Cloud Run (services and jobs), Cloud Functions and App Engine, and Heroku

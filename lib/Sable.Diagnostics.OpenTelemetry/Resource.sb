@@ -98,7 +98,7 @@ public struct Resource: Sendable {
     /// the SDK's attributes; the process ('process.pid',
     /// 'process.executable.name'); the host ('host.name', 'host.arch') and
     /// its system ('os.type'); the container's id, from /proc/self/cgroup
-    /// on Linux; Kubernetes' pod, namespace and node, as the downward API
+    /// or /proc/self/mountinfo on Linux; Kubernetes' pod, namespace and node, as the downward API
     /// sets KUBERNETES_SERVICE_HOST, POD_NAME, POD_NAMESPACE and NODE_NAME;
     /// then OTEL_RESOURCE_ATTRIBUTES, and OTEL_SERVICE_NAME, which wins.
     /// 'service.name' is "unknown_service:" and the executable's name
@@ -119,10 +119,10 @@ public struct Resource: Sendable {
             KeyValue("host.arch", Resource.hostArch(Platform.arch)), KeyValue("os.type", Resource.osType(Platform.os)),
         ])
         #if os(linux)
-        if let cgroup = try? File.read("/proc/self/cgroup") {
-            if let id = Resource.containerId(cgroup: cgroup) {
-                resource = resource.merging([KeyValue("container.id", id)])
-            }
+        let id = (try? File.read("/proc/self/cgroup")).flatMap { Resource.containerId(cgroup: $0) }
+            ?? (try? File.read("/proc/self/mountinfo")).flatMap { Resource.containerId(mountInfo: $0) }
+        if let id = id {
+            resource = resource.merging([KeyValue("container.id", id)])
         }
         #endif
         resource = resource.merging(Resource.kubernetes(environment))
@@ -184,6 +184,36 @@ public struct Resource: Sendable {
                 let id = last.slice(from: last.count - 64, to: last.count)
                 if Resource.isHex(id) {
                     return id
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The container's id a /proc/self/mountinfo names, where cgroup v2 has
+    /// /proc/self/cgroup say "0::/" and no more: the 64 hex digits of the
+    /// directory under `containers` whose file is mounted as /etc/hostname,
+    /// Docker's; none where there is none.
+    ///
+    /// ```sable
+    /// let id = "1d2f6f0c2a9e4b6c8e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d"
+    /// let mounts = "812 799 8:1 /var/lib/docker/containers/\(id)/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw\n"
+    /// assert(Resource.containerId(mountInfo: mounts) == id)
+    /// assert(Resource.containerId(mountInfo: "25 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n") == none)
+    /// ```
+    public static fn containerId(mountInfo: String) -> String? {
+        for line in mountInfo.split(separator: '\n') {
+            // An id, its parent's, the device, what of it is mounted, and where.
+            let fields = line.split(separator: ' ')
+            if fields.count < 5 || fields[4] != "/etc/hostname" {
+                continue
+            }
+
+            let parts = fields[3].split(separator: '/')
+            for i in 1..<parts.count.max(other: 1) {
+                if parts[i - 1] == "containers" && parts[i].count == 64 && Resource.isHex(parts[i]) {
+                    return parts[i]
                 }
             }
         }

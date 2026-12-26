@@ -57,6 +57,7 @@ public final class ApplicationBuilder {
     public var clock: HostClock
     var systemd: Bool = false
     var windowsService: Bool = false
+    var abandoning: ReloadHandler[] = []
 
     // The environment's settings file as it was added, by the name the
     // environment had then.
@@ -115,6 +116,22 @@ public final class ApplicationBuilder {
         windowsService = true
     }
 
+    /// What is done, in order, where the host is not run after all: its
+    /// build failed, or it was disposed instead (`Host.disposeAsync`). For
+    /// what was begun for it, which `ApplicationLifetime.onStopped` ends for
+    /// a host that ran.
+    ///
+    /// ```sable
+    /// let ended = Atomic(false)
+    /// let builder = ApplicationBuilder()
+    /// builder.onAbandoned { ended.store(true) }
+    /// builder.configuration.addFile(FilePath("no/such/settings.toml"))
+    /// assert((try? await builder.build()) == none && ended.load())
+    /// ```
+    public fn onAbandoned(_ action: @escaping @Sendable async () -> Void) {
+        abandoning.append(ReloadHandler { run: action })
+    }
+
     /// The host: its configuration loaded, its container's provider built
     /// with what in it must be waited for (the options it binds among
     /// them), and its services made, each from its closure in order. What
@@ -142,7 +159,16 @@ public final class ApplicationBuilder {
             isService = await Task.blocking { WindowsService.connect() }
         }
 
-        let lifetime = ApplicationLifetime()
+        let lifetime = ApplicationLifetime(abandoning: abandoning)
+        do {
+            return try await made(lifetime, isService)
+        } catch {
+            await lifetime.abandon()
+            throw error
+        }
+    }
+
+    async fn made(_ lifetime: ApplicationLifetime, _ isService: Bool) throws -> Host {
         let (environment, sources) = placed(isService)
         let configured = try await sources.build()
         logging.filters.configure(from: configured.section("Logging"))

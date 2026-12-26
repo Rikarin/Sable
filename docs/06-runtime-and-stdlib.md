@@ -4536,7 +4536,10 @@ $row
   configuration source, JSON or TOML; `LogSettings` names the sinks and
   enrichers it knows. A host's `useLogPipeline()` makes the pipeline from
   its configuration, follows `MinimumLevel` on reload, and closes it once
-  stopped; `RequestLoggingMiddleware` logs one event a request.
+  stopped, or where the host is not run after all
+  (`ApplicationBuilder.onAbandoned`: its build failed, or it was disposed),
+  what was logged before there was a pipeline then written to the sinks
+  there were; `RequestLoggingMiddleware` logs one event a request.
 - **What it costs** (`benchmarks/library/log-pipeline-file`, a million
   events of two values through a file sink batching 1,000 at a time):
   638 ms on a loaded 24-core Windows machine, about 1.6 million events a

@@ -14,6 +14,12 @@ extension ApplicationBuilder {
     /// flushed and closed once the host has stopped, its last lines in it.
     /// The host's own filters (`Logging:LogLevel`) are passed first.
     ///
+    /// What is logged before the pipeline is made is kept for it, 1000
+    /// records at most, and how many more there were is said to `SelfLog`.
+    /// Where the host cannot be built, or is disposed and not run, they go to
+    /// the sinks the builder had before, as what is logged after does, and a
+    /// pipeline made already is flushed and closed.
+    ///
     /// ```sable
     /// let sink = InMemoryEventSink()
     /// let builder = ApplicationBuilder()
@@ -30,14 +36,15 @@ extension ApplicationBuilder {
     public mutating fn useLogPipeline(
         section name: String = "Serilog", settings: LogSettings = LogSettings(), _ configure: @escaping (LoggerConfiguration) -> LoggerConfiguration = { $0 }
     ) {
-        let deferred = DeferredLogSink()
+        let deferred = DeferredLogSink(former: logging.sinks)
         logging.sinks = [deferred]
+        onAbandoned { await deferred.abandon() }
         services.add("logging") { context in
             let section = context.configuration.section(name)
             let levels = LevelSwitch(try LoggerConfiguration.defaultLevel(section) ?? .Info)
             let configured = try LoggerConfiguration.from(section, settings: settings).levelSwitch(levels)
             let pipeline = configure(configured).create()
-            deferred.set(pipeline)
+            deferred.set(.Pipeline(pipeline))
             Log.set(pipeline)
             let configuration = context.configuration
             context.lifetime.onReload {
@@ -69,38 +76,87 @@ extension LoggerConfiguration {
     }
 }
 
-// The sink the host's loggers are given before the pipeline is made: what
-// is written before then is kept, up to a limit, and given to it once it is.
+// The sink the host's loggers are given: what is written before the pipeline
+// is made is kept, up to a limit, and given to it once it is, or to the
+// sinks there were before where it never comes.
 @immutable
 final class DeferredLogSink: LogSink {
+    static let limit: Int = 1000
+
+    let former: (any LogSink)[]
     let state: Mutex<DeferredLogState> = Mutex(DeferredLogState())
+
+    init(former: (any LogSink)[]) {
+        self.former = former
+    }
 
     fn write(_ record: LogRecord) {
         let target = state.withLock { kept in
-            if kept.pipeline == none && kept.early.count < 1000 {
-                kept.early.append(record)
+            if case .Nowhere = kept.target {
+                if kept.early.count < DeferredLogSink.limit {
+                    kept.early.append(record)
+                } else {
+                    kept.dropped += 1
+                }
             }
 
-            return kept.pipeline
+            return kept.target
         }
 
-        target?.sink.write(record)
+        write(record, to: target)
+    }
+
+    fn write(_ record: LogRecord, to target: DeferredLogTarget) {
+        match target {
+            case .Nowhere                => { }
+            case .Pipeline(let pipeline) => pipeline.sink.write(record)
+            case .Former => {
+                for sink in former {
+                    sink.write(record)
+                }
+            }
+        }
     }
 
     fn flush() {
-        state.withLock { $0.pipeline }?.flushNow()
+        match state.withLock({ $0.target }) {
+            case .Nowhere                => { }
+            case .Pipeline(let pipeline) => pipeline.flushNow()
+            case .Former => {
+                for sink in former {
+                    sink.flush()
+                }
+            }
+        }
     }
 
-    fn set(_ pipeline: LogPipeline) {
-        let early = state.withLock { kept in
-            kept.pipeline = pipeline
-            let all = kept.early
+    // What is written goes there from now on, what was kept first.
+    fn set(_ target: DeferredLogTarget) {
+        let (early, dropped) = state.withLock { kept in
+            let all = (kept.early, kept.dropped)
             kept.early = []
+            kept.dropped = 0
+            kept.target = target
             return all
         }
 
         for record in early {
-            pipeline.sink.write(record)
+            write(record, to: target)
+        }
+
+        if dropped > 0 {
+            SelfLog.write("\(dropped) records written before the host's pipeline was made were dropped: \(DeferredLogSink.limit) are kept")
+        }
+    }
+
+    // The host is not run: what there is of a pipeline is written and
+    // closed, and what is kept or comes yet goes to the sinks before.
+    fn abandon() async {
+        let made = state.withLock { $0.target }
+        set(.Former)
+        flush()
+        if case .Pipeline(let pipeline) = made {
+            await pipeline.close()
         }
     }
 
@@ -113,6 +169,15 @@ final class DeferredLogSink: LogSink {
 }
 
 struct DeferredLogState {
-    var pipeline: LogPipeline? = none
+    var target: DeferredLogTarget = .Nowhere
     var early: LogRecord[] = []
+
+    // How many came after those.
+    var dropped: Int = 0
+}
+
+union DeferredLogTarget: Sendable {
+    Nowhere
+    Pipeline(LogPipeline)
+    Former
 }

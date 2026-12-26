@@ -1,0 +1,308 @@
+module Compiler.SIL
+
+// A loop that may write an array someone else holds, or may not (#2068).
+
+import Sable.Collections
+
+/// A loop that writes an array's elements only in some turns has a copy of
+/// itself for when the array is the only reference to its buffer.
+///
+/// HoistUniqueness makes an array the only reference to its buffer before a
+/// loop that surely writes it. One that only may write it, 'if v[i] < 0 {
+/// v[i] = 0 }', may write nothing, and then must not copy an array another
+/// holds; so each of its writes keeps the check, which costs a loop over an
+/// array nobody shares, as nearly every one is, what the hoisted check
+/// saves. Here the array is asked before the loop, once: where nothing else
+/// holds it, the copy runs, whose writes check nothing, and where something
+/// does, the loop as written, which copies it at its first write if there is
+/// one.
+///
+/// What must hold is what HoistUniqueness asks: inside the loop the array's
+/// place, a local slot, an inout parameter or a field of one, is only read
+/// and its elements written, so that nothing there can share the buffer
+/// again. The places a loop inside is made unique before count as written.
+///
+/// The loop is copied whole, with those inside it and the blocks it leaves
+/// by that go nowhere on, a trap's or a 'return''s. What it works out and
+/// the code after uses must be trivial, so that nothing owned has two ways
+/// out, and the loop has then one block it leaves to.
+public final class VersionWrites: SilFunctionPass {
+    public init() { }
+
+    public var name: String => "version-writes"
+
+    /// The most loops of a function that get a copy: each is found again after the last.
+    static let most: Int = 16
+
+    public fn run(_ function: SilFunction) {
+        if !function.blocks.contains(where: { $0.instructions.contains(where: { VersionWrites.writes($0) }) }) {
+            return
+        }
+
+        var done = Set<SilBlock>()
+        for _ in 0..<VersionWrites.most {
+            if !VersionWrites.versionOne(function, &done) {
+                return
+            }
+        }
+    }
+
+    /// A write that checks, or what an inner loop's writes were given in their place.
+    static fn writes(_ instruction: SilInstruction) -> Bool {
+        guard let write = instruction as? BuiltinInst else {
+            return false
+        }
+
+        return HoistUniqueness.isCheckedWrite(write.name) || write.name == "array_make_unique"
+    }
+
+    /// Versions the outermost loop not looked at yet that can be; false where none can.
+    static fn versionOne(_ function: SilFunction, _ done: inout Set<SilBlock>) -> Bool {
+        let dominators = DominatorTree(function)
+        let predecessors = HoistUniqueness.predecessors(function)
+        var loops = HoistUniqueness.loops(function, dominators, predecessors)
+        loops.sort(by: { a, b in a.blocks.count > b.blocks.count })
+        var known: Uses? = none
+        for body in loops {
+            if !done.insert(body.header) {
+                continue
+            }
+
+            let uses = known ?? Uses(function)
+            known = uses
+            let places = VersionWrites.placesOf(body, predecessors, dominators, uses)
+            if !places.isEmpty, VersionWrites.version(function, body, places, predecessors, uses, &done) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The places the loop writes that a check before it can answer for.
+    static fn placesOf(_ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree, _ uses: Uses) -> ArrayPlace[] {
+        var size = 0
+        for block in body.blocks {
+            size += block.instructions.count
+        }
+
+        if size > VersionLoops.limit {
+            return []
+        }
+
+        let outsides = HoistUniqueness.outsides(body, predecessors)
+        var places: ArrayPlace[] = []
+        for block in body.blocks {
+            for instruction in block.instructions where VersionWrites.writes(instruction) {
+                guard let place = HoistUniqueness.placeOf(instruction.operands[0]), (instruction.operands[0].type as? AddressType)?.pointee is ArrayType,
+                    !places.contains(where: { $0.same(place) }),
+                    HoistUniqueness.onlyFieldReadAndWritten(place.root, place.steps, 0, body, uses) else {
+                    continue
+                }
+
+                if let slot = place.root as? AllocStackInst, outsides.contains(where: { !dominators.dominates(slot.block!, $0) }) {
+                    continue
+                }
+
+                places.append(place)
+            }
+        }
+
+        return places
+    }
+
+    static fn version(
+        _ function: SilFunction,
+        _ body: NaturalLoop,
+        _ places: ArrayPlace[],
+        _ predecessors: Dictionary<SilBlock, SilBlock[]>,
+        _ uses: Uses,
+        _ done: inout Set<SilBlock>
+    ) -> Bool {
+        let header = body.header
+        let outsides = HoistUniqueness.outsides(body, predecessors)
+        if outsides.isEmpty || !HoistUniqueness.canEnterElsewhere(outsides, header) {
+            return false
+        }
+
+        // The loop, and the blocks it leaves by that end there and that only it leads to.
+        var blocks = body.blocks
+        var inside = body.members
+        var left: SilBlock[] = []
+        for block in body.blocks {
+            for next in block.successors {
+                if inside.contains(next) || left.contains(where: { $0 === next }) {
+                    continue
+                }
+
+                if next.successors.isEmpty, (predecessors[next] ?? []).allSatisfy({ body.contains($0) }) {
+                    blocks.append(next)
+                    inside.insert(next)
+                } else {
+                    left.append(next)
+                }
+            }
+        }
+
+        // What is worked out inside and used after.
+        var liveOut: SilValue[] = []
+        for block in blocks {
+            for argument in block.arguments where uses.of(argument).contains(where: { !inside.contains($0.block!) }) {
+                liveOut.append(argument)
+            }
+
+            for instruction in block.instructions where uses.of(instruction).contains(where: { !inside.contains($0.block!) }) {
+                liveOut.append(instruction)
+            }
+        }
+
+        if !liveOut.isEmpty {
+            if left.count != 1 || liveOut.contains(where: { !$0.type.isTrivial || $0.type is AddressType }) {
+                return false
+            }
+
+            let leaving = body.blocks.filter({ $0.branchesTo(left[0]) })
+            if !HoistUniqueness.canEnterElsewhere(leaving, left[0]) {
+                return false
+            }
+
+            VersionWrites.meet(function, left[0], leaving, liveOut, inside, uses)
+        }
+
+        let copies = VersionWrites.copy(function, blocks)
+        for block in blocks {
+            let copy = copies[block]!
+            for instruction in block.instructions where VersionWrites.writes(instruction) {
+                guard let place = HoistUniqueness.placeOf(instruction.operands[0]), places.contains(where: { $0.same(place) }) else {
+                    continue
+                }
+
+                let write = copy.instructions[SilEdit.indexOf(block.instructions, instruction)] as! BuiltinInst
+                if write.name != "array_make_unique" {
+                    write.rename(HoistUniqueness.inPlace(write.name))
+                }
+            }
+
+            copy.instructions = copy.instructions.filter({ instruction in
+                guard let made = instruction as? BuiltinInst, made.name == "array_make_unique", let place = HoistUniqueness.placeOf(made.operands[0]) else {
+                    return true
+                }
+
+                return !places.contains(where: { $0.same(place) })
+            })
+        }
+
+        // Neither is looked at again; the loops as written are what runs
+        // where the array is shared, and get no copy of their own.
+        for block in blocks {
+            done.insert(block)
+            done.insert(copies[block]!)
+            block.isFallback = true
+        }
+
+        // Before the loop: whether each array is the only reference to its buffer.
+        let location = outsides[0].terminator?.location
+        let asking = function.addBlock()
+        var given: SilValue[] = []
+        for argument in header.arguments {
+            given.append(asking.addArgument(argument.type, guaranteed: argument.isGuaranteed))
+        }
+
+        for outside in outsides {
+            CanonicalLoops.retarget(outside, header, asking, { $0 })
+        }
+
+        fn add(_ instruction: SilInstruction, to block: SilBlock) -> SilInstruction {
+            instruction.location = location
+            return block.append(instruction)
+        }
+
+        var sole: SilValue? = none
+        for place in places {
+            var at = place.root
+            for step in place.steps {
+                at = add(HoistUniqueness.projection(at, step), to: asking)
+            }
+
+            let asked = add(BuiltinInst("ref_is_unique", .bool, [at]), to: asking)
+            if let before = sole {
+                sole = add(BuiltinInst("and_Bool", .bool, [before, asked]), to: asking)
+            } else {
+                sole = asked
+            }
+        }
+
+        // Each entered by a branch of its own, as a loop to be versioned is.
+        let alone = function.addBlock()
+        _ = add(BranchInst(copies[header]!, given), to: alone)
+        let shared = function.addBlock()
+        _ = add(BranchInst(header, given), to: shared)
+        _ = add(CondBranchInst(sole!, alone, [], shared, []), to: asking)
+        return true
+    }
+
+    /// The loop's one way out goes through a block that takes, besides that
+    /// way's own arguments, what the code after uses of the loop's work.
+    static fn meet(_ function: SilFunction, _ exit: SilBlock, _ leaving: SilBlock[], _ liveOut: SilValue[], _ inside: Set<SilBlock>, _ uses: Uses) {
+        let meeting = function.addBlock()
+        var passed: SilValue[] = []
+        for argument in exit.arguments {
+            passed.append(meeting.addArgument(argument.type, guaranteed: argument.isGuaranteed))
+        }
+
+        for value in liveOut {
+            let result = meeting.addArgument(value.type)
+            for user in uses.of(value) where !inside.contains(user.block!) {
+                for i in 0..<user.operandList.count where user.operandList[i] === value {
+                    user.setOperand(i, result)
+                }
+            }
+        }
+
+        let onward = BranchInst(exit, passed)
+        onward.location = leaving[0].terminator?.location
+        _ = meeting.append(onward)
+        for block in leaving {
+            CanonicalLoops.retarget(block, exit, meeting, { arguments in
+                var all = arguments
+                all.append(contentsOf: liveOut)
+                return all
+            })
+        }
+    }
+
+    /// A copy of the blocks, whose branches among them go among the copies.
+    static fn copy(_ function: SilFunction, _ originals: SilBlock[]) -> Dictionary<SilBlock, SilBlock> {
+        var blocks: Dictionary<SilBlock, SilBlock> = [:]
+        var values: Dictionary<SilValue, SilValue> = [:]
+        for original in originals {
+            let copy = function.addBlock()
+            blocks[original] = copy
+            for argument in original.arguments {
+                values[argument] = copy.addArgument(argument.type, guaranteed: argument.isGuaranteed)
+            }
+        }
+
+        var copied: SilInstruction[] = []
+        for original in originals {
+            for instruction in original.instructions {
+                let copy = instruction.clone({ $0 }, { b in blocks[b] ?? b })
+                copy.inlinedSite = instruction.inlinedSite
+                copy.location = instruction.location
+                values[instruction] = copy
+                _ = blocks[original]!.append(copy)
+                copied.append(copy)
+            }
+        }
+
+        for instruction in copied {
+            for i in 0..<instruction.operands.count {
+                if let replacement = values[instruction.operands[i]] {
+                    instruction.setOperand(i, replacement)
+                }
+            }
+        }
+
+        return blocks
+    }
+}

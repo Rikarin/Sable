@@ -1,0 +1,240 @@
+//@ run: run
+// A loop that may write an array someone else holds copies it only where it
+// writes (#2068): the check a write needs is made before the loop where the
+// loop surely writes, and else where the write is, in a loop of its own for
+// an array no one else holds.
+//=== a-loop-that-writes-nothing-copies-nothing
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn clamp(_ values: inout Int[]) {
+    for i in 0..<values.count {
+        if values[i] < 0 {
+            values[i] = 0
+        }
+    }
+}
+
+@inline(never)
+fn zero(_ xs: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        xs[i] = 0
+    }
+}
+
+struct Grid {
+    var cells: Int[]
+    @inline(never)
+    mutating fn clamp() {
+        for i in 0..<cells.count {
+            if cells[i] < 0 {
+                cells[i] = 0
+            }
+        }
+    }
+}
+
+final class Table {
+    var cells: Int[]
+    init(_ cells: Int[]) { self.cells = cells }
+    @inline(never)
+    fn clamp() {
+        for i in 0..<cells.count {
+            if cells[i] < 0 {
+                cells[i] = 0
+            }
+        }
+    }
+}
+
+@main
+fn main() {
+    // One array, and one object.
+    let original = Int[](repeating: 7, count: 1000)
+    var copy = original
+    clamp(&copy)
+    zero(&copy, 0)
+    var grid = Grid(cells: original)
+    grid.clamp()
+    let table = Table(original)
+    table.clamp()
+    print("\(copy.count + grid.cells.count + table.cells.count + original.count)")
+}
+//=== a-loop-that-writes-copies-once
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn clamp(_ values: inout Int[]) {
+    for i in 0..<values.count {
+        if values[i] < 0 {
+            values[i] = 0
+        }
+    }
+}
+
+@inline(never)
+fn zero(_ xs: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        xs[i] = 0
+    }
+}
+
+fn sum(_ xs: Int[]) -> Int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+
+    return total
+}
+
+@main
+fn main() {
+    // Three arrays: the one made, and a copy for each that is written.
+    var original = Int[](repeating: 1, count: 1000)
+    original[500] = -5
+    original[900] = -6
+    var copy = original
+    clamp(&copy)
+    clamp(&copy)
+    var other = original
+    zero(&other, 1000)
+    zero(&other, 1000)
+    print("\(sum(original)) \(sum(copy)) \(sum(other))")
+}
+//=== a-write-under-a-condition-leaves-who-else-holds-the-array
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Item {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+struct Board {
+    var cells: Int[]
+    var items: Item[]
+    var log: Int[][] = []
+
+    // Kept while the loop goes on: what is written after is not seen there.
+    mutating fn markKeeping(_ limit: Int) {
+        for i in 0..<cells.count {
+            if cells[i] > limit {
+                cells[i] = -cells[i]
+            }
+
+            if i % 2 == 0 {
+                log.append(cells)
+            }
+        }
+    }
+
+    mutating fn replace(_ limit: Int) -> Int {
+        var last = -1
+        for i in 0..<items.count {
+            if items[i].n > limit {
+                items[i] = Item(items[i].n * 10)
+                last = i
+            }
+        }
+
+        return last
+    }
+
+    mutating fn stopAt(_ limit: Int) throws -> Int {
+        for i in 0..<cells.count {
+            if cells[i] == limit {
+                throw Stop.here
+            }
+
+            if cells[i] < 0 {
+                cells[i] = 0
+            }
+        }
+
+        return cells.count
+    }
+}
+
+enum Stop: Error { here }
+
+final class Shared {
+    var cells: Int[]
+    init(_ cells: Int[]) { self.cells = cells }
+
+    // What the closure does may be to hold the field's array.
+    fn each(_ f: (Int) -> ()) {
+        for i in 0..<cells.count {
+            f(i)
+            if cells[i] % 2 == 1 {
+                cells[i] += 100
+            }
+        }
+    }
+}
+
+fn swapBoth(_ a: inout Int[], _ b: inout Int[]) {
+    for i in 0..<a.count {
+        if a[i] < b[i] {
+            let held = a[i]
+            a[i] = b[i]
+            b[i] = held
+        }
+    }
+}
+
+@main
+fn main() {
+    let cells = [1, 5, 2, 7]
+    var board = Board(cells: cells, items: [Item(1), Item(5), Item(3)])
+    board.markKeeping(3)
+    print("\(cells) \(board.cells) \(board.log)")
+    let items = board.items
+    let last = board.replace(2)
+    print("\(last) \(items.map({ $0.n })) \(board.items.map({ $0.n }))")
+    let before = board.cells
+    let stopped = try? board.stopAt(2)
+    print("\(stopped ?? -1) \(before) \(board.cells)")
+    let shared = Shared([1, 2, 3, 4])
+    var held: Int[][] = []
+    shared.each({ i in
+        if i == 1 {
+            held.append(shared.cells)
+        }
+    })
+    print("\(held) \(shared.cells)")
+    // One array held by both places.
+    var a = [1, 9, 3]
+    var b = a
+    a[0] = 0
+    b[1] = 10
+    let c = a
+    let d = b
+    swapBoth(&a, &b)
+    print("\(a) \(b) \(c) \(d)")
+    var e = [3, 1]
+    var f = e
+    swapBoth(&e, &f)
+    print("\(e) \(f)")
+}
+//=== a-write-out-of-range-traps-with-the-array-shared
+module Test
+fn mark(_ xs: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        if i > 1 {
+            xs[i] = 5
+        }
+    }
+}
+
+@main
+fn main() {
+    var xs = [1, 2, 3]
+    let held = xs
+    mark(&xs, 3)
+    print("\(xs) \(held)")
+    mark(&xs, 5)
+    print("never")
+}

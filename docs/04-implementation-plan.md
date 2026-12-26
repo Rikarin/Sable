@@ -1827,7 +1827,8 @@ less well, for a small set of first bytes; and on `\w+`, where each of the
 What runs at each opt-level is docs/05 §5.2.11's table. At `-O2` and `-O3`,
 in order (`SilPassManager.Optimizing`): devirtualization, speculative
 devirtualization, borrowing loads, inlining, simplification, splitting
-temporaries' slots, the ARC passes, iterator loops brought to a counted shape,
+temporaries' slots, the ARC passes, loops copied for arrays no one else
+holds, iterator loops brought to a counted shape,
 loop versioning, simplification again (#179, #228).
 
 - **Devirtualization.** A `class_method` every possible class answers with
@@ -2026,6 +2027,17 @@ call and no trap in the body.
   short of the exclusivity checker's results would make it provably correct.
 - **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
   bounds check before the loop, the unchecked copy run when it passes, and
+- **Writes to an array others may hold** (`HoistUniqueness`,
+  `VersionWrites`). A write to an array asks whether anyone else holds its
+  buffer. A loop that surely writes — a write on every way round, before
+  every way out but the test at its top — asks once, before its first turn
+  and only where it has one: the test at the top is made once more before
+  the loop, and an array that is shared is copied there (#2068). A loop that
+  only may write, `if values[i] < 0 { values[i] = 0 }`, copies nothing it
+  does not write: before it, each array it writes is asked for its count of
+  references, changing nothing; where no one else holds any of them a copy
+  of the loop runs whose writes ask nothing, and else the loop as it is
+  written, each write copying the buffer when it is reached and shared.
   integer overflow checked after the loop, as above (#179). The body may be
   one block, or a choice of one or two arms meeting in the block that goes
   round: `if x > 0 { total = total + x }`, a filter written out. An arm

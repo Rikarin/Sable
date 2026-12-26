@@ -35,6 +35,93 @@ struct NewParameter {
     var labelIsOptional: Bool => label == none
 }
 
+/// An element of a list written anew.
+struct ListItem {
+    let text: String
+
+    /// Which of the list's it was; none for one that is new in it.
+    let from: Int?
+
+    init(_ text: String, of from: Int? = none) {
+        self.text = text
+        self.from = from
+    }
+}
+
+/// Where a comment is, by the element of a list that it is of: before it,
+/// behind it and before its comma, or after that.
+enum CommentSide { Before, Behind, After }
+
+struct ListComment {
+    let span: TextSpan
+    let side: CommentSide
+
+    /// It goes on to the end of its line.
+    let isLine: Bool
+
+    /// Nothing else is on its lines.
+    let isAlone: Bool
+}
+
+/// The comments between the elements of a list, each of the element it is
+/// beside: one at the end of an element's line, after the comma too, is of
+/// that one, and one before an element or on a line above it of that.
+struct ListComments {
+    /// Those beside the opening parenthesis, where the elements are below.
+    var head: ListComment[] = []
+
+    /// Those on lines below the last element.
+    var tail: ListComment[] = []
+
+    /// By element.
+    var own: ListComment[][]
+
+    init(_ root: SyntaxNode, _ bytes: U8[], _ elements: SyntaxNode[], _ inside: TextSpan) {
+        own = elements.map { _ in [] }
+        for trivia in root.descendantTrivia(within: inside) {
+            let kind = trivia.kind as SableKind
+            let start = trivia.span.start
+            if (kind != .LineCommentTrivia && kind != .BlockCommentTrivia && kind != .DocCommentTrivia) || start < inside.start || start >= inside.end || elements.contains(where: { $0.span.contains(start) }) {
+                continue
+            }
+
+            let span = TextSpan(start: start, length: trivia.text.trimmedEnd().utf8Count)
+            let lineStart = LanguageServer.lineStartOf(bytes, start)
+            let lineEnd = LanguageServer.lineEndOf(bytes, span.end)
+            let isAlone = LanguageServer.isBlank(bytes, lineStart, start) && LanguageServer.isBlank(bytes, span.end, lineEnd)
+            let isLine = trivia.text.hasPrefix("//")
+            let next = elements.firstIndex(where: { $0.span.start > start })
+            let last = (next ?? elements.count) - 1
+            let make = { (side: CommentSide) in ListComment(span: span, side: side, isLine: isLine, isAlone: isAlone) }
+
+            // On the line of the next one, or on lines of its own above it.
+            let isBeside = next.map({ elements[$0].span.start <= lineEnd }) ?? false
+            if last < 0 {
+                if isBeside || lineStart > inside.start, let i = next {
+                    own[i].append(make(.Before))
+                } else {
+                    head.append(make(.After))
+                }
+
+                continue
+            }
+
+            // Behind the element, before its comma or after.
+            let before = elements[last].span.end
+            let comma = elements[last].lastToken?.next.flatMap { $0.kind == SableKind.CommaToken.raw ? $0 : none }
+            if comma.map({ start < $0.span.start }) ?? false {
+                own[last].append(make(.Behind))
+            } else if let i = next, isBeside || lineStart > (comma?.span.end ?? before) {
+                own[i].append(make(.Before))
+            } else if lineStart > (comma?.span.end ?? before) {
+                tail.append(make(.After))
+            } else {
+                own[last].append(make(comma == none ? .Behind : .After))
+            }
+        }
+    }
+}
+
 extension LanguageServer {
     static fn parameterList(_ declaration: SyntaxNode) -> ParameterListSyntax? {
         return FunctionDeclarationSyntax.cast(declaration)?.parameters ?? InitDeclarationSyntax.cast(declaration)?.parameters
@@ -213,12 +300,12 @@ extension LanguageServer {
         let document = source.document
         let model = source.modelOf(declaration)
         let own = list.parameters.map { $0 }
-        var written: String[] = []
+        var written: ListItem[] = []
         for parameter in parameters {
             guard let from = parameter.from else {
                 let label = parameter.label.map { $0 + " " } ?? ""
                 let tag = "\(LanguageServer.placeOf(source.analysis, member).text) \(parameter.name)"
-                written.append("\(label)\(EditPlan.declaring(tag, parameter.name)): \(parameter.type)" + (parameter.defaultValue.map { " = " + $0 } ?? ""))
+                written.append(ListItem("\(label)\(EditPlan.declaring(tag, parameter.name)): \(parameter.type)" + (parameter.defaultValue.map { " = " + $0 } ?? "")))
                 continue
             }
 
@@ -226,23 +313,21 @@ extension LanguageServer {
             let symbol = member.parameters[from]
             let was = asked.parameters[from]
 
-            // Its own name, where it has another than the one asked about.
+            // It is copied whole, with what is said in it, and what is
+            // another of it written in the copy. Its own name, where it has
+            // another than the one asked about.
             let name = symbol.name == was.name ? parameter.name : symbol.name
-            let text = TextBuilder()
-            if !syntax.attributes.isEmpty {
-                text.append(plan.copy(document, TextSpan(from: syntax.node.span.start, to: syntax.attributes[syntax.attributes.count - 1].node.span.end)) + " ")
-            }
-
             let label = parameter.passedLabel
-            if parameter.label != none || name != label {
-                text.append(label + " ")
+            let labeled = parameter.label != none || name != label ? label : none as String?
+            let tag = "\(LanguageServer.placeOf(source.analysis, member).text) \(name)"
+            let shown = name == symbol.name ? plan.copy(document, syntax.identifier.span) : EditPlan.declaring(tag, name)
+            if labeled != syntax.label?.text {
+                plan.change(document, TextSpan(from: syntax.label?.span.start ?? syntax.identifier.span.start, to: syntax.identifier.span.end), (labeled.map { $0 + " " } ?? "") + shown)
+            } else if name != symbol.name {
+                plan.change(document, syntax.identifier.span, shown)
             }
 
-            if name == symbol.name {
-                text.append(plan.copy(document, syntax.identifier.span))
-            } else {
-                let tag = "\(LanguageServer.placeOf(source.analysis, member).text) \(name)"
-                text.append(EditPlan.declaring(tag, name))
+            if name != symbol.name {
                 for token in declaration.descendantTokens() where token.text == symbol.name && token.span != syntax.identifier.span {
                     if SemanticModel.sameSymbol(model.getSymbolOfToken(token), symbol) {
                         plan.change(document, token.span, EditPlan.using(tag, name))
@@ -250,23 +335,17 @@ extension LanguageServer {
                 }
             }
 
-            let typeEnd = (syntax.ellipsisToken?.span ?? syntax.type.node.span).end
-            if parameter.type == LanguageServer.writtenTypeOf(was) {
-                text.append(plan.copy(document, TextSpan(from: syntax.colonToken.span.start, to: typeEnd)))
-            } else {
-                text.append(": " + parameter.type)
-            }
-
+            let type = TextSpan(from: syntax.modifierToken?.span.start ?? syntax.type.node.span.start, to: (syntax.ellipsisToken?.span ?? syntax.type.node.span).end)
+            let isOtherType = parameter.type != LanguageServer.writtenTypeOf(was)
             let earlier = was.declarations.first.flatMap { ParameterSyntax.cast($0) }?.defaultValue?.value.node.text.trimmed()
-            if parameter.defaultValue == earlier {
-                if let kept = syntax.defaultValue {
-                    text.append(" " + plan.copy(document, kept.node.span))
-                }
-            } else if let value = parameter.defaultValue {
-                text.append(" = " + value)
+            if parameter.defaultValue != earlier {
+                let end = syntax.defaultValue?.node.span.end ?? type.end
+                plan.change(document, TextSpan(from: type.start, to: end), (isOtherType ? parameter.type : plan.copy(document, type)) + (parameter.defaultValue.map { " = " + $0 } ?? ""))
+            } else if isOtherType {
+                plan.change(document, type, parameter.type)
             }
 
-            written.append(text.build())
+            written.append(ListItem(plan.copy(document, syntax.node.span), of: from))
         }
 
         for (i, symbol) in member.parameters.enumerated() where !parameters.contains(where: { $0.from == i }) {
@@ -287,21 +366,103 @@ extension LanguageServer {
             return
         }
 
-        plan.change(document, inside, LanguageServer.laidOut(written, as: inside, document))
+        plan.change(document, inside, LanguageServer.laidOut(plan, source, own.map { $0.node }, written, in: inside))
     }
 
-    /// A list's elements between its parentheses: on lines of their own
-    /// where the list's were.
-    static fn laidOut(_ written: String[], as inside: TextSpan, _ document: LspDocument) -> String {
-        let old = inside.of(document.text)
-        if written.isEmpty || !old.trimmedStart().hasPrefix("\n") && !(old.hasPrefix("\n") || old.hasPrefix("\r")) {
-            return written.joined(separator: ", ")
+    /// A list's elements between its parentheses, each with the comments
+    /// that are its own (#3112): on lines of their own where the list's
+    /// were, or where one of the comments ends its line. The comments of
+    /// those that are gone go with them.
+    static fn laidOut(_ plan: EditPlan, _ source: CodeSource, _ elements: SyntaxNode[], _ items: ListItem[], in inside: TextSpan) -> String {
+        let document = source.document
+        let text = source.tree.text
+        let bytes = text.utf8Bytes()
+        let comments = ListComments(source.tree.root, bytes, elements, inside)
+        let copy = { (comment: ListComment) in plan.copy(document, source.inDocument(comment.span)) }
+        for (i, each) in comments.own.enumerated() where !items.contains(where: { $0.from == i }) {
+            for comment in each {
+                plan.gone.append((source: plan.source(document), span: source.inDocument(comment.span)))
+            }
+
+            plan.gone.append((source: plan.source(document), span: source.inDocument(elements[i].span)))
         }
 
-        let first = LanguageServer.firstSolid(document.lines.bytes, inside.start + 1)
-        let margin = LanguageServer.spaces(LanguageServer.indentAt(document, first))
-        let close = LanguageServer.spaces(LanguageServer.indentAt(document, inside.end))
-        return "\n" + written.map { margin + $0 }.joined(separator: ",\n") + "\n" + close
+        if items.isEmpty {
+            return ""
+        }
+
+        let ownOf = { (item: ListItem) in
+            item.from.map { comments.own[$0] } ?? []
+        }
+
+        let startsBelow = LanguageServer.lineEndOf(bytes, inside.start) < LanguageServer.firstCode(bytes, inside, comments)
+        let onLines = startsBelow || !comments.head.isEmpty || comments.tail.contains(where: { $0.isLine || $0.isAlone })
+            || items.contains(where: { ownOf($0).contains(where: { $0.isLine || $0.isAlone }) })
+        if !onLines {
+            return items.enumerated().map({ i, item in
+                let own = ownOf(item)
+                return own.filter({ $0.side == .Before }).map({ copy($0) + " " }).joined(separator: "") + item.text + own.filter({ $0.side == .Behind }).map({ " " + copy($0) }).joined(separator: "")
+                    + (i < items.count - 1 ? "," : "") + own.filter({ $0.side == .After }).map({ " " + copy($0) }).joined(separator: "") + (i < items.count - 1 ? " " : "")
+            }).joined(separator: "") + comments.tail.map({ " " + copy($0) }).joined(separator: "")
+        }
+
+        // An example's lines are the comment's, with its '/// '.
+        let marginAt = { (offset: Int) in
+            let line = LanguageServer.lineStartOf(document.lines.bytes, source.inDocument(offset))
+            let columns = LanguageServer.firstSolid(bytes, LanguageServer.lineStartOf(bytes, offset)) - LanguageServer.lineStartOf(bytes, offset)
+            if source.isExample {
+                let prefix = LanguageServer.docPrefixLength(TextSpan(from: line, to: LanguageServer.lineEndOf(document.lines.bytes, line)).of(document.text))
+                return TextSpan(start: line, length: prefix).of(document.text) + LanguageServer.spaces(columns)
+            }
+
+            return LanguageServer.spaces(LanguageServer.indentAt(document, source.inDocument(offset)))
+        }
+
+        let open = marginAt(inside.start)
+        let margin = startsBelow ? marginAt(LanguageServer.firstCode(bytes, inside, comments)) : open + "    "
+        let made = TextBuilder()
+        for comment in comments.head {
+            made.append(" " + copy(comment))
+        }
+
+        for (i, item) in items.enumerated() {
+            made.append("\n" + margin)
+            let own = ownOf(item)
+            for comment in own where comment.side == .Before {
+                made.append(copy(comment) + (comment.isAlone || comment.isLine ? "\n" + margin : " "))
+            }
+
+            made.append(item.text)
+
+            // A comment that ends its line goes behind the comma.
+            for comment in own where comment.side == .Behind && !comment.isLine {
+                made.append(" " + copy(comment))
+            }
+
+            made.append(i < items.count - 1 ? "," : "")
+            for comment in own where comment.side == .After || comment.side == .Behind && comment.isLine {
+                made.append(" " + copy(comment))
+            }
+        }
+
+        for comment in comments.tail {
+            made.append("\n" + margin + copy(comment))
+        }
+
+        let closes = LanguageServer.isBlank(bytes, LanguageServer.lineStartOf(bytes, inside.end), inside.end)
+        made.append("\n" + (closes ? marginAt(inside.end) : open))
+        return made.build()
+    }
+
+    /// Where the first of a list's elements, or of the comments that are
+    /// not beside its parenthesis, starts.
+    static fn firstCode(_ bytes: U8[], _ inside: TextSpan, _ comments: ListComments) -> Int {
+        var at = comments.head.last?.span.end ?? inside.start
+        while at < inside.end && LanguageServer.isBlank(bytes, at, at + 1) {
+            at += 1
+        }
+
+        return at
     }
 
     /// Changes one call's arguments to those the parameters take.
@@ -357,13 +518,15 @@ extension LanguageServer {
         }
 
         // One added after them that a call has to give goes before them.
-        var written: String[] = []
+        let own = list?.arguments.map { $0.node } ?? []
+        var isSame = true
+        var written: ListItem[] = []
         var gap = false
         for parameter in parameters {
             let label = parameter.passedLabel
             guard let from = parameter.from else {
                 if let value = parameter.value {
-                    written.append(label == "_" ? value : "\(label): \(value)")
+                    written.append(ListItem(label == "_" ? value : "\(label): \(value)"))
                 } else if parameter.defaultValue == none {
                     throw place.no("nothing says what the call at \(at) gives '\(parameter.name)': it needs a default, or a value for the calls")
                 } else {
@@ -387,31 +550,41 @@ extension LanguageServer {
             }
 
             guard let argument = argumentOf(node) else {
-                written.append(label == "_" ? copy(node.span) : "\(label): \(copy(node.span))")
+                written.append(ListItem(label == "_" ? copy(node.span) : "\(label): \(copy(node.span))"))
                 continue
             }
 
-            let value = copy(TextSpan(from: argument.modifierToken?.span.start ?? argument.expression.node.span.start, to: argument.node.span.end))
-            let isLabeled = argument.nameToken != none
-            if label == "_" {
-                if gap {
-                    throw place.no("the call at \(at) leaves an argument out before the one for '\(parameter.name)', which has no label to tell it by")
-                }
+            let index = own.firstIndex(where: { $0 == argument.node })
+            if label == "_" && gap {
+                throw place.no("the call at \(at) leaves an argument out before the one for '\(parameter.name)', which has no label to tell it by")
+            }
 
-                written.append(value)
+            // As it is written, its label another, new or gone.
+            let isLabeled = argument.nameToken != none
+            let wanted = label != "_" && (!parameter.labelIsOptional || isLabeled || gap) ? label : none as String?
+            if wanted == argument.nameToken?.text {
+                written.append(ListItem(copy(argument.node.span), of: index))
+            } else if let named = argument.nameToken, let new = wanted {
+                plan.change(source.document, source.inDocument(named.span), new)
+                written.append(ListItem(copy(argument.node.span), of: index))
+                isSame = false
             } else {
-                written.append(!parameter.labelIsOptional || isLabeled || gap ? "\(label): \(value)" : value)
+                let value = copy(TextSpan(from: argument.modifierToken?.span.start ?? argument.expression.node.span.start, to: argument.node.span.end))
+                written.append(ListItem((wanted.map { $0 + ": " } ?? "") + value, of: index))
+                isSame = false
             }
         }
 
         if let known = list {
-            let inside = TextSpan(from: known.openToken.span.end, to: known.closeToken.span.start)
-            let new = LanguageServer.laidOut(written, as: source.inDocument(inside), source.document)
-            if plan.text(made: new, like: source.document).text != inside.of(source.tree.text) {
-                plan.change(source.document, source.inDocument(inside), new)
+            // One whose arguments stay as they are is not touched.
+            if isSame && written.count == own.count && written.enumerated().allSatisfy({ i, each in each.from == i }) {
+                return
             }
+
+            let inside = TextSpan(from: known.openToken.span.end, to: known.closeToken.span.start)
+            plan.change(source.document, source.inDocument(inside), LanguageServer.laidOut(plan, source, own, written, in: inside))
         } else if !written.isEmpty {
-            plan.insert(source.document, source.inDocument(call.syntax.expression.node.span.end), "(" + written.joined(separator: ", ") + ")")
+            plan.insert(source.document, source.inDocument(call.syntax.expression.node.span.end), "(" + written.map { $0.text }.joined(separator: ", ") + ")")
         }
     }
 

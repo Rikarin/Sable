@@ -96,7 +96,7 @@ public final class VersionWrites: SilFunctionPass {
             for instruction in block.instructions where VersionWrites.writes(instruction) {
                 guard let place = HoistUniqueness.placeOf(instruction.operands[0]), (instruction.operands[0].type as? AddressType)?.pointee is ArrayType,
                     !places.contains(where: { $0.same(place) }),
-                    HoistUniqueness.onlyFieldReadAndWritten(place.root, place.steps, 0, body, uses) else {
+                    HoistUniqueness.onlyFieldReadAndWritten(place.root, place.steps, 0, body, uses), !VersionWrites.reachedOtherwise(place.root, body, uses) else {
                     continue
                 }
 
@@ -109,6 +109,31 @@ public final class VersionWrites: SilFunctionPass {
         }
 
         return places
+    }
+
+    /// Whether the loop may come to the place by what was made of its address
+    /// before it, which 'onlyFieldReadAndWritten' does not follow there: a
+    /// field's address or a borrow used inside, or the address kept.
+    static fn reachedOtherwise(_ address: SilValue, _ body: NaturalLoop, _ uses: Uses) -> Bool {
+        for user in uses.of(address) where !body.contains(user.block!) {
+            if let store = user as? StoreInst {
+                if store.value === address {
+                    return true
+                }
+
+                continue
+            }
+
+            if !(user is StructElementAddrInst || user is TupleElementAddrInst || user is EnumPayloadAddrInst || user is LoadBorrowInst || user is PartialApplyInst) {
+                continue
+            }
+
+            if uses.of(user).contains(where: { body.contains($0.block!) }) || VersionWrites.reachedOtherwise(user, body, uses) {
+                return true
+            }
+        }
+
+        return false
     }
 
     static fn version(
@@ -169,8 +194,10 @@ public final class VersionWrites: SilFunctionPass {
             VersionWrites.meet(function, left[0], leaving, liveOut, inside, uses)
         }
 
+        // Only the loop's own writes: past it the array may be given to
+        // another before it is written again.
         let copies = VersionWrites.copy(function, blocks)
-        for block in blocks {
+        for block in body.blocks {
             let copy = copies[block]!
             for instruction in block.instructions where VersionWrites.writes(instruction) {
                 guard let place = HoistUniqueness.placeOf(instruction.operands[0]), places.contains(where: { $0.same(place) }) else {

@@ -6725,6 +6725,10 @@ table is indexed by a secret anywhere.
 - **ECDSA's nonces** are RFC 6979's with 32 random bytes added (§3.6): neither
   a bad random source nor a glitch in the hashing gives the key away.
   `deterministic: true` is the RFC's.
+- **A hash chosen as the program runs**, by a file, a certificate or a token
+  that names it, is a `HashAlgorithm`, which does what the types do: `digest`
+  of bytes, HMAC (`authenticationCode`, `isValid`), `hkdf` and `pbkdf2`. The library's own
+  code of such a hash calls these, and has no default that is another hash.
 - **Key formats.** `PublicKey` and `PrivateKey` are keys of any algorithm, and
   `AsymmetricPublicKey`'s and `AsymmetricPrivateKey`'s conformers those of
   one. DER is read by its own rules alone. Encrypted PKCS #8 is PBES2's

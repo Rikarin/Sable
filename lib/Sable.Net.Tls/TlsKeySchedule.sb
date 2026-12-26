@@ -63,10 +63,7 @@ public struct TlsKeySchedule: Sendable {
         // In the frame: a label and a context have 255 bytes at most.
         var info: U8[..514] = []
         TlsKeySchedule.labelInfo(label, context: context, byteCount: byteCount, &info)
-        return match suite.hashAlgorithm {
-            case .Sha384 => try! Hkdf<Sha384>.expand(secret, info: info, byteCount: byteCount)
-            default      => try! Hkdf<Sha256>.expand(secret, info: info, byteCount: byteCount)
-        }
+        return try! suite.hashAlgorithm.hkdfExpand(secret, info: info, byteCount: byteCount)
     }
 
     /// HKDF-Expand-Label of a digest's bytes or fewer, with no context,
@@ -74,10 +71,7 @@ public struct TlsKeySchedule: Sendable {
     static fn expandLabel(_ suite: TlsCipherSuite, _ secret: SymmetricKey, _ label: String, into derived: inout U8[:]) {
         var info: U8[..514] = []
         TlsKeySchedule.labelInfo(label, context: [], byteCount: derived.count, &info)
-        match suite.hashAlgorithm {
-            case .Sha384 => Hkdf<Sha384>.expand(secret, info: info, into: &derived)
-            default      => Hkdf<Sha256>.expand(secret, info: info, into: &derived)
-        }
+        suite.hashAlgorithm.hkdfExpand(secret, info: info, into: &derived)
     }
 
     /// The HkdfLabel (§7.1): the length, the label after "tls13 ", and the
@@ -102,22 +96,18 @@ public struct TlsKeySchedule: Sendable {
 
     /// The verify_data of a Finished (RFC 8446 §4.4.4): an HMAC of the
     /// transcript's hash under the finished key of the traffic secret. The
-    /// key is written into the HMAC's key block, in the frame, zeroed after.
+    /// key is in the frame, zeroed after.
     public static fn finishedData(_ suite: TlsCipherSuite, trafficSecret: SymmetricKey, transcriptHash: U8[:]) -> U8[] {
         let digest = suite.hashAlgorithm.digestByteCount
-        var pad: U8[..128] = []
-        while pad.count < 128 {
-            pad.append(0)
+        var key: U8[..64] = []
+        while key.count < digest {
+            key.append(0)
         }
 
-        TlsKeySchedule.expandLabel(suite, trafficSecret, "finished", into: &pad[0..<digest])
+        TlsKeySchedule.expandLabel(suite, trafficSecret, "finished", into: &key)
         var code = U8[](repeating: 0, count: digest)
-        match suite.hashAlgorithm {
-            case .Sha384 => Sha384.hmac(keyBlock: &pad[0..<Sha384.blockByteCount], transcriptHash, into: &code)
-            default      => Sha256.hmac(keyBlock: &pad[0..<Sha256.blockByteCount], transcriptHash, into: &code)
-        }
-
-        secureZero(&pad)
+        suite.hashAlgorithm.authenticationCode(for: transcriptHash, keyBytes: key, into: &code)
+        secureZero(&key)
         return code
     }
 
@@ -127,9 +117,6 @@ public struct TlsKeySchedule: Sendable {
     }
 
     static fn extract(_ suite: TlsCipherSuite, saltKey: SymmetricKey?, secret: SymmetricKey?) -> SymmetricKey {
-        return match suite.hashAlgorithm {
-            case .Sha384 => Hkdf<Sha384>.extract(secret, saltKey: saltKey)
-            default      => Hkdf<Sha256>.extract(secret, saltKey: saltKey)
-        }
+        return suite.hashAlgorithm.hkdfExtract(secret, saltKey: saltKey)
     }
 }

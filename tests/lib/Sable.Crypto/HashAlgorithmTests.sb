@@ -1,0 +1,74 @@
+module HashAlgorithmTests
+
+// A hash chosen as the program runs (Sable.Crypto's HashAlgorithm), held to
+// the type of each: HMAC, HKDF and PBKDF2.
+
+import CryptoSupport
+import Sable.Crypto
+import Sable.Testing
+
+let every: HashAlgorithm[] = [.Sha1, .Sha256, .Sha384, .Sha512, .Sha3_256, .Sha3_384, .Sha3_512]
+
+let secret: SymmetricKey = SymmetricKey(text("Jefe"))
+
+/// What each does, of one type.
+struct Expected {
+    let digest: Digest
+    let code: Digest
+    let derived: SymmetricKey
+    let long: SymmetricKey
+    let ofPassword: SymmetricKey
+
+    init<H: HashFunction>(_ function: H.Type, _ bytes: U8[]) {
+        digest = H.hash(bytes)
+        code = Hmac<H>.authenticationCode(for: bytes, using: secret)
+        derived = try! Hkdf<H>.deriveKey(from: secret, salt: [1, 2], info: [3], byteCount: 20)
+        long = try! Hkdf<H>.deriveKey(from: secret, byteCount: 200)
+        ofPassword = try! Pbkdf2<H>.deriveKey(from: secret, salt: [4, 5], iterations: 3, byteCount: 100)
+    }
+
+    static fn of(_ algorithm: HashAlgorithm, _ bytes: U8[]) -> Expected {
+        return match algorithm {
+            case .Sha1     => Expected(Insecure.Sha1.self, bytes)
+            case .Sha256   => Expected(Sha256.self, bytes)
+            case .Sha384   => Expected(Sha384.self, bytes)
+            case .Sha512   => Expected(Sha512.self, bytes)
+            case .Sha3_256 => Expected(Sha3_256.self, bytes)
+            case .Sha3_384 => Expected(Sha3_384.self, bytes)
+            case .Sha3_512 => Expected(Sha3_512.self, bytes)
+        }
+    }
+}
+
+fn someBytes(_ count: Int) -> U8[] => (0..<count).map({ U8($0 * 7 & 0xFF) })
+
+@test(arguments: every)
+fn eachIsAsItsTypeIs(_ algorithm: HashAlgorithm) throws {
+    for count in [0, 1, 200] {
+        let bytes = someBytes(count)
+        let expected = Expected.of(algorithm, bytes)
+        assertEqual(algorithm.digestByteCount, expected.digest.bytes.count)
+        expect(algorithm.digest(of: bytes) == expected.digest)
+        let code = algorithm.authenticationCode(for: bytes, using: secret)
+        expect(code == expected.code)
+        expect(algorithm.isValid(code.bytes, for: bytes, using: secret))
+        expect(!algorithm.isValid(code.bytes, for: bytes, using: SymmetricKey([1])))
+        expect(!algorithm.isValid(code.bytes[1...], for: bytes, using: secret))
+    }
+
+    let expected = Expected.of(algorithm, [])
+    expect(try algorithm.hkdf(from: secret, salt: [1, 2], info: [3], byteCount: 20) == expected.derived)
+    expect(try algorithm.hkdf(from: secret, byteCount: 200) == expected.long)
+    expect(try algorithm.pbkdf2(from: secret, salt: [4, 5], iterations: 3, byteCount: 100) == expected.ofPassword)
+    expectThrows(CryptoError.self) { _ = try algorithm.hkdf(from: secret, byteCount: 255 * algorithm.digestByteCount + 1) }
+    expectThrows(CryptoError.self) { _ = try algorithm.pbkdf2(from: secret, salt: [], iterations: 0, byteCount: 1) }
+}
+
+/// RFC 6979's nonce is made by HMAC of the same hash.
+@test(arguments: every)
+fn eachMakesANonce(_ algorithm: HashAlgorithm) throws {
+    let key = try EcdsaPrivateKey<P256>(someBytes(32))
+    let signature = key.sign([1, 2], hash: algorithm, deterministic: true)
+    expect(signature == key.sign([1, 2], hash: algorithm, deterministic: true))
+    expect(key.publicKey.isValid(signature, for: [1, 2], hash: algorithm))
+}

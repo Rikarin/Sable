@@ -1614,7 +1614,7 @@ _COLLECTIONS = {
     "SmallVec": _small_vec,
     "PriorityQueue": lambda f: _of_list(f, "items"),
     "OrderedSet": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map"), "index", keys_only=True),
-    "OrderedDictionary": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map")),
+    "OrderedDictionary": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map"), "key"),
     "SortedSet": lambda f: _sorted(f, False),
     "SortedDictionary": lambda f: _sorted(f, True),
     "BitSet": _bit_set,

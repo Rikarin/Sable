@@ -5394,8 +5394,8 @@ known only as `any Request`.
   readers alone, and not at each thread there is, as an epoch's end would.
   The node is reused for a new entry. A key's `==` runs under the lock where
   a key is set or removed, so it may not use the cache.
-  An entry larger than its part's share has room of the other parts, one
-  lock held at a time: what they do not use, then what they let entries go
+  An entry larger than a quarter of its part's share, which the part has not
+  free, has room of the other parts, one lock held at a time: what they do not use, then what they let entries go
   for; so an entry no larger than the capacity fits, however many cores and
   so parts there are.
   A write touches the entries it sets and evicts, a slot of the table and

@@ -47,10 +47,12 @@ import Sable.Time
 // So a write touches the entries it sets and lets go of, and its own words,
 // and not their neighbors, as a list's links would.
 //
-// A part's share of the capacity is its own until an entry larger than that
-// is set: then it has room of the others' (`lend`, and `yield`, which lets
-// entries go for it), one part's lock held at a time, and is owed its share
-// and the sizes of such entries (`owed`). What it has beyond that goes to
+// A part's share of the capacity is its own until a large entry is set, one
+// of more than a quarter of that, which the part has no room free for: it
+// would crowd out much of the part, or all of it, while the others had room.
+// So the part has room of theirs (`lend`, and `yield`, which lets entries go
+// for it), one part's lock held at a time, and is owed its share and the
+// sizes of its large entries (`owed`). What it has beyond that goes to
 // what the parts have in common, from where one that has less than it is owed
 // takes it back (`settle`). What the parts may hold, what they have in common
 // and what a writer is moving come to the capacity, whatever the order.
@@ -144,6 +146,13 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // A hundredth of that is the window's.
     fn windowCapacity() -> Int {
         return at(wordRoom) < 200 ? 1 : at(wordRoom) / 100
+    }
+
+    // Whether an entry of the size is large; none is where the part is the
+    // only one.
+    @inline(always)
+    fn isLarge(_ size: Int) -> Bool {
+        return size > share >> 2 && share != whole
     }
 
     // How much of its capacity is not used.
@@ -559,7 +568,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let size = CacheStore.word(node, nodeSize)
         setRing(list, ringUsed, used(list) + size)
         add(wordSize, size)
-        if size > share {
+        if isLarge(size) {
             add(wordLarge, size)
         }
     }
@@ -577,7 +586,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let size = CacheStore.word(node, nodeSize)
         setRing(list, ringUsed, used(list) - size)
         add(wordSize, -size)
-        if size > share {
+        if isLarge(size) {
             add(wordLarge, -size)
         }
 
@@ -764,7 +773,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             let list = CacheStore.word(old, nodeList)
             let before = CacheStore.word(old, nodeSize)
             let difference = size - before
-            add(wordLarge, (size > share ? size : 0) - (before > share ? before : 0))
+            add(wordLarge, (isLarge(size) ? size : 0) - (isLarge(before) ? before : 0))
             CacheStore.setWord(made, nodeAccessed, 1)
             setNode(list, CacheStore.word(old, nodePlace), made)
             if list == 1 {
@@ -1259,21 +1268,30 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         return share + at(wordLarge)
     }
 
-    // Whether an entry of the size fits in the cache, and not in what the
-    // part may hold now.
-    fn isShort(_ size: Int) -> Bool {
-        return size > at(wordRoom) && size <= whole
+    // Whether an entry of the size fits in the cache, and is to have room of
+    // the other parts: it is more than the part may hold now, or large and
+    // more than what the part has free.
+    @inline(always)
+    fn isShort(_ key: Key, _ hash: Int, _ size: Int) -> Bool {
+        return (isLarge(size) || size > at(wordRoom)) && size <= whole && lacks(key, hash, size) > 0
     }
 
-    // How much room an entry of the size and the key's hash wants of the
-    // other parts, which its own has not, and how often its key is asked
-    // for: 0 where it needs none any more.
-    fn wants(_ size: Int, _ hash: Int) -> (Int, Int) {
-        if !isShort(size) {
+    // How much more room the key's entry of the size takes than the part has
+    // free, and than the one it is set in place of leaves.
+    fn lacks(_ key: Key, _ hash: Int, _ size: Int) -> Int {
+        let old = probe(key, hash).1
+        return size - free() - (old == 0 ? 0 : CacheStore.word(old, nodeSize))
+    }
+
+    // How much room an entry of the size wants of the other parts, which its
+    // own has not, and how often its key is asked for: 0 where it needs none
+    // any more.
+    fn wants(_ key: Key, _ size: Int, _ hash: Int) -> (Int, Int) {
+        if !isShort(key, hash, size) {
             return (0, 0)
         }
 
-        return (size - free(), sketch?.frequency(hash) ?? 0)
+        return (lacks(key, hash, size), sketch?.frequency(hash) ?? 0)
     }
 
     // Room it does not use, no more than so much, given away.
@@ -1494,8 +1512,8 @@ const quietTries = 4
 // of nodes kept for entries to come, and how many; the main list's ring. On
 // the second, the chains of nodes given back, emptied and not, which are
 // written without the lock, where the main list was last looked over for
-// what has expired, how much its entries may come to and what those larger
-// than its share do, when the first of them may expire, and the first of
+// what has expired, how much its entries may come to and what the large
+// ones do, when the first of them may expire, and the first of
 // those looked over so far, and the window's ring.
 const wordTable = 0
 const wordTombstones = 1

@@ -18,8 +18,8 @@ final class Departures {
     var all: String => held.withLock { $0.joined(separator: ", ") }
 }
 
-fn watched(_ departures: Departures, capacity: Int? = none, eviction: CacheEviction = .Lru, clock: TestClock<Instant> = TestClock()) -> MemoryCache<String, Int> {
-    return MemoryCache(capacity: capacity, eviction: eviction, clock: clock, onEvicted: { key, value, reason in departures.add(key, value, reason) })
+fn watched(_ departures: Departures, capacity: Int? = none, eviction: CacheEviction = .Lru, clock: TestClock<Instant> = TestClock(), parts: Int? = none) -> MemoryCache<String, Int> {
+    return MemoryCache(capacity: capacity, eviction: eviction, clock: clock, parts: parts, onEvicted: { key, value, reason in departures.add(key, value, reason) })
 }
 
 @test
@@ -694,7 +694,7 @@ async fn theExpiredBehindALiveEntryGoAsTheCacheIsWritten(eviction: CacheEviction
 @test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
 fn anEmptyCacheOfABigCapacityIsSmall(eviction: CacheEviction) {
     let before = MemoryStatistics.current().peakResidentBytes
-    let cache = MemoryCache<Int, Int>(capacity: 1_000_000_000, eviction: eviction)
+    let cache = MemoryCache<Int, Int>(capacity: 1_000_000_000, eviction: eviction, parts: 16)
     cache.set(1, 1)
     let after = MemoryStatistics.current().peakResidentBytes
     expect(after - before < 200_000_000, "\(after - before)")
@@ -768,13 +768,15 @@ fn aCacheOfManyThenFewKeepsItsOrder() {
 
 // ---- An entry larger than a part's share ---------------------------------
 
-// Whatever the cores, and so the parts, an entry no larger than the capacity
-// is kept (#3854); it used to be let go of at once where it was more than a
-// sixteenth.
-@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu], [1, 6_000, 7_000, 50_000, 99_999, 100_000])
-fn anEntryNoLargerThanTheCapacityIsKept(eviction: CacheEviction, size: Int) {
+// How many parts a cache has goes by the machine's cores: these tests ask
+// for each number, and are the same on every machine.
+
+// Whatever the parts, an entry no larger than the capacity is kept (#3854);
+// it used to be let go of at once where it was more than a sixteenth.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu], [1, 6_000, 7_000, 50_000, 99_999, 100_000], [1, 2, 3, 4, 5, 6, 8, 12, 16])
+fn anEntryNoLargerThanTheCapacityIsKept(eviction: CacheEviction, size: Int, parts: Int) {
     let departures = Departures()
-    let cache = watched(departures, capacity: 100_000, eviction: eviction)
+    let cache = watched(departures, capacity: 100_000, eviction: eviction, parts: parts)
     for round in 0..<3 {
         cache.set("a", round, options: CacheEntryOptions(size: size))
         assertEqual(cache.get("a"), round)
@@ -796,9 +798,9 @@ fn anEntryNoLargerThanTheCapacityIsKept(eviction: CacheEviction, size: Int) {
 
 // In a full LRU cache it has the room of entries of every part, and those
 // of its own, which come after, do not take it back at once.
-@test
-fn aLargeEntryHasRoomOfEveryPart() {
-    let cache = watched(Departures(), capacity: 100_000)
+@test(arguments: [1, 2, 3, 4, 5, 6, 8, 12, 16])
+fn aLargeEntryHasRoomOfEveryPart(parts: Int) {
+    let cache = watched(Departures(), capacity: 100_000, parts: parts)
     for i in 0..<20_000 {
         cache.set("small\(i)", i, options: CacheEntryOptions(size: 10))
     }
@@ -823,6 +825,24 @@ fn aLargeEntryHasRoomOfEveryPart() {
     expect(cache.count >= 9_000 && cache.size <= 100_000, "\(cache.count)")
 }
 
+// While the cache has room for a large entry, none goes for it, however full its
+// part is, and an entry set again in a full cache crowds no other out.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu], [13_000, 30_000, 49_000], [1, 2, 3, 4, 5, 6, 8, 12, 16])
+fn noEntryGoesForALargeOneThereIsRoomFor(eviction: CacheEviction, size: Int, parts: Int) {
+    let cache = watched(Departures(), capacity: 100_000, eviction: eviction, parts: parts)
+    for i in 0..<(100_000 / size) {
+        cache.set("large\(i)", i, options: CacheEntryOptions(size: size))
+        assertEqual(cache.count, i + 1)
+    }
+
+    for i in 0..<(100_000 / size) {
+        cache.set("large\(i)", -i, options: CacheEntryOptions(size: size))
+    }
+
+    assertEqual(cache.count, 100_000 / size)
+    assertEqual(cache.statistics.evictions, 0)
+}
+
 // An entry of some size set, or removed: the next number.
 fn changed(_ cache: MemoryCache<Int, Int>, _ round: Int, _ from: Int) -> Int {
     let x = (from * 1103515245 + 12345) % 2147483648
@@ -837,9 +857,9 @@ fn changed(_ cache: MemoryCache<Int, Int>, _ round: Int, _ from: Int) -> Int {
 
 // Large entries of every size set, removed and read from many tasks at a
 // time never come to more than the capacity, and leave it whole.
-@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
-async fn roomMovedBetweenPartsIsNeitherMadeNorLost(eviction: CacheEviction) {
-    let cache = MemoryCache<Int, Int>(capacity: 10_000, eviction: eviction)
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu], [1, 2, 3, 4, 5, 6, 8, 12, 16])
+async fn roomMovedBetweenPartsIsNeitherMadeNorLost(eviction: CacheEviction, parts: Int) {
+    let cache = MemoryCache<Int, Int>(capacity: 10_000, eviction: eviction, parts: parts)
     await withTaskGroup(of: Int.self) { group in
         for worker in 0..<4 {
             group.spawn {
@@ -870,12 +890,12 @@ async fn roomMovedBetweenPartsIsNeitherMadeNorLost(eviction: CacheEviction) {
 // Entries that expired, and that nobody asks for, go as others are set, a few
 // each time: a cache of no capacity holds little more than what is good
 // (#3886). By a sliding expiration too, but for those read meanwhile.
-@test(arguments: [false, true], [none, 100_000] as Int?[])
-async fn whatExpiresGoesAsOthersAreSet(isSliding: Bool, capacity: Int?) {
+@test(arguments: [false, true], [none, 100_000] as Int?[], [1, 4, 16])
+async fn whatExpiresGoesAsOthersAreSet(isSliding: Bool, capacity: Int?, parts: Int) {
     let clock = TestClock()
     let gone = Atomic(0)
     let minute = isSliding ? CacheEntryOptions(sliding: .minutes(1)) : CacheEntryOptions(expiresAfter: .minutes(1))
-    let cache = MemoryCache<Int, Int>(capacity: capacity, entryOptions: minute, clock: clock) { (_key, _value, reason) in
+    let cache = MemoryCache<Int, Int>(capacity: capacity, entryOptions: minute, clock: clock, parts: parts) { (_key, _value, reason) in
         if reason == .Expired {
             gone.add(1)
         }

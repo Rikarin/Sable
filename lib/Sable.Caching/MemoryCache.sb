@@ -26,10 +26,12 @@ import Sable.Time
 /// many entries, is kept in parts, each of a share of the keys and of the
 /// capacity, and with a lock of its own, so that tasks on many cores seldom
 /// wait for each other, and which entry goes is the choice of the key's
-/// part. An entry larger than that share has room of the other parts, which
-/// takes a little longer: any no larger than the capacity fits. By default it is W-TinyLFU's, as Caffeine's is: a full cache keeps
-/// a new key out unless it is asked for more often than what it would
-/// crowd out, as .NET's keeps out what does not fit (`CacheEviction`).
+/// part. An entry larger than a quarter of that share has room of the other
+/// parts where its own has none free, which takes a little longer: any no
+/// larger than the capacity fits. By default it is W-TinyLFU's, as Caffeine's
+/// is: a full cache keeps a new key out unless it is asked for more often than
+/// what it would crowd out, as .NET's keeps out what does not fit
+/// (`CacheEviction`).
 ///
 /// The cache lets go of a value as it leaves: before `remove`, `clear`,
 /// `removeExpired`, or the `set` it left for returns, outside the cache's
@@ -102,7 +104,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// With a meter, it counts `cache.requests` (of `cache.request.type`
     /// "hit" or "miss") and `cache.evictions` by `cache.name`. `onEvicted`
     /// is told of each entry that leaves, outside the cache's lock, on the
-    /// task that made it leave.
+    /// task that made it leave. It is kept in as many parts as the cores and
+    /// the capacity are worth, or in `parts`, as .NET's `ConcurrentDictionary`
+    /// has its concurrency level: a power of two of them, no more than asked
+    /// for and than the capacity.
     public init<C: Clock>(
         capacity: Int? = none,
         eviction: CacheEviction = .WTinyLfu,
@@ -111,19 +116,22 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         name: String = "",
         meter: Meter? = none,
         linksEntries: Bool = false,
+        parts asked: Int? = none,
         onEvicted: @Sendable ((Key, Value, EvictionReason) -> Void)? = none
     ) {
         precondition((capacity ?? 1) > 0, "a cache's capacity is more than 0")
+        precondition((asked ?? 1) > 0 && (asked ?? 1) <= 1024, "a cache has 1 to 1024 parts")
         self.linksEntries = linksEntries
         self.capacity = capacity
         self.eviction = eviction
         self.entryOptions = entryOptions
         self.name = name
-        // Parts of no fewer than 128 entries each, and no more of them than
-        // there are cores, up to 16.
+        // Unless they are asked for, parts of no fewer than 128 entries each,
+        // and no more of them than there are cores, up to 16.
         var parts = 1
-        let most = Platform.processorCount < 16 ? Platform.processorCount : 16
-        while parts * 2 <= most && (capacity ?? Int.max) / (parts * 2) >= 128 {
+        let most = asked ?? (Platform.processorCount < 16 ? Platform.processorCount : 16)
+        let least = asked == none ? 128 : 1
+        while parts * 2 <= most && (capacity ?? Int.max) / (parts * 2) >= least {
             parts *= 2
         }
 
@@ -160,9 +168,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         name: String = "",
         meter: Meter? = none,
         linksEntries: Bool = false,
+        parts: Int? = none,
         onEvicted: @Sendable ((Key, Value, EvictionReason) -> Void)? = none
     ) {
-        self.init(capacity: capacity, eviction: eviction, entryOptions: entryOptions, clock: MonotonicClock(), name: name, meter: meter, linksEntries: linksEntries, onEvicted: onEvicted)
+        self.init(capacity: capacity, eviction: eviction, entryOptions: entryOptions, clock: MonotonicClock(), name: name, meter: meter, linksEntries: linksEntries, parts: parts, onEvicted: onEvicted)
     }
 
     deinit {
@@ -275,7 +284,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         var (left, stamp) = place(i, key, hash, value, entry, flight, time, none)
         if stamp < 0 {
             tell(left)
-            (left, stamp) = place(i, key, hash, value, entry, flight, time, gather(entry.size, hash, i, time))
+            (left, stamp) = place(i, key, hash, value, entry, flight, time, gather(key, entry.size, hash, i, time))
         }
 
         CacheLink.note(entry)
@@ -293,7 +302,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         return withShard(i) { held in
             if let room = room {
                 held.add(wordRoom, room)
-            } else if held.isShort(entry.size) {
+            } else if held.isShort(key, hash, entry.size) {
                 return (held.taken(), -1)
             }
 
@@ -311,15 +320,16 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    // Room for an entry larger than what its part may hold (`isShort`), taken
-    // from the others for the part to have: first what they do not use, from
+    // Room for an entry that its part has none for (`isShort`), taken from the
+    // others for the part to have: first what they do not use, from
     // each alike, and so much more that what the part has of its own need not
     // go for it; then what they let entries go for, as they would for one of
-    // their own. It may not be enough, and the entry is then kept out.
-    fn gather(_ size: Int, _ hash: Int, _ own: Int, _ time: Duration) -> Int {
+    // their own. It may not be enough: what is lacking is then its own part's
+    // to make, or the entry is kept out.
+    fn gather(_ key: Key, _ size: Int, _ hash: Int, _ own: Int, _ time: Duration) -> Int {
         let (lacking, wanted) = withShard(own) { held in
             held.settle()
-            return held.wants(size, hash)
+            return held.wants(key, size, hash)
         }
 
         // Its part may have been given room meanwhile.
@@ -548,7 +558,9 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     public var count: Int => statistics.count
 
     /// The entries' sizes, together: counted part by part, so that while
-    /// others write it may be a little off what they came to at any moment.
+    /// others write it may be off what they came to at any moment, and more
+    /// than the capacity, which they never came to: an entry that went from
+    /// one part after it was counted there, for a large one in another.
     public var size: Int => statistics.size
 
     /// What it has done so far, and holds now.

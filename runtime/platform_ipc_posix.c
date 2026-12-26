@@ -213,6 +213,12 @@ static PlatformPipe local_connect(const char *name, int flags) {
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
+static int64_t local_message_part(PlatformPipe pipe, bool *more) {
+    (void)pipe;
+    *more = false;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
 static int64_t local_peer_process(PlatformPipe pipe, bool server) {
     (void)pipe;
     (void)server;

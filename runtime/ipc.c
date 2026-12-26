@@ -199,6 +199,52 @@ int64_t sable_ipc_local_connect(const uint8_t *bytes, int64_t length, int64_t fl
     return pipe == IO_WOULD_BLOCK ? -1 : pipe == IO_FAILED ? 0 : ipc_source(pipe);
 }
 
+// The next part of a message, there to be read: twice its bytes, and one
+// more where the message goes on after it; -1 at the end of what the other
+// end sends. Or 0, with net_status saying that it would block, or failed.
+int64_t sable_ipc_local_message(int64_t handle) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    bool more = false;
+    int64_t part = local_message_part((PlatformPipe)at, &more);
+    if (part == IO_WOULD_BLOCK) {
+        io_would_block(source, 0, ticks);
+    }
+
+    io_end(source);
+    if (part == LOCAL_MESSAGE_END) {
+        net_result(0);
+        return -1;
+    }
+
+    return net_result(part) < 0 ? 0 : part * 2 + (more ? 1 : 0);
+}
+
+// A message of nothing written, net_status saying how it went.
+void sable_ipc_local_write_empty(int64_t handle) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return;
+    }
+
+    int64_t sent = pipe_write((PlatformPipe)at, "", 0);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    net_result(sent);
+}
+
 int64_t sable_ipc_local_peer(int64_t handle, bool server) {
     PlatformSocket at;
     IoSource *source = io_begin(handle, &at, 0, NULL);

@@ -1818,6 +1818,12 @@ static PlatformPipe local_connect(const char *name, int flags) {
     return ipc_unsupported();
 }
 
+static int64_t local_message_part(PlatformPipe pipe, bool *more) {
+    (void)pipe;
+    *more = false;
+    return ipc_unsupported();
+}
+
 static int64_t local_peer_process(PlatformPipe pipe, bool server) {
     (void)pipe;
     (void)server;

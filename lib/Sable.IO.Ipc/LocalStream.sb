@@ -19,6 +19,12 @@ import Sable.Time
 /// ```
 @immutable
 public final class LocalStream: AsyncDuplex {
+    /// The most bytes a message has, of a stream of messages: 16 MiB.
+    public static let mostMessageBytes: Int = 16_777_216
+
+    /// Whether what each write sends is one message (Windows).
+    public let messages: Bool
+
     #if os(windows)
     // The pipe, to read and to write by.
     let reader: Int
@@ -28,7 +34,8 @@ public final class LocalStream: AsyncDuplex {
     // does, and so must what says whether there is a listener.
     let presence: LocalPresence?
 
-    init(reader: Int, writer: Int, presence: LocalPresence?) {
+    init(reader: Int, writer: Int, messages: Bool, presence: LocalPresence?) {
+        self.messages = messages
         self.reader = reader
         self.writer = writer
         self.presence = presence
@@ -37,6 +44,7 @@ public final class LocalStream: AsyncDuplex {
     let unix: UnixStream
 
     init(unix: UnixStream) {
+        self.messages = false
         self.unix = unix
     }
     #endif
@@ -74,7 +82,7 @@ public final class LocalStream: AsyncDuplex {
                     throw .lastSystemError(name)
                 }
 
-                return LocalStream(reader: handle, writer: writer, presence: none)
+                return LocalStream(reader: handle, writer: writer, messages: messages, presence: none)
             }
 
             if handle == 0 {
@@ -110,9 +118,10 @@ public final class LocalStream: AsyncDuplex {
     }
 
     /// Up to 'count' bytes, as soon as any have come; none once the other
-    /// end has finished writing. Of a stream of messages, one message, or
-    /// as much of it as 'count' takes. A task canceled while it waits
-    /// throws Canceled, and no byte is lost.
+    /// end has finished writing. Of a stream of messages, bytes of one
+    /// message, with nothing to say whether they are all of it, and an
+    /// empty one is passed over: `readMessage` reads messages. A task
+    /// canceled while it waits throws Canceled, and no byte is lost.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
         #if os(windows)
         while true {
@@ -131,7 +140,7 @@ public final class LocalStream: AsyncDuplex {
     /// Up to as many bytes as the slice has, read into its start as soon as
     /// any have come, with no array made for them: how many. None once the
     /// other end has finished writing, or when the slice is empty; of a
-    /// stream of messages, one message, or as much of it as fits.
+    /// stream of messages, bytes of one message, as `read(upTo:)` gives.
     public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
         if bytes.isEmpty {
             return 0
@@ -151,6 +160,75 @@ public final class LocalStream: AsyncDuplex {
         #endif
     }
 
+    /// The next message, whole, of a stream of messages (Windows; else
+    /// Unsupported): what one `write` of the other end sent, which may be
+    /// nothing; none once that end is closed. What is left of a message
+    /// that `read` has begun is one too. A task canceled while it waits
+    /// throws Canceled, and no message is lost. One of more than
+    /// `mostMessageBytes`, which no `write` here sends, throws InvalidData;
+    /// the stream is of no use after.
+    ///
+    /// ```sable
+    /// fn requests(_ connection: LocalStream) async throws(IoError) -> Int {
+    ///     var count = 0
+    ///     while let message = try await connection.readMessage() {
+    ///         count += message.isEmpty ? 0 : 1
+    ///     }
+    ///
+    ///     return count
+    /// }
+    /// ```
+    public fn readMessage() async throws(IoError) -> U8[]? {
+        if !messages {
+            throw .Unsupported(what: "messages on a local stream not opened for them")
+        }
+
+        #if os(windows)
+        var message: U8[] = []
+        var begun = false
+        while true {
+            let part = localMessage(reader)
+            if Runtime.socketStatus() != 0 {
+                // The rest of a message is there with its beginning.
+                try await waitForHandle(reader, writable: false)
+                continue
+            }
+
+            // Its end is a message's where the other end went amid it.
+            if part < 0 {
+                if begun {
+                    throw .UnexpectedEof
+                }
+
+                return none
+            }
+
+            let count = part >> 1
+            if message.count + count > LocalStream.mostMessageBytes {
+                throw .InvalidData(what: "a message of more than \(LocalStream.mostMessageBytes) bytes")
+            }
+
+            let ends = (part & 1) == 0
+            if count > 0 {
+                let bytes = Runtime.readSocket(reader, count)
+                if ends && !begun {
+                    return bytes
+                }
+
+                message.append(contentsOf: bytes)
+            }
+
+            if ends {
+                return message
+            }
+
+            begun = true
+        }
+        #else
+        return none
+        #endif
+    }
+
     /// Every byte until the other end finishes writing.
     public fn readAll() async throws(IoError) -> U8[] {
         var all: U8[] = []
@@ -165,9 +243,26 @@ public final class LocalStream: AsyncDuplex {
     }
 
     /// Every one of the bytes written, waiting while the other end is slow
-    /// to read them: of a stream of messages, one message.
+    /// to read them: of a stream of messages, one message, whatever its
+    /// size and an empty one too; InvalidInput for more than
+    /// `mostMessageBytes`. Elsewhere writing no bytes does nothing.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         #if os(windows)
+        if messages {
+            if bytes.count > LocalStream.mostMessageBytes {
+                throw .InvalidInput(path: "a message of \(bytes.count) bytes")
+            }
+
+            while bytes.isEmpty {
+                localWriteEmpty(writer)
+                if Runtime.socketStatus() == 0 {
+                    return
+                }
+
+                try await waitForHandle(writer, writable: true)
+            }
+        }
+
         var from = 0
         while from < bytes.count {
             let written = Runtime.writeSocket(writer, bytes[from...])

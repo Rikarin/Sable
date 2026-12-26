@@ -4723,7 +4723,10 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   and its connections) says whether the listener is there, so that a client
   finds none (NotFound) instead of waiting for it; the client checks the pipe's owner, and a connected pipe is two
   sources over duplicated handles, one to read and one to write. Messages
-  are Windows' alone; a named pipe has no half-close.
+  are Windows' alone: a write is one, up to 16 MiB and an empty one too
+  (one `WriteFile`, from a buffer of its own above 64 KiB), and `readMessage`
+  gives one whole, where `read` gives bytes of one. A named pipe has no
+  half-close.
 - **SharedMemory, NamedSemaphore.** `shm_open` and `sem_open` with "/name"
   (macOS takes 31 bytes), mode 0600; on Windows `Local\sable.shm.name`, a
   paging file's mapping, and `Local\sable.sem.name`, a semaphore. Memory made

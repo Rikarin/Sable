@@ -320,6 +320,113 @@ fn messagesAreKeptWholeOnWindowsAlone() async throws {
     #endif
 }
 
+#if os(windows)
+// The two ends of a stream of messages.
+fn messageStream() async throws -> (LocalStream, LocalStream) {
+    let server = try LocalListener.bind(name: unique(), messages: true)
+    let client = try await LocalStream.connect(name: server.name, messages: true, timeout: .seconds(10))
+    return (client, try await server.accept())
+}
+
+fn patterned(_ count: Int) -> U8[] {
+    var bytes = U8[](capacity: count)
+    for i in 0..<count {
+        bytes.append(.truncating(i % 251))
+    }
+
+    return bytes
+}
+
+// A write is one message, whatever its size, and an empty one too (#4059).
+@test
+fn aMessageIsReadAsItWasWritten() async throws {
+    let (client, connection) = try await messageStream()
+    expect(client.messages && connection.messages)
+    let sizes = [1, 65_536, 0, 65_537, 100_000, 0, 0, 3_000_000, 5]
+    let writing = Task.spawn {
+        for size in sizes {
+            try! await client.write(patterned(size))
+        }
+
+        client.close()
+    }
+
+    for size in sizes {
+        let message = try await connection.readMessage()
+        expect(message == patterned(size), "of \(size) bytes; \(message?.count ?? -1)")
+    }
+
+    expect(try await connection.readMessage() == none)
+    await writing.value
+}
+
+@test
+fn aMessageOfMoreThanTheMostIsRefusedWhole() async throws {
+    let (client, connection) = try await messageStream()
+    let most = LocalStream.mostMessageBytes
+    let error = await expectThrows { try await client.write(U8[](repeating: 1, count: most + 1)) }
+    expect("\(error!)".contains("InvalidInput"))
+    let writing = Task.spawn { try! await client.write(U8[](repeating: 2, count: most)) }
+    // Nothing of the one refused was sent.
+    let got = try await connection.readMessage()
+    expect(got?.count == most && got![0] == 2 && got![most - 1] == 2)
+    await writing.value
+}
+
+@test
+fn aMessageReadInPartsEndsWhereItDoes() async throws {
+    let (client, connection) = try await messageStream()
+    let writing = Task.spawn {
+        try! await client.write(patterned(70_000))
+        try! await client.write([])
+        try! await client.write([9])
+        try! await client.write([8])
+    }
+
+    assertEqual(try await connection.read(upTo: 10), patterned(10))
+    let rest = try await connection.readMessage()
+    expect(rest == patterned(70_000)[10...].toArray())
+    // The empty one is no end of the stream to a read, which passes it over.
+    assertEqual(try await connection.read(upTo: 10), [9])
+    let last = try await connection.readMessage()
+    expect(last == [8])
+    await writing.value
+}
+
+@test
+fn aCanceledReadOfAMessageLosesNone() async throws {
+    let (client, connection) = try await messageStream()
+    let canceled = Task.spawn {
+        do {
+            _ = try await connection.readMessage()
+            return "read"
+        } catch {
+            return error.description()
+        }
+    }
+
+    canceled.cancel()
+    assertEqual(await canceled.value, IoError.Canceled.description())
+    let writing = Task.spawn { try! await client.write(patterned(80_000)) }
+    let message = try await connection.readMessage()
+    expect(message == patterned(80_000))
+    await writing.value
+    connection.close()
+    await expectThrows(saying: IoError.Disconnected.description()) { _ = try await connection.readMessage() }
+    // To an end that has gone.
+    await expectThrows(saying: IoError.Disconnected.description()) { try await client.write([]) }
+}
+#endif
+
+@test
+fn aStreamOfBytesHasNoMessages() async throws {
+    let server = try LocalListener.bind(name: unique())
+    let client = try await LocalStream.connect(name: server.name, timeout: .seconds(10))
+    expect(!client.messages)
+    let error = await expectThrows { _ = try await client.readMessage() }
+    expect("\(error!)".contains("Unsupported"))
+}
+
 // ---- A group ------------------------------------------------------------------------
 
 // A group this user is a member of: its own (`id -gn`) on macOS and Linux,

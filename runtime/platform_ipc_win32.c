@@ -300,7 +300,9 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
         return IO_FAILED;
     }
 
-    return (PlatformPipe)pipe_make(pipe, true);
+    WinPipe *made = pipe_make(pipe, true);
+    made->messages = (flags & LOCAL_MESSAGES) != 0;
+    return (PlatformPipe)made;
 }
 
 // The presence is an event, set once the server listens no more. Global, as
@@ -402,7 +404,19 @@ static PlatformPipe local_writer(PlatformPipe which) {
         return ipc_fail();
     }
 
-    return (PlatformPipe)pipe_make(copy, false);
+    WinPipe *writer = pipe_make(copy, false);
+    writer->messages = pipe->messages;
+    return (PlatformPipe)writer;
+}
+
+static int64_t local_message_part(PlatformPipe which, bool *more) {
+    WinPipe *pipe = (WinPipe *)which;
+    AcquireSRWLockExclusive(&pipe->lock);
+    int64_t result = pipe_fill(pipe, true);
+    *more = result == 1 && pipe->more;
+    result = result == 1 ? (int64_t)(pipe->length - pipe->used) : result == 0 ? LOCAL_MESSAGE_END : result;
+    ReleaseSRWLockExclusive(&pipe->lock);
+    return result;
 }
 
 // Whether the pipe's owner is this user: a server another user made under
@@ -444,7 +458,9 @@ static PlatformPipe local_connect(const char *name, int flags) {
         return ipc_fail_with(code);
     }
 
-    return (PlatformPipe)pipe_make(pipe, true);
+    WinPipe *made = pipe_make(pipe, true);
+    made->messages = (flags & LOCAL_MESSAGES) != 0;
+    return (PlatformPipe)made;
 }
 
 static int64_t local_peer_process(PlatformPipe which, bool server) {

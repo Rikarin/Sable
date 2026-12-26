@@ -1196,6 +1196,12 @@ static PlatformPipe local_writer(PlatformPipe pipe);
 // A client's end; IO_WOULD_BLOCK while every instance is taken, not found
 // once the server has said that it listens no more.
 static PlatformPipe local_connect(const char *name, int flags);
+// The next part of a message, waited for by the pipe's reader, for a read
+// to take: how many bytes it has, 0 for a message of none, and in 'more'
+// whether the message goes on after it. LOCAL_MESSAGE_END once the other end
+// has gone; IO_WOULD_BLOCK, IO_FAILED.
+enum { LOCAL_MESSAGE_END = -16 };
+static int64_t local_message_part(PlatformPipe pipe, bool *more);
 // The process at the other end, or -1.
 static int64_t local_peer_process(PlatformPipe pipe, bool server);
 

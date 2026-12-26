@@ -351,20 +351,8 @@ final class LanguageServer {
 
             for frame in taken {
                 match frame {
-                    case .End => return shutdown ? 0 : 1
-                    case .Lowered => {
-                        loweringEnded()
-                        resumeParked()
-                    }
-                    case .Indexed => {
-                        libraryIndexed()
-                        resumeParked()
-                    }
-                    case .Built => {
-                        if analyses.ended({ self.log($0) }) {
-                            resumeParked()
-                        }
-                    }
+                    case .End                       => return shutdown ? 0 : 1
+                    case .Lowered, .Indexed, .Built => made(frame)
                     case .Unreadable(let message) => {
                         log("unreadable message: \(message)")
                         sendError(none, LspError.parseError, message)
@@ -377,6 +365,23 @@ final class LanguageServer {
                 }
             }
         }
+    }
+
+    /// What a thread of the server's has made is there: it is kept, and the
+    /// requests that waited are handled again.
+    fn made(_ frame: Frame) {
+        match frame {
+            case .Lowered => loweringEnded()
+            case .Indexed => libraryIndexed()
+            case .Built => {
+                if !analyses.ended(waiting: parked.map({ $0.snapshot }), { self.log($0) }) {
+                    return
+                }
+            }
+            default => return
+        }
+
+        resumeParked()
     }
 
     /// Handles one message; false once it was 'exit'.
@@ -508,6 +513,8 @@ final class LanguageServer {
 
             answer(request.id, request.method, request.parameters, request.snapshot)
         }
+
+        analyses.release(for: parked.map({ $0.snapshot }))
     }
 
     /// The methods the C# server answers.
@@ -960,7 +967,7 @@ final class LanguageServer {
     /// build begun if it is not under way. A build that panicked throws its
     /// panic, until a file it compiles changes.
     fn readyAnalysis(_ snapshot: LspSnapshot, _ key: String) throws(PanicInfo) -> Analysis? {
-        guard let analysis = try analyses.ready(snapshot, key, { known, key in self.startBuild(known, key) }) else {
+        guard let analysis = try analyses.ready(snapshot, key, first: parked.isEmpty, { known, key in self.startBuild(known, key) }) else {
             return none
         }
 

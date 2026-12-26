@@ -780,13 +780,17 @@ final class AnalysisCache {
     var warm: Dictionary<String, Analysis> = [:]
     var built: Int = 0
 
-    /// The builds under way, oldest first; and the last each package's
-    /// ended with, by the generation it is of (the C#'s _building, whose
-    /// task stays there once done).
+    /// The builds under way, oldest first.
     var building: AnalysisBuild[] = []
-    var finished: Dictionary<String, (generation: Int, analysis: Analysis)> = [:]
 
-    /// At most this many built at once: each holds a compilation of its own.
+    /// The analyses that are not their package's latest, or no longer, and
+    /// that a request put aside needs: it is handled again from the start
+    /// after each thing it waits for, a lowering or another package's
+    /// analysis, and would have one that is gone built anew (#3114).
+    var kept: Analysis[] = []
+
+    /// At most this many built at once, those kept counted too: each holds a
+    /// compilation of its own.
     static let concurrentBuilds: Int = 4
 
     /// A build that panicked, by package: it panics again until a file it
@@ -869,13 +873,17 @@ final class AnalysisCache {
     /// (GetAsync). A build that panicked throws its panic again, for the
     /// request or the round to answer with, and is not begun again until a
     /// file it compiles changes (Analysis.cs 509 rethrows the exception).
-    fn ready(_ snapshot: LspSnapshot, _ key: String, _ start: (LspSnapshot, String) -> AnalysisBuild) throws(PanicInfo) -> Analysis? {
-        if let known = latest[key], known.snapshot.generation == snapshot.generation || known.isCurrentIn(snapshot) {
+    ///
+    /// While as many are kept as may be built, a build waits for one of them
+    /// to be let go, but for 'first': that of the oldest request put aside,
+    /// without which none might ever be.
+    fn ready(_ snapshot: LspSnapshot, _ key: String, first: Bool = true, _ start: (LspSnapshot, String) -> AnalysisBuild) throws(PanicInfo) -> Analysis? {
+        if let known = latest[key], AnalysisCache.answers(known, snapshot) {
             return known
         }
 
-        if let done = finished[key], done.generation == snapshot.generation {
-            return done.analysis
+        if let known = kept.first(where: { $0.key == key && AnalysisCache.answers($0, snapshot) }) {
+            return known
         }
 
         if building.contains(where: { $0.key == key && $0.generation == snapshot.generation }) {
@@ -886,7 +894,7 @@ final class AnalysisCache {
             throw failure.panic
         }
 
-        if building.count < AnalysisCache.concurrentBuilds {
+        if building.count + (first ? 0 : kept.count) < AnalysisCache.concurrentBuilds {
             built += 1
             building.append(start(snapshot, key))
         }
@@ -894,10 +902,33 @@ final class AnalysisCache {
         return none
     }
 
+    /// Whether an analysis is the one its package's would be in a snapshot.
+    static fn answers(_ analysis: Analysis, _ snapshot: LspSnapshot) -> Bool => analysis.snapshot.generation == snapshot.generation || analysis.isCurrentIn(snapshot)
+
+    /// Keeps an analysis that is not its package's latest if one of the
+    /// snapshots may ask for it, and gives it up otherwise.
+    fn keep(_ analysis: Analysis, for waiting: LspSnapshot[]) {
+        if waiting.contains(where: { AnalysisCache.answers(analysis, $0) }) {
+            kept.append(analysis)
+        } else {
+            retire(analysis)
+        }
+    }
+
+    /// Gives up the analyses kept that none of the snapshots still asks for.
+    fn release(for waiting: LspSnapshot[]) {
+        let all = kept
+        kept = []
+        for analysis in all {
+            keep(analysis, for: waiting)
+        }
+    }
+
     /// The builds that have ended, taken from those under way, their
     /// threads joined; and each kept: the analysis as its package's latest
-    /// unless a newer one is, a panic as its package's failure.
-    fn ended(_ log: (String) -> Void) -> Bool {
+    /// unless a newer one is, a panic as its package's failure. 'waiting'
+    /// are the snapshots of the requests put aside.
+    fn ended(waiting: LspSnapshot[] = [], _ log: (String) -> Void) -> Bool {
         var endedAny = false
         var going: AnalysisBuild[] = []
         for build in building {
@@ -925,13 +956,15 @@ final class AnalysisCache {
 
             failed[build.key] = none
             log("compiled \(name) in \((Runtime.monotonicNanoseconds() - build.started) / 1000000) ms")
-            retire(finished[build.key]?.analysis)
-            finished[build.key] = (generation: build.generation, analysis: analysis)
-            if let known = latest[build.key], known.snapshot.generation > build.generation {
-                continue
+            if let known = latest[build.key] {
+                if known.snapshot.generation > build.generation {
+                    keep(analysis, for: waiting)
+                    continue
+                }
+
+                keep(known, for: waiting)
             }
 
-            retire(latest[build.key])
             latest[build.key] = analysis
         }
 

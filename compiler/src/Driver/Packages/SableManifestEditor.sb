@@ -63,17 +63,46 @@ struct SableManifestEditor {
 
         let array = try SableManifestEditor.array(tree, file, fieldSyntax, field, element)
         if array.elements.isEmpty {
-            return SableManifestEditor.replace(bytes, array.node.span, "[\(element)]")
+            return SableManifestEditor.first(bytes, array.node.span, element)
         }
 
         for i in 0..<array.elements.count {
             if SableManifestEditor.nameOf(array.elements[i]) == name {
-                return SableManifestEditor.replace(bytes, array.elements[i].node.span, element)
+                return SableManifestEditor.replace(bytes, array.elements[i].node.span, SableManifestEditor.keeping(array.elements[i], in: element))
             }
         }
 
         let last = array.elements[array.elements.count - 1].node.span
         return SableManifestEditor.append(bytes, last, array.elements.separators.count == array.elements.count, SableManifestEditor.linesOf(array), element)
+    }
+
+    /// The new entry of a package with what the entry it replaces says besides
+    /// where the package is ('features', 'optional', 'when' and the like), as
+    /// it is written there.
+    static fn keeping(_ old: ExpressionSyntax, in element: String) -> String {
+        guard let arguments = InvocationExpressionSyntax.cast(old.node)?.argumentList?.arguments else {
+            return element
+        }
+
+        var kept = ""
+        for argument in arguments {
+            if let name = argument.nameToken?.name, !["version", "tag", "branch", "rev"].contains(name) {
+                kept += ", " + argument.node.text.trimmed()
+            }
+        }
+
+        return String(element.dropLast(1)) + kept + ")"
+    }
+
+    /// The one element of a list that had none, after the comments in it.
+    static fn first(_ text: U8[], _ list: TextSpan, _ element: String) -> String {
+        let inside = SableManifestEditor.slice(text, list.start + 1, list.end - 1)
+        if inside.trimmed().isEmpty {
+            return SableManifestEditor.replace(text, list, "[\(element)]")
+        }
+
+        let indent = SableManifestEditor.indentationAt(text, list.start)
+        return SableManifestEditor.replace(text, list, "[\(inside.trimmedEnd())\n\(indent)    \(element),\n\(indent)]")
     }
 
     /// Removes the dependency from whichever dependency list has it; none
@@ -158,7 +187,7 @@ struct SableManifestEditor {
 
         let array = try SableManifestEditor.array(tree, file, field, "members", element)
         if array.elements.isEmpty {
-            return SableManifestEditor.replace(bytes, array.node.span, "[\(element)]")
+            return SableManifestEditor.first(bytes, array.node.span, element)
         }
 
         let last = array.elements[array.elements.count - 1].node.span
@@ -279,34 +308,24 @@ struct SableManifestEditor {
     /// Whether a list is written one element to a line.
     static fn linesOf(_ array: ArrayExpressionSyntax) -> Bool => array.node.text.contains("\n")
 
-    /// A new last element after 'last', laid out as the list is.
+    /// A new last element after 'last', laid out as the list is, and after
+    /// the comments on the last one's line, which are of that.
     static fn append(_ text: U8[], _ last: TextSpan, _ trailingComma: Bool, _ lines: Bool, _ element: String) -> String {
-        if !lines {
-            if trailingComma {
-                let comma = SableManifestEditor.commaEnd(text, last.end)
-                return SableManifestEditor.slice(text, 0, comma) + " \(element)," + SableManifestEditor.slice(text, comma, text.count)
-            }
+        let between = lines ? "\n" + SableManifestEditor.indentationAt(text, last.start) : " "
+        return SableManifestEditor.adding(text, last, trailingComma, "\(between)\(element)")
+    }
 
-            return SableManifestEditor.slice(text, 0, last.end) + ", \(element)" + SableManifestEditor.slice(text, last.end, text.count)
-        }
-
-        let indent = SableManifestEditor.indentationAt(text, last.start)
-
-        // After the line's end, so a comment after the last element stays with it.
-        var after = SableManifestEditor.commaEnd(text, last.end)
-        let lineEnd = SableManifestEditor.index(text, 0x0A, after)
-        if lineEnd >= 0 {
-            let rest = SableManifestEditor.slice(text, after, lineEnd).trimmed()
-            if rest.isEmpty || rest.hasPrefix("//") {
-                after = lineEnd
-            }
-        }
-
+    /// What is written after the last of a list and the comments on its
+    /// line, with a comma between them, and one after it where the last had
+    /// one.
+    static fn adding(_ text: U8[], _ last: TextSpan, _ trailingComma: Bool, _ added: String) -> String {
         if trailingComma {
-            return SableManifestEditor.slice(text, 0, after) + "\n\(indent)\(element)," + SableManifestEditor.slice(text, after, text.count)
+            let after = SableManifestEditor.commentsEnd(text, SableManifestEditor.commaEnd(text, last.end))
+            return SableManifestEditor.slice(text, 0, after) + "\(added)," + SableManifestEditor.slice(text, after, text.count)
         }
 
-        return SableManifestEditor.slice(text, 0, last.end) + ",\n\(indent)\(element)" + SableManifestEditor.slice(text, last.end, text.count)
+        let after = SableManifestEditor.commentsEnd(text, last.end)
+        return SableManifestEditor.slice(text, 0, last.end) + "," + SableManifestEditor.slice(text, last.end, after) + added + SableManifestEditor.slice(text, after, text.count)
     }
 
     /// A new field at the end of the record, holding a list of the one element.
@@ -319,17 +338,63 @@ struct SableManifestEditor {
         let last = fields[fields.count - 1].node.span
         let indent = SableManifestEditor.indentationAt(text, last.start)
         let entry = "\(field): [\n\(indent)    \(element),\n\(indent)]"
-        if fields.separators.count == fields.count {
-            let comma = SableManifestEditor.commaEnd(text, last.end)
-            return SableManifestEditor.slice(text, 0, comma) + "\n\(indent)\(entry)," + SableManifestEditor.slice(text, comma, text.count)
-        }
-
-        return SableManifestEditor.slice(text, 0, last.end) + ",\n\(indent)\(entry)" + SableManifestEditor.slice(text, last.end, text.count)
+        return SableManifestEditor.adding(text, last, fields.separators.count == fields.count, "\n\(indent)\(entry)")
     }
 
+    /// Past the comma after 'position', which comments may be before.
     static fn commaEnd(_ text: U8[], _ position: Int) -> Int {
-        let comma = SableManifestEditor.index(text, 0x2C, position)
-        return comma < 0 ? position : comma + 1
+        var at = position
+        while at < text.count && text[at] != 0x2C {
+            let after = SableManifestEditor.commentsEnd(text, at)
+            at = after > at ? after : at + 1
+        }
+
+        return at < text.count ? at + 1 : position
+    }
+
+    /// The end of the last comment that begins on the line of 'position' with
+    /// nothing but space before it; 'position' where there is none.
+    static fn commentsEnd(_ text: U8[], _ position: Int) -> Int {
+        var end = position
+        var at = position
+        while true {
+            while at < text.count && (text[at] == 0x20 || text[at] == 0x09) {
+                at += 1
+            }
+
+            if at + 1 >= text.count || text[at] != 0x2F {
+                return end
+            }
+
+            if text[at + 1] == 0x2F {
+                let line = SableManifestEditor.index(text, 0x0A, at)
+                let stop = line < 0 ? text.count : line
+                return text[stop - 1] == 0x0D ? stop - 1 : stop
+            }
+
+            if text[at + 1] != 0x2A {
+                return end
+            }
+
+            // Block comments nest.
+            var depth = 0
+            while at < text.count {
+                if at + 1 < text.count && text[at] == 0x2F && text[at + 1] == 0x2A {
+                    depth += 1
+                    at += 2
+                } else if at + 1 < text.count && text[at] == 0x2A && text[at + 1] == 0x2F {
+                    depth -= 1
+                    at += 2
+                    if depth == 0 {
+                        break
+                    }
+                } else {
+                    at += 1
+                }
+            }
+
+            end = at
+        }
     }
 
     static fn indentationAt(_ text: U8[], _ position: Int) -> String {

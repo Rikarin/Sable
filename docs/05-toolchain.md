@@ -1630,8 +1630,10 @@ layout. `sable add image@0.6` finds the `dependencies:` field of the
 `Package { }` record and appends `.registry("image", "0.6")` to its array
 literal, laid out as the list is: on its own line, indented like the others,
 in a list of lines; after a comma in a list on one line. An entry for the same
-package is replaced where it is; a missing field is added at the end of the
-record. `sable remove` takes the entry out, with its line. When the
+package is replaced where it is, and keeps what it says besides the version, the
+path or the git reference (`features`, `optional`, `when`); a missing field is
+added at the end of the record. A comment on the line of the last entry stays
+there. `sable remove` takes the entry out, with its line. When the
 list is not a literal (computed by a function, or concatenated), `sable add`
 does not guess: it prints the entry to add and the line of the expression that
 builds the list.

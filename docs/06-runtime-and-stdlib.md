@@ -3516,7 +3516,8 @@ runs the codecs in `CompressionTests`.
   and 11 its parse of least bits, by zstd's costs rather than brotli's), and
   codes of its own: a literal's chosen by the bytes before it, contexts alike
   sharing one (from 5), by the best of up to four modes; a distance's by the
-  copy's length. It does not split meta-blocks into block types, and uses two
+  copy's length. A meta-block all of the byte before it is one copy, with
+  nothing looked for. It does not split meta-blocks into block types, and uses two
   of the dictionary's transforms.
 - A program that chooses the format as it runs goes through `Compression`:
   `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`

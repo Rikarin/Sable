@@ -1203,6 +1203,13 @@ the value converted to one of them, `s as any Sink<Int>`, says which. A static
 member or an initializer that does is reached through a type parameter held to
 one of them, `T: Sink<Int>`.
 
+So is a method or a property that the extensions of two protocols both give,
+neither of which refines the other: the order a type or a constraint lists them
+in chooses none (S3008), and `(s as any A).m()` says whose is meant. The type's
+own comes before a protocol's, that of a protocol before what one it refines
+gives, and what a protocol asks for, which is the type's, before what the
+extension of an unrelated one gives.
+
 ### Protocol composition
 
 ```sable

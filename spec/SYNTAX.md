@@ -3364,7 +3364,13 @@ that a `some P<…>` leaves out is that default — and `some Sequence<T, E>`
 says it is E; in a generator's result, a Failure left out is what the
 generator throws. A `Collection` cannot fail.
 - Error conversion between types requires a `From` conformance, applied
-  implicitly at the `try` site.
+  implicitly at the `try` site. Its one requirement makes the error:
+
+  ```sable
+  extension AppError: From<IoError> {
+      static fn from(_ error: IoError) -> AppError => .Io(error)
+  }
+  ```
 - `defer` blocks run on the throwing path.
 
 ### Panics

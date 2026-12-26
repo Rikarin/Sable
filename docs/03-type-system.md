@@ -900,8 +900,8 @@ They compose: `async fn f() throws(IoError) -> T` has type
 
 Typed throws are erased to `any Error` at `throws` with no type. Conversion
 between error types at a `try` site uses a `From` conformance, applied
-implicitly — this is the one implicit conversion in the language, and it is
-worth the exception because the alternative (`try map(f(), to: AppError.io)`
+implicitly by its `static fn from(_ error: Source) -> Self` — this is the one
+implicit conversion in the language, and it is worth the exception because the alternative (`try map(f(), to: AppError.io)`
 everywhere) is what makes Rust's `?` need `thiserror`.
 
 ---

@@ -6317,7 +6317,8 @@ into a `Configuration`.
   with a password, a URL with a user), or a provider's that are all secrets,
   shows "[redacted]". The errors of binding go by the same rule
   (`ConfigurationNode.isHidden`), as they end in logs; what a type's own
-  `decode` says of such a value is kept only without it.
+  `decode` says of such a value, or of a section that has one in it, is kept
+  only without it.
 
 ### Cryptography
 

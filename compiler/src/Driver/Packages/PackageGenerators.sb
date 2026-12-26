@@ -2,7 +2,8 @@ module Main
 
 // src/Sable.Driver/Packages/PackageGenerators.cs: runs the generators a
 // package can see over its files (docs/08 §8.2), and writes what they
-// produce under 'target/generated/', where the build compiles it from.
+// produce under 'target/generated/', where a person or an editor reads it:
+// the build compiles the text it has in memory ('texts').
 //
 // Each package's generators run after its dependencies' (GeneratorEngine,
 // the C#'s Engine), so that its types resolve against their files and what
@@ -182,6 +183,25 @@ struct PackageGenerators {
     /// full path: a build compiles the file it reads from there, whose
     /// diagnostics LibraryGenerators.format maps by them.
     static let mapped: Mutex<Dictionary<String, SourceMapping[]>> = Mutex([:])
+
+    /// The text of each file this process's generators wrote, by its full
+    /// path: what is compiled. The files are for people and editors to read:
+    /// another command, of another profile or a language server, writes its
+    /// own there meanwhile, and takes away what it did not write (#3078).
+    static let texts: Mutex<Dictionary<String, String>> = Mutex([:])
+
+    /// The text of a file this process's generators wrote; none for another.
+    static fn textOf(_ path: String) -> String? {
+        if !path.contains(PackageGenerators.generatedName) {
+            return none
+        }
+
+        return PackageGenerators.texts.withLock({ $0.isEmpty ? none : $0[BuildScripts.systemSeparators(NativeBuild.fullPath(path))] })
+    }
+
+    /// Whether a source file of a package is there: on the disk, or written
+    /// by this process's generators.
+    static fn hasSource(_ path: String) -> Bool => PackageGenerators.textOf(path) != none || File.exists(path)
 
     /// The mappings of a generated file, by its path as a build names it.
     static fn mappingsOf(_ path: String) -> SourceMapping[] {
@@ -470,14 +490,16 @@ struct PackageGenerators {
     }
 
     /// Writes the file only when its text changed, so that what reads its
-    /// time sees a change only when there is one.
+    /// time sees a change only when there is one; and in one step, so that
+    /// nothing reads half of it.
     static fn write(_ path: String, _ text: String) {
+        PackageGenerators.texts.withLock({ $0[BuildScripts.systemSeparators(NativeBuild.fullPath(path))] = text })
         if File.exists(path), let known = try? File.read(path), known == text {
             return
         }
 
         _ = try? Directory.create(Path.directory(path), recursive: true)
-        _ = try? File.write(path, text)
+        _ = try? File.replaceContents(path, text, sync: false)
     }
 
     /// Takes away what the generators wrote before and did not write this

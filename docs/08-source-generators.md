@@ -309,10 +309,12 @@ an import only the generated code needs.
 
 A generated file is named after its package, generator and file name:
 `target/generated/<package>/<generator>/<file>`, where the `/` of a package
-called `org/name` is a `~`. Diagnostics in it point there, and the build writes
-the file to that path so that an editor or a
-debugger can open it. It is written again on every build, so editing it
-changes nothing, and a file the generators no longer write is removed.
+called `org/name` is a `~`. Diagnostics in it point there, and the build
+writes the file to that path so that an editor or a debugger can open it. The
+build itself compiles the text it has in memory, so two at once, a debug and a
+release one, do not disturb each other; the files are those of the last one.
+Each is written again on every build, so editing it changes nothing, and a
+file the generators no longer write is removed.
 
 Within one generator, two runs may not produce the same file name (S3234).
 File names may not contain `/` or `..`, and must end in `.sb`.

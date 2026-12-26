@@ -790,3 +790,57 @@ module Json
 struct Nodes { }
 
 public fn answer() -> Int => Nodes.hello()
+//=== a-debug-and-a-release-build-at-once-each-have-what-was-generated-for-them
+//@ steps
+//@ timeout: 2400
+// #3078: each took away the files the other had just written and was about to
+// read. The rounds are few: that a build reads none of them is
+// 'whatGeneratorsWroteIsReadFromMemory', a unit test of the compiler.
+cd app
+$ {python} -I both.py {sable}
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "1.0.0" }
+//--- gen/generators/hello.sb
+module Hello
+
+import Sable.Generators
+
+@generator("hello")
+fn hello(_ d: Declaration, into output: inout Output) {
+    output.add(file: "\(d.name).hello.sb", "extension \(d.name) {\n    public static fn hello() -> Int => \(d.name.count)\n}\n")
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0", dependencies: [.path("gen", "../gen")] }
+//--- app/both.py
+import subprocess, sys
+
+def program(turn):
+    lines = ["module App", ""]
+    for kind, condition in (("Dev", "#if DEBUG"), ("Rel", "#else")):
+        lines.append(condition)
+        for i in range(60):
+            lines += ["@hello", f"struct {kind}{i} {{ }}", ""]
+        calls = " + ".join(f"{kind}{i}.hello()" for i in range(60))
+        lines += [f"fn total() -> Int {{ return {calls} }}", ""]
+    lines += ["#endif", "", f"fn main() {{ print(\"{turn} \\(total())\") }}", ""]
+    return "\n".join(lines)
+
+failed = 0
+for turn in range(4):
+    with open("src/main.sb", "w", encoding="utf-8", newline="\n") as file:
+        file.write(program(turn))
+    both = [subprocess.Popen([sys.argv[1], "build", "-q", *more], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for more in ([], ["--release"])]
+    for one in both:
+        said = one.communicate(timeout=1000)[0].decode("utf-8", "replace")
+        if one.returncode != 0:
+            failed += 1
+            print(said[:400])
+print("failed", failed)
+//--- app/src/main.sb
+module App
+
+fn main() { }

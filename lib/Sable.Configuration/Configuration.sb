@@ -32,6 +32,7 @@ public final class Configuration: Sendable {
 
     // One reload at a time.
     let reloading: AsyncMutex
+    let refused: Mutex<ConfigurationError?>
 
     init(_ providers: (any ConfigurationProvider)[], _ loaded: ConfigurationValues[]) {
         self.providers = providers
@@ -39,6 +40,7 @@ public final class Configuration: Sendable {
         let empty: ConfigurationListener[] = []
         listeners = Mutex(empty)
         reloading = AsyncMutex()
+        refused = Mutex(none)
     }
 
     // ---- Values ------------------------------------------------------------
@@ -65,6 +67,22 @@ public final class Configuration: Sendable {
     /// How many times what it holds has changed: 0 as it was built.
     public var version: Int => current.value.version
 
+    /// Why the latest reload was refused; none once one is not, or before
+    /// any. What it holds is then what it was before that reload.
+    ///
+    /// ```sable
+    /// let directory = try! Temp.directory()
+    /// let file = directory.path.appending("settings.toml")
+    /// try! File.write(file, "level = \"Info\"\n")
+    /// var builder = ConfigurationBuilder()
+    /// builder.addFile(file)
+    /// let configuration = try! await builder.build()
+    /// try! File.write(file, "level = \n")
+    /// try? await configuration.reload()
+    /// assert(configuration.refusal != none && configuration.value("level") == "Info")
+    /// ```
+    public var refusal: ConfigurationError? => refused.withLock { (why: inout ConfigurationError?) in why }
+
     /// The versions from now on, as they come: for 'for await', which ends
     /// once the task is canceled. A reload that changed nothing is none.
     ///
@@ -88,8 +106,8 @@ public final class Configuration: Sendable {
     /// Every provider read again, in order. If what they give is not what
     /// they gave, it is the new version: its changes are told of, and the
     /// options that follow it bound again (`OptionsMonitor`), before this
-    /// returns. What a provider throws, this throws, and the configuration
-    /// stays as it was; so it does where the task is canceled as it waits
+    /// returns. What a provider throws, this throws, `refusal` has, and the
+    /// configuration stays as it was; so it does where the task is canceled as it waits
     /// for another reload, which is `Unreadable`.
     public async fn reload() throws(ConfigurationError) {
         do {
@@ -102,11 +120,13 @@ public final class Configuration: Sendable {
             let loaded = try await Configuration.load(providers)
             let before = current.value
             let after = ConfigurationSnapshot.of(loaded, from: providers, version: before.version + 1)
+            refused.withLock { $0 = none }
             if !after.merged.sameValues(before.merged) {
                 current.send(after)
                 await tellListeners()
             }
         } catch {
+            refused.withLock { $0 = error }
             reloading.unlock()
             throw error
         }
@@ -146,10 +166,11 @@ public final class Configuration: Sendable {
     }
 
     /// Reloads it after its providers' files change (`ConfigurationProvider
-    /// .files`), on the monotonic clock, as `watch(delay:clock:)` does.
+    /// .files`), on the monotonic clock, as `watch(delay:clock:onFailure:)`
+    /// does.
     @discardable
-    public fn watch(delay: Duration = Duration.milliseconds(250)) throws(IoError) -> Task<Void> {
-        return try watch(delay: delay, clock: MonotonicClock())
+    public fn watch(delay: Duration = Duration.milliseconds(250), onFailure: @escaping @Sendable (ConfigurationError) -> Void = { _ in }) throws(IoError) -> Task<Void> {
+        return try watch(delay: delay, clock: MonotonicClock(), onFailure: onFailure)
     }
 
     /// Reloads it after its providers' files change: the directory each is
@@ -158,8 +179,9 @@ public final class Configuration: Sendable {
     /// change — on the clock — waited out, so that the changes of one save
     /// are one reload. The task this gives does it until it is canceled;
     /// one that has nothing to watch ends at once. A file is watched only if
-    /// it is there as this is called. A reload that fails leaves the
-    /// configuration as it was, until the next.
+    /// it is there as this is called. A reload that fails, as at a file saved
+    /// half written, leaves the configuration as it was, until the next: why
+    /// is given to `onFailure`, and `refusal` has it until one does not.
     ///
     /// ```sable
     /// let directory = try! Temp.directory()
@@ -172,7 +194,7 @@ public final class Configuration: Sendable {
     /// watching.cancel()
     /// ```
     @discardable
-    public fn watch<C: Clock>(delay: Duration, clock: C) throws(IoError) -> Task<Void> {
+    public fn watch<C: Clock>(delay: Duration, clock: C, onFailure: @escaping @Sendable (ConfigurationError) -> Void = { _ in }) throws(IoError) -> Task<Void> {
         var directories: FilePath[] = []
         // The names in each that matter; none for all of them.
         var names: String[]?[] = []
@@ -257,7 +279,14 @@ public final class Configuration: Sendable {
 
                     // What came meanwhile is this reload's.
                     _ = seen.borrowAndMarkSeen()
-                    try? await self.reload()
+                    do {
+                        try await self.reload()
+                    } catch {
+                        // Not of one given up as the watch was.
+                        if !Task.isCanceled {
+                            onFailure(error)
+                        }
+                    }
                 }
 
                 group.cancelAll()

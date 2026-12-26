@@ -6298,7 +6298,9 @@ into a `Configuration`.
   (a `Watch`), and `watch` reloads after a provider's files change
   (`FileWatcher`), or anything in a directory one is made of
   (`KeyPerFileConfigurationProvider`), the delay after a change waited out on any `Clock`, so
-  a test does it with a `TestClock` and no sleep.
+  a test does it with a `TestClock` and no sleep. A reload that fails changes
+  nothing; `refusal` says why until one does not, and `watch` tells its
+  `onFailure`, by which a host logs it.
 - **Options.** `OptionsMonitor<T>` is bound from a section and checked —
   by a `Validator` (`validatedOptions`) or a closure — at once, and again
   at each new version, before `reload` returns, one that comes while it is

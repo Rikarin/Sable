@@ -115,7 +115,8 @@ public enum RollingInterval: Sendable {
 /// ```
 @immutable
 public final class FileEventSink: LogEventSink {
-    public let path: String
+    /// The path its files are named by.
+    public let path: FilePath
     public let rolling: RollingInterval
     public let sizeLimit: Int?
     public let retain: Int?
@@ -124,6 +125,10 @@ public final class FileEventSink: LogEventSink {
     let directory: String
     let stem: String
     let ext: String
+
+    // The two as a file system lists them: what is not UTF-8 replaced.
+    let listedStem: String
+    let listedExt: String
 
     // Whether the directory is known to be there.
     let madeDirectory: Atomic<Bool> = Atomic(false)
@@ -135,19 +140,25 @@ public final class FileEventSink: LogEventSink {
     let latestSequence: Atomic<Int> = Atomic(-1)
 
     public init(
-        _ path: String, rolling: RollingInterval = .Infinite, sizeLimit: Int? = 1_073_741_824, retain: Int? = 31,
+        _ path: some PathLike, rolling: RollingInterval = .Infinite, sizeLimit: Int? = 1_073_741_824, retain: Int? = 31,
         formatter: any LogEventFormatter = OutputTemplateFormatter("{Timestamp} [{Level:u3}] {Message:lj}{NewLine}{Exception}"),
         files: any FileSystem = DiskFileSystem()
     ) {
-        self.path = path
+        let full = path.filePath
+        self.path = full
         self.rolling = rolling
         self.sizeLimit = sizeLimit
         self.retain = retain
         self.formatter = formatter
         self.files = files
-        let full = FilePath(path)
-        directory = full.parent?.string ?? ""
-        let name = full.fileName ?? path
+        directory = full.parent?.systemText ?? ""
+        var name = full.fileName ?? full.systemText
+        // Said as text, with that in place of what is not UTF-8.
+        let isReplaced = name.contains('\u{FFFD}')
+        if isReplaced && full.fileName != none, let last = full.lastComponent {
+            name = FilePath(bytes: last.bytes).systemText
+        }
+
         if let (before, after) = name.splitLastOnce(".") {
             stem = before
             ext = "." + after
@@ -155,6 +166,9 @@ public final class FileEventSink: LogEventSink {
             stem = name
             ext = ""
         }
+
+        listedStem = isReplaced ? .fromUtf8Lossy(stem.utf8Bytes()) : stem
+        listedExt = isReplaced ? .fromUtf8Lossy(ext.utf8Bytes()) : ext
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
@@ -207,7 +221,7 @@ public final class FileEventSink: LogEventSink {
         }
 
         name += ext
-        return directory.isEmpty ? name : FilePath(directory).appending(name).string ?? name
+        return directory.isEmpty ? name : FilePath(directory).appending(name).systemText
     }
 
     fn write(_ key: String, _ text: String) throws(IoError) {
@@ -316,9 +330,9 @@ public final class FileEventSink: LogEventSink {
     // beside "app.log"), which is not the sink's to remove.
     fn own(_ file: String, _ digits: Int) -> RolledFile? {
         let bytes = file.utf8
-        let start = stem.utf8.count
-        let end = bytes.count - ext.utf8.count
-        if end < start || !file.hasPrefix(stem) || !file.hasSuffix(ext) {
+        let start = listedStem.utf8.count
+        let end = bytes.count - listedExt.utf8.count
+        if end < start || !file.hasPrefix(listedStem) || !file.hasSuffix(listedExt) {
             return none
         }
 
@@ -333,7 +347,7 @@ public final class FileEventSink: LogEventSink {
 
         let period = String.fromUtf8Lossy(bytes.toArray()[start..<at])
         if at == end {
-            return RolledFile { name: file, period: period, sequence: 0 }
+            return RolledFile { period: period, sequence: 0 }
         }
 
         // 3 digits, or more with no 0 in front; past 18, no number of ours.
@@ -353,7 +367,7 @@ public final class FileEventSink: LogEventSink {
             at += 1
         }
 
-        return sequence == 0 ? none : RolledFile { name: file, period: period, sequence: sequence }
+        return sequence == 0 ? none : RolledFile { period: period, sequence: sequence }
     }
 
     static fn isDigit(_ byte: U8) -> Bool {
@@ -379,20 +393,18 @@ public final class FileEventSink: LogEventSink {
                 continue
             }
 
-            let old = directory.isEmpty ? each.name : FilePath(directory).appending(each.name).string ?? each.name
+            let old = name(each.period, each.sequence)
             do {
                 try files.removeFile(old)
             } catch {
-                SelfLog.write("\(old) cannot be removed: \(error.description())")
+                SelfLog.write("\(FilePath(old)) cannot be removed: \(error.description())")
             }
         }
     }
 }
 
-// A file of a FileEventSink: its name, the period's part of that, and its
-// sequence number, 0 for the period's first.
+// A file of a FileEventSink: the period's part of its name, and its sequence number, 0 for the period's first.
 struct RolledFile {
-    let name: String
     let period: String
     let sequence: Int
 }

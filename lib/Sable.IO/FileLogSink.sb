@@ -30,7 +30,7 @@ import Sable.Diagnostics
 @immutable
 public final class FileLogSink: LogSink {
     /// The file written.
-    public let path: String
+    public var path: FilePath => FilePath(file)
     public let formatter: any LogFormatter
 
     /// The size past which it is rolled over; none for never.
@@ -41,19 +41,22 @@ public final class FileLogSink: LogSink {
 
     let files: any FileSystem
 
+    // The path as the system takes it, UTF-8 or not.
+    let file: String
+
     // The file's size, once known, and how many writes have failed.
     let state: Mutex<FileLogState> = Mutex(FileLogState())
 
     /// A sink appending to the file, its directory made where it is not,
     /// in the simple form, unless told otherwise, rolled over past 10 MB.
     public init(
-        _ path: String,
+        _ path: some PathLike,
         formatter: any LogFormatter = SimpleLogFormatter(),
         files: any FileSystem = DiskFileSystem(),
         maxBytes: Int? = 10_485_760,
         keep: Int = 4
     ) {
-        self.path = path
+        file = path.systemText
         self.formatter = formatter
         self.files = files
         self.maxBytes = maxBytes
@@ -90,7 +93,7 @@ public final class FileLogSink: LogSink {
                 }
             }
 
-            try files.append(path, line)
+            try files.append(file, line)
             state.size += line.utf8Count
             return true
         } catch {
@@ -102,11 +105,11 @@ public final class FileLogSink: LogSink {
 
     // The file's size, or 0 with its directory made where it is not.
     fn openedSize() throws(IoError) -> Int {
-        if files.exists(path) {
-            return try files.metadata(path).size
+        if files.exists(file) {
+            return try files.metadata(file).size
         }
 
-        if let directory = FilePath(path).parent {
+        if let directory = FilePath(file).parent {
             if !directory.isEmpty && !files.directoryExists(directory) {
                 try files.createDirectory(directory, recursive: true)
             }
@@ -121,47 +124,47 @@ public final class FileLogSink: LogSink {
     // that was done is undone.
     fn roll() throws(IoError) {
         if keep == 0 {
-            try files.removeFile(path)
+            try files.removeFile(file)
             return
         }
 
-        let between = path + ".rolling"
+        let between = file + ".rolling"
         if files.exists(between) {
             // Left by a program that ended in here.
             try moveOn(between)
         }
 
-        try files.rename(from: path, to: between)
+        try files.rename(from: file, to: between)
         do {
             try moveOn(between)
         } catch {
-            _ = try? files.rename(from: between, to: path, overwrite: false)
+            _ = try? files.rename(from: between, to: file, overwrite: false)
             throw error
         }
     }
 
     // Makes the file the first of those rolled over: each moves one on, up
     // to the first name that is free, or, with none, the oldest is removed.
-    fn moveOn(_ file: String) throws(IoError) {
+    fn moveOn(_ moved: String) throws(IoError) {
         var free = 1
-        while free <= keep && files.exists(path + ".\(free)") {
+        while free <= keep && files.exists(file + ".\(free)") {
             free += 1
         }
 
-        let dropped = path + ".dropped"
+        let dropped = file + ".dropped"
         var done: (from: String, to: String)[] = []
         do {
             if free > keep {
                 free = keep
-                try move(path + ".\(keep)", dropped, &done)
+                try move(file + ".\(keep)", dropped, &done)
             }
 
             while free > 1 {
-                try move(path + ".\(free - 1)", path + ".\(free)", &done)
+                try move(file + ".\(free - 1)", file + ".\(free)", &done)
                 free -= 1
             }
 
-            try move(file, path + ".1", &done)
+            try move(moved, file + ".1", &done)
         } catch {
             for (from, to) in done.reversed() {
                 _ = try? files.rename(from: to, to: from, overwrite: false)

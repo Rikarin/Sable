@@ -780,3 +780,48 @@ fn aSinksKeyIsNotSentToAnotherOrigin(_ name: String) async {
     let there = elsewhere.withLock { $0 }
     expect(there.count == 1 && !there[0].contains(name))
 }
+
+// ---- Files whose names are no text (#4273) -----------------------------------
+
+@test(skip(if: Platform.os != "linux", "only Linux's file systems take names that are not UTF-8"))
+fn aLogFileWhoseNameIsNotUtf8IsWrittenNumberedAndPruned() async throws {
+    let temp = try Temp.directory()
+    let place = temp.path.appending(FilePath(bytes: [0x64, 0xFF]))
+    let path = place.appending(FilePath(bytes: [0x61, 0xFE, 0x2E, 0x6C]))
+    let sink = FileEventSink(path, sizeLimit: 4, retain: 2, formatter: OutputTemplateFormatter("{Message}{NewLine}"))
+    for text in ["one", "two", "three"] {
+        try await sink.emit([LogEvent(level: .Info, template: text)])
+    }
+
+    // One of its own begun anew finds the last.
+    try await FileEventSink(path, sizeLimit: 4, retain: 2, formatter: OutputTemplateFormatter("{Message}{NewLine}")).emit([LogEvent(level: .Info, template: "four")])
+    assertEqual(sink.path.bytes, path.bytes)
+    expect(try Directory.list(place).count == 2)
+    expect(try File.read(place.appending(FilePath(bytes: [0x61, 0xFE, 0x5F, 0x30, 0x30, 0x32, 0x2E, 0x6C]))) == "three\n")
+    expect(try File.read(place.appending(FilePath(bytes: [0x61, 0xFE, 0x5F, 0x30, 0x30, 0x33, 0x2E, 0x6C]))) == "four\n")
+}
+
+@test(skip(if: Platform.os != "linux", "only Linux's file systems take names that are not UTF-8"))
+fn aBufferWhoseDirectoryIsNotUtf8KeepsABatch() throws {
+    let temp = try Temp.directory()
+    let place = temp.path.appending(FilePath(bytes: [0x64, 0xFF]))
+    let buffer = DurableLogBuffer(place)
+    expect(buffer.store([LogEvent(level: .Info, template: "kept")]) && buffer.directory == place)
+    let kept = buffer.pending()
+    expect(kept.count == 1 && try buffer.read(kept[0])[0].message == "kept")
+    buffer.remove(kept[0])
+    expect(buffer.pending().isEmpty)
+}
+
+@test
+fn aLogsFilesAreNamedByAPathOrText() async throws {
+    let files = InMemoryFileSystem()
+    for sink in [FileEventSink("logs/a.log", files: files), FileEventSink(FilePath("logs/a.log"), files: files)] {
+        try await sink.emit([LogEvent(level: .Info, template: "x")])
+        expect(sink.path == FilePath("logs/a.log"))
+    }
+
+    expect(try files.list("logs") == ["a.log"])
+    expect(DurableLogBuffer("b", files: files).store([LogEvent(level: .Info, template: "x")]))
+    expect(DurableLogBuffer(FilePath("b"), files: files).pending().count == 1)
+}

@@ -1,5 +1,8 @@
 module Sable.IO.Ipc
 
+#if os(windows)
+import Sable.Concurrency
+#endif
 import Sable.IO
 import Sable.Net
 
@@ -11,7 +14,7 @@ import Sable.Net
 /// By default only this user's programs may connect; a group's members, or
 /// anyone's, may be let in too (`LocalAccess`). The
 /// name is up to 64 letters, digits, '.', '_' and '-'. Deeply immutable, so
-/// Sendable; one task at a time accepts.
+/// Sendable: several tasks may accept, and each client is one's alone.
 ///
 /// ```sable
 /// import Sable.Text
@@ -47,6 +50,12 @@ public final class LocalListener: Sendable {
 
     // Windows: the instance of the pipe a client connects to next.
     let instance: Atomic<Int>
+
+    #if os(windows)
+    // Held by the one task that waits at the instance: once a client is
+    // connected to it, it is that task's stream, which no other may ask of.
+    let turn: AsyncMutex = AsyncMutex()
+    #endif
 
     init(name: String, path: String, access: LocalAccess, messages: Bool, unix: UnixListener?, instance: Int) {
         self.name = name
@@ -153,6 +162,16 @@ public final class LocalListener: Sendable {
     /// client of another user is let go of, not given.
     public fn accept() async throws(IoError) -> LocalStream {
         #if os(windows)
+        do {
+            try await turn.lock()
+        } catch {
+            throw .Canceled
+        }
+
+        defer {
+            turn.unlock()
+        }
+
         while true {
             let handle = instance.load()
             if handle == 0 {
@@ -167,8 +186,10 @@ public final class LocalListener: Sendable {
                     throw .lastSystemError(name)
                 }
 
+                // Closed meanwhile, and the client's instance with it.
                 if !instance.compareExchange(expected: handle, desired: next).exchanged {
                     Runtime.closeSocket(next)
+                    throw .Disconnected
                 }
 
                 let writer = localWriter(handle)

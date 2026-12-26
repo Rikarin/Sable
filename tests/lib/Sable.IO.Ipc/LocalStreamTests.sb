@@ -104,6 +104,45 @@ fn manyClientsAreServed() async throws {
     assertEqual(await serving.value, 8)
 }
 
+// Accepts clients until the listener is closed: each is answered with a
+// byte, and what each sends is given.
+fn acceptAll(_ server: LocalListener) async -> U8[] {
+    var got: U8[] = []
+    while let connection = try? await server.accept() {
+        if (try? await connection.write([1])) != none {
+            got.append(contentsOf: (try? await connection.read(upTo: 10)) ?? [])
+        }
+    }
+
+    return got
+}
+
+// Each client is given to one of the tasks that wait together, all of them
+// woken by it (#4058). Which looks first is the threads' to say, so many come.
+@test
+fn tasksAcceptingTogetherEachGetAClientOfTheirOwn() async throws {
+    let name = unique()
+    let server = try LocalListener.bind(name: name)
+    let accepting = (0..<4).map { _ in
+        Task.spawn { await acceptAll(server) }
+    }
+
+    for i in 0..<500 {
+        let client = try await LocalStream.connect(name: name, timeout: .seconds(10))
+        try await client.write([U8(i % 250)])
+        // One task has it, and only one: its byte, and then its end.
+        assertEqual(try await client.readAll(), [1])
+    }
+
+    server.close()
+    var got: U8[] = []
+    for task in accepting {
+        got.append(contentsOf: await task.value)
+    }
+
+    assertEqual(got.sorted(), (0..<500).map { U8($0 / 2) })
+}
+
 @test
 fn eachEndKnowsWhoIsAtTheOther() async throws {
     let name = unique()

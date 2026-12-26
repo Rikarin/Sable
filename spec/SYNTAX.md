@@ -1983,6 +1983,11 @@ one the code does not see is S3040, and one hidden there hides no other. So
 is an operator, and with it what follows from it: `a != b` where the type's
 `==` is `private`, `a += b` where its `+` is.
 
+`x[i]` and `x(i)` find an `operator []` and an `operator ()` as they find a
+method: the type's own before its superclass's, then what an extension of a
+protocol it conforms to gives, and on a type parameter or a `some P` what its
+constraints require. They are not found on an `any P`.
+
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol
 without being boxed:

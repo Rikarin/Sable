@@ -532,21 +532,32 @@ extension Binder {
         return all
     }
 
-    /// Each 'operator []' or 'operator ()' a type declares.
-    fn callOperators(_ type: TypeSymbol, _ symbol: String) -> FunctionSymbol[] {
-        let members = (type as? NamedTypeSymbol)?.originalDefinition.members ?? []
-        return members.compactMap({ $0 as? FunctionSymbol }).filter({ $0.functionKind == .Operator && $0.name == symbol && !$0.parameters.isEmpty && self.reaches($0) })
+    /// Each 'operator []' or 'operator ()' a type has: its own, or as a
+    /// method is found, its superclass's, what its protocols' extensions
+    /// give and, of a type parameter, what its constraints require (#2519).
+    fn callOperators(_ type: TypeSymbol, _ symbol: String) -> FunctionSymbol[] => findCallOperators(type, symbol)?.members.compactMap({ $0 as? FunctionSymbol }) ?? []
+
+    /// The same, and what the type parameters of what declares them stand
+    /// for. An array is indexed by its subscripts, and of an 'any P' the
+    /// operand could be another type than the one it holds.
+    fn findCallOperators(_ type: TypeSymbol, _ symbol: String) -> MemberLookup? {
+        let known = conversions.equivalence.canonical(type)
+        if known is ArrayTypeSymbol || known is ExistentialTypeSymbol || known is CompositionTypeSymbol {
+            return none
+        }
+
+        return lookupMember(known, symbol, { ($0 as? FunctionSymbol).map({ $0.functionKind == .Operator && !$0.parameters.isEmpty }) ?? false })
     }
 
     /// 'm["x"]' and 'm(3)' on a type that declares 'operator []' or
     /// 'operator ()': a call to it, with the value first, as a binary
-    /// operator's left operand is. None when the type declares no such
-    /// operator.
+    /// operator's left operand is. None when the type has no such operator.
     fn bindOperatorCall(_ syntax: SyntaxNode, _ symbol: String, _ receiver: BoundExpression, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[]) -> BoundExpression? {
-        let declared = callOperators(receiver.type, symbol)
-        guard let named = receiver.type as? NamedTypeSymbol, !declared.isEmpty else {
+        guard let found = findCallOperators(receiver.type, symbol) else {
             return none
         }
+
+        let declared = found.members.compactMap({ $0 as? FunctionSymbol })
 
         guard let candidates = seenSubscripts(declared, syntax) else {
             var children = [receiver]
@@ -554,7 +565,10 @@ extension Binder {
             return BoundError(syntax, children)
         }
 
-        let substitution = TypeSubstitution.forType(named)
+        // A protocol's is of whatever type the value is, as its static
+        // function is: 'T.f(t, 4)'.
+        let substitution = found.substitution
+        let on: BoundExpression? = found.owner.typeKind == .Protocol ? BoundTypeExpression(syntax, receiver.type) : none
         var all = [receiver]
         all.append(contentsOf: arguments)
         var allLabels: String?[] = [none]
@@ -562,11 +576,11 @@ extension Binder {
 
         // One with type parameters of its own is called as a generic function is.
         if candidates.contains(where: { $0.isGenericOperator }) {
-            let group = BoundFunctionGroup(syntax, none, candidates)
+            let group = BoundFunctionGroup(syntax, on, candidates)
             group.substitution = substitution
             var written: ExpressionSyntax[] = []
-            if let on = ExpressionSyntax.cast(receiver.syntax) {
-                written.append(on)
+            if let indexed = ExpressionSyntax.cast(receiver.syntax) {
+                written.append(indexed)
                 written.append(contentsOf: syntaxes)
             }
 
@@ -605,7 +619,7 @@ extension Binder {
 
         let result = substitution.apply(resolved.returnType)
         checkOperatorUse(resolved, converted, result, syntax)
-        let call = BoundCall(syntax, none, resolved, converted, type: result)
+        let call = BoundCall(syntax, on, resolved, converted, type: result)
         call.substitution = substitution
         call.leftOut = leftOut
         return call

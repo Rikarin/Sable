@@ -150,6 +150,11 @@ struct RegistryServer {
     /// The largest archive accepted: a registry is for source.
     static var maximumArchive: Int => 32 * 1024 * 1024
 
+    /// The most a request to publish is: the largest archive as it is sent,
+    /// in base64, and half as much again, so that an archive somewhat too
+    /// large is told its own size.
+    static var maximumPublish: Int => maximumArchive * 2
+
     /// The most a request to yank a version or change the owners is: names,
     /// a key and a signature.
     static var maximumRequest: Int => 16 * 1024
@@ -171,7 +176,11 @@ struct RegistryServer {
 
         let basePath = RegistryServer.unescape(url.path)
         let failure: String? = Thread.blockOn {
-            let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { request in
+            var options = HttpServerOptions(endpoints: [endpoint])
+            // The largest of its own limits, which 'admitted' says for each
+            // request: the web server's is less than an archive may be (#3097).
+            options.limits.maxRequestBodySize = RegistryServer.maximumPublish
+            let server = HttpServer(options: options) { request in
                 let reply = await RegistryServer.handle(root, basePath, request)
                 var headers = HttpHeaders()
                 headers.add("Content-Type", reply.type)
@@ -247,6 +256,11 @@ struct RegistryServer {
             reply = RegistryServer.error(refusal.status, refusal.message)
         } catch let error as PackageError {
             reply = RegistryServer.error(400, error.message)
+        } catch let error as HttpError {
+            reply = RegistryServer.error(400, "a malformed request: \(error)")
+            if case .ContentTooLarge(let most) = error {
+                reply = RegistryServer.error(413, "the request is too large: its body may have at most \(RegistryServer.grouped(most)) bytes")
+            }
         } catch {
             reply = RegistryServer.error(400, "a malformed request: \(error)")
         }
@@ -266,7 +280,7 @@ struct RegistryServer {
         }
 
         _ = try RegistryServer.user(root, request)
-        return isPublish ? RegistryServer.maximumArchive * 2 : RegistryServer.maximumRequest
+        return isPublish ? RegistryServer.maximumPublish : RegistryServer.maximumRequest
     }
 
     static fn noEndpoint(_ method: String, _ path: String) -> RegistryRefusal => RegistryRefusal(status: 404, message: "no such endpoint: \(method) /\(path)")
@@ -450,11 +464,21 @@ struct RegistryServer {
         }
     }
 
+    /// What is wrong with an archive of so many bytes; none where the
+    /// registry takes it.
+    static fn sizeProblem(_ count: Int) -> String? {
+        if count <= RegistryServer.maximumArchive {
+            return none
+        }
+
+        return "the archive is \(RegistryServer.grouped(count)) bytes; the registry takes at most \(RegistryServer.grouped(RegistryServer.maximumArchive))"
+    }
+
     /// That the archive is the package its entry says, by the manifest
     /// inside it.
     static fn checkArchive(_ entry: IndexEntry, _ archive: U8[]) throws {
-        if archive.count > RegistryServer.maximumArchive {
-            throw RegistryRefusal(status: 413, message: "the archive is \(RegistryServer.grouped(archive.count)) bytes; the registry takes at most \(RegistryServer.grouped(RegistryServer.maximumArchive))")
+        if let problem = RegistryServer.sizeProblem(archive.count) {
+            throw RegistryRefusal(status: 413, message: problem)
         }
 
         let files = try Registry.unpack(archive)

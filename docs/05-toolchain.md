@@ -4819,7 +4819,8 @@ one for `0.0.0.0`.
 A path in the URL is one it serves under; a host's name is refused. A request
 that writes is refused before its body is read where there is no such endpoint
 or its token is not the registry's (#3096), and one to yank or change owners has
-at most 16 KB of it.
+at most 16 KB of it. An archive has at most 32 MiB, which `sable publish` says
+before it sends a larger one and the server answers 413 to (#3097).
 
 A signature is worth what is known of its key, and the index that has the
 signature has the owners' keys too (#3098). So the first use of a package,

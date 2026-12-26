@@ -1922,7 +1922,9 @@ Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     (csv-spectrum passes whole)
 Sable.Serialize.MessagePack MessagePack, with extensions and timestamps:
                     depth bounded, and a declared length checked before
-                    anything is made of it
+                    anything is made of it; MessagePackReader reads values
+                    written one after another, or a token at a time, and
+                    says where bytes that come in pieces were cut off
 Sable.Serialize.Cbor CBOR (RFC 8949): tags, indefinite lengths,
                     CborConformance (strict, the deterministic encoding,
                     length-first), and CborReader a token at a time, or an

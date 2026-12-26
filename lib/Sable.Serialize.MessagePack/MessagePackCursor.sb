@@ -1,0 +1,84 @@
+module Sable.Serialize.MessagePack
+
+import Sable.Serialize
+
+// A value's first bytes, checked: what it is, how many bytes they are, and
+// the length after them, of data, or of an array's elements or a map's
+// entries.
+struct MessagePackHead {
+    let kind: MessagePackKind
+    let size: Int
+    let length: Int
+
+    // Whether other values are in it, and how many.
+    var isHolder: Bool => kind == .Array || kind == .Map
+
+    var children: Int => kind == .Map ? length * 2 : length
+}
+
+// A place in bytes that a value starts at, for the parser and the reader:
+// every length is checked here before anything is made of it.
+struct MessagePackCursor {
+    let bytes: U8[:]
+    let maximumDepth: Int
+    var at: Int = 0
+
+    // Whether the last error was that the bytes end before the value does.
+    var isCut: Bool = false
+
+    init(_ bytes: U8[:], _ maximumDepth: Int) {
+        self.bytes = bytes
+        self.maximumDepth = maximumDepth
+    }
+
+    fn error(_ what: String) -> SerializeError {
+        return .Syntax(reason: "not MessagePack: \(what) at byte \(at)")
+    }
+
+    mutating fn cut(_ what: String) -> SerializeError {
+        isCut = true
+        return error(what)
+    }
+
+    // The head of the value here, which is in 'depth' others, with its data
+    // there and well-formed, or a byte at least for each value in it.
+    mutating fn head(depth: Int) throws(SerializeError) -> MessagePackHead {
+        isCut = false
+        if at >= bytes.count {
+            throw cut("no value where one should be")
+        }
+
+        let first = bytes[at]
+        if first == 0xC1 {
+            throw error("0xC1 is no value's first byte,")
+        }
+
+        let size = messagePackHeadSize(first)
+        if size > bytes.count - at {
+            throw cut("the end of the bytes in the value")
+        }
+
+        let head = MessagePackHead(kind: messagePackKind(first), size: size, length: messagePackLength(bytes, at))
+        if head.isHolder {
+            if depth >= maximumDepth {
+                throw error("nested more than \(maximumDepth) deep")
+            }
+
+            if head.children > bytes.count - at - size {
+                throw cut("more values than there are bytes for")
+            }
+
+            return head
+        }
+
+        if head.length > bytes.count - at - size {
+            throw cut("more data than there are bytes")
+        }
+
+        if head.kind == .String && Runtime.validateUtf8(bytes: bytes[(at + size)..<(at + size + head.length)]) >= 0 {
+            throw error("ill-formed UTF-8 in the string")
+        }
+
+        return head
+    }
+}

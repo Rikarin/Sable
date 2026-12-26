@@ -5436,6 +5436,12 @@ same rules.
   `serializedPath` of the keys `@serialize` gives them, as the key paths say
   (`KeyPath.serializedPath`): `lines[2].postal_code`. `problemDetails()` uses
   the second, which is what whoever sent the value wrote.
+- **Problems (RFC 9457).** `ProblemDetails.extensions` has the members of a
+  problem's own type. As one is read, a member of the wrong type is passed over
+  (§3.1), and an `errors` that is not messages by path, as in the RFC's own
+  example, is an extension. `problemDetails(status:)` of a status other than 400
+  is an `about:blank` with that status's phrase (§4.2.1), unless a type or a
+  title is given.
 - **What a failure says of values.** A comparison with another field names it
   (`'Repeated' must be equal to 'Password'.`), and never says what it holds,
   where FluentValidation's `{ComparisonValue}` is its value. The field's own

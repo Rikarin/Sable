@@ -152,19 +152,139 @@ public struct Compression {
         }
     }
 
-    /// The bytes compressed in a format, at its own default level.
-    public static fn compress(_ source: U8[:], format: CompressionFormat) -> U8[] {
+    /// What reads another reader's bytes decompressed from the format they
+    /// begin as (`detect`): `.InvalidData` where that is none, as it is for
+    /// brotli, which begins with nothing of its own. The first bytes are read
+    /// here.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// for format in [CompressionFormat.Gzip, .Zstd, .Lz4] {
+    ///     let packed = Compression.compress("tar".utf8Bytes(), format: format)
+    ///     var reader = try! Compression.reader(detecting: MemoryStream(packed))
+    ///     assert(try! reader.readToEnd() == "tar".utf8Bytes())
+    /// }
+    /// ```
+    public static fn reader<Inner: Reader>(detecting inner: Inner, limits: DecompressionLimits = DecompressionLimits()) throws(IoError) -> any Reader {
+        var source = inner
+        var head = U8[](repeating: 0, count: 16)
+        let got = try source.readAtLeast(head.count, into: &head[0...], throwOnEnd: false)
+        head.removeLast(head.count - got)
+        guard let format = Compression.detect(head) else {
+            throw .InvalidData(what: "bytes of no format known by how they begin")
+        }
+
+        return Compression.reader(HeadedReader(head, source), format: format, limits: limits)
+    }
+
+    /// What reads another reader's bytes decompressed from a format, by a
+    /// task that suspends while it waits, as `AsyncDecompressingReader` does
+    /// with the format's decoder, no more than the limits.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// let pipe = Pipe()
+    /// try! await pipe.writer.write(Compression.compress("tar".utf8Bytes(), format: .Xz))
+    /// await pipe.writer.complete()
+    /// let reader = Compression.asyncReader(pipe.reader, format: .Xz)
+    /// assert(try! await reader.readToEnd() == "tar".utf8Bytes())
+    /// ```
+    public static fn asyncReader<Inner: AsyncReader>(_ inner: Inner, format: CompressionFormat, limits: DecompressionLimits = DecompressionLimits()) -> any AsyncReader {
         return match format {
-            case .Gzip   => Gzip.compress(source)
-            case .Zlib   => Zlib.compress(source)
-            case .Zstd   => Zstd.compress(source)
-            case .Brotli => Brotli.compress(source)
-            case .Lz4    => Lz4.compress(source)
+            case .Gzip   => AsyncDecompressingReader(inner, decoder: GzipDecoder(limits: limits))
+            case .Zlib   => AsyncDecompressingReader(inner, decoder: ZlibDecoder(limits: limits))
+            case .Zstd   => AsyncDecompressingReader(inner, decoder: ZstdDecoder(limits: limits))
+            case .Brotli => AsyncDecompressingReader(inner, decoder: BrotliDecoder(limits: limits))
+            case .Lz4    => AsyncDecompressingReader(inner, decoder: Lz4Decoder(limits: limits))
+            case .Snappy => AsyncDecompressingReader(inner, decoder: SnappyDecoder(limits: limits))
+            case .Bzip2  => AsyncDecompressingReader(inner, decoder: Bzip2Decoder(limits: limits))
+            case .Xz     => AsyncDecompressingReader(inner, decoder: XzDecoder(limits: limits))
+            case .Lzma   => AsyncDecompressingReader(inner, decoder: LzmaDecoder(format: .Alone, limits: limits))
+            case .Lzip   => AsyncDecompressingReader(inner, decoder: LzmaDecoder(format: .Lzip, limits: limits))
+        }
+    }
+
+    /// What is written to it written to another writer, compressed in a
+    /// format, as `CompressingWriter` does with the format's encoder. It must
+    /// be finished.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// let temp = try! Temp.directory()
+    /// for format in CompressionFormat.cases() {
+    ///     let path = temp.path.appending("notes." + format.fileExtension)
+    ///     var writer = Compression.writer(try! File.open(path, options: .writing), format: format)
+    ///     try! writer.write("hello".utf8Bytes())
+    ///     try! writer.finish()
+    ///     assert(try! Compression.decompress(File.readBytes(path), format: format) == "hello".utf8Bytes())
+    /// }
+    /// ```
+    public static fn writer<Inner: Writer>(_ inner: Inner, format: CompressionFormat, level: CompressionLevel = .Default) -> any FinishableWriter {
+        let number = level.number(of: format)
+        return match format {
+            case .Gzip   => CompressingWriter(inner, encoder: GzipEncoder(level: number))
+            case .Zlib   => CompressingWriter(inner, encoder: ZlibEncoder(level: number))
+            case .Zstd   => CompressingWriter(inner, encoder: ZstdEncoder(level: number))
+            case .Brotli => CompressingWriter(inner, encoder: BrotliEncoder(quality: number))
+            case .Lz4    => CompressingWriter(inner, encoder: Lz4Encoder(level: number))
+            case .Snappy => CompressingWriter(inner, encoder: SnappyEncoder())
+            case .Bzip2  => CompressingWriter(inner, encoder: Bzip2Encoder(level: number))
+            case .Xz     => CompressingWriter(inner, encoder: XzEncoder(level: number))
+            case .Lzma   => CompressingWriter(inner, encoder: LzmaEncoder(format: .Alone, level: number))
+            case .Lzip   => CompressingWriter(inner, encoder: LzmaEncoder(format: .Lzip, level: number))
+        }
+    }
+
+    /// What is written to it written to another writer, compressed in a
+    /// format, by a task that suspends while it waits, as
+    /// `AsyncCompressingWriter` does with the format's encoder. It must be
+    /// finished.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// let pipe = Pipe()
+    /// let writer = Compression.asyncWriter(pipe.writer, format: .Zstd, level: .Fastest)
+    /// try! await writer.write("hello".utf8Bytes())
+    /// try! await writer.finish()
+    /// await pipe.writer.complete()
+    /// let packed = try! await pipe.reader.readToEnd()
+    /// assert(try! Compression.decompress(packed) == "hello".utf8Bytes())
+    /// ```
+    public static fn asyncWriter<Inner: AsyncWriter>(_ inner: Inner, format: CompressionFormat, level: CompressionLevel = .Default) -> any AsyncFinishableWriter {
+        let number = level.number(of: format)
+        return match format {
+            case .Gzip   => AsyncCompressingWriter(inner, encoder: GzipEncoder(level: number))
+            case .Zlib   => AsyncCompressingWriter(inner, encoder: ZlibEncoder(level: number))
+            case .Zstd   => AsyncCompressingWriter(inner, encoder: ZstdEncoder(level: number))
+            case .Brotli => AsyncCompressingWriter(inner, encoder: BrotliEncoder(quality: number))
+            case .Lz4    => AsyncCompressingWriter(inner, encoder: Lz4Encoder(level: number))
+            case .Snappy => AsyncCompressingWriter(inner, encoder: SnappyEncoder())
+            case .Bzip2  => AsyncCompressingWriter(inner, encoder: Bzip2Encoder(level: number))
+            case .Xz     => AsyncCompressingWriter(inner, encoder: XzEncoder(level: number))
+            case .Lzma   => AsyncCompressingWriter(inner, encoder: LzmaEncoder(format: .Alone, level: number))
+            case .Lzip   => AsyncCompressingWriter(inner, encoder: LzmaEncoder(format: .Lzip, level: number))
+        }
+    }
+
+    /// The bytes compressed in a format: at its own default level, or as hard
+    /// as is said.
+    public static fn compress(_ source: U8[:], format: CompressionFormat, level: CompressionLevel = .Default) -> U8[] {
+        let number = level.number(of: format)
+        return match format {
+            case .Gzip   => Gzip.compress(source, level: number)
+            case .Zlib   => Zlib.compress(source, level: number)
+            case .Zstd   => Zstd.compress(source, level: number)
+            case .Brotli => Brotli.compress(source, quality: number)
+            case .Lz4    => Lz4.compress(source, level: number)
             case .Snappy => Snappy.compress(source, framed: true)
-            case .Bzip2  => Bzip2.compress(source)
-            case .Xz     => Xz.compress(source)
-            case .Lzma   => Lzma.compress(source)
-            case .Lzip   => Lzma.compress(source, format: .Lzip)
+            case .Bzip2  => Bzip2.compress(source, level: number)
+            case .Xz     => Xz.compress(source, level: number)
+            case .Lzma   => Lzma.compress(source, level: number)
+            case .Lzip   => Lzma.compress(source, format: .Lzip, level: number)
         }
     }
 }

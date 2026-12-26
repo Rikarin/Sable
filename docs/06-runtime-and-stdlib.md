@@ -3517,6 +3517,12 @@ runs the codecs in `CompressionTests`.
   sharing one (from 5), by the best of up to four modes; a distance's by the
   copy's length. It does not split meta-blocks into block types, and uses two
   of the dictionary's transforms.
+- A program that chooses the format as it runs goes through `Compression`:
+  `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`
+  and `asyncWriter`, which give existentials (a writer is a
+  `FinishableWriter`); `reader(detecting:)` takes the format the bytes begin
+  as. Its `CompressionLevel` is `Fastest`, `Default` or `Smallest`, as the
+  formats' numbers differ.
 - A decoder says how much it consumed, exactly, so what follows a stream can
   be read; a gzip decoder reads every member. `DecompressionLimits` bound
   the length and the ratio.

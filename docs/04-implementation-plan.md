@@ -3238,7 +3238,9 @@ member at a time.
   which reads one variable and declares another, keeps the other's name:
   `if let x = new`; the name in code an `#if` leaves out is offered to be
   confirmed, or the files that have it are named), document symbols,
-  signature help.
+  signature help (the parameter is that of the argument the caret is in, by
+  its label or its place; while the call is to no function, of the first that
+  takes what is written).
 - Declaration (the definition), type definition (through optionals,
   references and arrays; of a name declared with its type written, the type
   written), implementation (the types conforming to a protocol or inheriting

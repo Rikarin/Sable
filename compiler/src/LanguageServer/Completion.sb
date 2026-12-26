@@ -1774,27 +1774,101 @@ extension LanguageServer {
             return .Null
         }
 
-        // The argument being typed: one for each that ends before the
-        // caret, since a comma follows each of those.
-        var active = 0
-        for argument in call.argumentList!.arguments {
-            let span = argument.node.span
-            if span.length > 0 && span.end < offset {
-                active += 1
-            }
-        }
+        let list = call.argumentList!
+        let index = LanguageServer.argumentAt(list, offset)
 
         var signatures: JsonValue[] = []
         for function in candidates {
             signatures.append(LanguageServer.signatureNode(function))
         }
 
-        var index = 0
-        if let function = chosen, let found = candidates.firstIndex(where: { $0 === function }) {
-            index = found
+        // The function called, or, while none is, the first that can take
+        // the arguments written (#3122).
+        var active = 0
+        if let function = chosen, LanguageServer.parameterFor(function, list, index) != none, let found = candidates.firstIndex(where: { $0 === function }) {
+            active = found
+        } else if let fitting = candidates.firstIndex(where: { LanguageServer.takes($0, list, index, context.model) }) {
+            active = fitting
         }
 
-        return .Object(members: [Member("signatures", .Array(items: signatures)), Member("activeSignature", .integer(index)), Member("activeParameter", .integer(active))])
+        // Past the last one, none is lit.
+        let parameter = LanguageServer.parameterFor(candidates[active], list, index) ?? candidates[active].parameters.count
+        return .Object(members: [Member("signatures", .Array(items: signatures)), Member("activeSignature", .integer(active)), Member("activeParameter", .integer(parameter))])
+    }
+
+    static fn isWritten(_ token: SyntaxToken) -> Bool => !token.isMissing && token.span.length > 0
+
+    /// Which argument of a call an offset is in: one for each ',' before it.
+    static fn argumentAt(_ list: ArgumentListSyntax, _ offset: Int) -> Int {
+        return list.arguments.separators.filter({ LanguageServer.isWritten($0) && $0.span.end <= offset }).count
+    }
+
+    /// The place of the parameter that takes a call's argument, if there is
+    /// one: by its label, or the next one, where a variadic one takes all
+    /// that follow without a label. One without a label is not a labeled
+    /// parameter's, but for the argument asked about, whose label may still
+    /// be to come.
+    static fn parameterFor(_ function: FunctionSymbol, _ list: ArgumentListSyntax, _ index: Int) -> Int? {
+        let parameters = function.parameters
+        let arguments = list.arguments.toArray()
+        var next = 0
+        var going: Int? = none
+        for i in 0...index {
+            let label = i < arguments.count ? arguments[i].nameToken.map({ $0.name }) ?? "" : ""
+            var found: Int? = none
+            if !label.isEmpty {
+                found = parameters.firstIndex(where: { LanguageServer.labelOf($0) == label })
+            } else if let variadic = going {
+                found = variadic
+            } else {
+                found = (next..<parameters.count.max(other: next)).first(where: { LanguageServer.labelOf(parameters[$0]) == none })
+                let written = i < arguments.count && arguments[i].expression.node.span.length > 0
+                if i == index && next < parameters.count && (found == none || !written) {
+                    found = next
+                }
+            }
+
+            guard let at = found else {
+                return none
+            }
+
+            if i == index {
+                return at
+            }
+
+            going = parameters[at].isVariadic ? at : none
+            next = at + 1
+        }
+
+        return none
+    }
+
+    /// What one argument for a parameter is of: an element, of a variadic's.
+    static fn argumentType(_ parameter: ParameterSymbol) -> TypeSymbol {
+        if parameter.isVariadic, let list = parameter.type as? ArrayTypeSymbol {
+            return list.elementType
+        }
+
+        return parameter.type
+    }
+
+    /// Whether a function can take the arguments a call has so far, and one
+    /// where the caret is.
+    static fn takes(_ function: FunctionSymbol, _ list: ArgumentListSyntax, _ index: Int, _ model: SemanticModel) -> Bool {
+        let conversions = Conversions(model.compilation.core)
+        for (i, argument) in list.arguments.enumerated() {
+            guard let at = LanguageServer.parameterFor(function, list, i) else {
+                return false
+            }
+
+            let wanted = LanguageServer.argumentType(function.parameters[at])
+            if argument.expression.node.span.length > 0, function.ownTypeParameters.isEmpty, let given = model.getTypeOf(argument.expression.node),
+                conversions.classify(given, wanted, LiteralExpressionSyntax.cast(argument.expression.node) != none) == none {
+                return false
+            }
+        }
+
+        return LanguageServer.parameterFor(function, list, index) != none
     }
 
     static fn signatureNode(_ function: FunctionSymbol) -> JsonValue {

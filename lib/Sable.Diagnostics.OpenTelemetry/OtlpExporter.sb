@@ -109,7 +109,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
         tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
         pipeline: any HttpHandler = HttpClientHandler(),
-        retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
+        retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
         grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy, clock: C
     ) {
         let base = OtlpExporter.trimmed(endpoint ?? exportProtocol.defaultEndpoint)
@@ -130,7 +130,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         deltas = MetricDeltas(start: start)
         let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize)
         let counts = OtlpCounts()
-        let client = HttpClient(RetryHandler(pipeline, clock: clock, policy: retry), timeout: timeout, clock: clock)
+        let client = HttpClient(RetryHandler(pipeline, clock: clock, within: timeout, policy: retry), timeout: timeout, clock: clock)
         let began = clock.now()
         let calls = OtlpGrpcCalls(
             grpc ? [self.tracesEndpoint, self.metricsEndpoint, self.logsEndpoint] : [], pipeline,
@@ -188,7 +188,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
         tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
         pipeline: any HttpHandler = HttpClientHandler(),
-        retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
+        retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
         grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy
     ) {
         self.init(
@@ -210,19 +210,20 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     /// After the attempt (1 for the first) and what it came to, whether to
     /// send the request again: OTLP's retryable statuses, and a failed
-    /// connection, up to 5 attempts, waiting twice as long each time. The
+    /// connection, up to 5 attempts, waiting twice as long each time, or as
+    /// long as the collector's `Retry-After` says. The
     /// request is a POST, which OTLP has sent again where it may have come:
     /// the protocol prefers a span told twice to one lost.
-    public static fn retryPolicy(_ _request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+    public static fn retryPolicy(_ _request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpResponse, HttpError>) -> RetryDecision {
         if attempt >= 5 {
             return .Stop
         }
 
         let delay = Duration.seconds(1 << (attempt - 1))
         match outcome {
-            case .Ok(let status) => {
-                let code = status.code
-                return code == 429 || code == 502 || code == 503 || code == 504 ? .RetryAfter(delay) : .Stop
+            case .Ok(let response) => {
+                let code = response.status.code
+                return code == 429 || code == 502 || code == 503 || code == 504 ? .RetryAfter(response.headers.retryDelay ?? delay) : .Stop
             }
             case .Err(let error) => {
                 if case .Io(_) = error {

@@ -5488,7 +5488,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   POST goes through the pipeline once, a 429 or a 503 with `Retry-After`
   its answer as any other, unless `repeats` says otherwise. `RetryHandler`
   (Sable.Net.Http) stays for the core library's own use, which cannot
-  import an extension.
+  import an extension: its policy is given the response, its standard one
+  waits as `Retry-After` says too (`HttpHeaders.retryDelay`), and `within`
+  is the time all its attempts have, a delay past which is not waited.
 - **What is not here**: strategies of the program's own, an action of its
   own for each hedged attempt, and registering pipelines by key in a
   container (a named HTTP client has its own: `addResilience`,

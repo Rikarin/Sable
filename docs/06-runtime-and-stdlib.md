@@ -4509,6 +4509,9 @@ $row
   a `Logger`'s field, an enricher, `RequestLogContext`. The masks are applied
   after the enrichers and before the filters, and a `WriteTo.Logger` below
   has them too. What a program puts in a message's own text is not masked.
+- **One of a name.** An event, as a record of `Sable.Diagnostics`' loggers,
+  has each name once: the value given last, a call's over its scopes', the
+  inner one's over the outer one's, and those over the logger's.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
   context; `FilterExpression` is the part of Serilog.Expressions' language a

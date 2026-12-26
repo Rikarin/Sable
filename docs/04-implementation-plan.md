@@ -3239,16 +3239,20 @@ member at a time.
   signature help.
 - Declaration (the definition), type definition (through optionals,
   references and arrays; of a name declared with its type written, the type
-  written), implementation (the workspace's types conforming to a
-  protocol or inheriting from a class, however indirectly, and their members
-  of a requirement's name), document highlights (the declaration as a write),
-  workspace symbols (syntax alone, by the query's letters in order), folding
+  written), implementation (the types conforming to a protocol or inheriting
+  from a class, however indirectly, and the members that meet a requirement or
+  override a member; like references, subtypes and callers, in every package
+  of the workspace that compiles the declaration), document highlights (the declaration as a write),
+  workspace symbols (syntax alone, by the query's letters in order: the whole
+  name first, then its start, the start of a word in it, anywhere in it, and
+  scattered letters; what is before a `.` is of what it is in), folding
   ranges (brackets over several lines, runs of imports and of comments),
   selection ranges (the token, then each node around it), semantic tokens
   (full and range: types by kind, parameters, locals, fields, cases,
   functions and methods; declaration, readonly, static and library
   modifiers), call hierarchy (callers by the references' enclosing members,
-  callees by the bound calls; an item the standard library declares has
+  callees by the bound calls, for functions, initializers, computed properties,
+  subscripts and operators; an item the standard library declares has
   `library: true` in its `data` and says so in its detail) and type hierarchy (supertypes from the
   declaration, conforming extensions and `@derive`; subtypes in the
   workspace). Quick fixes for the lints: what each message suggests (`_` before
@@ -3261,7 +3265,7 @@ member at a time.
   call's parameter has. `source.fixAll` and the `sable.fixAll` command
   (`workspace/executeCommand`, applied through `workspace/applyEdit`) take
   every first fix at once. Code lenses count each type's and function's
-  references (resolved when shown; `sable.showReferences` is the client's
+  references in the workspace (resolved when shown; `sable.showReferences` is the client's
   command that lists them), and document links take an import to its
   module's first file and a URL in a comment to its page.
   `completionItem/resolve` adds a symbol's doc comment to the item shown.

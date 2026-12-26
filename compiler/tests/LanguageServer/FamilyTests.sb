@@ -1,0 +1,40 @@
+module Main
+
+// How much a search for a member with those bound to it by its name goes
+// through (LanguageServer/Families.sb). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Serialize.Json
+import Sable.Testing
+
+/// A requirement that 'count' types meet, each in the same document.
+fn metBy(_ count: Int) -> String {
+    let types = (0..<count).map { "struct S\($0): Shape {\n    fn area() -> Int => \($0)\n}\n" }
+    return "module App\n\nprotocol Shape {\n    fn area() -> Int\n}\n\n" + types.joined(separator: "\n") + "\nfn use(_ s: any Shape) -> Int => s.area()\n"
+}
+
+/// References and rename of a requirement search each document once, and not
+/// once for each type that meets it (#3139).
+@test(arguments: [1, 60])
+fn aRequirementIsSearchedForOnce(_ count: Int) throws {
+    let server = LanguageServer()
+    // A rename compares where its URI and its tree say it is.
+    let path = LspWorkspace.fullPath("/w/a.sb")
+    let document = LspDocument(LspWorkspace.uriOf(path), SourceFile(path, .parse(metBy(count), LspWorkspace.options)), 1, true)
+    server.analyses.latest[""] = looseAnalysis(document, 1)
+    let snapshot = snapshotOf(1, document)
+    let place = "\"textDocument\":{\"uri\":\"\(document.uri)\"},\"position\":{\"line\":3,\"character\":7}"
+
+    let found = try server.findReferences(snapshot, .parse("{\(place),\"context\":{\"includeDeclaration\":true,\"implementations\":true}}"))
+    // The requirement, each type's and the use.
+    expect(found.items?.count == count + 2)
+    expect(server.documentsSearched == 1)
+
+    server.documentsSearched = 0
+    let edit = try server.rename(snapshot, .parse("{\(place),\"newName\":\"size\"}"))
+    expect("\(edit)".split("size").count - 1 == count + 2)
+    expect(server.documentsSearched == 1)
+}

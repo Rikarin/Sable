@@ -837,13 +837,18 @@ extension SemanticModel {
 
     /// Every place in this file that names the symbol: its declaration, if
     /// it is here, and each use.
+    public fn findReferences(_ symbol: Symbol) -> TextSpan[] => findReferences(SymbolFamily(symbol))
+
+    /// Every place in this file that names one of the symbols of a family,
+    /// which all have one name: each place is looked at once, however many
+    /// they are (#3139).
     ///
     /// A whole file's is searched where its text has the name, the nodes
     /// around no such place not walked (#703): a search of every file of a
     /// workspace for a name most of them have, as a method's often is, went
     /// through each of their tokens.
-    public fn findReferences(_ symbol: Symbol) -> TextSpan[] {
-        let name = symbol.name
+    public fn findReferences(_ family: SymbolFamily) -> TextSpan[] {
+        let name = family.name
         if name.isEmpty {
             return []
         }
@@ -875,8 +880,8 @@ extension SemanticModel {
 
             // '{ x }' in a pattern names the field and declares the local;
             // 'if let x' reads one 'x' and declares another.
-            if SemanticModel.sameSymbol(getSymbolOfToken(token), symbol) || SemanticModel.sameSymbol(symbolRead(byShorthand: token), symbol)
-                || symbol is FieldSymbol && SemanticModel.shorthandField(token) != none && SemanticModel.sameSymbol(fieldNamed(by: token), symbol) {
+            if family.contains(getSymbolOfToken(token)) || family.contains(symbolRead(byShorthand: token))
+                || SemanticModel.shorthandField(token) != none && family.contains(fieldNamed(by: token)) {
                 found.append(token.span)
             }
         }
@@ -929,6 +934,61 @@ extension SemanticModel {
 
         return low < places.count && places[low] < span.end
     }
+}
+
+/// What two symbols are the same declaration by ('SemanticModel.sameSymbol'),
+/// as a key of a table: the syntax that declares them, or, where none does,
+/// the symbol itself, a generic type's instance by its definition.
+public struct SymbolKey: Hashable {
+    /// The symbol given, or the definition of a generic type's instance.
+    public let symbol: Symbol
+    let declaration: SyntaxNode?
+
+    public init(_ given: Symbol) {
+        if let type = given as? NamedTypeSymbol {
+            symbol = type.originalDefinition
+        } else {
+            symbol = given
+        }
+
+        declaration = symbol.declarations.first
+    }
+
+    public operator == (a: SymbolKey, b: SymbolKey) -> Bool => SemanticModel.sameSymbol(a.symbol, b.symbol)
+
+    public fn hash(into hasher: inout Hasher) {
+        if let node = declaration {
+            hasher.combine(node)
+        } else {
+            hasher.combine(symbol)
+        }
+    }
+}
+
+/// Symbols of one name that a search is for all at once: one, or a member
+/// with those bound to it by its name.
+public struct SymbolFamily {
+    public let name: String
+    public private(set) var symbols: Symbol[] = []
+    var known: Set<SymbolKey> = Set()
+
+    public init(_ symbol: Symbol) {
+        name = symbol.name
+        insert(symbol)
+    }
+
+    /// Adds a symbol; false when it was there.
+    @discardable
+    public mutating fn insert(_ symbol: Symbol) -> Bool {
+        if !known.insert(SymbolKey(symbol)) {
+            return false
+        }
+
+        symbols.append(symbol)
+        return true
+    }
+
+    public fn contains(_ symbol: Symbol?) -> Bool => symbol.map { $0.name == name && known.contains(SymbolKey($0)) } ?? false
 }
 
 extension Compilation {

@@ -1295,7 +1295,8 @@ let manifest = Package {
   (`source = "git+<url>?tag=v2.1.0#<commit>"`); a moving branch stays at
   that commit until `sable update <name>`, or until the manifest names
   another reference. A pinned commit already checked out builds offline.
-  A
+  With `--offline` nothing is fetched, submodules neither: what the cache has
+  is used, and what it has not is an error that names the repository. A
   submodule's relative URL (`../data.git`) is taken from the dependency's.
   A package from git is, like a registry package, a workspace of its own,
   and a published package cannot depend on git alone.

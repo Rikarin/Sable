@@ -74,6 +74,11 @@ final class GitCheckouts {
     let cacheDirectory: String
     let previous: LockFile?
     let update: Set<String>?
+
+    /// '--offline': no git that reaches a server is run, and what the cache
+    /// has is used.
+    let offline: Bool
+
     var fetched = Set<String>()
 
     /// The packages that came from git, by name, each with the commit
@@ -84,6 +89,7 @@ final class GitCheckouts {
         self.cacheDirectory = cacheDirectory
         self.previous = previous
         self.update = update
+        offline = GlobalOptions.current.offline
     }
 
     /// Notes that a package came from 'checkout'.
@@ -154,9 +160,25 @@ final class GitCheckouts {
         return safe.isEmpty ? hash : "\(safe)-\(hash)"
     }
 
-    /// The bare clone of a repository, fetched once per resolution.
+    /// What is said where '--offline' keeps what dependency 'name' needs of
+    /// a repository from being fetched.
+    static fn kept(_ name: String, _ url: String, _ what: String) -> PackageError {
+        return PackageError("dependency '\(name)': the cache does not have \(what) of the git repository \(url), and --offline keeps it from being fetched")
+    }
+
+    /// Where the bare clone of a repository is, or is to be.
+    fn databasePath(_ url: String) -> String {
+        return Path.join(Path.join(Path.join(cacheDirectory, "git"), "db"), GitCheckouts.repositoryName(url))
+    }
+
+    /// The bare clone of a repository, fetched once per resolution; offline,
+    /// as it is in the cache, which has it.
     fn database(_ url: String) throws(PackageError) -> String {
-        let database = Path.join(Path.join(Path.join(cacheDirectory, "git"), "db"), GitCheckouts.repositoryName(url))
+        let database = databasePath(url)
+        if offline {
+            return database
+        }
+
         if !Directory.exists(database) {
             let temporary = database + ".tmp-\("\(UUID.random())".replacing("-", with: ""))"
             _ = try? Directory.create(temporary, recursive: true)
@@ -181,6 +203,11 @@ final class GitCheckouts {
 
     /// The commit a reference names in the repository now.
     fn resolve(_ name: String, _ url: String, _ reference: GitReference?) throws(PackageError) -> String {
+        let what = reference == none ? "a default branch" : "\(reference!.kind) '\(reference!.value)'"
+        if offline && !Directory.exists(databasePath(url)) {
+            throw GitCheckouts.kept(name, url, reference == none ? "the default branch" : what)
+        }
+
         let database = try database(url)
         var spec = "refs/sable/HEAD"
         if let given = reference {
@@ -196,15 +223,22 @@ final class GitCheckouts {
             return found
         }
 
-        let what = reference == none ? "a default branch" : "\(reference!.kind) '\(reference!.value)'"
+        if offline {
+            throw GitCheckouts.kept(name, url, reference == none ? "the default branch" : what)
+        }
+
         throw PackageError("dependency '\(name)': the git repository \(url) has no \(what)")
     }
 
     /// Checks a commit out into 'directory', whole or not at all.
     fn materialize(_ name: String, _ url: String, _ commit: String, _ directory: String) throws(PackageError) {
-        var database = Path.join(Path.join(Path.join(cacheDirectory, "git"), "db"), GitCheckouts.repositoryName(url))
+        var database = databasePath(url)
         let has = Directory.exists(database) ? try GitCheckouts.tryGit(database, ["cat-file", "-e", "\(commit)^{commit}"]) : none
         if has == none {
+            if offline {
+                throw GitCheckouts.kept(name, url, "commit \(GitCheckout.short(commit))")
+            }
+
             database = try self.database(url)
             if try GitCheckouts.tryGit(database, ["cat-file", "-e", "\(commit)^{commit}"]) == none, try fetchCommit(database, url, commit) == none {
                 throw PackageError("dependency '\(name)': \(Workspace.lockName) pins commit \(commit), which the git repository \(url) does not have; run 'sable update \(name)'")
@@ -226,6 +260,11 @@ final class GitCheckouts {
         // made the bare one in the cache (#2442).
         _ = try GitCheckouts.git(temporary, ["remote", "set-url", "origin", url])
         if File.exists(Path.join(temporary, ".gitmodules")) {
+            // They are kept in no clone of the cache's, but in a checkout.
+            if offline {
+                throw GitCheckouts.kept(name, url, "the submodules at commit \(GitCheckout.short(commit))")
+            }
+
             _ = try GitCheckouts.git(temporary, ["submodule", "update", "--init", "--recursive", "--quiet"])
         }
 
@@ -235,6 +274,10 @@ final class GitCheckouts {
     }
 
     fn fetchCommit(_ database: String, _ url: String, _ commit: String) throws(PackageError) -> String? {
+        if offline {
+            return none
+        }
+
         if try GitCheckouts.tryGit(database, ["fetch", "--quiet", "--", url, commit]) == none {
             return none
         }

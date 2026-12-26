@@ -6414,3 +6414,214 @@ fn main() {
     print(taken(.None))
     print(given(.None) == none)
 }
+//=== a-noncopyable-union-is-matched-where-an-inout-a-field-or-a-tuple-holds-it
+//@ agree: interpret
+module Test
+
+@noncopy struct File {
+    let n: Int
+    deinit { print("close \(n)") }
+}
+
+@noncopy union State {
+    Open(file: File, name: String)
+    Closed(at: Int)
+    Idle
+}
+
+fn show(_ file: File) { print("file \(file.n)") }
+
+fn byInout(_ s: inout State) {
+    match s {
+        case .Open(let f, let name) => {
+            show(f)
+            print(name)
+            s = .Closed(at: 1)
+        }
+        case .Closed(let at) => s = .Open(file: File { n: at + 10 }, name: "made")
+        case .Idle => print("idle")
+    }
+}
+
+fn number(_ s: inout State) -> Int {
+    if case .Open(let f, _) = s, f.n > 10 {
+        return f.n
+    } else if case .Closed(let at) = s {
+        s = .Idle
+        return -at
+    }
+    return 0
+}
+
+@noncopy struct Holder {
+    var state: State
+    var spare: File?
+
+    fn look() -> String => match state {
+        case .Open(let f, let name) => "\(name) \(f.n)"
+        case .Closed(let at)        => "closed \(at)"
+        case .Idle                  => "idle"
+    }
+
+    fn spareNumber() -> Int {
+        if let s = spare { return s.n }
+        return -1
+    }
+
+    mutating fn step() {
+        match state {
+            case .Open(let f, _) => show(f)
+            case .Closed(_) => state = .Idle
+            case .Idle => state = .Open(file: File { n: 30 }, name: "again")
+        }
+    }
+}
+
+final class Door {
+    var state: State = .Idle
+    var spare: File? = none
+    init() { }
+
+    fn step() -> Int {
+        match state {
+            case .Open(let f, _) => return f.n
+            case .Closed(let at) => {
+                state = .Idle
+                return at
+            }
+            case .Idle => state = .Open(file: File { n: 40 }, name: "door")
+        }
+        return 0
+    }
+
+    fn count() -> Int {
+        var turns = 0
+        while case .Open(let f, _) = state {
+            turns += 1
+            if turns == 3 { break }
+            if f.n == 40 { continue }
+        }
+        let extra = if let s = spare { s.n } else { 5 }
+        return turns + extra
+    }
+}
+
+// The place may be changed once the name has done, on one path alone too.
+fn partly(_ s: inout State, _ door: Door, _ yes: Bool) -> Int {
+    var read = 0
+    if case .Open(let f, _) = s {
+        read = f.n
+        if yes { s = .Idle }
+    }
+    if case .Open(let f, _) = door.state {
+        if yes {
+            read += f.n
+            door.state = .Closed(at: 3)
+        }
+    }
+    return read
+}
+
+fn first(_ pair: (State, Int)) -> Int => match pair.0 {
+    case .Open(let f, _) => f.n + pair.1
+    case .Closed(let at) => at
+    case .Idle           => pair.1
+}
+
+fn take(_ s: consuming State) { if case .Open(_, _) = s { print("taken open") } }
+
+fn main() {
+    var s = State.Open(file: File { n: 1 }, name: "one")
+    byInout(&s)
+    print(number(&s))
+    print(number(&s))
+    byInout(&s)
+    s = .Closed(at: 2)
+    byInout(&s)
+    print(number(&s))
+    var h = Holder(state: .Idle, spare: File { n: 7 })
+    print(h.look())
+    h.step()
+    h.step()
+    print("\(h.look()) \(h.spareNumber())")
+    match h.state {
+        case .Open(let f, _) => print("held \(f.n)")
+        default => print("not")
+    }
+    h.state = .Closed(at: 9)
+    h.step()
+    print(h.look())
+    let door = Door()
+    print("\(door.step()) \(door.step()) \(door.count())")
+    door.spare = File { n: 50 }
+    print(door.count())
+    print(partly(&s, door, false))
+    s = .Open(file: File { n: 80 }, name: "s")
+    print(partly(&s, door, true))
+    print(partly(&s, door, true))
+    s = .Open(file: File { n: 81 }, name: "s")
+    let pair = (State.Open(file: File { n: 60 }, name: "p"), 3)
+    print(first(pair))
+    if case .Open(let f, let name) = pair.0 { print("\(f.n) \(name)") }
+    var files: File[] = [File { n: 71 }, File { n: 72 }]
+    match files {
+        case [let a, _] => {
+            show(a)
+            files = []
+        }
+        default => print("other")
+    }
+    take(move s)
+    print("end")
+}
+//=== what-a-pattern-is-lent-part-of-is-not-changed-while-its-name-is-used
+//@ run: check
+//@ view: claims
+module Test
+@noncopy struct File { let n: Int }
+@noncopy union State { Open(file: File), Closed }
+@noncopy struct Holder { var state: State }
+fn change(_ s: inout State) { s = .Closed }
+fn one(_ s: inout State) {
+    match s {
+        case .Open(let f) => {
+            s = .Closed   //! S3062
+            print(f.n)
+        }
+        case .Closed => { }
+    }
+}
+fn two(_ h: inout Holder) {
+    if case .Open(let f) = h.state {
+        change(&h.state)   //! S3062
+        print(f.n)
+    }
+}
+fn three() {
+    var h = Holder(state: .Open(file: File(n: 1)))
+    if case .Open(let f) = h.state {
+        h = Holder(state: .Closed)   //! S3062
+        print(f.n)
+    }
+}
+fn four(_ files: inout File[]) {
+    match files {
+        case [let a, _] => {
+            files = []   //! S3062
+            print(a.n)
+        }
+        default => { }
+    }
+}
+fn five(_ s: inout State) {
+    while true {
+        match s {
+            case .Open(let f) => {
+                print(f.n)
+                s = .Closed
+            }
+            case .Closed => break
+        }
+    }
+}
+fn main() { }

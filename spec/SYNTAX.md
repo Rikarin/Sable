@@ -1265,7 +1265,7 @@ public union Tree<T> {
 Unions may have methods, computed properties, static members, and protocol
 conformances, exactly like structs, but no stored properties (S3144): a
 union's value is a case and its payload, and there is nowhere beside them to
-keep a field.
+keep a field. So it is with an enum, whose value is a case.
 
 A case that holds its union by value is recursive, and boxed, however it gets
 there: through structs, tuples, optionals, inline arrays and other unions.
@@ -1794,8 +1794,9 @@ written through its accessors. `get` or `set` written alone is the plain one,
 it does not have, as for any computed property; but one with a `set` has a
 `get` too (S3677), as every computed property and subscript does, and none has
 two of a kind (S2000). Descriptions and reflection show the storage under the
-property's name. An extension cannot add one,
-since `field` is storage.
+property's name. An extension cannot add one, since `field` is storage, and a
+protocol, an enum and a union have none (S3144): neither a protocol's property
+nor one of an enum's or a union's value says `field`.
 
 ```sable
 struct Account {

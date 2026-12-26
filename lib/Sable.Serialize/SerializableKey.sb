@@ -4,13 +4,14 @@ import Sable.Net
 import Sable.Serialize.Json
 import Sable.Time
 
-/// A type whose values may be the keys of a dictionary that is written: a key
-/// is text in every format, so this says how a value is its text and back. A
-/// `[Int: V]` is `{"1": …}` in JSON as in CBOR, and a map of integer keys that
-/// another program wrote in CBOR or MessagePack is read as one too.
+/// A type whose values may be the keys of a dictionary that is written: this
+/// says how a value is a key and back. A key is text or an integer; a
+/// `[Int: V]` is `{"1": …}` in JSON, whose keys are text, and has the integer
+/// itself for its key in CBOR and MessagePack, as other programs write it.
+/// Those two read a text of digits as well.
 ///
 /// A type that is Serializable and writes one scalar, as an enum does, has it
-/// for the asking: the key is the text of that scalar.
+/// for the asking: the key is that integer, or the text of another scalar.
 ///
 /// ```sable
 /// import Sable.Serialize.Json
@@ -26,18 +27,17 @@ import Sable.Time
 /// assert(try! Json.encode([7: "seven"]) == "{\"7\":\"seven\"}")
 /// ```
 public protocol SerializableKey {
-    /// The key's text; none for a value that has none, which cannot be
-    /// written.
-    var serializedKey: String? { get }
+    /// The key as it is written; none for a value that has none, which
+    /// cannot be written.
+    var serializedKey: SerializedKey? { get }
 
-    /// The key the text is, or none.
+    /// The key the text is, an integer's digits where it was one, or none.
     static fn fromSerializedKey(_ text: String) -> Self?
 }
 
 extension SerializableKey where Self: Serializable {
-    /// The text of the one scalar the value writes; none if it writes
-    /// anything else.
-    public var serializedKey: String? {
+    /// The one scalar the value writes; none if it writes anything else.
+    public var serializedKey: SerializedKey? {
         get {
             let encoder = KeyEncoder()
             do {
@@ -46,7 +46,7 @@ extension SerializableKey where Self: Serializable {
                 return none
             }
 
-            return encoder.text
+            return encoder.key
         }
     }
 
@@ -57,7 +57,7 @@ extension SerializableKey where Self: Serializable {
 }
 
 extension String: SerializableKey {
-    public var serializedKey: String? => self
+    public var serializedKey: SerializedKey? => .Text(value: self)
 
     @inline(always)
     public static fn fromSerializedKey(_ text: String) -> String? {
@@ -66,7 +66,7 @@ extension String: SerializableKey {
 }
 
 extension Int: SerializableKey {
-    public var serializedKey: String? => "\(self)"
+    public var serializedKey: SerializedKey? => .Integer(value: self)
 
     public static fn fromSerializedKey(_ text: String) -> Int? {
         return try? Int.parse(text)
@@ -124,11 +124,15 @@ extension IpAddress: SerializableKey { }
 /// The entry's key, written where it is; an error if it has no text.
 @inline(always)
 fn encodeKey<K: SerializableKey, E: Encoder>(_ key: K, to encoder: E) throws(SerializeError) {
-    guard let text = key.serializedKey else {
+    guard let written = key.serializedKey else {
         throw encoder.invalid("a key that is not written as one text")
     }
 
-    try encoder.encodeKey(text)
+    if case .Text(let text) = written {
+        try encoder.encodeKey(text)
+    } else {
+        try encoder.encodeKey(written)
+    }
 }
 
 /// The entry's key, read; an error at the entry if the text is none of the
@@ -142,9 +146,9 @@ fn decodeKey<K: SerializableKey, D: Decoder>(_ type: K.Type, _ member: DecodedMe
     return key
 }
 
-// The encoder of a key: it holds the text of one scalar, and refuses the rest.
+// The encoder of a key: it holds one scalar, as a key, and refuses the rest.
 final class KeyEncoder: Encoder {
-    var text: String? = none
+    var key: SerializedKey? = none
 
     init() { }
 
@@ -154,19 +158,27 @@ final class KeyEncoder: Encoder {
 
     fn encodeNull() throws(SerializeError) { throw refused() }
 
-    fn encodeBool(_ value: Bool) throws(SerializeError) { text = "\(value)" }
+    fn encodeBool(_ value: Bool) throws(SerializeError) { key = .Text(value: "\(value)") }
 
-    fn encodeInt(_ value: Int) throws(SerializeError) { text = "\(value)" }
+    fn encodeInt(_ value: Int) throws(SerializeError) { key = .Integer(value: value) }
 
-    fn encodeUInt(_ value: U64) throws(SerializeError) { text = "\(value)" }
+    fn encodeUInt(_ value: U64) throws(SerializeError) { key = .of(value) }
 
-    fn encodeFloat(_ value: F64) throws(SerializeError) { text = "\(value)" }
+    fn encodeFloat(_ value: F64) throws(SerializeError) { key = .Text(value: "\(value)") }
 
-    fn encodeF32(_ value: F32) throws(SerializeError) { text = "\(value)" }
+    fn encodeF32(_ value: F32) throws(SerializeError) { key = .Text(value: "\(value)") }
 
-    fn encodeNumber(text: String) throws(SerializeError) { self.text = text }
+    fn encodeNumber(text: String) throws(SerializeError) {
+        if let small = try? Int.parse(text) {
+            key = .Integer(value: small)
+        } else if let large = try? U64.parse(text) {
+            key = .Unsigned(value: large)
+        } else {
+            key = .Text(value: text)
+        }
+    }
 
-    fn encodeString(_ value: String) throws(SerializeError) { text = value }
+    fn encodeString(_ value: String) throws(SerializeError) { key = .Text(value: value) }
 
     fn encodeBytes(_ value: U8[]) throws(SerializeError) { throw refused() }
 
@@ -188,7 +200,7 @@ final class KeyEncoder: Encoder {
 
     fn flattenNext() throws(SerializeError) { throw refused() }
 
-    fn encodeUnitCase(_ name: String, of type: String) throws(SerializeError) { text = name }
+    fn encodeUnitCase(_ name: String, of type: String) throws(SerializeError) { key = .Text(value: name) }
 
     fn beginCase(_ name: String, of type: String) throws(SerializeError) { throw refused() }
 

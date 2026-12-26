@@ -7262,11 +7262,10 @@ with a number. It is `key:`, not `number:` or `tag:`, because the number stands
 exactly where the name does, in place of it (so not beside a `rename:`), and
 `tag:` is taken by unions; a derived Protocol Buffers message, whose field
 numbers are its keys too, would read the same option rather than one of its
-own. The two kinds of key do not meet: a `SerializableKey` is a value of a
-map, whose text is worked out as the map is written, and is text in CBOR too,
-while a field's key is part of the type, known as it is compiled. So a
-`[Int: V]` reads a struct of numbered fields, by the rule below, but a struct
-does not read the text keys a `[Int: V]` writes.
+own. The two kinds of key are not one: a `SerializableKey` is a value of a
+map, worked out as the map is written, while a field's key is part of the type,
+known as it is compiled. What they write is the same, though, so a `[Int: V]`
+reads a struct of numbered fields, and the struct what a `[Int: V]` wrote.
 
 MessagePack has a second form of a struct, an array of its fields' values with no
 keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:
@@ -7316,14 +7315,19 @@ of numbers is read as one too. An array of any other type is a sequence, and a
 `Set<U8>` is one: `encodeArray` and `decodeArray` of `Serializable`, which `U8`
 has of its own, are what an array asks its elements' type.
 
-A map's keys are text in every format, those of a `[Int: V]` too: a
-`SerializableKey` says what a value's text is (`serializedKey`) and what a text
-is (`fromSerializedKey`). The integers, `Bool`, `Char`, `String`, `UUID`,
+A map's key is a text or an integer: a `SerializableKey` says which
+(`serializedKey`, a `SerializedKey`) and what key a text is
+(`fromSerializedKey`). The integers, `Bool`, `Char`, `String`, `UUID`,
 `Version`, `Url`, `IpAddress` and Sable.Time's dates and times are, and an enum
 that is `Serializable` is one for saying so, `enum Color: SerializableKey`: its
-key is the text of the one scalar it writes, so its case's name as renamed. A
-map of integer keys in CBOR or MessagePack, which other programs write, is read
-by the same rule. A key that is none of the type's is `InvalidValue` at the
+key is the one scalar it writes, so its case's name as renamed. A format whose
+keys are text has an integer's digits, `{"1": …}`. CBOR and MessagePack, whose
+keys may be any value, have the integer: RFC 8949 §5.6 and the MessagePack
+specification ask for nothing else, and serde's ciborium and rmp-serde write a
+map of integers so, as .NET's and Go's libraries do; a key written as text there
+is another key to them. Both are read, the integer and a text of its digits. An
+integer past 64 bits is a text everywhere, and so is any scalar that is not an
+integer. A key that is none of the type's is `InvalidValue` at the
 entry.
 
 `Validatable` (Sable.Validation) is made from a struct's attributes: each

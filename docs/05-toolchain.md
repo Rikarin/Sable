@@ -69,7 +69,11 @@ each file and each body too),
 human|json` (json: every line on standard output one JSON object — each
 diagnostic, status line and line of the command's own output — for editors
 and CI; "JSON messages" below), `-j <n>` and `--offline`; and `sable -V` prints the version.
-None of them changes what a build produces.
+None of them changes what a build produces. What the command line does not
+say is taken from `SABLE_VERBOSITY`, `SABLE_COLOR`, `SABLE_MESSAGE_FORMAT`,
+`SABLE_JOBS` and `SABLE_OFFLINE` ("Commands of packages" below has their
+values), where they are set and not empty; a value that is none of theirs is
+an error that names the variable (#2928).
 
 A command line that a command cannot take is answered with what is wrong with
 it and where its options are, "see 'sable build --help'", on standard error,
@@ -362,7 +366,9 @@ are, options among them; sable's own options, written before the name,
 through the environment: `SABLE_COLOR` (`auto`, `always`, `never`; `never`
 sets `NO_COLOR` too), `SABLE_VERBOSITY` (`quiet`, `normal`, `verbose`),
 `SABLE_MESSAGE_FORMAT`, `SABLE_JOBS` and `SABLE_OFFLINE=1` when given; `SABLE`,
-the path of the compiler running, to call back into the same toolchain; and
+the path of the compiler running, to call back into the same toolchain, which
+takes the options from there: `sable --offline db migrate` is offline
+throughout; and
 `SABLE_WORKSPACE_ROOT`, in a workspace. Its exit status is sable's. `sable
 --help` lists the commands found from where it is run, `sable help <name>`
 runs `sable-<name> --help`, and `sable completions` writes their names into

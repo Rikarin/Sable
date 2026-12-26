@@ -71,65 +71,85 @@ struct GlobalOptions {
             .flag("offline")
     }
 
-    /// The global options of a command line parsed; none, with the reason,
-    /// for one that is malformed ('-j' without a number, an unknown
-    /// color). '-v' given with '-q' is '-v'.
-    static fn read(_ parsed: ParsedArguments) -> (options: GlobalOptions?, error: String?) {
+    /// The global options of a command line parsed, and, for what it does
+    /// not say, those of the environment, which 'sable' gives them to a
+    /// package's command by (ExternalCommands.start, #2928): 'SABLE_VERBOSITY',
+    /// 'SABLE_OFFLINE', 'SABLE_COLOR', 'SABLE_MESSAGE_FORMAT' and
+    /// 'SABLE_JOBS'. None, with the reason, for one that is malformed ('-j'
+    /// without a number, an unknown color). '-v' given with '-q' is '-v'.
+    static fn read(_ parsed: ParsedArguments, variable: @escaping (String) -> String? = { Environment.variable($0) }) -> (options: GlobalOptions?, error: String?) {
         var options = GlobalOptions()
+        var problem: String? = none
+
+        // The option's value, or the variable's where it is not given; one
+        // that is empty is not set.
+        let value = { (option: String, name: String) -> String? in
+            if let given = parsed.value(option) {
+                problem = problem ?? GlobalOptions.problem("--\(option)", given)
+                return given
+            }
+
+            guard let set = variable(name), !set.isEmpty else {
+                return none
+            }
+
+            problem = problem ?? GlobalOptions.problem("--\(option)", set, named: name)
+            return set
+        }
+
         if parsed.flag("verbose") {
             options.verbosity = .Verbose
             options.isDetailed = parsed.count("verbose") > 1
         } else if parsed.flag("quiet") {
             options.verbosity = .Quiet
+        } else if let set = variable("SABLE_VERBOSITY"), !set.isEmpty {
+            if set == "quiet" {
+                options.verbosity = .Quiet
+            } else if set == "verbose" {
+                options.verbosity = .Verbose
+            } else if set != "normal" {
+                problem = "sable: SABLE_VERBOSITY takes quiet, normal or verbose, not '\(set)'"
+            }
         }
 
         options.offline = parsed.flag("offline")
-        if let color = parsed.value("color") {
-            if let problem = GlobalOptions.problem("--color", color) {
-                return (options: none, error: problem)
+        if !options.offline, let set = variable("SABLE_OFFLINE"), !set.isEmpty, set != "0" {
+            options.offline = true
+            if set != "1" {
+                problem = problem ?? "sable: SABLE_OFFLINE takes 1 or 0, not '\(set)'"
             }
-
-            options.color = color
         }
 
-        if let format = parsed.value("message-format") {
-            if let problem = GlobalOptions.problem("--message-format", format) {
-                return (options: none, error: problem)
-            }
-
-            options.messageFormat = format
-        }
-
+        options.color = value("color", "SABLE_COLOR") ?? options.color
+        options.messageFormat = value("message-format", "SABLE_MESSAGE_FORMAT") ?? options.messageFormat
         if parsed.flag("json") && parsed.command.count > 1 && parsed.command[1] == "check" {
             options.messageFormat = "json"
             options.answersOnly = true
         }
 
-        if let text = parsed.value("jobs") {
-            if let problem = GlobalOptions.problem("--jobs", text) {
-                return (options: none, error: problem)
-            }
-
-            options.jobs = text.toInt()
+        options.jobs = value("jobs", "SABLE_JOBS")?.toInt()
+        if let said = problem {
+            return (options: none, error: said)
         }
 
         return (options: options, error: none)
     }
 
-    /// What is wrong with a global option's value, as 'sable' says it;
-    /// none for a value it takes, or an option that is not global.
-    static fn problem(_ option: String, _ value: String) -> String? {
+    /// What is wrong with a global option's value, as 'sable' says it,
+    /// 'named' as it was given: by itself, or by a variable; none for a value
+    /// it takes, or an option that is not global.
+    static fn problem(_ option: String, _ value: String, named: String? = none) -> String? {
         if option == "--color" && value != "auto" && value != "always" && value != "never" {
-            return "sable: --color takes auto, always or never, not '\(value)'"
+            return "sable: \(named ?? option) takes auto, always or never, not '\(value)'"
         }
 
         if option == "--message-format" && value != "human" && value != "json" {
-            return "sable: --message-format takes human or json, not '\(value)'"
+            return "sable: \(named ?? option) takes human or json, not '\(value)'"
         }
 
         if option == "--jobs" || option == "-j" {
             guard let jobs = value.toInt(), jobs >= 1 else {
-                return "sable: -j takes a number of jobs, at least 1, not '\(value)'"
+                return "sable: \(named ?? "-j") takes a number of jobs, at least 1, not '\(value)'"
             }
         }
 

@@ -86,7 +86,58 @@ final class CompiledField<T, V>: CompiledRule<T> {
     }
 
     override fn isSelected(at base: ValuePlace, in run: ValidationRun) -> Bool {
-        return run.selects(sets) && (run.options.only.isEmpty || run.selects(path: place(at: base).path))
+        if !run.selects(sets) {
+            return false
+        }
+
+        if run.only.isEmpty {
+            return true
+        }
+
+        match run.asks(for: place(at: base).path) {
+            case .All => return true
+            case .Within => {
+                if hasInner {
+                    return true
+                }
+            }
+            case .Nothing => { }
+        }
+
+        return isDependedOn(at: base, in: run)
+    }
+
+    /// Whether something of it may be at a path under its own.
+    var hasInner: Bool {
+        get {
+            if case .One(_) = reader {
+                return checks.contains { $0.isNested }
+            }
+
+            return true
+        }
+    }
+
+    /// Whether some paths alone are asked for, and one of them is of rules
+    /// that depend on these.
+    fn isDependedOn(at base: ValuePlace, in run: ValidationRun) -> Bool {
+        return !run.only.isEmpty && dependents.contains { $0.rules.isSelected(at: base, in: run) }
+    }
+
+    /// Whether it is run for the rules that depend on it, and not for itself:
+    /// all of it is then, whatever paths are asked for, and `keepAsked` leaves
+    /// out what they did not. None where nothing of it is to be run.
+    fn decides(at base: ValuePlace, _ at: ValuePlace, _ run: ValidationRun) -> Bool? {
+        let asked = run.asks(for: at.path)
+        if asked == .All {
+            return false
+        }
+
+        if isDependedOn(at: base, in: run) {
+            return true
+        }
+
+        return asked == .Nothing ? none : false
     }
 
     override fn run(_ value: T, at base: ValuePlace, in run: ValidationRun) {
@@ -95,11 +146,16 @@ final class CompiledField<T, V>: CompiledRule<T> {
         }
 
         let at = place(at: base)
-        if !run.selects(path: at.path) {
+        guard let decides = decides(at: base, at, run) else {
             return
         }
 
         let before = run.failures.count
+        let only = run.only
+        if decides {
+            run.only = []
+        }
+
         match reader {
             case .One(let read) => runOne(value, read(value), at, none, run)
             case .Each(let read) => {
@@ -118,7 +174,13 @@ final class CompiledField<T, V>: CompiledRule<T> {
             }
         }
 
-        if run.failures.count > before || run.waits != none {
+        let isRight = run.failures.count == before
+        if decides {
+            run.only = only
+            run.keepAsked(from: before)
+        }
+
+        if !isRight || run.waits != none {
             return
         }
 
@@ -141,7 +203,7 @@ final class CompiledField<T, V>: CompiledRule<T> {
     /// An element is checked where it is asked for itself, not only the
     /// field it is of.
     fn runElement(_ value: T, _ element: V, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) {
-        if run.waits == none && run.selects(path: at.path) {
+        if run.waits == none && run.asks(for: at.path) != .Nothing {
             runOne(value, element, at, index, run)
         }
     }
@@ -163,8 +225,9 @@ final class CompiledField<T, V>: CompiledRule<T> {
 
     fn runOne(_ value: T, _ field: V?, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) {
         let before = run.failures.count
+        let isWithin = !run.only.isEmpty && run.asks(for: at.path) == .Within
         for check in checks {
-            if field == none && !check.said.takesNone {
+            if isWithin && !check.isNested || field == none && !check.said.takesNone {
                 continue
             }
 
@@ -208,11 +271,16 @@ final class CompiledField<T, V>: CompiledRule<T> {
         }
 
         let at = place(at: base)
-        if !run.selects(path: at.path) {
+        guard let decides = decides(at: base, at, run) else {
             return
         }
 
         let before = run.failures.count
+        let only = run.only
+        if decides {
+            run.only = []
+        }
+
         match reader {
             case .One(let read) => try await runOneWaiting(value, read(value), at, none, run)
             case .Each(let read) => {
@@ -231,7 +299,13 @@ final class CompiledField<T, V>: CompiledRule<T> {
             }
         }
 
-        if run.failures.count > before {
+        let isRight = run.failures.count == before
+        if decides {
+            run.only = only
+            run.keepAsked(from: before)
+        }
+
+        if !isRight {
             return
         }
 
@@ -243,7 +317,7 @@ final class CompiledField<T, V>: CompiledRule<T> {
     }
 
     async fn runElementWaiting(_ value: T, _ element: V, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) throws {
-        if run.selects(path: at.path) {
+        if run.asks(for: at.path) != .Nothing {
             try await runOneWaiting(value, element, at, index, run)
         }
     }
@@ -260,8 +334,9 @@ final class CompiledField<T, V>: CompiledRule<T> {
 
     async fn runOneWaiting(_ value: T, _ field: V?, _ at: ValuePlace, _ index: Int?, _ run: ValidationRun) throws {
         let before = run.failures.count
+        let isWithin = !run.only.isEmpty && run.asks(for: at.path) == .Within
         for check in checks {
-            if field == none && !check.said.takesNone {
+            if isWithin && !check.isNested || field == none && !check.said.takesNone {
                 continue
             }
 

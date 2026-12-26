@@ -5465,13 +5465,17 @@ same rules.
   `validatedOptions` throw that or a `ValidationError`, so neither says a type.
   A web request that was being bound is then answered 500, and not 400.
 - **What is asked for.** `ValidationOptions.only` names paths, an element's
-  (`lines[1]`) among them, and `ruleSets` sets of rules. The condition of a
+  (`lines[1]`) among them, and `ruleSets` sets of rules. A path is asked for
+  with what is under it, and not with what is around it: of the value and the
+  fields it is in, only the rules nested there are run, and none of their own
+  (`Rules.must`). A rule another field's `dependentRules` has is run where that
+  field is right, which is checked and not reported. The condition of a
   group none of whose rules is asked for is not asked either, so that `check`
   does not refuse to run for one that waits.
 - **Cascades are of the rules they are said among.** What an included validator
   or the body of `ruleSet`, `when` or `dependentRules` sets holds for its own
   rules, and `cascade` and `ruleCascade` are then what they were; one that sets
-  none has that of the rules around it.
+  none has the `cascade` of the rules around it, wherever that is set.
 - **A mistake in the rules ends the program** where it is written, with a
   message that names the field, as a pattern that is none does: a condition
   with no rule before it, `filter` on a rule that is not of each element,

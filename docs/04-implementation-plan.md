@@ -1690,7 +1690,9 @@ members (`==`, `<`, `hash(into:)`, `debugDescription()`) as symbols on the type 
 the protocols to its base list, and builds their bodies as bound trees from
 the fields (`Compilation.Derive.cs`, `DerivedBodies.cs`), which SIL lowering
 takes like any other body. `==` is field-wise, `<` lexicographic in declaration
-order, `hash(into:)` feeds the fields to the hasher in turn (a union's case
+order (a field decides only where those before it are equal, `a.x < b.x ||
+a.x == b.x && …`, so of two values that differ in a NaN neither is less, as
+of Swift's tuples and Rust's derived `PartialOrd`; SYNTAX.md §12), `hash(into:)` feeds the fields to the hasher in turn (a union's case
 position first), and a union compares case by case — by case first, in declaration
 order, then by payload. `Debug` is a new `Sable.Core` protocol,
 `fn debugDescription() -> String`, giving `Point(x: 1, y: 2)`,

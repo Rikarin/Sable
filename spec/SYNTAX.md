@@ -1381,6 +1381,13 @@ Outside `@flags` no two cases share a value (S3142).
   (`Read | 8`), or its integer when it has no case's bits; so is one in an
   array, an optional, a tuple or a struct that is written out: `[Read]`. A
   `match` on one needs a `default`.
+- `@derive(Comparable)` on a struct orders values by their fields, in the order
+  declared: a field decides only where those before it are equal, `a.x < b.x ||
+  a.x == b.x && a.y < b.y`. A NaN is neither less than a number nor equal to
+  one, so of two values that differ in one, neither is less, whatever the later
+  fields hold, as of Swift's tuples and Rust's derived `PartialOrd`. A union is
+  ordered by its cases, as they are declared, and two values of one case by
+  what they hold, as a struct's fields.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the

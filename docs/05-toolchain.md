@@ -144,7 +144,7 @@ the same answer.
 ```
 sable query definition src/main.sb:7:17     where what is named there is declared
 sable query usages Shapes.Shape.area        every use, in dependent members too
-sable query symbols [pattern] [--file f]    declarations, by the letters of their names
+sable query symbols [pattern] [--file f]    declarations, by the letters of their names, the best first
 sable query type src/main.sb:7:17           its type or signature, and its documentation
 sable query callers total                   each call, and the function it is in
 sable query implementations Shape           what conforms to it, or derives from it

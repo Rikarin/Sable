@@ -189,7 +189,8 @@ struct QueryCommand {
     }
 
     /// 'symbols': the declarations of the workspace whose names have the
-    /// pattern's letters in order, or, with a file, that file's.
+    /// pattern's letters in order, or, with a file, that file's: the best
+    /// first, as the editor's search has them (SymbolQuery).
     static fn symbols(_ session: ServerSession, _ pattern: String, _ file: String?, _ json: Bool) throws(AskError) -> Int {
         var documents = session.documents()
         if let given = file {
@@ -201,17 +202,25 @@ struct QueryCommand {
             documents = [one]
         }
 
-        // A dotted pattern is of the qualified name.
+        let query = SymbolQuery(pattern)
+        var ranked: (document: LspDocument, path: String, node: SyntaxNode, selection: TextSpan)[][] = (0..<SymbolQuery.ranks).map { _ in [] }
         for document in documents {
+            let moduleName = LanguageServer.moduleOf(document) ?? ""
             for (path, node, selection) in ServerSession.declarations(document) {
-                let name = pattern.contains(".") ? path : String(path.split(".").last ?? "")
-                if !(pattern.contains(".") ? path.lowercased().contains(pattern.lowercased()) : LanguageServer.matches(pattern, name)) {
-                    continue
+                // An operator's sign may have dots of its own, and so may a
+                // module's name.
+                let name = OperatorDeclarationSyntax.cast(node) == none ? String(path.split(".").last ?? "") : LanguageServer.outlineOf(node).name
+                var names = [moduleName]
+                names.append(contentsOf: path.dropFirst(moduleName.count).dropLast(name.count).split(".", omittingEmpty: true).map({ String($0) }))
+                if let rank = query.rank(name, in: names) {
+                    ranked[rank].append((document: document, path: path, node: node, selection: selection))
                 }
-
-                let place = AnswerPlace(path: session.shown(document.file.path), range: document.lines.rangeOf(selection), line: QueryCommand.signature(document, node))
-                QueryCommand.show(place, json, json ? [("kind", QueryCommand.kindOf(node)), ("name", path)] : [], type: "symbol")
             }
+        }
+
+        for (document, path, node, selection) in ranked.flatMap({ $0 }) {
+            let place = AnswerPlace(path: session.shown(document.file.path), range: document.lines.rangeOf(selection), line: QueryCommand.signature(document, node))
+            QueryCommand.show(place, json, json ? [("kind", QueryCommand.kindOf(node)), ("name", path)] : [], type: "symbol")
         }
 
         return 0

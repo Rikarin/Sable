@@ -4394,7 +4394,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   Cloud Run (services and jobs), Cloud Functions and App Engine, and Heroku
   (`Resource.cloud`). What only a metadata service knows — EC2 (IMDSv2),
   Azure VMs, Compute Engine and GKE's cluster — is asked for only where the
-  program merges in `await Resource.cloudMetadata()`.
+  program completes its resource with it, `o.resource.completed(with: await
+  Resource.cloudMetadata())`: what the resource has already stays.
 - **Tested against a collector**: the tests' own, on loopback, is sent
   spans, metrics and records of fixed ids and times, as protobuf, as JSON,
   and over gRPC to a Sable.Web.Grpc server that reads them into the

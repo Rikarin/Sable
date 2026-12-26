@@ -35,7 +35,10 @@ public alias AsyncStream<Element: Sendable> = AsyncThrowingStream<Element, Never
 /// yielded faster than they are taken are held as the buffering policy
 /// says. The stream has one consumer at a time; its task's cancellation,
 /// while it waits for a value, ends the stream, and the continuation
-/// hears of it. A continuation let go without finishing finishes it.
+/// hears of it. So does letting go of the stream and its iterators, as a loop
+/// left early does with a stream nobody keeps: what it held is let go of. One
+/// that is kept may be gone through again, from where the loop left it. A
+/// continuation let go without finishing finishes it.
 ///
 /// ```sable
 /// enum Lost: Error {
@@ -86,9 +89,14 @@ public final class AsyncThrowingStream<Element: Sendable, Failure: Error>: Async
         build(StreamContinuation(core))
     }
 
+    // Its iterators hold it, so nobody is left to take a value.
+    deinit {
+        core.abandon()
+    }
+
     /// Its values as they are yielded, for 'for await'.
     public fn makeAsyncIterator() -> StreamIterator<Element, Failure> {
-        return StreamIterator<Element, Failure> { core: core, done: false }
+        return StreamIterator<Element, Failure> { stream: self, done: false }
     }
 }
 
@@ -125,7 +133,7 @@ public final class StreamContinuation<Element: Sendable, Failure: Error> {
     }
 
     /// The handler run once as the stream ends: finished, or canceled by
-    /// its consumer's task. One set after the end runs at once.
+    /// its consumer, whose task was, or who let go of the stream. One set after the end runs at once.
     public fn onTermination(_ onEnd: @escaping @Sendable (StreamTermination) -> Void) {
         core.setOnTermination(onEnd)
     }
@@ -139,7 +147,8 @@ public final class StreamContinuation<Element: Sendable, Failure: Error> {
 public struct StreamIterator<Value: Sendable, Failure: Error>: AsyncIterator {
     public alias Element = Value
 
-    let core: StreamCore<Value, Failure>
+    // Not its core alone: the stream ends once nobody has it.
+    let stream: AsyncThrowingStream<Value, Failure>
     var done: Bool
 
     /// The next value yielded; none once the stream is finished and its
@@ -150,6 +159,7 @@ public struct StreamIterator<Value: Sendable, Failure: Error>: AsyncIterator {
             return none
         }
 
+        let core = stream.core
         while true {
             let ticket = core.arrived.ticket
             match core.poll() {
@@ -210,7 +220,8 @@ public enum StreamTermination {
     /// Its continuation finished it, with or without an error.
     Finished
 
-    /// Its consumer's task was canceled while it waited.
+    /// Its consumer's task was canceled while it waited, or its consumer let
+    /// go of it.
     Canceled
 }
 
@@ -347,6 +358,17 @@ final class StreamCore<Element: Sendable, Failure: Error> {
         arrived.wakeAll()
         if let onEnd = toRun {
             onEnd.run(reason)
+        }
+    }
+
+    // Its consumer is gone: ended as canceled, unless it had ended, and what
+    // it holds is dropped in either case, outside the lock.
+    fn abandon() {
+        end(.Canceled, none)
+        let _dropped = state.withLock { (state: inout StreamState<Element, Failure>) in
+            let dropped = state.queue
+            state.queue = ValueQueue()
+            return dropped
         }
     }
 

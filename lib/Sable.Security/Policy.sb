@@ -28,9 +28,12 @@ public union Policy {
     /// A principal in one of the roles.
     Role(roles: String[])
 
-    /// A principal with a claim of the type, of one of the values if any
-    /// are given.
-    HasClaim(type: ClaimType, values: String[])
+    /// A principal with a claim of the type, of any value.
+    HasClaim(type: ClaimType)
+
+    /// A principal with a claim of the type, of one of the values: no one, of
+    /// none.
+    ClaimIn(type: ClaimType, values: String[])
 
     /// A principal one of whose identities a scheme of these authenticated.
     Scheme(schemes: String[])
@@ -59,13 +62,29 @@ public union Policy {
     /// A principal in one of the roles.
     public static fn role(_ roles: String...) -> Policy => .Role(roles: roles.toArray())
 
-    /// A principal with a claim of the type, of one of the values if any
-    /// are given.
-    public static fn claim(_ type: ClaimType, _ values: String...) -> Policy => .HasClaim(type: type, values: values.toArray())
+    /// A principal with a claim of the type, of any value.
+    public static fn claim(_ type: ClaimType) -> Policy => .HasClaim(type: type)
+
+    /// A principal with a claim of the type of the name, of any value.
+    public static fn claim(_ type: String) -> Policy => .HasClaim(type: ClaimType(type))
+
+    /// A principal with a claim of the type, of one of the values.
+    public static fn claim(_ type: ClaimType, _ value: String, _ others: String...) -> Policy => claim(type, in: Policy.list(value, others))
 
     /// A principal with a claim of the type of the name, of one of the
-    /// values if any are given.
-    public static fn claim(_ type: String, _ values: String...) -> Policy => .HasClaim(type: ClaimType(type), values: values.toArray())
+    /// values.
+    public static fn claim(_ type: String, _ value: String, _ others: String...) -> Policy => claim(ClaimType(type), in: Policy.list(value, others))
+
+    /// A principal with a claim of the type, of one of the values of the
+    /// list, read from configuration say: no one, where it is empty.
+    ///
+    /// ```sable
+    /// let ada = Principal.authenticated("ada", claims: [Claim("department", "sales")])
+    /// assert(Policy.claim(ClaimType("department"), in: ["sales", "support"]).allows(ada))
+    /// assert(!Policy.claim(ClaimType("department"), in: []).allows(ada))
+    /// assert(Policy.claim("department").allows(ada))
+    /// ```
+    public static fn claim(_ type: ClaimType, in values: String[]) -> Policy => .ClaimIn(type: type, values: values)
 
     /// A principal one of the schemes authenticated.
     public static fn scheme(_ schemes: String...) -> Policy => .Scheme(schemes: schemes.toArray())
@@ -123,13 +142,22 @@ public union Policy {
     /// This policy and a role of the roles.
     public fn requireRole(_ roles: String...) -> Policy => and(.Role(roles: roles.toArray()))
 
-    /// This policy and a claim of the type, of one of the values if any
-    /// are given.
-    public fn requireClaim(_ type: ClaimType, _ values: String...) -> Policy => and(.HasClaim(type: type, values: values.toArray()))
+    /// This policy and a claim of the type, of any value.
+    public fn requireClaim(_ type: ClaimType) -> Policy => and(.claim(type))
+
+    /// This policy and a claim of the type of the name, of any value.
+    public fn requireClaim(_ type: String) -> Policy => and(.claim(type))
+
+    /// This policy and a claim of the type, of one of the values.
+    public fn requireClaim(_ type: ClaimType, _ value: String, _ others: String...) -> Policy => and(.claim(type, in: Policy.list(value, others)))
 
     /// This policy and a claim of the type of the name, of one of the
-    /// values if any are given.
-    public fn requireClaim(_ type: String, _ values: String...) -> Policy => and(.HasClaim(type: ClaimType(type), values: values.toArray()))
+    /// values.
+    public fn requireClaim(_ type: String, _ value: String, _ others: String...) -> Policy => and(.claim(ClaimType(type), in: Policy.list(value, others)))
+
+    /// This policy and a claim of the type, of one of the values of the
+    /// list: no one, where it is empty.
+    public fn requireClaim(_ type: ClaimType, in values: String[]) -> Policy => and(.claim(type, in: values))
 
     /// This policy and the requirement of the name.
     public fn requireNamed(_ name: String) -> Policy => and(.Requirement(name: name))
@@ -145,13 +173,14 @@ public union Policy {
     // that hangs on a named requirement.
     fn decided(_ principal: Principal) -> Bool? {
         match self {
-            case .Anyone                         => return true
-            case .Authenticated                  => return principal.isAuthenticated
-            case .Role(let roles)                => return Policy.inRole(principal, roles)
-            case .HasClaim(let type, let values) => return Policy.hasClaim(principal, type, values)
-            case .Scheme(let schemes)            => return Policy.byScheme(principal, schemes)
-            case .Check(_, let check)            => return check.body(principal)
-            case .Requirement(_)                 => return none
+            case .Anyone                        => return true
+            case .Authenticated                 => return principal.isAuthenticated
+            case .Role(let roles)               => return Policy.inRole(principal, roles)
+            case .HasClaim(let type)            => return principal.hasClaim(type)
+            case .ClaimIn(let type, let values) => return values.contains(where: { principal.hasClaim(type, $0) })
+            case .Scheme(let schemes)           => return Policy.byScheme(principal, schemes)
+            case .Check(_, let check)           => return check.body(principal)
+            case .Requirement(_)                => return none
             case .All(let policies) => {
                 var all: Bool? = true
                 for part in policies {
@@ -192,16 +221,17 @@ public union Policy {
     public var description: String {
         get {
             return match self {
-                case .Anyone                         => "anyone"
-                case .Authenticated                  => "authenticated"
-                case .Role(let roles)                => "role " + roles.joined(separator: " or ")
-                case .HasClaim(let type, let values) => values.isEmpty ? "claim \(type.text)" : "claim \(type.text) of " + values.joined(separator: " or ")
-                case .Scheme(let schemes)            => "scheme " + schemes.joined(separator: " or ")
-                case .Check(let description, _)      => description
-                case .Requirement(let name)          => "requirement \(name)"
-                case .All(let policies)              => Policy.joined(policies, " and ")
-                case .AnyOf(let policies)            => Policy.joined(policies, " or ")
-                case .Not(let policy)                => "not " + policy.part
+                case .Anyone                        => "anyone"
+                case .Authenticated                 => "authenticated"
+                case .Role(let roles)               => "role " + roles.joined(separator: " or ")
+                case .HasClaim(let type)            => "claim \(type.text)"
+                case .ClaimIn(let type, let values) => "claim \(type.text) of " + Policy.listed(values)
+                case .Scheme(let schemes)           => "scheme " + schemes.joined(separator: " or ")
+                case .Check(let description, _)     => description
+                case .Requirement(let name)         => "requirement \(name)"
+                case .All(let policies)             => Policy.joined(policies, " and ")
+                case .AnyOf(let policies)           => Policy.joined(policies, " or ")
+                case .Not(let policy)               => "not " + policy.part
             }
         }
     }
@@ -239,19 +269,14 @@ public union Policy {
         return false
     }
 
-    static fn hasClaim(_ principal: Principal, _ type: ClaimType, _ values: String[]) -> Bool {
-        if values.isEmpty {
-            return principal.hasClaim(type)
-        }
-
-        for value in values {
-            if principal.hasClaim(type, value) {
-                return true
-            }
-        }
-
-        return false
+    static fn list(_ first: String, _ others: String[:]) -> String[] {
+        var all = [first]
+        all.append(contentsOf: others)
+        return all
     }
+
+    // The values of a claim, one of which it must have.
+    static fn listed(_ values: String[]) -> String => values.isEmpty ? "no value" : values.joined(separator: " or ")
 
     static fn byScheme(_ principal: Principal, _ schemes: String[]) -> Bool {
         for identity in principal.identities {

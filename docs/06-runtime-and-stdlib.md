@@ -5633,7 +5633,9 @@ share one model of who is calling.
   neither met nor not met, and what is undecided is denied: `not` of it is
   undecided too, an "all" is where no part is not met, and an "any" where
   no part is met. So a policy allows only what it would whatever the
-  missing handler had said, and the reason names the requirement.
+  missing handler had said, and the reason names the requirement. A claim of
+  one of a list of values (`Policy.claim(type, in: values)`) is no one's where
+  the list is empty; of any value is `Policy.claim(type)`.
 - **How a user signed in is in the principal**: an `amr` claim
   (`ClaimType.authenticationMethod`) for each method a `UserManager` was
   shown, by RFC 8176's names: "pwd"; "hwk" or, of a passkey that is synced,
@@ -6201,7 +6203,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   left out.
   `ActionResult<T>` is a value or another result; a value is written in
   the first of the formats (`ResponseFormat`: JSON, XML) the request's
-  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.
+  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415. A
+  `@produces` of a media type no format writes is an error of the build, and
+  one a convention says of `mapActions` (`ControllerError.UnknownFormat`).
   Asp.Versioning's API versions: a controller's `versions:` and an
   action's `@apiVersion`; the actions of one route and methods are one
   endpoint, whatever each names the route's parameters, which answers by the version the request asks for in its query,
@@ -6281,7 +6285,9 @@ An endpoint (or a group) says what it wants of them by metadata:
 antiforgery token, a rate limit or a time limit and is reached without the
 middleware that checks it is not run: it is answered 500, and the detail
 names the middleware (`EndpointError.Unchecked`); one that allows anonymous
-callers needs no `AuthorizationMiddleware`. A middleware that reads the request otherwise hands
+callers needs no `AuthorizationMiddleware`. A time limit in the metadata that
+is no number of milliseconds, one or more, is an error of the routes, found as
+the application starts (`RouteError.InvalidTimeout`). A middleware that reads the request otherwise hands
 on another (`HttpServerRequest.replacing`, `context.request`).
 
 | Middleware | ASP.NET Core | Secure defaults |

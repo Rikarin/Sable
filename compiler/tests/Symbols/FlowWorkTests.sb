@@ -1,0 +1,81 @@
+module Compiler.Symbols
+
+// Checks that go round a graph, of the blocks of a function or of the
+// classes of a program: work that grows with the graph. What is gone through
+// is counted, nothing is timed. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Testing
+
+/// The steps the reference cycles of a program of a module M take, and what
+/// is said of them.
+fn cyclesOf(_ text: String, _ names: String[]) -> (followed: Int, said: String[]) {
+    let compilation = walked(text)
+    let checker = CycleChecker()
+    for name in names {
+        checker.declare(type(compilation, name))
+    }
+
+    let bag = Compiler.Syntax.DiagnosticBag()
+    for name in names {
+        checker.check(type(compilation, name), bag)
+    }
+
+    return (followed: checker.followed, said: bag.items.map { $0.message })
+}
+
+/// A union of n classes, 'T0' and on, that each hold the union.
+fn syntaxTree(_ n: Int) -> (followed: Int, said: String[]) {
+    let numbers = 0..<n
+    let cases = numbers.map({ "    C\($0)(T\($0))\n" }).joined(separator: "")
+    let classes = numbers.map({ "final class T\($0) {\n    var u: U[]\n}\n" }).joined(separator: "")
+    return cyclesOf("union U {\n\(cases)}\n\(classes)", numbers.map { "T\($0)" })
+}
+
+// Each class holds every other: twice the classes are four times the edges,
+// and were eight times the steps (#2232).
+@test
+fn classesInOneCycleTakeWorkThatGrowsWithTheirEdges() {
+    let few = syntaxTree(20)
+    let many = syntaxTree(40)
+    expect(few.said.count == 1 && many.said.count == 1)
+    expect(many.said[0].contains("(T0.u → T1.u → T0)"), "\(many.said)")
+    expect(few.followed >= 20 * 19)
+    expect(many.followed < 5 * few.followed, "\(few.followed) \(many.followed)")
+}
+
+// A ring of 'let's but for one 'var': the way round is through them all.
+@test
+fn aRingWithOneVarIsGoneRoundOnceForEachStepOfIt() {
+    var followed: Int[] = []
+    for n in [50, 200] {
+        let numbers = 0..<n
+        let classes = numbers.map({ "final class T\($0) {\n    \($0 == n / 2 ? "var" : "let") next: T\(($0 + 1) % n)\n}\n" }).joined(separator: "")
+        let ring = cyclesOf(classes, numbers.map { "T\($0)" })
+        expect(ring.said.count == 1 && ring.said[0].contains("(T0.next → T1.next → "), "\(ring.said)")
+        followed.append(ring.followed)
+    }
+
+    expect(followed[1] < 5 * followed[0], "\(followed)")
+}
+
+// Rings of two classes, each held by the one before: each is its own part,
+// and is said at its first class.
+@test
+fn eachRingOfAChainOfThemIsGoneRoundAlone() {
+    var followed: Int[] = []
+    for n in [50, 200] {
+        let numbers = 0..<n
+        let classes = numbers.map({
+            "final class A\($0) {\n    var b: B\($0)\n}\nfinal class B\($0) {\n    var a: A\($0)?\n    \($0 + 1 < n ? "var on: A\($0 + 1)?" : "")\n}\n"
+        }).joined(separator: "")
+        let rings = cyclesOf(classes, numbers.flatMap { ["A\($0)", "B\($0)"] })
+        expect(rings.said.count == n && rings.said[n - 1].contains("(A\(n - 1).b → B\(n - 1).a → A\(n - 1))"), "\(rings.said.count)")
+        followed.append(rings.followed)
+    }
+
+    expect(followed[1] < 5 * followed[0], "\(followed)")
+}

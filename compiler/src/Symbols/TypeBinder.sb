@@ -1169,9 +1169,12 @@ public final class TypeBinder {
         }
 
         if let fileScope = scope {
+            // One private to another file is given only where nothing else has
+            // the name: whoever asks says that it is hidden (#2777).
             let own = TypeBinder.values(fileScope.moduleSymbol.members(named: name), false)
             if !own.isEmpty {
-                return own
+                let seen = own.filter({ Visibility.isVisible($0, scope, compilation) }).toArray()
+                return seen.isEmpty ? own : seen
             }
 
             let (named, whole) = fileScope.imported(name)
@@ -3504,7 +3507,7 @@ public final class TypeBinder {
     /// The constant a type argument names, 'lanes' or
     /// 'Platform.vectorBytes'; none for a type, or a value parameter of the
     /// declaration around.
-    fn constantNamed(_ syntax: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> FieldSymbol? {
+    fn constantNamed(_ syntax: TypeSyntax, _ context: Symbol, _ scope: FileScope?, report: Bool = true) -> FieldSymbol? {
         if let name = SimpleNameTypeSyntax.cast(syntax.node) {
             if name.typeArgumentList != none {
                 return none
@@ -3519,7 +3522,7 @@ public final class TypeBinder {
                 return none
             }
 
-            return field
+            return seenConstant(field, context, scope, reportAt: report ? name.node.span : none)
         }
 
         if let qualified = QualifiedNameSyntax.cast(syntax.node), let owner = SimpleNameTypeSyntax.cast(qualified.left.node) {
@@ -3532,8 +3535,8 @@ public final class TypeBinder {
             }
 
             for candidate in Visibility.reached(ownerType.members(named: qualified.right.identifier.name), scope) {
-                if let field = candidate as? FieldSymbol, field.isConstant && Visibility.isVisible(field, scope, compilation) {
-                    return field
+                if let field = candidate as? FieldSymbol, field.isConstant {
+                    return seenConstant(field, context, scope, reportAt: report ? qualified.right.node.span : none)
                 }
             }
         }
@@ -3571,6 +3574,17 @@ public final class TypeBinder {
         if !visiting.insert(constant) {
             return none
         }
+
+    /// A constant that a type names, said to be hidden where it is private to
+    /// another type or file, or internal to another module, as anything else
+    /// a type names is (#2777).
+    fn seenConstant(_ constant: FieldSymbol, _ context: Symbol, _ scope: FileScope?, reportAt span: TextSpan?) -> FieldSymbol {
+        if let at = span, !Visibility.isAccessible(constant, constant.declaredAccessibility, from: context, scope, compilation) {
+            reportHidden(constant, at)
+        }
+
+        return constant
+    }
 
         var value: I128? = none
         if let range = integerRangeOf(constant) {
@@ -3615,7 +3629,7 @@ public final class TypeBinder {
                 return none
             }
 
-            return found
+            return seenConstant(found, context, scope, reportAt: reportAt)
         }
 
         // 'Platform.vectorBytes / 4': a type's constant.
@@ -3626,7 +3640,7 @@ public final class TypeBinder {
 
             for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.name), scope) {
                 if let member = candidate as? FieldSymbol, TypeBinder.isConstant(member) {
-                    return member
+                    return seenConstant(member, context, scope, reportAt: reportAt.map { _ in memberName.node.span })
                 }
             }
         }

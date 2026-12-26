@@ -4,16 +4,17 @@ import Sable.Time
 
 // The timed operators that wait for an element or a deadline, whichever
 // comes first ('timeout', 'chunked(maxCount:orEvery:)'): a task goes
-// through the sequence and sends each element, with the instant it came,
-// to a channel of one, and a timer task armed by the iterator sends a tick
-// to the same channel at the deadline. The iterator takes what comes from
+// through the sequence and sends each element
+// to a channel of sixteen, and a timer armed by the iterator sends a tick to
+// the same channel at the deadline. The iterator takes what comes from
 // the channel alone, so nothing is taken and lost when the deadline wins,
 // and the sequence waits — backpressure — while the iterator is not asked.
 
 extension AsyncSequence where Self: Sendable, Element: Sendable {
     /// The elements, each within the interval of being asked for: one that
     /// takes longer ends the sequence with `TimeoutError` — tokio-stream's
-    /// `timeout`, Rx's `Timeout`.
+    /// `timeout`, Rx's `Timeout`. At most sixteen elements are taken ahead
+    /// of the loop, and one in hand.
     ///
     /// ```sable
     /// fn heartbeats(_ beats: Channel<Int>) async -> Int {
@@ -59,7 +60,8 @@ extension AsyncSequence where Self: Sendable, Element: Sendable {
     /// sequence ends — tokio-stream's `chunks_timeout`, Rx's
     /// `Buffer(timeSpan, count)`. The interval is counted from when the loop
     /// takes a chunk's first element, not from when that came: a loop that is
-    /// slow finds what came meanwhile in full chunks.
+    /// slow finds what came meanwhile in full chunks: up to sixteen elements,
+    /// and one in hand, are taken ahead of it, the rest wait in the sequence.
     ///
     /// ```sable
     /// fn batches(_ events: Channel<String>) async throws -> Int {
@@ -238,16 +240,15 @@ union TimedEvent<E> {
 }
 
 // The channel a timed operator's elements and ticks come by, the task that
-// sends the elements, and the timer armed now.
+// sends the elements, and the timer that sends the ticks.
 struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
     let channel: ThrowingChannel<TimedMessage<Value>, Failure>
     let clock: C
     let pump: TaskCanceler
-    var timer: Task<Void>? = none
-    var armed: Int = 0
+    let timer: DeadlineTimer<C>
 
     init<S: AsyncSequence>(_ base: S, _ clock: C) where S: Sendable, S.Element == Value, S.Failure == Failure {
-        let channel = ThrowingChannel<TimedMessage<Value>, Failure>(capacity: 1)
+        let channel = ThrowingChannel<TimedMessage<Value>, Failure>(capacity: elementsAhead)
         self.channel = channel
         self.clock = clock
         let task = Task.detached {
@@ -267,6 +268,7 @@ struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
         }
 
         pump = TaskCanceler([task])
+        timer = DeadlineTimer(clock) { await channel.send(.Tick($0)) }
     }
 
     // The next element, however long it takes.
@@ -300,21 +302,9 @@ struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
             return .Late
         }
 
-        armed += 1
-        let tick = armed
-        let channel = self.channel
-        let clock = self.clock
-        timer = Task.detached {
-            if (try? await clock.sleep(until: deadline)) != none {
-                await channel.send(.Tick(tick))
-            }
-        }
-
+        let tick = timer.arm(deadline)
         defer {
-            if let running = timer {
-                running.cancel()
-                timer = none
-            }
+            timer.disarm()
         }
 
         while true {

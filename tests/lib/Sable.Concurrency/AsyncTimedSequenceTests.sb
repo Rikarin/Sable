@@ -417,3 +417,91 @@ fn throttleKeepsTheOrderAndTheIntervalWhereItsTimerIsLate(latest: Bool) async {
     expect(seen.all == (latest ? [1, 3, 4] : [1, 2, 3]))
     await seen.finish()
 }
+
+// ---- One timer for all the deadlines (#3257) ----------------------------------------
+
+@test
+fn oneTimerIsPutOffByEachElementInTime() async {
+    let clock = TestClock()
+    let input = Channel<Int>()
+    let seen = gather(input.timeout(after: .seconds(5), clock: clock))
+    await Task.settle()
+    for i in 0..<20 {
+        await input.send(i)
+        await Task.settle()
+        assertEqual(clock.sleeperCount, 1)
+        await clock.advance(by: .seconds(3))
+    }
+
+    // The last came three seconds ago.
+    await clock.advance(by: .milliseconds(1999))
+    expect(!seen.timedOut.load())
+    await clock.advance(by: .milliseconds(1))
+    expect(seen.timedOut.load())
+    expect(seen.all == (0..<20).toArray())
+    assertEqual(clock.sleeperCount, 0)
+    await seen.finish()
+}
+
+@test
+fn aTimerThatWokeWithNothingToWaitForIsStartedAgain() async throws {
+    let clock = TestClock()
+    let input = Channel<Int>()
+    var iterator = input.timeout(after: .seconds(5), clock: clock).makeAsyncIterator()
+    let sender = Task.spawn {
+        await Task.settle()
+        await input.send(1)
+    }
+
+    expect(try await iterator.next() == 1)
+    await sender.value
+
+    // The loop is at its work as the timer's time comes.
+    await clock.advance(by: .seconds(6))
+    assertEqual(clock.sleeperCount, 0)
+    let late = Task.spawn {
+        await Task.settle()
+        await clock.advance(by: .seconds(5))
+    }
+
+    await expectThrows(TimeoutError.self) { _ = try await iterator.next() }
+    await late.value
+}
+
+// ---- How far ahead of its loop an operator goes (#3257) -----------------------------
+
+/// Numbers without end, counted as they are taken.
+struct Counted: AsyncSequence, AsyncIterator {
+    alias Element = Int
+    alias Iter = Counted
+
+    let taken: Atomic<Int>
+
+    fn makeAsyncIterator() -> Counted {
+        return self
+    }
+
+    mutating fn next() async -> Int? {
+        return taken.update { $0 + 1 }
+    }
+}
+
+@test
+fn anOperatorTakesSixteenElementsAhead() async throws {
+    let taken = Atomic(0)
+    // The sixteen, and the one that waits for room.
+    var merged = merge(Counted(taken: taken), Counted(taken: taken)).makeAsyncIterator()
+    await Task.settle()
+    assertEqual(taken.load(), 18)
+    _ = await merged.next()
+    await Task.settle()
+    assertEqual(taken.load(), 19)
+
+    taken.store(0)
+    var timed = Counted(taken: taken).timeout(after: .seconds(1), clock: TestClock()).makeAsyncIterator()
+    await Task.settle()
+    assertEqual(taken.load(), 17)
+    expect(try await timed.next() == 0)
+    await Task.settle()
+    assertEqual(taken.load(), 18)
+}

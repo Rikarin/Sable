@@ -5710,7 +5710,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   skipped, queued or run beside it (`OverlapPolicy`).
 - **Service managers.** `Systemd.notify` sends a datagram to NOTIFY_SOCKET
   (`process_notify`; a path, or an abstract name on Linux; not vsock), and
-  `useSystemd` sends READY, RELOADING, STOPPING and the watchdog's. launchd
+  `useSystemd` sends READY, RELOADING, STOPPING and the watchdog's. A reload
+  is told of only while the host runs: one as it starts or stops reloads,
+  and says neither RELOADING nor READY. launchd
   needs nothing but the foreground and SIGTERM. `useWindowsService` has
   the runtime (`process_service`), as the host is built, start the Service
   Control Manager's

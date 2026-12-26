@@ -47,6 +47,10 @@ public final class Host: AsyncDisposable {
 
     // Whether it is a Windows service, whose manager is to be told.
     let isService: Bool
+
+    // What the service managers were told last, one thing at a time.
+    let telling: AsyncMutex
+    let stage: Atomic<Int>
     let begun: Atomic<Bool>
 
     init(context: HostContext, options: HostOptions, runs: ServiceRun[], systemd: Bool, isService: Bool) {
@@ -55,6 +59,8 @@ public final class Host: AsyncDisposable {
         self.runs = runs
         self.systemd = systemd
         self.isService = isService
+        telling = AsyncMutex()
+        stage = Atomic(Host.starting)
         begun = Atomic(false)
     }
 
@@ -178,14 +184,14 @@ public final class Host: AsyncDisposable {
 
         if started == runs.count && !stopping.isCancellationRequested {
             log(.Info, "started", [field("environment", environment.name)])
-            await notify(Systemd.ready)
+            await enter(Host.ready, Systemd.ready)
             lifetime.startedSource.cancel()
             _ = await stopping.cancellationRequested()
         }
 
         lifetime.requestStop()
         log(.Info, "stopping", [])
-        await notify(Systemd.stopping)
+        await enter(Host.stopping, Systemd.stopping)
 
         let late = await stop(started, current, deadline, failure)
         timer.cancel()
@@ -389,24 +395,54 @@ public final class Host: AsyncDisposable {
     }
 
     /// Reloads the configuration, then runs `ApplicationLifetime.onReload`'s
-    /// handlers, in a task of its own: what a SIGHUP does.
+    /// handlers, in a task of its own: what a SIGHUP does. systemd is told
+    /// of it only while the host runs, not as it starts or stops: that it is
+    /// ready again would say so of a host that is not.
     public fn reload() {
         _ = Task.detached {
-            await self.lifetime.reload {
+            let isTold = Atomic(false)
+            await self.lifetime.reload({
                 self.log(.Info, "reloading", [])
-                await self.notify(Systemd.reloading)
+                isTold.store(await self.tellIfReady(Systemd.reloading))
                 do {
                     try await self.configuration.reload()
                 } catch {
                     self.log(.Error, "the configuration was not reloaded", [field("error", error.description())])
                 }
-            }
-
-            await self.notify(Systemd.ready)
+            }, then: {
+                if isTold.load() {
+                    _ = await self.tellIfReady(Systemd.ready)
+                }
+            })
         }
     }
 
     // ---- Service managers --------------------------------------------------
+
+    static let starting: Int = 0
+    static let ready: Int = 1
+    static let stopping: Int = 2
+
+    // The managers told that the host is at the next of these.
+    fn enter(_ next: Int, _ state: String) async {
+        try? await telling.withLock {
+            self.stage.store(next)
+            await self.notify(state)
+        }
+    }
+
+    // They are told this only if the host is running, before they are told
+    // that it stops: whether they were.
+    fn tellIfReady(_ state: String) async -> Bool {
+        return (try? await telling.withLock {
+            if self.stage.load() != Host.ready {
+                return false
+            }
+
+            await self.notify(state)
+            return true
+        }) ?? false
+    }
 
     // What systemd is told, and a Windows service's manager as it can be.
     fn notify(_ state: String) async {

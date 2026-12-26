@@ -587,3 +587,80 @@ fn aSweepsAnglesAreHalfTurnsLessOne(_ glyph: Int, _ from: F32, _ to: F32) {
     let angles = gradient.stops.map { $0.offset * 360 }.filter { $0 > 0 && $0 < 360 }
     expect(!angles.isEmpty && angles.allSatisfy { $0 >= from - 0.1 && $0 <= to + 0.1 }, "\(angles)")
 }
+
+/// The font of test glyphs with a COLR of its own: glyph 1 is `layers`
+/// layers of one gradient, a linear one or a sweep of less than a
+/// degree repeated, of a color line of the stops (their offsets, in
+/// 16384ths, and their alphas alike).
+fn sharedLine(_ stops: (Int, Int)[], layers: Int, sweep: Bool = false) -> Font {
+    // The header, the base glyphs, their paint, and the layers' offsets.
+    var colr = U8[](repeating: 0, count: 34 + 10 + 6 + 4 + 4 * layers)
+    put16(&colr, 0, 1)
+    put32(&colr, 14, 34)
+    put32(&colr, 18, 50)
+    put32(&colr, 34, 1)
+    put16(&colr, 38, 1)
+    put32(&colr, 40, 10)
+    colr[44] = 1
+    colr[45] = U8(layers)
+    put32(&colr, 50, layers)
+    for k in 0..<layers {
+        put32(&colr, 54 + 4 * k, colr.count - 50)
+    }
+
+    // The paint, its color line 20 bytes on.
+    var paint = U8[](repeating: 0, count: 23 + 6 * stops.count)
+    paint[0] = sweep ? 8 : 4
+    paint[3] = 20
+    put16(&paint, sweep ? 10 : 8, sweep ? 64 : 1000)
+    paint[20] = sweep ? 1 : 0
+    put16(&paint, 21, stops.count)
+    for (k, (offset, alpha)) in stops.enumerated() {
+        put16(&paint, 23 + 6 * k, offset)
+        put16(&paint, 25 + 6 * k, 0xFFFF)
+        put16(&paint, 27 + 6 * k, alpha)
+    }
+
+    colr.append(contentsOf: paint)
+    var bytes = bytesOf("test_glyphs-glyf_colr_1.ttf")
+    while bytes.count % 4 != 0 {
+        bytes.append(0)
+    }
+
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        if bytes.readU32(at: at, endian: .Big) == 0x434F_4C52 {
+            put32(&bytes, at + 8, bytes.count)
+            put32(&bytes, at + 12, colr.count)
+        }
+    }
+
+    bytes.append(contentsOf: colr)
+    return try! Font(bytes)
+}
+
+@test
+fn colorStopsCountTowardsAGlyphsPaints() {
+    let stops = (0..<300).map { ($0, 16384) }
+    let error = FontError.Corrupt("a COLR glyph of more than 65,536 paints and color stops")
+    expect(flattened(paintOf(sharedLine(stops, layers: 200), 1)).count == 201)
+    expectThrows(error) { _ = try sharedLine(stops, layers: 255).colorPaint(of: GlyphID(1)) }
+    // A sweep's line repeated round the turn is made of as many again.
+    expect(flattened(paintOf(sharedLine((0..<100).map { ($0 * 100, 16384) }, layers: 1, sweep: true), 1)).count == 2)
+    expectThrows(error) { _ = try sharedLine((0..<1000).map { ($0 * 16, 16384) }, layers: 1, sweep: true).colorPaint(of: GlyphID(1)) }
+}
+
+@test
+fn colorStopsAreInTheOrderOfTheirOffsets() {
+    // Those of one offset stay as the font has them.
+    let font = sharedLine([(16384, 0), (8192, 16384), (8192, 4096), (0, 8192), (8192, 8192)], layers: 1)
+    var stops: GradientStop[] = []
+    for p in flattened(paintOf(font, 1)) {
+        if case .Fill(.Linear(let g)) = p {
+            stops = g.stops
+        }
+    }
+
+    expect(stops.map { $0.offset } == [0, 0.5, 0.5, 0.5, 1])
+    expect(stops.map { $0.color.a } == [0.5, 1, 0.25, 0.5, 0])
+}

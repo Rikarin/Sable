@@ -67,7 +67,9 @@ static void print_waiting_tasks(void) {
 }
 
 // A thread's frames, the innermost first, if it is in the program's code: the
-// pool's own threads, waiting for work, are counted and not shown.
+// pool's own threads, waiting for work, are counted and not shown. An
+// optimized program on Windows has no names for its own functions, so the
+// thread 'main' is on is told by 'main', which always has one (#3390).
 static int watchdog_shown, watchdog_idle;
 
 static void print_thread_frames(void **frames, int count) {
@@ -75,7 +77,7 @@ static void print_thread_frames(void **frames, int count) {
     bool program = false;
     for (int i = 0; i < count; i++) {
         name_frame(frames[i], lines[i], sizeof lines[i]);
-        program = program || strncmp(lines[i], "sable.", 6) == 0;
+        program = program || strncmp(lines[i], "sable.", 6) == 0 || strncmp(lines[i], "main ", 5) == 0;
     }
 
     if (!program) {

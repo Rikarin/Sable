@@ -21,7 +21,8 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
 
     /// The key of a modulus, whose bytes are most significant first, and an
     /// exponent: both odd, the modulus of 1024 to 16384 bits and the
-    /// exponent 3 or more.
+    /// exponent 3 or more. A modulus that Infineon's RSALib made (ROCA,
+    /// CVE-2017-15361) is refused, as its primes can be found.
     public init(modulus: U8[:], exponent: U64) throws(CryptoError) {
         var start = 0
         while start < modulus.count && modulus[start] == 0 {
@@ -42,9 +43,76 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
             throw .InvalidKey(reason: "an RSA exponent of \(exponent)")
         }
 
+        if RsaPublicKey.isOfRsaLib(bytes) {
+            throw .InvalidKey(reason: "an RSA modulus whose primes can be found, made by Infineon's RSALib (CVE-2017-15361)")
+        }
+
         self.modulus = bytes
         self.exponent = exponent
         number = MontgomeryModulus(bigEndian: bytes)
+    }
+
+    // Whether Infineon's RSALib made the modulus (Nemec, Sys, Svenda, Klinec
+    // and Matyas, "The Return of Coppersmith's Attack", 2017). Its primes are
+    // powers of 65537 modulo the product of the small primes, and so is the
+    // modulus, by each of them: of a key of 1024 bits or more, by those to
+    // 353 at least. 65537 makes only a part of the numbers modulo those here,
+    // each with how many; any other modulus has all of the 40 by chance once
+    // in 2^83.
+    static fn isOfRsaLib(_ modulus: U8[:]) -> Bool {
+        // By five of them at once, which are less than 2^32 together: once in
+        // six million, a modulus is asked of the rest.
+        let first = remainder(of: modulus, by: 331 * 241 * 97 * 37 * 11)
+        for (prime, order) in [(331, 2), (241, 6), (97, 6), (37, 3), (11, 2)] as (U64, Int)[] {
+            if !isPower(first % prime, order, prime) {
+                return false
+            }
+        }
+
+        for (prime, order) in [
+            (13, 6), (17, 8), (19, 9), (53, 26), (61, 20), (71, 35), (73, 24), (79, 13), (103, 51), (107, 53), (109, 54), (127, 42), (151, 50), (157, 78),
+            (181, 45), (191, 95), (193, 96), (197, 49), (199, 99), (227, 113), (229, 19), (233, 29), (239, 17), (257, 16), (263, 131), (269, 134), (277, 69),
+            (281, 35), (283, 141), (293, 146), (307, 153), (317, 79), (337, 112), (349, 29), (353, 44),
+        ] as (U64, Int)[] {
+            if !isPower(remainder(of: modulus, by: prime), order, prime) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Whether the number is one of the order's many powers of 65537 modulo
+    // the prime: those whose power of the order is 1, as the numbers modulo a
+    // prime are the powers of one.
+    static fn isPower(_ value: U64, _ order: Int, _ prime: U64) -> Bool {
+        var power: U64 = 1
+        for _ in 0..<order {
+            power = power * value % prime
+        }
+
+        return power == 1
+    }
+
+    // The remainder of the bytes, the most significant first, by a divisor
+    // less than 2^32.
+    static fn remainder(of bytes: U8[:], by divisor: U64) -> U64 {
+        var rest: U64 = 0
+        var at = 0
+        // As many bytes as leave a multiple of four.
+        while at < bytes.count % 4 {
+            rest = (rest << 8) | U64(bytes[at])
+            at += 1
+        }
+
+        rest %= divisor
+        while at < bytes.count {
+            let word = U64(bytes[at]) << 24 | U64(bytes[at + 1]) << 16 | U64(bytes[at + 2]) << 8 | U64(bytes[at + 3])
+            rest = ((rest << 32) | word) % divisor
+            at += 4
+        }
+
+        return rest
     }
 
     /// How many bits the modulus has.

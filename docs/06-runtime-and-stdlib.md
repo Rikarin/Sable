@@ -5472,6 +5472,12 @@ same rules.
   or the body of `ruleSet`, `when` or `dependentRules` sets holds for its own
   rules, and `cascade` and `ruleCascade` are then what they were; one that sets
   none has that of the rules around it.
+- **A mistake in the rules ends the program** where it is written, with a
+  message that names the field, as a pattern that is none does: a condition
+  with no rule before it, `filter` on a rule that is not of each element,
+  `message` after `custom` (its closure says it), `message`, `code` or
+  `severity` after `use` or `validated` (the rules used say them), and
+  `precisionScale`, `exclusiveBetween` and lengths no value can meet.
 - **As FluentValidation has it**: `when` after several checks is of all of
   them (`for: .LastOnly` of one), and of the `dependentRules` before it, which
   are run where no check of the field fails: one skipped has not failed. A

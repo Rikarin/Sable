@@ -1228,8 +1228,11 @@ struct PaintReader {
         // that 0 to 360 degrees reach, reflected in odd periods where it
         // reflects; no more than 256 periods, past which the stops are
         // closer than a pixel.
-        let t0 = (0 - a0) / span
-        let t1 = (360 - a0) / span
+        // A t within a thousandth of a degree of a period's end is there.
+        var t0 = (0 - a0) / span
+        var t1 = (360 - a0) / span
+        t0 = ((t0 - t0.rounded()) * span).abs() < 1.0 / 1024 ? t0.rounded() : t0
+        t1 = ((t1 - t1.rounded()) * span).abs() < 1.0 / 1024 ? t1.rounded() : t1
         let low = t0 < t1 ? t0 : t1
         let high = t0 < t1 ? t1 : t0
         var first = spread == .Pad ? F32(0) : low.floor()
@@ -1263,9 +1266,10 @@ struct PaintReader {
             cuts.reverse()
         }
 
-        var turn = [GradientStop(0, colorAt(stops, spread, t0))]
+        // The turn's ends have the colors come to from inside it.
+        var turn = [GradientStop(0, colorAt(stops, spread, t0, above: span > 0))]
         turn.append(contentsOf: cuts)
-        turn.append(GradientStop(1, colorAt(stops, spread, t1)))
+        turn.append(GradientStop(1, colorAt(stops, spread, t1, above: span < 0)))
         return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: 2 * F32.pi, stops: turn, spread: .Pad))
     }
 
@@ -1278,26 +1282,52 @@ struct PaintReader {
         return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: 2 * F32.pi, stops: [GradientStop(0, first), GradientStop(at, first), GradientStop(at, last), GradientStop(1, last)], spread: .Pad))
     }
 
-    /// The color of the normalized stops at t, spread, interpolated
-    /// premultiplied as the canvas interpolates.
-    fn colorAt(_ stops: GradientStop[], _ spread: Spread, _ t: F32) -> Color {
-        let s = spread.apply(t)
-        if s <= stops[0].offset {
-            return stops[0].color
+    /// The color of the normalized stops, spread, that is come to at t from
+    /// beyond it (`above`) or from before it, which differ where stops share
+    /// an offset or a period ends; interpolated premultiplied as the canvas
+    /// interpolates.
+    fn colorAt(_ stops: GradientStop[], _ spread: Spread, _ t: F32, above: Bool) -> Color {
+        var s = t
+        var beyond = above
+        match spread {
+            case .Pad => { }
+            case .Repeat => {
+                s = t - t.floor()
+                if s == 0 && !beyond {
+                    s = 1
+                }
+            }
+            case .Reflect => {
+                s = t - (t * 0.5).floor() * 2
+                if s == 0 && !beyond {
+                    s = 2
+                }
+
+                if s > 1 || (s == 1 && beyond) {
+                    s = 2 - s
+                    beyond = !beyond
+                }
+            }
         }
 
+        // The first stop past s: one at s is past it where s is come to
+        // from before.
         var k = 0
-        while k + 1 < stops.count && stops[k + 1].offset < s {
+        while k < stops.count && (stops[k].offset < s || (beyond && stops[k].offset == s)) {
             k += 1
         }
 
-        if k + 1 == stops.count {
-            return stops[k].color
+        if k == 0 {
+            return stops[0].color
         }
 
-        let a = stops[k].color.premultiplied()
-        let b = stops[k + 1].color.premultiplied()
-        let f = (s - stops[k].offset) / (stops[k + 1].offset - stops[k].offset)
+        if k == stops.count {
+            return stops[k - 1].color
+        }
+
+        let a = stops[k - 1].color.premultiplied()
+        let b = stops[k].color.premultiplied()
+        let f = (s - stops[k - 1].offset) / (stops[k].offset - stops[k - 1].offset)
         let alpha = a.a + (b.a - a.a) * f
         if alpha <= 0 {
             return .transparent

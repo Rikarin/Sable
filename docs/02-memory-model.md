@@ -378,6 +378,9 @@ what none names ending there. A part that can be copied may be matched by any
 pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
 `@noncopy` struct's fields, an array's elements and what an `indirect` case
 holds stay in it, and a pattern that would take one out says so (S3058).
+A union or an optional that the function is only lent, a parameter or `self`, is
+asked by `match`, `if case` and `if let` where it is: a name binds what it holds
+to read it, and nothing is taken.
 `move t.0` takes one element, and the others stay usable. `t.0.n` and
 `look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
 A class and a closure share theirs, so it is lent out of them and never taken.

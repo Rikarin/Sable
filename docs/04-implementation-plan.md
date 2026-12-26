@@ -3174,7 +3174,10 @@ merge; the cache has no garbage collection; there is no network registry.
 `sable lsp` (`src/Sable.LanguageServer`, `src/Sable.Driver/Commands/LspCommand.cs`):
 JSON-RPC 2.0 over stdio with `Content-Length` framing, System.Text.Json and
 nothing else. The workspace is the open documents plus the `.sb` files under
-the root (less `target/`, `vendor/` and hidden directories). A link to a
+the root. Directories named `bin`, `obj`, `target`, `vendor` or
+`node_modules` and hidden ones are left out, but not in a package's `src/`,
+`tests/` and `benches/`, which a build compiles whole (`src/bin/`), nor where
+a workspace lists its member or a manifest an executable (#3195). A link to a
 directory is followed once, and never to one above it (#3087). Each package
 under the root — found by its manifest, `package.sb` or `workspace.sb`, and
 resolved as `sable check` resolves it — is a compilation of its own: its

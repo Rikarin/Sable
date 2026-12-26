@@ -268,7 +268,7 @@ final class LspWorkspace {
     /// of the workspace, and away otherwise.
     fn close(_ uri: String, _ folders: String[]) {
         let key = LspWorkspace.keyOf(uri)
-        if let path = LspWorkspace.pathOf(uri), File.exists(path), LspWorkspace.isSource(path, folders) {
+        if let path = LspWorkspace.pathOf(uri), File.exists(path), isSource(path, folders) {
             let file = parseFor(path, Library.source(path))
             update({ documents in
                 documents[key] = LspDocument(uri, file, none, false)
@@ -317,7 +317,7 @@ final class LspWorkspace {
             return false
         }
 
-        guard let path = LspWorkspace.pathOf(uri), File.exists(path), LspWorkspace.isSource(path, folders) else {
+        guard let path = LspWorkspace.pathOf(uri), File.exists(path), isSource(path, folders) else {
             if existing == none {
                 return false
             }
@@ -337,36 +337,64 @@ final class LspWorkspace {
         return true
     }
 
-    /// Whether a file is one 'sourceFilesUnder' finds under one of the folders.
-    static fn isSource(_ path: String, _ folders: String[]) -> Bool {
-        for folder in folders {
-            if !LspWorkspace.isUnder(path, folder) {
-                continue
-            }
-
-            let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(folder))
-            var directory = Path.directory(LspWorkspace.fullPath(path))
-            var skipped = false
-            while !directory.isEmpty && directory.utf8Count > root.utf8Count {
-                if LspWorkspace.isSkipped(directory) {
-                    skipped = true
-                    break
-                }
-
-                let up = Path.directory(directory)
-                if up == directory {
-                    break
-                }
-
-                directory = up
-            }
-
-            if !skipped {
-                return true
-            }
+    /// Whether a file is one of the workspace's: one 'sourceFilesUnder' finds
+    /// under one of the folders, or one 'filesApart' does.
+    fn isSource(_ path: String, _ folders: String[]) -> Bool {
+        if folders.contains(where: { LspWorkspace.isUnder(path, $0) && LspWorkspace.isReached(Path.directory(LspWorkspace.fullPath(path)), from: $0) }) {
+            return true
         }
 
-        return false
+        return packagesUnder(folders).contains(where: { project in
+            if project.programs?.has(path) ?? false {
+                return true
+            }
+
+            return LspWorkspace.isUnder(path, project.directory) && LspWorkspace.isReached(Path.directory(LspWorkspace.fullPath(path)), from: project.directory)
+        })
+    }
+
+    /// The source files of the packages under some folders that a walk of
+    /// the folders skips: those of a member the workspace lists under a
+    /// 'bin/', and of a target whose path the manifest writes so (#3195).
+    fn filesApart(_ folders: String[]) -> String[] {
+        var found: String[] = []
+        for project in packagesUnder(folders) {
+            if !folders.contains(where: { LspWorkspace.isUnder(project.directory, $0) && LspWorkspace.isReached(project.directory, from: $0) || LspWorkspace.fullPath($0) == LspWorkspace.fullPath(project.directory) }) {
+                found.append(contentsOf: LspWorkspace.sourceFilesUnder(project.directory))
+            }
+
+            found.append(contentsOf: project.programs?.files.filter({ File.exists($0) }) ?? [])
+        }
+
+        return found
+    }
+
+    /// The workspace's own packages that are in one of the folders.
+    fn packagesUnder(_ folders: String[]) -> LanguageProject[] {
+        return current.layout.projects.filter { project in
+            project.programs != none && folders.contains(where: { LspWorkspace.fullPath($0) == LspWorkspace.fullPath(project.directory) || LspWorkspace.isUnder(project.directory, $0) })
+        }
+    }
+
+    /// Whether a walk from a folder comes to a directory in it: none on the
+    /// way, nor it, is skipped.
+    static fn isReached(_ directory: String, from folder: String) -> Bool {
+        let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(folder))
+        var at = LspWorkspace.fullPath(directory)
+        while !at.isEmpty && at.utf8Count > root.utf8Count {
+            if LspWorkspace.isSkipped(at) {
+                return false
+            }
+
+            let up = Path.directory(at)
+            if up == at {
+                break
+            }
+
+            at = up
+        }
+
+        return true
     }
 
     static var separator: String => LspWorkspace.isWindows ? "\\" : "/"
@@ -395,12 +423,33 @@ final class LspWorkspace {
     }
 
     /// A folder whose files are not the workspace's: hidden, build output,
-    /// or dependencies.
+    /// or copies of dependencies, which their packages compile. In the
+    /// directories a package's build compiles whole there is none: a
+    /// 'src/bin/' holds its executables, and a 'src/obj/' is as any other
+    /// (#3195).
     static fn isSkipped(_ directory: String) -> Bool {
-        let name = Path.fileName(directory)
-        // vendor/ holds copies of dependencies, which their packages compile.
-        return name.hasPrefix(".") || name == "bin" || name == "obj" || name == "target" || name == "vendor" || name == "node_modules"
-            || LspWorkspace.isGeneratorSnapshot(directory)
+        return LanguageProjects.skipped(Path.fileName(directory)) && !LspWorkspace.isCompiledWhole(directory) || LspWorkspace.isGeneratorSnapshot(directory)
+    }
+
+    /// Whether a directory is in the 'src/', 'tests/' or 'benches/' of a
+    /// package.
+    static fn isCompiledWhole(_ directory: String) -> Bool {
+        var at = Path.directory(directory)
+        while !at.isEmpty {
+            let up = Path.directory(at)
+            let name = Path.fileName(at)
+            if (name == "src" || PackageBuilder.harnessDirectories.contains(name)) && ManifestFiles.has(up, ManifestFiles.packageFile) {
+                return true
+            }
+
+            if up == at {
+                break
+            }
+
+            at = up
+        }
+
+        return false
     }
 
     /// The source files under a folder, skipping build output, dependencies

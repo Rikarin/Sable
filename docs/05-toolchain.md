@@ -617,6 +617,13 @@ was ended from outside, as its status shows after Git Bash's `kill` or
 `timeout`, is not finished too; one that ends in any other way without saying
 how its test did has failed, with its exit status.
 
+`--in-process` runs all of them in one process, one after another, up to the
+first that fails, with the same events, reports and `--timeout`: that a test is
+over its time ends the process, and with it the run. A harness for WASI, the
+browser or a phone runs there by itself, and an option that needs `sable test`
+to follow it (`--junit`, `--trx`, `--json`, `--timeout`, `--coverage`,
+`--attachments`, `--bless`) is refused for such a target.
+
 A run's property tests have the same cases each time, so that it fails for what
 was changed and not by chance. `--seed <n>`, or SABLE_TEST_SEED, makes them of
 another seed, as a failure gives it; `random` chooses one. `--cases-scale <f>`,

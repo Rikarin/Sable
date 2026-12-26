@@ -276,3 +276,171 @@ wait stopped file first
 wait stopped file second
 signal stopped QUIT
 end stopped
+//=== what-a-command-is-handed-to-ends-with-a-sable-that-is-killed
+//@ steps
+//@ timeout: 1200
+//@ env: SABLE_HOME={case}/home
+// #3023: the 'sable' of a pinned toolchain, here a program that waits; a tool;
+// and a package's command.
+cd home/toolchains/7.7.7
+sable build -q ../../../waits/sable.sb | -
+cd home/bin
+sable build -q ../../waits/sable-waits.sb | -
+cd pinned
+start handed sable build
+wait handed file started
+$ {python} -I -c "import os; os.kill({handed.pid}, 9)"
+until ^\['gone'\]$ -- $ {python} -I ../ended.py started
+kill handed
+cd tools
+start tool sable -q tool run waits
+wait tool file started
+$ {python} -I -c "import os; os.kill({tool.pid}, 9)"
+until ^\['gone'\]$ -- $ {python} -I ../ended.py started
+kill tool
+cd plain
+start command sable waits
+wait command file started
+$ {python} -I -c "import os; os.kill({command.pid}, 9)"
+until ^\['gone'\]$ -- $ {python} -I ../ended.py started
+kill command
+//--- home/toolchains/7.7.7/.keep
+//--- home/bin/.keep
+//--- plain/.keep
+//--- pinned/sable-toolchain
+7.7.7
+//--- waits/sable.sb
+module Main
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+fn main() {
+    try! File.write("starting", "\(Process.id())")
+    try! File.move(from: "starting", to: "started")
+    // For longer than the case looks, and not for ever where it fails.
+    Thread.sleep(.seconds(180))
+}
+//--- waits/sable-waits.sb
+module Main
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+fn main() {
+    try! File.write("starting", "\(Process.id())")
+    try! File.move(from: "starting", to: "started")
+    // For longer than the case looks, and not for ever where it fails.
+    Thread.sleep(.seconds(180))
+}
+//--- tools/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "tools",
+    version: "0.1.0",
+    tools: [.package(.path("cmds", "cmds"))],
+}
+//--- tools/src/lib.sb
+module Tools
+//--- tools/cmds/package.sb
+import Sable.Build
+
+let manifest = Package { name: "cmds", version: "0.1.0", targets: [.executable("waits", path: "src/main.sb")] }
+//--- tools/cmds/src/main.sb
+module Main
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+fn main() {
+    try! File.write("starting", "\(Process.id())")
+    try! File.move(from: "starting", to: "started")
+    // For longer than the case looks, and not for ever where it fails.
+    Thread.sleep(.seconds(180))
+}
+//--- ended.py
+import os, subprocess, sys
+
+def runs(process):
+    """Whether it runs: one that has ended and that no one has asked after does not."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, process))
+        return handle.value is not None and kernel.WaitForSingleObject(handle, 0) != 0
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{process}/stat", encoding="utf-8", errors="replace") as stat:
+                return stat.read().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process)], capture_output=True, text=True).stdout.strip()
+    return state != "" and state[0] != "Z"
+
+print(["runs" if runs(int(open(name).read())) else "gone" for name in sys.argv[1:]])
+//=== what-a-command-is-handed-to-is-waited-for-when-it-is-interrupted
+//@ steps
+//@ timeout: 1200
+//@ env: SABLE_HOME={case}/home
+// Ctrl-C is the program's, as that of 'sable run' is: it ends in its own time,
+// with its own exit status, and so does 'sable'.
+cd home/toolchains/7.7.7
+sable build -q ../../../ends/sable.sb | -
+cd home/bin
+sable build -q ../../ends/sable-ends.sb | -
+cd pinned
+start handed sable run
+wait handed ^ready$
+signal handed INT
+end handed
+cd plain
+start command sable ends
+wait command ^ready$
+signal command INT
+end command
+//--- home/toolchains/7.7.7/.keep
+//--- home/bin/.keep
+//--- plain/.keep
+//--- pinned/sable-toolchain
+7.7.7
+//--- ends/sable.sb
+module Main
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+fn main() async {
+    let signals = try! Signals.on([.Interrupt])
+    print("ready")
+    try! Console.flush()
+    for await _ in signals {
+        Thread.sleep(.milliseconds(300))
+        print("ended in its own time")
+        try! Console.flush()
+        Process.exit(3)
+    }
+}
+//--- ends/sable-ends.sb
+module Main
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+fn main() async {
+    let signals = try! Signals.on([.Interrupt])
+    print("ready")
+    try! Console.flush()
+    for await _ in signals {
+        Thread.sleep(.milliseconds(300))
+        print("ended in its own time")
+        try! Console.flush()
+        Process.exit(3)
+    }
+}

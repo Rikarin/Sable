@@ -3838,26 +3838,36 @@ with the same checks and debug information share one entry. (The release
 profile's library — `-O3`, ThinLTO bitcode, no debug information, no
 `DEBUG` — is compiled differently, so has its own.)
 
-*In parts* (#1192). LLVM has all of such a library to generate, where a
-release build leaves its code generation to the link, which does it for what
-the program uses alone, and on every thread. So a large one is split after
+*In parts* (#1192). LLVM has all of such a library to generate. A release
+build leaves that to the link, which generates each module on one thread, and
+the whole of it again when the program uses another name of it (the module's
+key in `cache/thinlto` has what is used); with the library one module, most of
+a release link was that one thread (#4324). So a large library is split after
 its SIL passes (`UnitParts.emitLibrary`), as an optimized unit compiled again
 is (`UnitParts.groups`, above): at most 16 parts of 60,000 SIL instructions or
 more, each a run of its files, compiled side by side to objects of the one
 archive (`std.o`, `std.1.o`, …). Each is compiled as soon as it is written
 (`LibraryCompiler`), and the next is written once fewer than `-j` compile, so
 that the IR of a few is held at once and not of all (#3921); the last one done
-writes the entry, once the unit's records are known. How it is split hangs on its code alone,
-not on `-j`. A linker takes from an archive the objects something names, and
-the shared part registers what the library has for the whole of it, so each
-other part names it (`EmitPart.anchor`) and it is never left out. The SIL
-passes inline across the parts; LLVM does not. On a loaded 24-thread Windows
-machine, a program whose package has a table of 1,200 C functions, from an
-empty cache: 243 s before and 116 s in parts, its release build 129 s to
+writes the entry, once the unit's records are known. How it is split hangs on
+its code alone, not on `-j`. A linker takes from an archive the objects
+something names, and the shared part registers what the library has for the
+whole of it, so each other part names it (`EmitPart.anchor`) and it is never left out. The SIL
+passes inline across the parts; LLVM does not, but for ThinLTO at a release
+build's link. A library compiled optimized with no ThinLTO for an optimized
+program (`lto = "off"`) stays whole, as nothing would. On a loaded 24-thread
+Windows machine, a program whose package has a table of 1,200 C functions,
+from an empty cache: 243 s before and 116 s in parts, its release build 129 s to
 148 s (processor cycles 765 and 750 thousand million, the release build's
-480 to 530: the parts are a gain of time, not of work). With the standard
-library's entries there, as a release of the compiler has them, 5.7 s and
-its release build 11.4 s.
+480 to 530: the parts are a gain of time, not of work). In parts too (#4324),
+the release build of a package that prints one localized message
+(`Sable.Globalization`, `Sable.Localization`; loaded, from an empty cache)
+takes 126 s rather than 302 s (the library's code generation no longer waits
+100 s, the link takes 36 s rather than 111 s), and once a line that calls
+another function of the library is added 9 s rather than 121 s; its program is
+2% larger, and 26 of the library's benchmarks linked so take 0.98 of the time.
+With the standard library's entries there, as a release of the compiler has
+them, 5.7 s and its release build 11.4 s.
 
 *What a dev program gets from it.* Every check the profile asks for: the
 library is parsed with the program's `DEBUG`/`RELEASE` and lowered from the

@@ -979,3 +979,62 @@ for name in ("words", "largest"):
 shutil.rmtree("target")
 build("-j", "4", SABLE_FIRST_PART_SIZE="1000000")
 print("whole:", len(objects()) == 0)
+//=== a-large-library-is-optimized-in-parts-for-a-release-build
+//@ steps
+//@ env: SABLE_CHECK_LEAKS=1
+//@ timeout: 1800
+// #4324: ThinLTO generates a module on one thread and whole, so a library's
+// unit is several objects of its archive in a release build too: the same
+// bytes whatever '-j' is, and each compiled as soon as it is written
+// (#4326). A program that then calls another function of the library is
+// linked with the objects there are.
+$ {python} -I library.py {sable}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Sable.Text
+
+protocol Named { fn name() -> String }
+
+struct Word: Named {
+    let text: String
+    fn name() -> String => text.trimmed()
+}
+
+fn main() {
+    let words = "b, a,c".split(",").map { Word { text: $0 } }
+    let any: any Named = words[1]
+    print("\(words.map { $0.name() }.sorted().joined("+")) \((any as? Word)?.text ?? "none")")
+}
+//--- library.py
+import hashlib, os, re, shutil, subprocess, sys
+
+def build(home, *options):
+    environment = {**os.environ, "SABLE_HOME": os.path.abspath(home)}
+    done = subprocess.run([sys.argv[1], "build", "--release", *options], env=environment, capture_output=True, text=True, encoding="utf-8")
+    if done.returncode != 0:
+        print(done.stdout + done.stderr)
+    ran = subprocess.run([os.path.join("target", "release", "app")], capture_output=True, text=True, encoding="utf-8")
+    print(ran.returncode, ran.stdout.strip())
+
+def objects(home):
+    found = {}
+    for directory, _, files in os.walk(os.path.join(home, "cache")):
+        for file in files:
+            if re.fullmatch(r"std(\.\d+)?\.(obj|o)", file):
+                found[file] = hashlib.sha256(open(os.path.join(directory, file), "rb").read()).hexdigest()
+    return found
+
+build("one", "-j", "1")
+shutil.rmtree("target")
+build("four", "-j", "4")
+print("parts:", 1 < len(objects("one")) <= 16, "the same bytes:", objects("one") == objects("four"))
+with open(os.path.join("src", "main.sb"), encoding="utf-8") as file:
+    text = file.read()
+with open(os.path.join("src", "main.sb"), "w", encoding="utf-8", newline="") as file:
+    file.write(text.replace("fn main() {", "fn main() {\n    print(\"x y\".uppercased().split(\" \").count)"))
+build("four", "-j", "4")

@@ -1,0 +1,140 @@
+//@ run: run
+// A generator's body is lent what the generator captured at each step, not
+// given copies (#2121).
+//=== a-generators-step-retains-nothing
+//@ stderr: grep -o sable: allocations \d+, retains \d+
+//@ env: SABLE_STATS=1
+module Test
+final class Node {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+fn walk(_ a: Node, _ b: Node, _ xs: Int[], _ n: Int) -> some Sequence<Int> {
+    var i = 0
+    while i < n {
+        yield i + a.n + b.n + xs[i % 2]
+        i += 1
+    }
+}
+
+fn walkDeferred(_ a: Node, _ b: Node, _ n: Int) -> some Sequence<Int> {
+    defer { _ = a.n }
+    var i = 0
+    while i < n {
+        yield i + a.n + b.n
+        i += 1
+    }
+}
+
+@main
+fn main() {
+    let x = Node(1)
+    let y = Node(2)
+    var t = 0
+    for v in walk(x, y, [1, 2], 1000) {
+        t += v
+    }
+
+    for v in walkDeferred(x, y, 1000) {
+        t += v
+    }
+
+    print("\(t)")
+}
+//=== a-generator-keeps-what-it-captured-until-it-is-let-go
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Node {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("\(n) goes") }
+}
+
+enum Stop: Error { now }
+
+fn walk(_ a: Node, _ n: Int) -> some Sequence<Node> {
+    for i in 0..<n {
+        yield i == 0 ? a : Node(a.n + i)
+    }
+}
+
+fn throwing(_ a: Node, _ n: Int) throws -> some Sequence<Int> {
+    for i in 0..<n {
+        if i == 2 {
+            throw Stop.now
+        }
+
+        yield a.n + i
+    }
+}
+
+fn deferred(_ a: Node) -> some Sequence<Int> {
+    defer { print("done with \(a.n)") }
+    yield a.n
+    yield a.n + 1
+}
+
+// What the body calls lets go of all others that hold the captured object.
+final class Box {
+    var node: Node?
+    init(_ node: Node) { self.node = node }
+}
+
+fn reaching(_ node: Node, _ box: Box) -> some Sequence<Int> {
+    box.node = none
+    yield node.n
+    yield node.n + 1
+}
+
+@main
+fn main() {
+    for node in walk(Node(1), 3) {
+        print("at \(node.n)")
+    }
+
+    do {
+        for try v in throwing(Node(10), 5) {
+            print("v \(v)")
+        }
+    } catch {
+        print("thrown")
+    }
+
+    for v in deferred(Node(20)) {
+        print("v \(v)")
+        break
+    }
+
+    let box = Box(Node(30))
+    for v in reaching(box.node!, box) {
+        print("v \(v)")
+    }
+
+    var first = walk(Node(40), 2).makeIterator()
+    _ = first.next()
+    var second = first
+    print("\(second.next()!.n) \(first.next()!.n)")
+}
+//=== an-async-generator-keeps-what-it-captured-while-it-waits
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Node {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+async fn walk(_ a: Node, _ name: String, _ n: Int) -> some AsyncSequence<String> {
+    for i in 0..<n {
+        await Task.yield()
+        yield "\(name) \(a.n + i)"
+    }
+}
+
+@main
+async fn main() {
+    for await v in walk(Node(1), "n", 3) {
+        print(v)
+    }
+}

@@ -5677,6 +5677,11 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   A service given up on runs on, and a program's end waits for its tasks:
   `runToExit` ends the process all the same, and is how a daemon's main
   ends.
+- **Health checks.** A check is waited for in the same way, each time a
+  report is made (`Attempts`): until it ends, its timeout passes or the
+  report's own task is canceled, then canceled and left. One left that goes
+  on is not run again beside itself, but waited for by the next report,
+  within the same timeout.
 - **Signals.** SIGTERM and SIGINT stop the host, SIGHUP reloads it (or stops
   it, by option; on Windows, where it is the console closing, always). A
   SIGINT while stopping ends the program with status 130 — by the process's

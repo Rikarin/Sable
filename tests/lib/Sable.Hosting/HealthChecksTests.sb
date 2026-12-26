@@ -126,3 +126,67 @@ fn publishingIsEveryThirtySecondsAfterFiveByDefault() {
     let options = HealthCheckPublishing()
     expect(options.delay == .seconds(5) && options.period == .seconds(30))
 }
+
+// A check that does not end when its task is canceled, but as it is let go.
+@immutable
+final class Deaf: HealthCheck {
+    let record: Record
+    let letGo: Promise<Bool, Never> = Promise()
+
+    init(_ record: Record) {
+        self.record = record
+    }
+
+    async fn check() throws -> HealthCheckResult {
+        record.add("check")
+        _ = await letGo.value()
+        return .healthy()
+    }
+}
+
+@test
+async fn aCheckThatIgnoresItsCancellationIsNotWaitedForPastItsTimeout() throws {
+    let clock = TestClock()
+    let record = Record()
+    let deaf = Deaf(record)
+    let checks = HealthChecks(clock: clock)
+    checks.add(HealthCheckRegistration("deaf", deaf, timeout: .seconds(1)))
+    checks.add("self") { HealthCheckResult.healthy() }
+    // It goes on past the first report, and is not run beside itself.
+    for _ in 0..<2 {
+        let making = Task.spawn { await checks.report() }
+        try await clock.waitForSleepers(1)
+        await clock.advance(by: .seconds(1))
+        let report = await making.value
+        expect(report.status == .Unhealthy && report.entries[0].description == "the check took longer than 1s")
+        expect(report.entries[1].status == "Healthy")
+        expect(record.count("check") == 1)
+    }
+
+    deaf.letGo.succeed(true)
+    expect((await checks.report()).status == .Healthy)
+    expect(record.count("check") == 2)
+}
+
+@test
+async fn aReportCanceledIsMadeAtOnce() {
+    let record = Record()
+    let deaf = Deaf(record)
+    let checks = HealthChecks()
+    checks.add(HealthCheckRegistration("deaf", deaf, failureStatus: .Degraded))
+    let making = Task.spawn { await checks.report() }
+    await record.awaitLine("check")
+    making.cancel()
+    let report = await making.value
+    expect(report.status == .Degraded && report.entries[0].description == "the check was canceled before it ended")
+    deaf.letGo.succeed(true)
+}
+
+@test
+async fn aCheckSeesTheTaskLocalsOfWhoAsks() {
+    let request = TaskLocal("none")
+    let checks = HealthChecks()
+    checks.add("request") { HealthCheckResult.healthy(request.value) }
+    let report = await request.withValue("r-17") { await checks.report() }
+    expect(report.entries[0].description == "r-17")
+}

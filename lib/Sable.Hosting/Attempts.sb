@@ -1,0 +1,99 @@
+module Sable.Hosting
+
+import Sable.Concurrency
+import Sable.Time
+
+// How an attempt ended: with what it gave, or given up on.
+union Attempt<T: Sendable>: Sendable {
+    Done(value: T)
+    TimedOut
+    Canceled
+}
+
+// Something the host asks for again and again, a check, a publisher, that may
+// not end when it is told to. Each attempt is a task of its own, as a step of
+// a service is (`ServiceStep`), which is waited for until it ends, its limit
+// has passed or the one that asks is canceled; past that it is canceled and
+// left. There is only one left at a time: the next begins once it has ended.
+@immutable
+final class Attempts {
+    let left: Mutex<Ending[]>
+
+    init() {
+        left = Mutex([])
+    }
+
+    // What the body gives, with the task-locals of the one that asks. The
+    // wait for what was left before counts against the limit.
+    async fn run<T: Sendable>(within limit: Duration?, _ clock: HealthClock, _ body: @escaping @Sendable async () -> T) -> Attempt<T> {
+        let ended = Promise<Attempt<T>, Never>()
+        let ending = Ending()
+        let earlier = left.withLock { $0 }
+        let locals = TaskLocals.capture()
+        let running = Task.detached(priority: Task.currentPriority) {
+            for each in earlier {
+                await each.wait()
+            }
+
+            if !Task.isCanceled {
+                ended.succeed(.Done(value: await locals.run(body)))
+            }
+
+            ending.set()
+        }
+
+        var timer: Task<Void>? = none
+        if let most = limit {
+            timer = Task.spawn {
+                if await clock.sleep(for: most) {
+                    ended.succeed(.TimedOut)
+                }
+            }
+        }
+
+        let end = await withTaskCancellationHandler(operation: { await ended.value() }, onCancel: { ended.succeed(.Canceled) })
+        timer?.cancel()
+        if case .Done(_) = end {
+            return end
+        }
+
+        running.cancel()
+        left.withLock { (all: inout Ending[]) in
+            all = all.filter { !$0.isSet }.toArray()
+            all.append(ending)
+        }
+
+        return end
+    }
+}
+
+// The end of a task, to be waited for by one that may be canceled.
+@immutable
+final class Ending {
+    let reached: Atomic<Bool>
+    let changed: WaitList
+
+    init() {
+        reached = Atomic(false)
+        changed = WaitList()
+    }
+
+    var isSet: Bool => reached.load()
+
+    fn set() {
+        reached.store(true)
+        changed.wakeAll()
+    }
+
+    // Until it is reached, or the running task is canceled.
+    async fn wait() {
+        while !Task.isCanceled {
+            let ticket = changed.ticket
+            if isSet {
+                return
+            }
+
+            await changed.parkCancellably(since: ticket)
+        }
+    }
+}

@@ -130,10 +130,16 @@ extension FunctionLowering {
                 location = around
             }
 
-            return holdingRegions(bound)
+            return checked(bound, holdingRegions(bound))
         }
 
-        return holdingRegions(bound)
+        return checked(bound, holdingRegions(bound))
+    }
+
+    /// What a use was lowered to, with the hop it waits for (checkHopped).
+    fn checked(_ bound: BoundExpression, _ given: SilValue?) -> SilValue? {
+        checkHopped(bound)
+        return given
     }
 
     /// Lowers an expression, whose regions go as it is done where nothing it
@@ -297,7 +303,7 @@ extension FunctionLowering {
             return optionalChain(
                 access,
                 receiver,
-                { through in BoundFieldAccess(access.syntax, through, access.field, type: flatten ? reached : reached.underlyingType) },
+                { through in BoundFieldAccess(access.syntax, through, access.field, type: flatten ? reached : reached.underlyingType, crosses: access.crosses) },
                 flatten: flatten
             )
         }
@@ -333,7 +339,7 @@ extension FunctionLowering {
                 bound,
                 chainedFrom,
                 { through in
-                    let made = BoundIndexAccess(flatIndex.syntax, flatIndex.type, through, flatIndex.indices)
+                    let made = BoundIndexAccess(flatIndex.syntax, flatIndex.type, through, flatIndex.indices, crosses: flatIndex.crosses)
                     made.subscriptFunction = flatIndex.subscriptFunction
                     made.substitution = flatIndex.substitution
                     return made
@@ -748,7 +754,7 @@ extension FunctionLowering {
                 conversion,
                 chainedFrom,
                 { through in
-                    let made = BoundIndexAccess(chainedIndex.syntax, chainedIndex.type, through, chainedIndex.indices)
+                    let made = BoundIndexAccess(chainedIndex.syntax, chainedIndex.type, through, chainedIndex.indices, crosses: chainedIndex.crosses)
                     made.subscriptFunction = chainedIndex.subscriptFunction
                     made.substitution = chainedIndex.substitution
                     return made
@@ -1091,7 +1097,7 @@ extension FunctionLowering {
         // module's computed variable's is. On a generic type named with
         // its arguments, 'MemoryLayout<Int>.size', the getter is the instance for them.
         if fieldSymbol.isComputed, fieldSymbol.isStatic || fieldSymbol.containingSymbol is ModuleSymbol, let staticGetter = generator.getterOf(fieldSymbol) {
-            let getterCall = BoundCall(access.syntax, none, staticGetter, [], type: access.type)
+            let getterCall = BoundCall(access.syntax, none, staticGetter, [], type: access.type, crosses: access.crosses)
             getterCall.substitution = access.substitution
             return ExpressionCase(expression(getterCall))
         }
@@ -1843,7 +1849,7 @@ extension FunctionLowering {
             return afterRightSide(assigning, {
                 self.assignment(BoundAssignment(
                     assigning.syntax,
-                    BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type),
+                    BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type, crosses: FunctionLowering.knownCrossing(requirement)),
                     assigning.value
                 ))
             })
@@ -1917,7 +1923,7 @@ extension FunctionLowering {
 
             var arguments = subscripted.indices
             arguments.append(assigning.value)
-            let setterCall = BoundCall(assigning.syntax, subscripted.receiver, setter, arguments)
+            let setterCall = BoundCall(assigning.syntax, subscripted.receiver, setter, arguments, crosses: FunctionLowering.knownCrossing(subscripted))
             setterCall.substitution = SilGen.witnessing(subscripted.substitution, written, subscriptSymbol)
             if expression(setterCall) == none {
                 return none
@@ -2714,7 +2720,7 @@ extension FunctionLowering {
             var back: SilValue? = none
             let crossed = isolatedRead(access)
             if crossed != .None {
-                back = hopInto(crossed == .Main ? none : reference, [])
+                back = hopInto(crossed == .Main ? none : reference, [], for: access)
             }
 
             let loaded = readField(emit(RefElementAddrInst(reference, index)), access)
@@ -3061,7 +3067,7 @@ extension FunctionLowering {
 
         // 'N<O>.made = 3': the setter is the instance for the type it is
         // named on, as the getter is (#1738).
-        let call = BoundCall(syntax, receiver, setter, [value])
+        let call = BoundCall(syntax, receiver, setter, [value], crosses: FunctionLowering.knownCrossing(property))
         if setter.isStatic {
             call.substitution = property.substitution
         }
@@ -3115,7 +3121,7 @@ extension FunctionLowering {
         // an assignment to it is ('box.add(x)' in a protocol's mutating
         // extension method, #815).
         if let requirement = target as? BoundFieldAccess, let holder = requirement.receiver, let own = propertyWitness(requirement.field, holder) {
-            return address(BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type), &borrows)
+            return address(BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type, crosses: FunctionLowering.knownCrossing(requirement)), &borrows)
         }
 
         // 'count' in a protocol's extension, 'T.count', changed in part or

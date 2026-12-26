@@ -10,9 +10,11 @@ module Compiler.SIL
 // its caller may run on different threads. A call that stays inside the
 // actor, or to what is 'nonisolated', does not hop.
 //
-// Where code runs, 'Binder.executor(of:)', and what crosses from there,
-// 'Binder.crossing', are the binder's to answer: it refuses what does not
-// wait, and here the same is asked to place the hops (#2105).
+// What crosses is the binder's to answer, which refuses what does not wait: it
+// records it on the node of each use, 'BoundExpression.crosses', and here the
+// hops are placed by that (#2105). The rule itself, 'Binder.crossing', is
+// asked only of what no binder saw: the witness that specializing found for a
+// requirement, and the calls lowering makes itself, as a thunk's.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -71,19 +73,42 @@ extension SilGen {
 }
 
 extension FunctionLowering {
-    /// Where a call to 'callee' on 'receiver' from here must hop: its actor's
-    /// object (the receiver), the main actor, or nowhere. Only an async
+    /// What a node made to use another member than the one the binder saw, the
+    /// witness of a requirement or its getter, takes of its answer: where the
+    /// use crosses. That it does not says nothing of the other member.
+    static fn knownCrossing(_ at: BoundExpression) -> Crossing? => at.crosses == .None ? none : at.crosses
+
+    /// Where a call to 'callee', the call's own function or what meets it here,
+    /// must hop: its actor's object (the receiver), the main actor, or nowhere. Only an async
     /// function hops: the binder made a crossing call await, so it is in one.
     /// The main actor's initializers hop as its functions do, and so do its
     /// operators, wherever they are used (#3626); an actor's own
     /// run where they are called, as nobody else has the actor yet.
-    fn crossing(_ callee: FunctionSymbol, _ receiver: BoundExpression?) -> Crossing {
+    fn crossing(_ call: BoundCall, _ callee: FunctionSymbol) -> Crossing {
         // A subscript written '=> e' is its own getter.
         if !function.type.isAsync || !Binder.takesTurns(callee) {
             return .None
         }
 
-        return Binder.crossing(callee, receiver, from: executor)
+        if let known = callee === call.function ? call.crosses : FunctionLowering.knownCrossing(call) {
+            return known
+        }
+
+        return Binder.crossing(callee, call.receiver, from: executor)
+    }
+
+    /// Stops a debug build of the compiler at a use the binder made wait for
+    /// an actor that was lowered with no hop to it: a node lowering made in
+    /// another's place without what that one recorded, or a way to lower it
+    /// that does not ask.
+    fn checkHopped(_ use: BoundExpression) {
+        #if DEBUG
+        guard let crosses = use.crosses, crosses != .None, function.type.isAsync, current != none, !failed, !hopped.contains(use.syntax), !((use as? BoundCall)?.function.isConst ?? false) else {
+            return
+        }
+
+        assertionFailure("'\(use.syntax.text.trimmed())' in '\(symbol.name)' goes to \(crosses == .Main ? "the main actor" : "an actor"), and was lowered with no hop to it")
+        #endif
     }
 
     /// Where the code being lowered runs, as far as its hops can count on it.
@@ -91,10 +116,14 @@ extension FunctionLowering {
 
     /// Whether a requirement called, or read, on an 'any P' is the main
     /// actor's and this code runs elsewhere: the same question, of a member
-    /// whose witness is not known here.
-    fn crossesOnExistential(_ requirement: Symbol?) -> Bool {
+    /// whose witness is not known here. 'at': the use.
+    fn crossesOnExistential(_ at: BoundNode, _ requirement: Symbol?) -> Bool {
         guard let member = requirement, function.type.isAsync else {
             return false
+        }
+
+        if let known = (at as? BoundExpression)?.crosses {
+            return known == .Main
         }
 
         return Binder.crossing(member, none, from: executor) == .Main
@@ -102,12 +131,12 @@ extension FunctionLowering {
 
     /// An initializer nobody wrote is lowered where it is called: one of the
     /// main actor's there, its fields' initial values too.
-    fn onMainFor(_ initializer: FunctionSymbol, _ lower: () -> SilValue?) -> SilValue? {
-        if crossing(initializer, none) == .None {
+    fn onMainFor(_ call: BoundCall, _ initializer: FunctionSymbol, _ lower: () -> SilValue?) -> SilValue? {
+        if crossing(call, initializer) == .None {
             return lower()
         }
 
-        let back = hopInto(none, [])
+        let back = hopInto(none, [], for: call)
         let made = lower()
         if current != none {
             hopBack(back, made)
@@ -123,7 +152,7 @@ extension FunctionLowering {
             return .None
         }
 
-        return Binder.crossing(access.field, access.receiver, from: executor)
+        return access.crosses ?? Binder.crossing(access.field, access.receiver, from: executor)
     }
 
     /// The actor whose state an assignment writes, from an async closure
@@ -138,7 +167,7 @@ extension FunctionLowering {
         var target: BoundExpression? = assignment.target
         while let at = target {
             if let access = at as? BoundFieldAccess {
-                switch Binder.crossing(access.field, access.receiver, from: .Anywhere) {
+                switch access.crosses ?? Binder.crossing(access.field, access.receiver, from: .Anywhere) {
                     case .Main:
                         return (actorValue: none, main: true)
                     case .Actor:
@@ -172,7 +201,7 @@ extension FunctionLowering {
         }
 
         if written.main {
-            let back = hopInto(none, [])
+            let back = hopInto(none, [], for: assignment.target)
             let result = lower()
             if current != none {
                 hopBack(back, none)
@@ -185,7 +214,7 @@ extension FunctionLowering {
             return lower()
         }
 
-        let back = hopInto(actorValue, [])
+        let back = hopInto(actorValue, [], for: assignment.target)
         end(actorValue)
         let result = lower()
         if current != none {
@@ -201,15 +230,19 @@ extension FunctionLowering {
             return readField(address, access)
         }
 
-        let back = hopInto(none, [])
+        let back = hopInto(none, [], for: access)
         let loaded = readField(address, access)
         hopBack(back, loaded)
         return loaded
     }
 
     /// Before a call into an actor: where the task runs now, kept to go
-    /// back to; the arguments shared; the hop. What to hop back to.
-    fn hopInto(_ given: SilValue?, _ arguments: SilValue[]) -> SilValue {
+    /// back to; the arguments shared; the hop. What to hop back to. 'use': what
+    /// it is for.
+    fn hopInto(_ given: SilValue?, _ arguments: SilValue[], for use: BoundNode) -> SilValue {
+        #if DEBUG
+        hopped.insert(use.syntax)
+        #endif
         let back = emit(BuiltinInst("task_actor_current", .int))
         for argument in arguments {
             var isActor = false

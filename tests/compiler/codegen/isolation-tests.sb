@@ -861,3 +861,95 @@ async fn main() {
     print("\(worker.show()) \(worker.isHome) \(worker[1]) \(worker.seen)")
     print(await worker.total())
 }
+//=== a-use-that-waits-hops-however-it-is-lowered
+//@ run: run
+//@ run: run -O3
+// #2105: through a chain, a witness, an existential or a closure, what the
+// binder made wait runs where it belongs.
+module App
+import Sable.Concurrency
+
+@MainActor var home = 0
+@MainActor var seen = 0
+@MainActor var current: Panel? = none
+@MainActor fn here() -> Bool => Thread.current.id == home
+@MainActor var isHome: Bool => here()
+
+protocol Shows: Sendable {
+    fn shown() async -> Bool
+}
+
+@MainActor protocol Panels {
+    var isHome: Bool { get }
+    fn show() -> Bool
+    subscript(_ i: Int) -> Bool { get }
+}
+
+@MainActor final class Panel: Panels, Shows {
+    static var made = 0
+    static var isThere: Bool => here()
+    var n = 0
+    var next: Panel? = none
+    init() { Panel.made += here() ? 1 : 100 }
+    var isHome: Bool => here()
+    fn show() -> Bool => here()
+    fn shown() async -> Bool => here()
+    subscript(_ i: Int) -> Bool => here() && i == 1
+    operator + (a: Panel, b: Panel) -> Bool => here()
+}
+
+// Its initial value is the main actor's, whoever makes one.
+final class Lazily {
+    @MainActor var made: Bool = here()
+}
+
+actor Counter {
+    var n = 0
+    var items: Dictionary<String, Int> = ["a": 1]
+    fn add(_ by: Int) -> Int { n += by
+        return n }
+    fn all() async -> Int {
+        let run: async () -> Int = { await self.add(1) + self.n + (self.items["a"] ?? 0) }
+        return await run()
+    }
+    subscript(_ k: String) -> Int? => items[k]
+}
+
+fn asks<T: Shows>(_ t: T) async -> Bool => await t.shown()
+fn panels<T: Panels & Sendable>(_ t: T) async -> Bool {
+    let a = await t.show()
+    let b = await t.isHome
+    let c = await t[1]
+    return a && b && c
+}
+fn erased(_ t: any Panels & Sendable) async -> Bool {
+    let a = await t.show()
+    let b = await t.isHome
+    let c = await t[1]
+    return a && b && c
+}
+
+fn away(_ p: Panel, _ c: Counter) async {
+    let maybe: Panel? = p
+    let first = (await maybe?.show()) ?? false
+    let second = (await maybe?.isHome) ?? false
+    let third = (await maybe?[1]) ?? false
+    print("\(first) \(second) \(third)")
+    print("\(await isHome) \(await Panel.isThere) \(await Panel.made) \(await seen)")
+    print("\(await (p + p)) \(await asks(p)) \(await panels(p)) \(await erased(p))")
+    let l = Lazily()
+    print(await l.made)
+    let q = await Panel()
+    print("\(await q.show()) \(await Panel.made) \(await q.next == none)")
+    print("\(await c.add(2)) \(await c.n) \(await c["a"] ?? 0) \(await c.all())")
+    let again: Counter? = c
+    print("\((await again?.n) ?? 0) \((await again?.add(1)) ?? 0) \((await again?["a"]) ?? 0)")
+}
+
+@main
+async fn main() {
+    home = Thread.current.id
+    let p = Panel()
+    let c = Counter()
+    await Task.detached { await away(p, c) }.value
+}

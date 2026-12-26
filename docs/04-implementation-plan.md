@@ -2495,7 +2495,8 @@ object dropped by its spawner while the task ran looked like a race.
   calls, closures, function values and property accesses: on which executor
   does this code run, and is that the one the state is of? It is `self`'s,
   so another actor of the same type is another; a closure that a task runs
-  has none; and `SilGenActors.sb` hops by the same answer
+  has none. It records the answer on the node of each use, and
+  `SilGenActors.sb` places the hops by that record
   (`tests/negative/106-where-code-runs.sb`, `107-crossing.sb`,
   `tests/compiler/codegen/isolation-tests.sb`).
 - *What is reached later.* A value stored into a field of an object that

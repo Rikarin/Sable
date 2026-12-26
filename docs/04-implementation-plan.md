@@ -3226,7 +3226,9 @@ member at a time.
   with `prepareRename` (refused for anything the library or the compiler
   declares, and for keywords; the word of an `if let x`, `[x]` or `[weak x]`,
   which reads one variable and declares another, keeps the other's name:
-  `if let x = new`), document symbols, signature help.
+  `if let x = new`; the name in code an `#if` leaves out is offered to be
+  confirmed, or the files that have it are named), document symbols,
+  signature help.
 - Declaration (the definition), type definition (through optionals,
   references and arrays; of a name declared with its type written, the type
   written), implementation (the workspace's types conforming to a

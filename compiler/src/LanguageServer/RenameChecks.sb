@@ -472,6 +472,52 @@ extension LanguageServer {
         return found
     }
 
+    // Disabled code
+    // -----------------------------------------------------------------------
+
+    /// Where the code an '#if' leaves out of some documents has a symbol's
+    /// name as a word (#3144). It is trivia, which nothing binds, so each is
+    /// found by its text alone, a comment's among them. A local's name is
+    /// looked for in the member that declares it and nowhere else; a
+    /// parameter's elsewhere where it can label an argument, before a ':'.
+    static fn disabledUses(_ documents: LspDocument[], _ symbol: Symbol, _ edits: BodyEdits?) -> (document: LspDocument, span: TextSpan)[] {
+        var found: (document: LspDocument, span: TextSpan)[] = []
+        let isInMember = symbol is LocalSymbol || symbol is ParameterSymbol
+        let labels = symbol is ParameterSymbol && LanguageServer.labelsArguments(symbol)
+        let member = symbol.declarations.first.flatMap { SemanticModel.findMember($0.root, $0.span.start) }
+        for document in documents where document.text.contains("#if") && document.text.contains(symbol.name) {
+            var home: TextSpan? = none
+            if isInMember, let own = member {
+                if own.root == document.file.root {
+                    home = own.span
+                } else if let edit = edits?.ofCurrent(document), own.root == edit.old.file.root {
+                    home = TextSpan(from: edit.toNew(TextSpan(start: own.span.start, length: 0)).start, to: edit.toNew(TextSpan(start: own.span.end, length: 0)).start)
+                }
+            }
+
+            for trivia in document.file.root.descendantTrivia() where trivia.kind == SableKind.DisabledTextTrivia.raw {
+                let isHome = home.map { trivia.span.start >= $0.start && trivia.span.end <= $0.end } ?? false
+                if isInMember && !isHome && !labels {
+                    continue
+                }
+
+                let bytes = trivia.text.utf8Bytes()
+                for start in LanguageServer.wordStarts(trivia.text, symbol.name) {
+                    var next = start + symbol.name.utf8Count
+                    while next < bytes.count && bytes[next] == 0x20 {
+                        next += 1
+                    }
+
+                    if !isInMember || isHome || next < bytes.count && bytes[next] == 0x3A {
+                        found.append((document: document, span: TextSpan(start: trivia.span.start + start, length: symbol.name.utf8Count)))
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
     /// Where a name stands in a text's backquoted code spans that are a
     /// name, a dotted name or a call: as any of the names in it, before any
     /// parentheses.

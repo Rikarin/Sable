@@ -742,6 +742,7 @@ extension LanguageServer {
     /// every other that is bound to it by its name (#1364), as none of them
     /// can have another name alone.
     fn rename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        warnings = []
         let (document, offset) = try locate(snapshot, parameters)
         let newName = Lsp.string(parameters, "newName") ?? ""
         if !LanguageServer.isIdentifier(newName) || !SyntaxFacts.canName(SyntaxFacts.keywordKind(newName)) {
@@ -759,7 +760,8 @@ extension LanguageServer {
         }
 
         // The examples of doc comments with the code; their prose's names
-        // apart (#1181). Each place once, in the document as it is.
+        // apart (#1181), and those in what an '#if' leaves out (#3144). Each
+        // place once, in the document as it is.
         var places = Set<String>()
         var code: (document: LspDocument, span: TextSpan)[] = []
         var declared: (uri: String, start: Int)[] = []
@@ -781,6 +783,7 @@ extension LanguageServer {
         }
 
         var prose: (document: LspDocument, span: TextSpan)[] = []
+        var disabled: (document: LspDocument, span: TextSpan)[] = []
         var inputs: (document: LspDocument, span: TextSpan)[] = []
         var unwritable: String[] = []
         for (each, theirEdits, counterparts) in LanguageServer.byAnalysis(searched) {
@@ -796,6 +799,12 @@ extension LanguageServer {
             for use in LanguageServer.proseReferences(documents, symbol!.name) {
                 if places.insert(LanguageServer.placeKey(use.document, use.span)) {
                     prose.append(use)
+                }
+            }
+
+            for use in LanguageServer.disabledUses(documents, symbol!, theirEdits) {
+                if places.insert(LanguageServer.placeKey(use.document, use.span)) {
+                    disabled.append(use)
                 }
             }
 
@@ -846,12 +855,25 @@ extension LanguageServer {
         }
 
         if !unwritable.isEmpty {
-            showOnce("rename", "\(symbol!.name) \(newName) \(unwritable.joined(separator: " "))",
+            warnAsker("rename", "\(symbol!.name) \(newName) \(unwritable.joined(separator: " "))",
                 "'\(symbol!.name)' is also written in files a generator reads, which a rename cannot edit: \(unwritable.joined(separator: ", ")). Rename it there by hand.")
         }
 
+        // Found by their text alone, those are only offered: where the client
+        // cannot ask, it is told which files they are in.
+        if !disabled.isEmpty && !changeAnnotations {
+            var files: String[] = []
+            for use in disabled where !files.contains(shownPath(use.document)) {
+                files.append(shownPath(use.document))
+            }
+
+            warnAsker("rename:disabled", "\(symbol!.name) \(newName) \(files.joined(separator: " "))",
+                "'\(symbol!.name)' is also written where '#if' leaves the code out of this build, which a rename does not edit: \(files.joined(separator: ", ")). If it is the same there, rename it by hand.")
+            disabled = []
+        }
+
         code.append(contentsOf: inputs)
-        return LanguageServer.renameEdit(code, prose, newName, around, changeAnnotations)
+        return LanguageServer.renameEdit(code, prose, disabled, newName, around, changeAnnotations)
     }
 
     /// Every reference in the workspace to a symbol and to each member bound
@@ -937,13 +959,14 @@ extension LanguageServer {
     /// A rename's workspace edit: the code's edits by document, in the
     /// order each document is first met, as LINQ's GroupBy keeps them; and
     /// the names in prose among them, or apart, to be confirmed, where the
-    /// client takes annotated edits.
-    static fn renameEdit(_ code: (document: LspDocument, span: TextSpan)[], _ prose: (document: LspDocument, span: TextSpan)[], _ newName: String,
-        _ around: Dictionary<String, RenameAround>, _ annotations: Bool) -> JsonValue {
+    /// client takes annotated edits. Those in disabled code, which there are
+    /// only for such a client, are apart too.
+    static fn renameEdit(_ code: (document: LspDocument, span: TextSpan)[], _ prose: (document: LspDocument, span: TextSpan)[], _ disabled: (document: LspDocument, span: TextSpan)[],
+        _ newName: String, _ around: Dictionary<String, RenameAround>, _ annotations: Bool) -> JsonValue {
         var uris: String[] = []
         var documents: Dictionary<String, LspDocument> = [:]
         var renames: Dictionary<String, JsonValue[]> = [:]
-        let add = { (document: LspDocument, span: TextSpan, apart: Bool) in
+        let add = { (document: LspDocument, span: TextSpan, apart: String?) in
             let uri = document.uri
             if renames[uri] == none {
                 uris.append(uri)
@@ -952,22 +975,26 @@ extension LanguageServer {
             }
 
             var edit = [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("newText", .Text(value: RenameAround.text(around[LanguageServer.placeKey(document, span)], newName)))]
-            if apart {
-                edit.append(Member("annotationId", .Text(value: "prose")))
+            if let annotation = apart {
+                edit.append(Member("annotationId", .Text(value: annotation)))
             }
 
             renames[uri, default: []].append(.Object(members: edit))
         }
 
         for (document, span) in code {
-            add(document, span, false)
+            add(document, span, none)
         }
 
         for (document, span) in prose {
-            add(document, span, annotations)
+            add(document, span, annotations ? "prose" : none)
         }
 
-        if !annotations || prose.isEmpty {
+        for (document, span) in disabled {
+            add(document, span, "disabled")
+        }
+
+        if !annotations || prose.isEmpty && disabled.isEmpty {
             var changes: Member[] = []
             for uri in uris {
                 changes.append(Member(uri, .Array(items: renames[uri]!)))
@@ -982,13 +1009,20 @@ extension LanguageServer {
             edits.append(.Object(members: [Member("textDocument", .Object(members: [Member("uri", .Text(value: uri)), Member("version", version)])), Member("edits", .Array(items: renames[uri]!))]))
         }
 
-        return .Object(members: [
-            Member("documentChanges", .Array(items: edits)),
-            Member("changeAnnotations", .Object(members: [Member("prose", .Object(members: [
-                Member("label", .Text(value: "Names in documentation")), Member("description", .Text(value: "written in backquotes in a doc comment, found by their text")),
-                Member("needsConfirmation", .Bool(value: true)),
-            ]))])),
-        ])
+        var kinds: Member[] = []
+        let annotate = { (id: String, label: String, description: String) in
+            kinds.append(Member(id, .Object(members: [Member("label", .Text(value: label)), Member("description", .Text(value: description)), Member("needsConfirmation", .Bool(value: true))])))
+        }
+
+        if !prose.isEmpty {
+            annotate("prose", "Names in documentation", "written in backquotes in a doc comment, found by their text")
+        }
+
+        if !disabled.isEmpty {
+            annotate("disabled", "Names in disabled code", "in a branch of an '#if' that this target leaves out, found by their text")
+        }
+
+        return .Object(members: [Member("documentChanges", .Array(items: edits)), Member("changeAnnotations", .Object(members: kinds))])
     }
 
     // Document symbols

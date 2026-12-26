@@ -8,7 +8,6 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Logging
-import Sable.Net.Http
 import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
@@ -970,61 +969,6 @@ fn whatIsPushedHasThePolicyOfEachPipeline() async {
     expect(sink.events[1].property("Card") == sink.events[0].property("Card"))
     expect(sink.events[2].property("Card") == sink.events[0].property("Card"))
     expect(open.events[0].property("Card") == DestructuringPolicy().destructure(card))
-}
-
-// A log of a Seq server that answers with the statuses in turn, and 201
-// after them, through a buffer in the files; tried once each.
-fn toSeq(_ statuses: HttpStatus[], _ buffer: DurableLogBuffer?) -> (LogPipeline, FakeHttpHandler) {
-    let served = FakeHttpHandler()
-    for status in statuses {
-        served.respond(status)
-    }
-
-    served.respond(.created, always: true)
-    var batching = LogBatching()
-    batching.retries = 0
-    let sink = SeqSink("http://seq", client: HttpClient(served))
-    return (LoggerConfiguration().sleeping(on: TestClock()).writeTo(sink, batching: batching, durable: buffer).create(), served)
-}
-
-// What is wrong with a batch stays wrong: it is refused, counted and said,
-// and the next is sent.
-@test(arguments: [HttpStatus.badRequest, .contentTooLarge, .unsupportedMediaType, .unprocessableContent])
-fn aBatchTheServerRefusesDoesNotHoldUpTheNext(_ status: HttpStatus) async {
-    let said = Mutex<String[]>([])
-    SelfLog.enable { line in
-        said.withLock { $0.append(line) }
-    }
-
-    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
-    let (log, served) = toSeq([status], buffer)
-    log.info("poison")
-    await log.flush()
-    expect(buffer.pending().isEmpty)
-    log.info("good")
-    await log.flush()
-    await log.close()
-    SelfLog.disable()
-    expect(served.requests.count == 2 && buffer.pending().isEmpty)
-    expect(log.deliveries[0].failed == 1 && log.deliveries[0].emitted == 1)
-    let lines = said.withLock { $0 }
-    expect(lines.count == 1 && lines[0].contains("refused 1 of 1 events") && lines[0].contains("\(status.code)"), "\(lines)")
-}
-
-// What is wrong with the server, or the way to it, may be put right: the
-// batch stays, and is sent before the next.
-@test(arguments: [HttpStatus.unauthorized, .forbidden, .notFound, .requestTimeout, .tooManyRequests, .internalServerError, .serviceUnavailable])
-fn aBatchTheServerCannotTakeYetIsKept(_ status: HttpStatus) async {
-    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
-    let (log, served) = toSeq([status], buffer)
-    log.info("one")
-    await log.flush()
-    expect(buffer.pending().count == 1 && log.deliveries[0].failed == 0)
-    log.info("two")
-    await log.flush()
-    await log.close()
-    expect(served.requests.count == 3 && buffer.pending().isEmpty)
-    expect(log.deliveries[0].failed == 0 && log.deliveries[0].emitted == 2)
 }
 
 // A buffer has a limit: past it the oldest batches go, counted and said.

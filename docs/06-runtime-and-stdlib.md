@@ -2417,10 +2417,14 @@ Sable.Logging       A structured pipeline, Serilog's shape (below):
                     LogPipeline; MessageTemplate, LogEvent, LogValue,
                     LogContext; formatters (output templates, CLEF, JSON,
                     ECS, OpenTelemetry's); sinks: console, rolling file,
-                    Seq, Elasticsearch, Loki, Splunk, syslog (RFC 5424,
-                    UDP and TCP), OTLP, a Sable.Diagnostics LogSink;
-                    LogSettings (from a configuration's section, JSON or
-                    TOML); Sable.Hosting's useLogPipeline
+                    syslog (RFC 5424, UDP and TCP), a Sable.Diagnostics
+                    LogSink
+Sable.Logging.Http  The pipeline's sinks that send by HTTP: SeqSink,
+                    ElasticsearchSink, LokiSink, SplunkSink, OtlpEventSink
+Sable.Logging.Configuration
+                    The pipeline from a configuration's section, JSON or
+                    TOML: LoggerConfiguration.from, LogSettings and
+                    LogSinkArguments; a host's useLogPipeline
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -2441,7 +2445,8 @@ Sable.Reflect       the reflection surface described above
 Each module is **core** or an **extension**, as `lib/package.sb` lists them
 (`modules: [.core("Sable.IO"), .extension("Sable.Hosting"), ...]`), the one
 list the compiler reads. The extensions are Sable.DependencyInjection,
-Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
+Caching, Hosting, Configuration, Logging, Logging.Http,
+Logging.Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
 Web.Server, Web, Audio, Web.Grpc, Web.Localization, Web.Logging and
 Mediator. A core module never imports
@@ -4634,6 +4639,14 @@ $row
   there were. Sable.Web.Logging's `RequestLoggingMiddleware` logs one event a
   request: a module of its own, so that a program that logs carries no web
   server.
+- **What is not every program's is in modules beside it**, so that a program
+  that logs to its console or a file links no HTTP client, TLS, certificates,
+  configuration or host: 1.2 MB in all on Windows, where it was 12.4.
+  Sable.Logging.Http has the sinks that send by HTTP (`SeqSink`,
+  `ElasticsearchSink`, `LokiSink`, `SplunkSink`, `OtlpEventSink`), and
+  Sable.Logging.Configuration `LoggerConfiguration.from`, `LogSettings` and
+  `useLogPipeline`, whose built-in names are all of the sinks. LibraryTierTests
+  holds `Sable.Logging` to reach none of them.
 - **What it costs** (`benchmarks/library/log-pipeline-file`, a million
   events of two values through a file sink batching 1,000 at a time):
   638 ms on a loaded 24-core Windows machine, about 1.6 million events a

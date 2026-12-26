@@ -134,6 +134,131 @@ fn aChildRoundTripsDataThroughSharedMemoryGuardedByNamedSemaphores() async throw
     answer.close()
 }
 
+// The child's half of the test below: makes one of each and ends there and
+// then, closing none, as one that is killed or traps does.
+@test
+fn childSideOfNamesLeft() throws {
+    guard let names = Environment.variable("SABLE_IPC_TEST_LEAVER") else {
+        return
+    }
+
+    let parts = names.split(separator: ',').map { $0.toString() }
+    let memory = try SharedMemory.create(name: parts[0], size: 64)
+    let semaphore = try NamedSemaphore.create(name: parts[1], initialCount: 3)
+    let event = try NamedEvent.create(name: parts[2], manualReset: true, initiallySet: true)
+    try memory.write([42], at: 0)
+    endHolding(memory, semaphore, event)
+}
+
+// The caller has them still as the process ends.
+fn endHolding(_ memory: SharedMemory, _ semaphore: NamedSemaphore, _ event: NamedEvent) -> Never {
+    Process.exit(memory.isMaker && semaphore.isMaker && event.isMaker ? 7 : 8)
+}
+
+// What a maker that ended without closing left is taken over, or removed and made
+// again (#4061).
+@test
+fn namesAMakerThatEndedLeftAreRecovered() async throws {
+    try skip(if: isWindows(), "a name goes with its last holder on Windows")
+    let program = Environment.executablePath
+    try skip(if: program == none, "this program's path is not known")
+    let names = [unique("m"), unique("q"), unique("e")]
+    let done = try await Command("\(program!)").arguments(["--run-test", "SharedMemoryTests.childSideOfNamesLeft"])
+        .environment("SABLE_IPC_TEST_LEAVER", names.joined(separator: ",")).output()
+    assertEqual(done.status.code, 7, done.errors)
+    expectThrows(saying: IoError.AlreadyExists(path: names[0]).description()) {
+        _ = try SharedMemory.create(name: names[0], size: 64)
+    }
+
+    // As they were left.
+    let memory = try SharedMemory.openOrCreate(name: names[0], size: 64)
+    let semaphore = try NamedSemaphore.openOrCreate(name: names[1], initialCount: 0)
+    let event = try NamedEvent.openOrCreate(name: names[2], manualReset: false)
+    expect(!memory.isMaker && !semaphore.isMaker && !event.isMaker)
+    expect(memory.bytes[0] == 42 && event.isSet && event.manualReset)
+    expect(try semaphore.tryWait())
+    memory.close()
+    semaphore.close()
+    event.close()
+
+    // And made again.
+    try SharedMemory.remove(name: names[0])
+    try NamedSemaphore.remove(name: names[1])
+    try NamedEvent.remove(name: names[2])
+    let newMemory = try SharedMemory.create(name: names[0], size: 8)
+    let newSemaphore = try NamedSemaphore.create(name: names[1], initialCount: 0)
+    let newEvent = try NamedEvent.create(name: names[2], manualReset: false)
+    expect(newMemory.isMaker && newSemaphore.isMaker && newEvent.isMaker)
+    expect(newMemory.bytes[0] == 0 && !newEvent.isSet)
+    newMemory.close()
+    newSemaphore.close()
+    newEvent.close()
+    for (kind, remove) in [("memory", SharedMemory.remove), ("semaphore", NamedSemaphore.remove), ("event", NamedEvent.remove)] {
+        let error = expectThrows { try remove(names[0]) }
+        expect("\(error!)".contains("NotFound"), kind)
+    }
+}
+
+@test
+fn whicheverComesFirstMakesIt() async throws {
+    let name = unique("f")
+    let made = Atomic(0)
+    // All hold theirs until every one has it, so that one alone has made it.
+    let all = (0..<8).map { _ in
+        Task.spawn {
+            let semaphore = try! NamedSemaphore.openOrCreate(name: name, initialCount: 0)
+            let memory = try! SharedMemory.openOrCreate(name: "\(name)m", size: 100)
+            made.add((semaphore.isMaker ? 1 : 0) + (memory.isMaker ? 100 : 0))
+            try! semaphore.release()
+            return semaphore
+        }
+    }
+
+    var held: NamedSemaphore[] = []
+    for task in all {
+        held.append(await task.value)
+    }
+
+    assertEqual(made.load() % 100, 1)
+    let last = try NamedSemaphore.open(name: name)
+    for _ in 0..<8 {
+        expect(try last.tryWait())
+    }
+
+    expect(!(try last.tryWait()))
+    last.close()
+    for semaphore in held {
+        semaphore.close()
+    }
+}
+
+@test
+fn oneThatIsThereIsNotMadeSmaller() throws {
+    let name = unique("s")
+    let made = try SharedMemory.create(name: name, size: 100)
+    let error = expectThrows { _ = try SharedMemory.openOrCreate(name: name, size: 1 << 20) }
+    expect("\(error!)".contains("InvalidData"))
+    let same = try SharedMemory.openOrCreate(name: name, size: 100)
+    expect(same.count >= 100 && !same.isMaker)
+    same.close()
+    made.close()
+    expectThrows(saying: IoError.InvalidInput(path: name).description()) {
+        _ = try SharedMemory.openOrCreate(name: name, size: 0)
+    }
+    expectThrows(saying: IoError.InvalidInput(path: name).description()) {
+        _ = try NamedSemaphore.openOrCreate(name: name, initialCount: -1)
+    }
+    expectThrows(saying: IoError.InvalidInput(path: "a/b").description()) { try NamedEvent.remove(name: "a/b") }
+}
+
+fn isWindows() -> Bool {
+    #if os(windows)
+    return true
+    #else
+    return false
+    #endif
+}
+
 // Each kind of thing has names of its own, on Windows too (#1900).
 @test
 fn sharedMemoryAndASemaphoreMayHaveOneName() throws {

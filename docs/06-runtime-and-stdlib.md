@@ -4734,7 +4734,9 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   on Linux is reserved (`posix_fallocate`), so that a full /dev/shm is an error
   of `create` and no SIGBUS of a write. The mapping is a U8 array as MappedFile's is
   (FILE_MAP_SHARED), written through `write(_:at:)`. The maker removes the
-  name as it closes (POSIX); on Windows a name lives while any handle does.
+  name as it closes (POSIX), and one that ends without closing leaves it:
+  `openOrCreate` takes what is there and `remove` frees the name, of a
+  NamedEvent too. On Windows a name lives while any handle does.
   A wait polls `sem_trywait` / `WaitForSingleObject(0)`, from 50 µs to 10 ms
   apart, so that a task never blocks its thread and a cancel or a timeout is
   heard; no system tells a waiter of another process's release.

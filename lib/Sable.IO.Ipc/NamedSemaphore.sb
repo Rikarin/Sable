@@ -13,8 +13,11 @@ import Sable.Time
 /// system tells a waiter of another process's release): a waiter may wait
 /// up to a hundredth of a second more than it must. The name is up to 30
 /// letters, digits, '.', '_' and '-'. Its maker's `close()` removes the
-/// name (POSIX); a process that has it open keeps it. On Windows it lives
-/// while any process has it. Deeply immutable, so Sendable.
+/// name (POSIX); a process that has it open keeps it. A maker that ends
+/// without closing it, killed or trapped, leaves the name on macOS and
+/// Linux, where `create` then throws AlreadyExists until the machine
+/// restarts: `openOrCreate` takes it as it is, and `remove` frees it. On
+/// Windows it lives while any process has it. Deeply immutable, so Sendable.
 ///
 /// ```sable
 /// let made = try! NamedSemaphore.create(name: "sable-semaphore-example", initialCount: 1)
@@ -30,8 +33,11 @@ import Sable.Time
 public final class NamedSemaphore: Sendable {
     /// Its name.
     public let name: String
+
+    /// Whether this object made it, and so removes its name as it closes.
+    public let isMaker: Bool
+
     let handle: Int
-    let made: Bool
 
     // Whether it is closed (1), and twice how many calls are using the
     // system's semaphore: the last of them to end lets go of it.
@@ -40,7 +46,7 @@ public final class NamedSemaphore: Sendable {
     init(name: String, handle: Int, made: Bool) {
         self.name = name
         self.handle = handle
-        self.made = made
+        self.isMaker = made
         self.uses = Atomic(0)
     }
 
@@ -57,6 +63,44 @@ public final class NamedSemaphore: Sendable {
     /// none.
     public static fn open(name: String) throws(IoError) -> NamedSemaphore {
         return try .opening(name, 0, create: false)
+    }
+
+    /// The semaphore of the name, made with so many to take if there is none:
+    /// `isMaker` says which. One that is there keeps its count.
+    ///
+    /// ```sable
+    /// let first = try! NamedSemaphore.openOrCreate(name: "sable-semaphore-either", initialCount: 1)
+    /// let second = try! NamedSemaphore.openOrCreate(name: "sable-semaphore-either", initialCount: 1)
+    /// assert(first.isMaker && !second.isMaker)
+    /// second.close()
+    /// first.close()
+    /// ```
+    public static fn openOrCreate(name: String, initialCount: Int) throws(IoError) -> NamedSemaphore {
+        if initialCount < 0 {
+            throw .InvalidInput(path: name)
+        }
+
+        return try openOrMake({ () throws(IoError) in try .open(name: name) }, { () throws(IoError) in try .create(name: name, initialCount: initialCount) })
+    }
+
+    /// The name removed, whoever made it: what a maker that ended without
+    /// `close()` left on macOS and Linux. NotFound when there is none. Those
+    /// who have it open keep it; a maker that is still there removes the name
+    /// as it closes, though it is another's by then. On Windows, where a name
+    /// goes with its last holder, this does nothing.
+    public static fn remove(name: String) throws(IoError) {
+        try checkName(name, most: 30)
+        #if !os(windows)
+        let removed = withBytes(name) { at, length in
+            unsafe {
+                return semaphoreRemove(at.address, length)
+            }
+        }
+
+        if !removed {
+            throw .lastSystemError(name)
+        }
+        #endif
     }
 
     static fn opening(_ name: String, _ count: Int, create: Bool) throws(IoError) -> NamedSemaphore {
@@ -179,7 +223,7 @@ public final class NamedSemaphore: Sendable {
             semaphoreClose(handle)
         }
 
-        if made {
+        if isMaker {
             _ = withBytes(name) { bytes, length in
                 unsafe {
                     return semaphoreRemove(bytes.address, length)

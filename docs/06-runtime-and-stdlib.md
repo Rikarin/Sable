@@ -5709,6 +5709,12 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
 - **The strategies' errors** are the library's where it has one:
   `TimeoutError` (Sable.Concurrency) for a timeout; `CircuitBreakerError`
   and `RateLimiterRejectedError` are this module's.
+- **A call given up says nothing of the service.** A circuit breaker counts
+  one that was canceled neither as a success nor as a failure, whether it
+  threw a `CancellationError`, `HttpError.Canceled` or, its task canceled, any
+  other error; a half-open circuit's try that is canceled leaves it half
+  open, and the next call tries. `handlesErrors` takes neither of the two for
+  a failure.
 - **Time and chance are given**: waits are on the builder's `Clock` and
   jitter and chaos draw from `withRandom`, so tests run on a `TestClock`
   with fixed numbers.

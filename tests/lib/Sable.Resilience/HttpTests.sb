@@ -317,3 +317,75 @@ fn whatCanNeverSucceedIsSentOnce(_ error: HttpError, _ transient: Bool) async th
     expect(await sending.value)
     expect(fake.requests.count == (transient ? 3 : 1), "\(fake.requests.count) requests")
 }
+
+// ---- A cancellation and the circuit ------------------------------------------------------
+
+fn guarded(_ clock: TestClock<Instant>, _ control: CircuitBreakerControl) -> ResiliencePipeline<HttpResponse> {
+    return ResiliencePipelineBuilder<HttpResponse>(clock: clock)
+        .addCircuitBreaker(CircuitBreakerOptions(failureRatio: 0.5, minimumThroughput: 2, breakDuration: .seconds(5), control: control))
+        .build()
+}
+
+/// A handler that waits until its task is canceled, and then throws the error.
+@immutable
+final class GivenUp: HttpHandler {
+    let error: HttpError
+    let started: Channel<Int> = Channel(capacity: 8)
+
+    init(_ error: HttpError) {
+        self.error = error
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        await started.send(1)
+        _ = await Channel<Int>().receive()
+        throw error
+    }
+}
+
+@test
+fn requestsThatAreCanceledOpenNoCircuit() async {
+    let control = CircuitBreakerControl()
+    let fake = FakeHttpHandler()
+    for _ in 0..<4 {
+        fake.fail(with: .Canceled)
+    }
+
+    let client = HttpClient(ResilienceHandler(fake, pipeline: guarded(TestClock(), control)))
+    for _ in 0..<4 {
+        await expectThrows(HttpError.self) { _ = try await client.get("https://example.com/") }
+    }
+
+    assertEqual(control.state, .Closed)
+    expect(!ResiliencePipeline<HttpResponse>.handlesErrors(.Err(HttpError.Canceled)))
+    expect(ResiliencePipeline<HttpResponse>.handlesErrors(.Err(HttpError.Timeout(.seconds(1)))))
+}
+
+// Whatever error a try whose task was canceled ends by.
+@test(arguments: [HttpError.Canceled, .Timeout(.seconds(1)), .InvalidUrl("x")])
+fn aTryThatWasCanceledLeavesTheCircuitHalfOpen(_ error: HttpError) async {
+    let clock = TestClock()
+    let control = CircuitBreakerControl()
+    let pipeline = guarded(clock, control)
+    let fake = FakeHttpHandler()
+    fake.fail(with: .Timeout(.seconds(1)))
+    fake.fail(with: .Timeout(.seconds(1)))
+    let failing = HttpClient(ResilienceHandler(fake, pipeline: pipeline))
+    for _ in 0..<2 {
+        await expectThrows(HttpError.self) { _ = try await failing.get("https://example.com/") }
+    }
+
+    assertEqual(control.state, .Open)
+    await clock.advance(by: .seconds(5))
+    let given = GivenUp(error)
+    let client = HttpClient(ResilienceHandler(given, pipeline: pipeline))
+    let attempt = Task.spawn { (try? await client.get("https://example.com/")) == none }
+    _ = await given.started.receive()
+    attempt.cancel()
+    expect(await attempt.value)
+    assertEqual(control.state, .HalfOpen)
+    // The next call tries, and its answer closes it.
+    fake.respond(.ok)
+    expect((try? await failing.get("https://example.com/"))?.status == .ok)
+    assertEqual(control.state, .Closed)
+}

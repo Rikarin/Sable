@@ -5333,6 +5333,8 @@ same rules.
   where FluentValidation's `{ComparisonValue}` is its value. The field's own
   value is in `attemptedValue` and `{PropertyValue}`, unless the field is
   `sensitive()` (`@sensitive` of a `Validatable`), or has a field that is.
+  `ValidationError.description()`, which goes to a log, names twenty failures
+  and says how many more there are.
 - **What is not here**: binding to a web framework's requests (there is
   none; `problemDetails()` is what one answers with) and registration in a
   container (#81), which holds an `any Validator<T>` and asks

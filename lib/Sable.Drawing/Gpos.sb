@@ -3,8 +3,18 @@ module Sable.Drawing
 // GPOS's lookups applied to a run of positioned glyphs: single and pair
 // adjustment (formats 1 and 2), cursive attachment, mark-to-base,
 // mark-to-ligature and mark-to-mark, context and chained context, and
-// extension (resolved by LayoutTable.lookup). Device tables are not read:
-// positions are in font units, or a size's (`LayoutScale`), unhinted.
+// extension (resolved by LayoutTable.lookup). Device tables of a size's
+// pixels are not read, as positions are in font units, or a size's
+// (`LayoutScale`), unhinted; those of a variable font's deltas are.
+
+/// What gives a variable font's positions their deltas: the font at its
+/// coordinates, and where GDEF's item variation store starts and GDEF ends
+/// in its bytes.
+struct LayoutVariation {
+    let font: Font
+    let store: Int
+    let end: Int
+}
 
 /// The bytes a value record of the format takes.
 fn valueSize(_ format: Int) -> Int => 2 * (format & 0xFF).popCount
@@ -13,8 +23,8 @@ extension LayoutEngine {
     /// The value record of the format at `at` added to the glyph's
     /// position: its advance across in a run across, its advance down in
     /// one down the page (the font's up, made the pen's down), as HarfBuzz
-    /// takes them.
-    mutating fn adjust(_ i: Int, _ format: Int, _ at: Int) {
+    /// takes them. `table` is what the record's offsets are from.
+    mutating fn adjust(_ i: Int, _ format: Int, _ at: Int, _ table: Int) {
         var p = at
         if (format & 0x1) != 0 {
             positions[i].xOffset += scale.scaled(data.i16(p))
@@ -37,10 +47,69 @@ extension LayoutEngine {
         if (format & 0x8) != 0 && vertical {
             positions[i].yAdvance -= scale.scaled(data.i16(p))
         }
+
+        if (format & 0xF0) != 0 && variation != none {
+            adjustVaried(i, format, at + valueSize(format & 0xF), table)
+        }
     }
 
-    /// The anchor at the offset: its x and y, scaled.
-    fn anchor(_ at: Int) -> (F32, F32) => (scale.fractional(data.i16(at + 2)), scale.fractional(data.i16(at + 4)))
+    /// The deltas of the value record's fields, whose offsets are from `at`
+    /// on, added to the glyph's position.
+    mutating fn adjustVaried(_ i: Int, _ format: Int, _ at: Int, _ table: Int) {
+        var p = at
+        if (format & 0x10) != 0 {
+            positions[i].xOffset += delta(table, p)
+            p += 2
+        }
+
+        if (format & 0x20) != 0 {
+            positions[i].yOffset += delta(table, p)
+            p += 2
+        }
+
+        if (format & 0x40) != 0 {
+            if !vertical {
+                positions[i].xAdvance += delta(table, p)
+            }
+
+            p += 2
+        }
+
+        if (format & 0x80) != 0 && vertical {
+            positions[i].yAdvance -= delta(table, p)
+        }
+    }
+
+    /// The delta, scaled, of the VariationIndex table whose offset from
+    /// `table` is at `field`: 0 where there is none, or the font is at its
+    /// default.
+    mutating fn delta(_ table: Int, _ field: Int) -> Int {
+        let offset = data.u16(field)
+        let index = table + offset
+        if offset == 0 || data.u16(index + 4) != 0x8000 {
+            return 0
+        }
+
+        guard let v = variation else {
+            return 0
+        }
+
+        let outer = data.u16(index)
+        work -= 1 + v.font.itemDeltaReads(v.store, v.end, outer) / 16
+        return scale.rounded(v.font.itemDelta(v.store, v.end, outer, data.u16(index + 2)))
+    }
+
+    /// The anchor at the offset: its x and y, scaled, and moved as a
+    /// variable font's format 3 says.
+    mutating fn anchor(_ at: Int) -> (F32, F32) {
+        let x = scale.fractional(data.i16(at + 2))
+        let y = scale.fractional(data.i16(at + 4))
+        if variation == none || data.u16(at) != 3 {
+            return (x, y)
+        }
+
+        return (x + F32(delta(at, at + 6)), y + F32(delta(at, at + 8)))
+    }
 
     /// A GPOS subtable of the type applied at the glyph; the index to go on
     /// from, or -1 where it did not apply.
@@ -57,13 +126,13 @@ extension LayoutEngine {
 
                 let valueFormat = data.u16(s + 4)
                 if format == 1 {
-                    adjust(i, valueFormat, s + 6)
+                    adjust(i, valueFormat, s + 6, s)
                 } else if format == 2 {
                     if covered >= data.u16(s + 6) {
                         return -1
                     }
 
-                    adjust(i, valueFormat, s + 8 + covered * valueSize(valueFormat))
+                    adjust(i, valueFormat, s + 8 + covered * valueSize(valueFormat), s)
                 } else {
                     return -1
                 }
@@ -99,12 +168,16 @@ extension LayoutEngine {
         let size2 = valueSize(format2)
         let second = glyphs[j].glyph
         var record = 0
+        // What the values' offsets are from: the set of pairs, or the
+        // subtable of classes.
+        var table = s
         if format == 1 {
             if covered >= data.u16(s + 8) {
                 return -1
             }
 
             let chosen = s + data.u16(s + 10 + 2 * covered)
+            table = chosen
             let size = 2 + size1 + size2
             var low = 0
             var high = data.u16(chosen)
@@ -139,8 +212,8 @@ extension LayoutEngine {
             return -1
         }
 
-        adjust(i, format1, record)
-        adjust(j, format2, record + size1)
+        adjust(i, format1, record, table)
+        adjust(j, format2, record + size1, table)
         return format2 != 0 ? j + 1 : j
     }
 

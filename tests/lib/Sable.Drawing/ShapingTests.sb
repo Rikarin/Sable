@@ -983,3 +983,91 @@ fn splitGlyphsAreShapedInProportion() {
     let long = effort { _ = test.shape(many, font: font) }
     expect(long < 100 * short, "\(short) for 1000, \(long) for 32000")
 }
+
+// ---- A variable font's GPOS and GSUB -------------------------------------------
+
+/// The variable test font with the tables, and a GDEF whose glyph 2 is of
+/// the class, with a delta at the heaviest for each index of a variation.
+fn varying(_ tables: (U32, U8[])[:], glyph2 glyphClass: Int, deltas: Int[:]) -> Font {
+    var gdef: U8[] = []
+    for v in [1, 3, 18, 0, 0, 0, 0, 0, 26, 1, 2, 1, glyphClass, 1, 0, 12, 1, 0, 28, 2, 1, 0, 0x4000, 0x4000, 0, 0, 0, deltas.count, 1, 1, 0] {
+        put16(&gdef, v)
+    }
+
+    for d in deltas {
+        put16(&gdef, d & 0xFFFF)
+    }
+
+    var all = tables.toArray()
+    all.append((0x4744_4546, gdef))
+    return try! Font(withTables(try! File.readBytes(drawingData("fonts/SableTestVar.ttf")), all))
+}
+
+/// A GPOS of one lookup that a feature of the tag names.
+fn gposOf(_ type: Int, _ tag: U32, _ subtable: U8[]) -> U8[] {
+    var t = gsubOf([(type, subtable)], feature: [0])
+    t.writeU32(tag, at: 32, endian: .Big)
+    return t
+}
+
+@test(arguments: [(400, 250, 5), (650, 275, 15), (900, 350, 45)])
+fn aPairsKerningIsItsInstances(_ weight: Int, _ first: Int, _ second: Int) {
+    // I then L: 50 less after I, L drawn 5 on, each with its variation's
+    // index, from the set of pairs.
+    var pairs: U8[] = []
+    for v in [1, 36, 0x44, 0x11, 1, 12, 1, 2, -50, 12, 5, 18, 0, 0, 0x8000, 0, 1, 0x8000, 1, 1, 1] {
+        put16(&pairs, v & 0xFFFF)
+    }
+
+    let font = varying([(0x4750_4F53, gposOf(2, 0x6B65_726E, pairs))], glyph2: 1, deltas: [-200, 40]).varied([("wght", F32(weight))])
+    let shaped = OpenTypeShaper().shape("IL", font: font)
+    expect(shaped.map { $0.xAdvance } == [first, font.advance(of: GlyphID(2))])
+    assertEqual(shaped[1].xOffset, second)
+    let twice = OpenTypeShaper(size: 2 * font.metrics.unitsPerEm).shape("IL", font: font)
+    assertEqual(twice[0].xAdvance, 2 * first)
+    assertEqual(twice[1].xOffset, 2 * second)
+}
+
+@test(arguments: [(400, 90 - 300, 480), (900, 170 - 600, 450)])
+fn aMarkIsPlacedByItsInstancesAnchors(_ weight: Int, _ x: Int, _ y: Int) {
+    // L, a mark at (10, 20), on I's (100, 500): each anchor of format 3,
+    // its variations' indices from itself.
+    var marks: U8[] = []
+    for v in [1, 12, 18, 1, 24, 52, 1, 1, 2, 1, 1, 1] {
+        put16(&marks, v)
+    }
+
+    for v in [1, 0, 6, 3, 10, 20, 10, 0, 0, 1, 0x8000, 0, 0, 0] {
+        put16(&marks, v)
+    }
+
+    for v in [1, 4, 3, 100, 500, 10, 16, 0, 0, 0x8000, 0, 1, 0x8000] {
+        put16(&marks, v)
+    }
+
+    let font = varying([(0x4750_4F53, gposOf(4, 0x6D61_726B, marks))], glyph2: 3, deltas: [50, -30]).varied([("wght", F32(weight))])
+    let shaped = OpenTypeShaper().shape("IL", font: font)
+    expect(shaped[1].xOffset == x && shaped[1].yOffset == y, "\(shaped[1].xOffset), \(shaped[1].yOffset)")
+}
+
+@test(arguments: [false, true])
+fn eachFieldOfAValueHasItsVariation(_ vertical: Bool) {
+    // I's value of all its fields; and one whose variations are no table's
+    // of variations.
+    fn font(_ format: Int) -> Font {
+        var single: U8[] = []
+        for v in [1, 46, 0xFF, 1, 2, 3, 4, 22, 28, 34, 40, 0, 0, format, 0, 1, format, 0, 2, format, 0, 3, format, 1, 1, 1] {
+            put16(&single, v)
+        }
+
+        return varying([(0x4750_4F53, gposOf(1, 0x6B65_726E, single))], glyph2: 1, deltas: [100, 200, 300, 400]).varied([("wght", 900)])
+    }
+
+    let shaper = OpenTypeShaper(features: [Feature("kern"): true], vertical: vertical)
+    let with = shaper.shape("I", font: font(0x8000))[0]
+    let without = shaper.shape("I", font: font(3))[0]
+    assertEqual(with.xOffset - without.xOffset, 100)
+    assertEqual(with.yOffset - without.yOffset, 200)
+    assertEqual(with.xAdvance - without.xAdvance, vertical ? 0 : 300)
+    assertEqual(with.yAdvance - without.yAdvance, vertical ? -400 : 0)
+}

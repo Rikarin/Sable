@@ -8,17 +8,14 @@ module Sable.Caching
 // one write in sixteen) without the cache's lock, so its words are read
 // and written with relaxed atomics, and a count two threads add at once
 // may be lost: it is rough already. Its words are one block of raw
-// memory: the mask of the table, how many were counted since it was last
+// memory, for as many entries as there are, and made anew twice as wide as
+// they come to be more: the mask of the table, how many were counted since it was last
 // halved, then the table, of sixteen counters a word.
 struct FrequencySketch {
     let words: Int
 
-    init(capacity: Int) {
-        var width = 16
-        while width < capacity && width < (1 << 24) {
-            width *= 2
-        }
-
+    // One of a table of so many words, a power of two.
+    init(width: Int) {
         unsafe {
             words = NativeMemory.allocate(byteCount: (2 + width) * 8, alignment: 8).address
             let all = RawPtr<Int>(address: words)
@@ -30,6 +27,31 @@ struct FrequencySketch {
     // The sketch whose words are there.
     init(words: Int) {
         self.words = words
+    }
+
+    // How wide a table so many entries ask for: a word each.
+    static fn width(_ entries: Int) -> Int {
+        var width = 16
+        while width < entries && width < (1 << 24) {
+            width *= 2
+        }
+
+        return width
+    }
+
+    // One twice as wide, in which each key has the counts it has here: its
+    // place there is its place here, or that and the width.
+    fn doubled() -> FrequencySketch {
+        let width = mask() + 1
+        let made = FrequencySketch(width: width * 2)
+        Int.atomicStore(made.words + 8, .atomicLoad(words + 8, relaxed), relaxed)
+        for slot in 0..<width {
+            let counters = Int.atomicLoad(words + (2 + slot) * 8, relaxed)
+            Int.atomicStore(made.words + (2 + slot) * 8, counters, relaxed)
+            Int.atomicStore(made.words + (2 + width + slot) * 8, counters, relaxed)
+        }
+
+        return made
     }
 
     fn free() {

@@ -205,6 +205,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             }
         }
 
+        if !stale {
+            count(head, hash, found != none)
+        }
+
         Runtime.epochUnpin()
         if stale {
             // What has expired goes, under the lock, unless it was set again.
@@ -215,17 +219,9 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
             found = again
             tell(left)
-        }
-
-        // One read in sixteen of the thread's is counted in the sketch: every
-        // one would write four words that other cores read, and the counts
-        // are rough anyway, as Ristretto's dropped reads make them.
-        let asked = Int.atomicAdd(counts + (Runtime.threadIndex() & (stripes - 1)) * 128 + (found == none ? 8 : 0), 1, relaxed)
-        if (asked & sampled) == 0 {
-            let sketch = CacheStore<Key, Value>.word(head, headSketch)
-            if sketch != 0 {
-                FrequencySketch(words: sketch).increment(hash)
-            }
+            Runtime.epochPin()
+            count(head, hash, found != none)
+            Runtime.epochUnpin()
         }
 
         if let requests = requests {
@@ -233,6 +229,22 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         return found
+    }
+
+    // A read counted, by a thread that is pinned, as a wider sketch may take
+    // the place of the one it finds. One in sixteen of the thread's is
+    // counted in the sketch: every one would write four words that other
+    // cores read, and the counts are rough anyway, as Ristretto's dropped
+    // reads make them.
+    @inline(always)
+    fn count(_ head: Int, _ hash: Int, _ hit: Bool) {
+        let asked = Int.atomicAdd(counts + (Runtime.threadIndex() & (stripes - 1)) * 128 + (hit ? 0 : 8), 1, relaxed)
+        if (asked & sampled) == 0 {
+            let sketch = Int.atomicLoad(head + headSketch * 8, acquiring)
+            if sketch != 0 {
+                FrequencySketch(words: sketch).increment(hash)
+            }
+        }
     }
 
     /// Sets the key's value, with the entry options, or the cache's own.

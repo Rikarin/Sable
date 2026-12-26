@@ -165,9 +165,9 @@ struct LibraryRecords {
 /// (UnitParts.emitLibrary), each to an object of its own in 'staging' and let
 /// go of once that is made: what is held at once is the parts being compiled,
 /// as many as '-j', and the one being written, however many the library has
-/// (#3921). The last done writes the entry (LibraryUnit.write). What that
-/// takes of the unit is known only once all are written, so the last written
-/// is kept back until 'finish' has it.
+/// (#3921). Each starts as soon as it is written, before the next is (#4326).
+/// What the entry takes of the unit is known only once all are written: what
+/// is done last, that ('finish') or a part, writes it (LibraryUnit.write).
 final class LibraryCompiler {
     let library: LibraryUnit
     let native: NativeOptions
@@ -179,8 +179,9 @@ final class LibraryCompiler {
 
     /// Each part's object, in order.
     var objects: String[] = []
+
+    /// The parts not compiled yet, and one more until 'finish'.
     var left: Atomic<Int> = Atomic(0)
-    var last: EmittedIr? = none
 
     /// How many parts were written.
     var written: Int = 0
@@ -202,60 +203,67 @@ final class LibraryCompiler {
             objects.append(Path.join(staging, Path.fileName(i == 0 ? library.objectPath : library.partPath(i))))
         }
 
-        left = Atomic(parts)
+        left = Atomic(parts + 1)
         making = pool.unit(library.key.packageName, unit, objects: parts)
     }
 
-    /// The next part, in order: the one before it is compiled.
+    /// The next part, in order: compiled now.
     fn take(_ part: EmittedIr) {
-        startLast()
-        last = part
+        let place = written
         written += 1
-    }
-
-    /// All parts are written: the last is compiled, and the entry written
-    /// once they all are.
-    fn finish(_ said: LibraryRecords) {
-        _ = records.getOrInit { said }
-        startLast()
-    }
-
-    /// The unit is not to be made after all.
-    fn discard() {
-        last?.discard()
-        last = none
-    }
-
-    fn startLast() {
-        guard let ir = last else {
-            return
-        }
-
-        last = none
-        let place = written - 1
         let partName = place == 0 ? unit : "\(unit) \(place)"
-        let (library, native, target, made) = (self.library, self.native, self.target, objects)
-        let (left, failed, records) = (self.left, self.failed, self.records)
+        let (native, object, left, failed, entry) = (self.native, objects[place], self.left, self.failed, entry())
         pool.start(partName, making, library: true, waitsForTasks: true) {
-            let compiled = LlvmCompile.compile(ir, made[place], native, unit: partName)
+            let compiled = LlvmCompile.compile(part, object, native, unit: partName)
             if !compiled.succeeded {
                 failed.store(true)
             }
 
-            guard left.subtract(1) == 1 && !failed.load() else {
-                return compiled
-            }
-
-            // Set before the last part was started, so before the last is done.
-            let said = records.get()!
-            return library.write(said.abi, said.asks, said.roots, { temporary in
-                do {
-                    try File.copy(from: made[0], to: temporary)
-                    return compiled
-                } catch {
-                    return NativeBuildResult(false, "'\(made[0])' cannot be copied to '\(temporary)': \(error)")
-                }
-            }, target, said.declared, parts: made[1...].toArray())
+            return left.subtract(1) == 1 && !failed.load() ? entry.write(compiled) : compiled
         }
+    }
+
+    /// All parts are written, and what the entry says is known: it is
+    /// written once they all are compiled.
+    fn finish(_ said: LibraryRecords) {
+        _ = records.getOrInit { said }
+        if left.subtract(1) == 1 && !failed.load() {
+            let entry = self.entry()
+            pool.start(unit, none, library: true, waitsForTasks: true) { entry.write(NativeBuildResult(true, "")) }
+        }
+    }
+
+    fn entry() -> LibraryEntryWriter => LibraryEntryWriter(library, target, objects, records)
+}
+
+/// What writes the entry of a library's unit compiled in parts, once their
+/// objects are made, on whichever thread made the last (LibraryCompiler).
+@immutable
+final class LibraryEntryWriter {
+    let library: LibraryUnit
+    let target: NativeTarget
+    let objects: String[]
+    let records: OnceCell<LibraryRecords>
+
+    init(_ library: LibraryUnit, _ target: NativeTarget, _ objects: String[], _ records: OnceCell<LibraryRecords>) {
+        self.library = library
+        self.target = target
+        self.objects = objects
+        self.records = records
+    }
+
+    /// 'compiled': what compiling the last of them came to. The records are
+    /// set before 'finish' was done, so before the last of all is.
+    fn write(_ compiled: NativeBuildResult) -> NativeBuildResult {
+        let said = records.get()!
+        let first = objects[0]
+        return library.write(said.abi, said.asks, said.roots, { temporary in
+            do {
+                try File.copy(from: first, to: temporary)
+                return compiled
+            } catch {
+                return NativeBuildResult(false, "'\(first)' cannot be copied to '\(temporary)': \(error)")
+            }
+        }, target, said.declared, parts: objects[1...].toArray())
     }
 }

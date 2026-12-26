@@ -3188,6 +3188,14 @@ than 30 s, LLVM 270 s of processor time rather than 242 s, the link 1.65 s
 rather than 0.8 s for 1,186 objects rather than 16). The first change to a
 unit after that compiles all its parts, side by side.
 
+Each part of a unit is compiled as soon as it is written (#4326), whether of a
+library, a program or a test harness: the parts are written one after another
+on the thread that lowers, in their order, each handed to the build's pool,
+and the next is written once fewer than `-j` compile. LLVM so has the first
+while the last is still to be written, and the IR of a few is held, not of
+all. A build that finds, once it has written them, that a change reached more
+than it lowered lets go of what it compiled and writes them again.
+
 **Optimized units in parts** (#1227). An optimized build linked with
 ThinLTO (`lto = "thin"`, the release profile's default; not a library's
 archive, a plugin, a hot program or printed IR, nor one with debug
@@ -3826,7 +3834,7 @@ more, each a run of its files, compiled side by side to objects of the one
 archive (`std.o`, `std.1.o`, …). Each is compiled as soon as it is written
 (`LibraryCompiler`), and the next is written once fewer than `-j` compile, so
 that the IR of a few is held at once and not of all (#3921); the last one done
-writes the entry. How it is split hangs on its code alone,
+writes the entry, once the unit's records are known. How it is split hangs on its code alone,
 not on `-j`. A linker takes from an archive the objects something names, and
 the shared part registers what the library has for the whole of it, so each
 other part names it (`EmitPart.anchor`) and it is never left out. The SIL

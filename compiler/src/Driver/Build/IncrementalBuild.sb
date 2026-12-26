@@ -2171,15 +2171,23 @@ struct IncrementalBuild {
                     compiler = LibraryCompiler(library, settings.forLibrary.native, target, unit: unit.name, records, pool)
                 }
 
+                // One of the program's own, in parts, is too: but for those
+                // written of what a change reached, which is done again where
+                // it reached more. The first time, in groups of files, or
+                // whole where it is small.
+                let context = unit.isLibrary ? none : partsContext
+                let isFirst = context.map { !$0.seen(unit.name) } ?? false
+                let parts = settings.inParts && !isFirst ? context : none
+                let split = settings.splitsOptimized && !isFirst ? context : none
+                let taking = context.map { PartsCompiler($0, settings.native, unit.packageName, unit.name, pool, isFirst: isFirst) }
+
                 var lowered = IncrementalBuild.lower(
                     compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                     named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
                     leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
-                    parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
-                    split: settings.splitsOptimized && !unit.isLibrary && partsContext?.seen(unit.name) == true ? partsContext : none,
-                    kept: keeping[unit.name], settles: settles, compiling: compiler
+                    parts: parts, split: split, kept: keeping[unit.name], settles: settles, compiling: compiler, takingParts: taking
                 )
                 // Of a unit of which parts were kept, the front record says
                 // whether a body kept is reached by what lowering said now
@@ -2221,9 +2229,7 @@ struct IncrementalBuild {
                         named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
                         leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
                         hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
-                        parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
-                        split: settings.splitsOptimized && !unit.isLibrary && partsContext?.seen(unit.name) == true ? partsContext : none,
-                        kept: tries > 2 ? none : plan, settles: settles
+                        parts: parts, split: split, kept: tries > 2 ? none : plan, settles: settles
                     )
                 }
 
@@ -2280,7 +2286,6 @@ struct IncrementalBuild {
                     // The units before it are compiled all the same, as the
                     // C# waits for theirs before it returns: none is left in
                     // the cache with its '.abi' and no object.
-                    compiler?.discard()
                     _ = pool.finish()
                 }
 
@@ -2393,12 +2398,16 @@ struct IncrementalBuild {
                         _ = try? File.write(context.seenPath(name), name + "\n")
                     }
 
-                    if let context = partsContext, !lowered.parts.isEmpty {
-                        // Each part written now compiled to its object, beside
-                        // those kept; the unit's list of them after.
-                        let (keys, paths) = UnitParts.compile(lowered.parts, context, describers: lowered.unit?.describers, native, unit.packageName, name, pool)
-                        _ = try? File.write(unit.partsPath, keys.map({ $0 + "\n" }).joined())
-                        unit.partObjects = paths
+                    if let compiling = taking, compiling.began || !lowered.parts.isEmpty {
+                        // Each part written compiled to its object, beside
+                        // those kept, now or as it was written; the unit's
+                        // list of them after.
+                        if !compiling.began {
+                            compiling.takeAll(lowered.parts, describers: lowered.unit?.describers)
+                        }
+
+                        _ = try? File.write(unit.partsPath, compiling.keys.map({ $0 + "\n" }).joined())
+                        unit.partObjects = compiling.paths
                     } else {
                         unit.partObjects = none
                         let making = pool.unit(unit.packageName, name, objects: 1)
@@ -3289,13 +3298,15 @@ struct IncrementalBuild {
     /// no program's directory. 'written': for the unit that sets up the
     /// globals, the program's sources, which give the files parsed from
     /// their interfaces as written. 'sees', 'asked' and 'named': SilUnit's.
+    /// 'compiling' and 'takingParts' compile a library's parts and those of
+    /// a unit of the program's as each is written.
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[], _ library: Bool, _ settings: BuildSettings,
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[] = [], named: NamedInstances[] = [],
         written: ProgramSources? = none,
         leads: Bool = false, pluginUnit: String? = none, libraryName: String = "std", hot: String? = none, patch: Bool = false, session: Bool = false,
         promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: UnitPartsContext? = none, kept: KeptPlan? = none,
-        settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none, compiling: LibraryCompiler? = none
+        settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none, compiling: LibraryCompiler? = none, takingParts: PartsCompiler? = none
     ) -> LoweredUnit {
         // Only the files a change reached (KeptParts): as before where what
         // that lowers is not what the parts kept lack.
@@ -3489,7 +3500,7 @@ struct IncrementalBuild {
         var shared: Dictionary<String, String> = [:]
         var wholeKeys: Dictionary<String, String> = [:]
         if let context = parts, silModule.unit != none, silModule.profileSites == none {
-            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: debugDirectory, target: target, optimized: settings.optimize, sources: embedded, jobs: jobs, timings: timings, keepsSil: !library && debugDirectory != none && !settings.optimize)
+            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: debugDirectory, target: target, optimized: settings.optimize, sources: embedded, jobs: jobs, timings: timings, keepsSil: !library && debugDirectory != none && !settings.optimize, compiling: takingParts)
             if let wrong = problem {
                 return LoweredUnit(none, "", ["internal error: \(wrong)"])
             }
@@ -3517,7 +3528,7 @@ struct IncrementalBuild {
                 ir = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimized: true, sources: none)
                 emitting.end(timings, "emit")
             } else {
-                let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target, optimized: true, sources: none, jobs: jobs, timings: timings, groups: groups)
+                let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target, optimized: true, sources: none, jobs: jobs, timings: timings, groups: groups, compiling: takingParts)
                 if let wrong = problem {
                     return LoweredUnit(none, "", ["internal error: \(wrong)"])
                 }
@@ -3716,7 +3727,6 @@ struct IncrementalBuild {
         let compiler = LibraryCompiler(unit, native, target, unit: "std", "\(staging.path)", pool)
         let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none, sees: IncrementalBuild.filesOf([trees]), compiling: compiler)
         if !lowered.errors.isEmpty {
-            compiler.discard()
             _ = pool.finish()
             return .failed(lowered.errors)
         }

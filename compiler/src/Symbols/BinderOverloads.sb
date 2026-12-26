@@ -1063,7 +1063,7 @@ extension Binder {
         }
 
         if let expected = expectedType, Binder.anyUnsettled(inferrable, map) {
-            inferFromContext(outer.apply(function.returnType), expected, inferrable, &map)
+            inferFromContext(outer.apply(function.returnType), expected, outer, inferrable, &map)
         }
 
         Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
@@ -1500,13 +1500,14 @@ extension Binder {
     fn inferFromContext(
         _ returnType: TypeSymbol,
         _ expectedType: TypeSymbol,
+        _ outer: TypeSubstitution,
         _ inferrable: TypeParameterSymbol[],
         _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
     ) {
         var fromContext = map
         if TypeSubstitution.unify(returnType, expectedType, inferrable, &fromContext) {
             for (parameter, type) in fromContext {
-                if map[parameter] != none || type.isError || !satisfiesAll(type, parameter.constraints) {
+                if map[parameter] != none || type.isError || !mayBe(type, parameter, outer, inferrable, fromContext) {
                     continue
                 }
 
@@ -1520,7 +1521,7 @@ extension Binder {
             var wrapped = map
             if TypeSubstitution.unify(returnType, optional.underlyingType, inferrable, &wrapped) {
                 for (parameter, type) in wrapped {
-                    if map[parameter] == none && !type.isError && satisfiesAll(type, parameter.constraints) {
+                    if map[parameter] == none && !type.isError && mayBe(type, parameter, outer, inferrable, wrapped) {
                         map[parameter] = type
                     }
                 }
@@ -1533,7 +1534,7 @@ extension Binder {
             var wrapped = map
             if TypeSubstitution.unify(optional.underlyingType, expectedType, inferrable, &wrapped) {
                 for (parameter, type) in wrapped {
-                    if map[parameter] == none && !type.isError && satisfiesAll(type, parameter.constraints) {
+                    if map[parameter] == none && !type.isError && mayBe(type, parameter, outer, inferrable, wrapped) {
                         map[parameter] = type
                     }
                 }
@@ -1586,10 +1587,25 @@ extension Binder {
             + "Only a call that gives one existential for \("'\(parameter.name)'".withArticle()) alone opens it, to run with the value's own type: call it for each value"
     }
 
-    /// Whether a type meets every one of the constraints.
-    fn satisfiesAll(_ type: TypeSymbol, _ constraints: TypeSymbol[]) -> Bool {
-        for constraint in constraints {
-            if !Conversions.satisfies(type, constraint, conversions.equivalence) {
+    /// Whether a type meets every one of a parameter's constraints, each
+    /// read with what is known of the others: of 'C: Holds<T>' with T an
+    /// Int, 'Holds<Int>'. Where a T it names is not known yet, whether the
+    /// type is a 'Holds' of anything.
+    fn mayBe(_ type: TypeSymbol, _ parameter: TypeParameterSymbol, _ outer: TypeSubstitution, _ inferrable: TypeParameterSymbol[], _ known: Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        if parameter.constraints.isEmpty {
+            return true
+        }
+
+        var map = known
+        map[parameter] = type
+        let substitution = TypeSubstitution(map)
+        for constraint in parameter.constraints {
+            let asked = substitution.apply(outer.apply(constraint))
+            if Conversions.satisfies(type, asked, conversions.equivalence) {
+                continue
+            }
+
+            guard Binder.mentionsOpen(asked, inferrable, map), let named = asked as? NamedTypeSymbol, supertypesSaid(type).contains(where: { ($0 as? NamedTypeSymbol)?.originalDefinition === named.originalDefinition }) else {
                 return false
             }
         }

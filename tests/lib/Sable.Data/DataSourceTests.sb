@@ -189,10 +189,48 @@ fn aTransactionIsRunOnAConnectionLentForIt() async throws {
     expect(driver.log == ["connect", "begin serializable", "UPDATE stock SET count = 0", "commit"])
 }
 
+// #3862: the string alone is enough, and options given are used in its place.
+@test
+fn aConnectionStringSaysHowItIsPooled() async throws {
+    let settings = try ConnectionString.parse("Host=db;Max Pool Size=2;Min Pool Size=1;Validate Connection=true")
+    let options = PoolOptions(maximumCount: 2, minimumCount: 1, validatesOnRent: true)
+    expect(try DataSource(driver: TestDriver(), connectionString: settings).options == options)
+    expect(try DataSource(driver: TestDriver(), connectionString: settings, clock: TestClock()).options == options)
+    expect(DataSource(driver: TestDriver(), connectionString: settings, options: PoolOptions()).options == PoolOptions())
+    let bad = try ConnectionString.parse("Host=db;Max Pool Size=many")
+    let error = expectThrows(DataError.self) { _ = try DataSource(driver: TestDriver(), connectionString: bad) }
+    expect(error?.kind == .Usage)
+}
+
+@test
+fn withoutPoolingEachConnectionIsClosedAsItComesBack() async throws {
+    let driver = TestDriver()
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString.parse("Pooling=false;Max Pool Size=1"))
+    _ = try await pool.execute("SELECT 1")
+    expect(pool.count == 0 && driver.openCount == 0)
+    try await pool.withConnection { connection in
+        _ = try await connection.execute("SELECT 2")
+        _ = try await connection.execute("SELECT 3")
+    }
+
+    expect(driver.log == ["connect", "SELECT 1", "connect", "SELECT 2", "SELECT 3"] && driver.openCount == 0)
+}
+
+@test
+fn theMinimumIsKeptPastTheIdleTimeout() async throws {
+    let driver = TestDriver()
+    let clock = TestClock()
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString.parse("Minimum Pool Size=1"), clock: clock)
+    _ = try await pool.execute("SELECT 1")
+    await clock.advance(by: .minutes(60))
+    _ = try await pool.execute("SELECT 2")
+    expect(driver.connectCount == 1 && pool.idleCount == 1)
+}
+
 @test
 fn aDataSourceOnTheMonotonicClock() async throws {
     let driver = TestDriver()
-    let pool = DataSource(driver: driver, connectionString: try ConnectionString.parse("Host=db"))
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString.parse("Host=db"))
     expect(try await pool.execute("SELECT 1") == 0)
     expect(pool.connectionString["host"] == "db" && pool.options == PoolOptions())
 }

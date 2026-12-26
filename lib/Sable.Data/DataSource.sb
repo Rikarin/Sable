@@ -15,7 +15,9 @@ import Sable.Transactions
 /// too long, or older than its lifetime, closed as the pool comes upon it;
 /// one that comes back broken, closed, or with a transaction or rows still
 /// open, dropped; `drain()` closes it and waits for every connection to
-/// come back. Time is the clock's, so a test passes a `TestClock`.
+/// come back. How it pools them is its `PoolOptions`, or, where it is given
+/// none, what the connection string says of it (`Max Pool Size=10`,
+/// `Pooling=false`). Time is the clock's, so a test passes a `TestClock`.
 ///
 /// In a scope of an ambient transaction (Sable.Transactions), a connection
 /// lent enlists in it as it runs a statement. Coming back with that
@@ -46,7 +48,7 @@ import Sable.Transactions
 ///
 /// ```sable
 /// let driver = TestDriver()
-/// let source = DataSource(driver: driver, connectionString: ConnectionString())
+/// let source = try! DataSource(driver: driver, connectionString: ConnectionString())
 /// assert(try! await source.execute("SET search_path TO archive") == 0)
 /// assert(try! await source.execute("SELECT 1") == 0)
 /// assert(driver.log == ["connect", "SET search_path TO archive", "reset", "SELECT 1"])
@@ -85,29 +87,45 @@ public final class DataSource {
     let enlisted: Mutex<EnlistedConnection[]>
 
     /// A data source of the driver's connections, opened as the
-    /// connection string says and pooled as the options say, on the clock.
-    public init<C: Clock>(
-        driver: any DataDriver, connectionString: ConnectionString, options: PoolOptions = PoolOptions(), clock: C
-    ) {
+    /// connection string says and pooled as the options say, on the clock,
+    /// whatever the connection string says of a pool.
+    public init<C: Clock>(driver: any DataDriver, connectionString: ConnectionString, options: PoolOptions, clock: C) {
         self.driver = driver
         self.connectionString = connectionString
         self.options = options
         let validates = options.validatesOnRent
+        let pooled = options.isPooled
         enlisted = Mutex([])
         pool = AsyncPool(
-            maximumCount: options.maximumCount, idleTimeout: options.idleTimeout, maximumLifetime: options.maximumLifetime, clock: clock,
+            maximumCount: options.maximumCount, minimumCount: options.minimumCount, idleTimeout: options.idleTimeout, maximumLifetime: options.maximumLifetime, clock: clock,
             create: { try await Connection.open(driver, connectionString) },
-            recycle: { (connection: inout Connection) in connection.isReusable },
+            recycle: { (connection: inout Connection) in pooled && connection.isReusable },
             validate: { (connection: inout Connection) in await connection.lendable(ping: validates) }
         )
     }
 
     /// As `init(driver:connectionString:options:clock:)`, on the
     /// monotonic clock.
-    public convenience init(
-        driver: any DataDriver, connectionString: ConnectionString, options: PoolOptions = PoolOptions()
-    ) {
+    public convenience init(driver: any DataDriver, connectionString: ConnectionString, options: PoolOptions) {
         self.init(driver: driver, connectionString: connectionString, options: options, clock: MonotonicClock())
+    }
+
+    /// As `init(driver:connectionString:options:clock:)`, pooled as the
+    /// connection string says (`PoolOptions(_:)`). Throws a `DataError` of
+    /// kind `.Usage` where it says what that does not take.
+    public convenience init<C: Clock>(driver: any DataDriver, connectionString: ConnectionString, clock: C) throws {
+        self.init(driver: driver, connectionString: connectionString, options: try PoolOptions(connectionString), clock: clock)
+    }
+
+    /// As `init(driver:connectionString:clock:)`, on the monotonic clock.
+    ///
+    /// ```sable
+    /// let settings = try! ConnectionString.parse("Host=db;Max Pool Size=2")
+    /// let source = try! DataSource(driver: TestDriver(), connectionString: settings)
+    /// assert(source.options.maximumCount == 2)
+    /// ```
+    public convenience init(driver: any DataDriver, connectionString: ConnectionString) throws {
+        self.init(driver: driver, connectionString: connectionString, options: try PoolOptions(connectionString), clock: MonotonicClock())
     }
 
     /// A connection for the caller alone until the lease goes, when it
@@ -191,7 +209,7 @@ public final class DataSource {
     ///
     /// ```sable
     /// let driver = TestDriver()
-    /// let source = DataSource(driver: driver, connectionString: ConnectionString())
+    /// let source = try! DataSource(driver: driver, connectionString: ConnectionString())
     /// try! await source.transaction { transaction in
     ///     _ = try await transaction.connection.execute("UPDATE stock SET count = count - 1")
     /// }

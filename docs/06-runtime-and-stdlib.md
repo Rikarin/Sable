@@ -4934,9 +4934,10 @@ the query layer, `sable-db`, which no driver is part of.
   pools keep a transaction's connection aside.
 - **Pooling** is `DataSource` over `AsyncPool`: at most so many
   connections, the rest waiting in turn; an idle timeout and a lifetime on
-  any clock; a ping before lending where asked (`PoolOptions`, which reads
-  ADO.NET's `Max Pool Size`, `Connection Idle Lifetime`, `Connection
-  Lifetime` keys); `clear()` (`ClearPool`) and `drain()`.
+  any clock; a ping before lending where asked (`PoolOptions`). A source given
+  no options reads them from its connection string, by ADO.NET's keys
+  (`Pooling`, `Max Pool Size`, `Min Pool Size`, `Connection Idle Lifetime`,
+  `Connection Lifetime`); `clear()` (`ClearPool`) and `drain()`.
 - **A session is reset by its driver.** What was let go of open (rows, a
   transaction begun by `begin`, prepared statements) the pool itself
   settles before it lends a connection again. What a program did by SQL

@@ -319,7 +319,8 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    // A new table, of room for four times the entries, the old one retired.
+    // A new table, of room for four times the entries or more, the old one
+    // retired.
     fn rebuild() {
         var slots = 16
         while slots < (at(wordCount) + 1) * 4 {
@@ -400,7 +401,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         } else {
             if ring(list, ringLength) == ring(list, ringRoom) {
                 if ring(list, ringHoles) * 2 > ring(list, ringLength) {
-                    compact(list)
+                    compact(list, ring(list, ringRoom))
                 } else {
                     grow(list)
                 }
@@ -416,7 +417,10 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         add(wordSize, size)
     }
 
-    // Out of its list, leaving a hole.
+    // Out of its list, leaving a hole; where the holes come to be most of
+    // the ring by far, it is made smaller, or the hand would go over them at
+    // each write. So many must have been made since it last was that it costs
+    // each no more than a place of the ring.
     fn unplace(_ node: Int) {
         let list = CacheStore.word(node, nodeList)
         let i = CacheStore.word(node, nodePlace)
@@ -426,6 +430,16 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let size = CacheStore.word(node, nodeSize)
         setRing(list, ringUsed, used(list) - size)
         add(wordSize, -size)
+        let holes = ring(list, ringHoles)
+        let kept = ring(list, ringLength) - holes
+        if holes > kept * 3 + 64 {
+            var room = 16
+            while room < kept * 2 {
+                room *= 2
+            }
+
+            compact(list, room)
+        }
     }
 
     fn grow(_ list: Int) {
@@ -441,12 +455,14 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         setRing(list, ringRoom, room * 2)
     }
 
-    // The ring without its holes, in the hand's order from the hand.
-    fn compact(_ list: Int) {
+    // The ring without its holes, in the hand's order from the hand, in a
+    // block of the room.
+    fn compact(_ list: Int, _ room: Int) {
         let old = ring(list, ringAddress)
         let length = ring(list, ringLength)
         let hand = ring(list, ringHand)
-        setRing(list, ringAddress, CacheStore.newRing(ring(list, ringRoom)))
+        setRing(list, ringAddress, CacheStore.newRing(room))
+        setRing(list, ringRoom, room)
         var kept = 0
         for k in 0..<length {
             let node = CacheStore.word(old, (hand + k) % length)
@@ -745,6 +761,12 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         add(wordCount, -1)
         if reason == .Expired || reason == .Capacity {
             add(wordEvictions, 1)
+        }
+
+        // A table of far too much room is made anew, as a ring is.
+        let slots = CacheStore.word(at(wordTable), 0) + 1
+        if slots > 256 && (at(wordCount) + 1) * 32 < slots {
+            rebuild()
         }
     }
 

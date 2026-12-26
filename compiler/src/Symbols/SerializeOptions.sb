@@ -203,8 +203,9 @@ final class SerializeOptions {
     /// The keys a struct's fields are written under, leaving out 'but': a
     /// flattened field's own members' where its type is a struct that
     /// derives them, which is when they are known, and what a flattened
-    /// union writes whichever its case is.
-    static fn keys(_ type: NamedTypeSymbol, _ substitution: TypeSubstitution, _ but: FieldSymbol? = none) -> String[] {
+    /// union writes whichever its case is. 'within': the flattened types this
+    /// one is reached through.
+    static fn keys(_ type: NamedTypeSymbol, _ substitution: TypeSubstitution, _ but: FieldSymbol? = none, within: NamedTypeSymbol[] = []) -> String[] {
         var found: String[] = []
         let options = SerializeOptions.of(type.originalDefinition)
         for field in DerivedConformance.storedFields(type.originalDefinition) {
@@ -220,7 +221,7 @@ final class SerializeOptions {
             if !member.flatten {
                 found.append(member.key)
             } else {
-                found.append(contentsOf: SerializeOptions.flattenedKeys(substitution.apply(field.type)))
+                found.append(contentsOf: SerializeOptions.flattenedKeys(substitution.apply(field.type), within: within))
             }
         }
 
@@ -228,14 +229,26 @@ final class SerializeOptions {
     }
 
     /// The keys a flattened value of the type writes, as far as the type
-    /// says: a derived struct's, and a tagged union's tag and content.
-    static fn flattenedKeys(_ type: TypeSymbol) -> String[] {
+    /// says: a derived struct's, and a tagged union's tag and content. One
+    /// that holds itself has no more of them, and is an error of its own,
+    /// S3052, as is one that grows within itself (#2732).
+    static fn flattenedKeys(_ type: TypeSymbol, within: NamedTypeSymbol[] = []) -> String[] {
         guard let inner = type as? NamedTypeSymbol, SerializeOptions.derives(inner) else {
             return []
         }
 
         if inner.typeKind == .Struct {
-            return SerializeOptions.keys(inner, .forType(inner))
+            var instances = 0
+            for around in within where around.originalDefinition === inner.originalDefinition {
+                instances += 1
+                if around.equals(inner) || instances == StructWalk.mostGrowing {
+                    return []
+                }
+            }
+
+            var through = within
+            through.append(inner)
+            return SerializeOptions.keys(inner, .forType(inner), within: through)
         }
 
         guard inner.typeKind == .Union, let tag = SerializeOptions.of(inner.originalDefinition).tag else {
@@ -519,7 +532,7 @@ final class SerializeOptions {
             }
 
             // A flattened field's members are beside the struct's own.
-            for key in written.flatten ? SerializeOptions.flattenedKeys(field!.type) : [written.key] {
+            for key in written.flatten ? SerializeOptions.flattenedKeys(field!.type, within: [type]) : [written.key] {
                 guard let other = seen[key] else {
                     seen[key] = member
                     continue

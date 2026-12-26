@@ -3265,6 +3265,10 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   function that `throws`, in a closure or a `do` that throws an `any Error`
   as well, and a function that `throws(Counter)` is no value of a type that
   `throws`. A `throws(Counter)` keeps the type, so it may throw any.
+- What the catches of a `do` leave of the errors its body throws leaves it: of
+  an `EA | EB` whose every `EA` is caught, an `EB`, for the function, a `do`
+  around it and a closure's type alike. A `catch … where` catches nothing for
+  certain.
 - `rethrows` means "throws iff a closure parameter throws". Its body may throw
   what a closure of its own throws that throws only what the parameters do,
   `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given

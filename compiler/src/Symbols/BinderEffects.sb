@@ -761,31 +761,46 @@ extension Binder {
         // With no catch, every error leaves, for an enclosing 'do' to match
         // and a closure's type to claim.
         var catchesEverything = false
+        var leaving: TypeSymbol? = none
         if statement.catches.isEmpty {
             thrownInBody = TypeBinder.errorUnion(thrownInBody, thrownByBody)
             threwOwnError = threwOwnError || threwOwn
+            unsentErrors.append(contentsOf: unsentByBody)
         } else if let thrown = thrownByBody {
-            catchesEverything = checkUncaught(statement, catches, thrown, threwOwn)
-        }
-
-        if !catchesEverything {
+            leaving = checkUncaught(statement, catches, thrown, threwOwn)
+            catchesEverything = leaving == none
+            if let left = leaving {
+                unsentErrors.append(contentsOf: unsentByBody.filter { left.equals(thrown) || Binder.isAmong($0.type, left) })
+            }
+        } else {
             unsentErrors.append(contentsOf: unsentByBody)
         }
 
         let result = BoundDo(statement.node, body, catches)
         result.catchesEverything = catchesEverything
+        result.leaving = leaving
         record(statement.node, result)
         return result
+    }
+
+    /// Whether an error, or a case of one that is a union, is a case of
+    /// what leaves a 'do'.
+    static fn isAmong(_ error: TypeSymbol, _ leaving: TypeSymbol) -> Bool {
+        let left = StructuralUnionTypeSymbol.of(leaving)?.cases ?? [leaving]
+        let parts = StructuralUnionTypeSymbol.of(error)?.cases ?? [error]
+        return left.contains(where: { each in
+            parts.contains(where: { $0.equals(each) })
+        })
     }
 
     /// Checks where an error goes when the catches of a 'do' do not take
     /// every error its body throws: what they miss leaves the 'do', as in
     /// Swift, and has to have somewhere to go like any other throw.
-    /// Whether the catches were found to take every error, so that none
-    /// leaves.
-    fn checkUncaught(_ statement: DoStatementSyntax, _ catches: BoundCatch[], _ thrown: TypeSymbol, _ threwOwn: Bool) -> Bool {
+    /// What may leave: of 'EA | EB' where the catches take every EA, an EB
+    /// alone (#2510); none where the catches were found to take every error.
+    fn checkUncaught(_ statement: DoStatementSyntax, _ catches: BoundCatch[], _ thrown: TypeSymbol, _ threwOwn: Bool) -> TypeSymbol? {
         if thrown.isError {
-            return false
+            return thrown
         }
 
         let checker = Exhaustiveness(core, conversions.equivalence)
@@ -796,7 +811,7 @@ extension Binder {
             }
 
             guard let pattern = clause.pattern else {
-                return true
+                return none
             }
 
             rows.append(checker.lower(pattern))
@@ -804,7 +819,7 @@ extension Binder {
 
         var missing = checker.missing(rows, thrown)
         if checker.hasErrors {
-            return false
+            return thrown
         }
 
         // Not known to take every error, so they may leave.
@@ -813,7 +828,19 @@ extension Binder {
         }
 
         if missing.isEmpty {
-            return true
+            return none
+        }
+
+        var leaving = thrown
+        if !checker.gaveUp, let structural = StructuralUnionTypeSymbol.of(thrown) {
+            var left: TypeSymbol? = none
+            for each in structural.cases where checker.isUseful(rows, ConstructorPattern(Exhaustiveness.typeCaseConstructor(each), [WildPattern()]), thrown) {
+                left = TypeBinder.errorUnion(left, each)
+            }
+
+            if !checker.gaveUp {
+                leaving = left ?? thrown
+            }
         }
 
         // The errors are named by their types, not by the patterns of a match.
@@ -843,7 +870,7 @@ extension Binder {
 
         // What escapes is part of what this body throws, for an enclosing
         // 'do' to match and a closure's type to claim.
-        thrownInBody = TypeBinder.errorUnion(thrownInBody, thrown)
+        thrownInBody = TypeBinder.errorUnion(thrownInBody, leaving)
         threwOwnError = threwOwnError || threwOwn
 
         if rethrowing && catchDepth == 0 {
@@ -851,16 +878,16 @@ extension Binder {
                 error(.ERR_RethrowsThrowsItsOwn, span, "the catches do not cover \(witness), so that error leaves this 'do', and a 'rethrows' function may only throw what one of its own closure parameters throws")
             }
 
-            return false
+            return leaving
         }
 
         if !canThrowHere() {
             reportNowhere(span, "the catches do not cover \(witness), so that error has nowhere to go: add a catch for it, or declare 'throws'")
-            return false
+            return leaving
         }
 
-        checkErrorFits(thrown, span, "this 'do', whose catches do not cover \(witness),")
-        return false
+        checkErrorFits(leaving, span, "this 'do', whose catches do not cover \(witness),")
+        return leaving
     }
 
     // -----------------------------------------------------------------------

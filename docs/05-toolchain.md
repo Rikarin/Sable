@@ -328,14 +328,15 @@ said again) says all it said then, whatever form that run's messages had.
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,
 which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,
-`test`, `bench`, `fuzz` and `tool` end what they started, remove it, and end as the signal
+`test`, `bench`, `fuzz`, `debug` and `tool` end what they started, remove it, and end as the signal
 ends a program, so that a shell is told so (on Windows with
 `STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
 signal is the program's, which may catch it: `sable run` waits for it, and
 ends by the signal if the program did, else with the program's exit code, also
 where the program was quicker to end than `sable run` to hear the signal
-(#1662); so it is with a tool, a package's command, and a command handed to a
-pinned toolchain (#3023). A
+(#1662); so it is with a tool, a package's command, a command handed to a
+pinned toolchain (#3023), and the debugger of `sable debug`, which stops the
+program for it (#3042). A
 command that is killed can end nothing itself: what it had started does so
 (#1691). A harness of `sable test` or `sable bench`, and a program of `sable
 run` or `sable tool run`, a package's command (`sable <name>`) and the `sable`

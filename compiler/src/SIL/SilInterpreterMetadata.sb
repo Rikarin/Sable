@@ -297,6 +297,10 @@ extension SilInterpreter {
             return SliceType(try concrete(slice.element))
         }
 
+        if let flags = type as? FlagsType, SilType.mentionsOpaque(flags) {
+            return try concrete(flags.raw)
+        }
+
         if let tuple = type as? TupleType, SilType.mentionsOpaque(tuple) {
             var elements: SilType[] = []
             for element in tuple.elements {
@@ -315,6 +319,48 @@ extension SilInterpreter {
         }
 
         return type
+    }
+
+    /// A type as its metadata has it in the function running now: 'concrete',
+    /// but a '@flags' enum, and an array, an optional or a tuple with one in
+    /// it, as itself and not as its integer (SilGen.describedType, #2327).
+    fn concreteDescribed(_ type: SilType) throws(SilTrap) -> SilType {
+        if !SilType.mentionsOpaque(type) {
+            return type
+        }
+
+        if let opaque = type as? OpaqueType {
+            return (try opaqueModel(opaque.name)).described.type
+        }
+
+        if let array = type as? ArrayType {
+            return ArrayType(try concreteDescribed(array.element))
+        }
+
+        if let slice = type as? SliceType {
+            return SliceType(try concreteDescribed(slice.element))
+        }
+
+        let flags = type as? FlagsType
+        let laidOut = FlagsType.stored(type)
+        if let tuple = laidOut as? TupleType {
+            var parts: SilType[] = []
+            for element in flags?.parts ?? tuple.elements {
+                parts.append(try concreteDescribed(element))
+            }
+
+            let raw: SilType = .tuple(parts.map({ FlagsType.stored($0) }))
+            let names = parts.map({ TypeMetadata.displayName($0) }).joined(separator: ", ")
+            return parts.contains(where: { $0 != FlagsType.stored($0) }) ? FlagsType("(\(names))", raw, parts) : raw
+        }
+
+        if let optional = laidOut as? EnumType, let payload = flags?.parts.first ?? TypeMetadata.optionalPayload(optional) {
+            let of = try concreteDescribed(payload)
+            let raw = concreteOptional(FlagsType.stored(of))
+            return of != FlagsType.stored(of) ? FlagsType(TypeMetadata.displayName(of) + "?", raw, [of]) : raw
+        }
+
+        return try concrete(type)
     }
 
     /// Traps where an instance the module lays out has a union's case in a box
@@ -361,7 +407,7 @@ extension SilInterpreter {
         var argumentNames: String[] = []
         var argumentDisplays: String[] = []
         for argument in generic.typeArguments {
-            let made = try concrete(argument)
+            let made = try concreteDescribed(argument)
             arguments.append(made)
             argumentNames.append(SilGen.sanitize(made.description))
             argumentDisplays.append(TypeMetadata.displayName(made))
@@ -1511,9 +1557,9 @@ extension SilInterpreter {
                 return Answer(operands[0])
             }
 
-            case "metadata_array" => return Answer(metadataOf(ArrayType((operands[0]! as! MetadataModel).type)))
+            case "metadata_array" => return Answer(metadataOf(ArrayType((operands[0]! as! MetadataModel).described.type)))
 
-            case "metadata_slice" => return Answer(metadataOf(SliceType((operands[0]! as! MetadataModel).type)))
+            case "metadata_slice" => return Answer(metadataOf(SliceType((operands[0]! as! MetadataModel).described.type)))
 
             case "opaque_address" => return Answer(Held(operands[0]))
 

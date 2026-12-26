@@ -324,7 +324,11 @@ needs the space, `a & -b`.
 parser-directed: on seeing `<` immediately after a type-position identifier with
 no intervening whitespace, the parser speculatively scans for a matching `>` not
 crossing a statement terminator. This is the C# rule and it has the same
-pathological cases, which are accepted as the cost of familiar syntax.
+pathological cases, which are accepted as the cost of familiar syntax. A
+negative number is an argument as another number is, `Buf<-1>()`; but two
+comparisons are what `f(a<-1, b>(c))` reads as, where a list with a negative
+number and a `,` is followed by what `b` could be compared with: `(c)`, `[c]`
+or `.c`. A call's `()` and `.self` cannot be.
 
 ## 8. Comments
 

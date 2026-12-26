@@ -1693,7 +1693,8 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   argument given as well is of that `T`. Where an argument or the result's
   context already says what `T` is, none are written; the library names a
   type at a call by a metatype parameter (docs/06 §6.4, "Naming a type at a
-  call").
+  call"). Written without a call they name the instance, a value as any
+  function is: `let wide = lanes<8>`, `names.map(parse<Int>)`.
 - An argument says what `T` is by its supertypes too, where its own type does
   not: for `fn show<T>(_ box: Box<T>)` and `class Ints: Box<Int>`,
   `show(Ints())` is of `Int`, and a type conforming to `Source<Int>` given for

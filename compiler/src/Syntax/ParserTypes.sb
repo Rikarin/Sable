@@ -399,7 +399,7 @@ extension Parser {
         if !isTypeArgumentListEnd() {
             while true {
                 // 'Buf<Int, 4>': a value for a value generic parameter.
-                arguments.append(at(.IntegerLiteralToken) ? LiteralTypeSyntax.make(token: eatToken()) : parseType())
+                arguments.append(tryParseLiteralType() ?? parseType())
                 guard let comma = tryEatToken(.CommaToken) else {
                     break
                 }
@@ -413,6 +413,13 @@ extension Parser {
 
         let greater = eatGreaterThan()
         return TypeArgumentListSyntax.make(lessThanToken: less, arguments: .list(arguments), greaterThanToken: greater)
+    }
+
+    /// A whole number where a type goes, '4' or '-1': a value generic
+    /// parameter's.
+    fn tryParseLiteralType() -> GreenNode? {
+        let minus = at(.MinusToken) && peekKind(1) == .IntegerLiteralToken ? eatToken() : none
+        return minus != none || at(.IntegerLiteralToken) ? LiteralTypeSyntax.make(minusToken: minus, token: eatToken()) : none
     }
 
     fn isTypeArgumentListEnd() -> Bool {
@@ -443,6 +450,10 @@ extension Parser {
         var depth = 0
         // Inside an array type's brackets, '>' and '..' spell its kind.
         var brackets = 0
+        // A negative number, and a ',' between two arguments: together they
+        // are two comparisons too, 'f(a<-1, b>(c))'.
+        var hasNegative = false
+        var hasComma = false
         var parens: OpenParen[] = []
         while true {
             let kind = lexedTokenAt(index).syntaxKind
@@ -459,17 +470,18 @@ extension Parser {
                 case .GreaterToken => {
                     depth -= 1
                     if depth == 0 {
-                        return parens.isEmpty && isTypeArgumentListAhead()
+                        return parens.isEmpty && isTypeArgumentListAhead() && !(hasNegative && hasComma && startsOperandAhead())
                     }
                 }
                 case .GreaterGreaterToken => {
                     depth -= 2
                     if depth <= 0 {
-                        return parens.isEmpty && isTypeArgumentListAhead()
+                        return parens.isEmpty && isTypeArgumentListAhead() && !(hasNegative && hasComma && startsOperandAhead())
                     }
                 }
                 case .OpenParenToken => { parens.append(OpenParen(isType: peekKind(1) == .CloseParenToken, depth: depth)) }
                 case .CommaToken => {
+                    hasComma = true
                     if !parens.isEmpty && parens[parens.count - 1].depth == depth {
                         parens[parens.count - 1].isType = true
                     }
@@ -519,8 +531,13 @@ extension Parser {
                 }
                 // 'Buf<Int, 4>': a value given to a value generic parameter.
                 case .IntegerLiteralToken => {
-                    let before = peekKind(-1)
+                    let before = peekKind(-1) == .MinusToken ? peekKind(-2) : peekKind(-1)
                     plausible = (before == .LessToken || before == .CommaToken) && (parens.isEmpty || parens[parens.count - 1].depth < depth)
+                }
+                // 'Buf<-1>': the number after it says whether it is one.
+                case .MinusToken => {
+                    hasNegative = true
+                    plausible = peekKind(1) == .IntegerLiteralToken
                 }
                 case .IdentifierToken, .DotToken, .QuestionToken, .AmpersandToken, .PipeToken, .ColonToken, .RefKeyword, .CapitalSelfKeyword => { }
                 // Nor does an expression begin with 'any': '(any P)?'.
@@ -549,8 +566,22 @@ extension Parser {
 
     /// Whether what follows the '>' here is what may follow a generic name:
     /// a '[' right against it, 'Pair<Int>[5]', a static subscript's (#1384),
-    /// where 'a > [5]' is a comparison.
-    fn isTypeArgumentListAhead() -> Bool => Parser.isAfterTypeArgumentList(peekKind(1)) || peekKind(1) == .OpenBracketToken && isAgainstNext
+    /// where 'a > [5]' is a comparison. Or the end of the line, of one
+    /// written against its last argument: 'let g = f<300>'.
+    fn isTypeArgumentListAhead() -> Bool {
+        return Parser.isAfterTypeArgumentList(peekKind(1)) || peekKind(1) == .OpenBracketToken && isAgainstNext || !hasSpaceBeforeCurrent && hasNewLineAfterCurrent
+    }
+
+    /// Whether what follows the '>' here can be what something is compared
+    /// with: '(c)', '[c]' or '.c', but not a call's '()' nor '.self'.
+    fn startsOperandAhead() -> Bool {
+        return match peekKind(1) {
+            case .OpenParenToken   => peekKind(2) != .CloseParenToken
+            case .DotToken         => peekKind(2) != .SelfKeyword
+            case .OpenBracketToken => true
+            default                => false
+        }
+    }
 
     static fn isAfterTypeArgumentList(_ kind: SableKind) -> Bool {
         return match kind {

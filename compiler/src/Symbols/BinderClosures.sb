@@ -982,6 +982,31 @@ extension Binder {
             return BoundError(group.syntax, [opened])
         }
 
+        // 'f<300>': the instance written, as a call of it is (#6044).
+        if !group.isGiven, let written = Binder.explicitTypeArguments(group) {
+            guard let (counted, given) = giveTypeArguments(group, written, group.substitution ?? .empty) else {
+                return BoundError(group.syntax)
+            }
+
+            // Of several, those that can have them; where none can, the
+            // first says why.
+            diagnosticBag.suppress()
+            let fitting = counted.candidates.filter({ self.takesWritten($0, given, written.node.span) })
+            diagnosticBag.unsuppress()
+            if fitting.isEmpty {
+                _ = takesWritten(counted.candidates[0], given, written.node.span)
+                return BoundError(group.syntax)
+            }
+
+            let named = BoundFunctionGroup(group.syntax, counted.receiver, fitting)
+            named.isOptionalChain = counted.isOptionalChain
+            named.substitution = given
+            named.memberOf = group.memberOf
+            named.needSelf = group.needSelf
+            named.isGiven = true
+            return materialize(named, expected)
+        }
+
         // Of several instances of its protocol, the one of the type wanted.
         guard var substitution = instanceTaken(group, Binder.expand(expected) as? FunctionTypeSymbol) else {
             return BoundError(group.syntax)
@@ -1027,7 +1052,7 @@ extension Binder {
             chosen = only
 
             // Nothing says what a generic function's own type parameters are.
-            if let first = only.ownTypeParameters.first ?? Binder.unsaidOfType(only, substitution).first {
+            if let first = only.ownTypeParameters.first(where: { substitution.lookup($0) == none }) ?? Binder.unsaidOfType(only, substitution).first {
                 error(
                     .ERR_CannotInferTypeArgument,
                     group.syntax.span,
@@ -1103,6 +1128,38 @@ extension Binder {
         let reference = BoundFunctionReference(group.syntax, group.isOptionalChain ? OptionalTypeSymbol(type) : type, through, function)
         reference.substitution = substitution
         return reference
+    }
+
+    /// Whether a function taken as a value can have the type arguments
+    /// written for it, held to what a call holds them to; reported where not.
+    fn takesWritten(_ function: FunctionSymbol, _ given: TypeSubstitution, _ span: TextSpan) -> Bool {
+        if let unmet = unmetRequirement(function, given) {
+            error(.ERR_NoMatchingOverload, span, "'\(Binder.calledName(function))' cannot be taken with these type arguments: \(unmet)")
+            return false
+        }
+
+        for parameter in function.typeParameters {
+            guard let argument = given.lookup(parameter) else {
+                continue
+            }
+
+            if let refusal = Copyability.refusal(parameter, argument, function.name) {
+                error(.ERR_NoncopyableTypeArgument, span, refusal)
+                return false
+            }
+
+            if let refusal = compilation.typeBinder.valueRefusal(parameter, argument, function.name) {
+                error(.ERR_ValueGenericArgument, span, refusal)
+                return false
+            }
+        }
+
+        if let refusal = compilation.typeBinder.sizeRefusal(function, given) {
+            error(.ERR_ArrayCapacity, span, refusal)
+            return false
+        }
+
+        return true
     }
 
     /// 'T.make' or 'T.init' as a value, of a protocol's static member or
@@ -1324,7 +1381,7 @@ extension Binder {
     /// A 'some P' parameter's is settled as a declared one is: 'let f: (S)
     /// -> String = one' for 'fn one(_ x: some P)' as for '<T: P>(_ x: T)'.
     fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
-        var own = candidate.ownTypeParameters
+        var own = candidate.ownTypeParameters.filter { known.lookup($0) == none }
         own.append(contentsOf: Binder.unsaidOfType(candidate, known))
         if own.isEmpty {
             return known

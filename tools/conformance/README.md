@@ -17,6 +17,7 @@ sable build tools/conformance/pqc/timing.sb -o timing && ./timing
 python3 -I tools/conformance/x509/run.py data/limbo.json
 python3 -I tools/conformance/jose/run.py fetch data/jose
 python3 -I tools/conformance/jose/run.py write data/jose [--check]
+python3 -I tools/conformance/jose/run.py wycheproof data/wycheproof
 python3 -I tools/conformance/pkcs12/make.py path/to/openssl data/pkcs12
 python3 -I tools/conformance/toml/run.py data/toml-test
 python3 -I tools/conformance/csv/run.py data/csv-spectrum
@@ -149,8 +150,8 @@ and brainpool P-256, P-384 and P-512 (r1), Ed25519, X25519, RSA signatures (PSS
 and PKCS #1 v1.5), RSA's encryption (OAEP and PKCS #1 v1.5: each ciphertext
 decrypted, and each valid message encrypted and decrypted back) and the keys of
 each in PEM, DER and JWK. What is valid must be taken and what is invalid
-refused; what is "acceptable" may be either. What the library has nothing for
-is counted as skipped, with what it is: of OAEP, those of SHA-224 and
+refused; what is "acceptable" may be either. What the library has nothing for,
+or another suite asks (JOSE's), is counted as skipped, with what it is: of OAEP, those of SHA-224 and
 SHA-512/t.
 
 ## pqc: NIST's ACVP and Wycheproof, post-quantum
@@ -204,7 +205,7 @@ profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
 `--profile` runs all by one.
 
-## jose: RFC 7520's cookbook and the COSE Working Group's examples
+## jose: RFC 7520's cookbook, the COSE Working Group's examples and Wycheproof
 
 `jose/run.py fetch` downloads the JSON files of https://github.com/ietf-jose/cookbook
 (RFC 7520's examples and RFC 8037's) and https://github.com/cose-wg/Examples at
@@ -215,6 +216,17 @@ what it left out and why (Ed448, ES512 of a P-256 key, COSE recipients that
 agree on a key or have recipients of their own, a critical header label).
 `--check` writes nothing and fails if
 either file is not what it would write.
+
+`wycheproof` asks the library of the JWS, JWE and JWK vectors of the same
+`data/wycheproof/` as crypto's (`json_web_*_test.json`, 649 of them), each with
+the private key of its group and, a JWS, with the public one too: a valid token
+gives what it says, an invalid one nothing, every algorithm but "none" allowed.
+Of 1050 questions 1034 are asked, and all pass. Skipped, each counted with its
+reason, are those that want what the RFCs or the other vectors do not: sets of
+keys that RFC 7517 allows (3); tokens marked invalid that are byte for byte the
+one marked valid (2), and marked valid with a character that is not Base64url's
+(2); RFC 7520's PS384 and ES512 with keys whose `alg` is "PS256" and "ES521"
+(8); and a private key whose `key_ops` is "sign" alone (1).
 
 ## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8, CMS, timestamp and OCSP files
 

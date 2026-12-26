@@ -1016,6 +1016,100 @@ fn aReaderReadsFromATask() async throws {
     expect(names == ["a\nb", "c"])
 }
 
+// ---- Columns a type has not (#3715) --------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Bloom {
+    @serialize(defaulted)
+    var levels: Int = 6
+
+    var tint: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(tag: "type")
+union Event {
+    Click(x: Int, y: Int)
+    Idle
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(untagged)
+union Either {
+    Pair(a: Int, b: Int)
+    Single(a: Int)
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Counted {
+    var name: String
+
+    @serialize(flatten)
+    var rest: [String: Int]
+}
+
+// What decoding says with unknown columns refused: "ok", or the error; read
+// whole, from text and from bytes, and a record at a time.
+fn strictly<T: Serializable>(_ type: T.Type, _ text: String, _ dialect: CsvDialect = CsvDialect()) -> (String, String) {
+    fn said(_ read: () throws -> Void) -> String {
+        do {
+            try read()
+            return "ok"
+        } catch {
+            return error.description()
+        }
+    }
+
+    var bytes: U8[] = []
+    bytes.append(utf8: text)
+    let whole = said { _ = try Csv.decode(T[].self, from: text, dialect: dialect, rejectUnknownMembers: true) }
+    expect(said { _ = try Csv.decode(T[].self, fromBytes: bytes, dialect: dialect, rejectUnknownMembers: true) } == whole)
+    // Without the option each is read.
+    expect((try? Csv.decode(T[].self, from: text, dialect: dialect)) != none)
+    let each = said {
+        var reader = CsvReader(text, dialect: dialect)
+        while try reader.next() {
+            _ = try reader.decode(type)
+            _ = try reader.decode(type, rejectUnknownMembers: true)
+        }
+    }
+
+    return (whole, each)
+}
+
+@test
+fn aColumnTheTypeHasNotIsRefusedWhereAsked() throws {
+    expect(try Csv.decode(Bloom[].self, from: "lvls\n3\n") == [Bloom(tint: none)])
+    for (text, name) in [("lvls\n3\n", "lvls"), ("tint,lvls,levels,more\na,3,4,5\n", "lvls"), ("levels,tint,\n1,,x\n", "")] {
+        let reason = "$[0]: '\(name)' is not a member of the type"
+        expect(strictly(Bloom.self, text) == (reason, reason))
+    }
+
+    for text in ["", "lvls\n", "levels\n3\n", "tint\n\"\"\n", "tint,levels\n,1\nx,2\n", "levels,levels\n1,2\n"] {
+        expect(strictly(Bloom.self, text) == ("ok", "ok"))
+    }
+
+    // A record at a time, at the first that has something there.
+    expect(strictly(Bloom.self, "levels,lvls\n1,\n2,3\n") == ("$[0]: 'lvls' is not a member of the type", "$[1]: 'lvls' is not a member of the type"))
+}
+
+@test
+fn whatReadsAColumnInAnyWayHasIt() throws {
+    let ok = ("ok", "ok")
+    expect(strictly(Counted.self, "a,name,b\n1,n,2\n") == ok)
+    expect(strictly([String: String].self, "a,b\n1,2\n") == ok && strictly(String[].self, "a,b\n1,2\n") == ok)
+    expect(strictly(Line.self, "data,by,id,count\nAQID,kim,1,2\n") == ok)
+    expect(strictly(Line.self, "data,by,id,count,x\nAQID,kim,1,2,3\n").0 == "$[0]: 'x' is not a member of the type")
+    // The columns of a union's cases, some of which each record reads.
+    expect(strictly(Event.self, "type,x,y\nIdle,,\nClick,1,2\n") == ok)
+    expect(strictly(Event.self, "type,x,y,z\nClick,1,2,3\n").0 == "$[0]: 'z' is not a member of the type")
+    // A case that was tried and did not fit has read nothing.
+    expect(strictly(Either.self, "a,b\n1,2\n") == ok)
+    expect(strictly(Either.self, "a,b\n1,x\n").1 == "$[0]: 'b' is not a member of the type")
+    let short = CsvDialect(flexible: true)
+    expect(strictly(Bloom.self, "levels,tint\n1\n2,b,more\n", short) == ok)
+}
+
 // ---- Records one at a time (#3714) ---------------------------------------------
 
 @test
@@ -1167,6 +1261,8 @@ async fn recordsComeFromATask() throws {
     expect((try? await iterator.next()) == none)
     expect(try await iterator.next() == [3])
     expect(try await iterator.next() == none)
+    var strict = Csv.records(of: Bloom.self, reading: AsyncChunks(["lvls\n3\n"]), rejectUnknownMembers: true).makeAsyncIterator()
+    await expectThrows(saying: "$[0]: 'lvls' is not a member of the type") { _ = try await strict.next() }
 }
 
 final class AsyncSink: AsyncWriter {

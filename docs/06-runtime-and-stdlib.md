@@ -2373,7 +2373,7 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     ParentBased), SpanLimits, SpanExporter
                     InMemorySpanExporter; metrics: Meter,
                     Counter UpDownCounter Histogram (explicit or exponential
-                    buckets, a view's by `Metrics.setBuckets`) Gauge and
+                    buckets, by name or prefix by `Metrics.setBuckets`) Gauge and
                     observable ones, MetricReader MetricExporter MetricData,
                     Exemplar and ExemplarFilter; Instrumentation (what the
                     library records of itself, its propagator,

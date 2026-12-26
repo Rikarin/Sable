@@ -5,6 +5,7 @@ module CancellationTests
 // their body, tokens and their handlers, promises, continuations — a
 // leaked one caught in a debug build — races, and whenAll/Any/Each.
 
+import ConcurrencySupport
 import Sable.Concurrency
 import Sable.Time
 import Sable.Testing
@@ -807,4 +808,80 @@ fn aBodyIsNotRunOnceItsTokenIsCanceled() async {
     }
 
     assertEqual(ran.load(), 0)
+}
+
+// ---- A source's time limit (#3297) -----------------------------------------------
+
+@test
+fn aCanceledSourceCallsItsLimitOff() async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let heard = Atomic(0)
+    source.token.register { heard.add(1) }
+    source.cancel(after: .hours(1), clock: clock)
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 1)
+    source.cancel()
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+    assertEqual(heard.load(), 1)
+    // One canceled already takes no limit.
+    source.cancel(after: .hours(1), clock: clock)
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+}
+
+@test
+fn aSourceLetGoOfCallsItsLimitOff() async {
+    let clock = TestClock()
+    let gone = Atomic(0)
+    let ran = Atomic(0)
+    var token: CancellationToken? = none
+    do {
+        let source = CancellationTokenSource()
+        let held = Farewell { gone.add(1) }
+        source.token.register {
+            _ = held
+            ran.add(1)
+        }
+
+        source.cancel(after: .hours(1), clock: clock)
+        token = source.token
+    }
+
+    await Task.settle()
+    // The token has it still.
+    assertEqual(clock.sleeperCount, 1)
+    assertEqual(gone.load(), 0)
+    token = none
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+    assertEqual(gone.load(), 1)
+    assertEqual(ran.load(), 0)
+}
+
+@test(arguments: [(1, 10), (10, 1)])
+fn aLaterLimitReplacesTheOneBefore(_ limits: (Int, Int)) async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    source.cancel(after: .seconds(limits.0), clock: clock)
+    source.cancel(after: .seconds(limits.1), clock: clock)
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 1)
+    await clock.advance(by: .milliseconds(limits.1 * 1000 - 1))
+    expect(!source.isCancellationRequested)
+    await clock.advance(by: .milliseconds(1))
+    expect(source.isCancellationRequested)
+    assertEqual(clock.sleeperCount, 0)
+}
+
+@test
+fn theHandlersOfALimitDoNotRunInACanceledTask() async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let seen = Atomic(0)
+    source.token.register { seen.store(Task.isCanceled ? 1 : 2) }
+    source.cancel(after: .seconds(1), clock: clock)
+    await clock.advance(by: .seconds(1))
+    assertEqual(seen.load(), 2)
 }

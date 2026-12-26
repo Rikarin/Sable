@@ -80,9 +80,10 @@ extension Compilation {
     }
 
     /// A subclass's initializers, from its superclass's, whose own are
-    /// settled first, as they may be inherited too. One taking type
-    /// parameters of its own, or private to the superclass, is not.
-    fn inheritInitializers(_ type: NamedTypeSymbol, _ _declaration: SyntaxNode, _ tree: SourceFile?) {
+    /// settled first, as they may be inherited too: those the subclass's own
+    /// code could call (#2603), but for one private to the superclass, and
+    /// one taking type parameters of its own.
+    fn inheritInitializers(_ type: NamedTypeSymbol, _ declaration: SyntaxNode, _ tree: SourceFile?) {
         if !implicitPending.contains(type) {
             return
         }
@@ -112,13 +113,22 @@ extension Compilation {
         }
 
         let substitution = TypeSubstitution.forType(parent)
+        let scope = fileScopeOf(declaration)
         let candidates = definition.members(named: "init")
+        var hidden: FunctionSymbol? = none
+        var isAnyVisible = false
         for candidate in candidates {
             guard let inherited = candidate as? FunctionSymbol else {
                 continue
             }
 
-            if inherited.declaredAccessibility == .Private || !inherited.typeParameters.isEmpty {
+            if inherited.declaredAccessibility == .Private || !Visibility.isVisible(inherited, scope, self) {
+                hidden = inherited
+                continue
+            }
+
+            isAnyVisible = true
+            if !inherited.typeParameters.isEmpty {
                 continue
             }
 
@@ -153,6 +163,19 @@ extension Compilation {
             initializer.parameters = parameters
             type.addMember(initializer)
             inheritedInits[initializer] = InheritedInitializer(inherited, parent, type, file)
+        }
+
+        // Said once, at the class: no use of it could make one.
+        if !isAnyVisible, let one = hidden {
+            let level = ConformanceChecker.lowercased(one.declaredAccessibility)
+            reportDeclaration(
+                .error(
+                    .ERR_NoInitializerInherited,
+                    ClassDeclarationSyntax.cast(declaration)?.identifier.span ?? declaration.span,
+                    "'\(type.name)' can never be made: it declares no initializer and inherits none, as '\(parent.toDisplayString())' has none it may call: its 'init' is \(level); make one of its initializers visible here"
+                ),
+                file
+            )
         }
     }
 

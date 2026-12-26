@@ -1,7 +1,7 @@
 module Sable.Crypto
 
 /// An RSA key to sign with, and to decrypt what was encrypted to its public
-/// key (RFC 8017), of two primes.
+/// key (RFC 8017), of two primes, or of up to five that were given.
 ///
 /// ```sable
 /// let key = RsaPrivateKey.generate(bits: 2048)
@@ -18,12 +18,7 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
     /// with.
     public let publicKey: RsaPublicKey
 
-    let p: MontgomeryModulus
-    let q: MontgomeryModulus
-
-    // d; d modulo p - 1 and modulo q - 1; q⁻¹ modulo p, as a Montgomery
-    // number: d as long as the modulus, the others as long as a prime.
-    let memory: SecretMemory
+    let numbers: RsaPrivateNumbers
 
     // The blinding pair, b^e and b⁻¹ as Montgomery numbers, kept for the
     // next computation to use squared: whether it is there (0 not yet, 1
@@ -31,20 +26,27 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
     // and the two numbers.
     let blinding: SecretMemory
 
-    init(publicKey: RsaPublicKey, p: MontgomeryModulus, q: MontgomeryModulus, memory: SecretMemory) {
+    init(publicKey: RsaPublicKey, p: MontgomeryModulus, q: MontgomeryModulus, memory: SecretMemory, others: RsaMorePrimes? = none) {
         self.publicKey = publicKey
-        self.p = p
-        self.q = q
-        self.memory = memory
+        numbers = RsaPrivateNumbers(p, q, memory, others)
         blinding = SecretMemory(count: 16 + 16 * publicKey.number.count)
     }
+
+    var p: MontgomeryModulus => numbers.p
+
+    var q: MontgomeryModulus => numbers.q
+
+    var memory: SecretMemory => numbers.memory
+
+    var others: RsaMorePrimes? => numbers.others
 
     /// The key of its numbers, as PKCS #1 and JWK list them, each with the
     /// most significant byte first: the modulus, the exponents, the primes,
     /// the private exponent modulo each prime less one, and the second
-    /// prime's inverse modulo the first. Whether they go together is checked;
-    /// whether the primes are is not.
-    public init(modulus: U8[:], exponent: U64, privateExponent: U8[:], prime1: U8[:], prime2: U8[:], exponent1: U8[:], exponent2: U8[:], coefficient: U8[:]) throws(CryptoError) {
+    /// prime's inverse modulo the first; then the primes after those two, up
+    /// to three. Whether they go together is checked; whether the primes are
+    /// is not.
+    public init(modulus: U8[:], exponent: U64, privateExponent: U8[:], prime1: U8[:], prime2: U8[:], exponent1: U8[:], exponent2: U8[:], coefficient: U8[:], otherPrimes: RsaOtherPrime[:] = []) throws(CryptoError) {
         let publicKey = try RsaPublicKey(modulus: modulus, exponent: exponent)
         let first = stripped(prime1)
         let second = stripped(prime2)
@@ -53,20 +55,26 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
             throw .InvalidKey(reason: "RSA primes that are not odd, or not as long as each other")
         }
 
-        // Of primes that go with the modulus the limbs are its own, or one
-        // more: nothing is worked out with any others, whose length alone
-        // would take long.
+        let primes = 2 + otherPrimes.count
+        if primes > 5 {
+            throw .InvalidKey(reason: "an RSA key of \(primes) primes, more than five")
+        }
+
+        // Of primes that go with the modulus the limbs are its own, or up to
+        // one more for each after the first: nothing is worked out with any
+        // others, whose length alone would take long.
         let n = publicKey.number.count
-        if 2 * half > n + 1 {
+        if primes * half > n + primes - 1 {
             throw .InvalidKey(reason: "RSA primes longer than their modulus")
         }
 
-        if stripped(privateExponent).count > 8 * n || 2 * half < n || stripped(exponent1).count > 8 * half || stripped(exponent2).count > 8 * half || stripped(coefficient).count > 8 * half {
+        if stripped(privateExponent).count > 8 * n || primes * half < n || stripped(exponent1).count > 8 * half || stripped(exponent2).count > 8 * half || stripped(coefficient).count > 8 * half {
             throw .InvalidKey(reason: "an RSA key's numbers longer than its modulus")
         }
 
         let p = MontgomeryModulus(bigEndian: first)
         let q = MontgomeryModulus(bigEndian: second)
+        let others = otherPrimes.isEmpty ? none : try RsaMorePrimes(otherPrimes, after: p, q)
         let memory = SecretMemory(count: 8 * (n + 3 * half))
         unsafe {
             let d = memory.address
@@ -74,63 +82,91 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
             Wide.fromBigEndian(d + 8 * n, exponent1, half)
             Wide.fromBigEndian(d + 8 * (n + half), exponent2, half)
             Wide.fromBigEndian(d + 8 * (n + 2 * half), coefficient, half)
-            if !RsaPrivateKey.agree(publicKey, p, q, memory) {
+            if !RsaPrivateKey.agree(publicKey, p, q, memory, others) {
                 throw .InvalidKey(reason: "an RSA key whose numbers do not go together")
             }
 
             let work = SecretMemory(count: p.scratchBytes)
             p.enter(d + 8 * (n + 2 * half), d + 8 * (n + 2 * half), scratch: work.address)
+            others?.enterCoefficients()
         }
 
-        self.init(publicKey: publicKey, p: p, q: q, memory: memory)
+        self.init(publicKey: publicKey, p: p, q: q, memory: memory, others: others)
         if !self.works() {
             throw .InvalidKey(reason: "an RSA key whose signatures its public key does not check")
         }
     }
 
     /// Whether the primes' product is the modulus, the exponents each the
-    /// inverse of the public one, and the coefficient the prime's.
-    unsafe static fn agree(_ publicKey: RsaPublicKey, _ p: MontgomeryModulus, _ q: MontgomeryModulus, _ memory: SecretMemory) -> Bool {
+    /// inverse of the public one, and the coefficients their primes'.
+    unsafe static fn agree(_ publicKey: RsaPublicKey, _ p: MontgomeryModulus, _ q: MontgomeryModulus, _ memory: SecretMemory, _ others: RsaMorePrimes?) -> Bool {
         let n = publicKey.number.count
         let half = p.count
         let d = memory.address
-        let work = SecretMemory(count: 8 * (2 * half + 2 + half + Wide.remainderScratchCount(half)))
+        let count = (2 + (others?.primes.count ?? 0)) * half
+        let work = SecretMemory(count: 8 * (count + 2))
         let product = work.address
-        let less = product + 8 * (2 * half + 2)
-        let scratch = less + 8 * half
-        Wide.multiply(product, p.address, half, q.address, half)
+        if let others {
+            others.product(product)
+        } else {
+            Wide.multiply(product, p.address, half, q.address, half)
+        }
+
         var bad = ~Wide.equalMask(product, publicKey.number.address, n)
-        if 2 * half > n {
-            bad = bad | ~Wide.zeroMask(product + 8 * n, 2 * half - n)
+        if count > n {
+            bad = bad | ~Wide.zeroMask(product + 8 * n, count - n)
         }
 
-        let one = SecretMemory(count: 8 * half + 8)
-        Wide.setSmall(one.address, 1, half + 1)
-        let e = SecretMemory(count: 8)
-        Wide.put(e.address, 0, publicKey.exponent)
-        var i = 0
-        while i < 2 {
-            let prime = i == 0 ? p : q
-            let exponent = d + 8 * (n + i * half)
-            _ = Wide.sub(less, prime.address, one.address, half)
-            bad = bad | maskOf(bit: 1 &- Wide.less(exponent, prime.address, half))
-            // e·dp is 1 modulo p - 1, and so is d the same as dp.
-            Wide.multiply(product, exponent, half, e.address, 1)
-            Wide.remainder(product, product, half + 1, less, half, scratch: scratch)
-            bad = bad | ~Wide.equalMask(product, one.address, half)
-            Wide.remainder(product, d, n, less, half, scratch: scratch)
-            let whole = SecretMemory(count: 8 * half)
-            Wide.remainder(whole.address, exponent, half, less, half, scratch: scratch)
-            bad = bad | ~Wide.equalMask(product, whole.address, half)
-            i += 1
+        let e = publicKey.exponent
+        bad = bad | ~isInverse(d + 8 * n, of: e, for: p, d, n)
+        bad = bad | ~isInverse(d + 8 * (n + half), of: e, for: q, d, n)
+        bad = bad | ~isCoefficient(d + 8 * (n + 2 * half), of: q.address, half, for: p)
+        if let others {
+            var i = 0
+            while i < others.primes.count {
+                bad = bad | ~isInverse(others.exponent(i), of: e, for: others.primes[i], d, n)
+                bad = bad | ~isCoefficient(others.coefficient(i), of: others.before(i), (i + 2) * half, for: others.primes[i])
+                i += 1
+            }
         }
 
-        let coefficient = d + 8 * (n + 2 * half)
-        bad = bad | maskOf(bit: 1 &- Wide.less(coefficient, p.address, half))
-        Wide.multiply(product, coefficient, half, q.address, half)
-        Wide.remainder(product, product, 2 * half, p.address, half, scratch: scratch)
-        bad = bad | ~Wide.equalMask(product, one.address, half)
         return bad == 0
+    }
+
+    /// All ones if the exponent is under the prime, its product with the
+    /// public one is 1 modulo the prime less one, and d of n limbs is the
+    /// same as it there.
+    unsafe static fn isInverse(_ exponent: Int, of e: U64, for prime: MontgomeryModulus, _ d: Int, _ n: Int) -> U64 {
+        let half = prime.count
+        let work = SecretMemory(count: 8 * (4 * half + 2 + Wide.remainderScratchCount(half)))
+        let product = work.address
+        let less = product + 8 * (half + 1)
+        let whole = less + 8 * half
+        let one = whole + 8 * half
+        let scratch = one + 8 * (half + 1)
+        Wide.setSmall(one, 1, half)
+        _ = Wide.sub(less, prime.address, one, half)
+        var good = maskOf(bit: Wide.less(exponent, prime.address, half))
+        Wide.put(whole, 0, e)
+        Wide.multiply(product, exponent, half, whole, 1)
+        Wide.remainder(product, product, half + 1, less, half, scratch: scratch)
+        good = good & Wide.equalMask(product, one, half)
+        Wide.remainder(product, d, n, less, half, scratch: scratch)
+        Wide.remainder(whole, exponent, half, less, half, scratch: scratch)
+        return good & Wide.equalMask(product, whole, half)
+    }
+
+    /// All ones if the coefficient is under the prime, and the inverse
+    /// modulo it of a number of so many limbs.
+    unsafe static fn isCoefficient(_ coefficient: Int, of number: Int, _ count: Int, for prime: MontgomeryModulus) -> U64 {
+        let half = prime.count
+        let work = SecretMemory(count: 8 * (count + 2 * half + Wide.remainderScratchCount(half)))
+        let product = work.address
+        let one = product + 8 * (count + half)
+        Wide.setSmall(one, 1, half)
+        Wide.multiply(product, number, count, coefficient, half)
+        Wide.remainder(product, product, count + half, prime.address, half, scratch: one + 8 * half)
+        return maskOf(bit: Wide.less(coefficient, prime.address, half)) & Wide.equalMask(product, one, half)
     }
 
     /// A new key of so many bits, a multiple of 128 from 2048 to 16384, whose
@@ -284,7 +320,7 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
         get {
             let powers = MontgomeryModulus.powersScratchBytes(count: p.count)
             let scratch = publicKey.number.powerScratchBytes
-            return 24 * publicKey.number.count + 8 * (2 * p.count + 2) + 56 * p.count + (scratch > powers ? scratch : powers)
+            return 24 * publicKey.number.count + 8 * (2 * p.count + 2) + 56 * p.count + (others?.workBytes ?? 0) + (scratch > powers ? scratch : powers)
         }
     }
 
@@ -300,7 +336,8 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
         let unblind = blind + 8 * n
         let blinded = unblind + 8 * n
         let product = blinded + 8 * n
-        let c = product + 8 * (2 * half + 2)
+        let more = product + 8 * (2 * half + 2)
+        let c = more + (others?.workBytes ?? 0)
         let c2 = c + halfBytes
         let m1 = c2 + halfBytes
         let m2 = m1 + halfBytes
@@ -358,6 +395,8 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
             i = i &+ 1
         }
 
+        // The product goes on into what is there for the other primes.
+        others?.add(to: product, blinded, n, work: more, scratch: scratch)
         number.multiply(r, product, unblind, scratch: scratch)
 
         number.enter(blinded, r, scratch: scratch)
@@ -414,14 +453,57 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
         return self.bytes(work.address, count: (p.bitCount + 7) / 8)
     }
 
-    /// Whether the two are the same key, in constant time.
+    /// The primes after the first two, which most keys have none of.
+    public fn otherPrimes() -> RsaOtherPrime[] {
+        var made: RsaOtherPrime[] = []
+        guard let others else {
+            return made
+        }
+
+        made.reserveCapacity(others.primes.count)
+        var i = 0
+        while i < others.primes.count {
+            let prime = others.primes[i]
+            let count = (prime.bitCount + 7) / 8
+            let work = SecretMemory(count: 8 * prime.count + prime.powerScratchBytes)
+            unsafe {
+                prime.leave(work.address, others.coefficient(i), scratch: work.address + 8 * prime.count)
+                made.append(RsaOtherPrime(prime: self.bytes(prime.address, count: count), exponent: self.bytes(others.exponent(i), count: count), coefficient: self.bytes(work.address, count: count)))
+            }
+
+            i += 1
+        }
+
+        return made
+    }
+
+    /// Whether the two are the same key, their primes in one order, in constant time.
     public operator == (lhs: RsaPrivateKey, rhs: RsaPrivateKey) -> Bool {
         if lhs.publicKey != rhs.publicKey || lhs.memory.count != rhs.memory.count {
             return false
         }
 
+        // The first of two primes says the other; of more, each is looked at.
         unsafe {
-            return Wide.equalMask(lhs.p.address, rhs.p.address, lhs.p.count) != 0
+            var same = Wide.equalMask(lhs.p.address, rhs.p.address, lhs.p.count)
+            match (lhs.others, rhs.others) {
+                case (.Some(let left), .Some(let right)) => {
+                    if left.primes.count != right.primes.count {
+                        return false
+                    }
+
+                    same = same & Wide.equalMask(lhs.q.address, rhs.q.address, lhs.q.count)
+                    var i = 0
+                    while i < left.primes.count {
+                        same = same & Wide.equalMask(left.primes[i].address, right.primes[i].address, left.primes[i].count)
+                        i += 1
+                    }
+                }
+                case (.None, .None) => { }
+                default             => return false
+            }
+
+            return same != 0
         }
     }
 
@@ -439,4 +521,27 @@ fn stripped(_ bytes: U8[:]) -> U8[:] {
     }
 
     return bytes[start...]
+}
+
+/// What a private key has besides its public one, in one object, so that a
+/// copy of the key is small.
+@immutable
+final class RsaPrivateNumbers {
+    /// The first two primes.
+    let p: MontgomeryModulus
+    let q: MontgomeryModulus
+
+    /// d, d mod p - 1, d mod q - 1, and q⁻¹ mod p as a Montgomery number: d
+    /// as long as the modulus, the others as long as a prime.
+    let memory: SecretMemory
+
+    /// The primes after the first two, where there are any.
+    let others: RsaMorePrimes?
+
+    init(_ p: MontgomeryModulus, _ q: MontgomeryModulus, _ memory: SecretMemory, _ others: RsaMorePrimes?) {
+        self.p = p
+        self.q = q
+        self.memory = memory
+        self.others = others
+    }
 }

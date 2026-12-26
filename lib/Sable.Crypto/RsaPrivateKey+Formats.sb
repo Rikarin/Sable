@@ -14,7 +14,7 @@ extension RsaPrivateKey: AsymmetricPrivateKey {
     public var anyKey: PrivateKey => .Rsa(self)
 
     /// The key of a PKCS #1 RSAPrivateKey (RFC 8017 A.1.2), in DER, of two
-    /// primes.
+    /// primes or up to five.
     ///
     /// ```sable
     /// let key = RsaPrivateKey.generate(bits: 2048)
@@ -22,21 +22,48 @@ extension RsaPrivateKey: AsymmetricPrivateKey {
     /// ```
     public static fn parse(pkcs1: U8[:]) throws(CryptoError) -> RsaPrivateKey {
         let numbers = try KeyIdentifiers.der("an RSA private key") { () throws(AsnError) in try RsaPrivateKey.parts(pkcs1) }
-        return try RsaPrivateKey(modulus: numbers[0], exponent: try rsaExponent(numbers[1]), privateExponent: numbers[2], prime1: numbers[3], prime2: numbers[4], exponent1: numbers[5], exponent2: numbers[6], coefficient: numbers[7])
+        var primes: RsaOtherPrime[] = []
+        defer {
+            zeroPrimes(&primes)
+        }
+
+        var i = 8
+        while i < numbers.count {
+            primes.append(RsaOtherPrime(prime: numbers[i].toArray(), exponent: numbers[i + 1].toArray(), coefficient: numbers[i + 2].toArray()))
+            i += 3
+        }
+
+        return try RsaPrivateKey(modulus: numbers[0], exponent: try rsaExponent(numbers[1]), privateExponent: numbers[2], prime1: numbers[3], prime2: numbers[4], exponent1: numbers[5], exponent2: numbers[6], coefficient: numbers[7], otherPrimes: primes)
     }
 
+    /// The numbers of the key: eight, and three for each prime after two.
     static fn parts(_ pkcs1: U8[:]) throws(AsnError) -> U8[:][] {
         var reader = AsnReader(pkcs1, rules: .Der)
         var sequence = try reader.readSequence()
         try reader.finish()
         let version = try sequence.readInt()
-        if version != 0 {
-            throw .OutOfRange(at: sequence.position, reason: "an RSA key of more than two primes, or another version")
+        if version != 0 && version != 1 {
+            throw .OutOfRange(at: sequence.position, reason: "an RSA key of another version than two primes' and more primes'")
         }
 
         var numbers: U8[:][] = []
         while numbers.count < 8 {
             numbers.append(try KeyIdentifiers.unsigned(&sequence))
+        }
+
+        if version == 1 {
+            var primes = try sequence.readSequence()
+            repeat {
+                if numbers.count == 17 {
+                    throw .OutOfRange(at: primes.position, reason: "an RSA key of more than five primes")
+                }
+
+                var prime = try primes.readSequence()
+                numbers.append(try KeyIdentifiers.unsigned(&prime))
+                numbers.append(try KeyIdentifiers.unsigned(&prime))
+                numbers.append(try KeyIdentifiers.unsigned(&prime))
+                try prime.finish()
+            } while !primes.isAtEnd
         }
 
         try sequence.finish()
@@ -46,10 +73,16 @@ extension RsaPrivateKey: AsymmetricPrivateKey {
     /// The key as a PKCS #1 RSAPrivateKey, in DER.
     public fn pkcs1() -> U8[] {
         // The modulus, d of as many bytes, and five numbers of half as many bytes or
-        // one more, each with a tag, a length and a zero before it.
-        return writeSecretDer(capacity: 5 * publicKey.modulus.count + 128) { (writer) throws(AsnError) in
+        // one more, each with a tag, a length and a zero before it; of k
+        // primes, 3k - 1 numbers of a k-th.
+        var primes = self.otherPrimes()
+        defer {
+            zeroPrimes(&primes)
+        }
+
+        return writeSecretDer(capacity: 5 * publicKey.modulus.count + 128 + 64 * primes.count) { (writer) throws(AsnError) in
             try writer.beginSequence()
-            try writer.writeInt(0)
+            try writer.writeInt(primes.isEmpty ? 0 : 1)
             try writer.writeUnsignedInteger(publicKey.modulus)
             try writer.writeUInt(publicKey.exponent)
             try zeroing(self.privateExponent()) { (bytes) throws(AsnError) in try writer.writeUnsignedInteger(bytes) }
@@ -58,6 +91,19 @@ extension RsaPrivateKey: AsymmetricPrivateKey {
             try zeroing(self.exponent1()) { (bytes) throws(AsnError) in try writer.writeUnsignedInteger(bytes) }
             try zeroing(self.exponent2()) { (bytes) throws(AsnError) in try writer.writeUnsignedInteger(bytes) }
             try zeroing(self.coefficient()) { (bytes) throws(AsnError) in try writer.writeUnsignedInteger(bytes) }
+            if !primes.isEmpty {
+                try writer.beginSequence()
+                for prime in primes {
+                    try writer.beginSequence()
+                    try writer.writeUnsignedInteger(prime.prime)
+                    try writer.writeUnsignedInteger(prime.exponent)
+                    try writer.writeUnsignedInteger(prime.coefficient)
+                    try writer.endSequence()
+                }
+
+                try writer.endSequence()
+            }
+
             try writer.endSequence()
         }
     }

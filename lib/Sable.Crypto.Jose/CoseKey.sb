@@ -64,16 +64,21 @@ public struct CoseKey: Sendable {
 
             var map: CborEntry[] = []
             var secrets: Dictionary<Int, Int> = [:]
+            var primes: U8[:] = []
             for (label, start, end) in entries {
                 if let number = label.int, CoseKey.isSecret(number, kind) {
                     secrets[number] = start
+                    if number == CoseKey.others && kind == 3 {
+                        primes = bytes[start..<end]
+                    }
+
                     map.append(CborEntry(key: label, value: .Null))
                 } else {
                     map.append(CborEntry(key: label, value: try CborValue.parse(bytes[start..<end].toArray())))
                 }
             }
 
-            return try CoseKey(try CoseHeader(reading: .Map(entries: map), what)) { (label) in
+            return try CoseKey(try CoseHeader(reading: .Map(entries: map), what), primes) { (label) in
                 secrets[label].flatMap({ CborValue.data(in: bytes, at: $0) })
             }
         } catch let error as JoseError {
@@ -87,12 +92,26 @@ public struct CoseKey: Sendable {
     /// has are left in it, for nothing zeroes it: `parse` is for those.
     public init(reading value: CborValue) throws(JoseError) {
         let map = try CoseHeader(reading: value, "a COSE_Key")
-        try self.init(map) { (label) in map.bytes(label) }
+        // The primes after the first two of an RSA key are read from bytes.
+        var primes: U8[] = []
+        defer {
+            secureZero(&primes)
+        }
+
+        if let list = map[CoseKey.others], map[1]?.int == 3 {
+            guard let written = try? list.bytes() else {
+                throw .Malformed(reason: "a COSE_Key whose 'other' is not a list of primes")
+            }
+
+            primes = written
+        }
+
+        try self.init(map, primes) { (label) in map.bytes(label) }
     }
 
     /// The key of a map, of whose secrets the arrays are given by their
-    /// labels, to be zeroed.
-    init(_ map: CoseHeader, _ secret: (Int) -> U8[]?) throws(JoseError) {
+    /// labels, to be zeroed, and of an RSA key's further primes the CBOR.
+    init(_ map: CoseHeader, _ further: U8[:], _ secret: (Int) -> U8[]?) throws(JoseError) {
         guard let kind = map[1]?.int else {
             throw .Malformed(reason: "a COSE_Key without a 'kty' the library has")
         }
@@ -207,8 +226,10 @@ public struct CoseKey: Sendable {
         }
 
         var secrets: (String, U8[])[] = []
+        var primes: RsaOtherPrime[] = []
         defer {
             zeroSecrets(&secrets)
+            zeroPrimes(&primes)
         }
 
         let named = CoseKey.secretLabels(kind)
@@ -220,10 +241,14 @@ public struct CoseKey: Sendable {
 
                 secrets.append((name, bytes))
             }
+
+            if map[CoseKey.others] != none && kind == 3 {
+                try CoseKey.readPrimes(further, into: &primes)
+            }
         }
 
         do {
-            material = try zeroing(jwkText(members, secrets)) { (text) throws(CryptoError) in
+            material = try zeroing(jwkText(members, secrets, otherPrimes: primes)) { (text) throws(CryptoError) in
                 secrets.isEmpty ? .Public(try PublicKey.parse(jwk: .fromUtf8Lossy(text))) : .Private(try PrivateKey.parse(jwkText: text))
             }
         } catch {
@@ -241,8 +266,42 @@ public struct CoseKey: Sendable {
         }
     }
 
+    /// The label of an RSA private key's primes after the first two (RFC
+    /// 8230 §4): an array of maps of 'r_i' (-10), 'd_i' (-11) and 't_i'
+    /// (-12).
+    static let others: Int = -9
+
+    /// The primes of that array's CBOR added to the list, whose bytes are
+    /// the caller's to zero, whether or not all are read.
+    static fn readPrimes(_ bytes: U8[:], into primes: inout RsaOtherPrime[]) throws(JoseError) {
+        guard let items = try? CborValue.items(ofArray: bytes, conformance: .Strict), !items.isEmpty && items.count <= 3 else {
+            throw .Malformed(reason: "a COSE_Key whose 'other' is not a list of one to three primes")
+        }
+
+        for item in items {
+            var prime = RsaOtherPrime(prime: [], exponent: [], coefficient: [])
+            guard let entries = try? CborValue.entries(ofMap: item, conformance: .Strict) else {
+                throw .Malformed(reason: "a COSE_Key whose 'other' is not a list of maps")
+            }
+
+            for (label, start, _) in entries {
+                match label.int ?? 0 {
+                    case -10 => prime.prime = CborValue.data(in: item, at: start) ?? []
+                    case -11 => prime.exponent = CborValue.data(in: item, at: start) ?? []
+                    case -12 => prime.coefficient = CborValue.data(in: item, at: start) ?? []
+                    default  => { }
+                }
+            }
+
+            primes.append(prime)
+            if prime.prime.isEmpty || prime.exponent.isEmpty || prime.coefficient.isEmpty {
+                throw .Malformed(reason: "a COSE_Key with a prime in 'other' without 'r_i', 'd_i' or 't_i'")
+            }
+        }
+    }
+
     static fn isSecret(_ label: Int, _ kind: Int) -> Bool {
-        return CoseKey.secretLabels(kind).contains(where: { $0.1 == label })
+        return (kind == 3 && label == CoseKey.others) || CoseKey.secretLabels(kind).contains(where: { $0.1 == label })
     }
 
     static fn bytes(_ map: CoseHeader, _ label: Int, _ name: String) throws(JoseError) -> U8[] {
@@ -274,8 +333,10 @@ public struct CoseKey: Sendable {
     fn written() -> U8[] {
         // The public key's members, and the secrets apart from them.
         var secrets: (String, U8[])[] = []
+        var primes: RsaOtherPrime[] = []
         defer {
             zeroSecrets(&secrets)
+            zeroPrimes(&primes)
         }
 
         var known: JsonValue = .Null
@@ -283,6 +344,7 @@ public struct CoseKey: Sendable {
             case .Private(let key) => {
                 known = try! Base64Url.parseObject(text: key.publicKey.jwk, "a key")
                 secrets = key.jwkSecrets()
+                primes = key.jwkOtherPrimes()
             }
             case .Public(let key)    => known = try! Base64Url.parseObject(text: key.jwk, "a key")
             case .Symmetric(let key) => secrets.append(("k", key.bytes()))
@@ -327,14 +389,26 @@ public struct CoseKey: Sendable {
         // One map of both: fewer than 24 entries, whose head is one byte.
         // A secret is written into the one array, its label a byte too.
         let written = try! map.value.bytes()
-        var all = secretArray(capacity: written.count + secrets.reduce(0, { $0 + $1.1.count + 10 }))
-        all.append(0xA0 | U8(map.entries.count + secrets.count))
+        var all = secretArray(capacity: written.count + secrets.reduce(0, { $0 + $1.1.count + 10 }) + primes.reduce(0, { $0 + 3 * $1.prime.count + 32 }))
+        all.append(0xA0 | U8(map.entries.count + secrets.count + (primes.isEmpty ? 0 : 1)))
         all.append(contentsOf: written[1...])
         for (name, label) in CoseKey.secretLabels(kind) {
             for secret in secrets {
                 if secret.0 == name {
                     all.append(0x20 | U8(-1 - label))
                     CborValue.append(data: secret.1, to: &all)
+                }
+            }
+        }
+
+        if !primes.isEmpty {
+            all.append(0x20 | U8(-1 - CoseKey.others))
+            all.append(0x80 | U8(primes.count))
+            for prime in primes {
+                all.append(0xA3)
+                for (label, bytes) in [(-10, prime.prime), (-11, prime.exponent), (-12, prime.coefficient)] {
+                    all.append(0x20 | U8(-1 - label))
+                    CborValue.append(data: bytes, to: &all)
                 }
             }
         }

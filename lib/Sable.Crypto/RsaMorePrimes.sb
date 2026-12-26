@@ -1,0 +1,151 @@
+module Sable.Crypto
+
+/// A prime of an RSA key after its first two (RFC 8017 §3.2), as PKCS #1
+/// and JWK list it, each number with the most significant byte first. The
+/// arrays are secrets that nothing zeroes but `secureZero`.
+///
+/// ```sable
+/// let key = RsaPrivateKey.generate(bits: 2048)
+/// assert(key.otherPrimes().isEmpty)
+/// ```
+public struct RsaOtherPrime: Debug, Sendable {
+    /// The prime, r.
+    public var prime: U8[]
+
+    /// The private exponent modulo the prime less one, d.
+    public var exponent: U8[]
+
+    /// The inverse modulo the prime of the product of all before it, t.
+    public var coefficient: U8[]
+
+    public init(prime: U8[], exponent: U8[], coefficient: U8[]) {
+        self.prime = prime
+        self.exponent = exponent
+        self.coefficient = coefficient
+    }
+
+    /// What it is, and not its numbers.
+    public fn debugDescription() -> String {
+        return "RsaOtherPrime"
+    }
+}
+
+/// The three numbers of each of the primes zeroed, where nothing else holds
+/// them.
+package fn zeroPrimes(_ primes: inout RsaOtherPrime[]) {
+    var i = 0
+    while i < primes.count {
+        primes[i].prime.zeroSecurely()
+        primes[i].exponent.zeroSecurely()
+        primes[i].coefficient.zeroSecurely()
+        i += 1
+    }
+}
+
+/// The primes of a key after its first two, each of as many limbs as those.
+@immutable
+final class RsaMorePrimes {
+    let primes: MontgomeryModulus[]
+
+    // How many limbs each prime has.
+    let half: Int
+
+    // Of each prime: d modulo it less one; the inverse modulo it of the
+    // product of those before it, as a Montgomery number once a key has it;
+    // and that product.
+    let memory: SecretMemory
+
+    /// The primes after two, whose numbers may be any but for their lengths.
+    init(_ others: RsaOtherPrime[:], after p: MontgomeryModulus, _ q: MontgomeryModulus) throws(CryptoError) {
+        half = p.count
+        var made: MontgomeryModulus[] = []
+        for other in others {
+            let prime = stripped(other.prime)
+            if (prime.count + 7) / 8 != half || (prime[prime.count - 1] & 1) == 0 {
+                throw .InvalidKey(reason: "RSA primes that are not odd, or not as long as each other")
+            }
+
+            if stripped(other.exponent).count > 8 * half || stripped(other.coefficient).count > 8 * half {
+                throw .InvalidKey(reason: "an RSA key's numbers longer than its modulus")
+            }
+
+            made.append(MontgomeryModulus(bigEndian: prime))
+        }
+
+        primes = made
+        memory = SecretMemory(count: 8 * RsaMorePrimes.start(made.count, half))
+        unsafe {
+            var i = 0
+            while i < made.count {
+                Wide.fromBigEndian(exponent(i), others[i].exponent, half)
+                Wide.fromBigEndian(coefficient(i), others[i].coefficient, half)
+                if i == 0 {
+                    Wide.multiply(before(0), p.address, half, q.address, half)
+                } else {
+                    Wide.multiply(before(i), before(i - 1), (i + 1) * half, made[i - 1].address, half)
+                }
+
+                i += 1
+            }
+        }
+    }
+
+    /// How many limbs the numbers of the primes before one take.
+    static fn start(_ index: Int, _ half: Int) -> Int {
+        return half * (4 * index + index * (index - 1) / 2)
+    }
+
+    /// The address of a prime's exponent.
+    fn exponent(_ index: Int) -> Int => memory.address + 8 * RsaMorePrimes.start(index, half)
+
+    /// The address of a prime's coefficient.
+    fn coefficient(_ index: Int) -> Int => exponent(index) + 8 * half
+
+    /// The address of the product of the primes before one: of 'half' limbs
+    /// for each.
+    fn before(_ index: Int) -> Int => exponent(index) + 16 * half
+
+    /// r = the product of every prime of the key.
+    unsafe fn product(_ r: Int) {
+        let last = primes.count - 1
+        Wide.multiply(r, before(last), (last + 2) * half, primes[last].address, half)
+    }
+
+    /// The coefficients as Montgomery numbers, once they are looked at.
+    unsafe fn enterCoefficients() {
+        let work = SecretMemory(count: primes[0].scratchBytes)
+        var i = 0
+        while i < primes.count {
+            primes[i].enter(coefficient(i), coefficient(i), scratch: work.address)
+            i += 1
+        }
+    }
+
+    /// How many bytes 'add' works in, whose first are the product's limbs
+    /// above those of two primes.
+    var workBytes: Int => 8 * half * (2 * primes.count + 4)
+
+    /// x to the private exponent modulo the product of every prime, from what
+    /// it is modulo the first two's, m (RFC 8017 §5.1.2, 2.b): for each other
+    /// prime, m + R·((x^d - m)·t modulo it), R the product of those before.
+    unsafe fn add(to m: Int, _ x: Int, _ n: Int, work: Int, scratch: Int) {
+        let c = work + 8 * half * primes.count
+        let h = c + 8 * half
+        let sum = h + 8 * half
+        var i = 0
+        while i < primes.count {
+            let prime = primes[i]
+            let count = (i + 2) * half
+            prime.reduce(c, x, n, scratch: scratch)
+            prime.power(c, c, exponent(i), bits: prime.bitCount, scratch: scratch)
+            prime.reduce(h, m, count, scratch: scratch)
+            prime.sub(h, c, h)
+            prime.multiply(h, h, coefficient(i), scratch: scratch)
+            prime.leave(h, h, scratch: scratch)
+            Wide.multiply(sum, before(i), count, h, half)
+            Wide.setSmall(m + 8 * count, 0, half)
+            _ = Wide.add(m, m, sum, count + half)
+            i += 1
+        }
+    }
+}

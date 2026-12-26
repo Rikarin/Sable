@@ -6731,7 +6731,9 @@ table is indexed by a secret anywhere.
   (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
   PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
   on the iterations a file may ask for. Curves by their parameters are not
-  read, nor RSA keys of more than two primes or without them.
+  read, nor RSA keys without their primes. An RSA key of three to five primes
+  is read, written and worked with, in PKCS #1, JWK (`oth`) and COSE; keys are
+  made of two.
 - **Randomness** is one source, `sable_random_fill` of the runtime, for
   `SecureRandom`, `SystemRandomNumberGenerator` and UUIDs: arc4random_buf on
   Apple's systems, BCryptGenRandom, WASI's random_get, and on Linux a

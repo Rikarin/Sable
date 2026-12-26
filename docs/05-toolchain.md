@@ -71,6 +71,11 @@ diagnostic, status line and line of the command's own output — for editors
 and CI; "JSON messages" below), `-j <n>` and `--offline`; and `sable -V` prints the version.
 None of them changes what a build produces.
 
+A command line that a command cannot take is answered with what is wrong with
+it and where its options are, "see 'sable build --help'", on standard error,
+and exit status 2; not with the help itself, which is longer than a screen
+(#2895).
+
 **A program run for an editor** (#1175). With `--message-format json`,
 `sable run` writes the object `{"type":"run","executable":<path>,
 "arguments":[...]}` on standard output as the program starts: every line

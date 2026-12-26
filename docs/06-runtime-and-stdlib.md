@@ -1908,7 +1908,8 @@ Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
                     the document, every error at its path ($.items[3].name);
                     Json.encode/decode, JsonLines, JsonPath (RFC 9535),
                     JsonSchema, JSON Pointer, merge patches, JsonLogFormatter
-Sable.Serialize.Toml TOML 1.0: Toml, TomlValue, TomlEncoder and
+Sable.Serialize.Toml TOML 1.1 read, and written as 1.0 readers take it:
+                    Toml, TomlValue, TomlEncoder and
                     TomlDecoder, and TomlDocument, which
                     edits a text and keeps its comments and layout
 Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,

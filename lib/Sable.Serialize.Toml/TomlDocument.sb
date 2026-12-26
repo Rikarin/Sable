@@ -381,13 +381,54 @@ public struct TomlDocument {
     }
 
     mutating fn insertInline(_ node: TomlNode, _ keys: String[], _ value: TomlValue, _ path: String[]) throws(SerializeError) {
-        let item = tomlPath(keys) + " = " + tomlInline(value)
+        try insertItem(node, tomlPath(keys) + " = " + tomlInline(value), " ", path)
+    }
+
+    // The item after the last of an array or an inline table, of which one
+    // written over several lines stays so; 'space' is what is inside the
+    // brackets of one of that item alone.
+    mutating fn insertItem(_ node: TomlNode, _ item: String, _ space: String, _ path: String[]) throws(SerializeError) {
+        let close = node.end - 1
+        let line = lineStart(close)
         if node.itemCount == 0 {
-            try splice(node.start, node.end, "{ " + item + " }", path)
-        } else {
-            let at = node.itemEnd(node.itemCount - 1)
-            try splice(at, at, ", " + item, path)
+            if line <= node.start {
+                try splice(node.start + 1, close, space + item + space, path)
+            } else {
+                // Its lines may have comments, which stay above the item.
+                let indent = indentation(line)
+                try splice(line, line, indent + "    " + item + newline, path)
+            }
+
+            return
         }
+
+        let last = node.itemEnd(node.itemCount - 1)
+        if line <= last {
+            try splice(last, last, ", " + item, path)
+            return
+        }
+
+        // The bracket has a line of its own: the item has one before it, as
+        // indented as the last one, and the comma the last one lacks.
+        let comma = gap(node, node.itemCount - 1).0
+        let added = indentation(lineStart(node.itemStart(node.itemCount - 1))) + item
+        if comma < 0 {
+            try splice(last, line, "," + asciiText(bytes[last..<line].toArray(), 0) + added + newline, path)
+        } else if comma < line {
+            try splice(line, line, added + "," + newline, path)
+        } else {
+            try splice(comma + 1, comma + 1, " " + item, path)
+        }
+    }
+
+    // The spaces the line that starts there begins with.
+    fn indentation(_ line: Int) -> String {
+        var end = line
+        while end < bytes.count && (bytes[end] == 0x20 || bytes[end] == 0x09) {
+            end += 1
+        }
+
+        return asciiText(bytes[line..<end].toArray(), 0)
     }
 
     // ---- Adding to an array --------------------------------------------------
@@ -421,7 +462,7 @@ public struct TomlDocument {
 
             try appendTable(path, table)
         } else {
-            try appendItem(node, value, path)
+            try insertItem(node, tomlInline(value), "", path)
         }
     }
 
@@ -476,45 +517,6 @@ public struct TomlDocument {
         }
 
         return end
-    }
-
-    mutating fn appendItem(_ node: TomlNode, _ value: TomlValue, _ path: String[]) throws(SerializeError) {
-        let text = tomlInline(value)
-        if node.itemCount == 0 {
-            try splice(node.start, node.end, "[" + text + "]", path)
-            return
-        }
-
-        let last = node.itemEnd(node.itemCount - 1)
-        let close = node.end - 1
-        let line = lineStart(close)
-        if line <= last {
-            try splice(last, last, ", " + text, path)
-            return
-        }
-
-        // The ']' has a line of its own: the value has one before it, as
-        // indented as the last one, and the comma the last one lacks.
-        var comma = last
-        var hasComma = false
-        while comma < close && !hasComma && bytes[comma] != 0x23 {
-            hasComma = bytes[comma] == 0x2C
-            comma += 1
-        }
-
-        let first = node.itemStart(node.itemCount - 1)
-        var indent = lineStart(first)
-        while indent < first && (bytes[indent] == 0x20 || bytes[indent] == 0x09) {
-            indent += 1
-        }
-
-        let spaces = asciiText(bytes[lineStart(first)..<indent].toArray(), 0)
-        let added = spaces + text + (hasComma ? "," : "") + newline
-        if hasComma {
-            try splice(line, line, added, path)
-        } else {
-            try splice(last, line, "," + asciiText(bytes[last..<line].toArray(), 0) + added, path)
-        }
     }
 
     // ---- Taking out ----------------------------------------------------------

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sable.Serialize.Toml's TOML against toml-lang/toml-test.
 
-    python3 -I tools/conformance/toml/run.py <toml-test> [--version 1.0.0]
+    python3 -I tools/conformance/toml/run.py <toml-test> [--version 1.1.0]
 
 Every valid document must be the value its .json says, be the same once
 written and read again, and come back byte for byte from a TomlDocument;
@@ -57,7 +57,7 @@ def moment(text, kind):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
-    parser.add_argument("--version", default="1.0.0")
+    parser.add_argument("--version", default="1.1.0")
     arguments = parser.parse_args()
     tests = arguments.data / "tests"
     names = [name for name in (tests / f"files-toml-{arguments.version}").read_text().split() if name.endswith(".toml")]

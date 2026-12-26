@@ -5656,7 +5656,10 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
 - **Seams.** `configuration` is a `ConfigurationBuilder` (below), loaded as
   the host is built, with .NET's sources: `appsettings.toml` and
   `appsettings.<environment>.toml` if they are there, the environment's
-  variables, and the arguments the builder is given. `logging` is the
+  variables, and the arguments the builder is given. Relative paths of files
+  start from the environment's `contentRoot`: the current directory, or in a
+  Windows service, whose current directory is System32, the program's own.
+  `logging` is the
   settings (`HostLogging`) each part makes its own `Logger` from (a Logger
   is Sendable, so one may also be shared): its filters and sinks, its
   filters set from configuration's `Logging` section as the host is built,
@@ -5709,7 +5712,8 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   (`process_notify`; a path, or an abstract name on Linux; not vsock), and
   `useSystemd` sends READY, RELOADING, STOPPING and the watchdog's. launchd
   needs nothing but the foreground and SIGTERM. `useWindowsService` has
-  the runtime (`process_service`) start the Service Control Manager's
+  the runtime (`process_service`), as the host is built, start the Service
+  Control Manager's
   dispatcher on a thread of its own, which it keeps for the service's life,
   and wait until the manager has called the service's main or said that the
   program is not a service; the host then reports running, stop-pending and

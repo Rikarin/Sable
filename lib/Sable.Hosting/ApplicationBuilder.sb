@@ -35,10 +35,12 @@ public final class ApplicationBuilder {
     public var container: ServiceCollection
 
     /// What they are configured by, as .NET's host has it: the optional
-    /// files `appsettings.toml` and `appsettings.<environment>.toml` of the
-    /// current directory, reloaded as they change; the environment's
-    /// variables; and the arguments given, last. More are added here, and
-    /// those there are may be taken out.
+    /// files `appsettings.toml` and `appsettings.<environment>.toml`,
+    /// reloaded as they change; the environment's variables; and the
+    /// arguments given, last. More are added here, and those there are may be
+    /// taken out. Every file whose path is relative is found from the
+    /// environment's content root (`HostEnvironment.contentRoot`), unless
+    /// `ConfigurationBuilder.basePath` is set.
     public var configuration: ConfigurationBuilder
 
     /// How they log.
@@ -95,7 +97,9 @@ public final class ApplicationBuilder {
     /// Runs the host as a Windows service when the Service Control Manager
     /// started the program (`WindowsService`): it is told when the host is
     /// running, stopping and stopped, and the stop it asks for is the
-    /// host's SIGTERM, which `HostOptions.handleSignals` has it hear.
+    /// host's SIGTERM, which `HostOptions.handleSignals` has it hear. Its
+    /// settings files are then found beside the program's own, unless
+    /// `HostEnvironment.contentRoot` says where.
     /// Anywhere else, and in a program the manager did not start, nothing.
     public fn useWindowsService() {
         windowsService = true
@@ -122,12 +126,19 @@ public final class ApplicationBuilder {
     /// assert(host.configuration.value("http:port") == "8080")
     /// ```
     public async fn build() throws -> Host {
+        // First: where the settings are is not the same in a service.
+        var isService = false
+        if windowsService {
+            isService = await Task.blocking { WindowsService.connect() }
+        }
+
         let lifetime = ApplicationLifetime()
-        let configured = try await configuration.build()
+        let (environment, sources) = placed(isService)
+        let configured = try await sources.build()
         logging.filters.configure(from: configured.section("Logging"))
-        let provider = try await registered(lifetime, configured).buildAsync()
+        let provider = try await registered(lifetime, environment, configured).buildAsync()
         do {
-            return try host(lifetime, configured, provider)
+            return try host(lifetime, environment, configured, provider, isService)
         } catch {
             // What it has made may have to be waited for.
             await provider.disposeAsync()
@@ -135,8 +146,24 @@ public final class ApplicationBuilder {
         }
     }
 
+    // The environment with its content root, and the configuration's sources
+    // with their paths from there. The current directory is left unsaid, so
+    // that a file is named as it was given.
+    fn placed(_ isService: Bool) -> (HostEnvironment, ConfigurationBuilder) {
+        var environment = self.environment
+        var sources = configuration
+        let isUsual = environment.contentRoot == none && !isService
+        let root = environment.contentRoot ?? HostEnvironment.defaultContentRoot(isService: isService)
+        environment.contentRoot = root
+        if sources.basePath == none && !isUsual {
+            sources.basePath = root
+        }
+
+        return (environment, sources)
+    }
+
     // What the container has, with the host's own.
-    fn registered(_ lifetime: ApplicationLifetime, _ configured: Configuration) -> ServiceCollection {
+    fn registered(_ lifetime: ApplicationLifetime, _ environment: HostEnvironment, _ configured: Configuration) -> ServiceCollection {
         var all = container
         all.tryAdd(.of(HostEnvironment.self, none, environment))
         all.tryAdd(.of(Configuration.self, none, configured))
@@ -149,7 +176,7 @@ public final class ApplicationBuilder {
         return all
     }
 
-    fn host(_ lifetime: ApplicationLifetime, _ configured: Configuration, _ provider: ServiceProvider) throws -> Host {
+    fn host(_ lifetime: ApplicationLifetime, _ environment: HostEnvironment, _ configured: Configuration, _ provider: ServiceProvider, _ isService: Bool) throws -> Host {
         let context = HostContext {
             environment: environment,
             configuration: configured,
@@ -164,6 +191,6 @@ public final class ApplicationBuilder {
             runs.append(ServiceRun(name: entry.name, service: service, onFailure: entry.onFailure ?? options.onServiceFailure))
         }
 
-        return Host(context: context, options: options, runs: runs, systemd: systemd && Systemd.isActive, windowsService: windowsService)
+        return Host(context: context, options: options, runs: runs, systemd: systemd && Systemd.isActive, isService: isService)
     }
 }

@@ -6738,7 +6738,11 @@ table is indexed by a secret anywhere.
   on the iterations a file may ask for. Curves by their parameters are not
   read, nor RSA keys without their primes. An RSA key of three to five primes
   is read, written and worked with, in PKCS #1, JWK (`oth`) and COSE; keys are
-  made of two.
+  made of two. ML-KEM's, ML-DSA's and SLH-DSA's keys are among them, a case
+  for each parameter set (`.MlDsa65`), encrypted PKCS #8 with them. As a JWK
+  or a COSE_Key one is an algorithm's key pair (`AKP`), whose `alg` is the
+  parameter set and whose `priv` is the seed; of a key read without its seed
+  it is all of the key. JWS and COSE do not sign with them.
 - **Randomness** is one source, `sable_random_fill` of the runtime, for
   `SecureRandom`, `SystemRandomNumberGenerator` and UUIDs: arc4random_buf on
   Apple's systems, BCryptGenRandom, WASI's random_get, and on Linux a

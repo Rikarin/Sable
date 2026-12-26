@@ -244,3 +244,149 @@ fn aStatedPublicKeyMustBeTheKeys() {
     expect((try? MlDsaPrivateKey<MlDsa44>.parse(pkcs8: stated(17, 3, dsaSeed, other.publicKey.bytes))) == none)
     expect((try? SlhDsaPrivateKey<SlhDsaSha2_128f>.parse(pkcs8: stated(21, 3, slh.bytes(), other.publicKey.bytes[..<32].toArray()))) == none)
 }
+
+/// What a password form of OpenSSL's and PrivateKey have of the three
+/// (`openssl pkcs8 -topk8 -v2 aes-256-cbc -iter 2048 -passout pass:secret`),
+/// of the keys above, their seeds alone.
+let encryptedMlDsa: String = """
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBHbJcglYsR5TDK7qX/
+doE5AgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQv10lRgGfFk8h9mEH
+zZUlFARAqc4yAayeind+l1+F0YyZRqQEWgC0F/7PaxTNAdeaOn5VBTLg/ddt+rRJ
+VdMpNzidm0JJ7VvfsaZxLEbxeiYW7w==
+-----END ENCRYPTED PRIVATE KEY-----
+"""
+
+let encryptedMlKem: String = """
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIHDMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBOryrb6kCTAcSfY+Hx
+en8IAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQYYyodCQg2MBB8TLB
+cjkxJgRge4Ocz1nIgPEzuN58DTzDJWvfWZKS5yJ8DoEDtJqLX8lHYH/HGYwgg9AC
+OcJNhdpjz3wUGtxFdQun03i5nWGvrVHZFr9/XK857ZOEmz+gbGAFma38r/mTljiy
+IhRzvJma
+-----END ENCRYPTED PRIVATE KEY-----
+"""
+
+let encryptedSlhDsa: String = """
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIHDMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBSFlrmNZ8VJYEIYtOS
+HDhyAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQZ3k8Nc9+lDAtQuFf
+O0I/RARgWXP8n4NVrRtLvYPIfANPEapWyKJlXQ4x3wcAPrHTKBSmyJH+f7N/Nygr
+zoHfpWXf6EVrjmJydI+ebUecPDzc7JBHPu9D75gNaZFo5WfuZz5f6YAG2R28qqeO
+/nPKKuvx
+-----END ENCRYPTED PRIVATE KEY-----
+"""
+
+@test
+fn keysOpensslEncryptedAreRead() throws {
+    let dsa = try MlDsaPrivateKey<MlDsa65>(seed: counting(32))
+    let kem = try MlKemPrivateKey<MlKem768>(seed: counting(64))
+    let seeds = counting(48)
+    let slh = try SlhDsaPrivateKey<SlhDsaShake128f>(secretSeed: seeds[..<16], prfSeed: seeds[16..<32], publicSeed: seeds[32...])
+    for (pem, key) in [(encryptedMlDsa, dsa.anyKey), (encryptedMlKem, kem.anyKey), (encryptedSlhDsa, slh.anyKey)] {
+        expect(try PrivateKey.parse(pem: pem, password: "secret") == key)
+        expectThrows(CryptoError.AuthenticationFailed) { _ = try PrivateKey.parse(pem: pem, password: "another") }
+        let encrypted = key.pem(password: "secret", encryption: PasswordEncryption(iterations: 2))
+        expect(try PrivateKey.parse(pem: encrypted, password: "secret") == key)
+    }
+
+    let read = try PrivateKey.parse(pem: encryptedMlDsa, password: "secret")
+    guard case .MlDsa65(let own) = read else {
+        fail("\(read:?)")
+        return
+    }
+
+    expect(own == dsa && own.seed() == counting(32))
+}
+
+/// A key of each of the sets, small ones of SLH-DSA of made seeds, which is
+/// what takes the time.
+fn oneOfEach() -> PrivateKey[] {
+    fn slh<P: SlhDsaParameters>(_ type: P.Type) -> PrivateKey {
+        let key = try! SlhDsaPrivateKey<P>(counting(P.parameterSet.privateKeyByteCount))
+        expect((try! SlhDsaPublicKey<P>(key.publicKey.anyKey)) == key.publicKey)
+        expect(key.publicKey.anyKey == key.anyKey.publicKey)
+        return key.anyKey
+    }
+
+    return [
+        MlKemPrivateKey<MlKem512>.generate().anyKey, MlKemPrivateKey<MlKem768>.generate().anyKey, MlKemPrivateKey<MlKem1024>.generate().anyKey,
+        MlDsaPrivateKey<MlDsa44>.generate().anyKey, MlDsaPrivateKey<MlDsa65>.generate().anyKey, MlDsaPrivateKey<MlDsa87>.generate().anyKey,
+        slh(SlhDsaSha2_128s.self), slh(SlhDsaSha2_128f.self), slh(SlhDsaSha2_192s.self), slh(SlhDsaSha2_192f.self), slh(SlhDsaSha2_256s.self), slh(SlhDsaSha2_256f.self),
+        slh(SlhDsaShake128s.self), slh(SlhDsaShake128f.self), slh(SlhDsaShake192s.self), slh(SlhDsaShake192f.self), slh(SlhDsaShake256s.self), slh(SlhDsaShake256f.self),
+    ]
+}
+
+@test
+fn aKeyOfEachSetIsReadInEveryFormat() throws {
+    let keys = oneOfEach()
+    let names = [
+        "ML-KEM-512", "ML-KEM-768", "ML-KEM-1024", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHA2-128f", "SLH-DSA-SHA2-192s", "SLH-DSA-SHA2-192f", "SLH-DSA-SHA2-256s", "SLH-DSA-SHA2-256f",
+        "SLH-DSA-SHAKE-128s", "SLH-DSA-SHAKE-128f", "SLH-DSA-SHAKE-192s", "SLH-DSA-SHAKE-192f", "SLH-DSA-SHAKE-256s", "SLH-DSA-SHAKE-256f",
+    ]
+    var i = 0
+    while i < keys.count {
+        let key = keys[i]
+        assertEqual(key.debugDescription(), "PrivateKey(\(names[i]))")
+        expect(key.publicKey.debugDescription().hasPrefix("PublicKey(\(names[i]), "))
+        expect(try PrivateKey.parse(pem: key.pem()) == key)
+        expect(try PrivateKey.parse(jwk: key.jwk()) == key)
+        expect(key.jwk().hasPrefix("{\"kty\":\"AKP\",\"alg\":\"\(names[i])\",\"pub\":\""))
+        expect(try PublicKey.parse(pem: key.publicKey.pem) == key.publicKey)
+        expect(try PublicKey.parse(jwk: key.publicKey.jwk) == key.publicKey)
+        expect(try PublicKey.parse(jwk: key.jwk()) == key.publicKey)
+        for other in keys[i + 1...] {
+            expect(key != other && key.publicKey != other.publicKey)
+        }
+
+        expect(key.sec1() == none)
+        i += 1
+    }
+}
+
+/// Code over any type of key has these too, and one of another is refused.
+@test
+fn theTypesAreOfAnyAlgorithmsKey() throws {
+    fn again<K: AsymmetricPrivateKey>(_ key: K) throws -> K => try K.parse(jwk: key.jwk())
+    fn againPublic<K: AsymmetricPublicKey>(_ key: K) throws -> K => try K.parse(pem: key.pem)
+    let dsa = MlDsaPrivateKey<MlDsa87>.generate()
+    let kem = MlKemPrivateKey<MlKem512>.generate()
+    let slh = SlhDsaPrivateKey<SlhDsaSha2_128f>.generate()
+    expect(try again(dsa) == dsa && again(kem) == kem && again(slh) == slh)
+    expect(try againPublic(dsa.publicKey) == dsa.publicKey && againPublic(kem.publicKey) == kem.publicKey && againPublic(slh.publicKey) == slh.publicKey)
+    // A key that came back signs and opens.
+    let signature = try again(dsa).sign([1, 2])
+    expect(dsa.publicKey.isValid(signature, for: [1, 2]))
+    let (secret, ciphertext) = try againPublic(kem.publicKey).encapsulate()
+    expect(try again(kem).decapsulate(ciphertext) == secret)
+    expect(slh.publicKey.isValid(try again(slh).sign([1, 2]), for: [1, 2]))
+    expectThrows(CryptoError.InvalidKey(reason: "not a key of ML-DSA-44")) { _ = try MlDsaPrivateKey<MlDsa44>(dsa.anyKey) }
+    expectThrows(CryptoError.InvalidKey(reason: "not a key of ML-KEM-768")) { _ = try MlKemPublicKey<MlKem768>(kem.publicKey.anyKey) }
+    expectThrows(CryptoError.InvalidKey(reason: "not a key of SLH-DSA-SHAKE-128f")) { _ = try SlhDsaPrivateKey<SlhDsaShake128f>(slh.anyKey) }
+    expectThrows(CryptoError.self) { _ = try MlDsaPublicKey<MlDsa87>(Ed25519PrivateKey.generate().publicKey.anyKey) }
+}
+
+/// A key without its seed is written whole, in PKCS #8 and as a JWK.
+@test
+fn aKeyWithoutItsSeedIsWrittenWhole() throws {
+    let dsa = MlDsaPrivateKey<MlDsa44>.generate()
+    let whole = try MlDsaPrivateKey<MlDsa44>(expanded: dsa.expanded())
+    let read = try MlDsaPrivateKey<MlDsa44>.parse(jwk: whole.jwk())
+    expect(read == dsa && read.seed() == none)
+    expect(try MlDsaPrivateKey<MlDsa44>.parse(jwk: dsa.jwk()).seed() == dsa.seed())
+}
+
+@test
+fn anAlgorithmPairsJwkIsReadStrictly() {
+    let key = MlDsaPrivateKey<MlDsa44>.generate()
+    let other = MlDsaPrivateKey<MlDsa44>.generate()
+    let encoded = Base64.encode(other.publicKey.bytes, alphabet: .UrlSafe, padding: false)
+    let own = Base64.encode(key.publicKey.bytes, alphabet: .UrlSafe, padding: false)
+    let refused = [
+        key.jwk().replacing("ML-DSA-44", with: "ML-DSA-65"), key.jwk().replacing("ML-DSA-44", with: "ML-DSA"), key.jwk().replacing("\"alg\"", with: "\"crv\""), key.jwk().replacing("\"priv\"", with: "\"d\""),
+        key.jwk().replacing(own, with: encoded), key.jwk().replacing("\"priv\":\"", with: "\"priv\":\"AAAA"),
+    ]
+    for jwk in refused {
+        expectThrows(CryptoError.self) { _ = try PrivateKey.parse(jwk: jwk) }
+    }
+}

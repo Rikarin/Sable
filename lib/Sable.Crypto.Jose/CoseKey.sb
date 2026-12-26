@@ -8,7 +8,8 @@ import Sable.Text
 /// A COSE_Key (RFC 9052 §7, RFC 9053 §7, RFC 8230): a key, its id and the
 /// one algorithm it is for, as CBOR — what a WebAuthn authenticator gives
 /// as a passkey's public key. OKP (Ed25519, X25519), EC2 (P-256, P-384,
-/// P-521, points compressed or not), RSA and symmetric keys are read.
+/// P-521, points compressed or not), RSA, AKP (ML-DSA, ML-KEM and SLH-DSA)
+/// and symmetric keys are read.
 ///
 /// ```sable
 /// let key = CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), keyId: [1], algorithm: .Es256)
@@ -126,7 +127,10 @@ public struct CoseKey: Sendable {
             keyId = none
         }
 
-        if let named = map[3] {
+        if kind == CoseKey.algorithmPair {
+            // 'alg' is the key's parameter set, which it has.
+            algorithm = none
+        } else if let named = map[3] {
             guard let number = named.int, let known = CoseAlgorithm.numbered(number) else {
                 throw .Unsupported(reason: "a COSE_Key for an algorithm the library does not have: \(named.diagnostic())")
             }
@@ -221,6 +225,12 @@ public struct CoseKey: Sendable {
             }
         } else if kind == 3 {
             members = [("kty", "RSA"), ("n", Base64Url.encode(try CoseKey.bytes(map, -1, "n"))), ("e", Base64Url.encode(try CoseKey.bytes(map, -2, "e")))]
+        } else if kind == CoseKey.algorithmPair {
+            guard let set = CoseKey.parameterSet(map[3] ?? .Null) else {
+                throw .Unsupported(reason: "a COSE_Key of an algorithm the library does not have: \((map[3] ?? .Null).diagnostic())")
+            }
+
+            members = [("kty", "AKP"), ("alg", set), ("pub", Base64Url.encode(try CoseKey.bytes(map, -1, "pub")))]
         } else {
             throw .Unsupported(reason: "a COSE_Key of a kind the library does not have: \(kind)")
         }
@@ -256,11 +266,27 @@ public struct CoseKey: Sendable {
         }
     }
 
+    /// 'kty' of an algorithm's key pair ("AKP"), whose 'alg' is its parameter
+    /// set: ML-DSA's by its number, one that has none registered by its name.
+    static let algorithmPair: Int = 7
+
+    static let parameterSets: (String, Int)[] = [("ML-DSA-44", -48), ("ML-DSA-65", -49), ("ML-DSA-87", -50)]
+
+    static fn parameterSet(_ algorithm: CborValue) -> String? {
+        if case .Text(let name) = algorithm {
+            // Put in a JWK's text as it is, so none but the library's own.
+            return PublicKey.isParameterSet(name) ? name : none
+        }
+
+        return parameterSets.first(where: { $0.1 == algorithm.int })?.0
+    }
+
     /// The labels of a private key's secrets, by their names in a JWK, of a
     /// key of the kind; of a secret one, of the key itself.
     static fn secretLabels(_ kind: Int) -> (String, Int)[] {
         return match kind {
             case 1 | 2 => [("d", -4)]
+            case 7     => [("priv", -2)]
             case 3     => [("d", -3), ("p", -4), ("q", -5), ("dp", -6), ("dq", -7), ("qi", -8)]
             case _     => [("k", -1)]
         }
@@ -354,6 +380,7 @@ public struct CoseKey: Sendable {
             case "OKP" => 1
             case "EC"  => 2
             case "RSA" => 3
+            case "AKP" => CoseKey.algorithmPair
             case _     => 4
         }
 
@@ -361,6 +388,11 @@ public struct CoseKey: Sendable {
         map[1] = .integer(kind)
         map[2] = keyId.map({ CborValue.Bytes(value: $0) })
         map[3] = algorithm.map({ CborValue.integer($0.identifier) })
+        if let name = known["alg"]?.string {
+            let number = CoseKey.parameterSets.first(where: { $0.0 == name })?.1
+            map[3] = number.map({ CborValue.integer($0) }) ?? .Text(value: name)
+        }
+
         map[4] = operations.map({ (list) in
             CborValue.Array(items: list.map({ $0.identifier.map({ CborValue.integer($0) }) ?? CborValue.Text(value: $0.name) }))
         })
@@ -380,7 +412,7 @@ public struct CoseKey: Sendable {
             })
         }
 
-        for (name, label) in kind == 3 ? [("n", -1), ("e", -2)] : [("x", -2), ("y", -3)] {
+        for (name, label) in kind == 3 ? [("n", -1), ("e", -2)] : kind == CoseKey.algorithmPair ? [("pub", -1)] : [("x", -2), ("y", -3)] {
             if let value = known[name] {
                 map[label] = .Bytes(value: try! Base64Url.decode(value.string!, name))
             }

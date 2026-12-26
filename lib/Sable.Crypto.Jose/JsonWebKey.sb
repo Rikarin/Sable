@@ -11,6 +11,13 @@ public union JwkMaterial: Sendable {
     Private(PrivateKey)
     Public(PublicKey)
     Symmetric(SymmetricKey)
+
+    /// The public key, of a private or a public one.
+    var publicKey: PublicKey? => match self {
+        case .Private(let key) => key.publicKey
+        case .Public(let key)  => key
+        case .Symmetric(_)     => none
+    }
 }
 
 /// A JSON Web Key (RFC 7517): a key, and what it says of itself — its id,
@@ -35,7 +42,8 @@ public struct JsonWebKey: Sendable {
     public var keyId: String?
 
     /// 'alg': the one algorithm it is for, if it says. "EdDSA" and
-    /// "Ed25519" are two names for one.
+    /// "Ed25519" are two names for one. Of a key of ML-KEM, ML-DSA or SLH-DSA
+    /// it is the parameter set ("ML-DSA-65"), and nothing else is written.
     public var algorithm: String?
 
     /// 'use': "sig" or "enc", if it says.
@@ -48,9 +56,9 @@ public struct JsonWebKey: Sendable {
     public init(_ material: JwkMaterial, keyId: String? = none, algorithm: String? = none, use: String? = none, operations: KeyOperation[]? = none) {
         self.material = material
         self.keyId = keyId
-        self.algorithm = algorithm
         self.use = use
         self.operations = operations
+        self.algorithm = algorithm ?? material.publicKey?.parameterSetName
     }
 
     /// A JWK of a private key.
@@ -94,9 +102,9 @@ public struct JsonWebKey: Sendable {
             }
 
             material = .Symmetric(zeroing(try JsonText.bytes(secret, "'k' of a JWK")) { (bytes) in SymmetricKey(bytes) })
-        } else if kind == "RSA" || kind == "EC" || kind == "OKP" {
+        } else if kind == "RSA" || kind == "EC" || kind == "OKP" || kind == "AKP" {
             do {
-                if secret["d"] != none {
+                if secret[kind == "AKP" ? "priv" : "d"] != none {
                     material = .Private(try PrivateKey.parse(jwkText: json))
                 } else {
                     material = .Public(try PublicKey.parse(jwk: value.text()))
@@ -153,14 +161,10 @@ public struct JsonWebKey: Sendable {
     }
 
     /// The public key, of a private or a public JWK.
-    public var publicKey: PublicKey? => match material {
-        case .Private(let key) => key.publicKey
-        case .Public(let key)  => key
-        case .Symmetric(_)     => none
-    }
+    public var publicKey: PublicKey? => material.publicKey
 
     /// The members whose values are secrets, of a JWK of any kind.
-    static let secretMembers: String[] = ["k", "d", "p", "q", "dp", "dq", "qi", "oth"]
+    static let secretMembers: String[] = ["k", "d", "p", "q", "dp", "dq", "qi", "oth", "priv"]
 
     /// The text of a JWK of the key alone, for the caller to zero: 'kty' and
     /// the members of its kind (RFC 7518 §6, RFC 8037).
@@ -193,7 +197,8 @@ public struct JsonWebKey: Sendable {
                 members.append(Member("kid", .Text(value: keyId)))
             }
 
-            if let algorithm {
+            // An algorithm's key pair ("AKP") says its own.
+            if let algorithm, publicKey?.parameterSetName == none {
                 members.append(Member("alg", .Text(value: algorithm)))
             }
 
@@ -254,6 +259,7 @@ public struct JsonWebKey: Sendable {
         let names = match kind {
             case "RSA" => ["e", "kty", "n"]
             case "EC"  => ["crv", "kty", "x", "y"]
+            case "AKP" => ["alg", "kty", "pub"]
             case _     => ["crv", "kty", "x"]
         }
 

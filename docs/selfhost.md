@@ -69,7 +69,7 @@ CompilationUnit 0..152
 ### The interface
 
 `unit`, `settings`, a `source <file> <sha-256>` line for each file, `module`,
-`extension`, `generic <name> [writes]`, `inlinable`, `debug-describing` and
+`extension`, `generic <name> [writes]`, `debug-describing` and
 `prepared` lines, sorted where the interface keeps a set; then `symbols <n>`
 and the symbol section's bytes in hexadecimal, 32 to a line (its format is
 `SymbolInterface`'s, which the Sable compiler writes the same); then `sil`

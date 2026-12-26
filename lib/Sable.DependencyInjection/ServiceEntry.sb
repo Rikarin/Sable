@@ -14,7 +14,10 @@ package final class ServiceEntry {
     // Which it is of the provider's.
     let slot: Int
 
-    // Where a scope keeps its own, for a scoped one.
+    // Where a scope keeps its own, for a scoped one: below zero for one that
+    // is kept apart, by its slot. A place is one entry's in any scope that
+    // may have it, and there are no more than were registered: it does not
+    // grow with the scopes there have been, or the keys asked for.
     let place: Int
 
     // Where its links start, of the provider's, and how many places it has there.
@@ -85,14 +88,12 @@ package final class ServiceEntry {
                     return try shared(in: tag, scope)
                 }
 
-                if place < scope.kept.count {
-                    if let held = scope.kept[place] {
-                        return held
-                    }
+                if let held = scope.held(self) {
+                    return held
                 }
 
                 let made = try build(scope)
-                scope.keep(made, at: place)
+                scope.keep(made, of: self)
                 return made
             }
             case .Transient => {
@@ -113,8 +114,26 @@ package final class ServiceEntry {
             throw .Circular(path: scope.path(to: key))
         }
 
-        let root = ServiceScope(root: scope, scope.provider.owner(of: self))
+        // Nobody would dispose it: a scope may be open past its provider's end.
+        let owner = scope.provider.owner(of: self)
+        if owner.isDisposed {
+            throw .Disposed(service: key)
+        }
+
+        let rounds = SingletonRounds.all
+        if !rounds.wait(for: self) {
+            var path = [key]
+            path.append(contentsOf: scope.path(to: key))
+            throw .Circular(path: path)
+        }
+
+        let root = ServiceScope(root: scope, owner)
         return try making.withLock { (_done: inout Bool) throws(ServiceError) in
+            rounds.enter(self)
+            defer {
+                rounds.leave(self)
+            }
+
             if let made = cell.whole.get() {
                 return made
             }
@@ -129,14 +148,12 @@ package final class ServiceEntry {
             throw .NoTaggedScope(service: key, tag: tag)
         }
 
-        if place < owner.kept.count {
-            if let held = owner.kept[place] {
-                return held
-            }
+        if let held = owner.held(self) {
+            return held
         }
 
         let made = try build(owner)
-        owner.keep(made, at: place)
+        owner.keep(made, of: self)
         return made
     }
 
@@ -157,51 +174,57 @@ package final class ServiceEntry {
 
     fn build(_ scope: ServiceScope) throws(ServiceError) -> any Any {
         try scope.begin(self)
+        let made: any Any
         do {
-            let made = try maker.make(scope)
-            scope.finish()
-            if owned && !isPlain(type(of: made)) {
-                scope.note(made)
-            }
-
-            return made
+            made = try maker.make(scope)
         } catch {
             scope.finish()
             throw error as? ServiceError ?? ServiceError.Failed(service: key, error: error)
         }
+
+        scope.finish()
+        if owned && !isPlain(type(of: made)) {
+            try scope.note(made, of: key)
+        }
+
+        return made
     }
 
     // A transient one's, given as it is made.
     fn build<T>(_ maker: TypedMaker<T>, _ scope: ServiceScope) throws(ServiceError) -> T {
         try scope.begin(self)
+        let made: T
         do {
-            let made = try maker.make(scope)
-            scope.finish()
-            if owned && !isPlain(type(of: made)) {
-                scope.note(made)
-            }
-
-            return made
+            made = try maker.make(scope)
         } catch {
             scope.finish()
             throw error as? ServiceError ?? ServiceError.Failed(service: key, error: error)
         }
+
+        scope.finish()
+        if owned && !isPlain(type(of: made)) {
+            try scope.note(made, of: key)
+        }
+
+        return made
     }
 
     // Made as its provider is built, by a closure that waits.
     async fn begin(_ start: async (ServiceScope) throws -> any Any, in scope: ServiceScope) throws(ServiceError) {
         try scope.begin(self)
+        let made: any Any
         do {
-            let made = try await start(scope)
-            scope.finish()
-            if owned && !isPlain(type(of: made)) {
-                scope.note(made)
-            }
-
-            _ = cell.keep(made)
+            made = try await start(scope)
         } catch {
             scope.finish()
             throw error as? ServiceError ?? ServiceError.Failed(service: key, error: error)
         }
+
+        scope.finish()
+        if owned && !isPlain(type(of: made)) {
+            try scope.note(made, of: key)
+        }
+
+        _ = cell.keep(made)
     }
 }

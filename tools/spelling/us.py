@@ -48,17 +48,6 @@ import sys
 # stays there (its case counts), or None for the whole of a file's text. A
 # file's name is respelled all the same, unless 'what' finds it.
 EXCEPTIONS = [
-    # Until the next release: names the release that tools/bootstrap/release.txt
-    # pins finds by their spelling, in the lib/ and runtime/ it builds with
-    # (compiler/src/Symbols/OldSpelling.sb). When a release knows the new ones,
-    # these four go, with that file and the runtime's functions it names.
-    ("lib/* benchmarks/library/*", r"@vectorised\b", "until the next release: the attribute's name in the pinned one"),
-    ("lib/*", r"\b(?:task_(?:is|handle|spawn)_cancelled|sleepUncancelled)\b",
-     "until the next release: builtins, and a function whose calls are lowered by its name, in the pinned one"),
-    ("runtime/*", r"\bsable_(?:alloc_uninitialised|task_(?:is|handle|spawn)_cancelled)\b",
-     "until the next release: functions the pinned one's code calls"),
-    ("compiler/src/Symbols/OldSpelling.sb", None, "until the next release: the old names themselves"),
-
     # This tool and its tests, which are about British words.
     ("tools/spelling/*", None, "the words themselves"),
 

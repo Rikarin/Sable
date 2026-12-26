@@ -144,16 +144,16 @@ final class FidoServer: Sendable {
         let name = try requiredText(request, "username")
         let displayName = try requiredText(request, "displayName")
         var selection: JsonValue? = none
-        if let given = field(request, "authenticatorSelection") {
-            if kindOf(given) != "object" {
+        if let given = request["authenticatorSelection"] {
+            if given.members == none {
                 throw Failure("authenticatorSelection is not an object")
             }
 
             selection = given
         }
 
-        let verification = try userVerification(selection.flatMap { field($0, "userVerification") })
-        let attestation = try conveyance(field(request, "attestation"))
+        let verification = try userVerification(selection.flatMap { $0["userVerification"] })
+        let attestation = try conveyance(request["attestation"])
         let extensions = try extensionInputs(request)
         let users = users(verification)
         var user = try await identity { () async throws(IdentityError) in try await users.findByName(name) }
@@ -170,30 +170,30 @@ final class FidoServer: Sendable {
 
         var parameters: JsonValue[] = []
         for algorithm in site.algorithms {
-            parameters.append(object([member("type", text("public-key")), member("alg", integer(algorithm))]))
+            parameters.append(.Object(members: [Member("type", .Text(value: "public-key")), Member("alg", .integer(algorithm))]))
         }
 
         var members: Member[] = [
-            member("rp", object([member("id", text(site.id)), member("name", text(site.name))])),
-            member("user", object([member("id", text(base64Url(options.userHandle))), member("name", text(name)), member("displayName", text(displayName))])),
-            member("challenge", text(base64Url(options.challenge))),
-            member("pubKeyCredParams", array(parameters)),
-            member("timeout", integer(site.timeout.totalMilliseconds)),
-            member("excludeCredentials", array(excluded)),
+            Member("rp", .Object(members: [Member("id", .Text(value: site.id)), Member("name", .Text(value: site.name))])),
+            Member("user", .Object(members: [Member("id", .Text(value: base64Url(options.userHandle))), Member("name", .Text(value: name)), Member("displayName", .Text(value: displayName))])),
+            Member("challenge", .Text(value: base64Url(options.challenge))),
+            Member("pubKeyCredParams", .Array(items: parameters)),
+            Member("timeout", .integer(site.timeout.totalMilliseconds)),
+            Member("excludeCredentials", .Array(items: excluded)),
         ]
         // The criteria as asked, of the user verification taken.
         var criteria: Member[] = []
-        for given in membersOf(selection ?? object([])) {
+        for given in (selection ?? JsonValue.Object(members: [])).members ?? [] {
             if given.key != "userVerification" {
                 criteria.append(given)
             }
         }
 
-        criteria.append(member("userVerification", text(verification.name)))
-        members.append(member("authenticatorSelection", object(criteria)))
-        members.append(member("attestation", text(attestation)))
+        criteria.append(Member("userVerification", .Text(value: verification.name)))
+        members.append(Member("authenticatorSelection", .Object(members: criteria)))
+        members.append(Member("attestation", .Text(value: attestation)))
         if let inputs = extensions {
-            members.append(member("extensions", inputs))
+            members.append(Member("extensions", inputs))
         }
 
         return succeeded(members)
@@ -219,7 +219,7 @@ final class FidoServer: Sendable {
     // user's passkeys.
     async fn assertionOptions(_ request: JsonValue) async throws(Failure) -> String {
         let name = try requiredText(request, "username")
-        let verification = try userVerification(field(request, "userVerification"))
+        let verification = try userVerification(request["userVerification"])
         let extensions = try extensionInputs(request)
         let users = users(verification)
         // As the profile's example has it: a name of no user is refused,
@@ -237,14 +237,14 @@ final class FidoServer: Sendable {
         }
 
         var members: Member[] = [
-            member("challenge", text(base64Url(options.challenge))),
-            member("timeout", integer(site.timeout.totalMilliseconds)),
-            member("rpId", text(site.id)),
-            member("allowCredentials", array(allowed)),
-            member("userVerification", text(verification.name)),
+            Member("challenge", .Text(value: base64Url(options.challenge))),
+            Member("timeout", .integer(site.timeout.totalMilliseconds)),
+            Member("rpId", .Text(value: site.id)),
+            Member("allowCredentials", .Array(items: allowed)),
+            Member("userVerification", .Text(value: verification.name)),
         ]
         if let inputs = extensions {
-            members.append(member("extensions", inputs))
+            members.append(Member("extensions", inputs))
         }
 
         return succeeded(members)
@@ -254,9 +254,9 @@ final class FidoServer: Sendable {
     // the user of the ceremony signed in by one of their passkeys.
     async fn assertionResult(_ request: JsonValue, _ body: String) async throws(Failure) {
         try checkCredential(request, ["clientDataJSON", "authenticatorData", "signature"])
-        if let response = field(request, "response") {
-            if let handle = field(response, "userHandle") {
-                if !isNull(handle) && asText(handle) == none {
+        if let response = request["response"] {
+            if let handle = response["userHandle"] {
+                if !handle.isNull && handle.string == none {
                     throw Failure("response.userHandle is not text")
                 }
             }
@@ -302,12 +302,12 @@ final class FidoServer: Sendable {
     fn ceremony(_ clientDataJson: U8[:], registration: Bool) throws(Failure) -> Ceremony {
         var value = JsonValue.Null
         do {
-            value = try parse(bytes: clientDataJson)
+            value = try .parse(bytes: clientDataJson)
         } catch {
             throw Failure("the client's data is not JSON")
         }
 
-        guard let encoded = field(value, "challenge").flatMap({ asText($0) }) else {
+        guard let encoded = value["challenge"]?.string else {
             throw Failure("the client's data has no challenge")
         }
 
@@ -335,12 +335,12 @@ final class FidoServer: Sendable {
 fn requestObject(_ body: String) throws(Failure) -> JsonValue {
     var value = JsonValue.Null
     do {
-        value = try parse(body)
+        value = try .parse(body)
     } catch {
         throw Failure("the request is not JSON")
     }
 
-    if kindOf(value) != "object" {
+    if value.members == none {
         throw Failure("the request is not a JSON object")
     }
 
@@ -348,11 +348,11 @@ fn requestObject(_ body: String) throws(Failure) -> JsonValue {
 }
 
 fn requiredText(_ request: JsonValue, _ name: String) throws(Failure) -> String {
-    guard let value = field(request, name) else {
+    guard let value = request[name] else {
         throw Failure("the request has no \(name)")
     }
 
-    guard let text = asText(value) else {
+    guard let text = value.string else {
         throw Failure("\(name) is not text")
     }
 
@@ -368,7 +368,7 @@ fn userVerification(_ value: JsonValue?) throws(Failure) -> UserVerification {
         return .Preferred
     }
 
-    return match asText(given) ?? "" {
+    return match given.string ?? "" {
         case "required"    => .Required
         case "preferred"   => .Preferred
         case "discouraged" => .Discouraged
@@ -383,7 +383,7 @@ fn conveyance(_ value: JsonValue?) throws(Failure) -> String {
         return "none"
     }
 
-    let name = asText(given) ?? ""
+    let name = given.string ?? ""
     if name != "none" && name != "indirect" && name != "direct" && name != "enterprise" {
         throw Failure("attestation is not none, indirect, direct or enterprise")
     }
@@ -393,11 +393,11 @@ fn conveyance(_ value: JsonValue?) throws(Failure) -> String {
 
 // The extensions' inputs, said back as they came: none is acted on.
 fn extensionInputs(_ request: JsonValue) throws(Failure) -> JsonValue? {
-    guard let inputs = field(request, "extensions") else {
+    guard let inputs = request["extensions"] else {
         return none
     }
 
-    if kindOf(inputs) != "object" {
+    if inputs.members == none {
         throw Failure("extensions is not an object")
     }
 
@@ -408,44 +408,44 @@ fn extensionInputs(_ request: JsonValue) throws(Failure) -> JsonValue? {
 // rawId's, of the type "public-key", and a response of the members named,
 // each Base64url and not empty.
 fn checkCredential(_ request: JsonValue, _ members: String[]) throws(Failure) {
-    guard let id = field(request, "id") else {
+    guard let id = request["id"] else {
         throw Failure("the credential has no id")
     }
 
-    guard let idText = asText(id) else {
+    guard let idText = id.string else {
         throw Failure("the credential's id is not text")
     }
 
     let idBytes = try base64UrlBytes(idText, "the credential's id")
-    if let raw = field(request, "rawId") {
-        let rawBytes = try base64UrlBytes(asText(raw) ?? "!", "the credential's rawId")
+    if let raw = request["rawId"] {
+        let rawBytes = try base64UrlBytes(raw.string ?? "!", "the credential's rawId")
         if rawBytes != idBytes {
             throw Failure("the credential's id is not its rawId")
         }
     }
 
-    guard let type = field(request, "type") else {
+    guard let type = request["type"] else {
         throw Failure("the credential has no type")
     }
 
-    if asText(type) != "public-key" {
+    if type.string != "public-key" {
         throw Failure("the credential's type is not public-key")
     }
 
-    guard let response = field(request, "response") else {
+    guard let response = request["response"] else {
         throw Failure("the credential has no response")
     }
 
-    if kindOf(response) != "object" {
+    if response.members == none {
         throw Failure("the credential's response is not an object")
     }
 
     for name in members {
-        guard let value = field(response, name) else {
+        guard let value = response[name] else {
             throw Failure("the response has no \(name)")
         }
 
-        guard let encoded = asText(value) else {
+        guard let encoded = value.string else {
             throw Failure("response.\(name) is not text")
         }
 
@@ -467,28 +467,28 @@ fn base64Url(_ bytes: U8[:]) -> String => Base64.encode(bytes, alphabet: .UrlSaf
 
 // A ServerPublicKeyCredentialDescriptor of the passkey.
 fn descriptor(_ passkey: Passkey) -> JsonValue {
-    var members: Member[] = [member("type", text("public-key")), member("id", text(base64Url(passkey.credentialId)))]
+    var members: Member[] = [Member("type", .Text(value: "public-key")), Member("id", .Text(value: base64Url(passkey.credentialId)))]
     if !passkey.transports.isEmpty {
         var transports: JsonValue[] = []
         for name in passkey.transports {
-            transports.append(text(name))
+            transports.append(.Text(value: name))
         }
 
-        members.append(member("transports", array(transports)))
+        members.append(Member("transports", .Array(items: transports)))
     }
 
-    return object(members)
+    return .Object(members: members)
 }
 
 // A ServerResponse that succeeded, of the members.
 fn succeeded(_ members: Member[]) -> String {
-    var all: Member[] = [member("status", text("ok")), member("errorMessage", text(""))]
+    var all: Member[] = [Member("status", .Text(value: "ok")), Member("errorMessage", .Text(value: ""))]
     all.append(contentsOf: members)
-    return render(object(all))
+    return JsonValue.Object(members: all).text()
 }
 
 fn failed(_ message: String) -> String {
-    return render(object([member("status", text("failed")), member("errorMessage", text(message.isEmpty ? "failed" : message))]))
+    return JsonValue.Object(members: [Member("status", .Text(value: "failed")), Member("errorMessage", .Text(value: message.isEmpty ? "failed" : message))]).text()
 }
 
 // What the body gives, or its IdentityError's description as a Failure.
@@ -644,9 +644,9 @@ fn blobRevocationListUrls(_ blob: String) throws(Failure) -> String[] {
     }
 
     var urls: String[] = []
-    for item in itemsOf(jws.signatures[0].header["x5c"] ?? .Null) {
+    for item in (jws.signatures[0].header["x5c"] ?? .Null).items ?? [] {
         do {
-            let certificate = try Certificate.parse(der: try Base64.decode(asText(item) ?? "", padding: .Either))
+            let certificate = try Certificate.parse(der: try Base64.decode(item.string ?? "", padding: .Either))
             for url in revocationListUrls(certificate) {
                 if !urls.contains(url) {
                     urls.append(url)

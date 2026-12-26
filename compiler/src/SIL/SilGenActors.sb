@@ -10,8 +10,9 @@ module Compiler.SIL
 // its caller may run on different threads. A call that stays inside the
 // actor, or to what is 'nonisolated', does not hop.
 //
-// The binder's answer to where code runs is 'Binder.executor(of:)', and it
-// refuses what does not wait; here the same is asked to place the hops.
+// Where code runs, 'Binder.executor(of:)', and what crosses from there,
+// 'Binder.crossing', are the binder's to answer: it refuses what does not
+// wait, and here the same is asked to place the hops (#2105).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -54,7 +55,7 @@ extension SilGen {
         }
 
         let isMain = SilGen.onMainActor(field)
-        if !isMain && SilGen.actorOf(field) == none {
+        if !isMain && Binder.actorOf(field) == none {
             return none
         }
 
@@ -67,90 +68,6 @@ extension SilGen {
 
         return isMain ? .Main : .Own
     }
-
-    /// Whether a member is reached through the 'self' of the code it is in,
-    /// written or not: isolation is to an actor, not to its type, so another
-    /// one's is hopped into (#1611). A closure's own name for 'self' is not
-    /// followed: a hop to where the task is already is a comparison.
-    static fn isSelf(_ receiver: BoundExpression?) -> Bool {
-        guard let of = receiver else {
-            return true
-        }
-
-        if let conversion = of as? BoundConversion {
-            return SilGen.isSelf(conversion.operand)
-        }
-
-        return of is BoundSelfAccess
-    }
-
-    /// A function a program may start at, or code inside it: it runs on the
-    /// main actor.
-    static fn inEntryPoint(_ symbol: Symbol) -> Bool {
-        var at: Symbol? = symbol
-        while let here = at, !(here is ModuleSymbol) {
-            if here.isStart {
-                return true
-            }
-
-            at = here.containingSymbol
-        }
-
-        return false
-    }
-
-    /// The actor a member belongs to, if it is an actor's instance member.
-    static fn actorOf(_ member: Symbol) -> NamedTypeSymbol? {
-        // A property's accessor is the property's, and a subscript's the
-        // subscript's.
-        var owner = member.containingSymbol
-        if let property = owner as? FieldSymbol {
-            owner = property.containingSymbol
-        } else if let indexed = owner as? FunctionSymbol, indexed.functionKind == .Subscript {
-            owner = indexed.containingSymbol
-        }
-
-        if let extensionSymbol = owner as? ExtensionSymbol {
-            let actorSymbol = extensionSymbol.extendedType
-            if actorSymbol.typeKind == .Actor {
-                return actorSymbol.originalDefinition
-            }
-
-            return none
-        }
-
-        if let actorSymbol = owner as? NamedTypeSymbol, actorSymbol.typeKind == .Actor {
-            return actorSymbol.originalDefinition
-        }
-
-        return none
-    }
-
-    /// Whether code in 'here' runs on the actor: inside its own
-    /// declaration or extensions, and not in a 'nonisolated' member of it
-    /// (or a function inside one), which runs wherever its caller does and
-    /// so reaches the actor's isolated members as code outside it does, by
-    /// a hop.
-    static fn inside(_ here: Symbol, _ actorSymbol: NamedTypeSymbol) -> Bool {
-        var at: Symbol? = here
-        while let symbol = at {
-            if symbol is FunctionSymbol && SilGen.isNonisolated(symbol) {
-                return false
-            }
-
-            if symbol === actorSymbol {
-                return true
-            }
-
-            if let extensionSymbol = symbol as? ExtensionSymbol, extensionSymbol.extendedType.originalDefinition === actorSymbol {
-                return true
-            }
-
-            at = symbol.containingSymbol
-        }
-
-        return false
-    }
 }
 
 extension FunctionLowering {
@@ -160,24 +77,17 @@ extension FunctionLowering {
     /// The main actor's initializers hop as its functions do, and so do its
     /// operators, wherever they are used (#3626); an actor's own
     /// run where they are called, as nobody else has the actor yet.
-    fn crossing(_ callee: FunctionSymbol, _ receiver: BoundExpression?) -> (hops: Bool, main: Bool) {
+    fn crossing(_ callee: FunctionSymbol, _ receiver: BoundExpression?) -> Crossing {
         // A subscript written '=> e' is its own getter.
-        let isCall = callee.functionKind == .Ordinary || callee.functionKind == .Accessor || callee.functionKind == .Subscript
-            || callee.functionKind == .Initializer && SilGen.onMainActor(callee) || callee.isIsolatedOperator
-        if !function.type.isAsync || SilGen.isNonisolated(callee) || callee.isStatic && !SilGen.onMainActor(callee) || !isCall {
-            return (hops: false, main: false)
+        if !function.type.isAsync || !Binder.takesTurns(callee) {
+            return .None
         }
 
-        if !callee.isStatic, let actorSymbol = SilGen.actorOf(callee) {
-            return (hops: inNested || !SilGen.inside(symbol, actorSymbol) || !SilGen.isSelf(receiver), main: false)
-        }
-
-        if SilGen.onMainActor(callee) && offMainActor {
-            return (hops: true, main: true)
-        }
-
-        return (hops: false, main: false)
+        return Binder.crossing(callee, receiver, from: executor)
     }
+
+    /// Where the code being lowered runs, as far as its hops can count on it.
+    var executor: Executor => Binder.mayRunElsewhere(symbol) ? .Anywhere : Binder.executor(of: symbol)
 
     /// Whether a requirement called, or read, on an 'any P' is the main
     /// actor's and this code runs elsewhere: the same question, of a member
@@ -187,13 +97,13 @@ extension FunctionLowering {
             return false
         }
 
-        return offMainActor && SilGen.onMainActor(member) && !SilGen.isNonisolated(member)
+        return Binder.crossing(member, none, from: executor) == .Main
     }
 
     /// An initializer nobody wrote is lowered where it is called: one of the
     /// main actor's there, its fields' initial values too.
     fn onMainFor(_ initializer: FunctionSymbol, _ lower: () -> SilValue?) -> SilValue? {
-        if !crossing(initializer, none).hops {
+        if crossing(initializer, none) == .None {
             return lower()
         }
 
@@ -206,30 +116,14 @@ extension FunctionLowering {
         return made
     }
 
-    /// Whether code here may run elsewhere than on the main actor.
-    var offMainActor: Bool => inNested || !SilGen.onMainActor(symbol) && !SilGen.inEntryPoint(symbol)
-
-    /// Code in an async closure or local function: a task of its own may run
-    /// it, spawned where it was written but not on the actor that code is on,
-    /// so it hops into the actor whatever encloses it — at no more than a
-    /// comparison when it is there already.
-    var inNested: Bool => inClosure || symbol.functionKind == .Ordinary && symbol.containingSymbol is FunctionSymbol
-
-    var inClosure: Bool => symbol.name.isEmpty
-
     /// An actor's 'var' read from outside it, in an async function: on the
     /// actor. The main actor's too, a global or a static among them.
-    fn isolatedRead(_ access: BoundFieldAccess) -> Bool {
-        let field = access.field
-        guard function.type.isAsync && field.isMutable && !SilGen.isNonisolated(field) else {
-            return false
+    fn isolatedRead(_ access: BoundFieldAccess) -> Crossing {
+        guard function.type.isAsync && access.field.isMutable else {
+            return .None
         }
 
-        guard !field.isStatic, let actorSymbol = SilGen.actorOf(field) else {
-            return offMainActor && SilGen.onMainActor(field)
-        }
-
-        return inNested || !SilGen.inside(symbol, actorSymbol) || !SilGen.isSelf(access.receiver)
+        return Binder.crossing(access.field, access.receiver, from: executor)
     }
 
     /// The actor whose state an assignment writes, from an async closure
@@ -237,19 +131,24 @@ extension FunctionLowering {
     /// actor: 'self.count += 1' in 'Task.spawn { … }'. The receiver is what
     /// can be read twice: 'self', a local or a parameter.
     fn isolatedWrite(_ assignment: BoundAssignment) -> (actorValue: BoundExpression?, main: Bool)? {
-        if !function.type.isAsync || !inClosure {
+        if !function.type.isAsync || !isClosure {
             return none
         }
 
         var target: BoundExpression? = assignment.target
         while let at = target {
             if let access = at as? BoundFieldAccess {
-                if !access.field.isStatic, let receiver = access.receiver, SilGen.actorOf(access.field) != none && !SilGen.isNonisolated(access.field) {
-                    return receiver is BoundSelfAccess || receiver is BoundLocalAccess || receiver is BoundParameterAccess ? (actorValue: receiver, main: false) : none
-                }
+                switch Binder.crossing(access.field, access.receiver, from: .Anywhere) {
+                    case .Main:
+                        return (actorValue: none, main: true)
+                    case .Actor:
+                        guard let receiver = access.receiver, receiver is BoundSelfAccess || receiver is BoundLocalAccess || receiver is BoundParameterAccess else {
+                            return none
+                        }
 
-                if SilGen.onMainActor(access.field) {
-                    return (actorValue: none, main: true)
+                        return (actorValue: receiver, main: false)
+                    case .None:
+                        break
                 }
 
                 target = access.receiver
@@ -262,6 +161,8 @@ extension FunctionLowering {
 
         return none
     }
+
+    var isClosure: Bool => symbol.name.isEmpty
 
     /// An assignment to an actor's state from an async closure inside it:
     /// on the actor, the read and the write together.
@@ -296,7 +197,7 @@ extension FunctionLowering {
 
     /// The main actor's global read from code that runs elsewhere: there.
     fn readGlobal(_ access: BoundFieldAccess, _ address: SilValue) -> SilValue {
-        if !isolatedRead(access) {
+        if isolatedRead(access) == .None {
             return readField(address, access)
         }
 

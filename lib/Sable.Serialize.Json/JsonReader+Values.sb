@@ -1,0 +1,187 @@
+module Sable.Serialize.Json
+
+import Sable.IO
+import Sable.Serialize
+
+// The whole value a JsonReader is at, as a JsonValue or a type: what a
+// program that goes through a large document by its tokens takes the parts it
+// wants with.
+
+extension JsonReader {
+    /// The value the reader is at, whole: after a key, or at the document's
+    /// start, the one that follows; at an array's or object's Begin, or at a
+    /// string, number or word, that one. The reader is then at the value's
+    /// last token. None if a streaming reader has not all of it yet: nothing
+    /// is read then, and it is called again when there is more.
+    ///
+    /// ```sable
+    /// var reader = JsonReader("{\"id\": 1, \"at\": {\"x\": 2}}")
+    /// _ = try! reader.next()
+    /// while try! reader.next() == .Key {
+    ///     if reader.valueEquals("at") {
+    ///         assert((try! reader.value()!).text() == "{\"x\":2}")
+    ///     } else {
+    ///         try! reader.skipValue()
+    ///     }
+    /// }
+    /// assert(reader.token == .EndObject && reader.depth == 0)
+    /// ```
+    public mutating fn value() throws(JsonError) -> JsonValue? {
+        if try !hasValue() {
+            return none
+        }
+
+        return try valueOf(&self, try firstOfValue())
+    }
+
+    /// The value the reader is at, as `value()` has it, decoded; what cannot
+    /// be is `.Value`, at the value's line and column.
+    ///
+    /// ```sable
+    /// var reader = JsonReader("{\"meta\": {}, \"items\": [[1, 2], [3]]}")
+    /// var sums: Int[] = []
+    /// while let token = try! reader.next() {
+    ///     if token == .BeginArray && reader.depth == 3 {
+    ///         sums.append((try! reader.decode(Int[].self)!).sum())
+    ///     }
+    /// }
+    /// assert(sums == [3, 3])
+    /// ```
+    public mutating fn decode<T: Serializable>(_ type: T.Type) throws(JsonStreamError) -> T? {
+        var start = 0
+        do {
+            if try !hasValue() {
+                return none
+            }
+
+            _ = try firstOfValue()
+            start = tokenStart
+            try skipValue()
+        } catch {
+            throw .Syntax(error: error)
+        }
+
+        do {
+            return try Json.decode(T.self, fromBytes: bytes[start..<at], options: options)
+        } catch {
+            let place = position(start)
+            throw .Value(at: "line \(place.line), column \(place.column)", error: error)
+        }
+    }
+
+    /// `value()`, bytes read from the source as they are needed.
+    public mutating fn value<R: Reader>(from source: inout R, upTo count: Int = 65536) throws(JsonStreamError) -> JsonValue {
+        while true {
+            if let value = try valueOrMore() {
+                return value
+            }
+
+            try fill(from: &source, count)
+        }
+    }
+
+    /// `decode(_:)`, bytes read from the source as they are needed.
+    ///
+    /// ```sable
+    /// var source = MemoryStream([0x5B, 0x5B, 0x31, 0x5D, 0x2C, 0x5B, 0x5D, 0x5D])
+    /// var reader = JsonReader.streaming()
+    /// _ = try! reader.next(from: &source)
+    /// var counts: Int[] = []
+    /// while try! reader.next(from: &source) != .EndArray {
+    ///     counts.append(try! reader.decode(Int[].self, from: &source, upTo: 2).count)
+    /// }
+    /// assert(counts == [1, 0])
+    /// ```
+    public mutating fn decode<T: Serializable, R: Reader>(_ type: T.Type, from source: inout R, upTo count: Int = 65536) throws(JsonStreamError) -> T {
+        while true {
+            if let value = try decode(T.self) {
+                return value
+            }
+
+            try fill(from: &source, count)
+        }
+    }
+
+    /// `value()`, the task suspended while it waits for bytes.
+    public mutating fn value<R: AsyncReader>(from source: R, upTo count: Int = 65536) async throws(JsonStreamError) -> JsonValue {
+        while true {
+            if let value = try valueOrMore() {
+                return value
+            }
+
+            try await fill(from: source, count)
+        }
+    }
+
+    /// `decode(_:)`, the task suspended while it waits for bytes.
+    public mutating fn decode<T: Serializable, R: AsyncReader>(_ type: T.Type, from source: R, upTo count: Int = 65536) async throws(JsonStreamError) -> T {
+        while true {
+            if let value = try decode(T.self) {
+                return value
+            }
+
+            try await fill(from: source, count)
+        }
+    }
+
+    mutating fn valueOrMore() throws(JsonStreamError) -> JsonValue? {
+        do {
+            return try value()
+        } catch {
+            throw .Syntax(error: error)
+        }
+    }
+
+    // Whether a value follows, and none was begun.
+    var isBeforeValue: Bool => wants == jsonWantsValue || wants == jsonWantsColon
+
+    // The value's first token, with the reader at it.
+    mutating fn firstOfValue() throws(JsonError) -> JsonToken {
+        return isBeforeValue ? try tokenOf(&self) : last ?? .Null
+    }
+
+    // Whether all of the value is there, or an error where none is. Another
+    // reader looks for its end, and is kept to go on where it stopped.
+    mutating fn hasValue() throws(JsonError) -> Bool {
+        let isBegun = last == .BeginObject || last == .BeginArray
+        if !isBeforeValue && !isBegun {
+            if last == none || last == .Key || last == .Comment || last == .EndObject || last == .EndArray {
+                throw unexpected(last == none ? at : tokenStart, "a value")
+            }
+
+            return true
+        }
+
+        if isFinal {
+            return true
+        }
+
+        if ahead.isEmpty || aheadFrom != dropped + at {
+            var first = self
+            first.ahead = []
+            first.skipping = isBeforeValue ? nesting : nesting - 1
+            ahead = [first]
+            aheadFrom = dropped + at
+        }
+
+        // The bytes are this reader's, and only lent.
+        ahead[0].bytes = bytes
+        ahead[0].dropped = dropped
+        ahead[0].droppedTo = droppedTo
+        ahead[0].markEnd = markEnd
+        do {
+            let isWhole = try ahead[0].skipValue()
+            if isWhole {
+                ahead = []
+            } else {
+                ahead[0].bytes = []
+                ahead[0].buffer = []
+            }
+
+            return isWhole
+        } catch {
+            ahead = []
+            throw error
+        }
+    }
+}

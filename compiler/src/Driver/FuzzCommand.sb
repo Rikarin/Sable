@@ -226,6 +226,7 @@ struct FuzzProgram {
     let directory: String
     let targetDirectory: String
     let link: String[]
+    let linkInputs: String
     let targets: String[]
     let chosen: (target: (name: String, location: String), index: Int)[]
     var emitted: EmittedIr?
@@ -252,8 +253,6 @@ struct FuzzChoice {
 }
 
 struct FuzzCommand {
-    static var usage: String => Commands.find("fuzz")!.help()
-
     /// How long one input may run before libFuzzer calls it a hang, unless
     /// '-- -timeout=' says otherwise.
     static let inputSeconds: Int = 20
@@ -282,11 +281,6 @@ struct FuzzCommand {
 
     /// The same after '--runs', which is a quick look.
     static let quickMinimizeSeconds: Int = 5
-
-    static fn badUsage() -> Int {
-        Lines.error(FuzzCommand.usage)
-        return 2
-    }
 
     /// The command line, or none with the reason. FuzzCommand.ParseArguments.
     static fn parseArguments(_ parsed: ParsedArguments) -> (options: FuzzOptions?, error: String?) {
@@ -570,7 +564,7 @@ struct FuzzCommand {
         let (read, error) = FuzzCommand.parseArguments(parsed)
         guard var options = read else {
             Lines.error("sable fuzz: \(error ?? "")")
-            return FuzzCommand.badUsage()
+            return ToolCommands.seeHelp("fuzz")
         }
 
         // Before anything is compiled, or started.
@@ -807,7 +801,7 @@ struct FuzzCommand {
             }
         }
 
-        return FuzzProgram(directory: program.directory, targetDirectory: program.targetDirectory, link: program.link, targets: result.tests.map({ $0.qualifiedName }), chosen: chosen, emitted: result.emitted, parts: result.parts, describers: result.describers, describes: result.describes, mutates: result.tests.contains(where: { target in
+        return FuzzProgram(directory: program.directory, targetDirectory: program.targetDirectory, link: program.link, linkInputs: program.linkInputs, targets: result.tests.map({ $0.qualifiedName }), chosen: chosen, emitted: result.emitted, parts: result.parts, describers: result.describers, describes: result.describes, mutates: result.tests.contains(where: { target in
             target.mutates && chosen.contains(where: { $0.target.name == target.qualifiedName })
         }))
     }
@@ -841,7 +835,7 @@ struct FuzzCommand {
     static fn build(_ program: inout FuzzProgram, _ output: String, _ engine: FuzzEngine, chosen: Int? = none) -> NativeBuildResult {
         if let whole = program.emitted {
             program.emitted = none
-            return FuzzBuild.build(whole, output, engine, link: program.link, mutates: program.mutates, chosen: chosen, debug: true)
+            return FuzzBuild.build(whole, output, engine, link: program.link, linkInputs: program.linkInputs, mutates: program.mutates, chosen: chosen, debug: true)
         }
 
         guard let context = HarnessParts.fuzzContext(FuzzCommand.buildDirectory(program.targetDirectory), engine) else {
@@ -875,6 +869,34 @@ struct FuzzCommand {
             return 1
         }
 
+        // And its jobs' output goes to files in the temporary directory, by
+        // the same shell: one of the target's own where that has a space
+        // (#6136). Windows' is a whole path, whatever it is given.
+        var environment = FuzzCommand.environment(target, fuzzing: true)
+        var temporary: String? = none
+        if options.runs == none && !FuzzCommand.isShellSafe("\(Environment.temporaryDirectory)") {
+            let own = Path.join(layout.directory, "temporary")
+            #if os(windows)
+            let given = own
+            #else
+            let given = FuzzCommand.forShell(own)
+            #endif
+            if !FuzzCommand.isShellSafe(given) {
+                Lines.error("sable fuzz: fuzzing for a time starts the fuzzer through a shell, which cannot be given the temporary directory '\(Environment.temporaryDirectory)'; name another in TMP, or fuzz with --runs")
+                return 1
+            }
+
+            _ = try? Directory.create(own, recursive: true)
+            environment.append(contentsOf: [("TMPDIR", given), ("TMP", given), ("TEMP", given)])
+            temporary = own
+        }
+
+        defer {
+            if let own = temporary {
+                try? Directory.remove(own, recursive: true)
+            }
+        }
+
         if let given = dictionary, !FuzzCommand.isShellSafe(FuzzCommand.forShell(given)), let text = try? File.readBytes(given) {
             let copy = Path.join(layout.directory, "given.dict")
             _ = try? File.writeBytes(copy, text)
@@ -896,7 +918,7 @@ struct FuzzCommand {
         var seeds = FuzzCommand.seeds(directory, layout.target)
         seeds.append(contentsOf: options.seeds)
         let watch = FuzzWatch(layout, options.duration, before: before, events: options.json)
-        let code = FuzzCommand.runEngine(FuzzCommand.forShell(binary), FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target, fuzzing: true), watching: watch)
+        let code = FuzzCommand.runEngine(FuzzCommand.forShell(binary), FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), environment, watching: watch)
         let bounded = options.runs != none || options.engineArguments.contains(where: { $0.hasPrefix("-runs=") || $0.hasPrefix("-max_total_time=") })
         watch.end(Interrupts.isAsked ? .Stopped : .of(code, after: watch.clock.elapsed.totalMilliseconds, of: options.duration, bounded: bounded))
         let summary = FuzzCommand.summarize(layout, binary, target, before, options.runs == none ? FuzzCommand.minimizeSeconds : FuzzCommand.quickMinimizeSeconds, options.engineArguments, quiet: options.json)

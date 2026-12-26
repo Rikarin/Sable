@@ -212,12 +212,13 @@ public struct Conversions {
         // that may is wanted; so does one that takes more and gives less
         // (docs/03 §3.8): each parameter the wanted function is given must
         // convert to the one this function takes, and what this one gives
-        // to what the wanted one gives. What it throws is Sendable where that
+        // to what the wanted one gives. What it throws is an error of the
+        // wanted one's type (#2595), and Sendable where that
         // becomes an 'any Error' (#2744). An inout parameter stays invariant,
         // and one that is '@Sendable' has to be wanted so, or a call would
         // give it a closure nobody has looked into (#2428).
         if let from = source as? FunctionTypeSymbol, let to = target as? FunctionTypeSymbol, from.parameterTypes.count == to.parameterTypes.count,
-            !from.isAsync || to.isAsync, from.thrownType == none || to.thrownType != none, !erasesUnsent(from.thrownType, to.thrownType), subsumes(from.returnType, to.returnType) {
+            !from.isAsync || to.isAsync, throwsWithin(from.thrownType, to.thrownType), !erasesUnsent(from.thrownType, to.thrownType), subsumes(from.returnType, to.returnType) {
             var parametersMatch = true
             for i in 0..<from.parameterTypes.count {
                 if from.isInOut(i) == to.isInOut(i) && (!from.isEscaping(i) || to.isEscaping(i))
@@ -317,6 +318,31 @@ public struct Conversions {
         }
 
         return true
+    }
+
+    /// Whether each error of the type a function throws is one of the type
+    /// wanted: the same, a class derived from it, one of a union's types, one
+    /// that conforms to the protocol of an 'any P', or any at all where a bare
+    /// 'throws' is wanted. A 'From' conformance is not asked, as it is of an
+    /// error thrown on: nothing would call it.
+    fn throwsWithin(_ thrown: TypeSymbol?, _ wanted: TypeSymbol?) -> Bool {
+        guard let from = thrown else {
+            return true
+        }
+
+        guard let to = wanted else {
+            return false
+        }
+
+        if from.isError || to.isError || TypeBinder.isAnyError(to) || TypeBinder.isNeverType(from) {
+            return true
+        }
+
+        if let joined = from as? StructuralUnionTypeSymbol, !from.equals(to) {
+            return joined.cases.allSatisfy { self.subsumes($0, to) }
+        }
+
+        return subsumes(from, to)
     }
 
     /// Whether an error that is not Sendable would be made an 'any Error',
@@ -446,16 +472,8 @@ public struct Conversions {
     /// True when what 'some Sequence<Int>' says of the protocol's associated
     /// types holds of a type: its Element is an Int.
     public static fn meetsArguments(_ source: TypeSymbol, _ opaque: OpaqueTypeSymbol, _ context: TypeEquivalence) -> Bool {
-        guard !opaque.arguments.isEmpty, let proto = opaque.constraint as? NamedTypeSymbol, proto.typeKind == .Protocol else {
-            return true
-        }
-
-        let declared = proto.originalDefinition.associatedTypes
-        var i = 0
-        while i < opaque.arguments.count && i < declared.count {
-            let wanted = opaque.arguments[i]
-            let given = context.canonical(AssociatedTypes.member(source, declared[i]))
-            i += 1
+        for (associated, wanted) in opaque.said {
+            let given = context.canonical(AssociatedTypes.member(source, associated))
             if wanted.isError || given.isError {
                 continue
             }

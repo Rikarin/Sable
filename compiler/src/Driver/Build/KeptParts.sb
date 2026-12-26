@@ -1182,7 +1182,9 @@ struct KeptParts {
     }
 
     /// What each global of a module is laid out as: the hash of its type
-    /// and of those that holds by value, all the way down.
+    /// and of those that holds by value, all the way down, and of the value
+    /// that is written there where it is a constant's (SilGenLiteralLets.sb),
+    /// which no function's SIL says.
     static fn globalsOf(_ silModule: SilModule) -> Dictionary<String, String> {
         fn lay(_ type: SilType, _ seen: inout Set<Int>, _ text: TextBuilder) {
             text.append(type.description)
@@ -1201,6 +1203,10 @@ struct KeptParts {
             let text = TextBuilder()
             var seen = Set<Int>()
             lay(type, &seen, text)
+            if let value = silModule.constantTables[name] {
+                text.append("\(value)")
+            }
+
             found[name] = CacheKey.checksum(text.build())
         }
 
@@ -1376,7 +1382,7 @@ struct KeptParts {
         let globals = KeptParts.globalsOf(silModule)
         for name in KeptUnit.sorted(globals) {
             if let was = kept.globals[name], was != globals[name]! {
-                return "the global \(name) is laid out otherwise now"
+                return "the global \(name) is laid out otherwise, or is another constant, now"
             }
         }
 
@@ -2404,6 +2410,19 @@ struct KeptParts {
 
         // What only a body gone had the shared part register, which is kept
         // as it is: that part is more than the whole unit's (saidOtherwise).
+        // A global the unit has since the last build is no part's that is
+        // kept: the unit that sets it up has its memory ('missed'). So a part
+        // kept has the key the whole unit's would without it.
+        var keptKeys: Dictionary<String, String> = [:]
+        let everyGlobal = whole.globals
+        whole.globals = everyGlobal.filter({ plan.record.globals[$0.name] != none })
+        if whole.globals.count != everyGlobal.count {
+            for part in UnitParts.plan(whole, context, ModuleFacts(whole), described: settings.debugDirectory != none, jobs: GlobalOptions.current.jobs ?? 0) {
+                keptKeys[part.file] = part.key
+            }
+        }
+
+        whole.globals = everyGlobal
         let registers = Set(LlvmEmitter.registered(whole))
         let leftover = !plan.reached.contains("") && plan.record.registered.contains(where: { !registers.contains($0) })
         let target = settings.native.targetOrHost
@@ -2429,7 +2448,7 @@ struct KeptParts {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' written is not what the whole unit writes (\(hashed).reached.ll and .whole.ll in \(context.directory))"
                 }
             } else if !leftover {
-                if let was = plan.record.wholeKeys[part.file], !was.isEmpty, was != full.key {
+                if let was = plan.record.wholeKeys[part.file], !was.isEmpty, was != (keptKeys[part.file] ?? full.key) {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' is kept, but the whole unit keys it otherwise now"
                 }
 
@@ -2453,7 +2472,7 @@ struct KeptParts {
             }
         }
 
-        return KeptParts.saidOtherwise(lowered.unit!, whole.unit!, leftover: leftover)
+        return KeptParts.saidOtherwise(lowered.unit!, whole.unit!, before: Set((try? File.readLines(plan.base + ".asks")) ?? []), leftover: leftover)
     }
 
     /// Under SABLE_CHECK_FRONT=1, an optimized unit lowered whole as well,
@@ -2517,7 +2536,7 @@ struct KeptParts {
     /// which body kept asked is not known, so what one gone asked lasts until
     /// the unit is lowered whole. So does what one gone had registered with
     /// the runtime for a type ('leftover'), and what is said of that.
-    static fn saidOtherwise(_ mine: SilUnitInfo, _ theirs: SilUnitInfo, moreAsked: Bool = false, leftover: Bool = false) -> String? {
+    static fn saidOtherwise(_ mine: SilUnitInfo, _ theirs: SilUnitInfo, before: Set<String> = Set(), moreAsked: Bool = false, leftover: Bool = false) -> String? {
         for (what, a, b) in [("roots", mine.roots, theirs.roots), ("relied", mine.relied, theirs.relied), ("types", mine.abi, theirs.abi)] {
             if KeptParts.lines(a) != KeptParts.lines(b) {
                 var ours = Set<String>()
@@ -2549,7 +2568,7 @@ struct KeptParts {
         }
 
         let lacks = theirs.asks.filter({ !mine.asks.contains($0) })
-        let more = moreAsked || leftover ? [] : mine.asks.filter({ !theirs.asks.contains($0) })
+        let more = moreAsked || leftover ? [] : mine.asks.filter({ !theirs.asks.contains($0) && !before.contains($0) })
         if !lacks.isEmpty || !more.isEmpty {
             return "SABLE_CHECK_FRONT: what the unit asks is not what lowering it whole asks (only it: \(more); only whole: \(lacks))"
         }

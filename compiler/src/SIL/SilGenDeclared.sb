@@ -1,0 +1,247 @@
+module Compiler.SIL
+
+// What a program declares, worked out once for the modules of it checked
+// one at a time (#4301): each module's SilGen reads it, and adds what is
+// declared in the bodies of its own files. Naming and sorting out every
+// function of the program and of the library again was most of the check of
+// a package of many small modules.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+/// A table with what this lowering put in it over one it shares with
+/// others and never changes.
+struct Layered<Key: Hashable, Value> {
+    var own: Dictionary<Key, Value> = [:]
+    var shared: Dictionary<Key, Value> = [:]
+
+    init() { }
+
+    subscript(_ key: Key) -> Value? {
+        get => own[key] ?? shared[key]
+        set {
+            own[key] = newValue
+        }
+    }
+
+    fn contains(_ key: Key) -> Bool => own.contains(key) || shared.contains(key)
+}
+
+/// A set of the kind.
+struct LayeredSet<Element: Hashable> {
+    var own: Set<Element> = Set()
+    var shared: Set<Element> = Set()
+
+    init() { }
+
+    @discardable
+    mutating fn insert(_ element: Element) -> Bool => !shared.contains(element) && own.insert(element)
+
+    fn contains(_ element: Element) -> Bool => shared.contains(element) || own.contains(element)
+}
+
+/// The functions lowered where something reaches them, each once.
+struct DeferredSources {
+    var own: Dictionary<String, FunctionSource> = [:]
+    var shared: Dictionary<String, FunctionSource> = [:]
+
+    /// Those of 'shared' that are not left to wait: reached, or this
+    /// lowering's own.
+    var taken: Set<String> = Set()
+
+    init() { }
+
+    var isEmpty: Bool => own.isEmpty && shared.isEmpty
+
+    fn contains(_ name: String) -> Bool => own.contains(name) || shared.contains(name) && !taken.contains(name)
+
+    mutating fn remove(_ name: String) -> FunctionSource? {
+        if let source = own.remove(name) {
+            return source
+        }
+
+        guard let source = shared[name], taken.insert(name) else {
+            return none
+        }
+
+        return source
+    }
+}
+
+/// The declarations of a program outside any body, and what every module's
+/// lowering works out of them alike.
+final class DeclaredProgram {
+    var names: Dictionary<FunctionSymbol, String> = [:]
+    var symbolsByName: Dictionary<String, FunctionSymbol> = [:]
+    var declarationsBySymbol: Dictionary<FunctionSymbol, FunctionSource> = [:]
+    var getters: Dictionary<FieldSymbol, FunctionSymbol> = [:]
+    var setters: Dictionary<FieldSymbol, FunctionSymbol> = [:]
+    var subscriptGetters: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+    var subscriptSetters: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+    var subscriptModifies: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+    var inherited: Set<NamedTypeSymbol> = Set()
+    var entry: FunctionSymbol? = none
+
+    /// The functions the compilation wrote, of each file, with their places
+    /// among all of them.
+    var written: Dictionary<SourceFile, (place: Int, source: FunctionSource)[]> = [:]
+
+    /// Each file's globals, in the files' order.
+    var globals: (tree: SourceFile, fields: (field: FieldSymbol, model: SemanticModel)[])[] = []
+
+    /// What a lowering does with the functions of files it does not check
+    /// or that are not its module's: lowers them all the same, declares
+    /// them (a deinit), or lowers them where reached.
+    var always: FunctionSource[] = []
+    var deinits: (source: FunctionSource, name: String)[] = []
+    var deferred: Dictionary<String, FunctionSource> = [:]
+
+    init() { }
+}
+
+extension SilGen {
+    /// The program's declarations worked out once for all its modules'
+    /// checks; none for any other lowering.
+    fn sharedDeclarations() -> DeclaredProgram? {
+        guard checking, turn == none, unit != none, let gathered = program, gathered.isShared else {
+            return none
+        }
+
+        if let known = gathered.declared {
+            return known
+        }
+
+        let made = DeclaredProgram()
+        let generator = SilGen(compilation)
+        generator.unit = unit
+        generator.program = program
+        generator.onDemand = onDemand
+        generator.checking = true
+        generator.declare(made)
+        gathered.declared = made
+        return made
+    }
+
+    /// Fills in what the program declares outside any body.
+    fn declare(_ made: DeclaredProgram) {
+        var functions: FunctionSource[] = []
+        var classes: NamedTypeSymbol[] = []
+        for tree in compilation.syntaxTrees {
+            var globals: (field: FieldSymbol, model: SemanticModel)[] = []
+            gather(tree, owned: false, &functions, &classes, &globals)
+            if !globals.isEmpty {
+                made.globals.append((tree: tree, fields: globals))
+            }
+        }
+
+        let outside = functions.count
+        addWritten(&functions)
+        for place in outside..<functions.count {
+            made.written[functions[place].model.tree, default: []].append((place: place, source: functions[place]))
+        }
+
+        nameAll(functions)
+        noteInherited(classes)
+        made.names = names.own
+        made.symbolsByName = symbolsByName.own
+        made.getters = getters.own
+        made.setters = setters.own
+        made.subscriptGetters = subscriptGetters.own
+        made.subscriptSetters = subscriptSetters.own
+        made.subscriptModifies = subscriptModifies.own
+        made.inherited = inherited.own
+        made.entry = entryPoint(functions)
+        for source in functions {
+            made.declarationsBySymbol[source.symbol] = source
+            let symbol = source.symbol
+            let tree = source.model.tree
+            let ofLibrary = CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree))
+            guard !SilGen.isGeneric(symbol) && !(ofLibrary && SilGen.isCompilerWritten(symbol)) && symbol.foreignName == none, let name = names[symbol] else {
+                continue
+            }
+
+            if onDemand?(tree) != true {
+                if symbol.functionKind == .Deinitializer {
+                    made.deinits.append((source: source, name: name))
+                }
+
+                if SilGen.isCopied(symbol) && !dispatchesFrom(symbol) && !compilation.isFromInterface(tree) {
+                    made.deferred[name] = source
+                }
+            } else if symbol.exportName == none && !dispatchesFrom(symbol) && !(made.entry.map({ $0 === symbol }) ?? false) {
+                made.deferred[name] = source
+            } else {
+                made.always.append(source)
+            }
+        }
+    }
+
+    /// Takes the program's declarations from what every module's check
+    /// shares, and adds those in the bodies of this module's files: the
+    /// functions to go over here, the module's own and the library's
+    /// that wait for nothing to reach them.
+    fn take(_ shared: DeclaredProgram, _ globals: inout (field: FieldSymbol, model: SemanticModel)[]) -> FunctionSource[] {
+        names.shared = shared.names
+        symbolsByName.shared = shared.symbolsByName
+        declarationsBySymbol.shared = shared.declarationsBySymbol
+        getters.shared = shared.getters
+        setters.shared = shared.setters
+        subscriptGetters.shared = shared.subscriptGetters
+        subscriptSetters.shared = shared.subscriptSetters
+        subscriptModifies.shared = shared.subscriptModifies
+        inherited.shared = shared.inherited
+        deferred.shared = shared.deferred
+
+        var functions: FunctionSource[] = []
+        var classes: NamedTypeSymbol[] = []
+        var inFiles: Dictionary<SourceFile, (field: FieldSymbol, model: SemanticModel)[]> = [:]
+        var written: (place: Int, source: FunctionSource)[] = []
+        for tree in compilation.syntaxTrees {
+            if onDemand?(tree) == true || !ownsOrWhole(tree) {
+                continue
+            }
+
+            var declared: (field: FieldSymbol, model: SemanticModel)[] = []
+            gather(tree, owned: true, &functions, &classes, &declared)
+            inFiles[tree] = declared
+            written.append(contentsOf: shared.written[tree] ?? [])
+        }
+
+        for (tree, fields) in shared.globals {
+            globals.append(contentsOf: inFiles.remove(tree) ?? fields)
+        }
+
+        for tree in compilation.syntaxTrees {
+            globals.append(contentsOf: inFiles[tree] ?? [])
+        }
+
+        var inBodies = functions.filter { !shared.names.contains($0.symbol) }
+        addGenerators(&inBodies)
+        written.sort(by: { $0.place < $1.place })
+        functions.append(contentsOf: written.map { $0.source })
+        let known = Set(functions.map { $0.symbol })
+        functions.append(contentsOf: inBodies.filter { !known.contains($0.symbol) })
+        nameAll(inBodies)
+        noteInherited(classes)
+        for source in inBodies {
+            declarationsBySymbol[source.symbol] = source
+        }
+
+        for source in functions {
+            if let name = names[source.symbol], shared.deferred.contains(name) {
+                deferred.taken.insert(name)
+            }
+        }
+
+        for (source, name) in shared.deinits {
+            if !ownsOrWhole(source.model.tree) {
+                declareExternal(source, name)
+            }
+        }
+
+        noteCallables()
+        functions.append(contentsOf: shared.always)
+        return functions
+    }
+}

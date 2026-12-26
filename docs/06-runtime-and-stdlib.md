@@ -706,10 +706,8 @@ was given says.
 **A library's generic code compiled once** (#297 stage 7). A library's
 unit records the generic functions of its files it compiled once — for its
 own opened calls — each with whether it writes out a value of a type it is
-given, and which of them are **inlinable**: marked `@inlinable` or
-`@inline(always)`, or of at most `SilGen.inlinableSize` (120) SIL
-instructions and not `@inline(never)`. `sable dump interface` prints the
-record; no build copies such code into another unit any more (#3072). Until
+given. `sable dump interface` prints the record; no build copies such code into
+another unit any more (#3072), so nothing marks what may be. Until
 #651 an unspecialized build compiled every generic function of the
 library's files into its archive for other units to call; with the switch
 gone, a unit lowers what it uses of a library's generic code, as it does
@@ -1659,7 +1657,7 @@ Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
                     multicolor); smoothed-aggregation AlgebraicMultigrid;
                     supernodal SparseCholesky (LLᵀ, LDLᵀ) and SparseLU, with
                     AMD, COLAMD and reverse Cuthill–McKee (below)
-Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
+Sable.IO            Reader Writer Seekable (and async ones, both of which with a close are an AsyncDuplex), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync, shared and exclusive locks on the
                     file or a range: FileLockKind, below), AsyncFileHandle
@@ -1757,8 +1755,11 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     origin's connections (keep-alive, a kept one found
                     closed replaced), speaks HTTP/1.1, HTTP/2 (ALPN over
                     TLS, prior knowledge over cleartext; streams side by
-                    side, flow control) and HTTP/3 over Sable.Net.Quic (to
-                    https origins, asked for or offered by Alt-Svc; QPACK
+                    side, flow control, a server that falls silent found
+                    by a PING: HttpConnectionOptions.http2PingDelay), both
+                    over TCP or a connection the program makes (a Unix
+                    socket, a pipe: HttpConnector), and HTTP/3 over
+                    Sable.Net.Quic (to https origins, asked for or offered by Alt-Svc; QPACK
                     with the static table alone), follows redirects (a request
                     with a secret in its body within its origin alone,
                     HttpRequest.onlySameOriginRedirects; to another origin
@@ -1800,12 +1801,14 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     table, HTTP/3 server push
 Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     and its connections, or any HttpHandler, as a
-                    FakeHttpHandler in tests), GrpcCall (unary, a server's
+                    FakeHttpHandler in tests), GrpcCall (unary, its
+                    response alone or the call, unaryCall; a server's
                     stream, a client's stream and both ways; its headers,
                     trailers and status; canceled, or ended at its
                     deadline, which `grpc-timeout` tells the server),
                     GrpcCallOptions (metadata, `-bin` keys as base64, gzip),
-                    GrpcClientInterceptor, GrpcStatus and GrpcStatusCode
+                    GrpcClientInterceptor (before a call, and told how
+                    it ended), GrpcStatus and GrpcStatusCode
                     (`grpc-message` percent-encoded, rich details), the
                     framing (GrpcFrame, GrpcFrameReader) and the health
                     check's messages; the clients `@protobuf` generates
@@ -1827,7 +1830,8 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     aborted with a code, by priority) and unreliable
                     datagrams (RFC 9221); the handshake is Sable.Net.Tls's,
                     carried in CRYPTO frames; flow control, loss recovery,
-                    NewReno or CUBIC; Retry, stateless reset, Version
+                    NewReno or CUBIC, what the window lets go spread over
+                    the round trip; Retry, stateless reset, Version
                     Negotiation, key update, NEW_TOKEN (QuicTokenCache), a
                     client that moves to another address of its own and a
                     peer that moves followed once its path answers, a
@@ -1846,13 +1850,28 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     under way (QuicListenerOptions.maxHandshakes), each
                     for 15 s at most (handshakeTimeout), asks a client
                     for a Retry past 128 (maxUnvalidatedHandshakes), and
-                    refuses one it has no place for. QuicEngine is the
-                    same with no I/O,
-                    driven by hand with a clock of its own
+                    refuses one it has no place for. It can stop taking
+                    clients and go on for those it has (stopAccepting);
+                    close tells each connection's peer. The tokens it
+                    makes, those of stateless resets too, outlive it and
+                    are other servers' as well where they are given the
+                    same key (tokenKey). QuicEngine is the same with no
+                    I/O, driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
-                    the primitives, UUID, optionals, arrays, Set, String-keyed
-                    dictionaries, Duration, UtcDateTime, Date, TimeOfDay,
-                    LocalDateTime and Decimal;
+                    the primitives (I128, U128 and F16 too), String and
+                    Substring, UUID, Version, optionals, arrays (a U8[] as
+                    bytes), Range and ClosedRange; Set, OrderedSet,
+                    SortedSet, FrozenSet, Deque and SmallVec; Dictionary,
+                    OrderedDictionary, SortedDictionary and FrozenDictionary
+                    of any key that is a SerializableKey; Decimal, Fixed64
+                    and Fixed32; Sable.Time's types; Url and the addresses
+                    of Sable.Net; and Sable.Math.Geometry's, Viewport too.
+                    Not, on purpose: a slice, which borrows its elements
+                    (write its array); a BitSet, whose members and whose
+                    bits are both a form of it (write `set.toArray()`, or its
+                    words); a range open at an end; and a tuple, whose parts
+                    have no names to read them by, and which conforms to
+                    nothing (§6.2): a struct is written instead;
                     @derive(Serializable) with @serialize (§6.5), written
                     against Encoder and Decoder, protocols on serde's data
                     model (null, Bool, integers, floats, strings, bytes,
@@ -1880,12 +1899,17 @@ Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
                     strings and white space scanned 16 bytes a step; and
                     JsonWriter, compact or indented, flushed to a Writer, an
                     AsyncWriter or a ByteBuffer, its structure checked in a
-                    debug build. On them JsonValue (Serializable itself), its
-                    parser and printer, JsonEncoder, and JsonDecoder over a one-pass index of
+                    debug build. On them JsonValue (Serializable itself): made
+                    by JsonValue.parse, printed by text(), compared by ==, and
+                    asked as every format's tree is (TomlValue, CborValue,
+                    MessagePackValue, YamlNode): value["key"], value[0],
+                    count, items, bool, int, float, string, kindName, none
+                    where it is something else. And JsonEncoder, and JsonDecoder over a one-pass index of
                     the document, every error at its path ($.items[3].name);
                     Json.encode/decode, JsonLines, JsonPath (RFC 9535),
                     JsonSchema, JSON Pointer, merge patches, JsonLogFormatter
-Sable.Serialize.Toml TOML 1.0: Toml, TomlValue, TomlEncoder and
+Sable.Serialize.Toml TOML 1.1 read, and written as 1.0 readers take it:
+                    Toml, TomlValue, TomlEncoder and
                     TomlDecoder, and TomlDocument, which
                     edits a text and keeps its comments and layout
 Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
@@ -1899,11 +1923,15 @@ Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     (csv-spectrum passes whole)
 Sable.Serialize.MessagePack MessagePack, with extensions and timestamps:
                     depth bounded, and a declared length checked before
-                    anything is made of it
+                    anything is made of it; MessagePackReader reads values
+                    written one after another, or a token at a time, and
+                    says where bytes that come in pieces were cut off
 Sable.Serialize.Cbor CBOR (RFC 8949): tags, indefinite lengths,
                     CborConformance (strict, the deterministic encoding,
-                    length-first), and CborReader a token at a time; depth
-                    and lengths held as MessagePack's
+                    length-first), and CborReader a token at a time, or an
+                    item: decoded as a type, passed over, or its own
+                    bytes, one after another (RFC 8742); depth and
+                    lengths held as MessagePack's
 Sable.Serialize.BitPacking Bit streams, for a game's state: BitWriter and
                     BitReader (bits low first into bytes, the same on every
                     platform; LEB128 integers as ByteBuffer's; a length held
@@ -1926,7 +1954,13 @@ Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     time; errors by line and column; UTF-8, UTF-16,
                     US-ASCII, ISO-8859-1; the internal subset's entities
                     within depth and size bounds, external ones never
-                    fetched), XmlWriter (escaping, namespaces, indents),
+                    fetched), XmlWriter (escaping, namespaces, indents);
+                    from the reader an element's text (`elementText()`), an
+                    element as a tree (`element()`), what a prefix stands
+                    for, comments and processing instructions left out if
+                    asked; from the writer what a reader takes only, its
+                    text, its bytes (`takeBytes()`) or a sink's as it goes
+                    (`flush(to:)`), and XML as it is (`raw(_:)`);
                     XmlDocument and XmlElement (built in one expression,
                     changed, walked up and across, namespaces in scope),
                     XPath 1.0 (XPath, XPathNode, XPathValue: every axis
@@ -2861,6 +2895,10 @@ bound.
   stream that decodes is bit-exact. The IETF CELLAR testbench's subset (54
   files, tools/conformance/audio) all decode with their MD5s matching.
   Ogg FLAC is not read; nothing is encoded but WAV.
+- **How long a file is.** Silence is next to nothing in a file, so a few KB
+  of FLAC, Opus, Vorbis or MP3 may be gigabytes decoded. `decode(limit:)` of
+  each file takes the most frames there may be, and throws
+  `AudioError.LimitExceeded` before it has made more.
 - **Opus.** `OpusDecoder` decodes packets (RFC 6716 with RFC 8251's
   corrections) into floats at 8, 12, 16, 24 or 48 kHz, in one channel or
   two whatever the packets were coded in: every framing code, SILK (in the
@@ -4291,7 +4329,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   `tools/otlp-protos.py`: the library cannot run a generator itself); the
   request's bytes ride as the message's unknown fields, not decoded and
   written again. Its retries are OTLP/gRPC's (unavailable, aborted, ...,
-  and resourceExhausted where a `google.rpc.RetryInfo` says when), the
+  and resourceExhausted where a `google.rpc.RetryInfo` says when), its
+  waits, as over HTTP, drawn from half of 1, 2, 4 s to all of it, the
   headers its metadata, gzip its messages'. Each signal may have its own
   endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...), and the connections
   their own authority and client certificate
@@ -4349,13 +4388,14 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   A `DataSource`'s pool is `db.client.connection.count`, `.limit` and
   `.pending_requests`.
 - **Resource detectors** read the process, the host, the container's id
-  (cgroup), Kubernetes' downward API and its service account's namespace,
+  (its cgroup, or under cgroup v2 its mounts), Kubernetes' downward API and its service account's namespace,
   and, from their environment variables and files, AWS Lambda, ECS and
   Elastic Beanstalk, Azure App Service, Functions and Container Apps, Google
   Cloud Run (services and jobs), Cloud Functions and App Engine, and Heroku
   (`Resource.cloud`). What only a metadata service knows — EC2 (IMDSv2),
   Azure VMs, Compute Engine and GKE's cluster — is asked for only where the
-  program merges in `await Resource.cloudMetadata()`.
+  program completes its resource with it, `o.resource.completed(with: await
+  Resource.cloudMetadata())`: what the resource has already stays.
 - **Tested against a collector**: the tests' own, on loopback, is sent
   spans, metrics and records of fixed ids and times, as protobuf, as JSON,
   and over gRPC to a Sable.Web.Grpc server that reads them into the
@@ -4466,8 +4506,11 @@ $row
   has them too. What a program puts in a message's own text is not masked.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
-  context; `FilterExpression` is Serilog.Expressions' language
-  (`@l = 'Error' and StatusCode >= 500`, `like`, `in`, `ci`, functions).
+  context; `FilterExpression` is the part of Serilog.Expressions' language a
+  filter needs (`@l = 'Error' and StatusCode >= 500`; `like`, `in [..]`,
+  `is null`, `ci`; `Contains`, `StartsWith`, `EndsWith`, `Length`, `Has`;
+  `@t`, `@tr`, `@sp`, `@p['any name']`). Its other functions, arithmetic,
+  `if`, wildcards (`Items[?]`) and object literals are not there.
 - **Sinks never block the caller.** Each has a bounded queue and a task that
   sends it batches (a size and a period), retries with backoff, and counts
   what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
@@ -4496,7 +4539,10 @@ $row
   configuration source, JSON or TOML; `LogSettings` names the sinks and
   enrichers it knows. A host's `useLogPipeline()` makes the pipeline from
   its configuration, follows `MinimumLevel` on reload, and closes it once
-  stopped; `RequestLoggingMiddleware` logs one event a request.
+  stopped, or where the host is not run after all
+  (`ApplicationBuilder.onAbandoned`: its build failed, or it was disposed),
+  what was logged before there was a pipeline then written to the sinks
+  there were; `RequestLoggingMiddleware` logs one event a request.
 - **What it costs** (`benchmarks/library/log-pipeline-file`, a million
   events of two values through a file sink batching 1,000 at a time):
   638 ms on a loaded 24-core Windows machine, about 1.6 million events a
@@ -4994,7 +5040,9 @@ provider.withScope { scope in
   which each service is a function that calls initializers and functions by
   name. Each is a `Provides<Service>` for what it gives — the provider, what
   needs no scope — and `resolve` is a `ServiceContainer`'s `where Self:
-  Provides<Service>`, so asking for anything else does not compile. Keyed
+  Provides<Service>`, so asking for anything else does not compile. A public
+  container is no `Provides` of a service its module keeps to itself: such a
+  one is resolved in the module alone. Keyed
   services are got by `find(_:key:)`, and those with several registrations by
   `resolveAll`.
 - **Checked at compile time**, each error with the way to it and where it
@@ -5042,14 +5090,23 @@ provider.withScope { scope in
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`
   takes two `GenericType`s (§6.2). Asked for `any Repository<Order>`, the
   provider reads the type arguments from its metadata, makes
-  `SqlRepository<Order>`'s of the same, and opens it as `Injectable`. The
+  `SqlRepository<Order>`'s of the same, and opens it as `Injectable`. Of
+  several registrations, those whose constraints the arguments do not meet are
+  left out, as `@container` leaves them out, and as .NET does where all are
+  asked for; where .NET then looks only at the last for one, the last that can
+  be made is given, and `ServiceError.Unconstructible` thrown if none can. The
   cast back to `any Repository<Order>` has the tables of every generic type
   of the program that conforms where its arguments are known, so an instance
   no code names is one all the same. `@container` closes them as it is
   compiled, for the uses there are.
 - **Sharing.** A singleton's service is Sendable, so a provider is; a scope is
   not, and what is scoped or transient need not be. Two threads that want one
-  singleton wait for one of them to make it. A generic `@injectable(.Singleton)`
+  singleton wait for one of them to make it. A round that only shows as it is
+  made (a `Lazy` read while its owner is being made, two threads that go into
+  one from its two ends) is `ServiceError.Circular` too, where .NET waits for
+  ever: the collection knows which thread makes which singleton and what each
+  waits for. A container's traps where one thread asks again, and does not see
+  one of two threads. A generic `@injectable(.Singleton)`
   is registered for every type it is asked for as, so it is Sendable whatever
   its type arguments are (S3232), those its constraints allow. A container
   keeps each singleton in a `SingletonCell`, which is of a Sendable type only,
@@ -5058,12 +5115,36 @@ provider.withScope { scope in
   lifetime is `.Singleton` traps for one that is not, and
   `addSingleton(open:)` is `unsafe`, as nothing says of a type made as the
   program runs whether it is Sendable (#2990).
-- **Disposal.** A scope disposes what it made (`Disposable`,
-  `AsyncDisposable`), the last first, and then lets go of what it held, as its
-  closure ends; the provider its singletons. A container's `withScope` waits
-  where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`. What is
-  transient is its scope's to dispose; asked of the provider, the provider's,
-  as in .NET. A singleton's `Lazy` and factories do not keep their provider.
+- **Disposal.** There is one rule: what is made is owned by the one it was
+  made in, and by nothing else. That is the scope that was asked for a scoped
+  or transient service, the provider for a singleton and for what is asked of
+  the provider itself, as in .NET, and an `Owned`'s own scope for all that is
+  made for it. The owner disposes it (`Disposable`, `AsyncDisposable`) as it
+  ends, the last made first, and then lets go of what it held. A scope ends as
+  its closure does; a provider, and an `Owned`, whatever its service holds, as
+  it is disposed or let go. A singleton's `Lazy` and factories do not keep
+  their provider. What follows from it:
+  - An object is disposed once, in its first place, however many
+    registrations or decorators gave it, where .NET disposes it for each. A
+    struct has no identity, so two copies are two.
+  - What a closure gives counts as made by it, as in .NET, so one that only
+    passes a singleton on has the scope dispose it. `addAlias(_:to:)` is for
+    that, a second name of a service that stays whose it was, and a
+    descriptor's `externallyOwned()` for what else is not the container's. A
+    `@container` has neither: a function of it that passes a service on is
+    given the lifetime of that service, and the object is disposed once.
+  - A value given to `addSingleton` was not made here and stays its owner's,
+    but not the decorators around it, which were.
+  - Nothing is made for an owner that has ended. A scope still open past its
+    provider's end gets the singletons there are, and `ServiceError.Disposed`
+    for any other; one that was being made is disposed at once. A container's
+    `resolve` never throws, so there it is given, already disposed.
+  - What must be waited for is, by a container's `withScope`, which must then
+    be awaited, and by `withAsyncScope`, of a provider or of a scope, with
+    registrations of its own or without, and the `disposeAsync` of a
+    `ServiceProvider` and an `Owned`; an `Owned` only let go ends in a task of
+    its own then. It is shielded from the task's cancellation, so a request
+    given up still flushes and rolls back what it must.
 
 What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is
 the collection's, as it runs. From Autofac's idioms:
@@ -5075,14 +5156,15 @@ the collection's, as it runs. From Autofac's idioms:
 | `OnActivated(e => …)`, property injection | `services.onActivated(T.self) { value, scope in value.log = try scope.resolve(Log.self) }` |
 | `OnRelease(x => …)` | `services.onRelease(T.self) { value in … }`, called after it is disposed |
 | `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
-| `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()` ends |
+| `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()`, `disposeAsync()` or letting go of it ends |
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
 | `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `LazyService<T>`, `() -> T`, `T[]`, as above |
 | `Named`, `Keyed` | `key:` |
+| `Register(c => c.Resolve<T>()).As<S>()`, `ExternallyOwned()` | `services.addAlias(S.self, to: T.self)`; `ServiceDescriptor.of(…).externallyOwned()` |
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
-| `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
+| `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. All that is made in the scope sees them first, however it asks (a parameter, a closure's `resolve`, a `LazyService`, a `T[]`), what the provider registered as scoped or transient too; only the provider's singletons are made of the provider's registrations |
 | `BeginLifetimeScope("request")`, `InstancePerMatchingLifetimeScope("request")` | `withScope(tag: "request")` and `addScoped(T.self, tag: "request")` (a descriptor's `tagged`): one for the scope of the tag, shared by those begun in it; made where there is none, `ServiceError.NoTaggedScope` |
 | `RegisterAssemblyTypes(…).AssignableTo<P>().As<P>()` | `services.addAll(conformingTo: (any P).self, in: InjectableTypes.self, lifetime: .Scoped)`: each `@injectable` type of the module that is a `P`, its own lifetime aside. `InjectableTypes` is written in each module that has them, as it is compiled, with what each is (itself, its classes, `any P` of its protocols but Sable.Core's); `Payments.InjectableTypes.self` is another package's. Generic and waiting ones are not in it |
 
@@ -5259,6 +5341,13 @@ same rules.
   grammar (the default), RFC 5321's with RFC 6531, and FluentValidation's.
 - **Messages.** A `MessageCatalog` is asked first, by code and locale; the
   English ones are last. No translations come with the library.
+- **What a failure says of values.** A comparison with another field names it
+  (`'Repeated' must be equal to 'Password'.`), and never says what it holds,
+  where FluentValidation's `{ComparisonValue}` is its value. The field's own
+  value is in `attemptedValue` and `{PropertyValue}`, unless the field is
+  `sensitive()` (`@sensitive` of a `Validatable`), or has a field that is.
+  `ValidationError.description()`, which goes to a log, names twenty failures
+  and says how many more there are.
 - **What is not here**: binding to a web framework's requests (there is
   none; `problemDetails()` is what one answers with) and registration in a
   container (#81), which holds an `any Validator<T>` and asks
@@ -5413,7 +5502,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   `HttpError` (`Timeout`, `Canceled`, or `Rejected` with the strategy's
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
-  errors and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
+  the errors another attempt may not meet (`HttpError.isTransient`: a
+  connection that failed, a broken answer, a timeout; not a URL that is
+  none, nor a refusal by a circuit breaker) and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
   HTTP date after the response's `Date`). Only a request that may be sent
   twice is sent again (`HttpRequest.isRepeatable`: a method RFC 9110 §9.2.2
   has idempotent, or an `Idempotency-Key`), here, by `RetryHandler`'s
@@ -5421,7 +5512,11 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   POST goes through the pipeline once, a 429 or a 503 with `Retry-After`
   its answer as any other, unless `repeats` says otherwise. `RetryHandler`
   (Sable.Net.Http) stays for the core library's own use, which cannot
-  import an extension.
+  import an extension: its policy is given the response, its standard one
+  waits as `Retry-After` says too (`HttpHeaders.retryDelay`), or a time
+  drawn from half of 1, 2, 4 s to all of it (`RetryDecision.BackOff`), after
+  an error another attempt may not meet (`HttpError.isTransient`), and `within`
+  is the time all its attempts have, a delay past which is not waited.
 - **What is not here**: strategies of the program's own, an action of its
   own for each hedged attempt, and registering pipelines by key in a
   container (a named HTTP client has its own: `addResilience`,
@@ -5589,11 +5684,15 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   (`Sable.DependencyInjection`, below), which has the host's environment,
   configuration, logging, lifetime and clock too, a `Logger` of the logging's,
   and `Logger.Of<T>` for every T, made with that one. The host disposes the
-  container once its services have stopped.
+  container once its services have stopped, `build` if a service's closure
+  throws, and `Host.disposeAsync` where the host is not run after all.
 - **Seams.** `configuration` is a `ConfigurationBuilder` (below), loaded as
   the host is built, with .NET's sources: `appsettings.toml` and
   `appsettings.<environment>.toml` if they are there, the environment's
-  variables, and the arguments the builder is given. `logging` is the
+  variables, and the arguments the builder is given. Relative paths of files
+  start from the environment's `contentRoot`: the current directory, or in a
+  Windows service, whose current directory is System32, the program's own.
+  `logging` is the
   settings (`HostLogging`) each part makes its own `Logger` from (a Logger
   is Sendable, so one may also be shared): its filters and sinks, its
   filters set from configuration's `Logging` section as the host is built,
@@ -5612,9 +5711,20 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   (§6.7). So each step of a service is a detached task whose end is a
   promise the host waits for, and which the deadline completes in its
   place; on every other path the host waits for them all, as a group would.
+  Past the deadline each service left is told at once, and its `stop` begun
+  as its `run` has ended, with a canceled token, as .NET calls every
+  `StopAsync`; the host waits for neither, and names the service as late.
   A service given up on runs on, and a program's end waits for its tasks:
   `runToExit` ends the process all the same, and is how a daemon's main
   ends.
+- **Health checks.** A check is waited for in the same way, each time a
+  report is made (`Attempts`): until it ends, its timeout passes or the
+  report's own task is canceled, then canceled and left. One left that goes
+  on is not run again beside itself, but waited for by the next report,
+  within the same timeout. A host's reports and each of its publishers
+  (`addHealthChecks`) are given up on the same way: as the host stops, or
+  past `HealthCheckPublishing.timeout`, which is logged; the checks that
+  had not ended are then told of as failed.
 - **Signals.** SIGTERM and SIGINT stop the host, SIGHUP reloads it (or stops
   it, by option; on Windows, where it is the console closing, always). A
   SIGINT while stopping ends the program with status 130 — by the process's
@@ -5627,14 +5737,18 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   day, as soon as a gap that skipped it is over and the first time in a
   fold; any other follows the clock as it goes. It is computed from the
   zone's transitions, between which local time and elapsed time go together,
-  not by trying times. Missed times are not made up for, and a clock set
-  back does not hold a job up. A run that falls due during another is
+  not by trying times. Missed times are not made up for. A clock set back
+  by up to an hour loses a job no run and gives it none twice: it waits for
+  the same time again; one set back further starts it anew. A run that falls due during another is
   skipped, queued or run beside it (`OverlapPolicy`).
 - **Service managers.** `Systemd.notify` sends a datagram to NOTIFY_SOCKET
   (`process_notify`; a path, or an abstract name on Linux; not vsock), and
-  `useSystemd` sends READY, RELOADING, STOPPING and the watchdog's. launchd
+  `useSystemd` sends READY, RELOADING, STOPPING and the watchdog's. A reload
+  is told of only while the host runs: one as it starts or stops reloads,
+  and says neither RELOADING nor READY. launchd
   needs nothing but the foreground and SIGTERM. `useWindowsService` has
-  the runtime (`process_service`) start the Service Control Manager's
+  the runtime (`process_service`), as the host is built, start the Service
+  Control Manager's
   dispatcher on a thread of its own, which it keeps for the service's life,
   and wait until the manager has called the service's main or said that the
   program is not a service; the host then reports running, stop-pending and
@@ -5783,8 +5897,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   codecs (Http3Frame, QPACK of the static table: no dynamic table is
   offered). An endpoint of HTTP/3 needs certificates, and listens on the UDP
   port of its TCP one, which its TCP connections offer by `Alt-Svc`. As the
-  server stops, GOAWAY refuses later requests; QUIC's listener is closed
-  last, as its connections share its socket.
+  server stops, GOAWAY refuses later requests, and QUIC's listener new
+  clients (`QuicListener.stopAccepting`); it is closed last, as its
+  connections share its socket.
 - **Files and descriptors.** A body of a file (`HttpBody(file:)`,
   `HttpBody.file(path)`) goes by `TcpStream.sendFile` over plain TCP:
   sendfile on Linux and macOS, the bytes read and written where the system
@@ -5890,6 +6005,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   closed or let go of; 1001 once nothing comes), and the origins taken
   (403 otherwise). Any other request is 426 (400 over HTTP/2). Once the
   handler returns the WebSocket is closed, 1011 if it threw.
+  A message too long to hold is sent from a reader (`send(from:)`) and read
+  as it comes (`receiveStream`); `finishSending` closes this end alone,
+  `abort` ends the connection at once, and `responseHeaders`, or the
+  headers of the `HttpError.Status` thrown, are the handshake's answer.
   `context.acceptWebSocket` is the same from any handler or middleware.
   `tools/conformance/websocket` is the server the Autobahn testsuite's
   fuzzingclient is pointed at, and the reader of its report; the suite is a
@@ -6898,8 +7017,9 @@ What holds it together:
   or an `I64` is a BigInt in JavaScript, an `I32` a number. A string or an
   object goes as bytes and an address, or as a handle the page keeps a
   table of — or, waited for, as text (below).
-- **Every `@export` is the module's.** On wasm32, `@export("c")` is exported
-  too: the module's host is what calls it.
+- **Every `@export` function is the module's.** On wasm32, `@export("c")` is
+  exported too: the module's host is what calls it. An `@export` variable is
+  not: only the C linked into the module sees it by its name.
 
 #### Waiting for the page
 
@@ -7096,6 +7216,8 @@ struct Account {
     var userName: String            // "user_name"
     @serialize(rename: "id")
     var accountNumber: Int
+    @serialize(key: 3)              // the integer 3 in CBOR and MessagePack, "3" in the others
+    var region: Int
     @serialize(skip)                // never written; its initial value when read
     var session: String = ""
     @serialize(defaulted)           // its initial value when the key is missing
@@ -7131,6 +7253,31 @@ its value is made when it is first asked for, which a value being written
 cannot do, so it is neither written nor read, and one read back makes it anew;
 `@serialize` on one says nothing but `skip` (S3071).
 
+A field's key may be a number, as COSE, CWT and CTAP2 have theirs:
+`@serialize(key: 1)`, negative ones too. CBOR and MessagePack write the integer
+and look for it, not for the text of its digits; a format whose keys are text has
+the digits. A conformance by hand says the same with a `FieldKey`, which
+`encodeField`, `field` and `hasField` take. This is the one spelling for a field
+with a number. It is `key:`, not `number:` or `tag:`, because the number stands
+exactly where the name does, in place of it (so not beside a `rename:`), and
+`tag:` is taken by unions; a derived Protocol Buffers message, whose field
+numbers are its keys too, would read the same option rather than one of its
+own. The two kinds of key do not meet: a `SerializableKey` is a value of a
+map, whose text is worked out as the map is written, and is text in CBOR too,
+while a field's key is part of the type, known as it is compiled. So a
+`[Int: V]` reads a struct of numbered fields, by the rule below, but a struct
+does not read the text keys a `[Int: V]` writes.
+
+MessagePack has a second form of a struct, an array of its fields' values with no
+keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:
+`MessagePack.encode(value, structs: .Arrays)`, read by `MessagePack.decode` as it
+is. The derived conformance gives the decoder each field's place, from 0 in the
+order they are declared, beside its key (`FieldKey.place`), and tells the encoder
+of a `skipNone` field it leaves out (`omitField`), which is a null there. A
+field's number is its key, not its place. A flattened field is an error in that
+form, and an untagged union reads an array as a case's struct only where
+`structs` says so.
+
 A field that is none is written as a null. One that is `skipNone` is left out
 instead, as is every optional of a struct that is `@serialize(skipNone)`
 itself, but one that is `defaulted`: read back, that would be its initial
@@ -7162,10 +7309,28 @@ to both and serves every type. In JSON a struct and a map are objects, bytes a
 base64 string, a `Duration` its whole nanoseconds and a `DateTime` an ISO 8601
 string in UTC.
 
+Bytes are a `U8[]`, wherever one is: a field, in an optional, an array or a
+dictionary. CBOR and MessagePack write its bytes, YAML `!!binary`, and JSON,
+TOML, CSV and XML base64; a schema says the same (`describeBytes`). A sequence
+of numbers is read as one too. An array of any other type is a sequence, and a
+`Set<U8>` is one: `encodeArray` and `decodeArray` of `Serializable`, which `U8`
+has of its own, are what an array asks its elements' type.
+
+A map's keys are text in every format, those of a `[Int: V]` too: a
+`SerializableKey` says what a value's text is (`serializedKey`) and what a text
+is (`fromSerializedKey`). The integers, `Bool`, `Char`, `String`, `UUID`,
+`Version`, `Url`, `IpAddress` and Sable.Time's dates and times are, and an enum
+that is `Serializable` is one for saying so, `enum Color: SerializableKey`: its
+key is the text of the one scalar it writes, so its case's name as renamed. A
+map of integer keys in CBOR or MessagePack, which other programs write, is read
+by the same rule. A key that is none of the type's is `InvalidValue` at the
+entry.
+
 `Validatable` (Sable.Validation) is made from a struct's attributes: each
 attribute of a field that is none of the language's, nor a source
 generator's, nor the program's own, is a rule, a method of `FieldRules` by
 its name called with its arguments, in order, on the rules of that field.
+`@sensitive`, the language's, is one too: `sensitive()`.
 
 ```sable
 @derive(Validatable)

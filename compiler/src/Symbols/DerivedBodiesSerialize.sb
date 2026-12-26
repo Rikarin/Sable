@@ -27,6 +27,8 @@ extension DerivedBodies {
 
     var decoderType: NamedTypeSymbol => compilation.serializeType("Decoder")!
 
+    var fieldKeyType: NamedTypeSymbol => compilation.serializeType("FieldKey")!
+
     fn serializeRequirement(_ name: String) -> FunctionSymbol {
         return DerivedBodies.memberOf(compilation.serializeType("Serializable")!, name)
     }
@@ -39,6 +41,28 @@ extension DerivedBodies {
         }
 
         fatalError("'\(type.name)' has no function '\(name)'")
+    }
+
+    /// The overload whose one parameter is a FieldKey.
+    fn byFieldKey(_ type: NamedTypeSymbol, _ name: String) -> FunctionSymbol {
+        for member in type.members(named: name) {
+            if let function = member as? FunctionSymbol, function.parameters[0].type.equals(fieldKeyType) {
+                return function
+            }
+        }
+
+        fatalError("'\(type.name)' has no function '\(name)' of a FieldKey")
+    }
+
+    /// 'FieldKey { name: …, number: …, place: … }', known as the program is
+    /// compiled.
+    fn fieldKey(_ key: String, _ number: Int?, _ place: Int?) -> BoundExpression {
+        var fields: BoundRecordField[] = []
+        for stored in DerivedConformance.storedFields(fieldKeyType) {
+            fields.append(BoundRecordField(stored, stored.name == "name" ? literal(key) : count(stored.name == "number" ? number : place)))
+        }
+
+        return BoundRecordExpression(at, fieldKeyType, fields)
     }
 
     /// The member's own 'E: Encoder' or 'D: Decoder': the format, whatever it is.
@@ -55,7 +79,10 @@ extension DerivedBodies {
     /// A call to a requirement of Encoder's or Decoder's, on a value of the
     /// format's type, which is its Self.
     fn call(_ receiver: BoundExpression, _ proto: NamedTypeSymbol, _ name: String, _ arguments: BoundExpression[] = []) -> BoundExpression {
-        let called = DerivedBodies.memberOf(proto, name)
+        return call(receiver, proto, DerivedBodies.memberOf(proto, name), arguments)
+    }
+
+    fn call(_ receiver: BoundExpression, _ proto: NamedTypeSymbol, _ called: FunctionSymbol, _ arguments: BoundExpression[]) -> BoundExpression {
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
         map[proto.selfTypeParameter!] = receiver.type
         let substitution = TypeSubstitution(map)
@@ -108,6 +135,15 @@ extension DerivedBodies {
     /// 'try value.encode(to: encoder)', through the requirement.
     fn encodeValue(_ value: BoundExpression) -> BoundStatement {
         return statement(tried(callRequirement(value, "encode", encoderParameter(), core.void)))
+    }
+
+    /// The key of a field, by its number where it has one.
+    fn encodeField(_ member: SerializeMember) -> BoundStatement {
+        if member.number == none {
+            return write("encodeField", [literal(member.key)])
+        }
+
+        return statement(tried(call(encoderParameter(), encoderType, byFieldKey(encoderType, "encodeField"), [fieldKey(member.key, member.number, none)])))
     }
 
     /// How many values follow, as 'Int?': none when that is known only as
@@ -211,9 +247,9 @@ extension DerivedBodies {
         var statements = [write("beginStruct", [literal(type.name), counted])]
         for (stored, member) in fields {
             let value = fieldAccess(BoundSelfAccess(at, selfType), stored)
-            let parts = [member.flatten ? write("flattenNext") : write("encodeField", [literal(member.key)]), encodeValue(value)]
+            let parts = [member.flatten ? write("flattenNext") : encodeField(member), encodeValue(value)]
             if member.skipNone {
-                statements.append(statement(ifSome(value, core.void, BoundBlock(at, [], parts), BoundBlock(at, [], []))))
+                statements.append(statement(ifSome(value, core.void, BoundBlock(at, [], parts), BoundBlock(at, [], [write("omitField")]))))
             } else {
                 statements.append(contentsOf: parts)
             }
@@ -270,8 +306,14 @@ extension DerivedBodies {
         return tried(callRequirement(BoundTypeExpression(at, type), "decode", decoder, type))
     }
 
-    fn fieldOf(_ decoder: BoundExpression, _ key: String) -> BoundExpression {
-        return call(decoder, decoderType, "field", [literal(key)])
+    fn fieldOf(_ decoder: BoundExpression, _ key: String, _ place: Int) -> BoundExpression {
+        return call(decoder, decoderType, byFieldKey(decoderType, "field"), [fieldKey(key, none, place)])
+    }
+
+    /// The field, or whether there is one ('hasField'), by its number where
+    /// it has one, and by its place among those written.
+    fn ask(_ name: String, _ member: SerializeMember, _ place: Int) -> BoundExpression {
+        return call(decoderParameter(), decoderType, byFieldKey(decoderType, name), [fieldKey(member.key, member.number, place)])
     }
 
     fn stringPattern(_ key: String) -> BoundPattern {
@@ -326,7 +368,7 @@ extension DerivedBodies {
             var statements: BoundStatement[] = []
             fn tag() -> BoundExpression {
                 if let key = options.tag {
-                    return tried(call(fieldOf(decoderParameter(), key), decoderType, "decodeString"))
+                    return tried(call(fieldOf(decoderParameter(), key, 0), decoderType, "decodeString"))
                 }
 
                 return caseName()
@@ -343,7 +385,7 @@ extension DerivedBodies {
                 if beside {
                     payload = decoderParameter()
                 } else if let content = options.content {
-                    payload = fieldOf(decoderParameter(), content)
+                    payload = fieldOf(decoderParameter(), content, 1)
                 } else {
                     payload = casePayload()
                 }
@@ -363,9 +405,12 @@ extension DerivedBodies {
         }
 
         var fields: BoundRecordField[] = []
+        var next = 0
         for stored in DerivedConformance.storedFields(type) {
             let fieldType = substitution.apply(stored.type)
             let member = options.ofField(stored)
+            let place = next
+            next += member.skip ? 0 : 1
             var initial: BoundExpression? = none
             if member.skip || member.defaulted {
                 initial = self.initial(stored, fieldType)
@@ -387,13 +432,13 @@ extension DerivedBodies {
                 continue
             }
 
-            let read = decodeValue(fieldType, fieldOf(decoderParameter(), member.key))
+            let read = decodeValue(fieldType, ask("field", member, place))
             var value = read
             if let given = initial {
                 if member.skip {
                     value = given
                 } else {
-                    value = BoundConditional(at, fieldType, call(decoderParameter(), decoderType, "hasField", [literal(member.key)]), read, given)
+                    value = BoundConditional(at, fieldType, ask("hasField", member, place), read, given)
                 }
             }
 
@@ -429,7 +474,7 @@ extension DerivedBodies {
             let part = unionCase.payload[k]
             var source = local(from)
             if !single {
-                source = labeled ? fieldOf(local(from), part.label!) : call(local(from), decoderType, "element", [literal(k)])
+                source = labeled ? fieldOf(local(from), part.label!, beside ? k + 1 : k) : call(local(from), decoderType, "element", [literal(k)])
             }
 
             arguments.append(decodeValue(substitution.apply(part.type), source))
@@ -505,6 +550,8 @@ extension DerivedBodies {
         let options = SerializeOptions.of(type)
         let substitution = TypeSubstitution.forType(selfType)
         let generic = literal(type.isGenericDefinition)
+        // 'Shop.Item' and 'Mail.Item' are two types.
+        let wholeName = TypeSymbol.path(type.originalDefinition)
         if type.isFlags {
             return [describeType(compilation.enumRawType(type))]
         }
@@ -515,13 +562,13 @@ extension DerivedBodies {
                 names.append(literal(options.memberOf(c, c.name).key))
             }
 
-            return [say("describeEnum", [literal(type.name), BoundArray(at, ArrayTypeSymbol(core.string, .Grow), names)])]
+            return [say("describeEnum", [literal(wholeName), BoundArray(at, ArrayTypeSymbol(core.string, .Grow), names)])]
         }
 
         var body: BoundStatement[] = []
         var begin: BoundExpression? = none
         if type.typeKind == .Union {
-            begin = call(describerParameter(), describerType, "beginUnion", [literal(type.name), generic, optionalString(options.tag), optionalString(options.content), literal(options.untagged)])
+            begin = call(describerParameter(), describerType, "beginUnion", [literal(wholeName), generic, optionalString(options.tag), optionalString(options.content), literal(options.untagged)])
             for unionCase in DerivedBodies.cases(type) {
                 let name = options.memberOf(unionCase, unionCase.name).key
                 if !unionCase.hasPayload {
@@ -536,7 +583,7 @@ extension DerivedBodies {
 
             body.append(say("endUnion"))
         } else {
-            begin = call(describerParameter(), describerType, "beginStruct", [optionalString(type.name), generic])
+            begin = call(describerParameter(), describerType, "beginStruct", [optionalString(wholeName), generic])
             for stored in DerivedConformance.storedFields(type) {
                 let member = options.ofField(stored)
                 if member.skip {

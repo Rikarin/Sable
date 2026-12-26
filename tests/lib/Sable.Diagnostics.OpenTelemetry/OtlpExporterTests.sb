@@ -34,9 +34,9 @@ fn counter(_ value: F64, kind: InstrumentKind = .Counter) -> MetricData {
 // A policy that sends again at once, up to three times, after a 503.
 fn posted() -> HttpRequest => HttpRequest(.post, try! Url.parse("http://localhost:4318/v1/traces"))
 
-fn quickly(_ _request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
-    if case .Ok(let status) = outcome {
-        if status.code == 503 && attempt < 3 {
+fn quickly(_ _request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpResponse, HttpError>) -> RetryDecision {
+    if case .Ok(let response) = outcome {
+        if response.status.code == 503 && attempt < 3 {
             return .RetryAfter(.zero)
         }
     }
@@ -197,16 +197,17 @@ fn viewsAreAppliedBeforeExport() async throws {
 
 @test(arguments: [(408, false), (429, true), (500, false), (502, true), (503, true), (504, true)])
 fn theRetryableStatusesAreOtlps(_ code: Int, _ retried: Bool) {
-    let decision = OtlpExporter.retryPolicy(posted(), 1, .Ok(HttpStatus(code: code)))
+    let decision = OtlpExporter.retryPolicy(posted(), 1, .Ok(HttpResponse(HttpStatus(code: code))))
     expect((decision != .Stop) == retried)
 }
 
 @test
 fn aFailedConnectionIsRetriedFiveTimesAtMost() {
-    expect(OtlpExporter.retryPolicy(posted(), 1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
-    expect(OtlpExporter.retryPolicy(posted(), 4, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(8)))
+    expect(OtlpExporter.retryPolicy(posted(), 1, .Err(.Io(.TimedOut))) == .BackOff(Duration.seconds(1)))
+    expect(OtlpExporter.retryPolicy(posted(), 4, .Err(.Io(.TimedOut))) == .BackOff(Duration.seconds(8)))
     expect(OtlpExporter.retryPolicy(posted(), 5, .Err(.Io(.TimedOut))) == .Stop)
     expect(OtlpExporter.retryPolicy(posted(), 1, .Err(.InvalidUrl("x"))) == .Stop)
+    expect(OtlpExporter.retryPolicy(posted(), 1, .Err(.Protocol(.refusedStream, "x"))) == .BackOff(.seconds(1)))
 }
 
 @test
@@ -276,4 +277,197 @@ fn theHeadersGivenAreNotSentToAnotherOrigin() async throws {
     expect(collector.requests.map { $0.headers["x-api-key"] ?? "" } == ["secret"])
     // The body and what it says of itself go on.
     expect(other.requests.count == 1 && !other.requests[0].headers.contains("x-api-key") && other.requests[0].headers["Content-Encoding"] == "gzip")
+}
+
+// What the collector asked for, and when each request came, in seconds: at
+// 3 s where it asks for three, in either form, and never where that is past
+// the timeout, the request failing at once (#3991).
+@test(arguments: [
+    (429, "3", [0, 3]), (503, "3", [0, 3]), (503, "Wed, 21 Oct 2015 07:28:03 GMT", [0, 3]), (503, "0", [0, 0]),
+    (503, "10", [0]), (429, "3600", [0]), (503, "Wed, 21 Oct 2015 08:28:00 GMT", [0]), (400, "3", [0]),
+])
+fn aCollectorsRetryAfterIsFollowed(_ code: Int, _ asked: String, _ at: Int[]) async throws {
+    let clock = TestClock()
+    let began = clock.now()
+    let times: Mutex<Int[]> = Mutex([])
+    let fake = FakeHttpHandler()
+    fake.respond(always: true) { _ in
+        times.withLock { $0.append(clock.now().durationSince(began).totalSeconds) }
+        var busy = HttpResponse(HttpStatus(code: times.withLock { $0.count } == 1 ? code : 200))
+        busy.headers["Date"] = "Wed, 21 Oct 2015 07:28:00 GMT"
+        busy.headers["Retry-After"] = asked
+        return busy
+    }
+
+    let exporter = OtlpExporter(resource: resource, timeout: .seconds(10), pipeline: fake, clock: clock)
+    let sending = Task.spawn { await exporter.send(records(1)) }
+    if at.last == 3 {
+        // The request's timeout and the wait.
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: .seconds(2))
+        await clock.advance(by: .seconds(1))
+    }
+
+    expect((await sending.value).unsent.count + exporter.exported == (code == 400 ? 0 : 1))
+    expect(times.withLock { $0 } == at)
+    expect(exporter.exported == at.count - 1)
+    await exporter.shutdown(timeout: none)
+}
+
+@test
+fn attemptsOwnDelaysStopAtTheTimeoutToo() async throws {
+    // 0, 1, 3 and 7 s: the next would be at 15, so the last is the answer.
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable, always: true)
+    let exporter = OtlpExporter(resource: resource, timeout: .seconds(10), pipeline: fake, random: { 1 }, clock: clock)
+    let sending = Task.spawn { await exporter.send(records(1)) }
+    for wait in [1, 2, 4] {
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: .seconds(wait))
+    }
+
+    expect((await sending.value).reason == "503 from http://localhost:4318/v1/logs")
+    expect(fake.requests.count == 4)
+    await exporter.shutdown(timeout: none)
+}
+
+// Drawn from 0.5 to 1 s, 1 to 2 and 2 to 4, by the numbers given.
+@test
+fn attemptsAreDrawnApartByTheNumbersGiven() async throws {
+    let clock = TestClock()
+    let began = clock.now()
+    let times: Mutex<Int[]> = Mutex([])
+    let draws = Atomic(0)
+    let fake = FakeHttpHandler()
+    fake.respond(always: true) { _ in
+        times.withLock { $0.append(clock.now().durationSince(began).totalMilliseconds) }
+        return HttpResponse(.serviceUnavailable)
+    }
+
+    let exporter = OtlpExporter(
+        resource: resource, timeout: .seconds(5), pipeline: fake, random: { [0.0, 0.5, 0.25][draws.add(1) % 3] }, clock: clock,
+    )
+    let sending = Task.spawn { await exporter.send(records(1)) }
+    for wait in [500, 1500] {
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: .milliseconds(wait))
+    }
+
+    // The next is 2.5 s, which the timeout has; and the one after it is not.
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .milliseconds(2500))
+    expect((await sending.value).unsent.count == 1)
+    expect(times.withLock { $0 } == [0, 500, 2000, 4500])
+    await exporter.shutdown(timeout: none)
+}
+
+fn metric(_ kind: InstrumentKind, _ points: (KeyValue[], MetricValue)[]) -> MetricData {
+    return MetricData {
+        meter: "m", meterVersion: "", name: "requests", unit: "", description: "", kind: kind, isInteger: true,
+        points: points.map { MetricPoint { attributes: $0.0, value: $0.1 } }, time: 10,
+    }
+}
+
+fn measured(_ values: Int[]) -> MetricValue {
+    var sum = 0
+    for value in values {
+        sum += value
+    }
+
+    return .Histogram(HistogramData { count: values.count, sum: F64(sum), min: 1, max: 1, boundaries: [], counts: [values.count] })
+}
+
+// What each export of deltas has of its counter's and its histogram's points.
+fn sentDeltas(_ rounds: ((KeyValue[], MetricValue)[], (KeyValue[], MetricValue)[])[]) async throws -> (Int[], Int[])[] {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(resource: resource, temporality: .Delta, pipeline: fake)
+    for (counts, histograms) in rounds {
+        exporter.export([metric(.Counter, counts), metric(.Histogram, histograms)])
+    }
+
+    await exporter.shutdown()
+    var all: (Int[], Int[])[] = []
+    for request in fake.requests {
+        let metrics = Message(try await request.body!.bytes()).one(1).one(2).all(2)
+        all.append((metrics[0].one(7).all(1).map { Int($0.number(6)) }, metrics[1].one(9).all(1).map { Int($0.number(4)) }))
+    }
+
+    return all
+}
+
+// Attributes that are written alike are not the same.
+@test
+fn aDeltaIsOfTheSameAttributesAlone() async throws {
+    let alike = [
+        [KeyValue("code", 200)], [KeyValue("code", "200")], [KeyValue("on", true)], [KeyValue("on", "true")], [KeyValue("a", "1\nb=2")],
+        [KeyValue("a", "1"), KeyValue("b", "2")],
+    ]
+    var rounds: ((KeyValue[], MetricValue)[], (KeyValue[], MetricValue)[])[] = []
+    for round in 1...3 {
+        var counts: (KeyValue[], MetricValue)[] = []
+        var histograms: (KeyValue[], MetricValue)[] = []
+        for (i, attributes) in alike.enumerated() {
+            // The same attributes, in another order each time.
+            let given = round == 2 ? attributes.reversed().toArray() : attributes
+            counts.append((given, .Sum(F64(round * (i + 1)))))
+            histograms.append((given, measured(Int[](repeating: 1, count: round * (i + 1)))))
+        }
+
+        rounds.append((counts, histograms))
+    }
+
+    let sent = try await sentDeltas(rounds)
+    expect(sent.count == 3)
+    for (counts, histograms) in sent {
+        expect(counts == [1, 2, 3, 4, 5, 6] && histograms == [1, 2, 3, 4, 5, 6], "\(counts) \(histograms)")
+    }
+}
+
+@test
+fn anInstrumentThatBeganAnewIsSentWhole() async throws {
+    let sent = try await sentDeltas([
+        ([([], .Sum(10))], [([KeyValue("a", 1)], measured([1, 1, 1]))]), ([([], .Sum(4))], [([KeyValue("a", 1)], measured([1]))]),
+    ])
+    expect(sent[1].0 == [4] && sent[1].1 == [1])
+}
+
+// The JSON of each export's one histogram point, of an instrument that
+// measured the values of an interval before each.
+fn intervals(_ values: F64[][], exponential: Bool) async throws -> String[] {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let reader = MetricReader()
+    let scope = exponential ? "intervals.exponential" : "intervals"
+    let meter = Meter(scope)
+    let size = exponential ? meter.histogram("size", buckets: .exponential) : meter.histogram("size")
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: resource, temporality: .Delta, pipeline: fake)
+    for interval in values {
+        for value in interval {
+            size.record(value)
+        }
+
+        exporter.export(reader.collect().filter { $0.meter == scope })
+    }
+
+    await exporter.shutdown()
+    var all: String[] = []
+    for request in fake.requests {
+        all.append(try await request.body!.text())
+    }
+
+    return all
+}
+
+// The least and the most are of the interval, or not said.
+@test(arguments: [false, true])
+fn aDeltasLeastAndMostAreOfItsInterval(_ exponential: Bool) async throws {
+    let sent = try await intervals([[1000.0, 10.0], [20.0], [2.0], [3000.0, 30.0]], exponential: exponential)
+    expect(sent.count == 4)
+    let said = [("10.0", "1000.0"), ("", ""), ("2.0", ""), ("", "3000.0")]
+    for (i, (least, most)) in said.enumerated() {
+        expect(sent[i].contains("\"min\":") == !least.isEmpty && (least.isEmpty || sent[i].contains("\"min\":" + least)), sent[i])
+        expect(sent[i].contains("\"max\":") == !most.isEmpty && (most.isEmpty || sent[i].contains("\"max\":" + most)), sent[i])
+    }
 }

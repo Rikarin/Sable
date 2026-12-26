@@ -5,8 +5,9 @@ tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
-on; how tools/compiler-tests.py sends a console event; and how tools/spelling/ respells files and
-a branch's commits.
+on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
+a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; and what
+tools/conformance/http/run.py makes of a report with nothing in it.
 
     python -I tools/tools_tests.py
 """
@@ -17,10 +18,12 @@ import io
 import json
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -321,6 +324,38 @@ class WhichSystemsAChangeRunsOn(unittest.TestCase):
             self.assertEqual((outputs["macos"], outputs["ios"], outputs["cross"]), ("true" if system == "macos" else "false", ios, cross))
 
 
+class ABackgroundProgramsReader(unittest.TestCase):
+    """What a case's background program writes, where reading it fails (#6136)."""
+
+    def read(self, steps):
+        steps = iter(steps)
+
+        class Stream:
+            def readline(self):
+                step = next(steps)
+                if isinstance(step, Exception):
+                    raise step
+                return step
+
+        background = object.__new__(compiler_tests.Background)
+        background.lines = {"stdout": [], "stderr": []}
+        background.open = {"stdout": True, "stderr": False}
+        background.changed = threading.Condition()
+        background.read(Stream(), "stdout")
+        self.assertFalse(background.open["stdout"])
+        return background
+
+    def test_a_read_that_fails_once_loses_nothing(self):
+        background = self.read([b"one\n", ValueError("no buffer"), b"two\n", b""])
+        self.assertEqual(background.left(), "one\ntwo\n")
+
+    def test_one_that_goes_on_failing_is_said_to_the_case_that_waits(self):
+        background = self.read([b"one\n"] + [ValueError("no buffer")] * compiler_tests.READS)
+        said, match = background.wait(re.compile("ready"), time.monotonic() + 60)
+        self.assertIsNone(match)
+        self.assertIn("one\n(the runner could not read its stdout: ValueError: no buffer)", said)
+
+
 class AConsoleEventsSender(unittest.TestCase):
     def sent(self, program):
         said = io.StringIO()
@@ -464,6 +499,97 @@ class ALanguageServerThatAnswersWrongly(unittest.TestCase):
 
     def test_one_late_answer_is_not_the_percentile(self):
         self.assertEqual(lsp_bench.percentile([1.0] * 38 + [50.0] * 2, 95), 1.0)
+
+
+class AGrpcClientThatEndsEarly(unittest.TestCase):
+    """conformance/grpc/run.py's tally of the cases it asked for."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.grpc = load("conformance/grpc/run.py")
+
+    def tallied(self, lines, status):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            result = self.grpc.tally(["empty_unary", "large_unary", "ping_pong"], lines, status)
+        return result, said.getvalue()
+
+    def test_every_case_passed(self):
+        self.assertEqual(self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 0), (0, "interop: 3 passed, 0 failed\n"))
+
+    def test_a_case_nothing_is_said_of_has_failed(self):
+        for status in (0, 134):
+            result, said = self.tallied(["ok empty_unary"], status)
+            self.assertEqual(result, 1)
+            self.assertIn("failed large_unary: ", said)
+            self.assertIn("failed ping_pong: ", said)
+            self.assertIn("interop: 1 passed, 2 failed", said)
+
+    def test_a_client_that_said_nothing_has_failed_every_case(self):
+        result, said = self.tallied([], 134)
+        self.assertEqual(result, 1)
+        self.assertIn("interop: 0 passed, 3 failed", said)
+
+    def test_a_case_that_failed_is_counted_once(self):
+        result, said = self.tallied(["ok empty_unary", "failed large_unary: a: b", "ok ping_pong"], 1)
+        self.assertEqual(result, 1)
+        self.assertEqual(said, "failed large_unary: a: b\ninterop: 2 passed, 1 failed\n")
+
+    def test_an_end_that_is_no_cases_has_failed(self):
+        result, said = self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 134)
+        self.assertEqual(result, 1)
+        self.assertIn("the client ended with 134 after its last case", said)
+
+
+class AnHttpReportWithNothingInIt(unittest.TestCase):
+    """conformance/http/run.py's count of stand-ins for h2spec and REDbot."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.http = load("conformance/http/run.py")
+
+    def counted(self, count, run):
+        said = io.StringIO()
+        with mock.patch.object(self.http.subprocess, "run", run), contextlib.redirect_stdout(said):
+            result = count()
+        return result, said.getvalue()
+
+    def h2spec(self, report, status=0):
+        def run(command, **_):
+            if report is not None:
+                pathlib.Path(command[command.index("-j") + 1]).write_text(report, encoding="utf-8")
+            return subprocess.CompletedProcess(command, status)
+        return self.counted(lambda: self.http.h2spec("h2spec", [1, 2, 3]), run)
+
+    def redbot(self, entries, status=0):
+        reply = json.dumps({"log": {"entries": entries}}).encode()
+        return self.counted(
+            lambda: self.http.redbot(["redbot"], "127.0.0.1", 1, "/a.txt"), lambda command, **_: subprocess.CompletedProcess(command, status, reply, b""))
+
+    def test_an_h2spec_report_without_a_case_fails(self):
+        for report in ("<testsuites></testsuites>", "<testsuites><testsuite tests='0'/></testsuites>", None):
+            result, said = self.h2spec(report, 2)
+            self.assertEqual(result, 1)
+            self.assertIn("it ended with 2", said)
+
+    def test_an_h2spec_report_of_cases_is_counted(self):
+        case = "<testcase package='http2/1' classname='x'>%s</testcase>"
+        result, said = self.h2spec(f"<testsuites>{case % ''}{case % ''}</testsuites>")
+        self.assertEqual(result, 0)
+        self.assertIn("h2spec, TLS: 2 passed, 0 failed, 0 skipped", said)
+        self.assertEqual(self.h2spec(f"<testsuites>{case % ''}{case % '<failure>no</failure>'}</testsuites>", 1)[0], 1)
+
+    def test_an_answer_redbot_never_looked_at_fails(self):
+        for entries in ([], [{}], [{"_red_messages": []}], [{"_red_messages": None}], [{"messages": [{"level": "GOOD"}]}]):
+            result, said = self.redbot(entries)
+            self.assertEqual(result, 1, entries)
+            self.assertIn("REDbot: 0 answers passed", said)
+
+    def test_an_answer_with_good_notes_passes(self):
+        good = [{"_red_messages": [{"level": "GOOD", "note_id": "x"}]}]
+        self.assertEqual(self.redbot(good)[0], 0)
+        self.assertEqual(self.redbot(good, 1)[0], 1)
+        self.assertEqual(self.redbot([{"_red_messages": [{"level": "BAD", "note_id": "x"}]}])[0], 1)
 
 
 if __name__ == "__main__":

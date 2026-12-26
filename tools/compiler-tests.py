@@ -824,6 +824,7 @@ def run_steps(case, sable, directory):
             program.kill()
 
 
+READS = 3  # times a background program's output is read where reading it fails
 BACKGROUND_PATIENCE = 60  # seconds a 'wait' waits for its line
 UNTIL_TRIES = 300  # times 'until' runs its command at most
 UNTIL_PAUSE = 0.1  # seconds between them, and between looks for a file
@@ -924,10 +925,28 @@ class Background:
             reader.start()
 
     def read(self, stream, name):
-        for raw in iter(stream.readline, b""):
+        """Reads a stream to its end. A read that fails is tried again, as
+        Python's own has failed on a loaded machine (#6136: 'ValueError:
+        PyMemoryView_FromBuffer()'); one that goes on failing is said among
+        the lines, so that the case fails for what happened, not for a line
+        that never came."""
+        failures = 0
+        while True:
+            try:
+                raw = stream.readline()
+            except Exception as e:
+                failures += 1
+                if failures < READS:
+                    continue
+                raw = None
+                said = f"(the runner could not read its {name}: {type(e).__name__}: {e})\n"
+            if raw == b"":
+                break
             with self.changed:
-                self.lines[name].append([raw.decode("utf-8", errors="replace"), False])
+                self.lines[name].append([said if raw is None else raw.decode("utf-8", errors="replace"), False])
                 self.changed.notify_all()
+            if raw is None:
+                break
         with self.changed:
             self.open[name] = False
             self.changed.notify_all()

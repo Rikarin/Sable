@@ -1,0 +1,123 @@
+module IntegerKeyTests
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
+import Sable.Serialize.MessagePack
+import Sable.Serialize.Toml
+import Sable.Testing
+import Sable.Text
+
+// Fields whose keys are numbers, as COSE, CWT and CTAP2 have them
+// (`@serialize(key:)`).
+
+@derive(Serializable, Equatable, Debug)
+struct Claims {
+    @serialize(key: 1)
+    var issuer: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Key {
+    @serialize(key: 1)
+    var kind: Int
+
+    @serialize(key: -1, skipNone)
+    var curve: Int?
+
+    @serialize(key: 1_000, defaulted)
+    var uses: Int = 7
+
+    var note: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Extended {
+    @serialize(key: 4)
+    var expires: Int
+
+    @serialize(flatten)
+    var rest: [Int: Int]
+}
+
+@test(arguments: [CborConformance.Lax, .Strict, .Deterministic, .LengthFirst])
+fn aNumberedFieldIsAnIntegerKey(conformance: CborConformance) throws {
+    let claims = Claims { issuer: "foo" }
+    let written = try Cbor.encode(claims, conformance: conformance)
+    expect(Hex.encode(written) == "a10163666f6f")
+    expect(try Cbor.decode(Claims.self, from: written, conformance: conformance) == claims)
+    expect(try Cbor.decode(Claims.self, from: written, conformance: conformance, rejectUnknownMembers: true) == claims)
+}
+
+@test
+fn negativeAndNamedKeysGoTogether() throws {
+    let key = Key { kind: 2, curve: 1, uses: 3, note: "n" }
+    let written = try Cbor.encode(key, conformance: .Deterministic)
+    // 1, 1000, -1, "note": their bytes' order.
+    expect(Hex.encode(written) == "a401021903e80320" + "01646e6f7465616e")
+    expect(try Cbor.decode(Key.self, from: written, conformance: .Deterministic) == key)
+    expect(try MessagePack.decode(Key.self, from: MessagePack.encode(key), rejectUnknownMembers: true) == key)
+    expect(Hex.encode(try MessagePack.encode(Claims { issuer: "foo" })) == "8101a3666f6f")
+
+    let less = Key { kind: 2, curve: none, uses: 7, note: "" }
+    expect(try Cbor.decode(Key.self, from: Hex.decode("a20102646e6f746560")) == less)
+    expect(try MessagePack.decode(Key.self, from: Hex.decode("82cc0102a46e6f7465a0")) == less)
+}
+
+@test
+fn aFormatOfTextKeysHasTheDigits() throws {
+    let claims = Claims { issuer: "foo" }
+    expect(try Json.encode(claims) == "{\"1\":\"foo\"}")
+    expect(try Json.decode(Claims.self, from: "{\"1\":\"foo\"}") == claims)
+    let key = Key { kind: 2, curve: 1, uses: 3, note: "n" }
+    expect(try Json.encode(key) == "{\"1\":2,\"-1\":1,\"1000\":3,\"note\":\"n\"}")
+    expect(try Json.decode(Key.self, from: Json.encode(key)) == key)
+    expect(try Toml.decode(Key.self, from: Toml.encode(key)) == key)
+}
+
+@test
+fn theTextOfItsDigitsIsAnotherKey() throws {
+    // {"1": "foo"}
+    let error = expectThrows(SerializeError.self) { _ = try Cbor.decode(Claims.self, from: Hex.decode("a1613163666f6f")) }
+    expect(error == .MissingField(path: "$.1"))
+    let same = expectThrows(SerializeError.self) { _ = try MessagePack.decode(Claims.self, from: Hex.decode("81a131a3666f6f")) }
+    expect(same == .MissingField(path: "$.1"))
+    // {1: 5}
+    let wrong = expectThrows(SerializeError.self) { _ = try Cbor.decode(Claims.self, from: Hex.decode("a10105")) }
+    expect(wrong == .TypeMismatch(path: "$.1", expected: "a string", found: "an integer"))
+}
+
+@test
+fn theLastOfAKeyTwiceCounts() throws {
+    expect(try Cbor.decode(Claims.self, from: Hex.decode("a2016161" + "18016162")).issuer == "b")
+    expect(try MessagePack.decode(Claims.self, from: Hex.decode("8201a161" + "d001a162")).issuer == "b")
+}
+
+@test
+fn aFlattenedMapHasTheOtherKeys() throws {
+    let extended = Extended { expires: 9, rest: [1: 2] }
+    // {4: 9, 1: 2}
+    expect(try Cbor.decode(Extended.self, from: Hex.decode("a204090102")) == extended)
+    expect(try MessagePack.decode(Extended.self, from: Hex.decode("8204090102")) == extended)
+    let twice = expectThrows(SerializeError.self) { _ = try Cbor.encode(Extended { expires: 9, rest: [4: 2] }) }
+    expect(twice == .InvalidValue(path: "$", reason: "the key '4' was written twice"))
+}
+
+@test
+fn theEncodersAndDecodersTakeAFieldKey() throws {
+    let encoder = CborEncoder()
+    try encoder.beginStruct("Claims", count: 2)
+    try encoder.encodeField(FieldKey(-1))
+    try encoder.encodeInt(3)
+    try encoder.encodeField(FieldKey("a"))
+    expect(encoder.path == "$.a")
+    try encoder.encodeInt(4)
+    try encoder.endStruct()
+    let written = try encoder.bytes()
+    expect(Hex.encode(written) == "a22003616104")
+    let root = try CborDecoder.parse(written)
+    expect(root.hasField(FieldKey(-1)) && !root.hasField(FieldKey(0)) && !root.hasField("-1") && root.hasField(FieldKey("a")))
+    expect(try root.field(FieldKey(-1)).decodeInt() == 3)
+    expect(root.element(0).field(FieldKey(1)).isMissing && !root.field("a").hasField(FieldKey(1)))
+}

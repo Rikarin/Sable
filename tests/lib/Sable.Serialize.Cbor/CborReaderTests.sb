@@ -1,0 +1,204 @@
+module CborReaderTests
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+// CborReader's items: decoded, passed over and taken as their bytes.
+
+@derive(Serializable, Equatable, Debug)
+struct Entry {
+    var id: Int
+    var text: String
+}
+
+fn hex(_ text: String) -> U8[] {
+    return try! Hex.decode(text)
+}
+
+@test
+fn aSequenceOfStructsIsALoop() throws {
+    let entries = [Entry { id: 1, text: "a" }, Entry { id: 300, text: "bb" }, Entry { id: -1, text: "" }]
+    var bytes: U8[] = []
+    for entry in entries {
+        bytes.append(contentsOf: try Cbor.encode(entry))
+    }
+
+    var reader = CborReader(bytes)
+    var read: Entry[] = []
+    while let entry = try reader.decode(Entry.self) {
+        read.append(entry)
+    }
+
+    expect(read == entries)
+    expect(reader.position == bytes.count)
+    expect(try reader.next() == none)
+}
+
+@test
+fn aMapInAnArrayIsPassedOver() throws {
+    // [{"a": [1, 2]}, 5], 6
+    var reader = CborReader(hex("82a161618201020506"))
+    expect(try reader.next() == .BeginArray(count: 2))
+    expect(try reader.skip())
+    expect(reader.depth == 1)
+    expect(try reader.next() == .Unsigned(value: 5))
+    expect(try !reader.skip())
+    expect(try reader.next() == .End)
+    expect(try reader.skip())
+    expect(try !reader.skip())
+}
+
+// Definite and indefinite arrays, maps and strings, tags of tags, and empty ones.
+@test(arguments: ["00", "80", "a0", "9fff", "bfff", "c1c200", "c180", "c19fff", "5f4101ff", "7f6161ff", "9f8201c49f01ffa10203ff", "bf61619f01bf0203ffffff", "fb3ff8000000000000", "f6"])
+fn whatIsPassedOverIsOneItem(text: String) throws {
+    let item = hex(text)
+    for around in ["82XX05", "9fXX05ff", "a1XX05", "c1XX", "XX"] {
+        let parts = around.split("XX")
+        let before = hex(parts[0])
+        let bytes = hex(parts[0] + text + parts[1])
+        var reader = CborReader(bytes)
+        if !before.isEmpty {
+            _ = try reader.next()
+        }
+
+        var other = reader
+        expect(try reader.skip())
+        expect(reader.position == before.count + item.count)
+        expect(try other.encodedItem() == item)
+        expect(other.position == reader.position)
+        if !parts[1].isEmpty {
+            expect(try reader.next() == .Unsigned(value: 5))
+            expect(try reader.next() == .End)
+        }
+
+        expect(try reader.next() == none)
+    }
+}
+
+@test
+fn aNestedItemsBytesAreTheDocuments() throws {
+    let encoder = CborEncoder()
+    try encoder.beginMap(count: none)
+    try encoder.encodeKey("payload")
+    try encoder.encodeTag(24)
+    try encoder.beginMap(count: none)
+    try encoder.encodeKey("b")
+    try encoder.encodeFloat(1.5)
+    try encoder.endMap()
+    try encoder.endMap()
+    var reader = CborReader(try encoder.bytes())
+    _ = try reader.next()
+    expect(try reader.decode(String.self) == "payload")
+    let item = try reader.encodedItem()!
+    expect(Hex.encode(item) == "d818bf6162f93e00ff")
+
+    // And they go into another document as they are.
+    let around = CborEncoder()
+    try around.beginSequence(count: 2)
+    try around.encodeEncoded(item)
+    try around.encodeInt(1)
+    try around.endSequence()
+    expect(Hex.encode(try around.bytes()) == "82" + "d818bf6162f93e00ff" + "01")
+}
+
+@test
+fn passingOverMakesNoStrings() throws {
+    let encoder = CborEncoder()
+    try encoder.beginSequence(count: 1000)
+    for _ in 0..<1000 {
+        try encoder.encodeString("a string that is longer than any that is kept in place")
+    }
+
+    try encoder.endSequence()
+    let bytes = try encoder.bytes()
+    let made = allocations(during: {
+        var reader = CborReader(bytes)
+        try! reader.skip()
+    })
+
+    expect(made < 10)
+}
+
+@test
+fn whatIsWrongInAnItemPassedOverIsAnError() throws {
+    for text in ["82", "8201", "61ff", "bf01ff", "9f", "1c", "ff", "a101", "5f6161ff"] {
+        var reader = CborReader(hex(text))
+        expectThrows(SerializeError.self) { try reader.skip() }
+        var other = CborReader(hex(text))
+        expectThrows(SerializeError.self) { _ = try other.decode(CborValue.self) }
+        expect(other.position == 0)
+    }
+
+    var deep = CborReader(hex("81818101"), maximumDepth: 2)
+    let error = expectThrows(SerializeError.self) { try deep.skip() }
+    var inner = CborReader(hex("81818101"), maximumDepth: 2)
+    _ = try inner.next()
+    expect(expectThrows(SerializeError.self) { _ = try inner.decode(CborValue.self) } == error)
+    expect(error == .Syntax(reason: "not CBOR: nested more than 2 deep at byte 2"))
+}
+
+@test
+fn anItemOfAnotherTypeIsReadPast() throws {
+    var reader = CborReader(hex("616107"))
+    expectThrows(SerializeError.self) { _ = try reader.decode(Int.self) }
+    expect(try reader.decode(Int.self) == 7)
+    var tagged = CborReader(hex("82c10203"))
+    _ = try tagged.next()
+    expect(try tagged.next() == .Tag(number: 1))
+    expect(try tagged.decode(Int.self) == 2)
+    expect(try tagged.decode(Int.self) == 3)
+    expect(try tagged.decode(Int.self) == none)
+}
+
+@test
+fn aReaderRefusesWhatItsConformanceDoes() throws {
+    // {1: 1, 1: 2}, and [1] of an indefinite length.
+    var strict = CborReader(hex("05a201010102"), conformance: .Strict)
+    expect(try strict.next() == .Unsigned(value: 5))
+    expect(expectThrows(SerializeError.self) { _ = try strict.next() } == .Syntax(reason: "not CBOR: a map has a key twice at byte 4"))
+    expectThrows(SerializeError.self) { try strict.skip() }
+    expectThrows(SerializeError.self) { _ = try strict.decode(CborValue.self) }
+
+    var deterministic = CborReader(hex("81059f01ff"), conformance: .Deterministic)
+    expect(try deterministic.next() == .BeginArray(count: 1))
+    expect(try deterministic.decode(Int.self) == 5)
+    expect(try deterministic.next() == .End)
+    expectThrows(SerializeError.self) { _ = try deterministic.next() }
+    var lax = CborReader(hex("9f01ff"))
+    expect(try lax.skip())
+}
+
+@test
+fn anEncodedItemIsCheckedToBeOne() throws {
+    for text in ["", "82", "0101", "ff"] {
+        expectThrows(SerializeError.self) { try CborEncoder().encodeEncoded(hex(text)) }
+    }
+
+    expectThrows(SerializeError.self) { try CborEncoder(conformance: .Deterministic).encodeEncoded(hex("9f01ff")) }
+
+    // A bignum of 64 bits is an integer by the deterministic encoding.
+    let encoder = CborEncoder(conformance: .Deterministic)
+    try encoder.encodeTag(2)
+    try encoder.encodeEncoded(hex("4105"))
+    expect(Hex.encode(try encoder.bytes()) == "05")
+}
+
+@test
+fn aMomentIsItsSecondsTagged() throws {
+    let whole = CborEncoder()
+    try whole.encodeTimestamp(.fromUnix(1363896240))
+    expect(Hex.encode(try whole.bytes()) == "c11a514b67b0")
+    // RFC 8949, appendix A: 1(1363896240.5).
+    let half = UtcDateTime { secondsSinceEpoch: 1363896240, nanosecond: 500000000 }
+    let part = CborEncoder()
+    try part.encodeTimestamp(half)
+    expect(Hex.encode(try part.bytes()) == "c1fb41d452d9ec200000")
+    expect(try CborDecoder.parse(part.bytes()).decodeTimestamp() == half)
+    let before = CborEncoder()
+    try before.encodeTimestamp(.fromUnix(-1))
+    expect(Hex.encode(try before.bytes()) == "c120")
+}

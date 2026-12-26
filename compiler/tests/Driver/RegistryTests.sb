@@ -458,3 +458,70 @@ fn anOwnerIsFollowedFromTheOnesKnown() throws {
         expect(!refused(keys[0]).isEmpty)
     })
 }
+
+/// Versions published at once are all there: each publish reads the index,
+/// adds to it and writes it alone (#3093). A registry of its own for each, as
+/// each process has.
+@test
+fn versionsPublishedAtOnceAreAllKept() throws {
+    try withPublishedRegistry({ registry, key, _ in
+        var threads: JoinHandle<String, Never>[] = []
+        for minor in 1...12 {
+            let (unsigned, archive) = try unsignedEntry("numbers", "1.\(minor).0")
+            let signed = Registry.sign(unsigned, key)
+            let directory = registry.directory
+            threads.append(Thread.spawn {
+                registryErrorOf({ () throws(PackageError) in
+                    _ = try Registry(directory).publishSigned(signed, archive)
+                })
+            })
+        }
+
+        for thread in threads {
+            expect(thread.join() == "")
+        }
+
+        let minors = try registry.entries("numbers").map { $0.version.minor }
+        expect(minors.sorted() == (0...12).toArray(), "\(minors)")
+    })
+}
+
+/// A file of tokens that is damaged is no file without any (#3094): it is
+/// an error, and is left as it is.
+@test(arguments: ["{\n  \"tokens\": [\n    {\n      \"sha256\": \"00", "", "{}", "{\"tokens\": 1}"])
+fn aDamagedFileOfTokensIsNotWrittenOver(_ text: String) throws {
+    try withTemporaryDirectory({ root in
+        let user = RegistryUser(name: "alice", organizations: [], reserved: false)
+        let path = RegistryTokens.pathIn(root)
+        try File.write(path, text)
+        for refused in [
+            registryErrorOf({ () throws(PackageError) in _ = try RegistryTokens.issue(root, user) }),
+            registryErrorOf({ () throws(PackageError) in _ = try RegistryTokens.find(root, "sbl_x") }),
+        ] {
+            expect(refused.contains("\(path) is damaged"), refused)
+        }
+
+        expect(try File.read(path) == text)
+        try File.remove(path)
+        let token = try RegistryTokens.issue(root, user)
+        _ = try RegistryTokens.issue(root, RegistryUser(name: "bob", organizations: [], reserved: false))
+        expect(require(try RegistryTokens.find(root, token)).name == "alice")
+        expect(try RegistryTokens.find(root, "sbl_x") == none)
+    })
+}
+
+/// What is at an archive's place and is not the archive (a write that was
+/// cut short) is replaced by a publish of it (#3092).
+@test
+fn anArchiveCutShortIsWrittenAgain() throws {
+    try withTemporaryDirectory({ root in
+        let registry = Registry(Path.join(root, "registry"))
+        let (unsigned, archive) = try unsignedEntry("numbers", "1.0.0")
+        let blob = registry.blobPath(unsigned.checksum)
+        try Directory.create(Path.directory(blob), recursive: true)
+        try File.writeBytes(blob, archive.prefix(100).toArray())
+        let published = try registry.publish(unsigned, archive, .generate())
+        expect(try registry.download(published) == archive)
+        expect(try Directory.list(Path.directory(blob)) == [require(FilePath(blob).fileName)])
+    })
+}

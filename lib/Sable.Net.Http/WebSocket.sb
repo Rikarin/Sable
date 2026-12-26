@@ -205,6 +205,11 @@ public final class WebSocket {
     let ending: @Sendable () -> ()
     let writeLock: AsyncMutex = AsyncMutex()
 
+    /// Held while `send(from:)` sends a message, and taken before
+    /// 'writeLock': a ping, a pong or a close may go between its parts, and
+    /// any other message waits for this.
+    let messageLock: AsyncMutex = AsyncMutex()
+
     /// Held while a message is read: by `receive`, or by a `close` that
     /// waits for the other end's.
     let readLock: AsyncMutex = AsyncMutex()
@@ -217,6 +222,18 @@ public final class WebSocket {
 
     /// Whether messages are compressed, permessage-deflate agreed.
     public let isCompressed: Bool
+
+    /// The fields of the server's answer to the handshake, cookies and all;
+    /// empty for a server's end. Those of a handshake it refused are in the
+    /// `HttpError.Status` that `connect` throws.
+    ///
+    /// ```sable
+    /// fn session(_ url: String) async throws(HttpError) -> String? {
+    ///     let socket = try await WebSocket.connect(url)
+    ///     return socket.responseHeaders["X-Session"]
+    /// }
+    /// ```
+    public let responseHeaders: HttpHeaders
 
     /// Whether the decompressor starts afresh with each message: the other
     /// end's no_context_takeover.
@@ -376,10 +393,19 @@ public final class WebSocket {
             return .Canceled
         }
 
-        state.withLock { $0.failure = .of(error) }
+        // Once the connection has been let go of, what fails does so of that.
+        let known = state.withLock { all -> HttpError? in
+            if all.ended, let failure = all.failure, case .WebSocket(_, _) = failure {
+                return failure
+            }
+
+            all.failure = .of(error)
+            return none
+        }
+
         closed(.abnormalClosure)
         end()
-        return .of(error)
+        return known ?? .of(error)
     }
 
     /// What a write that failed throws. Where its task was canceled, a part
@@ -408,7 +434,7 @@ public final class WebSocket {
         return .WebSocket(.normalClosure, "the WebSocket is closed")
     }
 
-    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping @Sendable () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int) {
+    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping @Sendable () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int, responseHeaders: HttpHeaders = HttpHeaders()) {
         // The connection upgraded gives both up to the WebSocket, which has
         // one reader and one writer at a time.
         ends = Mutex(unsafe { WebSocketEnds { reader: reader, writer: writer } })
@@ -419,6 +445,7 @@ public final class WebSocket {
         self.resetInflater = resetInflater
         self.deflateWindow = deflateWindow
         self.maxMessageSize = maxMessageSize
+        self.responseHeaders = responseHeaders
     }
 
     /// The GUID every handshake's accept key is made with.
@@ -435,8 +462,21 @@ public final class WebSocket {
     }
 
     /// A WebSocket to the ws or wss URL, its handshake done: `Status` if the
-    /// server answered with anything but 101, `WebSocket` if its answer was
-    /// not a WebSocket's.
+    /// server answered with anything but 101, with the fields of its answer
+    /// (`WWW-Authenticate`, `Retry-After`, `Location`), `WebSocket` if its
+    /// answer was not a WebSocket's.
+    ///
+    /// ```sable
+    /// /// Where the server sends the client instead, if it does.
+    /// fn elsewhere(_ url: String) async throws(HttpError) -> String? {
+    ///     do {
+    ///         try await WebSocket.connect(url).close()
+    ///         return none
+    ///     } catch HttpError.Status(let status, let headers) where status.code == 307 {
+    ///         return headers["Location"]
+    ///     }
+    /// }
+    /// ```
     public static fn connect(_ url: String, options: WebSocketOptions = WebSocketOptions()) async throws(HttpError) -> WebSocket {
         var target: Url? = none
         do {
@@ -528,7 +568,7 @@ public final class WebSocket {
 
         let head = try await reader.readResponseHead()
         if head.status != .switchingProtocols {
-            throw .Status(head.status)
+            throw .Status(head.status, headers: head.headers)
         }
 
         if !head.headers.hasToken("websocket", in: "Upgrade") || !head.headers.hasToken("upgrade", in: "Connection") {
@@ -540,7 +580,7 @@ public final class WebSocket {
         }
 
         let (chosen, deflate, serverReset) = try WebSocket.agreed(head.headers, options)
-        let socket = WebSocket(reader, writer, ending, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
+        let socket = WebSocket(reader, writer, ending, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize, responseHeaders: head.headers)
         socket.begin(options, clock)
         return socket
     }
@@ -662,7 +702,7 @@ public final class WebSocket {
             throw .VersionUnavailable(.Http2)
         }
 
-        let connection = try await Http2ClientConnection.start(transport, maxHeaderSize: options.connection.maxResponseHeadersLength, now: connections.pool.now)
+        let connection = try await Http2ClientConnection.start(transport, options.connection, connections.pool)
         var headers = HttpHeaders()
         headers.add("Sec-WebSocket-Version", "13")
         if !options.subprotocols.isEmpty {
@@ -685,7 +725,7 @@ public final class WebSocket {
         let (status, answer, opened) = answered!
         guard let tunnel = opened else {
             connection.close()
-            throw .Status(status)
+            throw .Status(status, headers: answer)
         }
 
         do {
@@ -696,7 +736,7 @@ public final class WebSocket {
                     tunnel.close()
                     connection.close()
                 }
-            }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
+            }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize, responseHeaders: answer)
 
             socket.begin(options, clock)
             return socket
@@ -740,7 +780,7 @@ public final class WebSocket {
         let (status, answer, opened) = try await connection.connectTunnel(https, protocol: "websocket", headers: headers)
         guard let tunnel = opened else {
             connections.closeConnections()
-            throw .Status(status)
+            throw .Status(status, headers: answer)
         }
 
         do {
@@ -751,7 +791,7 @@ public final class WebSocket {
                     tunnel.close()
                     connections.closeConnections()
                 }
-            }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
+            }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize, responseHeaders: answer)
 
             socket.begin(options, clock)
             return socket
@@ -877,6 +917,102 @@ public final class WebSocket {
         }
     }
 
+    /// The lock of the messages sent in parts taken, once none is being
+    /// sent.
+    fn lockMessages() async throws(HttpError) {
+        do {
+            try await messageLock.lock()
+        } catch {
+            throw .Canceled
+        }
+    }
+
+    /// A message sent in fragments, as the reader gives its bytes, until it
+    /// ends: for one too long to hold, or whose end is not known yet. Each
+    /// has `fragmentSize` bytes at most, 16 KiB if that is none, and goes at
+    /// once. Text must be UTF-8. Pings, pongs and a close may go between
+    /// them; another message waits for its end.
+    ///
+    /// The message cannot be taken back: where the reader fails, or the task
+    /// is canceled, once a part of it has been sent, the WebSocket is broken,
+    /// as by any send that is canceled half way. Before that, it goes on.
+    ///
+    /// ```sable
+    /// fn upload(_ file: AsyncFileHandle, to socket: WebSocket) async throws(HttpError) {
+    ///     try await socket.send(from: file, type: .binary)
+    /// }
+    /// ```
+    public fn send(from source: any AsyncReader, type: WebSocketMessageType) async throws(HttpError) {
+        if closeSent || isEnded {
+            throw over()
+        }
+
+        let given = fragmentSize ?? 0
+        let size = given > 0 ? given : 16384
+        var bytes: U8[] = []
+        do {
+            bytes = try await source.read(upTo: size)
+        } catch {
+            throw .of(error)
+        }
+
+        try await lockMessages()
+        defer {
+            messageLock.unlock()
+        }
+
+        // The other end's window must hold any distance, which is known to
+        // be so only of a whole one.
+        let compresses = isCompressed && deflateWindow == .max && !bytes.isEmpty
+        let encoder = compresses ? DeflateEncoder() : none
+        var opcode = type == .text ? 1 : 2
+        var held: U8[] = []
+        while !bytes.isEmpty {
+            if let deflate = encoder {
+                // Each part flushed, for the other end to have it whole. The
+                // last flush's 00 00 FF FF is not sent (RFC 7692 §7.2.1), and
+                // which that is is known once there is another.
+                var packed = ByteBuffer()
+                packed.write(bytes: held)
+                deflate.compress(bytes, into: &packed)
+                deflate.flush(into: &packed)
+                bytes = packed.takeBytes()
+                held = [0, 0, 0xFF, 0xFF]
+                bytes.removeLast(4)
+            }
+
+            var at = 0
+            while at < bytes.count {
+                let end = bytes.count - at > size ? at + size : bytes.count
+                try await writePart(opcode, bytes[at..<end], compressed: compresses, fin: false)
+                opcode = 0
+                at = end
+            }
+
+            do {
+                bytes = try await source.read(upTo: size)
+            } catch {
+                throw broken(error)
+            }
+        }
+
+        try await writePart(opcode, [], compressed: false, fin: true)
+    }
+
+    /// A frame of a message sent in parts: where it cannot be written once
+    /// others were, nothing else can follow them.
+    fn writePart(_ opcode: Int, _ payload: U8[:], compressed: Bool, fin: Bool) async throws(HttpError) {
+        do {
+            try await writeFrame(opcode, payload, compressed: compressed && opcode != 0, fin: fin, isPart: true)
+        } catch {
+            if opcode == 0, case .Canceled = error {
+                throw broken(.Canceled)
+            }
+
+            throw error
+        }
+    }
+
     /// The payload written as one frame, or as fragments of 'fragmentSize'.
     fn sendFrames(_ opcode: Int, _ payload: U8[:], compressed: Bool) async throws(HttpError) {
         let size = fragmentSize ?? 0
@@ -907,7 +1043,8 @@ public final class WebSocket {
     }
 
     /// The bytes compressed as one message: a raw deflate stream flushed,
-    /// without the flush's 00 00 FF FF (RFC 7692 §7.2.1).
+    /// without the flush's 00 00 FF FF (RFC 7692 §7.2.1). The encoder's
+    /// memory is the thread's, not made for each message.
     static fn deflated(_ bytes: U8[:]) -> U8[] {
         var encoder = DeflateEncoder()
         var packed = ByteBuffer()
@@ -935,6 +1072,97 @@ public final class WebSocket {
         }
 
         try await writeFrame(9, payload.toArray(), compressed: false)
+    }
+
+    /// The connection ended now, with no close sent and none waited for:
+    /// for a peer that is gone, or a program that has no more time for it.
+    /// What waits throws, a send as one after it does; what comes after is
+    /// not read, and `closeStatus` is abnormalClosure, if the other end had
+    /// not closed. Does nothing to one that is over.
+    ///
+    /// ```sable
+    /// /// The next message, if it comes in time.
+    /// fn next(_ socket: WebSocket, within limit: Duration) async throws(HttpError) -> WebSocketMessage? {
+    ///     let watch = Task.spawn {
+    ///         if (try? await Task.sleep(for: limit)) != none {
+    ///             socket.abort()
+    ///         }
+    ///     }
+    ///     defer {
+    ///         watch.cancel()
+    ///     }
+    ///
+    ///     return try await socket.receive()
+    /// }
+    /// ```
+    public fn abort() {
+        let isOver = state.withLock { all in
+            if !all.ended {
+                all.failure = all.failure ?? .WebSocket(.abnormalClosure, "the WebSocket was aborted")
+            }
+
+            return all.ended
+        }
+
+        if !isOver {
+            closed(.abnormalClosure)
+            end()
+        }
+    }
+
+    /// The close sent, with the status and reason, and nothing after it: the
+    /// other end's is left to whoever reads the messages, who gets those
+    /// that come before it, and with it their end, which ends the connection
+    /// too. `close` does the same and waits for the other end's itself, and
+    /// may be called after this, where nobody reads or no longer than so.
+    /// It waits for a message being sent, and for the other end to take it,
+    /// as a send does; canceled then, the WebSocket is broken. A second call,
+    /// or one once the other end has closed, sends nothing.
+    ///
+    /// ```sable
+    /// /// Asks everything, and then reads the answers.
+    /// fn ask(_ socket: WebSocket, _ questions: String[]) async throws -> Int {
+    ///     for each in questions {
+    ///         try await socket.send(text: each)
+    ///     }
+    ///
+    ///     try await socket.finishSending()
+    ///     var answers = 0
+    ///     for try await _ in socket.messages {
+    ///         answers += 1
+    ///     }
+    ///
+    ///     return answers
+    /// }
+    /// ```
+    public fn finishSending(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "") async throws(HttpError) {
+        if isEnded && !closeSent {
+            throw over()
+        }
+
+        // Told first: the one who reads may have the other end's at once.
+        state.withLock { all in
+            if !all.closeSent {
+                all.isHalfClosed = true
+            }
+        }
+
+        if !beginClose() {
+            return
+        }
+
+        do {
+            try await sendClose(status, reason)
+        } catch {
+            closed(.abnormalClosure)
+            end()
+            throw error
+        }
+
+        // The one who read the other end's had this one's to wait for.
+        if closeReceived {
+            end()
+        }
     }
 
     /// The WebSocket closed: the close sent with the status and reason, the
@@ -1011,6 +1239,12 @@ public final class WebSocket {
         var bytes: U8[] = []
         var head = U8[](repeating: 0, count: 14)
         do {
+            // Of a message that is read as it comes, a part, for its reader.
+            if state.withLock({ $0.arriving != none }) {
+                try await fillArriving(most: maxMessageSize)
+                return
+            }
+
             guard let type = try await receiveMessage(into: &bytes, &head) else {
                 return
             }
@@ -1076,11 +1310,25 @@ public final class WebSocket {
     /// where the task is canceled by then, and the WebSocket goes on, nor
     /// where the write waited for broke the connection, or was the close,
     /// which no frame follows (RFC 6455 §5.5.1).
-    fn lockWrites(_ opcode: Int) async throws(HttpError) {
+    ///
+    /// A message waits for the end of one that is sent in parts, whose own
+    /// frames say that they are its, and which is the last.
+    fn lockWrites(_ opcode: Int, isPart: Bool = false, fin: Bool = true) async throws(HttpError) {
         do {
             try await writeLock.lock()
         } catch {
             throw .Canceled
+        }
+
+        while !isPart && opcode < 8 && state.withLock({ $0.isInParts && !$0.ended && !$0.closeWritten }) {
+            writeLock.unlock()
+            try await lockMessages()
+            messageLock.unlock()
+            do {
+                try await writeLock.lock()
+            } catch {
+                throw .Canceled
+            }
         }
 
         let isCanceled = Task.isCanceled
@@ -1090,6 +1338,10 @@ public final class WebSocket {
             }
 
             all.closeWritten = opcode == 8 && !isCanceled
+            if isPart && !isCanceled {
+                all.isInParts = !fin
+            }
+
             return false
         }
 
@@ -1102,10 +1354,10 @@ public final class WebSocket {
 
     /// A frame written: its head, masked by a key of its own if this end
     /// masks, and its payload.
-    fn writeFrame(_ opcode: Int, _ payload: U8[:], compressed: Bool) async throws(HttpError) {
-        try await lockWrites(opcode)
+    fn writeFrame(_ opcode: Int, _ payload: U8[:], compressed: Bool, fin: Bool = true, isPart: Bool = false) async throws(HttpError) {
+        try await lockWrites(opcode, isPart: isPart, fin: fin)
         do {
-            try await writeHeld(opcode, payload, compressed: compressed, fin: true)
+            try await writeHeld(opcode, payload, compressed: compressed, fin: fin)
         } catch {
             // A close canceled is at its timeout, and ends the connection
             // itself.
@@ -1176,21 +1428,27 @@ public final class WebSocket {
     /// as they come.
     fn readExactly(into bytes: inout U8[:], from at: inout Int) async throws(HttpError) {
         while at < bytes.count {
-            var got = 0
-            do {
-                got = try await reader.read(into: &bytes[at..<bytes.count])
-            } catch {
-                throw lost(error)
-            }
-
-            if got == 0 {
-                closed(.abnormalClosure)
-                end()
-                throw .WebSocket(.abnormalClosure, "the connection ended without a close")
-            }
-
-            at += got
+            at += try await readSome(into: &bytes[at..<bytes.count])
         }
+    }
+
+    /// Some bytes read into the slice, one at least: how many.
+    fn readSome(into bytes: inout U8[:]) async throws(HttpError) -> Int {
+        var got = 0
+        do {
+            got = try await reader.read(into: &bytes)
+        } catch {
+            throw lost(error)
+        }
+
+        if got == 0 {
+            let known = state.withLock { $0.ended ? $0.failure : none }
+            closed(.abnormalClosure)
+            end()
+            throw known ?? .WebSocket(.abnormalClosure, "the connection ended without a close")
+        }
+
+        return got
     }
 
     /// Some of the bytes of a frame's head read, but for those a read that
@@ -1281,7 +1539,7 @@ public final class WebSocket {
         // and four of its mask's key, in the bytes kept for it: none of them
         // where a close has read messages, or a part of one is kept.
         var head: U8[] = state.withLock { all in
-            if !all.kept.isEmpty {
+            if !all.kept.isEmpty || all.arrival != none || all.arriving != none {
                 return []
             }
 
@@ -1295,6 +1553,7 @@ public final class WebSocket {
                 return type
             }
 
+            try await passOver()
             head = U8[](repeating: 0, count: 14)
         }
 
@@ -1303,10 +1562,269 @@ public final class WebSocket {
         return type
     }
 
+    /// The next message, as it comes: whether it is text or binary, and a
+    /// reader of its bytes, decompressed, which ends where it does; none once
+    /// the other end has closed. For a message too long to hold, or whose
+    /// first part is of use before its last has come: `maxMessageSize` does
+    /// not limit it, as no more of it is kept than was read off the
+    /// connection at once.
+    ///
+    /// The message is to be read before the next: `receive` and this pass
+    /// over what is left of it, and its reader throws from then on. The
+    /// reader throws too where the connection ends, or the other end closes,
+    /// within the message, and where text turns out not to be UTF-8, which
+    /// closes the WebSocket with 1007. While `close` waits for the other
+    /// end's close, what comes of the message is kept for the reader, up to
+    /// `maxMessageSize` bytes.
+    ///
+    /// ```sable
+    /// fn save(_ socket: WebSocket, to file: AsyncFileHandle) async throws {
+    ///     guard let (_, reader) = try await socket.receiveStream() else {
+    ///         return
+    ///     }
+    ///
+    ///     while true {
+    ///         let bytes = try await reader.read(upTo: 65536)
+    ///         if bytes.isEmpty {
+    ///             break
+    ///         }
+    ///
+    ///         try await file.write(bytes)
+    ///     }
+    /// }
+    /// ```
+    public fn receiveStream() async throws(HttpError) -> (WebSocketMessageType, any AsyncReader)? {
+        do {
+            try await readLock.lock()
+        } catch {
+            throw .Canceled
+        }
+
+        defer {
+            readLock.unlock()
+        }
+
+        var message: U8[] = []
+        if let type = try takeKept(into: &message) {
+            return (type, stream(message, none))
+        }
+
+        try await passOver()
+        var head = U8[](repeating: 0, count: 14)
+        guard let (type, part) = try await beginMessage(into: &message, &head) else {
+            return none
+        }
+
+        // What a `receive` that was canceled had of it is in 'message'.
+        var arriving = ArrivingMessage(part: part, head: head)
+        if part.compressed {
+            arriving.packed = message
+            message = []
+        } else {
+            try await checkText(message, &arriving)
+        }
+
+        return (type, stream(message, arriving))
+    }
+
+    /// The reader of a message whose bytes so far are given, and what is
+    /// known of the rest; none where that is all of it.
+    fn stream(_ bytes: U8[], _ arriving: ArrivingMessage?) -> WebSocketMessageReader {
+        let number = state.withLock { all in
+            all.arrivals += 1
+            all.arrival = MessageArrival { number: all.arrivals, bytes: bytes, isOver: arriving == none }
+            all.arriving = arriving
+            return all.arrivals
+        }
+
+        return WebSocketMessageReader(self, number)
+    }
+
+    /// What is left of a message read as it comes passed over, by the task
+    /// that holds 'readLock', and its reader told so.
+    fn passOver() async throws(HttpError) {
+        state.withLock { $0.arrival = none }
+        while !closeReceived && state.withLock({ $0.arriving != none }) {
+            try await fillArriving(most: 0)
+        }
+    }
+
+    /// More of the message that is read as it comes read, by the task that
+    /// holds 'readLock', and kept for its reader, if it has one still, up to
+    /// so many bytes that it did not take.
+    fn fillArriving(most: Int) async throws(HttpError) {
+        let taken = state.withLock { all in
+            let taken = all.arriving
+            all.arriving = none
+            return taken
+        }
+
+        guard var arriving = taken else {
+            return
+        }
+
+        do {
+            let bytes = try await nextPart(&arriving)
+            state.withLock { all in
+                all.arriving = arriving.isOver ? none : arriving
+                all.arrival?.append(bytes, most: most, isOver: arriving.isOver)
+            }
+        } catch {
+            state.withLock { all in
+                if case .Canceled = error {
+                    all.arriving = arriving
+                } else {
+                    all.arrival?.end(error)
+                }
+            }
+
+            throw error
+        }
+    }
+
+    /// The next bytes of the message, decompressed and, of text, seen to be
+    /// UTF-8: none where it is over.
+    fn nextPart(_ arriving: inout ArrivingMessage) async throws(HttpError) -> U8[] {
+        while true {
+            var bytes: U8[] = []
+            if arriving.part.compressed && arriving.hasPacked {
+                bytes = try await inflatePart(&arriving)
+            } else if arriving.part.isLast {
+                if arriving.part.compressed && !arriving.isFlushed {
+                    // The flush's end, but for a stream that ended just there.
+                    arriving.isFlushed = true
+                    arriving.packed = arriving.isAtEnd ? [] : [0, 0, 0xFF, 0xFF]
+                    continue
+                }
+
+                if !arriving.tail.isEmpty {
+                    throw await failing(.invalidPayload, "a text message is not UTF-8")
+                }
+
+                endInflating()
+                arriving.isOver = true
+                return []
+            } else {
+                if try await receiveFrames(into: &bytes, &arriving.head, &arriving.part) == none {
+                    let status = closeStatus ?? .abnormalClosure
+                    throw .WebSocket(status, "the other end closed within a message")
+                }
+
+                if arriving.part.compressed {
+                    arriving.packed = bytes
+                    continue
+                }
+            }
+
+            if !bytes.isEmpty {
+                try await checkText(bytes, &arriving)
+                return bytes
+            }
+        }
+    }
+
+    /// Some of the message's bytes that have come decompressed, 64 KiB at
+    /// most.
+    fn inflatePart(_ arriving: inout ArrivingMessage) async throws(HttpError) -> U8[] {
+        let inflater = messageInflater()
+        var output = ByteBuffer()
+        var step: CompressionProgress? = none
+        do {
+            step = try inflater.decompress(arriving.packed[arriving.unpacked...], into: &output, limit: 65536)
+        } catch {
+            throw await failing(.invalidPayload, "a compressed message does not decompress: \(error.description())")
+        }
+
+        arriving.unpacked += step!.consumed
+        arriving.isHeld = step!.status == .NeedsOutput
+        if step!.consumed > 0 {
+            arriving.isAtEnd = false
+        }
+
+        if inflater.isFinished {
+            // As `inflated` has it.
+            inflater.goOn()
+            arriving.isAtEnd = true
+        } else if step!.consumed == 0 && step!.produced == 0 {
+            throw await failing(.invalidPayload, "a compressed message has \(arriving.packed.count - arriving.unpacked) bytes past its end")
+        }
+
+        if arriving.unpacked == arriving.packed.count {
+            arriving.packed = []
+            arriving.unpacked = 0
+        }
+
+        return output.takeBytes()
+    }
+
+    /// The next bytes of a text message seen to be UTF-8, but for a
+    /// character that goes on in those after them.
+    fn checkText(_ bytes: U8[], _ arriving: inout ArrivingMessage) async throws(HttpError) {
+        if arriving.part.opcode != 1 {
+            return
+        }
+
+        var text = bytes
+        if !arriving.tail.isEmpty {
+            text = arriving.tail
+            text.append(contentsOf: bytes)
+        }
+
+        guard let error = Utf8.error(in: text) else {
+            arriving.tail = []
+            return
+        }
+
+        if error.errorLength != none {
+            throw await failing(.invalidPayload, "a text message is not UTF-8")
+        }
+
+        arriving.tail = text[error.validUpTo...].toArray()
+    }
+
+    /// More of the numbered message read for its reader, if none came while
+    /// it waited for another that reads.
+    fn readArriving(_ number: Int) async throws(HttpError) {
+        do {
+            try await readLock.lock()
+        } catch {
+            throw .Canceled
+        }
+
+        defer {
+            readLock.unlock()
+        }
+
+        if state.withLock({ $0.arrival?.number == number && $0.arrival!.needsMore }) {
+            try await fillArriving(most: .max)
+        }
+    }
+
+    /// The bytes of the numbered message that its reader has not taken put
+    /// in the slice: how many, 0 where it is over, and none where more is to
+    /// come.
+    fn takeArrived(_ number: Int, into bytes: inout U8[:]) throws(HttpError) -> Int? {
+        return try state.withLock { all throws(HttpError) in
+            if all.arrivals != number || all.arrival == none {
+                throw .InvalidRequest("the rest of the message was passed over, as another was asked for")
+            }
+
+            return try all.arrival!.take(into: &bytes)
+        }
+    }
+
     /// The next message that a close read, in place of the buffer's bytes;
     /// none if there is none. Throws, once, what ended them, if not a close.
     fn takeKept(into message: inout U8[]) throws(HttpError) -> WebSocketMessageType? {
-        guard let next = try state.withLock({ all throws(HttpError) in try all.kept.take() }) else {
+        guard let next = try state.withLock({ (all: inout WebSocketState) throws(HttpError) -> KeptMessage? in
+            guard let next = try all.kept.take() else {
+                return none
+            }
+
+            // One read as it came is before it.
+            all.arrival = none
+            return next
+        }) else {
             return none
         }
 
@@ -1317,6 +1835,13 @@ public final class WebSocket {
     /// The next message read into the buffer, from where a read that was
     /// canceled left it.
     fn receiveMessage(into message: inout U8[], _ head: inout U8[]) async throws(HttpError) -> WebSocketMessageType? {
+        return try await beginMessage(into: &message, &head, whole: true)?.0
+    }
+
+    /// The next message read into the buffer, whole, or else up to where its
+    /// first frame begins that a `receive` had not begun, with how far that
+    /// is.
+    fn beginMessage(into message: inout U8[], _ head: inout U8[], whole: Bool = false) async throws(HttpError) -> (WebSocketMessageType, MessagePart)? {
         var part = MessagePart()
         if let kept = state.withLock({ all in
             let kept = all.part
@@ -1328,8 +1853,13 @@ public final class WebSocket {
             part = kept.part
         }
 
+        part.isStream = !whole
         do {
-            return try await receiveFrames(into: &message, &head, &part)
+            guard let type = try await receiveFrames(into: &message, &head, &part) else {
+                return none
+            }
+
+            return (type, part)
         } catch {
             if case .Canceled = error, part.opcode != 0 || part.headed > 0 {
                 let left = KeptPart { message: message, head: head, part: part }
@@ -1392,7 +1922,7 @@ public final class WebSocket {
 
             // Taken from the limit, not added to what has come: the length
             // may be any to 2^63-1.
-            if !control && length > maxMessageSize - (message.count - part.come) {
+            if !control && !part.isStream && length > maxMessageSize - (message.count - part.come) {
                 throw await failing(.messageTooBig, "a message is longer than \(maxMessageSize) bytes")
             }
 
@@ -1429,6 +1959,35 @@ public final class WebSocket {
                 }
 
                 part.isBegun = true
+            }
+
+            if !control && part.isStream {
+                let type: WebSocketMessageType = part.opcode == 1 ? .text : .binary
+                if !part.isTold {
+                    part.isTold = true
+                    return type
+                }
+
+                if part.come < length {
+                    let step = length - part.come < 16384 ? length - part.come : 16384
+                    message = U8[](repeating: 0, count: step)
+                    let got = try await readSome(into: &message[0..<step])
+                    message.removeLast(step - got)
+                    if masked {
+                        for i in 0..<got {
+                            message[i] = message[i] ^ head[10 + ((part.come + i) & 3)]
+                        }
+                    }
+
+                    part.come += got
+                }
+
+                if part.come == length {
+                    part.endFrame()
+                    part.isLast = fin
+                }
+
+                return type
             }
 
             if !control {
@@ -1534,15 +2093,7 @@ public final class WebSocket {
     /// the message nor the window (RFC 7692 §7.2.3.4): what follows it goes
     /// on, in this message or the next.
     fn inflated(_ bytes: U8[:]) async throws(HttpError) -> U8[] {
-        if resetInflater {
-            state.withLock { $0.inflater = DeflateDecoder() }
-        }
-
-        // Only what reads the messages has it, one task at a time.
-        let inflater = unsafe {
-            state.withLock { $0.inflater }
-        }
-
+        let inflater = messageInflater()
         var input = bytes.toArray()
         input.append(contentsOf: [0, 0, 0xFF, 0xFF])
         var output = ByteBuffer()
@@ -1573,7 +2124,29 @@ public final class WebSocket {
             }
         }
 
+        endInflating()
         return output.takeBytes()
+    }
+
+    /// What the message being read is decompressed by: the one of those
+    /// before it, or, where each starts afresh, one of its own.
+    fn messageInflater() -> DeflateDecoder {
+        // Only what reads the messages has it, one task at a time.
+        return unsafe {
+            state.withLock { all in
+                let inflater = all.inflater ?? DeflateDecoder()
+                all.inflater = inflater
+                return inflater
+            }
+        }
+    }
+
+    /// The message is over. An idle WebSocket keeps the memory of a
+    /// decompressor only where the other end goes on with its window.
+    fn endInflating() {
+        if resetInflater {
+            state.withLock { $0.inflater = none }
+        }
     }
 
     /// Pings sent every interval, on the clock, while the WebSocket is open:
@@ -1656,7 +2229,10 @@ public final class WebSocket {
         }
 
         // Else the task that closes may be writing its close still, and ends
-        // the connection itself.
+        // the connection itself: `finishSending` only if it is.
+        if state.withLock({ $0.isHalfClosed && $0.closeOver }) {
+            end()
+        }
     }
 }
 
@@ -1848,6 +2424,12 @@ struct MessagePart {
     /// The payload of a control frame, as far as it has come.
     var control: U8[] = []
 
+    /// Whether the message is read as it comes, and then whether its reader
+    /// was made, and its last frame has come whole.
+    var isStream: Bool = false
+    var isTold: Bool = false
+    var isLast: Bool = false
+
     /// The frame read whole.
     mutating fn endFrame() {
         headed = 0
@@ -1862,6 +2444,126 @@ struct KeptPart {
     let message: U8[]
     let head: U8[]
     let part: MessagePart
+}
+
+/// What is known of a message read as it comes, for the task that reads the
+/// next of it.
+struct ArrivingMessage {
+    var part: MessagePart
+    var head: U8[]
+
+    /// Bytes of it that are to be decompressed, and how many of them were.
+    var packed: U8[] = []
+    var unpacked: Int = 0
+
+    /// Whether the decompressor holds bytes it had no room for.
+    var isHeld: Bool = false
+
+    /// Whether its last bytes ended a deflate stream, and the flush's end
+    /// that the message leaves out was put after them.
+    var isAtEnd: Bool = false
+    var isFlushed: Bool = false
+
+    /// The first bytes of a character of text.
+    var tail: U8[] = []
+    var isOver: Bool = false
+
+    init(part: MessagePart, head: U8[]) {
+        self.part = part
+        self.head = head
+    }
+
+    var hasPacked: Bool => isHeld || unpacked < packed.count
+}
+
+/// The bytes of a message read as it comes that its reader has not taken.
+struct MessageArrival {
+    let number: Int
+    var bytes: U8[]
+    var taken: Int = 0
+
+    /// Whether nothing more comes, and why, if not for its end.
+    var isOver: Bool
+    var error: HttpError? = none
+
+    mutating fn append(_ more: U8[], most: Int, isOver: Bool) {
+        if self.isOver {
+            return
+        }
+
+        if taken == bytes.count {
+            bytes = more
+            taken = 0
+        } else if bytes.count - taken + more.count > most {
+            end(.WebSocket(.messageTooBig, "more of a message than \(most) bytes came as it closed, and were not taken"))
+            return
+        } else {
+            bytes.append(contentsOf: more)
+        }
+
+        self.isOver = isOver
+    }
+
+    /// Whether its reader has taken all there is, and more is to come.
+    var needsMore: Bool => !isOver && taken == bytes.count
+
+    mutating fn end(_ why: HttpError) {
+        isOver = true
+        error = why
+    }
+
+    mutating fn take(into target: inout U8[:]) throws(HttpError) -> Int? {
+        let count = bytes.count - taken < target.count ? bytes.count - taken : target.count
+        if count > 0 {
+            target[0..<count].copy(from: bytes[taken..<taken + count])
+            taken += count
+            return count
+        }
+
+        if let why = error {
+            throw why
+        }
+
+        return isOver ? 0 : none
+    }
+}
+
+/// The bytes of a message as they come (`WebSocket.receiveStream`).
+final class WebSocketMessageReader: AsyncReader {
+    let socket: WebSocket
+    let number: Int
+    var isOver: Bool = false
+
+    init(_ socket: WebSocket, _ number: Int) {
+        self.socket = socket
+        self.number = number
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        var bytes = U8[](repeating: 0, count: count < 16384 ? count : 16384)
+        let got = try await read(into: &bytes[0..<bytes.count])
+        bytes.removeLast(bytes.count - got)
+        return bytes
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if isOver || bytes.isEmpty {
+            return 0
+        }
+
+        do {
+            while true {
+                if let got = try socket.takeArrived(number, into: &bytes) {
+                    isOver = got == 0
+                    return got
+                }
+
+                try await socket.readArriving(number)
+            }
+        } catch {
+            throw error.asIoError
+        }
+    }
 }
 
 /// A message a close read, for the task that reads the messages.
@@ -1943,6 +2645,10 @@ struct WebSocketState {
 
     /// Whether that is done, or has failed.
     var closeOver: Bool = false
+
+    /// Whether `finishSending` sent it, or is to: the one who reads the other
+    /// end's ends the connection then.
+    var isHalfClosed: Bool = false
     var closeReceived: Bool = false
     var ended: Bool = false
 
@@ -1956,17 +2662,27 @@ struct WebSocketState {
     var closeReason: String = ""
     var fragmentSize: Int? = none
 
+    /// Whether a message sent in parts has begun, and its last is to come.
+    var isInParts: Bool = false
+
     /// The buffer frames are made in, by the task that holds the write lock.
     var frame: U8[] = []
 
-    /// Read only by the task that reads.
-    var inflater: DeflateDecoder = DeflateDecoder()
+    /// Read only by the task that reads: made with the first message that
+    /// needs it, where the messages share one.
+    var inflater: DeflateDecoder? = none
 
     /// What a close read, for the task that reads.
     var kept: KeptMessages = KeptMessages()
 
     /// The message a read that was canceled left in part, if one did.
     var part: KeptPart? = none
+
+    /// The message read as it comes, if one is, of so many there were; and
+    /// what is known of the rest of it, but while a task reads that.
+    var arrivals: Int = 0
+    var arrival: MessageArrival? = none
+    var arriving: ArrivingMessage? = none
 
     /// The bytes a frame's head is read into, by the task that reads.
     var head: U8[] = []

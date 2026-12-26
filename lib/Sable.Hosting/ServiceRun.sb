@@ -14,12 +14,17 @@ final class ServiceRun {
     let source: CancellationTokenSource
     let run: ServiceStep
 
+    // Whether there is more to do once its run has ended: not for the
+    // library's own, which are their run alone.
+    let hasStop: Bool
+
     init(name: String, service: any HostedService, onFailure: ServiceFailurePolicy) {
         self.name = name
         self.service = service
         self.onFailure = onFailure
         source = CancellationTokenSource()
         run = ServiceStep()
+        hasStop = !(service is ClosureService || service is RecurringJob || service is HealthPublisherService)
     }
 }
 
@@ -37,16 +42,21 @@ union StepEnd: Sendable {
 @immutable
 final class ServiceStep {
     let ended: Promise<StepEnd, Never>
+
+    // Reached as its task ends, waited for or not.
+    let over: Ending
     let task: Mutex<StepTask>
 
     init() {
         ended = Promise()
+        over = Ending()
         task = Mutex(StepTask())
     }
 
     fn begin(_ body: @escaping @Sendable async () throws -> Void) {
         let ended = self.ended
         let held = self.task
+        let over = self.over
         let running = Task.detached {
             do {
                 try await body()
@@ -59,6 +69,8 @@ final class ServiceStep {
                 step.task = none
                 step.over = true
             }
+
+            over.set()
         }
 
         held.withLock { (step: inout StepTask) in

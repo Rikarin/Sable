@@ -585,7 +585,7 @@ extension FunctionLowering {
 
             let kind = sub(receiver.type).typeKind
             if kind == .Class || kind == .Actor {
-                return !isolatedRead(part)
+                return isolatedRead(part) == .None
             }
 
             at = receiver
@@ -1238,19 +1238,7 @@ extension FunctionLowering {
             return false
         }
 
-        var report: FunctionSymbol? = none
-        for member in core.unit.members(named: "uncaughtError") {
-            if let candidate = member as? FunctionSymbol, candidate.parameters.count == 4 {
-                report = candidate
-                break
-            }
-        }
-
-        guard let reporter = report, let name = generator.names[reporter] else {
-            return false
-        }
-
-        guard let type = generator.silModule.find(name)?.type ?? generator.external(name) ?? generator.signatureOf(reporter, at, .empty) else {
+        guard let reporter = stopper("uncaughtError", at) else {
             return false
         }
 
@@ -1259,21 +1247,56 @@ extension FunctionLowering {
             return true
         }
 
-        let position = source.linePosition(at.span.start)
         let left = function.addBlock()
         let uncaught: SilValue = left.addArgument(boxedValue.type)
         destroyTemporaries(0)
         leave(0, left, boxedValue)
         current = left
+        stop(reporter, uncaught, at)
+        return true
+    }
+
+    /// An error a 'try!' caught: stopped where the 'try!' is, by Sable.Core's
+    /// 'forcedError', which says what the error is (#4312). A @noncopy error,
+    /// which cannot be 'any Error', says its type alone.
+    fn stopsForced(_ error: SilValue, _ kind: SilType, _ at: SyntaxNode) {
+        if !SilGen.isMoveOnly(error.type), let reporter = stopper("forcedError", at) {
+            if let boxedValue = convert(error, from: kind, generator.anyErrorType(), at), current != none {
+                stop(reporter, boxedValue, at)
+            }
+
+            return
+        }
+
+        let name = generator.types.firstType(loweredTo: error.type)?.toDisplayString() ?? error.type.description
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "'try!' caught an error: \(name)"))
+        jump(UnreachableInst())
+    }
+
+    /// The function of Sable.Core's that stops the program for an error, and
+    /// its type; none of a Sable.Core without it.
+    fn stopper(_ named: String, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+        for member in core.unit.members(named: named) {
+            if let candidate = member as? FunctionSymbol, candidate.parameters.count == 4, let name = generator.names[candidate],
+                let type = generator.silModule.find(name)?.type ?? generator.external(name) ?? generator.signatureOf(candidate, at, .empty) {
+                return (name: name, type: type)
+            }
+        }
+
+        return none
+    }
+
+    /// Calls a 'stopper' with the error and where it is.
+    fn stop(_ reporter: (name: String, type: FunctionType), _ error: SilValue, _ at: SyntaxNode) {
+        let position = source.linePosition(at.span.start)
         let arguments = [
-            uncaught,
+            error,
             emit(StringLiteralInst(function.sourceFile ?? "")),
             emit(IntegerLiteralInst(.int, position.line)),
             emit(IntegerLiteralInst(.int, position.column)),
         ]
-        _ = emit(ApplyInst(emit(FunctionRefInst(name, type)), type.result, arguments))
+        _ = emit(ApplyInst(emit(FunctionRefInst(reporter.name, reporter.type)), reporter.type.result, arguments))
         jump(UnreachableInst())
-        return true
     }
 
     /// The function's own throw, as a handler.

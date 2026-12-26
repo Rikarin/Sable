@@ -507,3 +507,42 @@ fn aHeaderHasAtMost64KiB() throws {
         }
     }
 }
+
+/// A stream of the bytes, with a flush in the middle.
+fn encoded<Encoder: Compressor>(_ encoder: inout Encoder, _ bytes: U8[]) -> U8[] {
+    var output = ByteBuffer()
+    encoder.compress(bytes[0..<bytes.count / 2], into: &output)
+    encoder.flush(into: &output)
+    encoder.compress(bytes[(bytes.count / 2)...], into: &output)
+    encoder.finish(into: &output)
+    return output.takeBytes()
+}
+
+// The memory of an encoder is the thread's next one's (#3485), whatever
+// level and format either is of, and nothing of the last stream is in what
+// that makes: the bytes are those of memory that is new.
+@test
+fn anEncoderOfMemoryUsedBeforeMakesTheSameBytes() throws {
+    var seed: U64 = 1
+    for length in [10, 0, 64, 5000, 40_000, 300_000, 3, 700_000, 100] {
+        for level in [6, 1, 4, 8] {
+            seed += 1
+            let bytes = sample(4 + Int(seed % 4), length, seed: seed)
+            // The first has the memory the thread kept, and there is none
+            // for the second.
+            var used = DeflateEncoder(level: level)
+            var new = DeflateEncoder(level: level)
+            let made = encoded(&used, bytes)
+            assert(made == encoded(&new, bytes), "level \(level), \(length) bytes")
+            assert(try Deflate.decompress(made) == bytes, "level \(level), \(length) bytes")
+        }
+
+        let bytes = sample(4, length, seed: seed)
+        var gzip = GzipEncoder()
+        assert(try Gzip.decompress(encoded(&gzip, bytes)) == bytes, "gzip, \(length) bytes")
+        var zlib = ZlibEncoder(level: 6, dictionary: bytes[0..<length / 2].toArray())
+        let wrapped = encoded(&zlib, bytes)
+        var reader = ZlibDecoder(limits: DecompressionLimits(), dictionary: bytes[0..<length / 2].toArray())
+        assert(try decompressInPieces(&reader, wrapped, seed: 4) == bytes, "zlib with a dictionary, \(length) bytes")
+    }
+}

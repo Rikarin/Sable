@@ -1,0 +1,111 @@
+module Main
+
+// How much a check of a program's SIL does again: the functions it names,
+// and the instances of the library's it lowers. Counted, not timed.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Sable.Collections
+import Sable.Testing
+
+/// The program with the library, and whether a file is the library's.
+fn withLibrary(_ program: SourceFile[]) -> (compilation: Compilation, standard: (SourceFile) -> Bool) {
+    let compilation = compiledWithLibrary(program)
+    let own = Set(program)
+    return (compilation: compilation, standard: { !own.contains($0) })
+}
+
+/// How many functions a check of 'n' modules names, each with a function,
+/// a local function in it and a class, and of 'main'.
+fn namedByModules(_ n: Int) -> Int {
+    var files: SourceFile[] = []
+    var main = "module App\n"
+    for i in 0..<n {
+        files.append(parsedFile("m\(i).sb", """
+            module App.M\(i)
+            class Held\(i) { var n: Int = \(i) }
+            public fn f\(i)(_ x: Int) -> Int {
+                fn twice() -> Int { return x * 2 }
+                return twice() + Held\(i)().n
+            }
+            """))
+        main += "import App.M\(i)\n"
+    }
+
+    main += "fn main() {\n"
+    for i in 0..<n {
+        main += "    print(f\(i)(1))\n"
+    }
+
+    files.append(parsedFile("main.sb", main + "}\n"))
+    let (compilation, standard) = withLibrary(files)
+    let said = compilation.getAllDiagnosticsByFile(bodiesOf: { !standard($0) })
+    expect(said.isEmpty, "\(said.first?.diagnostic.message ?? "")")
+    let program = SilProgram.walking(compilation)
+    let checked = SilGen.checkByModule(compilation, onDemand: standard, program: program)
+    expect(checked != none, "a module says something")
+    return program.named
+}
+
+// Each module's check named every function of the program and of the library
+// again: 23 ms each (#4301).
+@test
+fn theFunctionsOfAProgramAreNamedOnceForAllItsModules() {
+    let few = namedByModules(2)
+    let many = namedByModules(20)
+
+    // A module's own: two functions and a class's few.
+    expect(many - few <= 18 * 8, "\(few) functions named for 2 modules, \(many) for 20")
+}
+
+/// How many functions a check lowers of a program with 'n' key types.
+fn loweredForKeys(_ n: Int, _ key: (Int) -> String) -> Int {
+    var text = "module App\nimport Sable.Collections\n"
+    for i in 0..<n {
+        text += key(i) + """
+
+            fn d\(i)() -> Int {
+                var m: [K\(i): Int] = [:]
+                m[K\(i)(\(i))] = 0
+                return m.count
+            }
+
+            """
+    }
+
+    text += "fn main() {\n"
+    for i in 0..<n {
+        text += "    print(d\(i)())\n"
+    }
+
+    let (compilation, standard) = withLibrary([parsedFile("main.sb", text + "}\n")])
+    let said = compilation.getAllDiagnosticsByFile(bodiesOf: { !standard($0) })
+    expect(said.isEmpty, "\(said.first?.diagnostic.message ?? "")")
+    let (found, functions) = SilGen.check(compilation, onDemand: standard)
+    expect(found.isEmpty, "\(found.first?.diagnostic.message ?? "")")
+    return require(functions).count
+}
+
+// The dictionary's forty functions were lowered for each key type (#4302).
+@test
+fn theLibrarysFunctionsAreLoweredOnceForKeyTypesAlike() {
+    let key: (Int) -> String = { i in "@derive(Hashable)\nstruct K\(i) {\n    let k: Int\n    init(_ k: Int) { self.k = k }\n}" }
+    let one = loweredForKeys(1, key)
+    let many = loweredForKeys(20, key)
+
+    // A key's own: its initializer, '==', 'hash' and the function that uses it.
+    expect(many - one <= 19 * 6, "\(one) functions lowered for a key type, \(many) for 20")
+}
+
+// An object may hold what the checks look for: its instances are lowered.
+@test
+fn aKeyTypeThatHoldsAnObjectIsLikeNoOther() {
+    let key: (Int) -> String = { i in
+        "class C\(i) { }\nstruct K\(i): Hashable {\n    let k: Int\n    let c = C\(i)()\n    init(_ k: Int) { self.k = k }\n"
+            + "    operator == (a: K\(i), b: K\(i)) -> Bool { return a.k == b.k }\n    fn hash(into hasher: inout Hasher) { hasher.combine(k) }\n}"
+    }
+
+    let one = loweredForKeys(1, key)
+    let three = loweredForKeys(3, key)
+    expect(three - one > 2 * 10, "\(one) functions lowered for a key type, \(three) for 3")
+}

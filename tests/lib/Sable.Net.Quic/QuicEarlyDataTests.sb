@@ -310,7 +310,7 @@ fn overLoopbackAResumedConnectionSendsEarlyData() async throws {
     }
 
     expect(await server.value == [false, true])
-    listener.close()
+    await listener.close()
 }
 
 // "localhost" is ::1 too on most systems, tried first, where nobody listens:
@@ -345,7 +345,7 @@ fn overLoopbackAHostOfSeveralAddressesIsReachedWhereOneOfThemIsSilent() async th
         await connection.close(errorCode: 0)
     }
 
-    listener.close()
+    await listener.close()
     await server.value
 }
 
@@ -490,4 +490,91 @@ fn datagramsForAServerThatTakesNoneAnyMoreAreDropped() throws {
     })
 
     expect(read == pattern(1000) && pair.client.error == none)
+}
+
+/// Streams both ways refused with their early data go again under the
+/// server's lower limits, as those of one way do: no more of them than it
+/// allows, no more of each than its window, and each is answered.
+@test(arguments: [(1, 1 << 20), (3, 700), (1, 700)])
+fn earlyRequestsRefusedGoAgainUnderLowerLimits(streams: Int, window: Int) throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+    var changed = resuming.server()
+    changed.connection.maxInboundBidirectionalStreams = streams
+    changed.connection.streamReceiveWindow = window
+    var pair = QuicPair(clientOptions: resuming.client(), serverOptions: changed, prepare: { client in
+        for i in 0..<3 {
+            let id = try! client.openStream(bidirectional: true)!
+            try! client.write(id, pattern(1500 + i))
+            try! client.finish(id)
+        }
+    })
+
+    var requests: Dictionary<Int, U8[]> = Dictionary()
+    var answers: Dictionary<Int, U8[]> = Dictionary()
+    var most = 0
+    expect(pair.run { pair in
+        while let id = pair.server.acceptStream() {
+            requests[id] = []
+        }
+
+        // Those open: begun, and not answered yet.
+        most = requests.count - answers.count > most ? requests.count - answers.count : most
+        for i in 0..<3 {
+            let id = i << 2
+            // Read to the end, which gives room for another.
+            if requests[id] != none, let bytes = try? pair.server.read(id, upTo: 4096) {
+                requests[id]!.append(contentsOf: bytes)
+                if !bytes.isEmpty && requests[id]!.count == 1500 + i {
+                    _ = try? pair.server.write(id, [U8(i)])
+                    _ = try? pair.server.finish(id)
+                }
+            }
+
+            if let bytes = try? pair.client.read(id, upTo: 16), !bytes.isEmpty {
+                answers[id] = bytes
+            }
+        }
+
+        return answers.count == 3 || pair.client.error != none
+    })
+
+    expect(pair.client.error == none && pair.server.error == none && !pair.client.isEarlyDataAccepted)
+    expect(most <= streams)
+    for i in 0..<3 {
+        expect(requests[i << 2] == pattern(1500 + i) && answers[i << 2] == [U8(i)], "stream \(i)")
+    }
+}
+
+/// Of the datagrams that wait where the server refuses early data and takes
+/// shorter ones than before, those that are too long are dropped alone.
+@test
+fn datagramsAServerStillTakesGoAfterItRefusedEarlyData() throws {
+    let resuming = Resuming()
+    var taking = resuming.server()
+    taking.connection.maxDatagramFrameSize = 1200
+    var options = resuming.client()
+    options.connection.maxDatagramFrameSize = 1200
+    var first = QuicPair(clientOptions: options, serverOptions: taking)
+    require(first.run { pair in pair.client.isEstablished && resuming.sessions.count(host: "localhost") >= 1 })
+
+    var changed = resuming.server()
+    changed.connection.maxDatagramFrameSize = 600
+    changed.connection.streamReceiveWindow = 100_000
+    var pair = QuicPair(clientOptions: options, serverOptions: changed, prepare: { client in
+        // The first flight holds some of the long ones; the last waits.
+        for _ in 0..<100 {
+            try! client.sendDatagram(pattern(1000))
+        }
+
+        try! client.sendDatagram(pattern(100))
+    })
+
+    var read: U8[]? = none
+    expect(pair.run { pair in
+        read = read ?? pair.server.receiveDatagram()
+        return read != none || pair.client.error != none
+    })
+
+    expect(read == pattern(100) && pair.client.error == none && pair.server.error == none)
 }

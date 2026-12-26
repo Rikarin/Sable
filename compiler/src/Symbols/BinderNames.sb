@@ -9,6 +9,13 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
+/// Which of two members alike a type has: see 'Binder.nearer'.
+enum NearerMember {
+    First
+    Second
+    Neither
+}
+
 /// What a member lookup found, and what it has to be read through.
 struct MemberLookup {
     let members: Symbol[]
@@ -425,14 +432,18 @@ extension Binder {
         }
 
         // Members of the enclosing type, reached implicitly through self,
-        // including the ones it inherits.
+        // including the ones it inherits. One the code here may not use, a
+        // base class's private one, hides nothing (#2563): it is reported
+        // only where nothing else of the name is found.
         unmetRequirement = none
-        if let enclosing = enclosingType(), let inherited = lookupMember(ownSelf(enclosing), name) {
-            if !inherited.members.isEmpty && !inherited.members.contains(where: { isAccessible($0) }) {
-                reportInaccessible(inherited.members[0], syntax)
-                return BoundError(syntax)
-            }
+        var outOfReach: Symbol? = none
+        var ofOwnType = enclosingType().flatMap { lookupMember(ownSelf($0), name) }
+        if let inherited = ofOwnType, let first = inherited.members.first, !inherited.members.contains(where: { isAccessible($0) }) {
+            outOfReach = first
+            ofOwnType = none
+        }
 
+        if let inherited = ofOwnType {
             // An enum's case of the same name as a type is no function.
             if inherited.members.count == 1, let enumCase = inherited.members[0] as? EnumCaseSymbol, let type = typeNamedLike(enumCase, name, syntax) {
                 return BoundTypeExpression(syntax, type)
@@ -455,7 +466,7 @@ extension Binder {
 
         // A type nested in one of those around the enclosing type, itself
         // among them: 'Way.On' in the body of 'S.Way' (#1665).
-        if let type = nestedAround(name, syntax) {
+        if let type = nestedAround(name, syntax), isAccessible(type) {
             return bindMemberGroup(syntax, none, [type], none)
         }
 
@@ -498,7 +509,7 @@ extension Binder {
             return BoundError(syntax)
         }
 
-        if let symbol = hidden {
+        if let symbol = outOfReach ?? hidden {
             reportInaccessible(symbol, syntax)
             return BoundError(syntax)
         }
@@ -644,7 +655,7 @@ extension Binder {
             return true
         }
 
-        if let enclosing = enclosingType(), lookupMember(Binder.selfTypeOf(enclosing), name) != none {
+        if let enclosing = enclosingType(), let inherited = lookupMember(Binder.selfTypeOf(enclosing), name), inherited.members.contains(where: { isAccessible($0) }) {
             return true
         }
 
@@ -753,6 +764,12 @@ extension Binder {
             if one !== members[0] {
                 members = [one]
             }
+        }
+
+        if let first = members.first as? FieldSymbol, let rival = members.first(where: { $0 is FieldSymbol && Binder.hides(first, $0) && Binder.nearer(first, $0) == .Neither }) {
+            let at = MemberAccessExpressionSyntax.cast(syntax)?.name.node ?? syntax
+            reportAmbiguous(first, [first as Symbol, rival].map { Binder.protocolGiving($0)?.name ?? "" }, at)
+            return BoundError(syntax)
         }
 
         if members.count > 1, let first = members[0] as? FieldSymbol, let declaredIn = first.containingSymbol as? ExtensionSymbol,
@@ -1504,7 +1521,8 @@ extension Binder {
 
     /// The members the first of the types held to has of the name, and the
     /// overloads those after it add.
-    fn lookupInParts(_ parts: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+    fn lookupInParts(_ given: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+        let parts = Binder.mostRefinedFirst(given)
         for i in 0..<parts.count {
             if let found = lookupMemberCore(parts[i], name, outer, &visited, selfType, wanted) {
                 return i + 1 == parts.count ? found : withProtocolOverloads(found, parts.dropFirst(i + 1).toArray(), name, outer, &visited, selfType, wanted)
@@ -1547,9 +1565,11 @@ extension Binder {
 
     /// A lookup's members, with the same-named ones its protocols (and a
     /// superclass) give that none of them hides: overloads, told apart by
-    /// their labels.
+    /// their labels, and what two protocols that have nothing to do with
+    /// each other both give, which a call finds ambiguous (#2505).
     fn withProtocolOverloads(_ found: MemberLookup, _ bases: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup {
         var members = found.members
+        var replacedAny = false
         var substitution = found.substitution
         var instances = substitution.instances
         for baseType in bases {
@@ -1564,6 +1584,7 @@ extension Binder {
             // What one protocol gives is all there: its overloads of the same
             // labels do not hide one another.
             let nearer = members.count
+            var replaced: Symbol[] = []
             var added = false
             for member in inherited.members {
                 if let function = member as? FunctionSymbol, function.functionKind == .Initializer, base.typeKind != .Protocol {
@@ -1571,10 +1592,11 @@ extension Binder {
                 }
 
                 var hidden = false
-                for k in 0..<nearer {
-                    if Binder.hides(members[k], member) {
-                        hidden = true
-                        break
+                for k in 0..<nearer where Binder.hides(members[k], member) {
+                    switch Binder.nearer(members[k], member) {
+                        case .First: hidden = true
+                        case .Second: replaced.append(members[k])
+                        case .Neither: break
                     }
                 }
 
@@ -1582,6 +1604,13 @@ extension Binder {
                     members.append(member)
                     added = true
                 }
+            }
+
+            if !replaced.isEmpty {
+                replacedAny = true
+                members.removeAll(where: { member in
+                    replaced.contains(where: { $0 === member })
+                })
             }
 
             if added {
@@ -1594,7 +1623,7 @@ extension Binder {
             }
         }
 
-        if members.count == found.members.count && instances.count == found.substitution.instances.count {
+        if members.count == found.members.count && !replacedAny && instances.count == found.substitution.instances.count {
             return found
         }
 
@@ -1604,6 +1633,37 @@ extension Binder {
         }
 
         return MemberLookup(members, found.owner, substitution)
+    }
+
+    /// Of two members alike, the one a type has: its own before a
+    /// protocol's, a protocol's before that of one it refines, and what a
+    /// protocol asks for, which is the type's, before what an unrelated one's
+    /// extension gives. Of what the extensions of two unrelated protocols
+    /// give, neither: the order they are listed in says nothing.
+    static fn nearer(_ first: Symbol, _ second: Symbol) -> NearerMember {
+        guard let one = Binder.protocolGiving(first), let other = Binder.protocolGiving(second), one !== other, !Binder.refines(one, other) else {
+            return .First
+        }
+
+        if Binder.refines(other, one) {
+            return .Second
+        }
+
+        if !(first.containingSymbol is ExtensionSymbol) {
+            return .First
+        }
+
+        return second.containingSymbol is ExtensionSymbol ? .Neither : .Second
+    }
+
+    /// The protocol whose member this is, or whose extension gives it.
+    static fn protocolGiving(_ member: Symbol) -> NamedTypeSymbol? {
+        let owner = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
+        guard let definition = owner?.originalDefinition, definition.typeKind == .Protocol else {
+            return none
+        }
+
+        return definition
     }
 
     static fn hides(_ own: Symbol, _ other: Symbol) -> Bool {

@@ -42,7 +42,10 @@ public final class FieldRules<T, V>: Rule<T> {
     var keeps: ((V) -> Bool)? = none
     var cascade: CascadeMode
     var name: String? = none
+    var names: FieldNames? = none
     var reportedPath: String? = none
+    var isSensitive: Bool = false
+    var hasNested: Bool = false
     var dependents: Rules<T>? = none
 
     init(_ path: String, _ sets: String[], _ cascade: CascadeMode, _ read: @escaping (T) -> V?) {
@@ -66,6 +69,9 @@ public final class FieldRules<T, V>: Rule<T> {
     /// The last check's message, with placeholders: `{PropertyName}`,
     /// `{PropertyPath}`, `{PropertyValue}`, `{CollectionIndex}` of an
     /// element, and the rule's own (`{MinLength}`, `{ComparisonValue}`, …).
+    /// Of a comparison with another field `{ComparisonValue}` is that field's
+    /// name in quotes, and `{ComparisonProperty}` its name: what the field
+    /// holds is not said.
     @discardable
     public fn message(_ template: String) -> FieldRules<T, V> {
         last("message").message = template
@@ -73,7 +79,9 @@ public final class FieldRules<T, V>: Rule<T> {
     }
 
     /// The last check's message, made of the value the rule is of and the
-    /// field's, with placeholders too.
+    /// field's, with placeholders too: the field's value is
+    /// `{PropertyValue}`, and any other put into the text is to have its
+    /// braces escaped (`MessageTemplate.escape`), or they are places to fill.
     @discardable
     public fn message(_ make: @escaping (T, V?) -> String) -> FieldRules<T, V> {
         last("message").makeMessage = make
@@ -94,10 +102,17 @@ public final class FieldRules<T, V>: Rule<T> {
         return self
     }
 
-    /// What the field is called in messages, in place of its path's words.
+    /// What the field is called in messages, in place of its path's words:
+    /// this rule's, and those of a comparison with the field, wherever in
+    /// the rules that is (`equal(\.password)`).
     @discardable
     public fn named(_ name: String) -> FieldRules<T, V> {
         self.name = name
+        // An element's name is not that of the collection it is in.
+        if readEach == none {
+            names?.byPath[path] = name
+        }
+
         return self
     }
 
@@ -105,6 +120,30 @@ public final class FieldRules<T, V>: Rule<T> {
     @discardable
     public fn reported(at path: String) -> FieldRules<T, V> {
         reportedPath = path
+        return self
+    }
+
+    /// The field's value is a secret (a password, a token), and in no
+    /// failure of its checks: `{PropertyValue}`, and what a rule compares it
+    /// with (`{ComparisonValue}`, `{Values}`), are "[redacted]", and
+    /// `attemptedValue` is none; nor is the value the field is of, which has
+    /// it, in a failure of its own (`Rules.must`, `model`, a field with
+    /// nested rules). A message a closure makes says what the closure does,
+    /// and what a `computed` field reads is not known: it is `sensitive()`
+    /// where it is told to be. On a field of a `@derive(Validatable)` struct
+    /// it is `@sensitive`.
+    ///
+    /// ```sable
+    /// struct SignUp { var password: String }
+    /// var rules = Rules<SignUp>()
+    /// rules.field(\.password).sensitive().minLength(12).notEqual("correct horse")
+    /// let failures = (await rules.validate(SignUp(password: "hunter2"))).failures
+    /// assert(failures[0].message == "'Password' must be at least 12 long. It is 7 long.")
+    /// assert(failures[0].attemptedValue == none && failures[0].placeholders["PropertyValue"] == "[redacted]")
+    /// ```
+    @discardable
+    public fn sensitive() -> FieldRules<T, V> {
+        isSensitive = true
         return self
     }
 
@@ -151,9 +190,14 @@ public final class FieldRules<T, V>: Rule<T> {
     public fn dependentRules(_ body: (inout Rules<T>) -> ()) -> FieldRules<T, V> {
         var rules = Rules<T>()
         rules.sets = sets
+        if let names = names {
+            rules.names = names
+        }
+
         rules.ruleCascade = cascade
         body(&rules)
         dependents = rules
+        isOfWhole = isOfWhole || rules.isOfWhole
         return self
     }
 
@@ -187,6 +231,43 @@ public final class FieldRules<T, V>: Rule<T> {
     fn add(_ check: Check<T, V>) -> FieldRules<T, V> {
         checks.append(check)
         return self
+    }
+
+    // ---- Secrets ---------------------------------------------------------
+
+    override fn holdsSecret(_ seen: inout Type[]) -> Bool {
+        if isSensitive || nestedHoldSecret(&seen) {
+            return true
+        }
+
+        return if let rules = dependents { rules.holdsSecret(&seen) } else { false }
+    }
+
+    fn nestedHoldSecret(_ seen: inout Type[]) -> Bool {
+        for check in checks {
+            if case .Nested(let nested, _) = check.body {
+                if nested.holdsSecret(&seen) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether what failures say of the field leaves its value out: it is
+    /// sensitive, or a field of it is.
+    fn hidesValue(_ run: ValidationRun) -> Bool {
+        if isSensitive || path.isEmpty && isOfWhole && run.holdsSecret {
+            return true
+        }
+
+        if !hasNested {
+            return false
+        }
+
+        var seen: Type[] = []
+        return nestedHoldSecret(&seen)
     }
 
     // ---- Running ---------------------------------------------------------
@@ -262,7 +343,7 @@ public final class FieldRules<T, V>: Rule<T> {
                         run.sets = sets
                     }
 
-                    nested.rules.run(field!, at: at, in: run)
+                    nested.run(field!, at: at, in: run)
                     run.sets = outer
                 }
                 case .TestWaiting(_), .ReportWaiting(_) => { run.waits = at }
@@ -336,7 +417,7 @@ public final class FieldRules<T, V>: Rule<T> {
                         run.sets = sets
                     }
 
-                    await nested.rules.runWaiting(field!, at: at, in: run)
+                    await nested.runWaiting(field!, at: at, in: run)
                     run.sets = outer
                 }
             }
@@ -350,14 +431,14 @@ public final class FieldRules<T, V>: Rule<T> {
     // ---- Failing ---------------------------------------------------------
 
     fn context(_ check: Check<T, V>, _ field: V?, _ at: String, _ run: ValidationRun) -> RuleContext {
-        return RuleContext(path: at, name: displayName(run), valueText: text(field), severity: check.severity, code: check.code, run: run)
+        return RuleContext(path: at, name: displayName(run), valueText: text(field), isHidden: hidesValue(run), severity: check.severity, code: check.code, run: run)
     }
 
     fn displayName(_ run: ValidationRun) -> String {
-        if let name = name {
-            return name
-        }
+        return name ?? displayName(of: path, run)
+    }
 
+    fn displayName(of path: String, _ run: ValidationRun) -> String {
         if let messages = run.options.messages, let name = messages.name(of: path, in: run.options.locale ?? Locale.invariant) {
             return name
         }
@@ -374,15 +455,30 @@ public final class FieldRules<T, V>: Rule<T> {
     }
 
     fn fail(_ check: Check<T, V>, _ value: T, _ field: V?, _ at: String, _ index: Int?, _ run: ValidationRun) {
-        let shown = text(field)
+        let hidden = hidesValue(run)
+        let shown = hidden ? none : text(field)
         var values: [String: String] = [:]
         if let detail = check.detail {
             values = detail(value, field)
         }
 
+        if hidden {
+            for key in ["ComparisonValue", "Values"] {
+                if values[key] != none {
+                    values[key] = redactedValue
+                }
+            }
+        }
+
+        if let other = check.comparedField {
+            let called = names?.byPath[other] ?? displayName(of: other, run)
+            values["ComparisonProperty"] = called
+            values["ComparisonValue"] = "'\(called)'"
+        }
+
         values["PropertyName"] = displayName(run)
         values["PropertyPath"] = at
-        values["PropertyValue"] = shown ?? ""
+        values["PropertyValue"] = hidden ? redactedValue : shown ?? ""
         if let index = index {
             values["CollectionIndex"] = "\(index)"
         }
@@ -419,3 +515,6 @@ public final class FieldRules<T, V>: Rule<T> {
         return Messages.template(for: check.rule) ?? "'{PropertyName}' is not valid."
     }
 }
+
+/// What stands for the value of a sensitive field.
+let redactedValue: String = "[redacted]"

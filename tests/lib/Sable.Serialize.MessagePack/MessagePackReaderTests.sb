@@ -1,0 +1,145 @@
+module MessagePackReaderTests
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.MessagePack
+import Sable.Testing
+import Sable.Text
+
+// MessagePackReader: values one after another, and token by token.
+
+@derive(Serializable, Equatable, Debug)
+struct Entry {
+    var id: Int
+    var text: String
+}
+
+let entries: Entry[] = [Entry { id: 1, text: "a" }, Entry { id: 300, text: "bb" }, Entry { id: -1, text: "" }]
+
+fn stream() throws -> (U8[], Int[]) {
+    var bytes: U8[] = []
+    var ends: Int[] = []
+    for entry in entries {
+        bytes.append(contentsOf: try MessagePack.encode(entry))
+        ends.append(bytes.count)
+    }
+
+    return (bytes, ends)
+}
+
+@test
+fn valuesOneAfterAnotherAreReadWithTheirPlaces() throws {
+    let (bytes, ends) = try stream()
+    var reader = MessagePackReader(bytes)
+    var read: Entry[] = []
+    var positions: Int[] = []
+    while let entry = try reader.decode(Entry.self) {
+        read.append(entry)
+        positions.append(reader.position)
+    }
+
+    expect(read == entries)
+    expect(positions == ends)
+    expect(try reader.next() == none)
+    expect(try !reader.skip())
+}
+
+@test
+fn bytesThatEndInsideAValueAreCutAndWrongOnesAreNot() throws {
+    let (bytes, ends) = try stream()
+    for count in 0..<bytes.count {
+        var reader = MessagePackReader(bytes[..<count])
+        var whole = 0
+        do {
+            while try reader.decode(Entry.self) != none {
+                whole += 1
+            }
+
+            expect(!reader.isCut && (count == 0 || ends.contains(count)))
+        } catch {
+            expect(reader.isCut)
+        }
+
+        expect(whole == ends.count(where: { $0 <= count }))
+        expect(reader.position == (whole == 0 ? 0 : ends[whole - 1]))
+    }
+
+    for wrong in ["c1", "92c1c1", "a1ff"] {
+        var reader = MessagePackReader(try Hex.decode(wrong))
+        expectThrows(SerializeError.self) { _ = try reader.decode(MessagePackValue.self) }
+        expect(!reader.isCut && reader.position == 0)
+        expectThrows(SerializeError.self) { try reader.skip() }
+        expect(!reader.isCut && reader.position == 0 && reader.depth == 0)
+    }
+
+    var skipping = MessagePackReader([0x92, 0x01, 0xA2, 0x61])
+    expectThrows(SerializeError.self) { try skipping.skip() }
+    expect(skipping.isCut && skipping.position == 0 && skipping.depth == 0)
+}
+
+@test
+fn aValueOfAnotherTypeIsReadPast() throws {
+    var reader = MessagePackReader([0xA1, 0x61, 0x07])
+    expect(expectThrows(SerializeError.self) { _ = try reader.decode(Int.self) } == .TypeMismatch(path: "$", expected: "an integer", found: "a string"))
+    expect(!reader.isCut && reader.position == 1 + 1)
+    expect(try reader.decode(Int.self) == 7)
+}
+
+@test
+fn tokensAreEveryKindOfValue() throws {
+    let value = MessagePackValue.Array(items: [
+        .Null, .Bool(value: true), .Integer(value: -5), .Integer(value: 5), .Unsigned(value: .max), .Float(value: 0.5),
+        .Text(value: "a"), .Bytes(value: [1]), .Extension(value: MessagePackExtension(type: 3, data: [9])),
+        .Map(entries: [MessagePackEntry { key: .Text(value: "k"), value: .Array(items: []) }]),
+    ])
+    var reader = MessagePackReader(try value.bytes())
+    var tokens: MessagePackToken[] = []
+    var deepest = 0
+    while let token = try reader.next() {
+        tokens.append(token)
+        deepest = deepest.max(reader.depth)
+    }
+
+    expect(tokens == [
+        .BeginArray(count: 10), .Null, .Bool(value: true), .Integer(value: -5), .Integer(value: 5), .Unsigned(value: .max), .Float(value: 0.5),
+        .Text(value: "a"), .Bytes(value: [1]), .Extension(value: MessagePackExtension(type: 3, data: [9])),
+        .BeginMap(count: 1), .Text(value: "k"), .BeginArray(count: 0), .End, .End, .End,
+    ])
+    expect(deepest == 3)
+}
+
+@test
+fn elementsAreDecodedAndSkippedInsideAnArray() throws {
+    // [{"a": [1]}, 5, 6], 7
+    var reader = MessagePackReader(try Hex.decode("9381a16191010506" + "07"))
+    expect(try reader.next() == .BeginArray(count: 3))
+    expect(try reader.skip())
+    expect(try reader.decode(Int.self) == 5)
+    expect(try reader.decode(Int.self) == 6)
+    expect(try reader.decode(Int.self) == none)
+    expect(try !reader.skip())
+    expect(try reader.next() == .End)
+    expect(try reader.decode(Int.self) == 7)
+    expect(reader.position == 9)
+}
+
+@test
+fn nestingIsCountedFromTheFirstArray() throws {
+    var reader = MessagePackReader([0x91, 0x91, 0x91, 0x01], maximumDepth: 2)
+    expect(try reader.next() == .BeginArray(count: 1))
+    let error = expectThrows(SerializeError.self) { _ = try reader.decode(MessagePackValue.self) }
+    expect(error == .Syntax(reason: "not MessagePack: nested more than 2 deep at byte 2"))
+    expect(expectThrows(SerializeError.self) { try reader.skip() } == error)
+}
+
+@test
+fn aSliceIsReadWhereItLies() throws {
+    let bytes = try Hex.decode("ffff" + "82a26964cd012ca474657874a26262" + "ffff")
+    let slice = bytes[2..<(bytes.count - 2)]
+    expect(try MessagePack.decode(Entry.self, from: slice) == entries[1])
+    expect(try MessagePackValue.parse(slice)["id"]?.int == 300)
+    expect(try MessagePackDecoder.parse(slice).field("text").decodeString() == "bb")
+    var reader = MessagePackReader(slice)
+    expect(try reader.decode(Entry.self) == entries[1])
+    expect(reader.position == slice.count)
+}

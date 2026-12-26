@@ -299,3 +299,59 @@ async fn aRoleIsNotDeletedByAnOldCopy() throws {
     assertEqual(await store.roles(), ["Admin", "", ""])
     await expectThrows(IdentityError.ConcurrencyFailure) { try await users.deleteRole(renamed) }
 }
+
+@test
+async fn aSignInFromBeforeARenameIsNotOneOfANewRoleOfTheOldName() throws {
+    let users = manager()
+    let admin = try await users.createRole("Admin")
+    let ada = try await users.addToRole(try await users.create(userName: "ada", password: "correct horse"), "Admin")
+    let bob = try await users.create(userName: "bob", password: "correct horse")
+    let before = (try await users.signIn("ada", password: "correct horse")).principal!
+    let other = (try await users.signIn("bob", password: "correct horse")).principal!
+    var renamed = admin
+    renamed.name = "Operator"
+    _ = try await users.updateRole(renamed)
+    _ = try await users.createRole("Admin")
+    // It says "Admin" still, so it is no longer good.
+    expect(before.isInRole("Admin") && try await users.validate(before) == none)
+    let after = (try await users.signIn("ada", password: "correct horse")).principal!
+    expect(after.isInRole("Operator") && !after.isInRole("Admin") && try await users.validate(after)?.id == ada.id)
+    // Who is not in the role stays signed in.
+    expect(try await users.validate(other)?.id == bob.id)
+}
+
+// A principal's roles are compared as written, so the case is of the name.
+@test
+async fn aRoleRenamedOnlyInCaseIsSoForItsUsers() throws {
+    let failure = IdentityError.UserNotFound(id: "bob")
+    let store = RefusingStore(failure)
+    let (users, admin) = await staffed(store)
+    let before = try await users.findByName("ada")!.securityStamp
+    var renamed = admin
+    renamed.name = "ADMIN"
+    // Half way, and again.
+    store.refusals.store(1)
+    await expectThrows(failure) { _ = try await users.updateRole(renamed) }
+    assertEqual(await store.roles(), ["ADMIN", "Admin", "Admin"])
+    let half = try await users.findByName("ada")!.securityStamp
+    renamed = try await users.updateRole(renamed)
+    assertEqual(await store.roles(), ["ADMIN", "ADMIN", "ADMIN"])
+    expect(renamed.formerNames.isEmpty && try await users.findRole("admin")?.name == "ADMIN")
+    // A new stamp for each, once.
+    let after = try await users.findByName("ada")!
+    expect(half != before && after.securityStamp == half)
+    expect(users.principal(for: after).isInRole("ADMIN") && !users.principal(for: after).isInRole("Admin"))
+    // Another name half way, and back to the first in another case.
+    renamed.name = "Owner"
+    store.refusals.store(1)
+    await expectThrows(failure) { _ = try await users.updateRole(renamed) }
+    var stored = try await users.findRole("Owner")!
+    stored.name = "admin"
+    stored = try await users.updateRole(stored)
+    assertEqual(await store.roles(), ["admin", "admin", "admin"])
+    // The same name again changes no one.
+    let stamp = try await users.findByName("eve")!.securityStamp
+    stored.claims = [Claim("permission", "all")]
+    expect(try await users.updateRole(stored).formerNames.isEmpty)
+    expect(try await users.findByName("eve")!.securityStamp == stamp)
+}

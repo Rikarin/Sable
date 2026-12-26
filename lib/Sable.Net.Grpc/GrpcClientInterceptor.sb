@@ -1,10 +1,11 @@
 module Sable.Net.Grpc
 
 import Sable.Net.Http
+import Sable.Time
 
 /// What a channel runs before each call it starts: it may add to the
 /// call's metadata (a token, a trace's id) or refuse the call by throwing
-/// its status.
+/// its status; and after it, told how it ended.
 ///
 /// ```sable
 /// struct Authorize: GrpcClientInterceptor {
@@ -21,6 +22,58 @@ import Sable.Net.Http
 public protocol GrpcClientInterceptor: Sendable {
     /// The call to the method ("/helloworld.Greeter/SayHello") about to
     /// start, with its metadata. Canceled once the call's deadline has
-    /// passed, which this is within.
+    /// passed, which this is within: the call ends once this has returned,
+    /// so one that goes on for all it is canceled holds the call that long
+    /// past its deadline.
+    /// A call its retry policy tries again is given to it each time.
     fn intercept(_ method: String, _ metadata: inout HttpHeaders) async throws(GrpcStatus)
+
+    /// The call to the method has ended, with the status, `ok` or not: with
+    /// what came of the response's header fields and trailers, and how long
+    /// it took, its interceptors and what it was tried again with it. Told
+    /// once of each call, however often it was tried, one an interceptor
+    /// refused and one let go of too, the last of the interceptors first,
+    /// before the one who waits for the end hears of it: by whichever task
+    /// ends it, so that what takes long is a task's of its own. Does
+    /// nothing unless it is given.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    /// import Sable.Net.Http
+    /// import Sable.Time
+    ///
+    /// /// Counts the calls that failed.
+    /// struct Failures: GrpcClientInterceptor {
+    ///     let count: Atomic<Int>
+    ///
+    ///     fn intercept(_ method: String, _ metadata: inout HttpHeaders) async throws(GrpcStatus) { }
+    ///
+    ///     fn ended(_ method: String, _ status: GrpcStatus, headers: HttpHeaders, trailers: HttpHeaders, after time: Duration) {
+    ///         if status.code != .ok {
+    ///             count.add(1)
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    fn ended(_ method: String, _ status: GrpcStatus, headers: HttpHeaders, trailers: HttpHeaders, after time: Duration)
+}
+
+extension GrpcClientInterceptor {
+    public fn ended(_ method: String, _ status: GrpcStatus, headers: HttpHeaders, trailers: HttpHeaders, after time: Duration) { }
+}
+
+/// The interceptors to be told of a call's end.
+struct GrpcCallWatch: Sendable {
+    let interceptors: (any GrpcClientInterceptor)[]
+    let method: String
+    let begun: Instant
+
+    fn tell(_ status: GrpcStatus, headers: HttpHeaders = HttpHeaders(), trailers: HttpHeaders = HttpHeaders()) {
+        let time = MonotonicClock().now().durationSince(begun)
+        var i = interceptors.count
+        while i > 0 {
+            i -= 1
+            interceptors[i].ended(method, status, headers: headers, trailers: trailers, after: time)
+        }
+    }
 }

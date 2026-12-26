@@ -1,8 +1,13 @@
 module Sable.Serialize.Xml
 
+import Sable.IO
+
 /// Writes XML as it is told, a node at a time, and checks that what it
-/// writes is well-formed: names are names, every element is ended in turn,
-/// a comment holds no `--`, and text is escaped — `&`, `<` and `>`, and in
+/// writes is well-formed: names are names, their prefixes bound where they
+/// are (by the end of the start tag, as a declaration may come after the
+/// name; not with `XmlPrintOptions(namespaces: false)`), there is one root
+/// element and every element is ended in turn, a comment holds no `--`, no
+/// character is one XML does not have, and text is escaped — `&`, `<` and `>`, and in
 /// an attribute's value `"` and the white space a reader would make a
 /// space of. A CDATA section that holds `]]>` is written as two.
 ///
@@ -21,6 +26,9 @@ module Sable.Serialize.Xml
 /// let expected = "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n  <title type=\"text\">Fish &amp; chips</title>\n</feed>"
 /// assert(try! writer.finish() == expected)
 /// ```
+///
+/// A document too big to hold is written as it is made: `flush(to:)` gives
+/// a sink what is written so far, and the writer lets go of it.
 public final class XmlWriter {
     let options: XmlPrintOptions
     var written: U8[] = []
@@ -40,6 +48,22 @@ public final class XmlWriter {
     var scopeCounts: Int[] = []
     var started: Bool = false
     var rooted: Bool = false
+    var hasDocumentType: Bool = false
+
+    // The bytes flushed, and how many of the elements open were open then:
+    // what is in them starts, for 'tagEnds', where the bytes left do, or
+    // after the element in them that was.
+    var flushed: Int = 0
+    var flushedDepth: Int = 0
+
+    // The names with a prefix of the attributes of the start tag open.
+    var prefixedNames: String[] = []
+
+    // Whether it is an XmlEncoder's, which may add an attribute, and so a
+    // declaration, to an element that holds others already: its prefixes
+    // are looked at once it is all there, if it has any.
+    var checksAtEnd: Bool = false
+    var hasPrefixes: Bool = false
 
     public init(_ options: XmlPrintOptions = XmlPrintOptions()) {
         self.options = options
@@ -48,28 +72,203 @@ public final class XmlWriter {
     // A writer that writes in the buffer, emptied, its room kept.
     init(_ options: XmlPrintOptions, reusing buffer: consuming U8[]) {
         self.options = options
+        checksAtEnd = true
         written = move buffer
         written.removeAll(keepingCapacity: true)
     }
 
-    // The bytes written, none left.
-    fn takeBytes() -> U8[] {
+    // The buffer, whatever is in it.
+    fn takeBuffer() -> U8[] {
         let taken = written
         written = []
         return taken
+    }
+
+    // ---- What is written -------------------------------------------------
+
+    /// How many bytes are written and not yet flushed.
+    public var pendingCount: Int => written.count
+
+    /// How many bytes are written, those flushed among them.
+    public var writtenCount: Int => flushed + written.count
+
+    /// The XML written and not yet flushed, taken out as UTF-8: an error if
+    /// an element is not ended, or there is none. The writer is left with
+    /// none, and may write another document.
+    ///
+    /// ```sable
+    /// let writer = XmlWriter()
+    /// try! writer.startElement("a")
+    /// try! writer.endElement()
+    /// assert(try! writer.takeBytes() == [0x3C, 0x61, 0x2F, 0x3E])
+    /// assert(writer.pendingCount == 0)
+    /// ```
+    public fn takeBytes() throws(XmlError) -> U8[] {
+        try checkWhole()
+        let taken = takeBuffer()
+        flushed += taken.count
+        started = false
+        rooted = false
+        hasDocumentType = false
+        hasPrefixes = false
+        return taken
+    }
+
+    /// Writes what is written and not yet flushed to the sink, which is not
+    /// itself flushed. A start tag that is open is ended first, so that no
+    /// attribute may follow, and is an error if a prefix in it is not bound.
+    ///
+    /// With `XmlPrintOptions.indent`, the elements in one that turns out to
+    /// hold text too lose the lines and indentation they were given; those
+    /// that were flushed keep it, and a reader sees it as text. A document of
+    /// such elements is flushed between them, or not indented.
+    ///
+    /// ```sable
+    /// var sink = MemoryStream([])
+    /// let writer = XmlWriter()
+    /// try! writer.startElement("list")
+    /// for i in 0..<3 {
+    ///     try! writer.startElement("item")
+    ///     try! writer.text("\(i)")
+    ///     try! writer.endElement()
+    ///     if writer.pendingCount > 4096 {
+    ///         try! writer.flush(to: &sink)
+    ///     }
+    /// }
+    /// try! writer.endElement()
+    /// try! writer.flush(to: &sink)
+    /// assert(writer.pendingCount == 0 && writer.writtenCount == 55)
+    /// ```
+    public fn flush<W: Writer>(to sink: inout W) throws(XmlStreamError) {
+        try endTagToFlush()
+        do {
+            try sink.write(written)
+        } catch {
+            throw .Write(error: error)
+        }
+
+        letGo()
+        written.removeAll(keepingCapacity: true)
+    }
+
+    /// Writes what is written and not yet flushed to the sink, as the other
+    /// `flush(to:)` does, the task suspended while it waits.
+    ///
+    /// ```sable
+    /// fn send<W: AsyncWriter>(_ names: String[], to body: W) async throws {
+    ///     let writer = XmlWriter()
+    ///     try writer.startElement("names")
+    ///     for name in names {
+    ///         try writer.startElement("name")
+    ///         try writer.text(name)
+    ///         try writer.endElement()
+    ///         try await writer.flush(to: body)
+    ///     }
+    ///     try writer.endElement()
+    ///     try await writer.flush(to: body)
+    /// }
+    /// ```
+    public fn flush<W: AsyncWriter>(to sink: W) async throws(XmlStreamError) {
+        try endTagToFlush()
+        letGo()
+        let bytes = takeBuffer()
+        do {
+            try await sink.write(bytes)
+        } catch {
+            throw .Write(error: error)
+        }
+    }
+
+    /// Adds what is written and not yet flushed to the buffer, as the other
+    /// `flush(to:)` does.
+    public fn flush(to sink: inout ByteBuffer) throws(XmlError) {
+        try closeTag()
+        sink.write(bytes: written)
+        letGo()
+        written.removeAll(keepingCapacity: true)
+    }
+
+    fn endTagToFlush() throws(XmlStreamError) {
+        do {
+            try closeTag()
+        } catch {
+            throw .Syntax(error: error)
+        }
+    }
+
+    // The bytes written are not here any more: what is open goes on from the
+    // start of those that come.
+    fn letGo() {
+        flushed += written.count
+        flushedDepth = openNames.count
+        if flushedDepth > 0 {
+            tagEnds[flushedDepth - 1] = -1
+        }
     }
 
     fn fail(_ reason: String) -> XmlError {
         return XmlError { line: 0, column: 0, reason: reason }
     }
 
-    /// The XML written, all its elements ended.
+    // The elements open, read back from what is written.
+    fn open() -> XmlOpenElement[] {
+        var bytes = written
+        if tagOpen {
+            bytes.append(0x3E)
+        }
+
+        let reader = XmlReader.streaming(XmlOptions(namespaces: false, maxDepth: .max))
+        _ = try? reader.append(bytes)
+        var open: XmlOpenElement[] = []
+        while let kind = (try? reader.next()) ?? none {
+            if kind == .StartElement {
+                let index = open.last?.children ?? 0
+                if !open.isEmpty {
+                    open[open.count - 1].children += 1
+                }
+
+                open.append(XmlOpenElement { name: reader.localName, key: reader.attribute("key"), index: index, children: 0 })
+            } else if kind == .EndElement {
+                open.removeLast()
+            }
+        }
+
+        // One that is not all there, as something in it is wrong.
+        for i in open.count..<openNames.count.max(open.count) {
+            open.append(XmlOpenElement { name: openNames[i], key: none, index: open.last?.children ?? 0, children: 0 })
+        }
+
+        return open
+    }
+
+    // How many elements are in the one open.
+    var children: Int => open().last?.children ?? 0
+
+    /// The XML written and not yet flushed: an error if an element is not
+    /// ended, or there is none.
     public fn finish() throws(XmlError) -> String {
+        try checkWhole()
+        return xmlString(written)
+    }
+
+    // Whether what is written is a document.
+    fn checkWhole() throws(XmlError) {
         if !openNames.isEmpty {
             throw fail("<\(openNames[openNames.count - 1])> is not ended")
         }
 
-        return xmlString(written)
+        if !rooted {
+            throw fail("no root element")
+        }
+
+        if checksAtEnd && hasPrefixes && options.namespaces {
+            let reader = XmlReader(utf8: written, XmlOptions(maxDepth: .max))
+            do {
+                while try reader.next() != none { }
+            } catch {
+                throw fail(error.reason)
+            }
+        }
     }
 
     /// `<?xml version="1.0" encoding="UTF-8"?>`, before anything else.
@@ -94,12 +293,18 @@ public final class XmlWriter {
             throw fail("a DOCTYPE after the root element")
         }
 
+        if hasDocumentType {
+            throw fail("a second DOCTYPE")
+        }
+
         if publicId.contains("\"") || systemId.contains("\"") || !publicId.isEmpty && systemId.isEmpty {
             throw fail("a DOCTYPE's identifiers that cannot be written")
         }
 
         try checkName(name)
+        try checkCharacters(systemId)
         try beforeMarkup()
+        let start = written.count
         written.append(utf8: "<!DOCTYPE ")
         written.append(utf8: name)
         if !publicId.isEmpty {
@@ -123,11 +328,108 @@ public final class XmlWriter {
         }
 
         written.append(0x3E)
+        if !systemId.isEmpty || !internalSubset.isEmpty {
+            do {
+                try checkDocumentType(start, internalSubset)
+            } catch {
+                written.removeLast(written.count - start)
+                throw error
+            }
+        }
+
+        hasDocumentType = true
     }
 
-    fn checkName(_ name: String) throws(XmlError) {
+    // Whether the DOCTYPE written from there on is one: read as an XmlReader
+    // reads it, with nothing after it but an element.
+    fn checkDocumentType(_ start: Int, _ internalSubset: String) throws(XmlError) {
+        var bytes: U8[] = []
+        bytes.append(contentsOf: written[start..<written.count])
+        bytes.append(utf8: "<a/>")
+        let reader = XmlReader(utf8: move bytes, XmlOptions(namespaces: options.namespaces, maxDepth: .max))
+        do {
+            if try reader.next() == .DocumentType && reader.value == internalSubset {
+                return
+            }
+        } catch {
+            throw fail("a DOCTYPE that cannot be written: \(error.reason)")
+        }
+
+        throw fail("a DOCTYPE that cannot be written")
+    }
+
+    // Whether the name is one, and one of a prefix; an error if it is none.
+    @discardable
+    fn checkName(_ name: String) throws(XmlError) -> Bool {
+        if xmlIsName(name, colons: false) {
+            return false
+        }
+
         if !xmlIsName(name, colons: true) {
             throw fail("'\(name)' is not a name")
+        }
+
+        if options.namespaces && !xmlIsQName(name) {
+            throw fail("'\(name)' is not a name with at most one colon")
+        }
+
+        hasPrefixes = true
+        return true
+    }
+
+    // The namespace bound to the prefix of the name, whose colon is there.
+    fn boundNamespace(_ name: String, _ colon: Int) -> String? {
+        let utf8 = name.utf8
+        if colon == 3 && utf8[0] == 0x78 && utf8[1] == 0x6D && utf8[2] == 0x6C {
+            return xmlNamespaceXml
+        }
+
+        var i = scopePrefixes.count - 1
+        while i >= 0 {
+            if scopePrefixes[i].utf8Count == colon {
+                let bound = scopePrefixes[i].utf8
+                var j = 0
+                while j < colon && bound[j] == utf8[j] {
+                    j += 1
+                }
+
+                if j == colon {
+                    return scopeUris[i]
+                }
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    // Whether the start tag open has each of its prefixes bound, and no
+    // attribute twice by its namespace and local name.
+    fn checkTag() throws(XmlError) {
+        if checksAtEnd || !options.namespaces || !hasPrefixes {
+            return
+        }
+
+        let name = openNames[openNames.count - 1]
+        let end = xmlColon(name)
+        if end >= 0 && boundNamespace(name, end) == none {
+            throw fail("the prefix \(xmlPrefix(name)) of <\(name)>, which is not bound to a namespace")
+        }
+
+        var names = XmlExpandedNames()
+        for name in prefixedNames {
+            let colon = xmlColon(name)
+            guard let namespace = boundNamespace(name, colon) else {
+                throw fail("the prefix \(xmlPrefix(name)) of the attribute \(name), which is not bound to a namespace")
+            }
+
+            if prefixedNames.count > 1 {
+                let local = xmlLocalName(name)
+                if !names.add(xmlPrefix(name), namespace, local) {
+                    throw fail("the attribute {\(namespace)}\(local) twice")
+                }
+            }
         }
     }
 
@@ -149,8 +451,9 @@ public final class XmlWriter {
     }
 
     // Ends the start tag that is openNames, if one is.
-    fn closeTag() {
+    fn closeTag() throws(XmlError) {
         if tagOpen {
+            try checkTag()
             tagEnds[tagEnds.count - 1] = written.count
             written.append(0x3E)
             tagOpen = false
@@ -160,8 +463,8 @@ public final class XmlWriter {
     // Text, CDATA or a reference next in the element open last, which then
     // holds text: the line breaks and indentation written before the
     // elements already in it are taken out, as it is written as it is.
-    fn beforeText() {
-        closeTag()
+    fn beforeText() throws(XmlError) {
+        try closeTag()
         let last = mixed.count - 1
         if !mixed[last] && filled[last] && !options.indent.isEmpty {
             unindent(tagEnds[last] + 1)
@@ -185,10 +488,11 @@ public final class XmlWriter {
                 continue
             }
 
+            // What is given raw may not be all there.
             var next = i + 1
-            if b == 0x3C {
-                let c = written[i + 1]
-                if c == 0x21 && written[i + 2] == 0x5B {
+            if b == 0x3C && next < end {
+                let c = written[next]
+                if c == 0x21 && i + 2 < end && written[i + 2] == 0x5B {
                     next = xmlFind(written, i + 9, 0x5D, 0x5D, 0x3E) + 3
                 } else if c == 0x21 {
                     next = xmlFind(written, i + 4, 0x2D, 0x2D, 0x3E) + 3
@@ -196,10 +500,11 @@ public final class XmlWriter {
                     next = xmlFind(written, i + 2, 0x3F, 0x3E, 0) + 2
                 } else {
                     // A tag, to its '>' past any in a quoted value.
-                    var quoted = false
-                    while written[next] != 0x3E || quoted {
-                        if written[next] == 0x22 {
-                            quoted = !quoted
+                    var quote: U8 = 0
+                    while next < end && (written[next] != 0x3E || quote != 0) {
+                        let q = written[next]
+                        if quote != 0 ? q == quote : q == 0x22 || q == 0x27 {
+                            quote = quote == 0 ? q : 0
                         }
 
                         next += 1
@@ -213,6 +518,8 @@ public final class XmlWriter {
 
                     next += 1
                 }
+
+                next = next.min(end)
             }
 
             while i < next {
@@ -272,8 +579,8 @@ public final class XmlWriter {
     // struct's attributes with.
     // The name is what follows 'start' in 'name'.
     fn setAttribute(_ name: String, _ value: String, from start: Int = 0) throws(XmlError) {
-        if !xmlIsName(name, colons: true, from: start) {
-            throw fail("'\(xmlSlice(name, start, name.utf8Count))' is not a name")
+        if !xmlIsName(name, colons: false, from: start) {
+            try checkName(xmlSlice(name, start, name.utf8Count))
         }
 
         if attributeAt(name, from: start) >= 0 {
@@ -285,7 +592,13 @@ public final class XmlWriter {
         written.append(0x20)
         written.append(utf8: name, from: start, to: name.utf8Count)
         written.append(utf8: "=\"")
-        try escape(value, attribute: true)
+        do {
+            try escape(value, attribute: true)
+        } catch {
+            written.removeLast(written.count - had)
+            throw error
+        }
+
         written.append(0x22)
         if at < had {
             // Moved to where it goes.
@@ -303,13 +616,13 @@ public final class XmlWriter {
             throw fail("text outside the root element")
         }
 
-        beforeText()
+        try beforeText()
     }
 
     // A new line and the indentation of where the next node goes, unless
     // the element it goes in holds text.
     fn beforeMarkup() throws(XmlError) {
-        closeTag()
+        try closeTag()
         if !openNames.isEmpty {
             filled[filled.count - 1] = true
         }
@@ -342,6 +655,7 @@ public final class XmlWriter {
         scopeCounts.append(0)
         tagOpen = true
         rooted = true
+        prefixedNames.removeAll(keepingCapacity: true)
         if let namespace = namespace {
             let p = xmlPrefix(name)
             if lookup(p) != namespace {
@@ -353,11 +667,16 @@ public final class XmlWriter {
     /// Declares the prefix ("" for the default namespace) bound to the
     /// namespace on the element just started.
     public fn declareNamespace(_ p: String, _ uri: String) throws(XmlError) {
-        if !p.isEmpty && (uri.isEmpty || !xmlIsName(p, colons: false) || p == "xmlns") {
+        if !p.isEmpty && (uri.isEmpty || !xmlIsName(p, colons: false) || p == "xmlns") || uri == xmlNamespaceXmlns || (p == "xml") != (uri == xmlNamespaceXml) {
             throw fail("the prefix '\(p)' cannot be bound to '\(uri)'")
         }
 
-        try attribute(p.isEmpty ? "xmlns" : "xmlns:" + p, uri)
+        let name = p.isEmpty ? "xmlns" : "xmlns:" + p
+        if tagOpen && attributeAt(name) >= 0 {
+            throw fail("the prefix '\(p)' bound twice on <\(openNames[openNames.count - 1])>, now to '\(uri)'")
+        }
+
+        try write(attribute: name, uri)
         scopePrefixes.append(p)
         scopeUris.append(uri)
         scopeCounts[scopeCounts.count - 1] += 1
@@ -370,7 +689,16 @@ public final class XmlWriter {
             throw fail("the attribute \(name) after the start tag")
         }
 
-        try checkName(name)
+        let hasPrefix = try checkName(name)
+        if options.namespaces && (hasPrefix ? name.hasPrefix("xmlns:") : name == "xmlns") {
+            if (namespace ?? xmlNamespaceXmlns) != xmlNamespaceXmlns {
+                throw fail("the attribute \(name) in the namespace '\(namespace ?? "")'")
+            }
+
+            try declareNamespace(hasPrefix ? xmlLocalName(name) : "", value)
+            return
+        }
+
         if attributeAt(name) >= 0 {
             throw fail("the attribute \(name) twice")
         }
@@ -386,10 +714,34 @@ public final class XmlWriter {
             }
         }
 
+        try write(attribute: name, value)
+        if hasPrefix {
+            prefixedNames.append(name)
+        }
+    }
+
+    // The attribute, its name looked at, written in the start tag; not at
+    // all if it cannot be.
+    fn write(attribute name: String, _ value: String) throws(XmlError) {
+        if !tagOpen {
+            throw fail("the attribute \(name) after the start tag")
+        }
+
+        if attributeAt(name) >= 0 {
+            throw fail("the attribute \(name) twice")
+        }
+
+        let start = written.count
         written.append(0x20)
         written.append(utf8: name)
         written.append(utf8: "=\"")
-        try escape(value, attribute: true)
+        do {
+            try escape(value, attribute: true)
+        } catch {
+            written.removeLast(written.count - start)
+            throw error
+        }
+
         written.append(0x22)
     }
 
@@ -399,8 +751,34 @@ public final class XmlWriter {
             throw fail("text outside the root element")
         }
 
-        beforeText()
-        try escape(value, attribute: false)
+        try beforeText()
+        let start = written.count
+        do {
+            try escape(value, attribute: false)
+        } catch {
+            written.removeLast(written.count - start)
+            throw error
+        }
+    }
+
+    /// XML made elsewhere, written as it is, in an element: any of what an
+    /// element may hold. It is not looked at, so what is not XML makes the
+    /// document none. As with text, no line or indentation is added around it.
+    ///
+    /// ```sable
+    /// let writer = XmlWriter()
+    /// try! writer.startElement("content")
+    /// try! writer.raw("<b>bold</b> &amp; plain")
+    /// try! writer.endElement()
+    /// assert(try! writer.finish() == "<content><b>bold</b> &amp; plain</content>")
+    /// ```
+    public fn raw(_ xml: String) throws(XmlError) {
+        if openNames.isEmpty {
+            throw fail("raw XML outside the root element")
+        }
+
+        try beforeText()
+        written.append(utf8: xml)
     }
 
     /// A CDATA section of the text; two where it holds `]]>`.
@@ -409,8 +787,8 @@ public final class XmlWriter {
             throw fail("CDATA outside the root element")
         }
 
-        beforeText()
         try checkCharacters(value)
+        try beforeText()
         written.append(utf8: "<![CDATA[")
         written.append(utf8: value.replacing("]]>", with: "]]]]><![CDATA[>"))
         written.append(utf8: "]]>")
@@ -435,6 +813,10 @@ public final class XmlWriter {
             throw fail("'\(target)' is not a processing instruction's target")
         }
 
+        if options.namespaces && xmlColon(target) >= 0 {
+            throw fail("a colon in the target '\(target)'")
+        }
+
         if data.contains("?>") {
             throw fail("a processing instruction's data that holds '?>'")
         }
@@ -457,8 +839,11 @@ public final class XmlWriter {
             throw fail("a reference outside the root element")
         }
 
-        try checkName(name)
-        beforeText()
+        if !xmlIsName(name, colons: !options.namespaces) {
+            throw fail("'\(name)' is not an entity's name")
+        }
+
+        try beforeText()
         written.append(0x26)
         written.append(utf8: name)
         written.append(0x3B)
@@ -470,11 +855,25 @@ public final class XmlWriter {
             throw fail("an end with no element open")
         }
 
+        if tagOpen {
+            try checkTag()
+        }
+
         let name = openNames.removeLast()
         tagStarts.removeLast()
         tagEnds.removeLast()
         let isMixed = mixed.removeLast()
         let isFilled = filled.removeLast()
+        defer {
+            if openNames.count < flushedDepth {
+                // The one around it goes on after it.
+                flushedDepth = openNames.count
+                if flushedDepth > 0 {
+                    tagEnds[flushedDepth - 1] = written.count - 1
+                }
+            }
+        }
+
         var declared = scopeCounts.removeLast()
         while declared > 0 {
             scopePrefixes.removeLast()
@@ -501,9 +900,15 @@ public final class XmlWriter {
     }
 
     fn checkCharacters(_ value: String) throws(XmlError) {
-        for byte in value.utf8 {
-            if byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D {
-                throw fail("the control character \(byte), which XML does not have")
+        let bytes = value.utf8
+        for i in 0..<value.utf8Count {
+            let b = bytes[i]
+            if b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+                throw fail("the control character \(b), which XML does not have")
+            }
+
+            if b == 0xEF && bytes[i + 1] == 0xBF && bytes[i + 2] >= 0xBE {
+                throw fail("a noncharacter, which XML does not have")
             }
         }
     }
@@ -532,6 +937,8 @@ public final class XmlWriter {
                 replacement = "&#x9;"
             } else if b < 0x20 && b != 0x09 && b != 0x0A {
                 throw fail("the control character \(b), which XML does not have")
+            } else if b == 0xEF && bytes[i + 1] == 0xBF && bytes[i + 2] >= 0xBE {
+                throw fail("a noncharacter, which XML does not have")
             }
 
             if !replacement.isEmpty {
@@ -576,4 +983,13 @@ fn xmlReverse(_ bytes: inout U8[], _ start: Int, _ end: Int) {
         i += 1
         j -= 1
     }
+}
+
+// An element open: its name, its "key" attribute, and how many elements are
+// before it in the one around it, and in it.
+struct XmlOpenElement {
+    let name: String
+    let key: String?
+    let index: Int
+    var children: Int
 }

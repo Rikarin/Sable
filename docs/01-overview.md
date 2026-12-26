@@ -216,7 +216,7 @@ print("hello")
 - **Which file.** The entry file is `src/main.sb`, or the `path:` of an
   `.executable`, or the one file given to `sable run` or `sable build`. The
   compiler wraps its top-level statements, in order, into the program's
-  `main`. That `main` is `async` when they `await`, and `throws` when they
+  `main`. That `main` is `async` when they `await` or start an `async let`, and `throws` when they
   `throw` or `try`; an error thrown out of it ends the program as one thrown
   out of a throwing `@main` does. `return` ends it early, so `guard ... else
   { return }` works at the top level as in a function.
@@ -238,7 +238,9 @@ print("hello")
   globals: they are made in order, as the statements run, and a declaration
   of the file does not see them (S2010 says so, rather than that the name is
   unknown). A binding with a modifier, `private let limit = 10`, stays a
-  global of the module that the file's functions can see.
+  global of the module that the file's functions can see. The `async` of an
+  `async let` is no such modifier: it starts a child task of `main`, and a
+  global or a property written `async` is an error (S1016).
 - **Arguments.** `Environment.arguments()` and the rest of `Sable.IO` work as
   they do from `fn main()`; no `args` binding is implied.
 

@@ -2,20 +2,31 @@ module Sable.Logging
 
 import Sable.Diagnostics
 import Sable.Text
+import Sable.Time
 
 /// A filter over events, in a small query language (Serilog.Expressions'):
 /// parsed and checked once, then run on each event.
 ///
-/// - Properties by name, and into a structure by a path (`Order.Total`);
-///   `@l` or `Level`, `@m` (the message), `@mt` (the template), `@x` (the
-///   error's text).
+/// - Properties by name, a name with dots (`http.route`) as it is where the
+///   event has one of it, else as a path into a structure (`Order.Total`);
+///   one of any name as `@p['name']`, and into it `@p['name']['inner']`.
+/// - `@l` or `Level`, `@m` (the message), `@mt` (the template), `@x` (the
+///   error's text), `@t` (the time, compared with a text of one, as
+///   `'2026-01-31T08:00:00Z'`), `@tr` and `@sp` (the trace's and the span's
+///   ids, in hex).
 /// - Literals: numbers, `'text'` (`''` is a quote), `true`, `false`, `null`;
 ///   a level by its name (`Warning`, `Error`…) where a level is compared.
 /// - `=` (not `==`), `<>` (or `!=`), `<`, `<=`, `>`, `>=`, whole numbers
 ///   compared exactly and others as `F64`s; `like` with `%` for any
-///   text and `_` for one character; `ci` after a comparison's right side
-///   makes it ignore case; `is null`, `is not null`; `and`, `or`, `not`,
-///   and parentheses.
+///   text and `_` for one character, `%%` and `__` for the characters
+///   themselves; `in` and a list (`StatusCode in [500, 503]`); `not like`
+///   and `not in`; `is null`, `is not null`; `and`, `or`, `not`, and
+///   parentheses.
+/// - `Contains(text, part)`, `StartsWith(text, part)`,
+///   `EndsWith(text, part)`; `Length` of a text or a sequence; `Has(Name)`,
+///   whether the event has it, null or not.
+/// - `ci` after a comparison, a list or one of the first three functions
+///   makes it ignore case.
 ///
 /// A property an event does not have is undefined, and a comparison with
 /// it is false.
@@ -25,6 +36,7 @@ import Sable.Text
 /// let failed = LogEvent(level: .Error, template: "{StatusCode}", properties: [LogProperty("StatusCode", .Int(503))])
 /// let health = LogEvent(level: .Info, template: "{RequestPath}", properties: [LogProperty("RequestPath", .Text("/health/ready"))])
 /// assert(filter.matches(failed) && filter.matches(health))
+/// assert(try! FilterExpression.parse("StatusCode in [500, 503] and not StartsWith(@m, '4')").matches(failed))
 /// assert(!filter.matches(LogEvent(level: .Info, template: "{StatusCode}", properties: [LogProperty("StatusCode", .Int(503))])))
 /// ```
 public struct FilterExpression: Sendable {
@@ -56,33 +68,31 @@ public struct FilterExpression: Sendable {
             case .Literal(let value) => {
                 return .Value(value)
             }
-            case .Name(let path) => {
-                let parts = path.split(separator: '.')
-                guard var value = event.property(parts[0]) else {
-                    if let level = LogEvent.level(named: path) {
-                        return .Level(level)
-                    }
-
-                    return .Missing
+            case .Name(let name, let parts) => {
+                if parts.count > 1, let whole = event.property(name) {
+                    return .Value(whole)
                 }
 
-                var i = 1
-                while i < parts.count {
-                    guard let inner = value.property(parts[i]) else {
-                        return .Missing
-                    }
-
-                    value = inner
-                    i += 1
+                if event.property(parts[0]) == none, let level = LogEvent.level(named: name) {
+                    return .Level(level)
                 }
 
-                return .Value(value)
+                return FilterExpression.property(parts, event)
+            }
+            case .Property(let path) => {
+                return FilterExpression.property(path, event)
+            }
+            case .Time(let time) => {
+                return .Time(time)
             }
             case .Builtin(let name) => {
                 return match name {
                     case "l"  => .Level(event.level)
                     case "m"  => .Value(.Text(event.template.render(event.properties, format: "l")))
                     case "mt" => .Value(.Text(event.template.text))
+                    case "t"  => .Time(event.timestamp)
+                    case "tr" => event.traceId.map { FilterValue.Value(.Text($0.hex)) } ?? .Missing
+                    case "sp" => event.spanId.map { FilterValue.Value(.Text($0.hex)) } ?? .Missing
                     case "x"  => event.error == none ? .Missing : .Value(.Text(event.error!.description()))
                     default   => .Missing
                 }
@@ -134,7 +144,75 @@ public struct FilterExpression: Sendable {
 
                 return .Value(.Bool(outcome))
             }
+            case .In(let ci, let all) => {
+                let left = FilterExpression.evaluate(all[0], event)
+                if case .Missing = left {
+                    return .Missing
+                }
+
+                for i in 1..<all.count {
+                    if FilterExpression.compare("=", ci, left, FilterExpression.evaluate(all[i], event)) == true {
+                        return .Value(.Bool(true))
+                    }
+                }
+
+                return .Value(.Bool(false))
+            }
+            case .Call(let function, let ci, let given) => {
+                return FilterExpression.call(function, ci, given.map { FilterExpression.evaluate($0, event) })
+            }
         }
+    }
+
+    // The property at the path, each step's name as it is.
+    static fn property(_ path: String[], _ event: LogEvent) -> FilterValue {
+        guard var value = event.property(path[0]) else {
+            return .Missing
+        }
+
+        for i in 1..<path.count {
+            guard let inner = value.property(path[i]) else {
+                return .Missing
+            }
+
+            value = inner
+        }
+
+        return .Value(value)
+    }
+
+    // What the function gives; undefined for values it is not of.
+    static fn call(_ function: FilterFunction, _ ci: Bool, _ given: FilterValue[]) -> FilterValue {
+        if function == .Has {
+            if case .Missing = given[0] {
+                return .Value(.Bool(false))
+            }
+
+            return .Value(.Bool(true))
+        }
+
+        if function == .Length {
+            return match given[0] {
+                case .Value(.Text(let text))      => .Value(.Int(text.count))
+                case .Value(.Sequence(let items)) => .Value(.Int(items.count))
+                default                           => .Missing
+            }
+        }
+
+        guard case .Value(.Text(var text)) = given[0], case .Value(.Text(var part)) = given[1] else {
+            return .Missing
+        }
+
+        if ci {
+            text = text.lowercased()
+            part = part.lowercased()
+        }
+
+        return .Value(.Bool(match function {
+            case .StartsWith => text.hasPrefix(part)
+            case .EndsWith   => text.hasSuffix(part)
+            default          => text.contains(part)
+        }))
     }
 
     // What the comparison comes to; none where it is undefined.
@@ -142,6 +220,9 @@ public struct FilterExpression: Sendable {
         var order: Int? = none
         var equal: Bool? = none
         match (left, right) {
+            case (.Time(let a), .Time(let b)) => {
+                order = a < b ? -1 : (a > b ? 1 : 0)
+            }
             case (.Level(let a), .Level(let b)) => {
                 order = a < b ? -1 : (a > b ? 1 : 0)
             }
@@ -232,20 +313,37 @@ public struct FilterExpression: Sendable {
         }
     }
 
-    // Whether the text is of the pattern: '%' any run, '_' one character.
+    // Whether the text is of the pattern: '%' any run, '_' one character, and
+    // each of them twice itself.
     static fn like(_ text: String, _ pattern: String) -> Bool {
         let t = charsOf(text)
-        let p = charsOf(pattern)
+        let given = charsOf(pattern)
+        var p: FilterPart[] = []
+        var k = 0
+        while k < given.count {
+            let ch = given[k]
+            if ch != '%' && ch != '_' {
+                p.append(.One(ch))
+            } else if k + 1 < given.count && given[k + 1] == ch {
+                p.append(.One(ch))
+                k += 1
+            } else {
+                p.append(ch == '%' ? .AnyRun : .AnyOne)
+            }
+
+            k += 1
+        }
+
         // The usual two-pointer match, backing up to the last '%'.
         var i = 0
         var j = 0
         var star = -1
         var mark = 0
         while i < t.count {
-            if j < p.count && (p[j] == '_' || p[j] == t[i]) {
+            if j < p.count && (p[j] == .AnyOne || p[j] == .One(t[i])) {
                 i += 1
                 j += 1
-            } else if j < p.count && p[j] == '%' {
+            } else if j < p.count && p[j] == .AnyRun {
                 star = j
                 mark = i
                 j += 1
@@ -258,7 +356,7 @@ public struct FilterExpression: Sendable {
             }
         }
 
-        while j < p.count && p[j] == '%' {
+        while j < p.count && p[j] == .AnyRun {
             j += 1
         }
 
@@ -281,19 +379,59 @@ public struct FilterError: Error {
 @derive(Equatable, Debug)
 union FilterNode: Sendable {
     Literal(LogValue)
-    Name(String)
+
+    // As it is written, and split at its dots.
+    Name(String, parts: String[])
+    Property(String[])
     Builtin(String)
+    Time(UtcDateTime)
     Not(FilterNode[])
     And(FilterNode[])
     Or(FilterNode[])
     IsNull(negated: Bool, inner: FilterNode[])
     Compare(op: String, ci: Bool, sides: FilterNode[])
+
+    // What is looked for, then what it may be.
+    In(ci: Bool, all: FilterNode[])
+    Call(FilterFunction, ci: Bool, given: FilterNode[])
+}
+
+@derive(Equatable, Debug)
+enum FilterFunction: Sendable {
+    Contains
+    StartsWith
+    EndsWith
+    Length
+    Has
+
+    // The function of the name, in any case.
+    static fn named(_ name: String) -> FilterFunction? {
+        return match name.lowercased() {
+            case "contains"   => .Contains
+            case "startswith" => .StartsWith
+            case "endswith"   => .EndsWith
+            case "length"     => .Length
+            case "has"        => .Has
+            default           => none
+        }
+    }
+
+    var isOfTwo: Bool => self != .Length && self != .Has
+}
+
+// A part of a pattern of `like`.
+@derive(Equatable)
+union FilterPart {
+    One(Char)
+    AnyOne
+    AnyRun
 }
 
 // What a part of an expression comes to.
 union FilterValue {
     Value(LogValue)
     Level(Level)
+    Time(UtcDateTime)
     Missing
 }
 
@@ -404,7 +542,7 @@ struct FilterParser {
 
         var op = ""
         var negated = false
-        if case .Symbol(let s) = peek() {
+        if case .Symbol(let s) = peek(), s != "," && s != "]" {
             if s == "==" {
                 throw fail("no operator '==': equality is '='")
             }
@@ -415,31 +553,114 @@ struct FilterParser {
             }
 
             _ = next()
-        } else if isWord("like") {
-            op = "like"
-            _ = next()
-        } else if isWord("not") {
-            _ = next()
+        } else {
+            if isWord("not") {
+                _ = next()
+                negated = true
+            }
+
+            if isWord("in") {
+                _ = next()
+                let listed = try list(of: left)
+                return negated ? .Not([listed]) : listed
+            }
+
             if !isWord("like") {
-                throw fail("'not' after an operand, and no 'like'")
+                if negated {
+                    throw fail("'not' after an operand, and no 'like' or 'in'")
+                }
+
+                return left
             }
 
             _ = next()
             op = "like"
-            negated = true
-        } else {
-            return left
         }
 
         let right = try operand()
-        var ci = false
+        let sides = [try timed(left, right), try timed(right, left)]
+        let compared = FilterNode.Compare(op: op, ci: ignoresCase(), sides: sides)
+        return negated ? .Not([compared]) : compared
+    }
+
+    // Whether `ci` is next, and passed.
+    mutating fn ignoresCase() -> Bool {
         if isWord("ci") {
             _ = next()
-            ci = true
+            return true
         }
 
-        let compared = FilterNode.Compare(op: op, ci: ci, sides: [left, right])
-        return negated ? .Not([compared]) : compared
+        return false
+    }
+
+    // The operand, as a time where it is a text compared with one.
+    fn timed(_ node: FilterNode, _ other: FilterNode) throws(FilterError) -> FilterNode {
+        guard other == .Builtin("t"), case .Literal(.Text(let text)) = node else {
+            return node
+        }
+
+        guard let time = try? UtcDateTime.parse(text) else {
+            throw fail("'\(text)' is not a time, as '2026-01-31T08:00:00Z' is")
+        }
+
+        return .Time(time)
+    }
+
+    // What follows `in`: "[a, b]", and `ci` where it is there.
+    mutating fn list(of left: FilterNode) throws(FilterError) -> FilterNode {
+        if next() != .Symbol("[") {
+            throw fail("'in' not followed by a list: [1, 2]")
+        }
+
+        var all = [left]
+        if peek() == .Symbol("]") {
+            _ = next()
+            return .In(ci: ignoresCase(), all: all)
+        }
+
+        while true {
+            all.append(try timed(try operand(), left))
+            let token = next()
+            if token == .Symbol("]") {
+                return .In(ci: ignoresCase(), all: all)
+            }
+
+            if token != .Symbol(",") {
+                throw fail("a ',' or a ']' expected in a list, and \(token.description()) found")
+            }
+        }
+    }
+
+    // A function's call, its name and its '(' passed.
+    mutating fn call(_ function: FilterFunction, _ name: String) throws(FilterError) -> FilterNode {
+        var given = [try operand()]
+        if function.isOfTwo {
+            if next() != .Symbol(",") {
+                throw fail("\(name) is of two: \(name)(text, part)")
+            }
+
+            given.append(try operand())
+        }
+
+        if next() != .Close {
+            throw fail("a ')' expected after what \(name) is of")
+        }
+
+        return .Call(function, ci: function.isOfTwo && ignoresCase(), given: given)
+    }
+
+    // The path after `@p`: ['name'], and more of them.
+    mutating fn property() throws(FilterError) -> FilterNode {
+        var path: String[] = []
+        while path.isEmpty || peek() == .Symbol("[") {
+            guard next() == .Symbol("["), case .Text(let name) = next(), next() == .Symbol("]") else {
+                throw fail("'@p' not followed by a property's name: @p['name']")
+            }
+
+            path.append(name)
+        }
+
+        return .Property(path)
     }
 
     mutating fn operand() throws(FilterError) -> FilterNode {
@@ -460,19 +681,32 @@ struct FilterParser {
                 return .Literal(n)
             }
             case .Builtin(let b) => {
-                if b != "l" && b != "m" && b != "mt" && b != "x" {
+                if b == "p" {
+                    return try property()
+                }
+
+                if !["l", "m", "mt", "x", "t", "tr", "sp"].contains(b) {
                     throw fail("no built-in '@\(b)'")
                 }
 
                 return .Builtin(b)
             }
             case .Word(let w) => {
+                if peek() == .Open {
+                    guard let function = FilterFunction.named(w) else {
+                        throw fail("no function '\(w)'")
+                    }
+
+                    _ = next()
+                    return try call(function, w)
+                }
+
                 return match w.lowercased() {
                     case "true"  => .Literal(.Bool(true))
                     case "false" => .Literal(.Bool(false))
                     case "null"  => .Literal(.Null)
                     case "level" => .Builtin("l")
-                    default      => .Name(w)
+                    default      => .Name(w, parts: w.split(separator: '.'))
                 }
             }
             default => {

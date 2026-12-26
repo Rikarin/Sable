@@ -10,7 +10,7 @@ import Sable.Time
 /// ```sable
 /// let error = HttpError.TooManyRedirects(10)
 /// assert(error.description() == "more than 10 redirects")
-/// assert(HttpError.Status(.notFound).description() == "the response was 404 Not Found")
+/// assert(HttpError.Status(.notFound, headers: HttpHeaders()).description() == "the response was 404 Not Found")
 /// ```
 public union HttpError: Error {
     /// The URL is not one a request can be sent to: not http, https, ws
@@ -50,8 +50,10 @@ public union HttpError: Error {
     /// The body is longer than the most a buffer of it may hold.
     ContentTooLarge(Int)
 
-    /// The response's status is not a success, where one was required.
-    Status(HttpStatus)
+    /// The response's status is not a success, where one was required, or
+    /// not a WebSocket's: with its fields, which may say why, or what to do
+    /// (`WWW-Authenticate`, `Retry-After`, `Location`).
+    Status(HttpStatus, headers: HttpHeaders)
 
     /// The body is not what it was read as: not JSON of the type, or not
     /// text.
@@ -97,7 +99,7 @@ public union HttpError: Error {
             case .Canceled                       => "the request was canceled"
             case .TooManyRedirects(let most)     => "more than \(most) redirects"
             case .ContentTooLarge(let most)      => "the body is longer than \(most) bytes"
-            case .Status(let status)             => "the response was \(status)"
+            case .Status(let status, _)          => "the response was \(status)"
             case .Decode(let why)                => "the body cannot be read: \(why)"
             case .VersionUnavailable(let v)      => "the server does not speak \(v)"
             case .WebSocket(let status, let why) => "the WebSocket failed (\(status)): \(why)"
@@ -111,6 +113,39 @@ public union HttpError: Error {
 
     public fn debugDescription() -> String {
         return description()
+    }
+
+    /// Whether the same request may do better if sent again: the connection,
+    /// the proxy's or the way to the server failed, what came back was
+    /// broken, or there was no answer in time. Not where the request, or
+    /// what was made of the answer, is what is wrong (a URL that is none, a
+    /// field that cannot be sent, a redirect too many, a body too long or
+    /// not JSON), where the other end is not trusted, where a handler
+    /// refused to send it (`Rejected`), or where it was canceled. A `Status`
+    /// is as its code is (`HttpStatus.isTransient`).
+    ///
+    /// Whether it may be sent twice is the request's to say
+    /// (`HttpRequest.isRepeatable`).
+    ///
+    /// ```sable
+    /// assert(HttpError.Io(.TimedOut).isTransient && HttpError.Timeout(.seconds(1)).isTransient)
+    /// assert(!HttpError.InvalidUrl("x").isTransient && !HttpError.TooManyRedirects(10).isTransient)
+    /// ```
+    public var isTransient: Bool => match self {
+        case .Io(_)                                                => true
+        case .Quic(_)                                              => true
+        case .Protocol(_, _)                                       => true
+        case .Http3(_, _)                                          => true
+        case .InvalidResponse(_)                                   => true
+        case .Timeout(_)                                           => true
+        case .Proxy(_)                                             => true
+        case .Tls(.Io(_)), .Tls(.Closed)                           => true
+        case .Tls(_)                                               => false
+        case .Status(let status, _)                                => status.isTransient
+        case .InvalidUrl(_), .InvalidRequest(_), .InvalidField(_)  => false
+        case .TooManyRedirects(_), .ContentTooLarge(_), .Decode(_) => false
+        case .VersionUnavailable(_), .WebSocket(_, _)              => false
+        case .Rejected(_), .AddressRefused(_), .Canceled           => false
     }
 
     /// The error as one an `AsyncReader` throws: an I/O error as it is,

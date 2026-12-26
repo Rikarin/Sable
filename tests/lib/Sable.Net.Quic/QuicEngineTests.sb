@@ -6,12 +6,14 @@ module QuicEngineTests
 // Run with
 //     tools/stdlib-coverage.sh Sable.Net.Quic
 
+import QuicRogue
 import QuicSupport
 import Sable.Crypto
 import Sable.Net
 import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 
 /// What came on the stream, read as it comes until its end, with the
@@ -690,13 +692,13 @@ fn aDatagramOfNoiseIsIgnored() {
 fn aStatelessResetOfTheServersTokenEndsTheClientsConnection() throws {
     let identity = QuicTestIdentity()
     let key = SymmetricKey(pattern(32))
-    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions(), resetKey: key)
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions(), tokenKey: key)
     pair.exchange()
     require(pair.client.isEstablished)
     // The server's first id is the one the client sends to; its token is
-    // an HMAC of it under the key.
+    // an HMAC of it under a key of the options'.
     let serverId = pair.server.localConnectionIds[0]
-    var token = Hmac<Sha256>.authenticationCode(for: serverId, using: key).bytes
+    var token = Hmac<Sha256>.authenticationCode(for: serverId, using: try Hkdf<Sha256>.deriveKey(from: key, info: "sable quic stateless reset".utf8Bytes(), byteCount: 32)).bytes
     token.removeLast(16)
     var reset: U8[] = [0x41]
     reset.append(contentsOf: pattern(30))
@@ -834,4 +836,104 @@ fn aServerThatMaySendNoMoreWaitsForBytesToSendTheAckItOwes() {
     // Nothing is lost by it: the ACK goes as soon as it may.
     server.receive(client.poll(now: now)!, from: one, now: now)
     expect(server.poll(now: now) != none)
+}
+
+// RFC 9000 §13.2.1: a packet after a gap, one that comes late and one
+// marked by a router are acknowledged at once, not with the second after it
+// or 25 ms later (#3506).
+@test(arguments: ["in order", "after a gap", "late", "marked"])
+fn aPacketOutOfOrderIsAcknowledgedAtOnce(_ how: String) {
+    var rogue = RogueClient(QuicTestIdentity())
+    rogue.send([0x01])
+    rogue.send([0x01])
+    rogue.drain()
+    rogue.now = rogue.now + Duration.seconds(1)
+    rogue.server.handleTimeout(now: rogue.now)
+    rogue.drain()
+    match how {
+        case "in order" => rogue.send([0x01])
+        case "after a gap" => {
+            rogue.skip()
+            rogue.send([0x01])
+        }
+        case "late" => {
+            let late = rogue.packet([0x01])
+            rogue.send([0x01])
+            rogue.send([0x01])
+            expect(rogue.drain() > 0)
+            rogue.server.receive(late, from: clientAddress, now: rogue.now)
+        }
+        default => rogue.server.receive(rogue.packet([0x01]), from: clientAddress, now: rogue.now, ecn: .Ce)
+    }
+
+    expect((rogue.drain() > 0) == (how != "in order"))
+}
+
+// A packet is filled from the streams that owe something alone (#3509):
+// each of many that has something to say is still heard, again and again
+// after it was quiet, with datagrams lost, and none is left once all are
+// over.
+@test
+fn manyStreamsAreEachHeardWhateverTheyOwe() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.lose = { _, i in i % 7 == 6 }
+    pair.advance(.seconds(5))
+    var ids: Int[] = []
+    for _ in 0..<90 {
+        let id = try require(pair.client.openStream(bidirectional: true))
+        ids.append(id)
+    }
+
+    for round in 0..<3 {
+        for (i, id) in ids.enumerated() where i % 3 == round || i % 10 == 0 {
+            try pair.client.write(id, pattern(3000))
+        }
+
+        let wanted = ids.map { id in id / 4 % 3 == round || id / 4 % 10 == 0 ? 3000 : 0 }
+        var counts = ids.map { _ in 0 }
+        for _ in 0..<50 where counts != wanted {
+            pair.advance(.seconds(5))
+            for (i, id) in ids.enumerated() {
+                counts[i] += try pair.server.read(id, upTo: 10_000).count
+            }
+        }
+
+        expect(counts == wanted, "round \(round)")
+    }
+
+    // A third end, a third are reset and a third are not wanted.
+    for (i, id) in ids.enumerated() {
+        match i % 3 {
+            case 0 => {
+                try pair.client.finish(id)
+                try pair.server.finish(id)
+            }
+            case 1 => {
+                pair.client.abortWrite(id, errorCode: 5)
+                pair.server.abortWrite(id, errorCode: 6)
+            }
+            default => {
+                pair.server.abortRead(id, errorCode: 7)
+                pair.client.abortRead(id, errorCode: 8)
+            }
+        }
+    }
+
+    for _ in 0..<5 {
+        pair.advance(.seconds(5))
+    }
+
+    for (i, id) in ids.enumerated() {
+        if i % 3 == 0 {
+            expect(try pair.client.read(id, upTo: 1).isEmpty && pair.client.isFinished(id))
+            expect(try pair.server.read(id, upTo: 1).isEmpty && pair.server.isFinished(id))
+        } else if i % 3 == 1 {
+            expectThrows(QuicError.self) { _ = try pair.client.read(id, upTo: 1) }
+            expectThrows(QuicError.self) { _ = try pair.server.read(id, upTo: 1) }
+        }
+    }
+
+    pair.advance(.seconds(10))
+    pair.advance(.seconds(10))
+    expect(pair.client.openStreamCount == 0 && pair.server.openStreamCount == 0, "\(pair.client.openStreamCount), \(pair.server.openStreamCount)")
 }

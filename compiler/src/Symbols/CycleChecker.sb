@@ -7,10 +7,25 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
-/// A field of a class's, and a class it holds strongly.
+/// A field of a class's, and a class it holds strongly, by its number.
 struct StrongEdge {
     let field: FieldSymbol
-    let target: NamedTypeSymbol
+    let target: Int
+}
+
+/// The classes a class is in a cycle with, in the order the shortest ways
+/// from it reach them, itself first; each with the last step of its way, the
+/// place of the class that leaves, and how many steps the way is.
+struct WaysOut {
+    var classes: Int[]
+    var places: Dictionary<Int, Int>
+    var cameFrom: (place: Int, field: FieldSymbol)?[] = [none]
+    var lengths: Int[] = [0]
+
+    init(_ start: Int) {
+        classes = [start]
+        places = [start: 0]
+    }
 }
 
 /// A step of a way round: the class it leaves and the field it leaves by.
@@ -91,11 +106,19 @@ public final class CycleChecker {
 
     var subclassesOf: Dictionary<Symbol, NamedTypeSymbol[]>? = none
 
-    // By construction, each with its edges and the classes it reaches.
-    var edgesKnown = ClassSet()
-    var edgesOf: StrongEdge[][] = []
-    var reachableKnown = ClassSet()
-    var reachableOf: ClassSet[] = []
+    // Each construction met, numbered, with its edges once they were asked
+    // for, and the strongly connected part of the graph it is in (-1 till it
+    // is known): the classes that reach one another.
+    var known = ClassSet()
+    var edgesOf: StrongEdge[]?[] = []
+    var partOf: Int[] = []
+
+    /// By part, how many constructions it has, and the class of theirs a
+    /// cycle is reported at.
+    var parts: (count: Int, first: NamedTypeSymbol)[] = []
+
+    /// How many edges were followed: the work done.
+    var followed: Int = 0
 
     /// How deeply a construction's arguments may nest before it is no edge:
     /// 'Node<[[[[T]]]]>' is past it.
@@ -112,10 +135,10 @@ public final class CycleChecker {
 
         declared.append(type)
         subclassesOf = none
-        edgesKnown = ClassSet()
+        known = ClassSet()
         edgesOf = []
-        reachableKnown = ClassSet()
-        reachableOf = []
+        partOf = []
+        parts = []
     }
 
     public fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
@@ -159,101 +182,207 @@ public final class CycleChecker {
         diagnostics.restore(previous)
     }
 
+    /// A construction's number.
+    fn number(_ type: NamedTypeSymbol) -> Int {
+        let (at, isNew) = known.place(type)
+        if isNew {
+            edgesOf.append(none)
+            partOf.append(-1)
+        }
+
+        return at
+    }
+
+    /// Finds the part a class is in, and those of all it reaches, once for
+    /// each (Tarjan's algorithm): in time that grows with the classes and
+    /// their edges.
+    fn findParts(_ start: Int) {
+        if partOf[start] >= 0 {
+            return
+        }
+
+        // Each class met, by its number: when, and the first met of those it
+        // leads back to, itself or one before it; those in no part yet; and
+        // the way to the class at hand, each with the edge it is to follow.
+        var met = [start: (order: 0, first: 0)]
+        var open = [start]
+        var way = [(at: start, next: 0)]
+        while let here = way.last {
+            let leaving = edges(here.at)
+            if here.next < leaving.count {
+                way[way.count - 1].next += 1
+                followed += 1
+                let target = leaving[here.next].target
+                if let before = met[target] {
+                    if partOf[target] < 0 && before.order < met[here.at]!.first {
+                        met[here.at]!.first = before.order
+                    }
+                } else if partOf[target] < 0 {
+                    met[target] = (order: met.count, first: met.count)
+                    open.append(target)
+                    way.append((at: target, next: 0))
+                }
+
+                continue
+            }
+
+            way.removeLast()
+            let place = met[here.at]!
+            if let from = way.last, place.first < met[from.at]!.first {
+                met[from.at]!.first = place.first
+            }
+
+            if place.first < place.order {
+                continue
+            }
+
+            // It leads back to none met before it: what is open from it on
+            // is its part.
+            var count = 0
+            var first = known.items[here.at].originalDefinition
+            while true {
+                let member = open.removeLast()
+                partOf[member] = parts.count
+                count += 1
+                let definition = known.items[member].originalDefinition
+                if CycleChecker.order(definition, first) < 0 {
+                    first = definition
+                }
+
+                if member == here.at {
+                    break
+                }
+            }
+
+            parts.append((count: count, first: first))
+        }
+    }
+
     /// The way round the classes a class is in a cycle with, when it is the
     /// first of them; none for any other.
     fn wayRound(_ type: NamedTypeSymbol) -> StrongStep[]? {
         // The classes that reach this one and that it reaches: the strongly
-        // connected set it is in, which is reported once, by its first member.
-        let start = TypeBinder.ownConstruction(type)
-        let reached = reachable(start)
-        if !reached.contains(start) {
+        // connected part it is in, which is reported once, by its first member.
+        let start = number(TypeBinder.ownConstruction(type))
+        findParts(start)
+        let part = parts[partOf[start]]
+        if part.count < 2 || CycleChecker.order(part.first, type) < 0 {
             return none
         }
 
-        var members: NamedTypeSymbol[] = []
-        for other in reached.items {
-            if !other.equals(start) && reachable(other).contains(start) {
-                members.append(other)
-            }
-        }
-
-        if members.isEmpty || members.contains(where: { CycleChecker.order($0.originalDefinition, type) < 0 }) {
-            return none
-        }
-
-        if let way = shortestWayRound(start), way.contains(where: { $0.field.isMutable }) {
+        let ways = waysOut(start)
+        if let way = shortestWayRound(ways), way.contains(where: { $0.field.isMutable }) {
             return way
         }
 
-        // Only a 'var' closes a way round: the shortest through one.
-        var group = [start]
-        group.append(contentsOf: members)
-        var best: StrongStep[]? = none
-        for from in group {
-            for edge in edges(from) {
-                if !edge.field.isMutable || !group.contains(where: { $0.equals(edge.target) }) {
-                    continue
-                }
-
-                guard let there = shortestPath(start, from), let back = shortestPath(edge.target, start) else {
-                    continue
-                }
-
-                var way = there
-                way.append(StrongStep(from: from, field: edge.field))
-                way.append(contentsOf: back)
-                if let known = best, known.count <= way.count {
-                    continue
-                }
-
-                best = way
-            }
-        }
-
-        return best
+        return shortestThroughVar(ways)
     }
 
-    /// The fewest fields that lead from one class to another; none when
-    /// none do, and none needed from a class to itself.
-    fn shortestPath(_ from: NamedTypeSymbol, _ to: NamedTypeSymbol) -> StrongStep[]? {
-        if from.equals(to) {
-            return []
-        }
-
-        var reached = ClassSet()
-        var cameFrom: StrongStep[] = []
-        var pending = [from]
-        var next = 0
-        while next < pending.count {
-            let current = pending[next]
-            next += 1
-            for edge in edges(current) {
-                if edge.target.equals(from) || !reached.add(edge.target) {
+    /// The shortest ways from a class to those it is in a cycle with. A way
+    /// between two of them goes through no other class.
+    fn waysOut(_ start: Int) -> WaysOut {
+        var ways = WaysOut(start)
+        var place = 0
+        while place < ways.classes.count {
+            for edge in edges(ways.classes[place]) {
+                followed += 1
+                if partOf[edge.target] != partOf[start] || ways.places[edge.target] != none {
                     continue
                 }
 
-                cameFrom.append(StrongStep(from: current, field: edge.field))
-                if edge.target.equals(to) {
-                    var path: StrongStep[] = []
-                    var at = edge.target
-                    while !at.equals(from) {
-                        guard let index = reached.index(at) else {
-                            fatalError("a class reached has a step it was reached by")
-                        }
+                ways.places[edge.target] = ways.classes.count
+                ways.classes.append(edge.target)
+                ways.cameFrom.append((place: place, field: edge.field))
+                ways.lengths.append(ways.lengths[place] + 1)
+            }
 
-                        let step = cameFrom[index]
-                        path.insert(step, at: 0)
-                        at = step.from
-                    }
+            place += 1
+        }
 
-                    return path
+        return ways
+    }
+
+    /// The steps of the way to the class at a place.
+    fn steps(_ ways: WaysOut, _ place: Int) -> StrongStep[] {
+        var steps: StrongStep[] = []
+        var at = place
+        while let (from, field) = ways.cameFrom[at] {
+            steps.append(StrongStep(from: known.items[ways.classes[from]], field: field))
+            at = from
+        }
+
+        steps.reverse()
+        return steps
+    }
+
+    /// The fewest fields that lead from a class back to itself through
+    /// another class; none when none do.
+    fn shortestWayRound(_ ways: WaysOut) -> StrongStep[]? {
+        for (place, current) in ways.classes.enumerated() {
+            for edge in edges(current) {
+                followed += 1
+                if edge.target == ways.classes[0] {
+                    var way = steps(ways, place)
+                    way.append(StrongStep(from: known.items[current], field: edge.field))
+                    return way
                 }
-
-                pending.append(edge.target)
             }
         }
 
         return none
+    }
+
+    /// The shortest way round through a 'var', which alone closes one; none
+    /// when there is no 'var' between two of the classes.
+    fn shortestThroughVar(_ ways: WaysOut) -> StrongStep[]? {
+        // How far each is from the start, found from there backward.
+        var into = Int[][](repeating: [], count: ways.classes.count)
+        for (place, current) in ways.classes.enumerated() {
+            for edge in edges(current) {
+                followed += 1
+                if let target = ways.places[edge.target] {
+                    into[target].append(place)
+                }
+            }
+        }
+
+        var back = Int[](repeating: -1, count: ways.classes.count)
+        back[0] = 0
+        var pending = [0]
+        var next = 0
+        while next < pending.count {
+            let at = pending[next]
+            next += 1
+            for from in into[at] where back[from] < 0 {
+                back[from] = back[at] + 1
+                pending.append(from)
+            }
+        }
+
+        var best: (length: Int, place: Int, edge: StrongEdge)? = none
+        for (place, current) in ways.classes.enumerated() {
+            for edge in edges(current) where edge.field.isMutable {
+                followed += 1
+                guard let target = ways.places[edge.target] else {
+                    continue
+                }
+
+                let length = ways.lengths[place] + 1 + back[target]
+                if best.map({ length < $0.length }) ?? true {
+                    best = (length: length, place: place, edge: edge)
+                }
+            }
+        }
+
+        guard let found = best else {
+            return none
+        }
+
+        var way = steps(ways, found.place)
+        way.append(StrongStep(from: known.items[ways.classes[found.place]], field: found.edge.field))
+        let rest = waysOut(found.edge.target)
+        way.append(contentsOf: steps(rest, rest.places[ways.classes[0]]!))
+        return way
     }
 
     /// A way down and a way back up among the fields of a kind and its
@@ -488,18 +617,17 @@ public final class CycleChecker {
     }
 
     /// True when a class is another or a subclass of it.
-    static fn isKindOf(_ type: NamedTypeSymbol, _ kind: NamedTypeSymbol) -> Bool {
-        var seen = Set<Symbol>()
-        var current: NamedTypeSymbol? = type.originalDefinition
-        while let at = current, seen.insert(at) {
-            if at === kind {
-                return true
-            }
+    static fn isKindOf(_ type: NamedTypeSymbol, _ kind: NamedTypeSymbol) -> Bool => CycleChecker.kinds(type).contains(kind)
 
+    /// The class itself and every one it is a subclass of.
+    static fn kinds(_ type: NamedTypeSymbol) -> Set<Symbol> {
+        var kinds = Set<Symbol>()
+        var current: NamedTypeSymbol? = type.originalDefinition
+        while let at = current, kinds.insert(at) {
             current = CycleChecker.superclass(at)?.originalDefinition
         }
 
-        return false
+        return kinds
     }
 
     /// The classes declared that are subclasses of a class, at any depth, in
@@ -542,91 +670,17 @@ public final class CycleChecker {
         return nameA < nameB ? -1 : 1
     }
 
-    /// The classes a class's objects hold strongly, step by step: every
-    /// class reachable, itself included only by a way through another.
-    fn reachable(_ start: NamedTypeSymbol) -> ClassSet {
-        if let known = reachableKnown.index(start) {
-            return reachableOf[known]
-        }
-
-        var reached = ClassSet()
-        var pending: NamedTypeSymbol[] = []
-        for edge in edges(start) {
-            if !edge.target.equals(start) && reached.add(edge.target) {
-                pending.append(edge.target)
-            }
-        }
-
-        var next = 0
-        while next < pending.count {
-            let current = pending[next]
-            next += 1
-            for edge in edges(current) {
-                if reached.add(edge.target) {
-                    pending.append(edge.target)
-                }
-            }
-        }
-
-        _ = reachableKnown.add(start)
-        reachableOf.append(reached)
-        return reached
-    }
-
-    /// The fewest fields that lead from a class back to itself through
-    /// another class; none when none do.
-    fn shortestWayRound(_ start: NamedTypeSymbol) -> StrongStep[]? {
-        // Each class reached, with the step it was reached by.
-        var reached = ClassSet()
-        var cameFrom: StrongStep[] = []
-        var pending: NamedTypeSymbol[] = []
-        for edge in edges(start) {
-            if !edge.target.equals(start) && reached.add(edge.target) {
-                cameFrom.append(StrongStep(from: start, field: edge.field))
-                pending.append(edge.target)
-            }
-        }
-
-        var next = 0
-        while next < pending.count {
-            let current = pending[next]
-            next += 1
-            for edge in edges(current) {
-                if edge.target.equals(start) {
-                    var cycle = [StrongStep(from: current, field: edge.field)]
-                    var at = current
-                    while !at.equals(start) {
-                        guard let index = reached.index(at) else {
-                            fatalError("a class reached has a step it was reached by")
-                        }
-
-                        let step = cameFrom[index]
-                        cycle.insert(step, at: 0)
-                        at = step.from
-                    }
-
-                    return cycle
-                }
-
-                if reached.add(edge.target) {
-                    cameFrom.append(StrongStep(from: current, field: edge.field))
-                    pending.append(edge.target)
-                }
-            }
-        }
-
-        return none
-    }
-
     /// The classes a class's stored fields, its superclasses' included, hold
     /// strongly, each with the field: each construction a field holds and
     /// those of the subclasses of it declared, but not the class's own kind,
     /// nor one nested too deeply, nor what a marked field holds ('keeps').
-    fn edges(_ type: NamedTypeSymbol) -> StrongEdge[] {
-        if let known = edgesKnown.index(type) {
-            return edgesOf[known]
+    fn edges(_ number: Int) -> StrongEdge[] {
+        if let found = edgesOf[number] {
+            return found
         }
 
+        let type = known.items[number]
+        let kinds = CycleChecker.kinds(type)
         var found: StrongEdge[] = []
         var seen = Set<Symbol>()
         var current: NamedTypeSymbol? = type
@@ -645,7 +699,7 @@ public final class CycleChecker {
                 for target in held.items {
                     // A generic class's object holding the class's own kind, a
                     // list of its children, is as an array of them.
-                    if CycleChecker.isKindOf(type, target.originalDefinition) || CycleChecker.depth(target) > CycleChecker.deepestConstruction
+                    if kinds.contains(target.originalDefinition) || CycleChecker.depth(target) > CycleChecker.deepestConstruction
                         || target.typeArguments.contains(where: { CycleChecker.mentionsKindOf($0, type) }) {
                         continue
                     }
@@ -654,15 +708,14 @@ public final class CycleChecker {
                     reached.append(contentsOf: subclassesHeld(target))
                     for each in reached {
                         if CycleChecker.depth(each) <= CycleChecker.deepestConstruction && targets.add(each) {
-                            found.append(StrongEdge(field: field, target: each))
+                            found.append(StrongEdge(field: field, target: self.number(each)))
                         }
                     }
                 }
             }
         }
 
-        _ = edgesKnown.add(type)
-        edgesOf.append(found)
+        edgesOf[number] = found
         return found
     }
 
@@ -1011,13 +1064,16 @@ struct ClassSet {
     }
 
     /// Adds 'type'; false when it was there already.
-    mutating fn add(_ type: NamedTypeSymbol) -> Bool {
-        if index(type) != none {
-            return false
+    mutating fn add(_ type: NamedTypeSymbol) -> Bool => place(type).isNew
+
+    /// Where 'type' is, added when it was not there.
+    mutating fn place(_ type: NamedTypeSymbol) -> (at: Int, isNew: Bool) {
+        if let at = index(type) {
+            return (at: at, isNew: false)
         }
 
         byDefinition[type.originalDefinition, default: []].append(items.count)
         items.append(type)
-        return true
+        return (at: items.count - 1, isNew: true)
     }
 }

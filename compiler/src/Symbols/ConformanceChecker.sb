@@ -101,12 +101,15 @@ public struct ConformanceChecker {
                     // A non-generic protocol is one symbol in every list
                     // that names it: which of them this is says where.
                     let site = ConformanceChecker.siteOf(type, baseType, program, conformances.count(where: { $0 === baseType }), duplicate: true)
-                    ConformanceChecker.report(
-                        diagnostics,
-                        .ERR_DuplicateConformance,
-                        site.at,
-                        "'\(site.name)' already conforms to '\(baseType.toDisplayString())'"
-                    )
+                    if !((site.at as? ExtensionSymbol).map({ program.misplaced.contains($0) }) ?? false) {
+                        ConformanceChecker.report(
+                            diagnostics,
+                            .ERR_DuplicateConformance,
+                            site.at,
+                            "'\(site.name)' already conforms to '\(baseType.toDisplayString())'"
+                        )
+                    }
+
                     conformances.append(baseType)
                     continue
                 }
@@ -1763,11 +1766,16 @@ public struct ConformanceChecker {
         for requirement in proto.members {
             if let function = requirement as? FunctionSymbol, function.isAbstract {
                 ConformanceChecker.checkFunction(type, proto, arguments, site, function, diagnostics, hasBuiltins)
+                ConformanceChecker.checkDefaults(type, proto, function, site, diagnostics)
                 continue
             }
 
             guard let field = requirement as? FieldSymbol else {
                 continue
+            }
+
+            if field.containingSymbol is NamedTypeSymbol {
+                ConformanceChecker.checkDefaults(type, proto, field, site, diagnostics)
             }
 
             if field.isAbstract {
@@ -1808,6 +1816,68 @@ public struct ConformanceChecker {
         if let ext = blamed, diagnostics.count > before {
             ext.refusedFor = site.name
         }
+    }
+
+    /// Of the defaults that a protocol's extensions give a type for one
+    /// requirement, the one of the extension that asks most is its witness.
+    /// Where none asks all the others do, nothing says which (S3008).
+    static fn checkDefaults(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ requirement: Symbol, _ site: ConformanceSite, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let given = proto.members(named: requirement.name).filter { $0.containingSymbol is ExtensionSymbol && ConformanceChecker.isLike($0, requirement) }
+        if given.count < 2 || !given.contains(where: { ($0.containingSymbol as? ExtensionSymbol)?.isConstrained == true }) {
+            return
+        }
+
+        let rule = WitnessRule(type, requirement)
+        var sight = ConformanceSight(type, proto)
+        let defaults = given.filter { sight.counts($0) && rule.allows($0) }
+        guard var best = defaults.first else {
+            return
+        }
+
+        for other in defaults.dropFirst(1) where Binder.moreAsked(other, best) === other {
+            best = other
+        }
+
+        guard let rival = defaults.first(where: { $0 !== best && Binder.moreAsked(best, $0) !== best }),
+            let one = best.containingSymbol as? ExtensionSymbol, let two = rival.containingSymbol as? ExtensionSymbol else {
+            return
+        }
+
+        // The type's own, or one of a protocol that refines this one, comes first.
+        for member in ConformanceChecker.findMembers(type, proto, requirement.name) where ConformanceChecker.isLike(member, requirement) {
+            let owner = ((member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol)?.originalDefinition
+            if owner.map({ $0.typeKind != .Protocol || $0 !== proto && Binder.refines($0, proto) }) ?? false, rule.allows(member) {
+                return
+            }
+        }
+
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_AmbiguousOverload,
+            site.at,
+            "'\(site.name)' has two defaults for '\(proto.name)''s '\(requirement.name)', of 'extension \(proto.name)\(ConformanceChecker.asked(one))' and of 'extension \(proto.name)\(ConformanceChecker.asked(two))', "
+            + "and neither extension asks all that the other does: declare its own '\(requirement.name)'"
+        )
+    }
+
+    /// Whether a member is of the requirement's kind, as an overload is not.
+    static fn isLike(_ member: Symbol, _ requirement: Symbol) -> Bool {
+        if let given = member as? FunctionSymbol, let wanted = requirement as? FunctionSymbol {
+            return given.functionKind == wanted.functionKind && given.isStatic == wanted.isStatic && given.typeParameters.count == wanted.typeParameters.count
+                && ConformanceChecker.sameLabels(given, wanted) && given.parameters.count == wanted.parameters.count
+        }
+
+        return member is FieldSymbol && requirement is FieldSymbol
+    }
+
+    /// An extension's 'where' clause, " where Self: K", or nothing.
+    static fn asked(_ ext: ExtensionSymbol) -> String {
+        var parts = ext.sameTypeRequirements.map { "\($0.left.toDisplayString()) == \($0.right.toDisplayString())" }
+        for each in ext.conformanceRequirements {
+            parts.append("\(each.subject.toDisplayString()): \(each.constraint.toDisplayString())")
+        }
+
+        return parts.isEmpty ? "" : " where \(parts.joined(separator: ", "))"
     }
 
     /// What a conformer makes an associated type, said or inferred, is held
@@ -1962,6 +2032,11 @@ public struct ConformanceChecker {
                 continue
             }
 
+            // An enum's operators are not those of the integer it is kept as.
+            if type.typeKind == .Enum && candidate.functionKind == .Operator, ((candidate.containingSymbol as? ExtensionSymbol)?.extendedType ?? candidate.containingSymbol as? NamedTypeSymbol)?.typeKind == .Builtin {
+                continue
+            }
+
             // One only some of the types the conformance covers have.
             if let condition = site.route.whyNot(candidate) {
                 partial = partial ?? (member: candidate, condition: condition)
@@ -2023,9 +2098,9 @@ public struct ConformanceChecker {
         }
 
         // An enum, or a union whose cases carry nothing, has an equality of
-        // its own, by case: that is its '=='.
-        if candidates.isEmpty && requirement.functionKind == .Operator && (requirement.name == "==" || requirement.name == "!=")
-            && (type.typeKind == .Enum || type.typeKind == .Union && !type.members.contains(where: { ($0 as? UnionCaseSymbol)?.hasPayload ?? false })) {
+        // its own, by case: that is its '=='. A builtin type's operators are
+        // the compiler's own too, where the library declares none.
+        if candidates.isEmpty && site.program.core.appliesBuiltin(requirement, to: type) {
             return
         }
 
@@ -2844,10 +2919,8 @@ public struct ConformanceChecker {
             }
 
             standIns[i].constraints = [expected(opaque.constraint)]
-            if let asking = opaque.constraint as? NamedTypeSymbol, asking.typeKind == .Protocol {
-                for (associated, said) in zip(asking.originalDefinition.associatedTypes, opaque.arguments) {
-                    same.append(SameTypeRequirement(AssociatedTypes.member(standIns[i], associated), expected(said)))
-                }
+            for (associated, type) in opaque.said {
+                same.append(SameTypeRequirement(AssociatedTypes.member(standIns[i], associated), expected(type)))
             }
         }
 
@@ -2873,7 +2946,7 @@ public struct ConformanceChecker {
             }
 
             if let opaque = parameter.opaqueParameter {
-                let asking = OpaqueTypeSymbol(actual(opaque.constraint), arguments: opaque.arguments.map(actual))
+                let asking = OpaqueTypeSymbol(actual(opaque.constraint), arguments: opaque.arguments.map(actual), argumentCounts: opaque.argumentCounts)
                 if !Conversions.satisfies(known.canonical(standIn), asking.constraint, known) || !Conversions.meetsArguments(known.canonical(standIn), asking, known) {
                     return more(opaque.toDisplayString())
                 }

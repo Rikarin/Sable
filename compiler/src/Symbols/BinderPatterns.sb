@@ -27,9 +27,12 @@ extension Binder {
             initializer = BoundError(declarator.node)
         }
 
+        // 'let (a, b) = r' of an '(Int, Int)&' takes apart what it refers to.
+        initializer = Binder.dereferenced(initializer)
+
         let saved = declaringMutable
         declaringMutable = isMutable
-        let pattern = bindPattern(declarator.pattern, declaredType ?? initializer.type)
+        let pattern = bindPattern(declarator.pattern, declaredType.map { Binder.readAs($0) } ?? initializer.type)
         declaringMutable = saved
 
         if !pattern.isIrrefutable && !Binder.containsErrorPattern(pattern) && !initializer.hasError {
@@ -156,11 +159,6 @@ extension Binder {
             let sides = bindAlternatives([either.left, either.right], { self.bindPattern($0, inputType) })
             let left = sides[0]
             let right = sides[1]
-
-            // A name either side binds is one value, of whichever matched:
-            // Sendable only if every side's is, which is not followed here.
-            Binder.clearSendable(left)
-            Binder.clearSendable(right)
             return BoundOrPattern(node, inputType, left, right)
         }
 
@@ -774,7 +772,9 @@ extension Binder {
             let found = lookupMemberOfKind(named, name, instance: true)
             let properties = found?.members.filter { $0 is FieldSymbol && !Binder.isStaticMember($0) } ?? []
             guard let from = found, !properties.isEmpty else {
-                error(.ERR_NameNotFound, field.nameToken.span, "'\(named.toDisplayString())' has no field named '\(name)'")
+                let isTypes = lookupMemberOfKind(named, name, instance: false)?.members.contains(where: { $0 is FieldSymbol && Binder.isStaticMember($0) }) ?? false
+                let why = isTypes ? ": '\(name)' is a member of the type, not of its values" : ""
+                error(.ERR_NameNotFound, field.nameToken.span, "'\(named.toDisplayString())' has no field named '\(name)'\(why)")
                 incomplete = true
                 continue
             }
@@ -874,7 +874,8 @@ extension Binder {
             asked.append(contentsOf: MatchArmSyntax.cast(arm)?.patterns.toArray() ?? MatchCaseBlockSyntax.cast(arm)?.patterns.toArray() ?? [])
         }
 
-        let subject = asAskedBy(asked, bindExpression(syntax.expression))
+        // A reference is matched as what it refers to (#4289).
+        let subject = asAskedBy(asked, Binder.dereferenced(bindExpression(syntax.expression)))
         var arms: BoundMatchArm[] = []
 
         var given = GivenValues(expectedType)
@@ -1034,7 +1035,8 @@ extension Binder {
     /// Alternatives of one case, '.A(let n) | .B(let n)' or 'case .A(let
     /// n), .B(let n)': each binds the same names, of the same types and with
     /// the same 'let' or 'var', and a name is one local, which has the value
-    /// of whichever alternative matched (#1099).
+    /// of whichever alternative matched (#1099). It is '@Sendable' only
+    /// where the value is in every alternative (#2551).
     fn bindAlternatives(_ alternatives: PatternSyntax[], _ bindOne: (PatternSyntax) -> BoundPattern) -> BoundPattern[] {
         if alternatives.count < 2 {
             return alternatives.map { bindOne($0) }
@@ -1044,10 +1046,16 @@ extension Binder {
         let outerEarlier = earlierAlternatives
         var bound: BoundPattern[] = []
         var first: LocalSymbol[] = []
+        var unsent: LocalSymbol[] = []
         for (i, alternative) in alternatives.enumerated() {
             alternativeNames = []
+            for local in first {
+                local.isSendable = false
+            }
+
             bound.append(bindOne(alternative))
             let names = alternativeNames ?? []
+            unsent.append(contentsOf: names.filter { !$0.isSendable })
             if i == 0 {
                 first = names
                 for local in names {
@@ -1077,6 +1085,10 @@ extension Binder {
                     "'\(local.name)' is bound by '\(alternative.node.text.trimmed())' but not by the first alternative of this case: every alternative binds the same names"
                 )
             }
+        }
+
+        for local in first {
+            local.isSendable = !unsent.contains(where: { $0 === local })
         }
 
         earlierAlternatives = outerEarlier
@@ -1180,19 +1192,6 @@ extension Binder {
 
         let member = bindPattern(pattern, remaining) as! BoundBindingPattern
         return Binder.typeTestPattern(pattern.node, subject, remaining, member.local)
-    }
-
-    /// Takes back what a '@Sendable' payload said of the names a pattern binds.
-    static fn clearSendable(_ pattern: BoundPattern) {
-        if let binding = pattern as? BoundBindingPattern {
-            binding.local.isSendable = false
-        }
-
-        for child in pattern.children {
-            if let nested = child as? BoundPattern {
-                Binder.clearSendable(nested)
-            }
-        }
     }
 
     static fn alternatives(_ pattern: BoundPattern, _ into: inout BoundPattern[]) {

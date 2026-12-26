@@ -10,6 +10,7 @@ import Sable.Serialize.Toml
 import Sable.Serialize.Xml
 import Sable.Serialize.Yaml
 import Sable.Testing
+import Sable.Time
 
 // What the formats' modules share, through each of them: one type written
 // and read by all, the paths and places of their errors, the numbers of the
@@ -635,8 +636,8 @@ fn aLargeNumberOfADocumentKeepsItsDigits() throws {
         let value = try Json.decode(JsonValue.self, from: digits)
         assertEqual(try Yaml.encode(value), digits + "\n")
         assertEqual(try Csv.encode([[value]], dialect: CsvDialect(hasHeader: false)), digits + "\r\n")
-        assertEqual(render(try Yaml.decode(JsonValue.self, from: digits)), digits)
-        assertEqual(render(try Cbor.decode(JsonValue.self, from: try Cbor.encode(value))), digits)
+        assertEqual((try Yaml.decode(JsonValue.self, from: digits)).text(), digits)
+        assertEqual((try Cbor.decode(JsonValue.self, from: try Cbor.encode(value))).text(), digits)
         assertEqual(try Json.encode(try Yaml.decode(YamlNode.self, from: digits)), digits)
         assertEqual(try Yaml.encode(try Json.decode(YamlNode.self, from: digits)), digits + "\n")
     }
@@ -696,8 +697,9 @@ fn whatIsFlattenedCannotWriteAKeyOfTheStructAroundItInAnyFormat() throws {
     let later = encodingErrors(Stamped<Placed> { value: Placed { at: 1 }, at: 2 })
     let free = encodingErrors(Account { role: "user", extra: ["Role": "admin", "team": "a"] })
     for name in format {
-        assertEqual(taken[name], "$: the key 'role' was written twice")
-        assertEqual(later[name], "$: the key 'at' was written twice")
+        let at = name == "CSV" ? "$[0]" : "$"
+        assertEqual(taken[name], "\(at): the key 'role' was written twice")
+        assertEqual(later[name], "\(at): the key 'at' was written twice")
         assertEqual(free[name], "none")
     }
 
@@ -833,7 +835,7 @@ fn whatIsNotFiniteIsNoNumbersDigits(_ value: F64, _ word: String) throws {
     try expectNotFinite(try MessagePackDecoder.parse(try MessagePack.encode(value)), word)
     try expectNotFinite(try TomlDecoder.parse("v = \(word)").field("v"), word)
     try expectNotFinite(try YamlDecoder.parse(try Yaml.encode(value)), word)
-    assertEqual(render(number(value)), "null")
+    assertEqual(JsonValue.Number(value: value).text(), "null")
 }
 
 fn expectNotFinite<D: Decoder>(_ decoder: D, _ word: String) throws {
@@ -853,11 +855,11 @@ fn aFormatsValueRoundsNoInteger() throws {
             _ = try Json.decode(TomlValue.self, from: text)
         }
         expectThrows(SerializeError.InvalidValue(path: "$.id", reason: "TOML has no integer as large as \(digits)")) {
-            _ = try Cbor.decode(TomlValue.self, from: try Cbor.encode(try parse(text)))
+            _ = try Cbor.decode(TomlValue.self, from: try Cbor.encode(try JsonValue.parse(text)))
         }
         let value = try Json.decode(CborValue.self, from: text)
         assertEqual(try Json.encode(value), text)
-        assertEqual(try Cbor.encode(value), try Cbor.encode(try parse(text)))
+        assertEqual(try Cbor.encode(value), try Cbor.encode(try JsonValue.parse(text)))
     }
 
     assertEqual(try Json.encode(try Json.decode(MessagePackValue.self, from: "[18446744073709551615]")), "[18446744073709551615]")
@@ -900,27 +902,27 @@ struct Around<T: Serializable> {
 fn aFlattenedValueOfAFormatHoldsOnlyWhatIsLeft() throws {
     let all = #"{"id":1,"name":"n","x":"1","deep":{"name":"m"}}"#
     let wanted = #"{"x":"1","deep":{"name":"m"}}"#
-    let tree = try parse(all)
+    let tree = try JsonValue.parse(all)
 
     let json = try Json.decode(Around<JsonValue>.self, from: all)
-    assertEqual(render(json.inner.rest), wanted)
+    assertEqual(json.inner.rest.text(), wanted)
     assertEqual(try Json.encode(json), all)
 
     let yaml = try Yaml.decode(Around<YamlNode>.self, from: try Yaml.encode(tree))
     assertEqual(try Json.encode(yaml.inner.rest), wanted)
-    assertEqual(render(try Yaml.decode(JsonValue.self, from: try Yaml.encode(yaml))), all)
+    assertEqual((try Yaml.decode(JsonValue.self, from: try Yaml.encode(yaml))).text(), all)
 
     let toml = try Toml.decode(Around<TomlValue>.self, from: try Toml.encode(tree))
     assertEqual(try Json.encode(toml.inner.rest), wanted)
-    assertEqual(render(try Toml.decode(JsonValue.self, from: try Toml.encode(toml))), all)
+    assertEqual((try Toml.decode(JsonValue.self, from: try Toml.encode(toml))).text(), all)
 
     let cbor = try Cbor.decode(Around<CborValue>.self, from: try Cbor.encode(tree))
     assertEqual(try Json.encode(cbor.inner.rest), wanted)
-    assertEqual(render(try Cbor.decode(JsonValue.self, from: try Cbor.encode(cbor))), all)
+    assertEqual((try Cbor.decode(JsonValue.self, from: try Cbor.encode(cbor))).text(), all)
 
     let pack = try MessagePack.decode(Around<MessagePackValue>.self, from: try MessagePack.encode(tree))
     assertEqual(try Json.encode(pack.inner.rest), wanted)
-    assertEqual(render(try MessagePack.decode(JsonValue.self, from: try MessagePack.encode(pack))), all)
+    assertEqual((try MessagePack.decode(JsonValue.self, from: try MessagePack.encode(pack))).text(), all)
 
     // Every key counts as read, of a field or of the rest.
     _ = try Toml.decode(Around<TomlValue>.self, from: try Toml.encode(tree), rejectUnknownMembers: true)
@@ -1009,4 +1011,304 @@ fn whatIsLeftOutIsReadBackAsNoneInEveryFormat() throws {
     let sparse = Sparse<Caller> { count: 1, lastValue: Caller { name: "z" }, retries: none }
     assertEqual(try Cbor.decode(Sparse<Caller>.self, from: try Cbor.encode(sparse)), sparse)
     assertEqual(try MessagePack.decode(Sparse<Caller>.self, from: try MessagePack.encode(sparse)), sparse)
+}
+
+// ---- Where a value is that is not encoded ---------------------------------------
+
+@derive(Serializable)
+struct Moment {
+    var name: String
+    var at: UtcDateTime
+}
+
+@derive(Serializable)
+union Entry {
+    Note(String)
+    Seen(moment: Moment)
+}
+
+@derive(Serializable)
+struct Calendar {
+    var id: Int
+    var held: [String: Int[]]
+
+    @serialize(flatten)
+    var more: More
+}
+
+@derive(Serializable)
+struct More {
+    var entries: Entry[]
+    var years: [String: Moment[]]
+}
+
+fn pathOf(_ body: () throws(SerializeError) -> Void) -> String {
+    do {
+        try body()
+    } catch .InvalidValue(let path, _) {
+        return path
+    } catch { }
+
+    return "no error"
+}
+
+/// The paths of the error, by each format that has one.
+fn pathsOf<T: Serializable>(_ value: T) -> String[] {
+    return [
+        pathOf(() throws(SerializeError) => { _ = try Json.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Json.encode(value, options: pretty(2)) }),
+        pathOf(() throws(SerializeError) => { _ = try Toml.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Yaml.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Yaml.encode(value, YamlPrintOptions(flow: true)) }),
+        pathOf(() throws(SerializeError) => { _ = try Cbor.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Cbor.encode(value, conformance: .Deterministic) }),
+        pathOf(() throws(SerializeError) => { _ = try MessagePack.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Xml.encode(value) }),
+    ]
+}
+
+// The path of what is not encoded is that of what is not decoded, though a
+// conformance written by hand asks the encoder for the error.
+@test
+fn anErrorsPathIsTheSameWhereItIsNotEncoded() {
+    let good = Moment(name: "a", at: .unixEpoch)
+    let bad = Moment(name: "b", at: .fromUnix(400000000000))
+    fn calendar(_ entries: Entry[], _ years: [String: Moment[]]) -> Calendar {
+        return Calendar(id: 1, held: ["a": [1, 2], "b": []], more: More(entries: entries, years: years))
+    }
+
+    let inCase = calendar([.Note("n"), .Seen(moment: good), .Seen(moment: bad)], [:])
+    // A payload of one value with a name is a struct of it.
+    assertEqual(pathsOf(inCase).filter { $0 != "$.entries[2].Seen.moment.at" }, [])
+    let inMap = calendar([.Note("n")], ["it's <2>": [good, good, bad]])
+    assertEqual(pathsOf(inMap).filter { $0 != "$.years['it\\'s <2>'][2].at" }, [])
+    assertEqual(pathsOf(calendar([], ["y": [bad]])).filter { $0 != "$.years.y[0].at" }, [])
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Csv.encode([good, good, bad]) }), "$[2].at")
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Csv.encode([[good.at], [good.at, bad.at]], dialect: CsvDialect(hasHeader: false)) }), "$[1][1]")
+}
+
+@test
+fn anEncoderSaysWhereTheNextValueGoes() {
+    fn paths<E: Encoder>(_ encoder: E) -> String[] {
+        var all: String[] = []
+        all.append(encoder.path)
+        try! encoder.beginMap(count: 2)
+        try! encoder.encodeKey("a")
+        all.append(encoder.path)
+        try! encoder.encodeInt(1)
+        try! encoder.encodeKey("b c")
+        try! encoder.beginSequence(count: 3)
+        all.append(encoder.path)
+        try! encoder.encodeInt(100000)
+        try! encoder.beginSequence(count: 1)
+        try! encoder.encodeString("x")
+        try! encoder.endSequence()
+        all.append(encoder.path)
+        try! encoder.encodeInt(3)
+        try! encoder.endSequence()
+        all.append(encoder.path)
+        try! encoder.endMap()
+        return all
+    }
+
+    let wanted = ["$", "$.a", "$['b c'][0]", "$['b c'][2]", "$"]
+    assertEqual(paths(JsonEncoder()), wanted)
+    assertEqual(paths(TomlEncoder()), wanted)
+    assertEqual(paths(YamlEncoder()), wanted)
+    assertEqual(paths(YamlEncoder(YamlPrintOptions(flow: true))), wanted)
+    assertEqual(paths(CborEncoder()), wanted)
+    assertEqual(paths(MessagePackEncoder()), wanted)
+    assertEqual(paths(XmlEncoder()), wanted)
+}
+
+@derive(Serializable)
+struct Priced {
+    var name: String
+    var price: F64
+}
+
+@derive(Serializable)
+struct Priceds {
+    var id: Int
+    var items: Priced[]
+}
+
+// What a format has not is said to be where it is.
+@test
+fn aValueAFormatHasNotIsSaidWhereItIs() {
+    let order = Priceds(id: 7, items: [Priced(name: "a", price: 1.5), Priced(name: "b", price: .nan)])
+    expectThrows(SerializeError.InvalidValue(path: "$.items[1].price", reason: "JSON has no nan")) {
+        _ = try Json.encode(order)
+    }
+    expectThrows(SerializeError.InvalidValue(path: "$.a[1].b", reason: "TOML has no integer as large as 18446744073709551615")) {
+        _ = try Toml.encode(["a": [["b": U64(1)], ["b": U64.max]]])
+    }
+    expectThrows(SerializeError.InvalidValue(path: "$.a[1]", reason: "TOML has no null")) {
+        _ = try Toml.encode(["a": [1, none]] as [String: Int?[]])
+    }
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Xml.encode(["a": ["b", "\u{1}"]]) }), "$.a[1]")
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Xml.encode(["a": ["\u{1}": 1]]) }), "$.a['\u{1}']")
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Csv.encode([["a": [1]]]) }), "$[0].a")
+}
+
+/// More arrays in one another than a word has bits.
+@test
+fn aPathIsAsDeepAsWhatIsOpen() {
+    let encoder = JsonEncoder()
+    var wanted = "$"
+    for i in 0..<150 {
+        if i % 3 == 0 {
+            try! encoder.beginMap(count: 1)
+            try! encoder.encodeKey("k")
+            wanted += ".k"
+        } else {
+            try! encoder.beginSequence(count: 2)
+            try! encoder.encodeNull()
+            wanted += "[1]"
+        }
+    }
+
+    assertEqual(encoder.path, wanted)
+}
+
+// One document in each format, whose tree is asked the same.
+@test
+fn everyTreeAnswersTheSameQuestions() throws {
+    let json = try JsonValue.parse("{\"on\": true, \"n\": -7, \"f\": 1.5, \"s\": \"x\", \"list\": [1, [2]]}")
+    let cbor = try CborValue.parse(try Cbor.encode(json))
+    let pack = try MessagePackValue.parse(try MessagePack.encode(json))
+    let toml = TomlValue.Table(table: try Toml.parse("on = true\nn = -7\nf = 1.5\ns = \"x\"\nlist = [1, [2]]"))
+    let yaml = try Yaml.parse("on: true\nn: -7\nf: 1.5\ns: x\nlist: [1, [2]]")
+
+    expect([json.count, cbor.count, pack.count, toml.count, yaml.count] == [5, 5, 5, 5, 5])
+    expect([json["on"]?.bool, cbor["on"]?.bool, pack["on"]?.bool, toml["on"]?.bool, yaml["on"]?.bool] == [true, true, true, true, true])
+    expect([json["n"]?.int, cbor["n"]?.int, pack["n"]?.int, toml["n"]?.int, yaml["n"]?.int] == [-7, -7, -7, -7, -7])
+    expect([json["n"]?.float, cbor["n"]?.float, pack["n"]?.float, toml["n"]?.float, yaml["n"]?.float] == [-7.0, -7.0, -7.0, -7.0, -7.0])
+    expect([json["f"]?.float, cbor["f"]?.float, pack["f"]?.float, toml["f"]?.float, yaml["f"]?.float] == [1.5, 1.5, 1.5, 1.5, 1.5])
+    expect([json["s"]?.string, cbor["s"]?.string, pack["s"]?.string, toml["s"]?.string, yaml["s"]?.string] == ["x", "x", "x", "x", "x"])
+    expect([json["list"]?.items?.count, cbor["list"]?.items?.count, pack["list"]?.items?.count, toml["list"]?.items?.count, yaml["list"]?.items.count] == [2, 2, 2, 2, 2])
+    expect([json["list"]?[1]?[0]?.int, cbor["list"]?[1]?[0]?.int, pack["list"]?[1]?[0]?.int, toml["list"]?[1]?[0]?.int, yaml["list"]?[1]?[0]?.int] == [2, 2, 2, 2, 2])
+    expect([json["s"]?.kindName, cbor["s"]?.kindName, pack["s"]?.kindName, toml["s"]?.kindName, yaml["s"]?.kindName] == ["a string", "a string", "a string", "a string", "a string"])
+    expect(json.members?.count == 5 && cbor.entries?.count == 5 && pack.entries?.count == 5 && toml.table?.count == 5 && yaml.entries.count == 5)
+    expect(JsonValue.Null.isNull && CborValue.Null.isNull && MessagePackValue.Null.isNull && YamlNode.null().isNull)
+}
+
+// What a value is not, it does not answer.
+@test
+fn aTreeAnswersNoneOfWhatItIsNot() throws {
+    let json = JsonValue.Text(value: "7")
+    let cbor = CborValue.Text(value: "7")
+    let pack = MessagePackValue.Text(value: "7")
+    let toml = TomlValue.Text(value: "7")
+    let yaml = YamlNode.string("7")
+
+    expect([json.int, cbor.int, pack.int, toml.int, yaml.int] == [none, none, none, none, none])
+    expect([json.float, cbor.float, pack.float, toml.float, yaml.float] == [none, none, none, none, none])
+    expect([json.bool, cbor.bool, pack.bool, toml.bool, yaml.bool] == [none, none, none, none, none])
+    expect([json.count, cbor.count, pack.count, toml.count, yaml.count] == [0, 0, 0, 0, 0])
+    expect(json.items == none && cbor.items == none && pack.items == none && toml.items == none)
+    expect(json.members == none && cbor.entries == none && pack.entries == none && toml.table == none)
+    expect(json["a"] == none && cbor["a"] == none && pack["a"] == none && toml["a"] == none && yaml["a"] == none)
+    expect(json[0] == none && cbor[0] == none && pack[0] == none && toml[0] == none && yaml[0] == none)
+    expect(!json.isNull && !cbor.isNull && !pack.isNull && !yaml.isNull)
+    expect([JsonValue.Null.string, CborValue.Null.string, MessagePackValue.Null.string, TomlValue.Integer(value: 1).string, YamlNode.null().string] == [none, none, none, none, none])
+
+    let list = JsonValue.Array(items: [.Null])
+    expect(list[-1] == none && list[1] == none && CborValue.Array(items: [.Null])[1] == none)
+    expect(MessagePackValue.Array(items: [.Null])[-1] == none && TomlValue.Array(items: [toml])[1] == none)
+}
+
+@test
+fn anIntegerPastAnIntIsAFloat() {
+    expect(CborValue.Negative(n: .max).float == -18446744073709551616.0 && CborValue.Negative(n: .max).int == none)
+    expect(CborValue.Unsigned(value: .max).float == 18446744073709551615.0)
+    expect(MessagePackValue.Unsigned(value: .max).float == 18446744073709551615.0 && MessagePackValue.Unsigned(value: .max).int == none)
+    expect([CborValue.Undefined.kindName, CborValue.Simple(value: 3).kindName, CborValue.Tagged(tag: 1, value: .Null).kindName, CborValue.Bytes(value: []).kindName] == ["undefined", "a simple value", "a tag", "bytes"])
+}
+
+// ---- Bytes ----------------------------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Blob {
+    var data: U8[]
+    var more: U8[]?
+    var parts: U8[][]
+    var named: [String: U8[]]
+}
+
+// The same, each byte a number, as a U8[] was written before.
+@derive(Serializable)
+struct Numbers {
+    var data: Int[]
+    var more: Int[]?
+    var parts: Int[][]
+    var named: [String: Int[]]
+}
+
+let blob = Blob { data: [1, 2, 250], more: [255], parts: [[], [0]], named: ["a": [9, 8]] }
+let blobInNumbers = Numbers { data: [1, 2, 250], more: [255], parts: [[], [0]], named: ["a": [9, 8]] }
+
+@test
+fn bytesAreBytesInEveryFormat() throws {
+    let json = try Json.encode(blob)
+    assertEqual(json, "{\"data\":\"AQL6\",\"more\":\"/w==\",\"parts\":[\"\",\"AA==\"],\"named\":{\"a\":\"CQg=\"}}")
+    assertEqual(try Json.decode(Blob.self, from: json), blob)
+    let toml = try Toml.encode(blob)
+    expect(toml.contains("data = \"AQL6\""), toml)
+    assertEqual(try Toml.decode(Blob.self, from: toml), blob)
+    let yaml = try Yaml.encode(blob)
+    expect(yaml.contains("data: !!binary AQL6"), yaml)
+    assertEqual(try Yaml.decode(Blob.self, from: yaml), blob)
+    let xml = try Xml.encode(blob)
+    expect(xml.contains("<data>AQL6</data>"), xml)
+    assertEqual(try Xml.decode(Blob.self, from: xml), blob)
+
+    let cbor = try Cbor.encode(blob)
+    expect(cbor.count < 40 && cbor[6..<10] == [0x43, 1, 2, 250], "\(cbor)")
+    assertEqual(try Cbor.decode(Blob.self, from: cbor), blob)
+    let pack = try MessagePack.encode(blob)
+    expect(pack.count < 45 && pack[6..<11] == [0xC4, 3, 1, 2, 250], "\(pack)")
+    assertEqual(try MessagePack.decode(Blob.self, from: pack), blob)
+}
+
+@test
+fn bytesAreReadFromNumbersToo() throws {
+    assertEqual(try Json.decode(Blob.self, from: try Json.encode(blobInNumbers)), blob)
+    assertEqual(try Toml.decode(Blob.self, from: try Toml.encode(blobInNumbers)), blob)
+    assertEqual(try Yaml.decode(Blob.self, from: try Yaml.encode(blobInNumbers)), blob)
+    assertEqual(try Xml.decode(Blob.self, from: try Xml.encode(blobInNumbers)), blob)
+    assertEqual(try Cbor.decode(Blob.self, from: try Cbor.encode(blobInNumbers)), blob)
+    assertEqual(try MessagePack.decode(Blob.self, from: try MessagePack.encode(blobInNumbers)), blob)
+    expectThrows(SerializeError.InvalidValue(path: "$[1]", reason: "out of a U8's range")) {
+        _ = try Json.decode(U8[].self, from: "[1,256]")
+    }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct BlobRow {
+    var id: Int
+    var data: U8[]
+    var more: U8[]?
+}
+
+// A CSV record's field holds no sequence, but bytes it does.
+@test
+fn bytesAreAFieldOfARecord() throws {
+    let rows = [BlobRow { id: 1, data: [1, 2, 250], more: none }, BlobRow { id: 2, data: [0], more: [7] }]
+    let text = try Csv.encode(rows)
+    expect(text.contains("1,AQL6,"), text)
+    assertEqual(try Csv.decode(BlobRow[].self, from: text), rows)
+}
+
+@test
+fn whatIsNoBytesSaysSo() {
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "'x' is not base64")) { _ = try Json.decode(U8[].self, from: "\"x\"") }
+    expectThrows(SerializeError.TypeMismatch(path: "$", expected: "a base64 string", found: "a number")) { _ = try Json.decode(U8[].self, from: "1") }
+    expectThrows(SerializeError.MissingField(path: "$.data")) { _ = try Json.decode(BlobRow.self, from: "{\"id\":1}") }
+}
+
+@test
+fn theSchemaOfBytesIsOfBytes() {
+    let schema = JsonSchema.of(BlobRow.self).schema.text()
+    expect(schema.contains("\"data\":{\"type\":\"string\",\"contentEncoding\":\"base64\"}"), schema)
 }

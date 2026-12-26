@@ -48,12 +48,11 @@ struct DeferredWork {
 /// imported individually, then imported modules, then the core module that
 /// every file sees.
 public final class TypeBinder {
-    /// True while the constraint of a 'some' is bound: its protocol may be
-    /// given its associated types.
+    /// True while the constraint of a 'some' or of a type parameter is
+    /// bound: its protocol may be given its associated types.
     static let primaryWanted: ThreadLocal<Bool> = ThreadLocal { false }
 
-    /// The associated types the constraint of the 'some' being bound gave
-    /// its protocol.
+    /// The associated types the constraint being bound gave its protocol.
     static let primaryArguments: ThreadLocal<TypeSymbol[]?> = ThreadLocal { none }
 
     unowned let compilation: Compilation
@@ -1264,11 +1263,37 @@ public final class TypeBinder {
                 )
             }
 
+            // It is known by its name alone, and so is one type whatever the
+            // type parameters around it are (#2231).
+            if let parameter = TypeBinder.parameterIn(structural) {
+                return self.error(
+                    .ERR_CircularAlias,
+                    target.node.span,
+                    "'\(aliasSymbol.name)' is defined in terms of itself, so it is one type and cannot use the type parameter '\(parameter.name)'; "
+                    + "declare a generic 'union' instead"
+                )
+            }
+
             recursive.structural = structural
             return recursive
         }
 
         self.`defer`(about: aliasSymbol, { self.exposes(aliasSymbol, aliasSymbol.type, target.node, "type") })
+    }
+
+    /// The first type parameter a type mentions.
+    static fn parameterIn(_ type: TypeSymbol) -> TypeParameterSymbol? {
+        if let parameter = type as? TypeParameterSymbol {
+            return parameter
+        }
+
+        for component in type.componentTypes {
+            if let found = TypeBinder.parameterIn(component) {
+                return found
+            }
+        }
+
+        return none
     }
 
     /// Whether a value of 'type' holds a 'recursive' inline: it, or a tuple,
@@ -1430,7 +1455,7 @@ public final class TypeBinder {
             let parts = TypeBinder.constraints(constraint, wrapped)
             wrapped.allowsNoncopyable = before
             for asked in parts {
-                for part in CompositionTypeSymbol.partsOf(self.bindConstraint(asked, ext, scope)) where !part.isError {
+                for part in CompositionTypeSymbol.partsOf(self.bindRequired(asked, of: wrapped, ext, scope)) where !part.isError {
                     ext.conformanceRequirements.append(ConformanceRequirement(wrapped, part))
                 }
             }
@@ -1536,7 +1561,7 @@ public final class TypeBinder {
             let constraints = TypeBinder.constraints(constraint, parameter)
             var bound: TypeSymbol[] = []
             for written in constraints {
-                for part in CompositionTypeSymbol.partsOf(bindConstraint(written, context, scope)) {
+                for part in CompositionTypeSymbol.partsOf(bindRequired(written, of: parameter, context, scope)) {
                     bound.append(part)
                     exposes(context, part, written.node, "type parameter '\(parameter.name)'")
                 }
@@ -1667,8 +1692,9 @@ public final class TypeBinder {
         return false
     }
 
-    /// A constraint's parts, without the '~Copyable' among them, which
-    /// instead lets the parameter stand for a move-only type (docs/03 §3.3).
+    /// A constraint's parts, where it 'asksInParts', without the '~Copyable'
+    /// among them, which instead lets the parameter stand for a move-only
+    /// type (docs/03 §3.3).
     static fn constraints(_ constraint: TypeSyntax, _ parameter: TypeParameterSymbol) -> TypeSyntax[] {
         if let suppressed = SuppressedTypeSyntax.cast(constraint.node), let simple = SimpleNameTypeSyntax.cast(suppressed.constraintType.node) {
             if simple.identifier.name == "Copyable" && simple.typeArgumentList == none {
@@ -1677,7 +1703,7 @@ public final class TypeBinder {
             }
         }
 
-        if let composition = CompositionTypeSyntax.cast(constraint.node), TypeBinder.containsSuppression(constraint) {
+        if let composition = CompositionTypeSyntax.cast(constraint.node), TypeBinder.asksInParts(constraint) {
             var all = TypeBinder.constraints(composition.left, parameter)
             for part in TypeBinder.constraints(composition.right, parameter) {
                 all.append(part)
@@ -1689,8 +1715,10 @@ public final class TypeBinder {
         return [constraint]
     }
 
-    static fn containsSuppression(_ type: TypeSyntax) -> Bool {
-        if SuppressedTypeSyntax.cast(type.node) != none {
+    /// Whether a composition's parts are bound one by one: with '~Copyable'
+    /// among them, or a protocol given its associated types (#4293).
+    static fn asksInParts(_ type: TypeSyntax) -> Bool {
+        if SuppressedTypeSyntax.cast(type.node) != none || SimpleNameTypeSyntax.cast(type.node)?.typeArgumentList != none {
             return true
         }
 
@@ -1698,7 +1726,7 @@ public final class TypeBinder {
             return false
         }
 
-        return TypeBinder.containsSuppression(composition.left) || TypeBinder.containsSuppression(composition.right)
+        return TypeBinder.asksInParts(composition.left) || TypeBinder.asksInParts(composition.right)
     }
 
     /// Whether a constraint says '~Copyable' among its parts.
@@ -1795,7 +1823,7 @@ public final class TypeBinder {
                     // An extension's are the extension's alone.
                     if let ext = context as? ExtensionSymbol {
                         for asked in parts {
-                            let bound = bindConstraint(asked, context, scope)
+                            let bound = bindRequired(asked, of: lifted, context, scope)
                             exposes(context, bound, asked.node, "'where' clause")
                             for part in CompositionTypeSymbol.partsOf(bound) where !part.isError && !isCircular(lifted, part, context, constraint.right.node) {
                                 ext.conformanceRequirements.append(ConformanceRequirement(lifted, part))
@@ -1807,7 +1835,7 @@ public final class TypeBinder {
 
                     var all = lifted.constraints
                     for part in parts {
-                        let t = bindConstraint(part, context, scope)
+                        let t = bindRequired(part, of: lifted, context, scope)
                         exposes(context, t, part.node, "'where' clause")
                         if !t.isError && !isCircular(lifted, t, context, constraint.right.node) {
                             all.append(t)
@@ -1821,7 +1849,7 @@ public final class TypeBinder {
 
             // What 'S.Element' is the same as is the type of a value.
             let isSame = constraint.operatorToken.kind == SableKind.EqualsEqualsToken.raw
-            let right = isSame ? bindValueType(constraint.right, context, scope) : bindConstraint(constraint.right, context, scope)
+            let right = isSame ? bindValueType(constraint.right, context, scope) : bindRequired(constraint.right, of: left, context, scope)
 
             if left.isError || right.isError {
                 continue
@@ -1832,15 +1860,7 @@ public final class TypeBinder {
 
             // 'S.Element == T' makes two types one; it is not a conformance.
             if isSame {
-                let requirement = SameTypeRequirement(left, right)
-                if let function = context as? FunctionSymbol {
-                    function.sameTypeRequirements.append(requirement)
-                } else if let type = context as? NamedTypeSymbol {
-                    type.sameTypeRequirements.append(requirement)
-                } else if let ext = context as? ExtensionSymbol {
-                    ext.sameTypeRequirements.append(requirement)
-                }
-
+                TypeBinder.require(SameTypeRequirement(left, right), of: context)
                 continue
             }
 
@@ -2191,11 +2211,12 @@ public final class TypeBinder {
 
         // 'Buf<Int, 4>': a value for a value generic parameter.
         if let literal = LiteralTypeSyntax.cast(node) {
-            if let value = try? I64.parse(literal.token.text.replacing("_", with: "")) {
+            let written = "\(literal.minusToken == none ? "" : "-")\(literal.token.text)"
+            if let value = try? I64.parse(written.replacing("_", with: "")) {
                 return ValueTypeArgumentSymbol(value)
             }
 
-            return error(.ERR_ValueGenericArgument, literal.node.span, "'\(literal.token.text)' is not a whole number a value generic parameter can be given")
+            return error(.ERR_ValueGenericArgument, literal.node.span, "'\(written)' is not a whole number a value generic parameter can be given")
         }
 
         if let slice = SliceTypeSyntax.cast(node) {
@@ -2313,17 +2334,27 @@ public final class TypeBinder {
         if let opaque = OpaqueTypeSyntax.cast(node) {
             // 'some Sequence<Int>': the arguments are the protocol's
             // associated types, in the order it declares them.
-            let wanted = TypeBinder.primaryWanted.value
-            let given = TypeBinder.primaryArguments.held
-            TypeBinder.primaryWanted.value = true
-            TypeBinder.primaryArguments.held = none
-            let constraint = bindType(opaque.constraintType, context, scope)
-            let arguments = TypeBinder.primaryArguments.held ?? []
-            TypeBinder.primaryWanted.value = wanted
-            TypeBinder.primaryArguments.held = given
-
+            // Each part of a composition may be given its own.
+            var written: TypeSyntax[] = []
+            TypeBinder.partsWritten(opaque.constraintType, &written)
+            let bound = written.map { bindPrimary($0, context, scope) }
+            let constraint = bound.count == 1 ? bound[0].0 : CompositionTypeSymbol(bound.map { $0.0 })
             if requireProtocol(constraint, "some", opaque.constraintType.node.span) {
-                return OpaqueTypeSymbol(constraint, arguments: arguments)
+                let parts = CompositionTypeSymbol.partsOf(constraint)
+                let given = parts.map { part in
+                    bound.filter { $0.0.equals(part) && !$0.1.isEmpty }.map { $0.1 }
+                }
+
+                for (part, several) in zip(parts, given) where several.count > 1 && !several.allSatisfy({ TypeSymbol.same($0, several[0]) }) {
+                    return error(
+                        .ERR_WrongTypeArgumentCount,
+                        opaque.node.span,
+                        "'\(part.toDisplayString())' is written twice here, with associated types that are not the same: no type is both"
+                    )
+                }
+
+                let arguments = given.flatMap { $0.first ?? [] }
+                return OpaqueTypeSymbol(constraint, arguments: arguments, argumentCounts: parts.count == 1 || arguments.isEmpty ? [] : given.map { $0.first?.count ?? 0 })
             }
 
             return ErrorTypeSymbol.instance
@@ -2626,7 +2657,7 @@ public final class TypeBinder {
 
         // 'T.Type' where a module is also called T, and declares no 'Type':
         // the metatype of the type, below.
-        if !nearer, let unit = compilation.resolveModule(full, scope), !(rightIsType && unit.members(named: "Type").isEmpty) {
+        if !nearer, let unit = compilation.moduleMeant(syntax, context, scope), !(rightIsType && unit.members(named: "Type").isEmpty) {
             full = unit.name
             guard let member = unit.members(named: right.identifier.name).first else {
                 return error(
@@ -2860,8 +2891,8 @@ public final class TypeBinder {
     /// 'Box<Int>' of 'Box<Int>.Held'; none where it is named from inside
     /// them, which gives it their own parameters.
     fn applyTypeArguments(_ symbol: Symbol, _ argumentList: TypeArgumentListSyntax?, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, outer: TypeSymbol[]? = none) -> TypeSymbol {
-        // Only the name a 'some' is written with may give a protocol's
-        // associated types; the names inside its arguments may not.
+        // Only the name a 'some' or a constraint is written with may give a
+        // protocol's associated types; the names inside its arguments may not.
         let primaryWanted = TypeBinder.primaryWanted.value
         TypeBinder.primaryWanted.value = false
         var arguments: TypeSymbol[] = []
@@ -2921,7 +2952,7 @@ public final class TypeBinder {
                 return error(
                     .ERR_WrongTypeArgumentCount,
                     span,
-                    "'\(proto.name)' has \(associated) associated type(s), which 'some \(proto.name)<…>' names in order, "
+                    "'\(proto.name)' has \(associated) associated type(s), which '\(proto.name)<…>' names in order, "
                     + "but \(arguments.count) were given"
                 )
             }
@@ -2971,6 +3002,15 @@ public final class TypeBinder {
                     .ERR_MissingTypeArguments,
                     span,
                     "'\(named.name)' takes \(expected) type argument(s)"
+                )
+            }
+
+            if named.typeKind == .Protocol && expected == 0, let associated = named.associatedTypes.first {
+                return error(
+                    .ERR_WrongTypeArgumentCount,
+                    span,
+                    "'\(named.name)' is not generic, and what its associated type '\(associated.name)' is can be said only after 'some' and in a type parameter's constraint, "
+                    + "'some \(named.name)<…>' and 'S: \(named.name)<…>': an 'any \(named.name)' holds one of any '\(associated.name)'"
                 )
             }
 
@@ -3216,6 +3256,62 @@ public final class TypeBinder {
         }
 
         return none
+    }
+
+    /// A protocol that may be given its associated types, 'Sequence<Int>',
+    /// and what it was given, in the order it declares them.
+    fn bindPrimary(_ written: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> (TypeSymbol, TypeSymbol[]) {
+        let wanted = TypeBinder.primaryWanted.value
+        let given = TypeBinder.primaryArguments.held
+        TypeBinder.primaryWanted.value = true
+        TypeBinder.primaryArguments.held = none
+        let constraint = bindType(written, context, scope)
+        let arguments = TypeBinder.primaryArguments.held ?? []
+        TypeBinder.primaryWanted.value = wanted
+        TypeBinder.primaryArguments.held = given
+        return (constraint, arguments)
+    }
+
+    /// The parts of a composition as they are written, 'A & B & C'.
+    static fn partsWritten(_ type: TypeSyntax, _ into: inout TypeSyntax[]) {
+        guard let composition = CompositionTypeSyntax.cast(type.node) else {
+            into.append(type)
+            return
+        }
+
+        TypeBinder.partsWritten(composition.left, &into)
+        TypeBinder.partsWritten(composition.right, &into)
+    }
+
+    /// What a declaration asks of a type: 'S: Sequence<Int>' is 'S: Sequence'
+    /// and says of S.Element, and of what it leaves out that has a default,
+    /// what 'some Sequence<Int>' does (#4293).
+    fn bindRequired(_ written: TypeSyntax, of subject: TypeSymbol, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
+        guard context is FunctionSymbol || context is NamedTypeSymbol || context is ExtensionSymbol else {
+            return bindConstraint(written, context, scope)
+        }
+
+        let (bound, arguments) = bindPrimary(written, context, scope)
+        let constraint = asked(bound, written.node)
+        if let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol {
+            let associated = proto.originalDefinition.associatedTypes
+            for (i, said) in arguments.enumerated() where i < associated.count {
+                TypeBinder.require(SameTypeRequirement(AssociatedTypes.member(subject, associated[i]), said), of: context)
+            }
+        }
+
+        return constraint
+    }
+
+    /// Adds a 'where A == B' to a declaration's own.
+    static fn require(_ requirement: SameTypeRequirement, of context: Symbol) {
+        if let function = context as? FunctionSymbol {
+            function.sameTypeRequirements.append(requirement)
+        } else if let type = context as? NamedTypeSymbol {
+            type.sameTypeRequirements.append(requirement)
+        } else if let ext = context as? ExtensionSymbol {
+            ext.sameTypeRequirements.append(requirement)
+        }
     }
 
     /// What a constraint asks: a protocol, a class, or several. An 'any P'

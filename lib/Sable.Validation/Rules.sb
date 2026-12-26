@@ -15,6 +15,10 @@ public struct Rules<T> {
     var all: Rule<T>[] = []
     var sets: String[] = []
 
+    // What fields are called, by their paths: every rule's here, a
+    // condition's and a dependent one's too.
+    var names: FieldNames = FieldNames()
+
     /// What a rule's failure means for the rules after it.
     public var cascade: CascadeMode = .Continue
 
@@ -82,7 +86,9 @@ public struct Rules<T> {
     /// Rules of the value itself.
     @discardable
     public mutating fn model() -> FieldRules<T, T> {
-        return add(FieldRules("", sets, ruleCascade, (value) => value))
+        let rule = add(FieldRules("", sets, ruleCascade, (value: T) => value))
+        rule.isOfWhole = true
+        return rule
     }
 
     /// A rule of the value itself: `r.must({ $0.start < $0.end }).message("It ends before it starts.")`.
@@ -163,12 +169,14 @@ public struct Rules<T> {
     fn inner() -> Rules<T> {
         var rules = Rules<T>()
         rules.sets = sets
+        rules.names = names
         rules.cascade = cascade
         rules.ruleCascade = ruleCascade
         return rules
     }
 
     mutating fn add<V>(_ rule: FieldRules<T, V>) -> FieldRules<T, V> {
+        rule.names = names
         all.append(rule)
         return rule
     }
@@ -207,9 +215,33 @@ public struct Rules<T> {
     /// Whether some rule may wait.
     public var mayWait: Bool => all.contains { $0.mayWait() }
 
+    /// Whether some rule is of the value itself.
+    var isOfWhole: Bool => all.contains { $0.isOfWhole }
+
+    /// Whether a rule is of a sensitive field, here or nested.
+    fn holdsSecret(_ seen: inout Type[]) -> Bool {
+        for rule in all {
+            if rule.holdsSecret(&seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Before the rule is run: if it is of the value itself, whether that
+    /// has a sensitive field. A group's rules are asked with all beside it.
+    fn prepare(_ rule: Rule<T>, _ run: ValidationRun) {
+        if rule.isOfWhole && !run.holdsSecret {
+            var seen: Type[] = []
+            run.holdsSecret = holdsSecret(&seen)
+        }
+    }
+
     fn run(_ value: T, at base: String, in run: ValidationRun) {
         let before = run.failures.count
         for rule in all {
+            prepare(rule, run)
             rule.run(value, at: base, in: run)
             if run.waits != none || cascade == .Stop && run.failures.count > before {
                 return
@@ -220,6 +252,7 @@ public struct Rules<T> {
     async fn runWaiting(_ value: T, at base: String, in run: ValidationRun) {
         let before = run.failures.count
         for rule in all {
+            prepare(rule, run)
             if rule.mayWait() {
                 await rule.runWaiting(value, at: base, in: run)
             } else {
@@ -231,4 +264,13 @@ public struct Rules<T> {
             }
         }
     }
+}
+
+// What fields are called (`FieldRules.named`), shared by the rules of one
+// value: a comparison says it of the other field, whose rules may come after
+// or not be there.
+final class FieldNames {
+    var byPath: [String: String] = [:]
+
+    init() { }
 }

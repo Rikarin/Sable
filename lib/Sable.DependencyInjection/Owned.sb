@@ -2,7 +2,12 @@ module Sable.DependencyInjection
 
 /// A service made in a scope of its own, which whoever has it ends:
 /// Autofac's `Owned<T>`. Disposing it disposes what was made for it, the
-/// service among them; so does letting go of it.
+/// service among them; so does letting go of it, whatever the service holds:
+/// a `() -> T`, a `LazyService` or the scope itself. What is made for it
+/// ends with it, so keep it, not its value alone.
+///
+/// Where something made for it is only AsyncDisposable, `disposeAsync` ends
+/// it; let go of instead, a task of its own does the waiting.
 ///
 /// ```sable
 /// class Report: Disposable {
@@ -19,7 +24,7 @@ module Sable.DependencyInjection
 ///     assert(!report.value.isOpen)
 /// }
 /// ```
-public final class Owned<Value>: Disposable {
+public final class Owned<Value>: Disposable, AsyncDisposable {
     /// The service.
     public let value: Value
     let scope: ServiceScope
@@ -29,9 +34,39 @@ public final class Owned<Value>: Disposable {
         self.scope = scope
     }
 
+    // Not left to the scope's own: what the service holds may lead back to it.
+    deinit {
+        if scope.disposals.mustWait {
+            scope.disposeSoon()
+        } else {
+            scope.dispose()
+        }
+    }
+
     /// Ends its scope: what was made in it is disposed, the last made first.
-    /// Again, nothing.
+    /// Again, nothing. What is only AsyncDisposable is a trap: `disposeAsync`
+    /// waits for it.
     public fn dispose() {
         scope.dispose()
+    }
+
+    /// Ends its scope as `dispose` does, waiting for each AsyncDisposable.
+    /// Again, nothing.
+    ///
+    /// ```sable
+    /// class Upload: AsyncDisposable {
+    ///     var isDone: Bool = false
+    ///     async fn disposeAsync() { isDone = true }
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addTransient(Upload.self) { _scope in Upload() }
+    /// let provider = try! services.build()
+    /// let upload = try! provider.withScope { scope in try scope.owned(Upload.self) }
+    /// await upload.disposeAsync()
+    /// assert(upload.value.isDone)
+    /// ```
+    public async fn disposeAsync() {
+        await scope.disposeAsync()
     }
 }

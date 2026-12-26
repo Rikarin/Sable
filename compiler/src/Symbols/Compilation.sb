@@ -69,6 +69,9 @@ public final class Compilation {
     var entryFile: SourceFile? = none
     var topLevelMainKnown: FunctionSymbol? = none
 
+    /// The attribute that gives each C name '@export' has given (S3223).
+    public var exportedNames: Dictionary<String, SyntaxNode> = [:]
+
     /// How many of its files' modules are entries of an interactive session
     /// (SourceFile.session), whose globals are the session's bindings: they
     /// live on the one thread the entries run on, and need not be Sendable.
@@ -103,6 +106,10 @@ public final class Compilation {
     /// declaration of theirs asking: Optional, which the compiler declares,
     /// and those taken from a library's symbols, checked there without it.
     public internal(set) var checkedForExtensions = Set<NamedTypeSymbol>()
+
+    /// The extensions reported for a conformance that is not theirs to
+    /// declare: that it is a second one too is not said.
+    var misplaced = Set<ExtensionSymbol>()
 
     public let syntaxTrees: SourceFile[]
     public let options: ParseOptions
@@ -435,6 +442,34 @@ public final class Compilation {
         }
 
         return getModule(dottedName)
+    }
+
+    /// The module the left side of a dotted type name names, 'Sable.Math' of
+    /// 'Sable.Math.Vector', or none where a type of the name is meant: one
+    /// may be called what a module is, 'String' above all (#3104). The
+    /// file's own module, and one it imports, comes first where it has the
+    /// member, one the file does not import only where the type has none.
+    fn moduleMeant(_ syntax: QualifiedNameSyntax, _ context: Symbol, _ scope: FileScope?) -> ModuleSymbol? {
+        guard let unit = resolveModule(Compilation.nameOf(syntax.left), scope) else {
+            return none
+        }
+
+        guard let file = scope else {
+            return unit
+        }
+
+        let name = syntax.right.identifier.name
+        let has = !unit.members(named: name).isEmpty
+        let near = unit === file.moduleSymbol || file.importedModules.contains(where: { $0 === unit })
+        if has && near {
+            return unit
+        }
+
+        guard let type = declaredType(syntax.left, context, scope) else {
+            return unit
+        }
+
+        return has && type.members(named: name).isEmpty ? unit : none
     }
 
     public fn getFileScope(_ tree: SourceFile) -> FileScope {
@@ -1872,17 +1907,26 @@ public final class Compilation {
             }
         }
 
-        // A union's value is one of its cases and that case's payload
-        // (SYNTAX.md §9): there is nowhere to keep a field beside them. A
+        // A union's value is one of its cases and that case's payload, and an
+        // enum's one of its cases (SYNTAX.md §9): there is nowhere to keep a
+        // field beside them. A protocol has no values of its own (#2588). A
         // lazy one has had its S3113 (declareLazy).
-        if let type = container as? NamedTypeSymbol, type.typeKind == .Union, !field.isStatic && !Symbol.hasModifier(modifiers, .LazyKeyword) && (!field.isComputed || keptInField) {
-            reportDeclaration(
-                .ERR_UnionStoredProperty,
-                binding.identifier.span,
-                keptInField
-                ? "'\(name)' keeps its value in 'field', which is storage, and a union has no stored properties: only its cases' payloads"
-                : "'\(name)' is stored, and a union has no stored properties: only its cases' payloads; make it computed or static"
-            )
+        if let type = container as? NamedTypeSymbol, !Symbol.hasModifier(modifiers, .LazyKeyword) {
+            let isCases = type.typeKind == .Union || type.typeKind == .Enum
+            if isCases && !field.isStatic && (!field.isComputed || keptInField) {
+                let has = type.typeKind == .Enum ? "an enum has no stored properties: its value is one of its cases" : "a union has no stored properties: only its cases' payloads"
+                reportDeclaration(
+                    .ERR_UnionStoredProperty,
+                    binding.identifier.span,
+                    keptInField ? "'\(name)' keeps its value in 'field', which is storage, and \(has)" : "'\(name)' is stored, and \(has); make it computed or static"
+                )
+            } else if type.typeKind == .Protocol && keptInField {
+                reportDeclaration(
+                    .ERR_UnionStoredProperty,
+                    binding.identifier.span,
+                    "'\(name)' keeps its value in 'field', which is storage, and a protocol has none: require it, '{ get set }', and let each type that conforms keep it"
+                )
+            }
         }
 
         // Each instance of a generic type would have one of its own, and
@@ -2826,7 +2870,7 @@ public final class Compilation {
             found = typeBinder.lookup(simple.identifier.name, container, scope, simple.node.span, report: false)
         } else if let qualified = QualifiedNameSyntax.cast(syntax.node) {
             let name = qualified.right.identifier.name
-            if let unit = resolveModule(Compilation.nameOf(qualified.left), scope) {
+            if let unit = moduleMeant(qualified, container, scope) {
                 found = unit.members(named: name).first
             } else {
                 found = declaredType(qualified.left, container, scope)?.members(named: name).first
@@ -2876,8 +2920,9 @@ public final class Compilation {
         recordDeclaration(declaration.node, ext)
         typeBinder.bindExtensionWhereClause(ext, declaration, scope)
 
-        // Once, however many extensions it has.
-        let undeclared = extended.extendedOptional != none ? declaration.baseTypes != none : isTakenFromInterface(extended)
+        // Once, however many extensions it has. A builtin type is declared
+        // nowhere, and what an extension conforms it to is checked here.
+        let undeclared = extended.extendedOptional != none || extended.typeKind == .Builtin ? declaration.baseTypes != none : isTakenFromInterface(extended)
         if undeclared && checkedForExtensions.insert(extended) {
             typeBinder.deferConformanceCheck(extended)
         }
@@ -2891,7 +2936,10 @@ public final class Compilation {
             typeBinder.defer(about: ext, [unowned self] {
                 for baseType in baseTypes.types {
                     let bound = self.typeBinder.bindType(baseType, ext, written)
-                    self.checkCoherence(extended, bound, written, baseType.node.span)
+                    if !self.checkCoherence(extended, bound, written, baseType.node.span) {
+                        self.misplaced.insert(ext)
+                    }
+
                     // Another extension's, whatever the conditions: a type
                     // that meets both would have two. (A named type's is
                     // found where its conformances are checked.)
@@ -2953,28 +3001,29 @@ public final class Compilation {
     /// third.
     ///
     /// docs/03 §3.2 takes the rule from Rust: it guarantees at most one
-    /// conformance per (type, protocol) pair globally.
-    fn checkCoherence(_ extended: NamedTypeSymbol, _ conformance: TypeSymbol, _ scope: FileScope?, _ span: TextSpan) {
+    /// conformance per (type, protocol) pair globally. False where it was
+    /// reported.
+    fn checkCoherence(_ extended: NamedTypeSymbol, _ conformance: TypeSymbol, _ scope: FileScope?, _ span: TextSpan) -> Bool {
         guard let proto = conformance as? NamedTypeSymbol, proto.typeKind == .Protocol else {
-            return
+            return true
         }
 
         guard let fileScope = scope else {
-            return
+            return true
         }
 
         let here = fileScope.moduleSymbol
         if let moduleSymbol = extended.containingModule, moduleSymbol === here {
-            return
+            return true
         }
 
         if let moduleSymbol = proto.containingModule, moduleSymbol === here {
-            return
+            return true
         }
 
         // The entries of a session are one module to this rule.
         if ModuleSymbol.areOne(extended.containingModule, here) || ModuleSymbol.areOne(proto.containingModule, here) {
-            return
+            return true
         }
 
         // Both may be of one module.
@@ -2990,6 +3039,8 @@ public final class Compilation {
             + "\(homes.map({ "'\($0)'" }).joined(separator: " or ")), "
             + "not here; wrap the type in a struct of your own instead"
         )
+
+        return false
     }
 
     /// Resolves the name an extension extends, without its arguments: the

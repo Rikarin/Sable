@@ -18,9 +18,31 @@ import Sable.Text
 /// assert(try! reader.next()! == .End)
 /// assert(try! reader.next() == none)
 /// ```
+///
+/// Where an item is next, it can be read as a type (`decode`), taken as its
+/// bytes (`encodedItem()`) or passed over (`skip()`) instead of by its
+/// tokens. Each is none (or false) where there is no item: at the end of the
+/// array or map open, whose `.End` is still to be read, and of the bytes.
+///
+/// ```sable
+/// // {"n": [1, 2], "v": 7}, then 5: a sequence of two.
+/// var items = CborReader([0xA2, 0x61, 0x6E, 0x82, 1, 2, 0x61, 0x76, 7, 5])
+/// assert(try! items.next()! == .BeginMap(count: 2))
+/// while let key = try! items.decode(String.self) {
+///     if key == "v" {
+///         assert(try! items.decode(Int.self)! == 7)
+///     } else {
+///         try! items.skip()
+///     }
+/// }
+/// assert(try! items.next()! == .End)
+/// assert(try! items.encodedItem()! == [5])
+/// assert(try! items.encodedItem() == none)
+/// ```
 public struct CborReader {
     let bytes: U8[]
     let maximumDepth: Int
+    let conformance: CborConformance
 
     // The arrays, maps and tags open: for each, its major type, how many
     // more items it holds (-1 for an indefinite length), and how many it
@@ -30,10 +52,13 @@ public struct CborReader {
     var counts: Int[] = []
     var at: Int = 0
 
-    /// A reader of the bytes, which may nest no deeper than that.
-    public init(_ bytes: U8[], maximumDepth: Int = SerializeLimits.maximumDepth) {
+    /// A reader of the bytes, which may nest no deeper than that. Where
+    /// `conformance` takes less than any CBOR, each item of the sequence is
+    /// checked whole before its first token is given.
+    public init(_ bytes: U8[], maximumDepth: Int = SerializeLimits.maximumDepth, conformance: CborConformance = .Lax) {
         self.bytes = bytes
         self.maximumDepth = maximumDepth
+        self.conformance = conformance
     }
 
     /// How many bytes have been read.
@@ -44,19 +69,99 @@ public struct CborReader {
 
     /// The next token; none at the end of the bytes, after a whole item.
     public mutating fn next() throws(SerializeError) -> CborToken? {
-        // Tags end with their item, silently.
-        while !left.isEmpty && left[left.count - 1] == 0 {
-            let major = majors[majors.count - 1]
+        endTags()
+        if !left.isEmpty && left[left.count - 1] == 0 {
             pop()
-            if major != 6 {
-                return .End
-            }
+            return .End
         }
 
         if at == bytes.count && majors.isEmpty {
             return none
         }
 
+        if conformance != .Lax && majors.isEmpty {
+            _ = try CborParser.parse(bytes, from: at, maximumDepth, conformance)
+        }
+
+        return try read(makesStrings: true)
+    }
+
+    // Tags end with their item, silently.
+    mutating fn endTags() {
+        while !left.isEmpty && left[left.count - 1] == 0 && majors[majors.count - 1] == 6 {
+            pop()
+        }
+    }
+
+    // Whether no item is next: what is open ends, or the bytes do.
+    mutating fn isAtEnd() -> Bool {
+        endTags()
+        if left.isEmpty {
+            return at == bytes.count
+        }
+
+        let more = left[left.count - 1]
+        return more == 0 || more < 0 && at < bytes.count && bytes[at] == 0xFF
+    }
+
+    /// Reads past the next item and all it holds, checked as `next()` would
+    /// but with no strings made of it; false where there is none.
+    @discardable
+    public mutating fn skip() throws(SerializeError) -> Bool {
+        if isAtEnd() {
+            return false
+        }
+
+        if conformance != .Lax && majors.isEmpty {
+            at = (try CborParser.parse(bytes, from: at, maximumDepth, conformance)).1
+            return true
+        }
+
+        let open = majors.count
+        _ = try read(makesStrings: false)
+        endTags()
+        while majors.count > open {
+            if left[left.count - 1] == 0 {
+                pop()
+            } else {
+                _ = try read(makesStrings: false)
+            }
+
+            endTags()
+        }
+
+        return true
+    }
+
+    /// The next item's bytes as they are, with all it holds, and its tags but
+    /// for one that `next()` has read; none where there is no item. It is
+    /// what `CborEncoder.encodeEncoded` puts in another document.
+    public mutating fn encodedItem() throws(SerializeError) -> U8[]? {
+        endTags()
+        let start = at
+        return try skip() ? bytes[start..<at].toArray() : none
+    }
+
+    /// The next item as a value of the type; none where there is no item. An
+    /// error's path is from the item (`$`), and one of the type's leaves the
+    /// reader after the item, to go on with the next. `rejectUnknownMembers`
+    /// is as in `Cbor.decode`.
+    public mutating fn decode<T: Serializable>(_ type: T.Type, rejectUnknownMembers: Bool = false) throws(SerializeError) -> T? {
+        if isAtEnd() {
+            return none
+        }
+
+        let (document, end) = try CborParser.parse(bytes, from: at, maximumDepth, majors.isEmpty ? conformance : .Lax, outer: majors.count)
+        at = end
+        count()
+        let root = CborDecoder(document, 0, parent: none, key: none, index: -1, scope: .root(rejectUnknownMembers: rejectUnknownMembers))
+        let value = try T.decode(from: root)
+        try root.requireEveryMemberRead()
+        return value
+    }
+
+    // The token at the position, where the end of a definite length is not.
+    mutating fn read(makesStrings: Bool) throws(SerializeError) -> CborToken {
         let start = at
         let head = try cborHead(bytes, at)
         if head.major == 8 {
@@ -66,7 +171,7 @@ public struct CborReader {
         }
 
         if head.major < 4 || head.major == 7 {
-            let token = try self.token(start, head)
+            let token = try self.token(start, head, makesStrings: makesStrings)
             count()
             return token
         }
@@ -92,8 +197,9 @@ public struct CborReader {
         return head.major == 4 ? .BeginArray(count: items) : .BeginMap(count: items)
     }
 
-    // The token of an item that holds no others, read past.
-    mutating fn token(_ start: Int, _ head: CborHead) throws(SerializeError) -> CborToken {
+    // The token of an item that holds no others, read past: of a string that
+    // is not to be made, any other.
+    mutating fn token(_ start: Int, _ head: CborHead, makesStrings: Bool) throws(SerializeError) -> CborToken {
         at = start + head.size
         if head.major == 0 {
             return .Unsigned(value: head.argument)
@@ -109,6 +215,10 @@ public struct CborReader {
 
         let found = try CborString(bytes, start, head)
         at = found.end
+        if !makesStrings {
+            return .Simple(value: 0)
+        }
+
         if head.major == 2 {
             return .Bytes(value: found.data(bytes))
         }

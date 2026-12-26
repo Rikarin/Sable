@@ -47,6 +47,7 @@ extension Binder {
 
         let symbol = FunctionSymbol("", containingSymbol, syntax.node, .Private, .Ordinary)
         symbol.isTaskBody = isTaskBody(syntax.node)
+        symbol.isAutoclosureBody = true
         symbol.parameters = []
         var thrown = type.thrownType
         if let unsettled = type.thrownType, isOpen(unsettled) {
@@ -65,6 +66,7 @@ extension Binder {
         // lets it throw; elsewhere it was reported as having nowhere to go.
         let closure = BoundClosure(syntax.node, FunctionTypeSymbol([], type.returnType, isAsync: false, thrownType: type.thrownType == none ? none : closureThrows), symbol, [], body)
         closure.isAutoclosure = true
+        closure.rethrowsOnly = closureRethrowsOnly
         return closure
     }
 
@@ -350,6 +352,7 @@ extension Binder {
         let outerNarrowing = enterNestedBody()
         let wrapsInferred = inferring && expected?.returnType is OptionalTypeSymbol
         let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures, wrapsInferred: wrapsInferred, destructured: destructured)
+        let rethrowsOnly = closureRethrowsOnly
         exitNestedBody(outerNarrowing)
 
         var types: TypeSymbol[] = []
@@ -370,6 +373,7 @@ extension Binder {
 
         let result = BoundClosure(syntax.node, type, symbol, captures, bound)
         result.givesNothing = inferring && closureGivesNothing
+        result.rethrowsOnly = rethrowsOnly
         record(syntax.node, result)
         return result
     }
@@ -531,6 +535,7 @@ extension Binder {
         // not throw is not a throwing closure, which is what 'rethrows'
         // reads.
         closureThrows = thrownInBody
+        closureRethrowsOnly = closureThrows != none && !threwOwnError
         checkErased(closureThrows)
         if conversions.erasesUnsent(closureThrows, declaredThrows) {
             // Said above, or vouched for by an 'unsafe' block.
@@ -565,8 +570,8 @@ extension Binder {
     /// leaves open ('inferringOptional'), that type's optional, the value
     /// wrapped. A 'Never' that is the closure's whole body says it returns
     /// nothing.
-    fn inferredResult(_ value: BoundExpression, _ syntax: SyntaxNode, neverIsVoid: Bool = true) -> BoundExpression {
-        if neverIsVoid && value.type.equals(core.never) {
+    fn inferredResult(_ value: BoundExpression, _ syntax: SyntaxNode) -> BoundExpression {
+        if value.type.equals(core.never) {
             returnType = core.void
             return value
         }
@@ -824,35 +829,15 @@ extension Binder {
         return openTypeParameters.contains(where: { $0 === parameter })
     }
 
-    /// True for a type with one inference has not settled in it: a closure
-    /// for '(T) -> U?' gives what its body gives, from which U is inferred,
-    /// as one for '(T) -> U' does.
+    /// True for a type with one inference has not settled in it, whatever
+    /// kind of type it is: a closure for '(T) -> U?' gives what its body
+    /// gives, from which U is inferred, as one for '(T) -> U' does.
     fn mentionsOpen(_ type: TypeSymbol) -> Bool {
         if type is TypeParameterSymbol {
             return isOpen(type)
         }
 
-        if let named = type as? NamedTypeSymbol {
-            return named.typeArguments.contains(where: { mentionsOpen($0) })
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return mentionsOpen(optional.underlyingType)
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            return mentionsOpen(array.elementType)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { mentionsOpen($0) })
-        }
-
-        if let function = type as? FunctionTypeSymbol {
-            return function.parameterTypes.contains(where: { mentionsOpen($0) }) || mentionsOpen(function.returnType)
-        }
-
-        return false
+        return type.componentTypes.contains(where: { mentionsOpen($0) })
     }
 
     // -----------------------------------------------------------------------
@@ -982,6 +967,31 @@ extension Binder {
             return BoundError(group.syntax, [opened])
         }
 
+        // 'f<300>': the instance written, as a call of it is (#6044).
+        if !group.isGiven, let written = Binder.explicitTypeArguments(group) {
+            guard let (counted, given) = giveTypeArguments(group, written, group.substitution ?? .empty) else {
+                return BoundError(group.syntax)
+            }
+
+            // Of several, those that can have them; where none can, the
+            // first says why.
+            diagnosticBag.suppress()
+            let fitting = counted.candidates.filter({ self.takesWritten($0, given, written.node.span) })
+            diagnosticBag.unsuppress()
+            if fitting.isEmpty {
+                _ = takesWritten(counted.candidates[0], given, written.node.span)
+                return BoundError(group.syntax)
+            }
+
+            let named = BoundFunctionGroup(group.syntax, counted.receiver, fitting)
+            named.isOptionalChain = counted.isOptionalChain
+            named.substitution = given
+            named.memberOf = group.memberOf
+            named.needSelf = group.needSelf
+            named.isGiven = true
+            return materialize(named, expected)
+        }
+
         // Of several instances of its protocol, the one of the type wanted.
         guard var substitution = instanceTaken(group, Binder.expand(expected) as? FunctionTypeSymbol) else {
             return BoundError(group.syntax)
@@ -1027,7 +1037,7 @@ extension Binder {
             chosen = only
 
             // Nothing says what a generic function's own type parameters are.
-            if let first = only.ownTypeParameters.first ?? Binder.unsaidOfType(only, substitution).first {
+            if let first = only.ownTypeParameters.first(where: { substitution.lookup($0) == none }) ?? Binder.unsaidOfType(only, substitution).first {
                 error(
                     .ERR_CannotInferTypeArgument,
                     group.syntax.span,
@@ -1047,7 +1057,14 @@ extension Binder {
             } else if group.candidates.count > 1 {
                 error(.ERR_AmbiguousOverload, group.syntax.span, "several overloads of '\(group.candidates[0].name)' could be meant here; say which with a type annotation")
             } else {
-                error(.ERR_TypeMismatch, group.syntax.span, "this function does not have the type wanted here")
+                // Named where both types are known, as an error type that
+                // differs is not seen where the function is written (#2595).
+                var types = ""
+                if let wanted = expected, !wanted.isError, Binder.expand(wanted) is FunctionTypeSymbol, group.candidates.count == 1, group.candidates[0].ownTypeParameters.isEmpty {
+                    types = ": \(Binder.describeMismatch(wanted, Binder.apply(group.candidates[0].functionType, substitution)))"
+                }
+
+                error(.ERR_TypeMismatch, group.syntax.span, "this function does not have the type wanted here\(types)")
             }
 
             return BoundError(group.syntax)
@@ -1105,15 +1122,49 @@ extension Binder {
         return reference
     }
 
+    /// Whether a function taken as a value can have the type arguments
+    /// written for it, held to what a call holds them to; reported where not.
+    fn takesWritten(_ function: FunctionSymbol, _ given: TypeSubstitution, _ span: TextSpan) -> Bool {
+        if let unmet = unmetRequirement(function, given) {
+            error(.ERR_NoMatchingOverload, span, "'\(Binder.calledName(function))' cannot be taken with these type arguments: \(unmet)")
+            return false
+        }
+
+        for parameter in function.typeParameters {
+            guard let argument = given.lookup(parameter) else {
+                continue
+            }
+
+            if let refusal = Copyability.refusal(parameter, argument, function.name) {
+                error(.ERR_NoncopyableTypeArgument, span, refusal)
+                return false
+            }
+
+            if let refusal = compilation.typeBinder.valueRefusal(parameter, argument, function.name) {
+                error(.ERR_ValueGenericArgument, span, refusal)
+                return false
+            }
+        }
+
+        if let refusal = compilation.typeBinder.sizeRefusal(function, given) {
+            error(.ERR_ArrayCapacity, span, refusal)
+            return false
+        }
+
+        return true
+    }
+
     /// 'T.make' or 'T.init' as a value, of a protocol's static member or
     /// initializer named through what Self stands for: which function it
     /// is, the conforming type's own, is known only where T is, as for a
     /// call. A closure that calls it, as '{ T.make($0) }' would, so that
     /// the call finds it as any call does: the specialized type's member,
     /// or its witness from T's table where the code is compiled once
-    /// (#717). Of the type wanted, where one is, converting what it takes
-    /// and gives as 'convertFunction' would, with no second closure. None
-    /// for any other function.
+    /// (#717). It takes and gives what the type wanted, where one is, does,
+    /// converting as 'convertFunction' would, with no second closure, and it
+    /// throws and waits as the function does: what may do either is made of
+    /// it as of any function, so that 'xs.map(T.make)' throws nothing
+    /// (#2513). None for any other function.
     fn typeMemberOfProtocol(_ group: BoundFunctionGroup, _ function: FunctionSymbol, _ substitution: TypeSubstitution, _ expected: TypeSymbol?) -> BoundExpression? {
         var owner = function.containingSymbol as? NamedTypeSymbol
         if let extended = function.containingSymbol as? ExtensionSymbol {
@@ -1139,7 +1190,10 @@ extension Binder {
         var converts = false
         if let wanted = Binder.expand(expected) as? FunctionTypeSymbol, wanted.parameterTypes.count == from.parameterTypes.count, !mentionsOpen(wanted),
             conversions.classify(from, wanted, false) != none {
-            to = wanted
+            to = FunctionTypeSymbol(wanted.parameterTypes, wanted.returnType, isAsync: from.isAsync, thrownType: from.thrownType)
+            to.inOutParameters = wanted.inOutParameters
+            to.escapingParameters = wanted.escapingParameters
+            to.sendableParameters = wanted.sendableParameters
             converts = true
         }
 
@@ -1324,7 +1378,7 @@ extension Binder {
     /// A 'some P' parameter's is settled as a declared one is: 'let f: (S)
     /// -> String = one' for 'fn one(_ x: some P)' as for '<T: P>(_ x: T)'.
     fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
-        var own = candidate.ownTypeParameters
+        var own = candidate.ownTypeParameters.filter { known.lookup($0) == none }
         own.append(contentsOf: Binder.unsaidOfType(candidate, known))
         if own.isEmpty {
             return known

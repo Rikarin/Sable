@@ -77,7 +77,7 @@ fn prettyHasALineEach() {
 fn stringsAreEscapedWhereTheyMustBe(_ text: String, _ json: String) {
     assertEqual(written { w in w.writeString(text) }, json)
     assertEqual(written { w in w.writeString(utf8: bytes(text)) }, json)
-    assertEqual(quote(text, false), json)
+    assertEqual(JsonValue.Text(value: text).text(), json)
     var reader = JsonReader(json)
     _ = try! reader.next()
     assertEqual(try! reader.string(), text)
@@ -140,8 +140,8 @@ fn anEncoderWritesLongTextsAndThePrinterUsesIt() {
     let long = "<é".repeated(3000)
     let json = written(PrintOptions(encoder: TextEncoder(.JavaScript))) { w in w.writeString(long) }
     expect(json == "\"" + "\\u003C\\u00E9".repeated(3000) + "\"")
-    let value = object([member("b", text("</script>")), member("a", array([text("&")]))])
-    expect(renderWith(value, PrintOptions(sortKeys: true, encoder: TextEncoder(.JavaScript))) == "{\"a\":[\"\\u0026\"],\"b\":\"\\u003C/script\\u003E\"}")
+    let value = JsonValue.Object(members: [Member("b", .Text(value: "</script>")), Member("a", .Array(items: [.Text(value: "&")]))])
+    expect(value.text(options: PrintOptions(sortKeys: true, encoder: TextEncoder(.JavaScript))) == "{\"a\":[\"\\u0026\"],\"b\":\"\\u003C/script\\u003E\"}")
 }
 
 @test
@@ -165,8 +165,8 @@ fn unsignedNumbersAndFloatsAreWrittenInFull() throws {
     }
 
     writer.writeEndArray()
-    let back = itemsOf(try parse(writer.toString()))
-    assertEqual(back.map({ asNumber($0)! }), [0.1, -2.5, 1e300, 5e-324, 3.0])
+    let back = (try JsonValue.parse(writer.toString())).items ?? []
+    assertEqual(back.map({ $0.float! }), [0.1, -2.5, 1e300, 5e-324, 3.0])
     for value in [.nan, .infinity, -F64.infinity] {
         expectThrows(saying: "$: JSON has no \(value)") { try writer.writeFloat(value) }
     }
@@ -205,7 +205,7 @@ fn commentsAreForARelaxedParser() throws {
     }
 
     assertEqual(compactText, "/*first*/[1/* é */,2]")
-    assertEqual(render(try parseWith(compactText, relaxed())), "[1,2]")
+    assertEqual((try JsonValue.parse(compactText, options: relaxed())).text(), "[1,2]")
     let indented = written(pretty(2)) { w in
         w.writeBeginObject()
         w.writeComment("a")
@@ -236,7 +236,7 @@ fn nestingIsKeptPastSixtyFour() throws {
 
     let text = writer.toString()
     assertEqual(writer.depth, 0)
-    assertEqual(render(try parse(text)), text)
+    assertEqual((try JsonValue.parse(text)).text(), text)
 }
 
 @test
@@ -263,11 +263,11 @@ fn whatIsWrittenIsFlushedAsItComes() throws {
     held.flush(to: &buffer)
     assertEqual(stream.writtenCount, sink.bytes.count)
     assertEqual(held.writtenCount, buffer.count)
-    let numbers = itemsOf(try parse(bytes: sink.bytes))
-    let texts = itemsOf(try parse(bytes: buffer.bytes))
+    let numbers = (try JsonValue.parse(bytes: sink.bytes)).items ?? []
+    let texts = (try JsonValue.parse(bytes: buffer.bytes)).items ?? []
     assertEqual(numbers.count, 1000)
-    assertEqual(asNumber(numbers[999])!, 999.0)
-    assertEqual(asText(texts[999])!, "999\n")
+    assertEqual(numbers[999].float!, 999.0)
+    assertEqual(texts[999].string!, "999\n")
 }
 
 final class Collected: AsyncWriter {
@@ -322,8 +322,8 @@ fn aWriterWritesDocumentsOneAfterAnother() {
 fn anyTreeComesBackTheSame() {
     forAll(Gen((choices) => tree(choices, 0)), cases: 200) { value in
         for options in [compact(), pretty(2), PrintOptions(asciiOnly: true, spaced: true), PrintOptions(indent: 3, tabs: true)] {
-            let written = renderWith(value, options)
-            expect(render(try parse(written)) == render(value), written)
+            let written = value.text(options: options)
+            expect((try JsonValue.parse(written)).text() == value.text(), written)
         }
     }
 }
@@ -332,15 +332,15 @@ fn tree(_ choices: Choices, _ depth: Int) -> JsonValue {
     let kind = choices.below(depth > 4 ? 4 : 6)
     let count = choices.below(5)
     if kind == 0 {
-        return number(Gen.float(in: -1e6...1e6).value(from: choices))
+        return .Number(value: Gen.float(in: -1e6...1e6).value(from: choices))
     }
 
     if kind == 1 {
-        return integer(Gen.number(in: -1000...999).value(from: choices))
+        return .integer(Gen.number(in: -1000...999).value(from: choices))
     }
 
     if kind < 4 {
-        return kind == 2 ? text(someText(choices)) : count == 0 ? null() : boolean(count > 2)
+        return kind == 2 ? .Text(value: someText(choices)) : count == 0 ? .Null : .Bool(value: count > 2)
     }
 
     if kind == 4 {
@@ -349,15 +349,15 @@ fn tree(_ choices: Choices, _ depth: Int) -> JsonValue {
             items.append(choices.span { tree(choices, depth + 1) })
         }
 
-        return array(items)
+        return .Array(items: items)
     }
 
     var members: Member[] = []
     for _ in 0..<count {
-        members.append(choices.span { member(someText(choices), tree(choices, depth + 1)) })
+        members.append(choices.span { Member(someText(choices), tree(choices, depth + 1)) })
     }
 
-    return object(members)
+    return .Object(members: members)
 }
 
 fn someText(_ choices: Choices) -> String {

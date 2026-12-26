@@ -3,7 +3,7 @@ module Sable.Serialize.Json
 import Sable.Serialize
 
 /// The Encoder that writes JSON, as it goes — no tree is built — compact,
-/// or indented when asked: a struct or a map as an object, a sequence as an
+/// or as `PrintOptions` say: a struct or a map as an object, a sequence as an
 /// array, bytes as a base64 string, a case that carries nothing as its name
 /// and one that does as `{"Name": payload}`. What `Json.encode` uses.
 ///
@@ -30,14 +30,22 @@ public final class JsonEncoder: Encoder {
     // The keys written, for what is flattened to write none again.
     var names: MemberNames = MemberNames()
 
-    /// An encoder writing compact JSON, or JSON indented by that many spaces.
-    public init(indent: Int = 0) {
-        self.writer = JsonWriter(options: indent > 0 ? pretty(indent) : compact())
+    // Of each object open, and not part of another, where its members start,
+    // for them to be put in the order of their keys: with `sortKeys` alone.
+    var sorting: JsonMembers[] = []
+    let sorts: Bool
+
+    /// An encoder writing compact JSON, or JSON as the options say. With
+    /// `sortKeys`, an object's members are put in order where it ends.
+    public init(options: PrintOptions = compact()) {
+        self.writer = JsonWriter(options: options)
+        self.sorts = options.sortKeys
     }
 
     // An encoder writing into the buffer's room.
-    init(indent: Int, reusing buffer: consuming U8[]) {
-        self.writer = JsonWriter(reusing: move buffer, options: indent > 0 ? pretty(indent) : compact())
+    init(options: PrintOptions, reusing buffer: consuming U8[]) {
+        self.writer = JsonWriter(reusing: move buffer, options: options)
+        self.sorts = options.sortKeys
     }
 
     /// The JSON written.
@@ -50,9 +58,12 @@ public final class JsonEncoder: Encoder {
         return writer.pending.toArray()
     }
 
+    /// Where the value encoded next goes: `$.items[3].name`.
+    public var path: String => writer.path
+
     fn beforeValue() throws(SerializeError) {
         if flattening {
-            throw .InvalidValue(path: "$", reason: "only a struct or a map can be flattened")
+            throw invalid("only a struct or a map can be flattened")
         }
     }
 
@@ -114,12 +125,27 @@ public final class JsonEncoder: Encoder {
         }
 
         writer.writeBeginObject()
+        if sorts {
+            sorting.append(JsonMembers())
+        }
+    }
+
+    fn write(key: String) {
+        if sorts {
+            sorting[sorting.count - 1].add(key, at: writer.count)
+        }
+
+        writer.writeKey(key)
     }
 
     fn closeObject() {
         let isPart = flattened.removeLast()
         names.close(flattened: isPart)
         if !isPart {
+            if sorts {
+                writer.sort(sorting.removeLast())
+            }
+
             writer.writeEndObject()
         }
     }
@@ -141,8 +167,11 @@ public final class JsonEncoder: Encoder {
 
     public fn encodeKey(_ key: String) throws(SerializeError) {
         try beforeValue()
-        try names.add(key)
-        writer.writeKey(key)
+        if !names.add(key) {
+            throw invalid(MemberNames.twice(key))
+        }
+
+        write(key: key)
     }
 
     public fn endMap() throws(SerializeError) {
@@ -156,8 +185,11 @@ public final class JsonEncoder: Encoder {
 
     public fn encodeField(_ key: String) throws(SerializeError) {
         try beforeValue()
-        try names.add(key)
-        writer.writeKey(key)
+        if !names.add(key) {
+            throw invalid(MemberNames.twice(key))
+        }
+
+        write(key: key)
     }
 
     public fn endStruct() throws(SerializeError) {
@@ -165,7 +197,10 @@ public final class JsonEncoder: Encoder {
     }
 
     public fn flattenNext() throws(SerializeError) {
-        try names.flattenNext()
+        if !names.flattenNext() {
+            throw invalid(MemberNames.counted)
+        }
+
         flattening = true
     }
 
@@ -182,5 +217,63 @@ public final class JsonEncoder: Encoder {
 
     public fn endCase() throws(SerializeError) {
         closeObject()
+    }
+}
+
+// An object's keys, and where what is written of each member starts, the
+// comma and the space before it included.
+struct JsonMembers {
+    var keys: String[] = []
+    var starts: Int[] = []
+
+    mutating fn add(_ key: String, at start: Int) {
+        keys.append(key)
+        starts.append(start)
+    }
+}
+
+extension JsonWriter {
+    // Puts the members of the object open, all that is written since its
+    // bracket, in the order of their keys, as `sortedMembers` has it; those of
+    // one key stay as they are.
+    mutating fn sort(_ members: JsonMembers) {
+        let keys = members.keys
+        var order = (0..<keys.count).toArray()
+        var isSorted = true
+        for i in 1..<keys.count.max(1) {
+            isSorted = isSorted && compareText(keys[i - 1], keys[i]) <= 0
+        }
+
+        if isSorted {
+            return
+        }
+
+        order.sort(by: { (a, b) in
+            let compared = compareText(keys[a], keys[b])
+            return compared < 0 || compared == 0 && a < b
+        })
+
+        // The first has no comma before it, and all others the same.
+        let starts = members.starts
+        let quotes = starts.map { quote(from: $0) }
+        var written: U8[] = []
+        for (i, member) in order.enumerated() {
+            written.append(contentsOf: i == 0 ? buffer[starts[0]..<quotes[0]] : buffer[starts[1]..<quotes[1]])
+            written.append(contentsOf: buffer[quotes[member]..<(member + 1 < starts.count ? starts[member + 1] : count)])
+        }
+
+        for i in 0..<written.count {
+            buffer[starts[0] + i] = written[i]
+        }
+    }
+
+    // Where the key's quote is, past the comma and the space before it.
+    fn quote(from start: Int) -> Int {
+        var i = start
+        while buffer[i] != 0x22 {
+            i += 1
+        }
+
+        return i
     }
 }

@@ -222,12 +222,15 @@ variables and `static` ones — are destroyed, the last made first, but for what
 So a `deinit` may write to a log, a counter or a registry in a global, whichever
 is declared first.
 
-An object whose initializer throws was never made. Its allocator marks it
-unmade (a flag bit, `sable_object_unmade`) before letting go of it, and its
+An object whose initializer throws was never made, unless the `super.init(…)`
+or `self.init(…)` it calls had returned by then: every field is set, and the
+object goes as any other does. The initializer marks one that was not as
+unmade (a flag bit, `sable_object_unmade`) as it throws, and its
 class's destroy function then runs no `deinit` and only destroys its fields:
 those set before the throw, as the rest are still empty (zero). A struct
 built in its initializer's slot is the same: the fields set are destroyed
-with the slot, and the empty ones are nothing to destroy.
+with the slot, and the empty ones are nothing to destroy; where `self.init(…)`
+built it, the slot holds a value, whose `deinit` runs.
 
 ### Cycles
 
@@ -341,7 +344,25 @@ let owned = move buffer   // forces a move of a copyable type; 'buffer' is dead 
 ```
 
 Useful to suppress a retain when you know the source is dead, and to express
-transfer in APIs.
+transfer in APIs. `f(move x)` and `f(x: move x)` are the same `move`.
+
+What it takes a value out of is this function's own to empty, and is dead
+after, so that a use of it is an error (S3057):
+
+- a local, and a parameter taken as `consuming`;
+- a stored field of a struct in one of those, or in a field of it, at any
+  depth, and an element of a tuple in one: `move p.a`, `move p.inner.a`,
+  `move t.0`. The other fields and elements stay usable.
+
+Any other place goes on having its value, so `move` of it is an error that says
+why (S3461, and S3058 or S3059 of a `@noncopy` value), never a copy: a parameter
+that is only lent, an `inout` one, `self` and its fields, a field of an object,
+a `static`, an element of an array, what a closure captures or a `T&` refers to,
+and a field of a struct that is `@noncopy` or is laid out inline.
+Of a value that holds no reference, an `Int` or a struct of them, `move` is a
+copy, as there is nothing to hand over, and the place may still be read; and of
+what is no place, the result of a call, it is the value itself. An array a closure
+shares is taken where no closure has it any more, and copied where one does.
 
 Of an optional a test has narrowed (docs/03 §3.5), `move p` gives what it holds,
 and `p` is dead after it: the way to take a `@noncopy` value out of a local or
@@ -360,6 +381,9 @@ what none names ending there. A part that can be copied may be matched by any
 pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
 `@noncopy` struct's fields, an array's elements and what an `indirect` case
 holds stay in it, and a pattern that would take one out says so (S3058).
+A union or an optional that the function is only lent, a parameter or `self`, is
+asked by `match`, `if case` and `if let` where it is: a name binds what it holds
+to read it, and nothing is taken.
 `move t.0` takes one element, and the others stay usable. `t.0.n` and
 `look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
 A class and a closure share theirs, so it is lent out of them and never taken.

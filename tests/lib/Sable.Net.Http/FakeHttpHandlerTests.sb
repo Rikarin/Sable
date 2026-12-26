@@ -81,7 +81,7 @@ fn aRequestIsRetriedAsThePolicySays() async throws {
     fake.respond(.tooManyRequests)
     fake.respond(.ok, text: "done")
     let clock = TestClock()
-    let retrying = RetryHandler(fake, clock: clock)
+    let retrying = RetryHandler(fake, clock: clock, random: { 1 })
     let client = HttpClient(retrying, timeout: none)
     let asking = Task.spawn { try? await client.getText("https://example.com/") }
     try await clock.waitForSleepers(1)
@@ -95,11 +95,11 @@ fn aRequestIsRetriedAsThePolicySays() async throws {
 @test
 fn theStandardPolicyStopsWhereItShould() throws {
     let get = HttpRequest(.get, try Url.parse("https://example.com/"))
-    expect(RetryHandler.standard(get, 1, .Ok(.ok)) == .Stop)
-    expect(RetryHandler.standard(get, 1, .Ok(.serviceUnavailable)) == .RetryAfter(Duration.seconds(1)))
-    expect(RetryHandler.standard(get, 3, .Ok(.badGateway)) == .RetryAfter(Duration.seconds(4)))
-    expect(RetryHandler.standard(get, 4, .Ok(.badGateway)) == .Stop)
-    expect(RetryHandler.standard(get, 1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
+    expect(RetryHandler.standard(get, 1, .Ok(HttpResponse(.ok))) == .Stop)
+    expect(RetryHandler.standard(get, 1, .Ok(HttpResponse(.serviceUnavailable))) == .BackOff(Duration.seconds(1)))
+    expect(RetryHandler.standard(get, 3, .Ok(HttpResponse(.badGateway))) == .BackOff(Duration.seconds(4)))
+    expect(RetryHandler.standard(get, 4, .Ok(HttpResponse(.badGateway))) == .Stop)
+    expect(RetryHandler.standard(get, 1, .Err(.Io(.TimedOut))) == .BackOff(Duration.seconds(1)))
     expect(RetryHandler.standard(get, 1, .Err(.Decode("x"))) == .Stop)
 }
 
@@ -116,7 +116,7 @@ fn theStandardPolicySendsAgainOnlyWhatMayBeSentTwice(_ method: String, _ hasKey:
 
     expect(request.isRepeatable == again)
     for status in [HttpStatus.serviceUnavailable, .tooManyRequests, .badGateway] {
-        expect((RetryHandler.standard(request, 1, .Ok(status)) != .Stop) == again)
+        expect((RetryHandler.standard(request, 1, .Ok(HttpResponse(status))) != .Stop) == again)
     }
 
     expect((RetryHandler.standard(request, 1, .Err(.Io(.TimedOut))) != .Stop) == again)
@@ -217,4 +217,105 @@ fn anAnswerMayWaitForAGate() async throws {
     expect(codes.contains(202) && codes.contains(204))
     await gate.send(7)
     expect(await slow.value == "7" && fake.pendingCount == 0)
+}
+
+@test
+fn aPolicyIsGivenTheResponsesFields() async throws {
+    var busy = HttpHeaders()
+    busy["Retry-After"] = "7"
+    busy["X-Shard"] = "2"
+    var response = HttpResponse(.tooManyRequests)
+    response.headers = busy
+    let get = HttpRequest(.get, try Url.parse("https://example.com/"))
+    expect(RetryHandler.standard(get, 1, .Ok(response)) == .RetryAfter(.seconds(7)))
+    let fake = FakeHttpHandler()
+    fake.respond(.tooManyRequests, headers: busy)
+    fake.respond(.ok, text: "done")
+    let seen: Mutex<String[]> = Mutex([])
+    let client = HttpClient(RetryHandler(fake, policy: { _, _, outcome in
+        guard case .Ok(let response) = outcome, let shard = response.headers["X-Shard"] else {
+            return .Stop
+        }
+
+        seen.withLock { $0.append(shard) }
+        return .RetryAfter(.zero)
+    }))
+
+    expect(try await client.getText("https://example.com/") == "done")
+    expect(seen.withLock { $0 } == ["2"])
+}
+
+@test(arguments: [(10, 1), (11, 2)])
+fn aDelayPastTheTimeAllAttemptsHaveIsNotWaited(_ within: Int, _ requests: Int) async throws {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable, always: true)
+    let client = HttpClient(RetryHandler(fake, clock: clock, within: .seconds(within), policy: { _, _, _ in .RetryAfter(.seconds(10)) }), timeout: none)
+    let sending = Task.spawn { (try? await client.get("https://example.com/"))?.status }
+    if requests == 2 {
+        try await clock.waitForSleepers()
+        await clock.advance(by: .seconds(10))
+    }
+
+    expect(await sending.value == .serviceUnavailable)
+    expect(fake.requests.count == requests)
+}
+
+// The errors of HTTP/2, HTTP/3 and QUIC as those of a connection's: by the
+// one rule there is.
+@test
+fn theStandardPolicyGoesByWhetherAnErrorIsTransient() throws {
+    let get = HttpRequest(.get, try Url.parse("https://example.com/"))
+    let errors: HttpError[] = [
+        .Io(.TimedOut), .Protocol(.refusedStream, "x"), .Http3(.requestRejected, "x"), .Quic(.Closed), .Tls(.Closed), .Proxy("x"),
+        .InvalidResponse("x"), .InvalidUrl("x"), .Tls(.PeerAlert(.handshakeFailure)), .TooManyRedirects(10), .Decode("x"),
+    ]
+    for (i, error) in errors.enumerated() {
+        expect(error.isTransient == (i < 7))
+        expect(RetryHandler.standard(get, 1, .Err(error)) == (i < 7 ? .BackOff(.seconds(1)) : .Stop), "\(error)")
+    }
+}
+
+@test(arguments: [(0.0, 500, 1000, 2000), (0.5, 750, 1500, 3000), (0.75, 875, 1750, 3500)])
+fn aBackOffIsDrawnFromHalfOfItToAll(_ drawn: F64, _ first: Int, _ second: Int, _ third: Int) async throws {
+    let clock = TestClock()
+    let began = clock.now()
+    let times: Mutex<Int[]> = Mutex([])
+    let fake = FakeHttpHandler()
+    fake.respond(always: true) { _ in
+        times.withLock { $0.append(clock.now().durationSince(began).totalMilliseconds) }
+        return HttpResponse(.serviceUnavailable)
+    }
+
+    let client = HttpClient(RetryHandler(fake, clock: clock, random: { drawn }), timeout: none)
+    let asking = Task.spawn { (try? await client.get("https://example.com/"))?.status }
+    // A millisecond at a time, so that each is seen when it comes.
+    for wait in [first, second, third] {
+        try await clock.waitForSleepers(1)
+        await clock.advance(by: .milliseconds(wait - 1))
+        expect(clock.sleeperCount == 1)
+        await clock.advance(by: .milliseconds(1))
+    }
+
+    expect(await asking.value == .serviceUnavailable)
+    expect(times.withLock { $0 } == [0, first, first + second, first + second + third])
+}
+
+@test
+fn whatIsAskedForIsNotDrawn() {
+    for drawn in [0.0, 0.3, 0.999] {
+        expect(RetryDecision.RetryAfter(.seconds(7)).delay(drawn: drawn) == .seconds(7))
+        expect(RetryDecision.Stop.delay(drawn: drawn) == none && RetryDecision.BackOff(.zero).delay(drawn: drawn) == .zero)
+        let longest = RetryDecision.BackOff(.max).delay(drawn: drawn)!
+        expect(longest <= .max && longest >= .max / 2 - .microseconds(1))
+    }
+}
+
+@test
+fn theStandardPolicyWaitsUntilTheDateItIsGiven() throws {
+    let get = HttpRequest(.get, try Url.parse("https://example.com/"))
+    var response = HttpResponse(.serviceUnavailable)
+    response.headers["Date"] = "Sun, 06 Nov 1994 08:49:30 GMT"
+    response.headers["Retry-After"] = "Sun, 06 Nov 1994 08:49:37 GMT"
+    expect(RetryHandler.standard(get, 1, .Ok(response)) == .RetryAfter(.seconds(7)))
 }

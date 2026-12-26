@@ -174,7 +174,7 @@ not the compiler's symbols:
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
 | `fields` | A type's stored fields: name, type, `var` or `let`, `isPublic`, `isSettable` (where it can be read: `private(set)` is not), whether it has a default, its attributes |
 | `cases` | A union's cases and their payloads, or an enum's cases and their raw values |
-| `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure` and `isEscaping`. A `Member`'s are the same |
+| `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure`, `isEscaping` and `isSendable`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |
 | `isAsync`, `throws` | A function's effects |
 | `imports` | The imports of the file it is in |
@@ -194,6 +194,8 @@ compiler resolved it to:
 | `arguments` | Its generic arguments; an optional's or an array's element; a dictionary's key and value; a function's parameters, then its result |
 | `qualifiedName` | Its name with those of the types it is in: `Outer.Inner` |
 | `suffix` | An array's brackets, `[]` or `[:]`; a function's `async` and `throws` |
+| `argumentMarks` | What it says of each of its `arguments`: a tuple's label, or a function parameter's `inout`, `@escaping` and `@Sendable`; else `""` |
+| `thrown` | The one type a function says that it throws; empty for `throws` alone |
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |
 | `conformances` | Every protocol it conforms to, by name |
 | `attributes` | The attributes on its declaration, by name |

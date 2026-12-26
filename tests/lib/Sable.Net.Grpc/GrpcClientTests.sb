@@ -1246,3 +1246,135 @@ fn theServerIsToldWhatIsLeftOfTheDeadline() async throws {
     let left = GrpcCallOptions.parseTimeout(fake.requests[0].headers["grpc-timeout"]!)!
     expect(left <= .hours(1) - .milliseconds(20) && left > .zero, "\(left)")
 }
+
+// ---- How a call ended, for an interceptor and for a unary call (#3560) --------
+
+/// An interceptor of a name that writes down what it is told.
+struct Watching: GrpcClientInterceptor {
+    let name: String
+    let told: Mutex<String[]>
+
+    fn intercept(_ method: String, _ metadata: inout HttpHeaders) async throws(GrpcStatus) {
+        told.withLock { $0.append("\(name) begins") }
+    }
+
+    fn ended(_ method: String, _ status: GrpcStatus, headers: HttpHeaders, trailers: HttpHeaders, after time: Duration) {
+        expect(method == "/grpc.health.v1.Health/Check" && time >= .zero)
+        told.withLock { $0.append("\(name) \(status.code.name) \(headers["x-from"] ?? "-") \(trailers["x-cost"] ?? "-")") }
+    }
+}
+
+/// A response with metadata and trailers, of the status.
+fn respondWithMore(_ fake: FakeHttpHandler, _ status: Int = 0) {
+    fake.respond({ _ in
+        let body = HttpBody(bytes: status == 0 ? framed([GrpcHealthCheckResponse(status: .Serving)]) : [])
+        var trailers = grpcFields(status)
+        trailers.add("x-cost", "3")
+        body.trailers = trailers
+        var headers = grpcFields()
+        headers.add("x-from", "a")
+        return HttpResponse(.ok, headers: headers, body: body)
+    })
+}
+
+/// A channel whose two interceptors write what they are told.
+fn watchedChannel(_ fake: FakeHttpHandler, _ told: Mutex<String[]>, _ change: (inout GrpcChannelOptions) -> () = { _ in }) throws -> GrpcChannel {
+    var options = GrpcChannelOptions()
+    options.interceptors = [Watching(name: "one", told: told), Watching(name: "two", told: told)]
+    change(&options)
+    return try GrpcChannel("http://127.0.0.1:1", over: fake, options: options)
+}
+
+/// Before the caller has the response, each is told of the end, the last
+/// first, with the metadata and the trailers.
+@test(arguments: [0, 5])
+fn interceptorsAreToldHowACallEnded(_ status: Int) async throws {
+    let told = Mutex<String[]>([])
+    let fake = FakeHttpHandler()
+    respondWithMore(fake, status)
+    let channel = try watchedChannel(fake, told)
+    _ = try? await Health.unary(channel, method, GrpcHealthCheckRequest())
+    let name = status == 0 ? "OK" : "NOT_FOUND"
+    expect(told.withLock { $0 } == ["one begins", "two begins", "two \(name) a 3", "one \(name) a 3"])
+}
+
+/// Once, for a call that is tried again, refused by the next interceptor,
+/// canceled, let go of, or that never had a response.
+@test(arguments: ["tried again", "refused", "canceled", "let go of", "unanswered"], timeout: .seconds(60))
+fn interceptorsAreToldOnceOfACallsEnd(_ how: String) async throws {
+    let told = Mutex<String[]>([])
+    let fake = FakeHttpHandler()
+    if how == "tried again" {
+        fake.respond(.ok, headers: pushback(14, "0"))
+        fake.respond(.ok, headers: pushback(14, "0"))
+    }
+
+    respondWithMore(fake)
+    let channel = try watchedChannel(fake, told) { options in
+        if how == "tried again" {
+            options.serviceConfig = try! .parse(retryConfig(attempts: "3"))
+        } else if how == "refused" {
+            options.interceptors.append(Refuse())
+        }
+    }
+
+    match how {
+        case "tried again" => { _ = try await Health.unary(channel, method, GrpcHealthCheckRequest()) }
+        case "refused"     => { _ = try? await Health.start(channel, method) }
+        case "canceled" => {
+            let call = try await Health.start(channel, method)
+            call.cancel()
+            call.cancel()
+        }
+        case "let go of" => { _ = try await Health.start(channel, method) }
+        default => {
+            let refusing = try GrpcChannel("http://127.0.0.1:1", over: Refused(), options: channel.options)
+            _ = try? await Health.unary(refusing, method, GrpcHealthCheckRequest())
+        }
+    }
+
+    let ends = told.withLock { $0 }.filter { !$0.hasSuffix("begins") }.map { $0.split(' ')[0..<2].joined(separator: " ") }
+    let name = match how {
+        case "tried again" => "OK"
+        case "refused"     => "PERMISSION_DENIED"
+        case "unanswered"  => "UNAVAILABLE"
+        default            => "CANCELLED"
+    }
+
+    expect(ends == ["two \(name)", "one \(name)"], "\(ends)")
+}
+
+/// A unary call's metadata and trailers are there, whether it succeeds or
+/// not.
+@test(arguments: [0, 5])
+fn aUnaryCallHasItsMetadataAndTrailers(_ status: Int) async throws {
+    let fake = FakeHttpHandler()
+    respondWithMore(fake, status)
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: fake)
+    let call = try await Health.unaryCall(channel, method, GrpcHealthCheckRequest())
+    expect(try await call.headers()["x-from"] == "a")
+    if status == 0 {
+        expect(try await call.response().status == .Serving)
+    } else {
+        await expectThrows(GrpcStatus(.notFound, "said so")) { _ = try await call.response() }
+    }
+
+    expect(call.trailers["x-cost"] == "3" && call.status?.code.rawValue == status)
+}
+
+/// A server that answers it with none, or two.
+@test(arguments: [0, 2])
+fn aUnaryCallOfNotOneResponseIsAnError(_ count: Int) async throws {
+    let fake = FakeHttpHandler()
+    fake.respond({ _ in
+        let body = HttpBody(bytes: framed(GrpcHealthCheckResponse[](repeating: GrpcHealthCheckResponse(), count: count)))
+        body.trailers = grpcFields(0)
+        return HttpResponse(.ok, headers: grpcFields(), body: body)
+    })
+
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: fake)
+    let call = try await Health.unaryCall(channel, method, GrpcHealthCheckRequest())
+    let failure = await expectThrows(GrpcStatus.self) { _ = try await call.response() }
+    expect(failure?.code == .internalError)
+    expect(call.status?.code == (count == 0 ? .ok : .internalError))
+}

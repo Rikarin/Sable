@@ -11,6 +11,122 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
+/// What an argument bound as a question was, and where.
+struct AnsweredQuestion {
+    let place: QuestionPlace
+    let answer: BoundExpression
+
+    /// How many errors it had, which were not said.
+    let errors: Int
+
+    /// Whether something in it throws or waits, which asks more of the code
+    /// around it than a type.
+    let hasEffects: Bool
+
+    init(_ place: QuestionPlace, _ answer: BoundExpression, errors: Int, hasEffects: Bool) {
+        self.place = place
+        self.answer = answer
+        self.errors = errors
+        self.hasEffects = hasEffects
+    }
+}
+
+/// What the types in an expression follow from besides what is written: the
+/// names in sight, what tests have said of them, the function or closure
+/// around it, and the type parameters being inferred.
+struct QuestionPlace {
+    let inSight: Int
+    let home: Symbol?
+    let known: Narrowings[]
+    let open: TypeParameterSymbol[]
+    let effects: Effects
+
+    init(_ binder: Binder) {
+        effects = binder.saveEffects()
+        inSight = binder.locals.last.map({ $0.inSight }) ?? 0
+        known = binder.narrowed.filter { !$0.isEmpty }
+        var asked = binder.openTypeParameters
+        asked.append(contentsOf: binder.ownerTypeParameters)
+        open = asked
+        var around: Symbol? = binder.containingSymbol
+        while let function = around as? FunctionSymbol, function.isAutoclosureBody {
+            around = function.containingSymbol
+        }
+
+        home = around
+    }
+
+    fn isSame(as other: QuestionPlace) -> Bool {
+        if inSight != other.inSight || home !== other.home || open.count != other.open.count {
+            return false
+        }
+
+        for i in 0..<open.count {
+            if open[i] !== other.open[i] {
+                return false
+            }
+        }
+
+        return QuestionPlace.agree(known, other.known)
+    }
+
+    /// Whether what throws or waits is marked and let out alike in both.
+    fn mayAsMuch(as other: QuestionPlace) -> Bool {
+        if effects.isAsync != other.effects.isAsync || effects.rethrowing != other.effects.rethrowing {
+            return false
+        }
+
+        if effects.tryDepth > 0 != (other.effects.tryDepth > 0) || effects.awaitDepth > 0 != (other.effects.awaitDepth > 0) || effects.catchDepth > 0 != (other.effects.catchDepth > 0) {
+            return false
+        }
+
+        guard let mine = effects.thrown, let others = other.effects.thrown else {
+            return effects.thrown == none && other.effects.thrown == none
+        }
+
+        return mine.equals(others)
+    }
+
+    /// Whether two lists of what is known say the same, in as many frames or
+    /// not: a closure's body has one for all those around it.
+    static fn agree(_ first: Narrowings[], _ second: Narrowings[]) -> Bool {
+        if first.isEmpty || second.isEmpty {
+            return first.isEmpty && second.isEmpty
+        }
+
+        let one = QuestionPlace.together(first)
+        let other = QuestionPlace.together(second)
+        if one.count != other.count {
+            return false
+        }
+
+        for (symbol, types) in one {
+            guard let others = other[symbol], others.count == types.count else {
+                return false
+            }
+
+            for i in 0..<types.count {
+                if types[i].asksOptional != others[i].asksOptional || !types[i].type.equals(others[i].type) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    static fn together(_ frames: Narrowings[]) -> Narrowings {
+        var all: Narrowings = [:]
+        for frame in frames {
+            for (symbol, types) in frame {
+                all[symbol, default: []].append(contentsOf: types)
+            }
+        }
+
+        return all
+    }
+}
+
 extension Binder {
     /// The label a trailing closure is passed with: one no argument can
     /// be written with.
@@ -188,10 +304,48 @@ extension Binder {
 
     /// An argument bound to see what it is, with nothing it would report
     /// kept: it is bound again where it belongs.
+    /// Asked again of the same names, with the same known of them, it is what
+    /// it was: a call bound twice, as a question and for real, asks its
+    /// arguments once (#2466).
     fn speculate(_ syntax: ExpressionSyntax) -> BoundExpression {
-        let result = speculate(syntax, none)
+        let result = answered(syntax)
         speculated.insert(syntax.node)
         return result
+    }
+
+    fn answered(_ syntax: ExpressionSyntax) -> BoundExpression {
+        // A default is bound at each call that leaves it off, for its types.
+        if typeArguments != none || !defaultsBeingBound.isEmpty {
+            return speculate(syntax, none)
+        }
+
+        let place = QuestionPlace(self)
+        if let known = questions[syntax.node], known.place.isSame(as: place) {
+            // Whether what throws or waits may do so here is this place's.
+            if !known.hasEffects || known.place.mayAsMuch(as: place) {
+                diagnosticBag.suppressedErrors += known.errors
+                effects += known.hasEffects ? 1 : 0
+                return known.answer
+            }
+        }
+
+        let before = diagnosticBag.suppressedErrors
+        let had = effects
+        let answer = speculate(syntax, none)
+        questions[syntax.node] = AnsweredQuestion(place, answer, errors: diagnosticBag.suppressedErrors - before, hasEffects: effects != had)
+        return answer
+    }
+
+    /// Whether an argument's answer serves for the argument itself: within a
+    /// question nothing is kept but what it is, and that its parameter does
+    /// not change. A level of calls is then bound once as a question, and not
+    /// again with each around it.
+    fn servesAsBound(_ answer: BoundExpression, _ syntax: ExpressionSyntax, _ wanted: TypeSymbol?) -> Bool {
+        guard diagnosticBag.isSuppressed, let known = questions[syntax.node], known.answer === answer, known.errors == 0, !known.hasEffects, !answer.hasError else {
+            return false
+        }
+
+        return wanted.map { $0.equals(answer.type) } ?? true
     }
 
     fn speculate(_ syntax: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
@@ -256,7 +410,7 @@ extension Binder {
         }
 
         let receiverSyntax = access.expression
-        guard let speculated = speculate(receiverSyntax, none).type as? ReferenceTypeSymbol, speculated.relativeWidth == none,
+        guard let speculated = answered(receiverSyntax).type as? ReferenceTypeSymbol, speculated.relativeWidth == none,
             lookupMemberOfKind(speculated.referencedType, "toOwned", instance: true) == none else {
             unmetRequirement = none
             return none
@@ -333,7 +487,7 @@ extension Binder {
     /// Reports that an argument's array literal holds no one type, where no
     /// parameter said what its elements are.
     fn reportInconsistent(_ argument: BoundNode) {
-        guard let array = argument as? BoundArray else {
+        guard let array = argument as? BoundArray, array.bytes == none else {
             return
         }
 
@@ -345,11 +499,6 @@ extension Binder {
         for each in array.elements {
             reportInconsistent(each)
         }
-    }
-
-    static fn isFunctionOrOptional(_ type: TypeSymbol) -> Bool {
-        let held = (type as? OptionalTypeSymbol)?.underlyingType ?? type
-        return held is FunctionTypeSymbol
     }
 
     fn bindInvocationArguments(_ syntax: InvocationExpressionSyntax, _ expectedType: TypeSymbol?, speculative: Bool) -> BoundExpression {
@@ -407,9 +556,7 @@ extension Binder {
         }
 
         // 'f(1)' of an 'f: ((Int) -> Int)&' calls what it refers to.
-        if let reference = callee.type as? ReferenceTypeSymbol, Binder.isFunctionOrOptional(reference.referencedType) {
-            callee = Binder.dereferenced(callee)
-        }
+        callee = Binder.dereferenced(callee)
 
         if let group = callee as? BoundFunctionGroup {
             return bindCallToGroup(node, group, arguments, labels, syntaxes, expectedType)
@@ -603,13 +750,22 @@ extension Binder {
                 return !declaredIn.sameTypeRequirements.isEmpty
             })
 
+            // Of several, each says for itself what the parameters are, as a
+            // generic function's overloads do: where they do not agree, the
+            // call that chooses one infers them (#2465).
             if !anyConstrained {
-                for initializer in fitting {
-                    for i in 0..<arguments.count {
-                        if !(arguments[i] is BoundUnboundClosure) {
-                            _ = TypeSubstitution.unify(initializer.parameters[i].type, arguments[i].type, namedType.typeParameters, &map)
-                        }
+                let given = map
+                for (i, initializer) in fitting.enumerated() {
+                    var own = given
+                    unifyArguments(initializer, arguments, namedType.typeParameters, &own)
+                    if i > 0 && !namedType.typeParameters.allSatisfy({ parameter in
+                        own[parameter].map({ $0.equals(map[parameter]) }) ?? false
+                    }) {
+                        map = given
+                        break
                     }
+
+                    map = own
                 }
             }
 
@@ -636,6 +792,20 @@ extension Binder {
         let group = BoundFunctionGroup(node, none, initializers)
         group.substitution = constructed.typeArguments.isEmpty ? .empty : .forType(constructed)
         return bindCallToGroup(node, group, arguments, labels, syntaxes, expectedType)
+    }
+
+    /// What an initializer's arguments say the type's parameters are. A
+    /// literal takes the type another argument gives, so it says least, and
+    /// '1' less than '2.5': 'P(a: 1, b: x)' is of the x's type.
+    fn unifyArguments(_ initializer: FunctionSymbol, _ arguments: BoundExpression[], _ parameters: TypeParameterSymbol[], _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>) {
+        for strength in 0..<3 {
+            for (i, argument) in arguments.enumerated() where !(argument is BoundUnboundClosure) {
+                let given = !Binder.isLiteral(argument) ? 0 : argument.type.equals(core.f64) ? 1 : 2
+                if given == strength {
+                    _ = TypeSubstitution.unify(initializer.parameters[i].type, argument.type, parameters, &map)
+                }
+            }
+        }
     }
 
     /// Binds what is being called. A leading-dot callee, '.Ok(value: 1)',
@@ -783,7 +953,9 @@ extension Binder {
         given.escapingParameters = type.escapingParameters
         given.sendableParameters = type.sendableParameters
         closure.symbol.returnTypeResolver = { result }
-        return BoundClosure(closure.syntax, given, closure.symbol, closure.captures, closure.body)
+        let made = BoundClosure(closure.syntax, given, closure.symbol, closure.captures, closure.body)
+        made.rethrowsOnly = closure.rethrowsOnly
+        return made
     }
 
     /// 'Pairs(4, 5)' for 'alias Pairs<T> = Pair<T, T>': what the alias's
@@ -1040,11 +1212,20 @@ extension Binder {
 
                 let parameter = Binder.parameterFor(resolved, slots, i)
                 if let deferred = parameter, deferred.isAutoclosure, let lazyType = substitution.apply(deferred.type) as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
-                    arguments[i] = asTaskBody(syntaxes[i].node, deferred.isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
+                    if !deferred.isSendable && servesAsBound(arguments[i], syntaxes[i], lazyType.returnType) {
+                        arguments[i] = wrapAutoclosure(arguments[i], lazyType)
+                    } else {
+                        arguments[i] = asTaskBody(syntaxes[i].node, deferred.isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
+                    }
+
                     continue
                 }
 
-                arguments[i] = bindGiven(syntaxes[i], takesParameterType(syntaxes[i]) ? Binder.parameterTypeFor(parameter, substitution, resolved) : none, isSendable: parameter?.isSendable ?? false)
+                let isSendable = parameter?.isSendable ?? false
+                let wanted = takesParameterType(syntaxes[i]) ? Binder.parameterTypeFor(parameter, substitution, resolved) : none
+                if isSendable || !servesAsBound(arguments[i], syntaxes[i], wanted) {
+                    arguments[i] = bindGiven(syntaxes[i], wanted, isSendable: isSendable)
+                }
             }
         }
 
@@ -1199,7 +1380,7 @@ extension Binder {
 
             // '[ShaderStage.Vertex, ShaderStage.Fragment]', bound before the
             // parameter said it is a '@flags' enum: the flags, together.
-            if let flagsArray = arguments[i] as? BoundArray, !flagsArray.elements.isEmpty, let flags = Binder.expand(wanted) as? NamedTypeSymbol, flags.isFlags {
+            if let flagsArray = arguments[i] as? BoundArray, !flagsArray.isEmpty, let flags = Binder.expand(wanted) as? NamedTypeSymbol, flags.isFlags {
                 let written = flagsArray.asWritten ?? []
                 arguments[i] = combineFlags(flagsArray.syntax, written.isEmpty ? flagsArray.elements : written, flags)
             }

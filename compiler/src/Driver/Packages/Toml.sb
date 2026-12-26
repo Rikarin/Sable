@@ -1,6 +1,6 @@
 module Main
 
-// src/Sable.Driver/Packages/Toml.cs: a reader for TOML 1.0 — the parts a
+// src/Sable.Driver/Packages/Toml.cs: a reader for TOML 1.1 — the parts a
 // manifest and a lock file use, which is nearly all of it: tables, arrays
 // of tables, inline tables, dotted and quoted keys, basic, literal and
 // multi-line strings, integers in every base, floats, booleans, arrays and
@@ -636,8 +636,8 @@ struct Toml {
     }
 
     /// A date, a time, or both with an offset or without: RFC 3339's, each
-    /// part in its range. The C#'s regular expression
-    /// '^(?:(\d{4})-(\d\d)-(\d\d)(?:[Tt ](?=\d)|$))?(?:(\d\d):(\d\d):(\d\d)(?:\.\d+)?([Zz]|[+-](\d\d):(\d\d))?)?$',
+    /// part in its range, and the seconds may be left out. The C#'s regular expression
+    /// '^(?:(\d{4})-(\d\d)-(\d\d)(?:[Tt ](?=\d)|$))?(?:(\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?([Zz]|[+-](\d\d):(\d\d))?)?$',
     /// matched by hand.
     static fn isDateOrTime(_ text: String) -> Bool {
         let chars = Toml.charsOf(text)
@@ -673,20 +673,29 @@ struct Toml {
         }
 
         // The time.
-        guard let hour = Toml.twoDigits(chars, i), i + 2 < chars.count, chars[i + 2] == ':', let minute = Toml.twoDigits(chars, i + 3), i + 5 < chars.count, chars[i + 5] == ':', let second = Toml.twoDigits(chars, i + 6) else {
+        guard let hour = Toml.twoDigits(chars, i), i + 2 < chars.count, chars[i + 2] == ':', let minute = Toml.twoDigits(chars, i + 3) else {
             return false
         }
 
-        i += 8
-        if i < chars.count && chars[i] == '.' {
-            i += 1
-            let start = i
-            while i < chars.count && chars[i].isAsciiDigit {
-                i += 1
+        var second = 0
+        i += 5
+        if i < chars.count && chars[i] == ':' {
+            guard let written = Toml.twoDigits(chars, i + 1) else {
+                return false
             }
 
-            if i == start {
-                return false
+            second = written
+            i += 3
+            if i < chars.count && chars[i] == '.' {
+                i += 1
+                let start = i
+                while i < chars.count && chars[i].isAsciiDigit {
+                    i += 1
+                }
+
+                if i == start {
+                    return false
+                }
             }
         }
 
@@ -916,33 +925,23 @@ struct Toml {
         let table = TomlValue.table(here)
         table.isInline = true
         advance()
-        skipSpaces()
-        if current == '}' {
-            advance()
-            return table
-        }
-
         while true {
-            skipSpaces()
-            if current == '\n' || atEnd {
-                throw error("an inline table must be written on one line")
-            }
-
-            try parseKeyValue(table)
-            skipSpaces()
+            try skipWhitespaceAndComments()
             if current == '}' {
                 advance()
                 return table
             }
 
-            if current != ',' {
-                throw error(current == '\n' || atEnd ? "an inline table must be written on one line" : "expected ',' or '}' in the inline table, found '\(current)'")
+            if atEnd {
+                throw error("the inline table is not closed with '}'", table.position)
             }
 
-            advance()
-            skipSpaces()
-            if current == '}' {
-                throw error("a trailing comma is not allowed in an inline table")
+            try parseKeyValue(table)
+            try skipWhitespaceAndComments()
+            if current == ',' {
+                advance()
+            } else if current != '}' {
+                throw error(atEnd ? "the inline table is not closed with '}'" : "expected ',' or '}' in the inline table, found '\(current)'", atEnd ? table.position : none)
             }
         }
     }
@@ -1116,6 +1115,10 @@ struct Toml {
             return "\r"
         }
 
+        if c == 'e' {
+            return "\u{1B}"
+        }
+
         if c == '"' {
             return "\""
         }
@@ -1124,8 +1127,8 @@ struct Toml {
             return "\\"
         }
 
-        if c == 'u' || c == 'U' {
-            let length = c == 'u' ? 4 : 8
+        if c == 'x' || c == 'u' || c == 'U' {
+            let length = c == 'x' ? 2 : c == 'u' ? 4 : 8
             let hex = at + length <= text.count ? slice(at, at + length) : ""
             var code = 0
             var valid = Toml.charsOf(hex).count == length

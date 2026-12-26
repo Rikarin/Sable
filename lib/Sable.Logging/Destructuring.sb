@@ -91,33 +91,34 @@ public struct DestructuringPolicy: Sendable {
                 }
 
                 let most = kept(items.count, limiting)
-                var made = most < items.count ? items[..<most].toArray() : none
+                // Copied at the first change alone, and changed in place then.
+                var made = most < items.count ? items[..<most].toArray() : items
+                var isChanged = most < items.count
                 for i in 0..<most {
                     if let changed = revised(items[i], depth: depth + 1, limiting: limiting) {
-                        var all = made ?? items
-                        all[i] = changed
-                        made = all
+                        made[i] = changed
+                        isChanged = true
                     }
                 }
 
-                return made.map { .Sequence($0) }
+                return isChanged ? .Sequence(made) : none
             }
             case .Structure(let type, let properties) => {
                 if limiting && depth >= maxDepth {
                     return .Null
                 }
 
-                var made: LogProperty[]? = none
+                var made = properties
+                var isChanged = false
                 for (i, property) in properties.enumerated() {
                     let changed = masked.contains(property.name) ? .Text(mask) : revised(property.value, depth: depth + 1, limiting: limiting)
                     if let changed {
-                        var all = made ?? properties
-                        all[i] = LogProperty(property.name, changed)
-                        made = all
+                        made[i] = LogProperty(property.name, changed)
+                        isChanged = true
                     }
                 }
 
-                return made.map { .Structure(type: type, properties: $0) }
+                return isChanged ? .Structure(type: type, properties: made) : none
             }
             case .Dictionary(let entries) => {
                 if limiting && depth >= maxDepth {
@@ -125,18 +126,18 @@ public struct DestructuringPolicy: Sendable {
                 }
 
                 let most = kept(entries.count, limiting)
-                var made = most < entries.count ? entries[..<most].toArray() : none
+                var made = most < entries.count ? entries[..<most].toArray() : entries
+                var isChanged = most < entries.count
                 for i in 0..<most {
                     let entry = entries[i]
                     let changed = masked.contains(entry.key.render(format: "l")) ? .Text(mask) : revised(entry.value, depth: depth + 1, limiting: limiting)
                     if let changed {
-                        var all = made ?? entries
-                        all[i] = LogEntry(entry.key, changed)
-                        made = all
+                        made[i] = LogEntry(entry.key, changed)
+                        isChanged = true
                     }
                 }
 
-                return made.map { .Dictionary($0) }
+                return isChanged ? .Dictionary(made) : none
             }
             default => {
                 return none
@@ -172,12 +173,35 @@ public enum LogCapture: Sendable {
     Stringify
 }
 
-// What is open as a value is encoded.
-union LogFrame {
-    Items(items: LogValue[], seen: Int)
-    Entries(entries: LogEntry[], key: String?, seen: Int)
-    Fields(type: String, properties: LogProperty[], field: String?)
-    Case(name: String, payload: LogValue?)
+// What is open as a value is encoded: of its lists the kind's alone is used.
+// Fields, and not a union's payloads, so that a value is appended in place:
+// a list bound out of a case is shared with it, and copied whole for each.
+struct LogFrame {
+    let kind: LogFrameKind
+
+    // A structure's type or a case's name.
+    var name: String = ""
+    var items: LogValue[] = []
+    var entries: LogEntry[] = []
+    var properties: LogProperty[] = []
+
+    // The key or the field the next value is of.
+    var key: String? = none
+    var seen: Int = 0
+    var payload: LogValue? = none
+
+    init(_ kind: LogFrameKind, name: String = "") {
+        self.kind = kind
+        self.name = name
+    }
+}
+
+@derive(Equatable)
+enum LogFrameKind {
+    Items
+    Entries
+    Fields
+    Case
     Flattened
 }
 
@@ -201,51 +225,49 @@ final class LogValueEncoder: Encoder {
             return
         }
 
-        // The innermost frame that is not a flattened one's.
-        var at = stack.count - 1
-        while at >= 0 {
-            if case .Flattened = stack[at] {
-                at -= 1
-                continue
-            }
-
-            break
-        }
-
-        if at < 0 {
+        guard let at = innermost() else {
             result = value
             return
         }
 
-        match stack[at] {
-            case .Items(let items, let seen) => {
-                var kept = items
-                if policy.maxCollectionCount == none || seen < policy.maxCollectionCount! {
-                    kept.append(value)
+        match stack[at].kind {
+            case .Items => {
+                if policy.maxCollectionCount == none || stack[at].seen < policy.maxCollectionCount! {
+                    stack[at].items.append(value)
                 }
 
-                stack[at] = .Items(items: kept, seen: seen + 1)
+                stack[at].seen += 1
             }
-            case .Entries(let entries, let key, let seen) => {
-                var kept = entries
-                let name = key ?? ""
-                if policy.maxCollectionCount == none || seen < policy.maxCollectionCount! {
-                    kept.append(LogEntry(.Text(name), policy.masked.contains(name) ? .Text(policy.mask) : value))
+            case .Entries => {
+                let name = stack[at].key ?? ""
+                if policy.maxCollectionCount == none || stack[at].seen < policy.maxCollectionCount! {
+                    stack[at].entries.append(LogEntry(.Text(name), policy.masked.contains(name) ? .Text(policy.mask) : value))
                 }
 
-                stack[at] = .Entries(entries: kept, key: none, seen: seen + 1)
+                stack[at].key = none
+                stack[at].seen += 1
             }
-            case .Fields(let type, let properties, let field) => {
-                var kept = properties
-                let name = field ?? ""
-                kept.append(LogProperty(name, policy.masked.contains(name) ? .Text(policy.mask) : value))
-                stack[at] = .Fields(type: type, properties: kept, field: none)
+            case .Fields => {
+                let name = stack[at].key ?? ""
+                stack[at].properties.append(LogProperty(name, policy.masked.contains(name) ? .Text(policy.mask) : value))
+                stack[at].key = none
             }
-            case .Case(let name, _) => {
-                stack[at] = .Case(name: name, payload: value)
+            case .Case => {
+                stack[at].payload = value
             }
             case .Flattened => { }
         }
+    }
+
+    // The innermost frame that is not a flattened one's, whose values are
+    // the frame's around it.
+    fn innermost() -> Int? {
+        var at = stack.count - 1
+        while at >= 0 && stack[at].kind == .Flattened {
+            at -= 1
+        }
+
+        return at < 0 ? none : at
     }
 
     // Whether a container begun now is let go, being below the depth.
@@ -292,27 +314,25 @@ final class LogValueEncoder: Encoder {
 
     fn beginSequence(count: Int?) throws(SerializeError) {
         if !opening() {
-            stack.append(.Items(items: [], seen: 0))
+            stack.append(LogFrame(.Items))
         }
     }
 
     fn endSequence() throws(SerializeError) {
         if let frame = closing() {
-            if case .Items(let items, _) = frame {
-                put(.Sequence(items))
-            }
+            put(.Sequence(frame.items))
         }
     }
 
     fn beginMap(count: Int?) throws(SerializeError) {
         if flattenNextOne {
             flattenNextOne = false
-            stack.append(.Flattened)
+            stack.append(LogFrame(.Flattened))
             return
         }
 
         if !opening() {
-            stack.append(.Entries(entries: [], key: none, seen: 0))
+            stack.append(LogFrame(.Entries))
         }
     }
 
@@ -325,27 +345,25 @@ final class LogValueEncoder: Encoder {
     }
 
     fn endMap() throws(SerializeError) {
-        if case .Some(.Flattened) = stack.last {
+        if stack.last?.kind == .Flattened {
             stack.removeLast()
             return
         }
 
         if let frame = closing() {
-            if case .Entries(let entries, _, _) = frame {
-                put(.Dictionary(entries))
-            }
+            put(.Dictionary(frame.entries))
         }
     }
 
     fn beginStruct(_ name: String, count: Int?) throws(SerializeError) {
         if flattenNextOne {
             flattenNextOne = false
-            stack.append(.Flattened)
+            stack.append(LogFrame(.Flattened))
             return
         }
 
         if !opening() {
-            stack.append(.Fields(type: name, properties: [], field: none))
+            stack.append(LogFrame(.Fields, name: name))
         }
     }
 
@@ -358,15 +376,13 @@ final class LogValueEncoder: Encoder {
     }
 
     fn endStruct() throws(SerializeError) {
-        if case .Some(.Flattened) = stack.last {
+        if stack.last?.kind == .Flattened {
             stack.removeLast()
             return
         }
 
         if let frame = closing() {
-            if case .Fields(let type, let properties, _) = frame {
-                put(.Structure(type: type, properties: properties))
-            }
+            put(.Structure(type: frame.name, properties: frame.properties))
         }
     }
 
@@ -380,20 +396,18 @@ final class LogValueEncoder: Encoder {
 
     fn beginCase(_ name: String, of type: String) throws(SerializeError) {
         if !opening() {
-            stack.append(.Case(name: name, payload: none))
+            stack.append(LogFrame(.Case, name: name))
         }
     }
 
     fn endCase() throws(SerializeError) {
         if let frame = closing() {
-            if case .Case(let name, let payload) = frame {
-                // A case's payload is its structure, named for the case; a
-                // payload of another kind is the structure's one property.
-                if case .Some(.Structure(_, let properties)) = payload {
-                    put(.Structure(type: name, properties: properties))
-                } else {
-                    put(.Structure(type: name, properties: [LogProperty("Value", payload ?? .Null)]))
-                }
+            // A case's payload is its structure, named for the case; a
+            // payload of another kind is the structure's one property.
+            if case .Some(.Structure(_, let properties)) = frame.payload {
+                put(.Structure(type: frame.name, properties: properties))
+            } else {
+                put(.Structure(type: frame.name, properties: [LogProperty("Value", frame.payload ?? .Null)]))
             }
         }
     }
@@ -401,28 +415,11 @@ final class LogValueEncoder: Encoder {
     // The key or the field the next value is of, in the innermost map or
     // struct (a flattened one's being the one around it).
     fn name(_ key: String) throws(SerializeError) {
-        var at = stack.count - 1
-        while at >= 0 {
-            match stack[at] {
-                case .Flattened => {
-                    at -= 1
-                    continue
-                }
-                case .Entries(let entries, _, let seen) => {
-                    stack[at] = .Entries(entries: entries, key: key, seen: seen)
-                    return
-                }
-                case .Fields(let type, let properties, _) => {
-                    stack[at] = .Fields(type: type, properties: properties, field: key)
-                    return
-                }
-                default => {
-                    throw .InvalidValue(path: key, reason: "a key where no map or struct is open")
-                }
-            }
+        guard let at = innermost(), stack[at].kind == .Entries || stack[at].kind == .Fields else {
+            throw .InvalidValue(path: key, reason: "a key where no map or struct is open")
         }
 
-        throw .InvalidValue(path: key, reason: "a key where no map or struct is open")
+        stack[at].key = key
     }
 
     // Bytes as hexadecimal digits, as Serilog writes a byte array.

@@ -180,8 +180,10 @@ fn theResourceIsTargetInfo() {
 
 fn answering(_ pairs: (String, String)[]) -> FakeHttpHandler {
     let fake = FakeHttpHandler()
+    var flavor = HttpHeaders()
+    flavor["Metadata-Flavor"] = "Google"
     for (url, text) in pairs {
-        fake.respond(.ok, text: text, url: url, always: true)
+        fake.respond(.ok, headers: flavor, text: text, url: url, always: true)
     }
 
     return fake
@@ -259,6 +261,17 @@ fn noMetadataServiceIsNothing() async {
     expect((await Resource.cloudMetadata(pipeline: unread)).isEmpty)
 }
 
+// Where DNS answers every name, or the way out is a page to sign in on.
+@test
+fn aPageIsNoMetadataService() async {
+    let portal = FakeHttpHandler()
+    portal.respond(.ok, text: "<html>Sign in</html>", always: true)
+    expect((await Resource.cloudMetadata(pipeline: portal)).isEmpty)
+    let json = FakeHttpHandler()
+    json.respond(.ok, text: "{\"error\":\"sign in\"}", always: true)
+    expect((await Resource.cloudMetadata(pipeline: json)).isEmpty)
+}
+
 // ---- TLS ------------------------------------------------------------------------
 
 fn written(_ name: String, _ text: String) -> String {
@@ -315,7 +328,7 @@ fn eachOperationIsSampledAsJaegerSays() {
     let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
     expect(sampler.apply(
         "{\"strategyType\":\"PROBABILISTIC\",\"operationSampling\":{\"defaultSamplingProbability\":0.0,\"defaultLowerBoundTracesPerSecond\":1.0,"
-        + "\"perOperationStrategies\":[{\"operation\":\"GET /\",\"probabilisticSampling\":{\"samplingRate\":1.0}},{\"operation\":\"bad\"},{\"probabilisticSampling\":{}}]}}"
+        + "\"perOperationStrategies\":[{\"operation\":\"GET /\",\"probabilisticSampling\":{\"samplingRate\":1.0}},{\"operation\":\"bad\"},{\"operation\":\"none\",\"probabilisticSampling\":null}]}}"
     ))
     expect(sampler.description == "JaegerRemoteSampler{PerOperationSampler{1 operations}}")
     expect(sample(sampler, "GET /", 5) == .RecordAndSample)
@@ -385,10 +398,10 @@ fn aRateLimitIsSoManyTracesASecond() {
     expect(sample(sampler, "a", 1) == .RecordAndSample && sample(sampler, "a", 2) == .RecordAndSample && sample(sampler, "a", 3) == .Drop)
     time.now.add(500_000_000)
     expect(sample(sampler, "a", 4) == .RecordAndSample && sample(sampler, "a", 5) == .Drop)
-    expect(sampler.apply("{\"rateLimitingSampling\":{\"maxTracesPerSecond\":0}}"))
+    expect(sampler.apply("{\"strategyType\":\"RATE_LIMITING\",\"rateLimitingSampling\":{\"maxTracesPerSecond\":0}}"))
     expect(sample(sampler, "a", 6) == .Drop)
     expect(sampler.apply("{\"probabilisticSampling\":{\"samplingRate\":0.0}}") && sample(sampler, "a", 7) == .Drop)
-    expect(!sampler.apply("{\"probabilisticSampling\":{}}") && !sampler.apply("{\"rateLimitingSampling\":{}}"))
+    expect(!sampler.apply("{}") && !sampler.apply("{\"rateLimitingSampling\":{}}"))
 }
 
 @test
@@ -422,4 +435,60 @@ fn theSdkPollsTheRemoteSamplerItIsGiven() async {
     given.metrics = false
     let otel = OpenTelemetry(given)
     await otel.shutdown()
+}
+
+fn limit(_ perSecond: Int) -> String => "{\"strategyType\":\"RATE_LIMITING\",\"rateLimitingSampling\":{\"maxTracesPerSecond\":\(perSecond)}}"
+
+// A poll that tells the same rate gives no trace more, and one that tells
+// another has the credits there were.
+@test
+fn aRateLimitGoesOnFromPollToPoll() {
+    let time = TestTime()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+    fn taken(_ spans: Int) -> Int {
+        var count = 0
+        for i in 0..<spans {
+            count += sample(sampler, "a", U64(i)) == .RecordAndSample ? 1 : 0
+        }
+
+        return count
+    }
+
+    // One a second over 10 s, told every quarter of one.
+    var all = 0
+    for _ in 0..<40 {
+        expect(sampler.apply(limit(1)))
+        all += taken(3)
+        time.now.add(250_000_000)
+    }
+
+    expect(all == 10)
+    // Of the 5 now possible there is what one second gave.
+    expect(sampler.apply(limit(5)) && taken(9) == 1)
+    time.now.add(400_000_000)
+    expect(sampler.apply(limit(5)) && taken(9) == 2)
+    // And no more than the new most of what is left.
+    time.now.add(10_000_000_000)
+    expect(sampler.apply(limit(2)) && taken(9) == 2)
+    expect(sampler.apply(limit(0)) && taken(9) == 0)
+    expect(sampler.description == "JaegerRemoteSampler{RateLimitingSampler{0.0}}")
+}
+
+// By the rules of the message the JSON is of; "" is what is no strategy,
+// which leaves the sampler as it was.
+@test(arguments: [
+    ("{'strategyType':'PROBABILISTIC','probabilisticSampling':{'samplingRate':1.0},'operationSampling':null}", "TraceIdRatioBased{1.0}"),
+    ("{'strategyType':'PROBABILISTIC','probabilisticSampling':{'samplingRate':0.5},'rateLimitingSampling':null}", "TraceIdRatioBased{0.5}"),
+    ("{'strategyType':'RATE_LIMITING','probabilisticSampling':{'samplingRate':0.0},'rateLimitingSampling':{'maxTracesPerSecond':5}}", "RateLimitingSampler{5.0}"),
+    ("{'strategyType':'PROBABILISTIC','probabilisticSampling':{'samplingRate':0.25},'rateLimitingSampling':{'maxTracesPerSecond':5}}", "TraceIdRatioBased{0.25}"),
+    ("{'strategyType':1,'rateLimitingSampling':{'maxTracesPerSecond':3}}", "RateLimitingSampler{3.0}"),
+    ("{'operationSampling':7}", ""), ("{'operationSampling':[]}", ""), ("{'strategyType':'RATE_LIMITING','rateLimitingSampling':null}", ""),
+    ("{'later':{'a':[1]},'probabilisticSampling':{'samplingRate':0.5,'why':'x'}}", "TraceIdRatioBased{0.5}"),
+    ("{'operationSampling':{'perOperationStrategies':[{'operation':'a','probabilisticSampling':{'samplingRate':1}}]}}", "PerOperationSampler{1 operations}"),
+    ("null", ""), ("", ""), ("[]", ""),
+])
+fn aStrategysJsonIsReadAsItsMessage(_ json: String, _ sampler: String) {
+    let jaeger = JaegerRemoteSampler(serviceName: "orders", initialSampler: AlwaysOnSampler(), pipeline: FakeHttpHandler())
+    expect(jaeger.apply(json.replacing("'", with: "\"")) == !sampler.isEmpty)
+    expect(jaeger.description == "JaegerRemoteSampler{\(sampler.isEmpty ? "AlwaysOnSampler" : sampler)}")
 }

@@ -158,3 +158,127 @@ fn aTagIsOnlyAScopedServices() {
     assertEqual((described.metadata as? Weight)?.grams, 3)
     expect(ServiceDescriptor.of(Int.self, .Scoped) { _scope in 1 }.tag == none)
 }
+
+// Holds what leads back to its scope, which holds it.
+final class Holding: Disposable {
+    let record: Record
+    let what: String
+    let held: any Any
+
+    init(_ record: Record, _ what: String, _ held: any Any) {
+        self.record = record
+        self.what = what
+        self.held = held
+    }
+
+    fn dispose() {
+        // Still held here, whatever it is.
+        _ = held
+        record.add("closed \(what)")
+    }
+}
+
+/// What the service holds may lead back to its scope: letting go of the Owned
+/// ends it all the same (#3867).
+@test(arguments: ["nothing", "closure", "lazy", "factory", "scope", "owned"])
+fn anOwnedServiceLetGoIsDisposedWhateverItHolds(_ what: String) {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addTransient(Int.self) { _scope in 7 }
+    services.addFactory(Int.self, taking: String.self) { scope, text in try scope.resolve(Int.self) + text.count }
+    services.addScoped(Holding.self) { scope in
+        match what {
+            case "closure" => {
+                let make = scope.factory(Int.self)
+                expect(make() == 7)
+                return Holding(record, what, make)
+            }
+            case "lazy" => {
+                return Holding(record, what, scope.lazily(Int.self))
+            }
+            case "factory" => {
+                return Holding(record, what, try scope.factory(Int.self, taking: String.self))
+            }
+            case "scope" => {
+                return Holding(record, what, scope)
+            }
+            case "owned" => {
+                return Holding(record, what, try scope.owned(Int.self))
+            }
+            case _ => {
+                return Holding(record, what, 0)
+            }
+        }
+    }
+
+    let provider = try! services.build()
+    provider.withScope { scope in
+        do {
+            let owned = try! scope.owned(Holding.self)
+            assertEqual(owned.value.what, what)
+            assertEqual(record.all, "")
+        }
+
+        assertEqual(record.all, "closed \(what)")
+    }
+
+    // Once.
+    assertEqual(record.all, "closed \(what)")
+}
+
+@immutable
+final class Uploading: AsyncDisposable {
+    let record: Record
+    let ended: Oneshot<Bool>
+
+    init(_ record: Record, _ ended: Oneshot<Bool>) {
+        self.record = record
+        self.ended = ended
+    }
+
+    async fn disposeAsync() {
+        await Task.yield()
+        record.add("uploaded")
+        ended.send(true)
+    }
+}
+
+/// An Owned of what is only AsyncDisposable is ended by waiting, once (#3874).
+@test
+fn anOwnedServiceMayBeWaitedFor() async {
+    let record = Record()
+    let ended = Oneshot<Bool>()
+    var services = ServiceCollection()
+    services.addTransient(Uploading.self) { _scope in Uploading(record, ended) }
+    services.addScoped(Session.self) { scope in
+        _ = try scope.resolve(Uploading.self)
+        return Session(record, "s")
+    }
+
+    let provider = try! services.build()
+    await provider.withAsyncScope { scope in
+        let owned = try! scope.owned(Session.self)
+        await owned.disposeAsync()
+        assertEqual(record.all, "closed s uploaded")
+        await owned.disposeAsync()
+        owned.dispose()
+    }
+
+    assertEqual(record.all, "closed s uploaded")
+}
+
+/// One that is only let go cannot be waited for: a task of its own does it.
+@test
+fn anOwnedServiceThatMustBeWaitedForMayBeLetGo() async {
+    let record = Record()
+    let ended = Oneshot<Bool>()
+    var services = ServiceCollection()
+    services.addTransient(Uploading.self) { _scope in Uploading(record, ended) }
+    let provider = try! services.build()
+    provider.withScope { scope in
+        _ = try! scope.owned(Uploading.self).value
+    }
+
+    _ = await ended.receive()
+    assertEqual(record.all, "uploaded")
+}

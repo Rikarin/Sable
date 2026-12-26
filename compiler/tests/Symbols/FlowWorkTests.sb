@@ -1,0 +1,172 @@
+module Compiler.Symbols
+
+// Checks that go round a graph, of the blocks of a function or of the
+// classes of a program: work that grows with the graph. What is gone through
+// is counted, nothing is timed. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Testing
+
+/// The steps the reference cycles of a program of a module M take, and what
+/// is said of them.
+fn cyclesOf(_ text: String, _ names: String[]) -> (followed: Int, said: String[]) {
+    let compilation = walked(text)
+    let checker = CycleChecker()
+    for name in names {
+        checker.declare(type(compilation, name))
+    }
+
+    let bag = Compiler.Syntax.DiagnosticBag()
+    for name in names {
+        checker.check(type(compilation, name), bag)
+    }
+
+    return (followed: checker.followed, said: bag.items.map { $0.message })
+}
+
+/// A union of n classes, 'T0' and on, that each hold the union.
+fn syntaxTree(_ n: Int) -> (followed: Int, said: String[]) {
+    let numbers = 0..<n
+    let cases = numbers.map({ "    C\($0)(T\($0))\n" }).joined(separator: "")
+    let classes = numbers.map({ "final class T\($0) {\n    var u: U[]\n}\n" }).joined(separator: "")
+    return cyclesOf("union U {\n\(cases)}\n\(classes)", numbers.map { "T\($0)" })
+}
+
+// Each class holds every other: twice the classes are four times the edges,
+// and were eight times the steps (#2232).
+@test
+fn classesInOneCycleTakeWorkThatGrowsWithTheirEdges() {
+    let few = syntaxTree(20)
+    let many = syntaxTree(40)
+    expect(few.said.count == 1 && many.said.count == 1)
+    expect(many.said[0].contains("(T0.u → T1.u → T0)"), "\(many.said)")
+    expect(few.followed >= 20 * 19)
+    expect(many.followed < 5 * few.followed, "\(few.followed) \(many.followed)")
+}
+
+// A ring of 'let's but for one 'var': the way round is through them all.
+@test
+fn aRingWithOneVarIsGoneRoundOnceForEachStepOfIt() {
+    var followed: Int[] = []
+    for n in [50, 200] {
+        let numbers = 0..<n
+        let classes = numbers.map({ "final class T\($0) {\n    \($0 == n / 2 ? "var" : "let") next: T\(($0 + 1) % n)\n}\n" }).joined(separator: "")
+        let ring = cyclesOf(classes, numbers.map { "T\($0)" })
+        expect(ring.said.count == 1 && ring.said[0].contains("(T0.next → T1.next → "), "\(ring.said)")
+        followed.append(ring.followed)
+    }
+
+    expect(followed[1] < 5 * followed[0], "\(followed)")
+}
+
+// Rings of two classes, each held by the one before: each is its own part,
+// and is said at its first class.
+@test
+fn eachRingOfAChainOfThemIsGoneRoundAlone() {
+    var followed: Int[] = []
+    for n in [50, 200] {
+        let numbers = 0..<n
+        let classes = numbers.map({
+            "final class A\($0) {\n    var b: B\($0)\n}\nfinal class B\($0) {\n    var a: A\($0)?\n    \($0 + 1 < n ? "var on: A\($0 + 1)?" : "")\n}\n"
+        }).joined(separator: "")
+        let rings = cyclesOf(classes, numbers.flatMap { ["A\($0)", "B\($0)"] })
+        expect(rings.said.count == n && rings.said[n - 1].contains("(A\(n - 1).b → B\(n - 1).a → A\(n - 1))"), "\(rings.said.count)")
+        followed.append(rings.followed)
+    }
+
+    expect(followed[1] < 5 * followed[0], "\(followed)")
+}
+
+/// A graph of n 'if let … else' in a row, or in a loop, each joined in a block
+/// numbered before its two branches, as the builder numbers them.
+fn diamonds(_ n: Int, inLoop: Bool) -> ControlFlowGraph {
+    var blocks: BasicBlock[] = []
+    let block = {
+        blocks.append(BasicBlock(blocks.count))
+        return blocks[blocks.count - 1]
+    }
+
+    let join = { (from: BasicBlock, to: BasicBlock) in
+        from.successors.append(to)
+        to.predecessors.append(from)
+    }
+
+    let entry = block()
+    let (end, returned, thrown, escape) = (block(), block(), block(), block())
+    let head = block()
+    join(entry, head)
+    var current = head
+    for _ in 0..<n {
+        let after = block()
+        for _ in 0..<2 {
+            let branch = block()
+            join(current, branch)
+            join(branch, after)
+        }
+
+        current = after
+    }
+
+    if inLoop {
+        join(current, head)
+    }
+
+    join(current, end)
+    return ControlFlowGraph(entry: entry, end: end, returnBlock: returned, throwBlock: thrown, escape: escape, blocks: blocks, exitingJumps: [])
+}
+
+/// How often a block is gone through to find what is assigned where a graph
+/// ends, of n bindings, each assigned in the block of its number.
+fn visits(_ graph: ControlFlowGraph) -> Int {
+    let order = graph.inOrder()
+    let n = graph.blocks.count
+    let reachable = graph.reachable()
+    let start = FlowBits(false, n)
+    var left = FlowBits[](repeating: FlowBits(true, n), count: n)
+    let visits = DefiniteAssignment.settle(order, &left) { block, left in
+        var state = DefiniteAssignment.entering(block, graph, left, start, reachable)
+        state[block.ordinal] = true
+        return state
+    }
+
+    let atEnd = left[graph.end.ordinal]
+    expect(atEnd[graph.entry.ordinal] && atEnd[graph.end.ordinal])
+    // One of the two branches, which the other way does not go through.
+    expect(!atEnd[graph.blocks[graph.blocks.count - 1].ordinal])
+    return visits
+}
+
+// Each round crossed one construct: 2,000 lines took 45 s (#2308).
+@test
+fn blocksWithNoLoopAreGoneThroughOnceHoweverManyThereAre() {
+    for n in [10, 200] {
+        let graph = diamonds(n, inLoop: false)
+        // All but the three nothing leads to.
+        expect(visits(graph) == graph.blocks.count - 3, "\(visits(graph))")
+    }
+
+    let looped = diamonds(200, inLoop: true)
+    expect(visits(looped) <= 2 * looped.blocks.count, "\(visits(looped))")
+}
+
+@test
+fn aBlocksBitsAreEachTheirOwn() {
+    var bits = FlowBits(false, 130)
+    for i in [0, 63, 64, 129] {
+        bits[i] = true
+    }
+
+    expect((0..<130).filter({ bits[$0] }) == [0, 63, 64, 129])
+    var other = FlowBits(true, 130)
+    other[64] = false
+    var both = bits
+    both.meet(other)
+    expect((0..<130).filter({ both[$0] }) == [0, 63, 129])
+    both.join(bits)
+    expect(both == bits && both != other)
+    bits[63] = false
+    expect(!bits[63] && bits[0] && bits[64])
+}

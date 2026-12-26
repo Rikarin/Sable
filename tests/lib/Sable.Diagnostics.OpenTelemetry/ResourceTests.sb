@@ -5,6 +5,7 @@ module ResourceTests
 
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
 import Sable.Testing
 
 @test
@@ -71,4 +72,50 @@ fn aContainersIdIsFoundInItsCgroup() {
     expect(Resource.containerId(cgroup: "0::/kubepods/pod1/cri-containerd-\(id).scope") == id)
     expect(Resource.containerId(cgroup: "0::/x/\("g".repeated(64))") == none)
     expect(Resource.containerId(cgroup: "") == none)
+}
+
+// A machine's metadata service answers on Cloud Run and on ECS on EC2 too.
+@test
+fn whatIsKnownAlreadyWinsOverAMetadataService() async {
+    var flavor = HttpHeaders()
+    flavor["Metadata-Flavor"] = "Google"
+    let google = FakeHttpHandler()
+    let base = "http://metadata.google.internal/computeMetadata/v1/"
+    google.respond(.ok, headers: flavor, text: "shop-1", url: base + "project/project-id", always: true)
+    google.respond(.ok, headers: flavor, text: "projects/1/zones/europe-west1-b", url: base + "instance/zone", always: true)
+    let run = Resource.detect(environment: ["K_SERVICE": "orders", "OTEL_RESOURCE_ATTRIBUTES": "cloud.account.id=mine", "OTEL_SERVICE_NAME": "shop"])
+        .completed(with: await Resource.cloudMetadata(pipeline: google))
+    expect(run["cloud.platform"] == .Text("gcp_cloud_run") && run["cloud.account.id"] == .Text("mine") && run.serviceName == "shop")
+    expect(run["cloud.region"] == .Text("europe-west1") && run["cloud.availability_zone"] == .Text("europe-west1-b"))
+    let amazon = FakeHttpHandler()
+    amazon.respond(.ok, text: "t", to: .put)
+    amazon.respond(
+        .ok, text: "{\"accountId\":\"12\",\"region\":\"eu-west-1\",\"instanceId\":\"i-0\"}",
+        url: "http://169.254.169.254/latest/dynamic/instance-identity/document",
+    )
+    let ecs = Resource.detect(environment: ["ECS_CONTAINER_METADATA_URI_V4": "http://169.254.170.2/v4"])
+        .completed(with: await Resource.cloudMetadata(pipeline: amazon))
+    expect(ecs["cloud.platform"] == .Text("aws_ecs") && ecs["cloud.account.id"] == .Text("12") && ecs["host.id"] == .Text("i-0"))
+}
+
+// What Docker's containers of cgroup v2 have, whose cgroup is "0::/".
+@test
+fn aContainersIdIsFoundInItsMounts() {
+    let id = "0123456789abcdef".repeated(4)
+    fn mounted(_ root: String, _ at: String = "/etc/hostname") -> String {
+        return "801 799 0:75 / /proc rw,nosuid - proc proc rw\n"
+            + "811 799 254:1 /docker/containers/\("f".repeated(64))/resolv.conf /etc/resolv.conf rw,relatime - ext4 /dev/vda1 rw\n"
+            + "812 799 254:1 \(root) \(at) rw,relatime master:1 - ext4 /dev/vda1 rw\n"
+    }
+
+    expect(Resource.containerId(mountInfo: mounted("/docker/containers/\(id)/hostname")) == id)
+    expect(Resource.containerId(mountInfo: mounted("/var/lib/docker/containers/\(id)/hostname")) == id)
+    // Not a container's of its own: a pod's sandbox, a name, another file.
+    let others: String[] = [
+        mounted("/var/lib/containerd/io.containerd.grpc.v1.cri/sandboxes/\(id)/hostname"), mounted("/containers/web/hostname"),
+        mounted("/containers/\("g".repeated(64))/hostname"), mounted("/containers/\(id)/hostname", "/mnt/hostname"), mounted("/"), mounted(""), "", "812 799\n",
+    ]
+    for text in others {
+        expect(Resource.containerId(mountInfo: text) == none, text)
+    }
 }

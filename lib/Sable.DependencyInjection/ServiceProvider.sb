@@ -27,7 +27,12 @@ public final class ServiceProvider {
     let links: ServiceLink[]
     let generics: OpenService[]
 
-    // How many scoped services there are, but the open generics'.
+    // What is around the entries made as they are asked for: of an open
+    // generic, and of AnyKey. The others have it already.
+    let decorations: Decoration[]
+
+    // How many places its scopes keep scoped services in: its own after
+    // those of the provider it was added to.
     let places: Int
     let state: Mutex<ProviderState>
     let disposed: Atomic<Bool>
@@ -36,11 +41,11 @@ public final class ServiceProvider {
     // it has not, it asks of that one.
     let parent: ServiceProvider?
 
-    // Where the next entry is, of all the family's: shared, so that no two
-    // entries of a provider and the providers of its scopes have one place.
-    let numbering: Numbering
+    // The next entry's slot, of all the family's: shared, so that no two
+    // entries of a provider and the providers of its scopes have one.
+    let slots: Atomic<Int>
 
-    init(entries: [ServiceKey: ServiceEntry[]], links: ServiceLink[], generics: OpenService[], places: Int, parent: ServiceProvider?, numbering: Numbering) {
+    init(entries: [ServiceKey: ServiceEntry[]], links: ServiceLink[], generics: OpenService[], decorations: Decoration[], places: Int, parent: ServiceProvider?, slots: Atomic<Int>) {
         self.entries = entries
         var services: [ServiceKey: ServiceEntry] = [:]
         services.reserveCapacity(entries.count)
@@ -59,9 +64,10 @@ public final class ServiceProvider {
         self.unkeyedAt = unkeyedAt
         self.links = links
         self.generics = generics
+        self.decorations = decorations
         self.places = places
         self.parent = parent
-        self.numbering = numbering
+        self.slots = slots
         state = Mutex(ProviderState())
         disposed = Atomic(false)
     }
@@ -133,6 +139,11 @@ public final class ServiceProvider {
     /// Its own are checked with the provider's, and its own singletons are
     /// the scope's, disposed as it ends.
     ///
+    /// All that is made in the scope sees them first, however it asks: what
+    /// the provider registered as scoped or transient too, so that a request's
+    /// user, or a test's stand-in, reaches it. Only the provider's singletons,
+    /// which are every scope's, are made of the provider's registrations.
+    ///
     /// ```sable
     /// var services = ServiceCollection()
     /// services.addSingleton(String.self, value: "app")
@@ -181,7 +192,7 @@ public final class ServiceProvider {
         }
 
         return state.withLock { (held: inout ProviderState) in
-            if held.closed[entry.key]?.contains(where: { $0 === entry }) ?? false {
+            if held.closed[entry.key]?.entries.contains(where: { $0 === entry }) ?? false {
                 return true
             }
 
@@ -192,13 +203,39 @@ public final class ServiceProvider {
     /// What the closure makes of a new scope, which ends as it does, waiting
     /// for each AsyncDisposable it made.
     public async fn withAsyncScope<R, E: Error>(tag: String? = none, _ body: async (ServiceScope) throws(E) -> R) throws(E) -> R {
-        let scope = ServiceScope(self, isRoot: false, tag: tag)
+        return try await ServiceScope(self, isRoot: false, tag: tag).runAsync(body)
+    }
+
+    /// What the closure makes of a new scope that has registrations of its
+    /// own besides the provider's, as `withScope(adding:)`, waiting: for its
+    /// own singletons whose making waits, before the closure is run, and for
+    /// each AsyncDisposable, its singletons too, as it ends.
+    ///
+    /// ```sable
+    /// let provider = try! ServiceCollection().build()
+    /// try! await provider.withAsyncScope(adding: { services in
+    ///     services.addSingleton(Int.self) { _scope in
+    ///         await Task.yield()
+    ///         return 7
+    ///     }
+    /// }) { scope in
+    ///     assert(try! scope.resolve(Int.self) == 7)
+    /// }
+    /// ```
+    public async fn withAsyncScope<R>(tag: String? = none, adding: (inout ServiceCollection) -> Void, _ body: async (ServiceScope) throws -> R) throws -> R {
+        return try await withAsyncChild(tag, adding, none, body)
+    }
+
+    async fn withAsyncChild<R>(_ tag: String?, _ adding: (inout ServiceCollection) -> Void, _ parent: ServiceScope?, _ body: async (ServiceScope) throws -> R) throws -> R {
+        var services = ServiceCollection()
+        adding(&services)
+        let own = try await services.buildAsync(under: self)
         do {
-            let result = try await body(scope)
-            await scope.disposeAsync()
+            let result = try await ServiceScope(own, isRoot: false, tag: tag, parent: parent).runAsync(body)
+            await own.disposeAsync()
             return result
         } catch {
-            await scope.disposeAsync()
+            await own.disposeAsync()
             throw error
         }
     }
@@ -210,8 +247,10 @@ public final class ServiceProvider {
     }
 
     /// Disposes the singletons, and what was made of the provider itself, the
-    /// last made first. The provider gives nothing after. Again, nothing; not
-    /// called, it is as the provider goes.
+    /// last made first. The provider gives nothing after, and a scope still
+    /// open only the singletons made before: one that would be made now is
+    /// ServiceError.Disposed. Again, nothing; not called, it is as the
+    /// provider goes.
     public fn dispose() {
         if !disposed.exchange(true) {
             var disposals = takeDisposals()
@@ -232,18 +271,26 @@ public final class ServiceProvider {
 
     fn takeDisposals() -> Disposals {
         return state.withLock { (held: inout ProviderState) in
-            let all = held.disposals
-            held.disposals = Disposals()
+            let all = held.disposals ?? Disposals()
+            held.disposals = none
             // Taken out: the provider has nothing of it left.
             return unsafe { all }
         }
     }
 
-    fn note(_ value: any Any) {
-        state.withLock { (held: inout ProviderState) in
+    // Whether the provider will dispose it; else it has been disposed, and
+    // so is this, now.
+    fn note(_ value: any Any) -> Bool {
+        let isKept = state.withLock { (held: inout ProviderState) in
             // Only to be disposed, once nobody asks the provider for it.
-            held.disposals.note(unsafe { value })
+            held.disposals?.note(unsafe { value }) != none
         }
+
+        if !isKept {
+            Disposals.end(value)
+        }
+
+        return isKept
     }
 
     // The entry, after each eager one that it is made from.
@@ -276,7 +323,7 @@ public final class ServiceProvider {
         }
 
         if !generics.isEmpty {
-            let closed = try closed(key)
+            let closed = try closed(key).entries
             if !closed.isEmpty {
                 return closed[closed.count - 1]
             }
@@ -286,12 +333,28 @@ public final class ServiceProvider {
             return found
         }
 
-        if key.key == none {
-            return none
+        let answered = key.key == none ? [] : answering(key)
+        if !answered.isEmpty {
+            return answered[answered.count - 1]
         }
 
-        let answered = answering(key)
-        return answered.isEmpty ? none : answered[answered.count - 1]
+        if let unfit = unfit(key) {
+            throw unfit
+        }
+
+        return none
+    }
+
+    // Why no open generic gives the service, where one would if its type
+    // arguments met the constraints: nothing else gives it either.
+    fn unfit(_ key: ServiceKey) -> ServiceError? {
+        if !generics.isEmpty {
+            if let implementation = (try? closed(key))?.unfit {
+                return .Unconstructible(service: key, implementation: implementation)
+            }
+        }
+
+        return parent?.unfit(key)
     }
 
     // The one a type is that is asked for with no key, where 'unkeyedAt'
@@ -322,7 +385,7 @@ public final class ServiceProvider {
         }
 
         if !generics.isEmpty {
-            let closed = try closed(key)
+            let closed = try closed(key).entries
             if !closed.isEmpty {
                 return closed[closed.count - 1]
             }
@@ -347,7 +410,7 @@ public final class ServiceProvider {
         if let found = entries[key] {
             own = found
         } else if !generics.isEmpty {
-            own = try closed(key)
+            own = try closed(key).entries
         }
 
         guard let parent = parent else {
@@ -397,11 +460,12 @@ public final class ServiceProvider {
             return found
         }
 
+        // Those of AnyKey, and of the key itself, in the order they were said.
+        let around = decorations.filter { $0.key == key || $0.key.type == key.type && ServiceKey.isAny($0.key.key) }.toArray()
         var made: ServiceEntry[] = []
         for each in any {
-            let slot = numbering.slots.add(1)
-            let place = numbering.places.add(1)
-            made.append(ServiceEntry(key: key, lifetime: each.lifetime, dependencies: each.dependencies, slot: slot, place: place, firstLink: -1, owned: each.owned, maker: each.maker, tag: each.tag, metadata: each.metadata))
+            let maker = Decoration.around(each.maker.bare ?? each.maker, around, owned: each.owned)
+            made.append(ServiceEntry(key: key, lifetime: each.lifetime, dependencies: each.dependencies, slot: slots.add(1), place: -1, firstLink: -1, owned: each.owned, maker: maker, tag: each.tag, metadata: each.metadata))
         }
 
         // Another thread's, if it was first.
@@ -415,18 +479,32 @@ public final class ServiceProvider {
         }
     }
 
-    // The open generics' entries for a service, made the first time.
-    fn closed(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry[] {
+    // The open generics' entries for a service, made the first time: those
+    // whose constraints its type arguments meet.
+    fn closed(_ key: ServiceKey) throws(ServiceError) -> ClosedEntries {
+        // Of a key that none of them has, nothing is kept: there may be any
+        // number of those, where a program has only so many types.
+        if !generics.contains(where: { ServiceKey.same($0.key, key.key) }) {
+            return ClosedEntries()
+        }
+
         if let found = state.withLock({ (held: inout ProviderState) in held.closed[key] }) {
             return found
         }
 
-        var made: ServiceEntry[] = []
+        let around = decorations.filter { $0.key == key }.toArray()
+        var made = ClosedEntries()
         for each in generics {
-            let slot = numbering.slots.add(1)
-            let place = numbering.places.add(1)
-            if let entry = try each.entry(key, slot: slot, place: place) {
-                made.append(entry)
+            do {
+                if let entry = try each.entry(key, slots, around) {
+                    made.entries.append(entry)
+                }
+            } catch {
+                guard case .Unconstructible(_, let implementation) = error else {
+                    throw error
+                }
+
+                made.unfit = implementation
             }
         }
 
@@ -449,24 +527,20 @@ struct TypeEntries: Sendable {
     let all: ServiceEntry[]
 }
 
+// The open generics' entries for a service, and the last implementation left
+// out because the type arguments do not meet its constraints.
+struct ClosedEntries: Sendable {
+    var entries: ServiceEntry[] = []
+    var unfit: String? = none
+}
+
 struct ProviderState {
-    var disposals: Disposals = Disposals()
+    // None once they are being disposed.
+    var disposals: Disposals? = Disposals()
 
     // The open generics' entries asked for so far.
-    var closed: [ServiceKey: ServiceEntry[]] = [:]
+    var closed: [ServiceKey: ClosedEntries] = [:]
 
     // What is registered with AnyKey, made for each key asked for so far.
     var answered: [ServiceKey: ServiceEntry[]] = [:]
-}
-
-// The next slot and place of a provider and the providers of its scopes.
-@immutable
-final class Numbering {
-    let slots: Atomic<Int>
-    let places: Atomic<Int>
-
-    init(slots: Int, places: Int) {
-        self.slots = Atomic(slots)
-        self.places = Atomic(places)
-    }
 }

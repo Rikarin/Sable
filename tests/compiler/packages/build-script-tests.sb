@@ -1356,3 +1356,186 @@ import Lib
 fn main() {
     print("\(made()) \(word())")
 }
+//=== a-build-scripts-failure-says-the-error-and-the-line
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// A 'try!' in a script said neither what failed nor where (#4312).
+sable check
+copy uncaught.sb gen/build.sb
+sable check
+copy trapping.sb gen/build.sb
+sable check
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("gen", "gen")],
+}
+//--- src/main.sb
+module Main
+
+fn main() {
+}
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "gen",
+    version: "0.1.0",
+    build: .script("build.sb"),
+}
+//--- gen/src/gen.sb
+module Gen
+//--- gen/build.sb
+module Build
+
+struct Missing: Error {
+    let tool: String
+
+    fn description() -> String => "'\(tool)' is not installed"
+}
+
+fn find(_ tool: String) throws(Missing) -> String {
+    throw Missing(tool: tool)
+}
+
+fn main() {
+    print(try! find("glslc"))
+}
+//--- uncaught.sb
+module Build
+
+struct Missing: Error {
+    fn description() -> String => "nothing is there"
+}
+
+fn main() throws {
+    throw Missing()
+}
+//--- trapping.sb
+module Build
+
+fn main() {
+    let sizes = [1, 2]
+    print("before")
+    precondition(sizes.count == 3, "three are needed")
+}
+//=== the-tests-are-linked-with-what-the-script-wrote-and-again-when-it-changes
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1
+//@ timeout: 1200
+// #2372: the harness, built whole the first time and in parts then. Only the
+// C file changes, and with it the library, whose name stays the same: the
+// harness kept is not the one to run.
+sable test | grep -o the C side gives \d|test result: .*
+write side.c "int side_value(void) { return 2; }\n"
+sable test | grep -o the C side gives \d|test result: .*
+write side.c "int side_value(void) { return 3; }\n"
+sable test | grep -o the C side gives \d|test result: .*
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "demo",
+    version: "0.1.0",
+    targets: [.library("Demo")],
+    build: .script("build.sb", allowExec: ["clang", "llvm-ar", "ar"]),
+}
+//--- build.sb
+module Build
+
+import Sable.IO
+import Sable.Process
+
+fn main() {
+    let outDir = Environment.variable("OUT_DIR")!
+    let windows = Environment.variable("SABLE_TARGET_OS") == "windows"
+    let object = Path.join(outDir, "side.o")
+    let compiled = try! Process.run("clang", ["-c", "side.c", "-o", object])
+    precondition(compiled.succeeded, compiled.errors)
+    let archived = try! Process.run(windows ? "llvm-ar" : "ar", ["rcs", Path.join(outDir, windows ? "side.lib" : "libside.a"), object])
+    precondition(archived.succeeded, archived.errors)
+    print("sable:link-search=\(outDir)")
+    print("sable:link-lib=side")
+    print("sable:rerun-if-changed=side.c")
+}
+//--- side.c
+int side_value(void) { return 1; }
+//--- src/demo.sb
+module Demo
+
+@extern("c")
+fn side_value() -> I32
+
+public fn value() -> I32 => side_value()
+//--- tests/t.sb
+module Demo
+
+import Sable.Testing
+
+@test
+fn theValueIsC() {
+    let found = value()
+    expect(found == 2, "the C side gives \(found)")
+}
+//=== the-benchmarks-are-linked-again-when-what-the-script-wrote-changes
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// As the tests are (#2373): a benchmark measured the C code before a change.
+sable bench | grep -o the C side gives \d|bench result: .*
+write side.c "int side_value(void) { return 2; }\n"
+sable bench | grep -o the C side gives \d|bench result: .*
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "demo",
+    version: "0.1.0",
+    targets: [.library("Demo")],
+    build: .script("build.sb", allowExec: ["clang", "llvm-ar", "ar"]),
+}
+//--- build.sb
+module Build
+
+import Sable.IO
+import Sable.Process
+
+fn main() {
+    let outDir = Environment.variable("OUT_DIR")!
+    let windows = Environment.variable("SABLE_TARGET_OS") == "windows"
+    let object = Path.join(outDir, "side.o")
+    let compiled = try! Process.run("clang", ["-c", "side.c", "-o", object])
+    precondition(compiled.succeeded, compiled.errors)
+    let archived = try! Process.run(windows ? "llvm-ar" : "ar", ["rcs", Path.join(outDir, windows ? "side.lib" : "libside.a"), object])
+    precondition(archived.succeeded, archived.errors)
+    print("sable:link-search=\(outDir)")
+    print("sable:link-lib=side")
+    print("sable:rerun-if-changed=side.c")
+}
+//--- side.c
+int side_value(void) { return 1; }
+//--- src/demo.sb
+module Demo
+
+@extern("c")
+fn side_value() -> I32
+
+public fn value() -> I32 => side_value()
+//--- benches/b.sb
+module Demo
+
+import Sable.Testing
+
+@bench
+fn sided(_ b: Bencher) {
+    if value() == 2 {
+        fatalError("the C side gives 2")
+    }
+
+    _ = b.iterate { value() }
+}

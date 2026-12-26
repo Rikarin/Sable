@@ -60,11 +60,6 @@ class USSpelling(unittest.TestCase):
             self.assertEqual(in_us(text, path), text)
         self.assertEqual(in_us("the job is cancelled", ".github/workflows/ci.yml"), "the job is canceled")
 
-    def test_what_the_pinned_release_finds_by_its_spelling_stays_where_it_builds(self):
-        self.assertEqual(in_us("@vectorised // vectorised"), "@vectorised // vectorized")
-        self.assertEqual(in_us("@vectorised", "tests/compiler/codegen/a.sb"), "@vectorized")
-        self.assertEqual(in_us("sable_task_is_cancelled(cancelled)", "runtime/tasks.c"), "sable_task_is_cancelled(canceled)")
-
     def test_each_exception_has_a_reason_and_compiles(self):
         for where, _, why in us.EXCEPTIONS:
             self.assertTrue(where and why)

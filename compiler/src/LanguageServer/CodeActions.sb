@@ -42,7 +42,7 @@ extension LanguageServer {
         let only = Lsp.get(context, "only")
         var restricted = false
         if let given = only {
-            restricted = kindOf(given) == "array"
+            restricted = given.items != none
         }
 
         let wanted = { (kind: String) in
@@ -51,7 +51,7 @@ extension LanguageServer {
             }
 
             for asked in Lsp.items(only) {
-                if let name = asText(asked), kind.hasPrefix(name) || name.isEmpty {
+                if let name = asked.string, kind.hasPrefix(name) || name.isEmpty {
                     return true
                 }
             }
@@ -62,10 +62,10 @@ extension LanguageServer {
         if wanted("source.fixAll.sable") && restricted {
             let all = try fixAll(snapshot, document)
             if !all.isEmpty {
-                actions.append(object([
-                    member("title", text("Fix everything that has a fix")),
-                    member("kind", text("source.fixAll.sable")),
-                    member("edit", object([member("changes", object([member(document.uri, array(all))]))])),
+                actions.append(.Object(members: [
+                    Member("title", .Text(value: "Fix everything that has a fix")),
+                    Member("kind", .Text(value: "source.fixAll.sable")),
+                    Member("edit", .Object(members: [Member("changes", .Object(members: [Member(document.uri, .Array(items: all))]))])),
                 ]))
             }
         }
@@ -75,7 +75,7 @@ extension LanguageServer {
         let refactorings = try refactoringActions(snapshot, document, TextSpan(from: document.lines.offsetOf(selection.start), to: document.lines.offsetOf(selection.end)), wanted)
         if !wanted("quickfix") {
             actions.append(contentsOf: refactorings)
-            return array(actions)
+            return .Array(items: actions)
         }
 
         var lints: SableDiagnostic[]? = none
@@ -120,23 +120,13 @@ extension LanguageServer {
             }
 
             let lintNamed = String(lintGroup)
-            if let (title, edits) = LanguageServer.fixOf(document, code, span, message), !edits.isEmpty {
-                actions.append(LanguageServer.action(document, title, diagnostic, edits, true))
-            } else {
-                if lints == none {
-                    lints = try analysisOf(snapshot, document).lintsOf(document.file)
-                }
+            if lints == none {
+                lints = try analysisOf(snapshot, document).lintsOf(document.file)
+            }
 
-                var taken = false
-                for found in lints! {
-                    if taken || found.id != code || found.span != span || found.message != message || found.fixes.isEmpty {
-                        continue
-                    }
-
-                    let fix = found.fixes[0]
-                    actions.append(LanguageServer.action(document, fix.title, diagnostic, fix.changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) }), true))
-                    taken = true
-                }
+            if let found = lints!.first(where: { $0.id == code && $0.span == span && $0.message == message && !$0.fixes.isEmpty }) {
+                let fix = found.fixes[0]
+                actions.append(LanguageServer.action(document, fix.title, diagnostic, fix.changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) }), true))
             }
 
             // Suppressed here (#1216): on the line, in the declaration, in the file.
@@ -149,11 +139,11 @@ extension LanguageServer {
             }
 
             actions.append(LanguageServer.action(document, "Allow '\(lintNamed)' in this file", diagnostic,
-                [LanguageServer.textEdit(document, TextSpan(start: 0, length: 0), "// sable:allow-file \(lintNamed)\n")], false))
+                [LanguageServer.textEdit(document, TextSpan(start: LanguageServer.fileStart(document), length: 0), "// sable:allow-file \(lintNamed)\n")], false))
         }
 
         actions.append(contentsOf: refactorings)
-        return array(actions)
+        return .Array(items: actions)
     }
 
     /// Fixes the compiler does not carry, worked out here: the import of
@@ -223,101 +213,17 @@ extension LanguageServer {
     }
 
     static fn action(_ document: LspDocument, _ title: String, _ diagnostic: JsonValue, _ edits: JsonValue[], _ preferred: Bool) -> JsonValue {
-        return object([
-            member("title", text(title)),
-            member("kind", text("quickfix")),
-            member("diagnostics", array([diagnostic])),
-            member("isPreferred", boolean(preferred)),
-            member("edit", object([member("changes", object([member(document.uri, array(edits))]))])),
+        return .Object(members: [
+            Member("title", .Text(value: title)),
+            Member("kind", .Text(value: "quickfix")),
+            Member("diagnostics", .Array(items: [diagnostic])),
+            Member("isPreferred", .Bool(value: preferred)),
+            Member("edit", .Object(members: [Member("changes", .Object(members: [Member(document.uri, .Array(items: edits))]))])),
         ])
     }
 
     static fn textEdit(_ document: LspDocument, _ span: TextSpan, _ newText: String) -> JsonValue {
-        return object([member("range", Lsp.range(document.lines.rangeOf(span))), member("newText", text(newText))])
-    }
-
-    /// What a lint's message says to do, as edits; none for a lint whose
-    /// fix is not mechanical.
-    static fn fixOf(_ document: LspDocument, _ code: String, _ span: TextSpan, _ message: String) -> (title: String, edits: JsonValue[])? {
-        let tokens = LanguageServer.tokensIn(document, span)
-        var name: String? = none
-        if let quoted = LanguageServer.quotedIdentifier.captures(in: message), let found = quoted[1] {
-            name = String(found)
-        }
-
-        // unused_local: '_' before the name says nobody reads it.
-        if code == "S3300", let named = name {
-            if let local = tokens.first(where: { SyntaxFacts.canName($0.kind as SableKind) && $0.text == named }) {
-                return (title: "Prefix '\(named)' with '_'", edits: [LanguageServer.textEdit(document, TextSpan(start: local.span.start, length: 0), "_")])
-            }
-
-            return none
-        }
-
-        // unused_parameter: the name, not the label callers write.
-        if code == "S3301" && name != none {
-            for token in tokens {
-                guard let parent = token.parent, let parameter = ParameterSyntax.cast(parent) else {
-                    continue
-                }
-
-                let identifier = parameter.identifier
-                let renamed = "_" + identifier.text
-                if let label = parameter.label, !label.isMissing {
-                    return (title: "Name the parameter '\(renamed)'", edits: [LanguageServer.textEdit(document, identifier.span, renamed)])
-                }
-
-                return (title: "Name the parameter '\(renamed)', keeping its label", edits: [LanguageServer.textEdit(document, identifier.span, "\(identifier.text) \(renamed)")])
-            }
-
-            return none
-        }
-
-        // unused_import: the whole line goes.
-        if code == "S3302" {
-            for token in tokens {
-                guard let parent = token.parent, let importing = ImportDeclarationSyntax.cast(parent) else {
-                    continue
-                }
-
-                let lines = document.lines
-                let first = lines.positionOf(importing.node.span.start).line
-                let last = lines.positionOf(importing.node.span.end).line
-                let whole = TextSpan(from: lines.offsetOf(LspPosition(first, 0)), to: lines.offsetOf(LspPosition(last + 1, 0)))
-                return (title: "Remove the import", edits: [LanguageServer.textEdit(document, whole, "")])
-            }
-
-            return none
-        }
-
-        // var_never_mutated: 'let'.
-        if code == "S3303" {
-            if let keyword = tokens.first(where: { $0.kind == SableKind.VarKeyword.raw }) {
-                return (title: "Declare it with 'let'", edits: [LanguageServer.textEdit(document, keyword.span, "let")])
-            }
-
-            return none
-        }
-
-        return none
-    }
-
-    /// The tokens a span covers, or the one it starts at.
-    static fn tokensIn(_ document: LspDocument, _ span: TextSpan) -> SyntaxToken[] {
-        var found: SyntaxToken[] = []
-        for token in document.file.root.descendantTokens() {
-            if token.span.start >= span.start && token.span.end <= span.end && token.span.length > 0 {
-                found.append(token)
-            } else if token.span.start > span.end {
-                break
-            }
-        }
-
-        if found.isEmpty, let at = SemanticModel.findToken(document.file.root, span.start) {
-            found.append(at)
-        }
-
-        return found
+        return .Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("newText", .Text(value: newText))])
     }
 
     /// '// sable:allow lint' at the end of the line a span starts on; none
@@ -366,8 +272,20 @@ extension LanguageServer {
         return LanguageServer.textEdit(document, TextSpan(start: start, length: 0), "// sable:allow \(lint)\n\(indent)")
     }
 
+    /// Where a file's first line may be written: after its '#!' line, which
+    /// is one only at the very start (#3110).
+    static fn fileStart(_ document: LspDocument) -> Int {
+        guard document.text.hasPrefix("#!") else {
+            return 0
+        }
+
+        return document.lines.offsetOf(LspPosition(1, 0))
+    }
+
     /// The line an import goes on: after the last import, or the module
-    /// declaration, or the first (Completion.cs ImportLineOf).
+    /// declaration; else below the '#!' line and the comments the file
+    /// starts with, those a blank line sets apart from its code, as others
+    /// are the first declaration's.
     static fn importLineOf(_ document: LspDocument) -> Int {
         guard let unit = CompilationUnitSyntax.cast(document.file.root) else {
             return 0
@@ -382,11 +300,26 @@ extension LanguageServer {
             last = declared.node
         }
 
-        guard let node = last else {
-            return 0
+        if let node = last {
+            return document.lines.positionOf(node.span.end).line + 1
         }
 
-        return document.lines.positionOf(node.span.end).line + 1
+        let start = document.lines.positionOf(LanguageServer.fileStart(document)).line
+        guard let first = document.file.root.firstToken else {
+            return start
+        }
+
+        var header = start
+        for trivia in first.leadingTrivia {
+            let kind = trivia.kind as SableKind
+            if kind == .LineCommentTrivia || kind == .BlockCommentTrivia || kind == .ModuleDocCommentTrivia {
+                header = document.lines.positionOf(trivia.span.end).line + 1
+            } else if kind == .DocCommentTrivia || kind == .DirectiveTrivia {
+                break
+            }
+        }
+
+        return document.lines.positionOf(first.span.start).line > header ? header : start
     }
 
     /// The first fix of each diagnostic of a document — its type errors'

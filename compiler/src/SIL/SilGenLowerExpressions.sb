@@ -2159,7 +2159,7 @@ extension FunctionLowering {
 
         if let access = bound as? BoundFieldAccess {
             if SilGen.isGlobal(access.field) {
-                return !isolatedRead(access) && generator.globalOf(access.field) != none
+                return isolatedRead(access) == .None && generator.globalOf(access.field) != none
             }
 
             guard let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic else {
@@ -2408,7 +2408,10 @@ extension FunctionLowering {
         return true
     }
 
-    /// 'move x': a local's value taken out of its slot; anything else is already a value of its own.
+    /// 'move x': a local's value taken out of its slot, or a field's, or a
+    /// tuple's element's. A place that goes on having its value is an error,
+    /// not a copy (S3461, #4286), but where the value holds no reference,
+    /// which a copy costs nothing of; anything else is already a value of its own.
     fn move(_ operand: BoundExpression) -> SilValue? {
         // One closures share, in a box: an array's buffer is taken where no
         // closure holds the box any more — 'assert(xs.isEmpty)' has come
@@ -2446,6 +2449,12 @@ extension FunctionLowering {
 
         let slot = movedSlot(operand)
         guard let taken = slot, !taken.elementType.isTrivial else {
+            // What is @noncopy is told apart by the copy (MoveChecker).
+            if let type = lowerType(operand.type), !type.isTrivial, !SilGen.isMoveOnly(type), !SilType.mentionsOpaque(type), let why = keeper(operand),
+                !generator.reportedBefore("\(generator.compilation.treeOf(operand.syntax)?.path ?? ""):\(operand.syntax.span.start):move") {
+                generator.report(.ERR_CannotTake, operand.syntax.span, "'move' cannot take the value of '\(textOf(operand.syntax))': \(why)")
+            }
+
             return expression(operand)
         }
 
@@ -2457,6 +2466,116 @@ extension FunctionLowering {
         }
 
         return whole
+    }
+
+    /// Why the place an expression is of goes on having its value, where
+    /// 'move' found nothing to take it out of ('movedSlot', 'movedField');
+    /// none for a value of its own, as a call gives.
+    fn keeper(_ operand: BoundExpression) -> String? {
+        if movedSlot(operand) != none {
+            return none
+        }
+
+        if let local = operand as? BoundLocalAccess {
+            let name = local.local.name
+            if boxed.contains(local.local) || (closure?.captures.contains(.Of(local.local)) ?? false) {
+                return "a closure captures '\(name)' and may read it yet; give the closure a copy, or leave 'move' out for one here"
+            }
+
+            return "'\(name)' is only lent here; leave 'move' out for a copy"
+        }
+
+        if let parameter = operand as? BoundParameterAccess {
+            let name = parameter.parameter.name
+            if parameter.parameter.modifier == .InOut || parameter.parameter.modifier == .Out {
+                return "'\(name)' is the caller's, which has it after the call; take it with 'Memory.replace(&…, with: …)', which puts another value there, or leave 'move' out for a copy"
+            }
+
+            return "'\(name)' is only lent to the function, whose caller keeps it; take it as 'consuming', or leave 'move' out for a copy"
+        }
+
+        if operand is BoundSelfAccess || operand is BoundSuperAccess {
+            if symbol.isMutating {
+                return "'self' is the caller's, which has it after the call; take it with 'Memory.replace(&…, with: …)', which puts another value there, or leave 'move' out for a copy"
+            }
+
+            return "'self' is only lent to the member; leave 'move' out for a copy"
+        }
+
+        if let access = operand as? BoundFieldAccess {
+            if access.field.isComputed {
+                return none
+            }
+
+            guard let receiver = access.receiver, !access.field.isStatic else {
+                return "every function reads the same '\(access.field.name)'; leave 'move' out for a copy"
+            }
+
+            let type = sub(receiver.type)
+            if type.typeKind != .Struct {
+                return "an object keeps its fields, as others may read them; take it with 'Memory.replace(&…, with: …)', which puts another value there, or leave 'move' out for a copy"
+            }
+
+            if keeper(receiver) == none && !isPlaceOfOwn(receiver) {
+                return none
+            }
+
+            if Copyability.isNoncopyable(type) {
+                return "'\(type.toDisplayString())' is @noncopy, so its fields stay in it; move the whole value, or leave 'move' out for a copy"
+            }
+
+            if let lowered = lowerType(receiver.type) as? StructType {
+                if lowered.isInline || SilType.isIndirect(lowered) || SilType.isInMemory(lowered) {
+                    return "'\(type.toDisplayString())' is held in memory as one; move the whole value, or leave 'move' out for a copy"
+                }
+            }
+
+            return keeper(receiver) ?? "it stays in what holds it; leave 'move' out for a copy"
+        }
+
+        if let element = operand as? BoundTupleElementAccess {
+            return keeper(element.receiver) ?? (isPlaceOfOwn(element.receiver) ? "the tuple is held in memory as one; move the whole value, or leave 'move' out for a copy" : none)
+        }
+
+        if let indexed = operand as? BoundIndexAccess {
+            if indexed.subscriptFunction != none || sub(indexed.receiver.type) is NamedTypeSymbol {
+                return none
+            }
+
+            return "an array keeps its elements; take one out of it with 'remove(at:)' or 'removeLast()', or leave 'move' out for a copy"
+        }
+
+        guard let conversion = operand as? BoundConversion else {
+            return none
+        }
+
+        if conversion.conversionKind == .Dereference {
+            return "it is somebody else's, only referred to here; leave 'move' out for a copy"
+        }
+
+        if conversion.conversionKind == .Identity {
+            return keeper(conversion.operand)
+        }
+
+        if conversion.isForceUnwrap {
+            return keeper(conversion.operand) ?? (isPlaceOfOwn(conversion.operand) ? "'!' reads what the optional holds, which it keeps; take that with '(move \(textOf(conversion.operand.syntax)))!'" : none)
+        }
+
+        return none
+    }
+
+    /// Whether the place an expression is of is this function's own to take
+    /// a value out of: a local's or a parameter's slot, or a part of one.
+    fn isPlaceOfOwn(_ operand: BoundExpression) -> Bool {
+        if let access = operand as? BoundFieldAccess, !access.field.isComputed, let receiver = access.receiver {
+            return isPlaceOfOwn(receiver)
+        }
+
+        if let element = operand as? BoundTupleElementAccess {
+            return isPlaceOfOwn(element.receiver)
+        }
+
+        return movedSlot(operand) != none
     }
 
     /// The slot 'move' takes a local's, or a spilled parameter's, value out
@@ -2487,7 +2606,7 @@ extension FunctionLowering {
                 sub(receiver.type).typeKind == .Struct, !isInlineType(receiver.type) {
                 accesses.insert(access, at: 0)
                 root = receiver
-            } else if let element = root as? BoundTupleElementAccess, let tuple = lowerType(element.receiver.type), SilGen.isMoveOnly(tuple) {
+            } else if let element = root as? BoundTupleElementAccess, lowerType(element.receiver.type) is TupleType {
                 accesses.insert(element, at: 0)
                 root = element.receiver
             } else {
@@ -2593,8 +2712,9 @@ extension FunctionLowering {
 
             // An actor's state read from outside it: on the actor (SilGen.Actors.cs).
             var back: SilValue? = none
-            if isolatedRead(access) {
-                back = hopInto(reference, [])
+            let crossed = isolatedRead(access)
+            if crossed != .None {
+                back = hopInto(crossed == .Main ? none : reference, [])
             }
 
             let loaded = readField(emit(RefElementAddrInst(reference, index)), access)

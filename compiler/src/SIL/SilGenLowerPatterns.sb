@@ -66,11 +66,13 @@ extension FunctionLowering {
                 return
             }
 
-            if !boxed.contains(local) {
+            // One only lent here lends what it holds.
+            let lent = lentUnion(binding.source)
+            if lent == none && !boxed.contains(local) {
                 endsWithScope(bindingSlot)
             }
 
-            guard let optionalValue = expression(binding.source) else {
+            guard let optionalValue = lent ?? expression(binding.source) else {
                 return
             }
 
@@ -85,6 +87,11 @@ extension FunctionLowering {
             let payload = FunctionLowering.payload(bound, optionalType.cases[someIndex].payload)
             jump(SwitchEnumInst(optionalValue, [(caseIndex: someIndex, target: bound)], destroying(optionalValue, land(whenFalse, decision, 1))))
             current = bound
+            if lent != none {
+                lending(BoundBindingPattern(binding.syntax, local.type, local), payload, whenTrue, whenFalse)
+                return
+            }
+
             // A move-only value is moved out of an optional the
             // condition owns: a temporary's, or one moved (#344).
             if isOwned(optionalValue) && SilGen.isMoveOnly(payload.type) {
@@ -100,6 +107,12 @@ extension FunctionLowering {
 
         // 'if case .Circle(let r) = shape'.
         if let binding = predicate as? BoundConditionBinding, let bindingPattern = binding.pattern {
+            if let lent = lentUnion(binding.source) {
+                let decision = decide(binding.syntax.span.start, "case", "matched", "not matched")
+                lending(bindingPattern, lent, land(whenTrue, decision, 0), land(whenFalse, decision, 1))
+                return
+            }
+
             if let value = expression(binding.source) {
                 let decision = decide(binding.syntax.span.start, "case", "matched", "not matched")
                 // What cannot be copied is the binding's itself, or what it
@@ -140,6 +153,42 @@ extension FunctionLowering {
     /// value the subject is compared with.
     static fn isRangeBound(_ bound: BoundPattern?) -> Bool => bound == none || bound is BoundLiteralPattern || bound is BoundExpressionPattern
 
+    /// A @noncopy union or optional the function is only lent and nothing
+    /// changes while it runs, a parameter or 'self', as what a 'match', an
+    /// 'if case' or an 'if let' asks: it is looked at where it is, and what a
+    /// pattern names in it is lent too. None for anything else, which is
+    /// moved.
+    fn lentUnion(_ expression: BoundExpression) -> SilValue? {
+        var source = expression
+        while let conversion = source as? BoundConversion, conversion.conversionKind == .Identity {
+            source = conversion.operand
+        }
+
+        guard source is BoundParameterAccess || source is BoundSelfAccess, let type = lowerType(source.type), type is EnumType, SilGen.isMoveOnly(type),
+            !SilType.mentionsOpaque(type), !SilType.isIndirect(type), moveOnlyPlace(source) == none, lentPlace(source) == none, capturedMoveOnly(source) == none else {
+            return none
+        }
+
+        if let access = source as? BoundParameterAccess, access.isNarrowed || access.parameter.modifier != .None {
+            return none
+        }
+
+        guard let value = borrow(source) else {
+            return none
+        }
+
+        return isParameter(value) && !isOwned(value) ? value : none
+    }
+
+    /// Tests a value that is only lent here against a pattern: what a name
+    /// in it binds that cannot be copied is lent too.
+    fn lending(_ node: BoundPattern, _ value: SilValue, _ matched: SilBlock, _ failed: SilBlock) {
+        let outer = lendsElements
+        lendsElements = true
+        pattern(node, value, matched, failed)
+        lendsElements = outer
+    }
+
     /// Tests a value against a pattern, binding what it names, and goes to
     /// 'matched' or 'failed'. The value is borrowed; a binding stores a
     /// copy.
@@ -163,14 +212,14 @@ extension FunctionLowering {
                 return
             }
 
-            // An element of an array of @noncopy values, or a part of one,
-            // read where the array holds it (#1113).
+            // An element of an array of @noncopy values, or a part of one or
+            // of a union that is only lent, read where it is held (#1113).
             if lendsElements && SilGen.isMoveOnly(value.type) {
                 if boxed.contains(binding.local) {
                     generator.report(
                         .ERR_CopyOfNoncopyable,
                         binding.syntax.span,
-                        "'\(binding.local.name)' is @noncopy and only lent to this 'match' by the array, so a closure cannot capture it; read what the closure needs of it into a local first"
+                        "'\(binding.local.name)' is @noncopy and only lent here by what holds it, so a closure cannot capture it; read what the closure needs of it into a local first"
                     )
                 } else if let slot = slotFor(binding.local, binding.syntax) {
                     slot.unmanaged = true

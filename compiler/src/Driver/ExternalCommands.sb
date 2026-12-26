@@ -36,8 +36,13 @@ final class ExternalCommands {
     /// building or fetching anything, for a list (ExternalCommands.local).
     var known: String[] = []
 
-    /// Why the workspace's tools could not be read, when they could not.
+    /// Why there are no tools of the workspace's to look among, when it is
+    /// not that its member has none.
     var problem: String? = none
+
+    /// The error the workspace or its tools could not be read for: whether
+    /// one of them is the command is not known (find).
+    var unread: PackageError? = none
 
     /// The places, from this directory. A workspace is read only where a
     /// manifest is. To run a command ('resolving'), the workspace is
@@ -52,7 +57,18 @@ final class ExternalCommands {
         do {
             let found = try PackageCommand.loadWorkspace()
             workspace = found
-            let chosen = try PackageOperations.member(found, none)
+            // At the root of several packages, no package's tools are meant.
+            var picked: LocalPackage? = none
+            do {
+                picked = try PackageOperations.member(found, none)
+            } catch {
+                problem = error.message
+            }
+
+            guard let chosen = picked else {
+                return
+            }
+
             if chosen.manifest.tools.isEmpty {
                 return
             }
@@ -69,6 +85,7 @@ final class ExternalCommands {
         } catch {
             member = none
             problem = error.message
+            unread = error
         }
     }
 
@@ -116,7 +133,9 @@ final class ExternalCommands {
 
     /// The executable of the command 'name': the workspace's tool, built;
     /// else the one in '$SABLE_HOME/bin'; none if neither has it. A tool
-    /// that does not build is an error.
+    /// that does not build is an error, and so is one in '$SABLE_HOME/bin'
+    /// where the workspace's tools, which come first, could not be read: it
+    /// may be another program than the workspace's of that name (#2927).
     fn find(_ name: String) throws(PackageError) -> String? {
         let executable = ExternalCommands.executable(name)
         if let made = builder, let tool = tools.offered[executable] {
@@ -125,6 +144,11 @@ final class ExternalCommands {
 
         let installed = Path.join(ExternalCommands.binDirectory, executable + NativeTarget.host.executableSuffix)
         if File.exists(installed) {
+            if let error = unread {
+                _ = PackageCommand.report(error)
+                throw PackageError("'sable \(name)' was not run: the workspace's tools could not be read, and one of them may be the \(executable) to run rather than the one in \(ExternalCommands.binDirectory)")
+            }
+
             return installed
         }
 
@@ -215,6 +239,7 @@ final class ExternalCommands {
     /// name found nowhere. A workspace that pins another toolchain hands it
     /// to that one first.
     static fn run(_ name: String, _ suggestion: String?, _ arguments: String[]) -> Int {
+        Interrupts.watch()
         if let code = Toolchains.redirect(Environment.arguments()) {
             return code
         }
@@ -273,6 +298,7 @@ final class ExternalCommands {
     /// 'sable help <name>' for a name that is no built-in: 'sable-<name>
     /// --help', or what 'sable <name>' says of a name found nowhere.
     static fn help(_ name: String, _ suggestion: String?) -> Int {
+        Interrupts.watch()
         if let code = Toolchains.redirect(Environment.arguments()) {
             return code
         }
@@ -333,13 +359,8 @@ final class ExternalCommands {
             command = command.environment("SABLE_WORKSPACE_ROOT", found.root)
         }
 
-        let ran = command
         do {
-            let status = try Thread.blockOn {
-                try await ran.status()
-            }
-
-            return status.shellStatus
+            return try Interrupts.run(command).shellStatus
         } catch {
             Lines.error("sable: could not run '\(program)'")
             return 1

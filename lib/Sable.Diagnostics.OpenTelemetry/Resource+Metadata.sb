@@ -12,9 +12,12 @@ extension Resource {
     /// virtual machine's (the instance metadata service), or Google Compute
     /// Engine's and Kubernetes Engine's (the metadata server). The first
     /// that answers is the machine's; none answering, nothing, after each
-    /// was given the timeout. Opt in, as it asks the network: merge it into
-    /// the resource (`o.resource = o.resource.merging(await
-    /// Resource.cloudMetadata())`). The requests go through the pipeline
+    /// was given the timeout. Opt in, as it asks the network: complete the
+    /// resource with it (`o.resource = o.resource.completed(with: await
+    /// Resource.cloudMetadata())`), so that what is known already stays: a
+    /// machine's service answers on Cloud Run and on ECS too, whose platform
+    /// `Resource.cloud` knows better, and OTEL_RESOURCE_ATTRIBUTES wins over
+    /// any detector. The requests go through the pipeline
     /// given (a test's `FakeHttpHandler`), never a proxy, and are not
     /// traced. .NET's AWS, Azure and GCP resource detectors.
     ///
@@ -51,8 +54,9 @@ extension Resource {
         return HttpClientHandler(options: options)
     }
 
-    // The body of a successful GET, as text; none for anything else.
-    static fn fetch(_ client: HttpClient, _ url: String, _ headers: HttpHeaders) async -> String? {
+    // The body of a successful GET, as text; none for anything else, or a
+    // response that is not the service's.
+    static fn fetch(_ client: HttpClient, _ url: String, _ headers: HttpHeaders, _ isOwn: (HttpResponse) -> Bool = { _ in true }) async -> String? {
         do {
             // EC2's token is a secret, and what the others have is for the
             // metadata server alone.
@@ -60,7 +64,7 @@ extension Resource {
             request.secretHeaders = headers.map { $0.name }
             let response = try await client.send(request)
             let text = try await response.body.text(limit: 1 << 16)
-            return response.isSuccess ? text : none
+            return response.isSuccess && isOwn(response) ? text : none
         } catch {
             return none
         }
@@ -88,7 +92,8 @@ extension Resource {
             return []
         }
 
-        guard let document = try? Sable.Serialize.Json.parse(bytes: text.utf8.toArray()) else {
+        // Any page there may be is not an instance's document.
+        guard let document = try? JsonValue.parse(bytes: text.utf8.toArray()), Resource.text(document, "instanceId") != none else {
             return []
         }
 
@@ -111,7 +116,7 @@ extension Resource {
             return []
         }
 
-        guard let compute = try? Sable.Serialize.Json.parse(bytes: text.utf8.toArray()) else {
+        guard let compute = try? JsonValue.parse(bytes: text.utf8.toArray()) else {
             return []
         }
 
@@ -138,14 +143,14 @@ extension Resource {
         let base = "http://metadata.google.internal/computeMetadata/v1/"
         var headers = HttpHeaders()
         headers.set("Metadata-Flavor", "Google")
-        guard let project = await Resource.fetch(client, base + "project/project-id", headers) else {
+        guard let project = await Resource.google(client, base + "project/project-id", headers) else {
             return []
         }
 
-        let cluster = await Resource.fetch(client, base + "instance/attributes/cluster-name", headers)
+        let cluster = await Resource.google(client, base + "instance/attributes/cluster-name", headers)
         var all = [KeyValue("cloud.provider", "gcp"), KeyValue("cloud.platform", cluster == none ? "gcp_compute_engine" : "gcp_kubernetes_engine")]
         all.append(KeyValue("cloud.account.id", project))
-        if let zone = await Resource.fetch(client, base + "instance/zone", headers) {
+        if let zone = await Resource.google(client, base + "instance/zone", headers) {
             let name = Resource.last(zone)
             all.append(KeyValue("cloud.availability_zone", name))
             let parts = name.split(separator: '-')
@@ -154,14 +159,20 @@ extension Resource {
             }
         }
 
-        Resource.add(&all, "host.id", await Resource.fetch(client, base + "instance/id", headers))
-        Resource.add(&all, "host.name", await Resource.fetch(client, base + "instance/name", headers))
-        if let type = await Resource.fetch(client, base + "instance/machine-type", headers) {
+        Resource.add(&all, "host.id", await Resource.google(client, base + "instance/id", headers))
+        Resource.add(&all, "host.name", await Resource.google(client, base + "instance/name", headers))
+        if let type = await Resource.google(client, base + "instance/machine-type", headers) {
             all.append(KeyValue("host.type", Resource.last(type)))
         }
 
         Resource.add(&all, "k8s.cluster.name", cluster)
         return all
+    }
+
+    // An answer of the metadata server, which marks each as its own: a
+    // network whose DNS answers any name has a server of that name too.
+    static fn google(_ client: HttpClient, _ url: String, _ headers: HttpHeaders) async -> String? {
+        return await Resource.fetch(client, url, headers) { $0.headers["Metadata-Flavor"] == "Google" }
     }
 
     // The last segment of "projects/123/zones/us-central1-a".

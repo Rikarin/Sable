@@ -44,7 +44,10 @@ extension Binder {
             }
         }
 
-        let operand = bindExpression(syntax.expression, expectedType: expected)
+        var operand = bindExpression(syntax.expression, expectedType: expected)
+        if !(target is ReferenceTypeSymbol) {
+            operand = Binder.dereferenced(operand)
+        }
 
         // 'as?' yields an optional; 'as' and 'as!' yield the type itself.
         let isOptional = syntax.questionOrBangToken?.kind == SableKind.QuestionToken.raw
@@ -524,9 +527,13 @@ extension Binder {
     // -----------------------------------------------------------------------
 
     fn bindTypeTest(_ syntax: TypeTestExpressionSyntax) -> BoundExpression {
-        let operand = bindExpression(syntax.expression)
+        var operand = bindExpression(syntax.expression)
         guard let target = bindCastTarget(syntax.type, syntax.expression) else {
             return BoundError(syntax.node, [operand])
+        }
+
+        if !(target is ReferenceTypeSymbol) {
+            operand = Binder.dereferenced(operand)
         }
 
         if !operand.hasError && !target.isError {
@@ -811,8 +818,8 @@ extension Binder {
         }
     }
 
-    /// An argument as its marker says it is given, checked: 'move x' is the
-    /// variable's value taken, not a copy of it. Asked by every kind of call:
+    /// An argument as its marker says it is given, checked: 'move x' and
+    /// 'move x.a' are the value taken out of the place, not a copy of it. Asked by every kind of call:
     /// of a function, of a value, of a union's case and of '.Some' (#2462).
     fn marked(_ argument: BoundExpression, _ syntax: ExpressionSyntax, _ modifier: ParameterModifier, _ what: String) -> BoundExpression {
         checkArgumentMarker(syntax, modifier, what)
@@ -820,8 +827,11 @@ extension Binder {
             return argument
         }
 
-        let isVariable = argument is BoundLocalAccess || argument is BoundParameterAccess || argument is BoundTupleElementAccess
-        if isVariable || argument is BoundFieldAccess && Copyability.isNoncopyable(argument.type) {
+        // Whether the place can be taken from is asked where it is lowered
+        // (S3461).
+        let isPlace = argument is BoundLocalAccess || argument is BoundParameterAccess || argument is BoundTupleElementAccess || argument is BoundFieldAccess
+            || argument is BoundIndexAccess || argument is BoundSelfAccess || ((argument as? BoundConversion)?.isForceUnwrap ?? false)
+        if isPlace {
             return BoundUnaryOperator(argument.syntax, argument.type, .Move, argument)
         }
 
@@ -863,10 +873,7 @@ extension Binder {
             return true
         }
 
-        var given = argument.type
-        if let reference = given as? ReferenceTypeSymbol, reference.relativeWidth == none, !(wanted is ReferenceTypeSymbol) {
-            given = reference.referencedType
-        }
+        let given = Binder.decayed(wanted, argument.type)
 
         // Narrowed, it is still kept as it was declared: an 'Int?' known to
         // hold an Int has no Int to lend. An object is one word either way.

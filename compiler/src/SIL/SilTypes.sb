@@ -669,33 +669,80 @@ public abstract class SilType: Hashable, Formattable {
     /// destroyed by doing nothing: a trivial one, an inline array of such,
     /// or a struct, tuple or enum that holds only such.
     public static fn isBitwise(_ type: SilType) -> Bool {
-        if type.isTrivial {
+        return SilType.everyPart(type) { part in
+            if part.isTrivial {
+                return true
+            }
+
+            if let structType = part as? StructType {
+                return structType.isInline || structType.isNoncopyable || structType.deinitFunction != none ? false : none
+            }
+
+            if let enumType = part as? EnumType {
+                return enumType.isNoncopyable ? false : none
+            }
+
+            return part is FixedArrayType || part is TupleType ? none : false
+        }
+    }
+
+    /// Whether the type passes a test, or every type it holds in itself does,
+    /// where the test gives none: a struct's, a tuple's, an enum's or an
+    /// inline array's parts. A type is gone into once however many ways lead
+    /// to it, as those of nested unions double at each level.
+    public static fn everyPart(_ type: SilType, _ test: (SilType) -> Bool?) -> Bool {
+        var seen = Set<ObjectIdentity>()
+        return SilType.everyPart(type, 0, &seen, test)
+    }
+
+    static fn everyPart(_ type: SilType, _ depth: Int, _ seen: inout Set<ObjectIdentity>, _ test: (SilType) -> Bool?) -> Bool {
+        if let known = test(type) {
+            return known
+        }
+
+        // Most types end before it is worth remembering where one has been.
+        if depth > 2 && !seen.insert(ObjectIdentity(type)) {
             return true
         }
 
-        if let array = type as? FixedArrayType {
-            return SilType.isBitwise(array.element)
-        }
-
-        if let structType = type as? StructType, !structType.isInline, !structType.isNoncopyable, structType.deinitFunction == none {
-            return structType.fields.allSatisfy({ SilType.isBitwise($0.type) })
-        }
-
-        if let tuple = type as? TupleType {
-            return tuple.elements.allSatisfy({ SilType.isBitwise($0) })
-        }
-
-        if let enumType = type as? EnumType, !enumType.isNoncopyable {
-            return enumType.cases.allSatisfy({ c in
-                if let payload = c.payload {
-                    return SilType.isBitwise(payload)
+        if let structType = type as? StructType {
+            for field in structType.fields {
+                if !SilType.everyPart(field.type, depth + 1, &seen, test) {
+                    return false
                 }
-
-                return true
-            })
+            }
+        } else if let tuple = type as? TupleType {
+            for element in tuple.elements {
+                if !SilType.everyPart(element, depth + 1, &seen, test) {
+                    return false
+                }
+            }
+        } else if let enumType = type as? EnumType {
+            for each in enumType.cases {
+                if let payload = each.payload, !SilType.everyPart(payload, depth + 1, &seen, test) {
+                    return false
+                }
+            }
+        } else if let array = type as? FixedArrayType {
+            return SilType.everyPart(array.element, depth + 1, &seen, test)
         }
 
-        return false
+        return true
+    }
+
+    /// Whether an aggregate, or what it holds, is all trivial.
+    static fn holdsTrivial(_ type: SilType) -> Bool {
+        return SilType.everyPart(type) { part in
+            if let structType = part as? StructType {
+                return structType.isInline || structType.isNoncopyable ? false : none
+            }
+
+            if let enumType = part as? EnumType {
+                return enumType.isNoncopyable ? false : none
+            }
+
+            return part is TupleType ? none : part.isTrivial
+        }
     }
 
     /// The C#'s HoldsFixedArray, its set made at the first aggregate.
@@ -967,8 +1014,28 @@ public final class SliceType: SilType {
 
     public override var description: String => "[\(element.description):]"
 
-    /// How a slice is laid out: the buffer, the start and the count — as a tuple of them is.
-    public var parts: TupleType => TupleType([ArrayType(element), .int, .int])
+    /// The tuple 'parts' gives, once it was asked for.
+    var partsKept: TupleType? = none
+
+    /// How a slice is laid out: the buffer, the start and the count — as a
+    /// tuple of them is. The same one each time, whose layout is kept on it.
+    public var parts: TupleType {
+        get {
+            if let known = TypeLayout.keeping.withLock({ _ in partsKept }) {
+                return known
+            }
+
+            let made = TupleType([ArrayType(element), .int, .int])
+            return TypeLayout.keeping.withLock({ _ in
+                if let known = partsKept {
+                    return known
+                }
+
+                partsKept = made
+                return made
+            })
+        }
+    }
 }
 
 /// '*T': the address of storage holding a 'T'.
@@ -1175,7 +1242,7 @@ public final class TupleType: SilType {
         super.init()
     }
 
-    public override var isTrivial: Bool => elements.allSatisfy({ $0.isTrivial })
+    public override var isTrivial: Bool => SilType.holdsTrivial(self)
 
     public override var componentTypes: SilType[] => elements
 
@@ -1357,7 +1424,7 @@ public final class StructType: NominalType {
 
     public fn fieldIndex(_ field: String) -> Int => fields.firstIndex(where: { $0.name == field }) ?? -1
 
-    public override var isTrivial: Bool => !isInline && !isNoncopyable && fields.allSatisfy({ $0.type.isTrivial })
+    public override var isTrivial: Bool => SilType.holdsTrivial(self)
 }
 
 /// An inline array field of an '@inline_layout' struct: 'T[..k]', bounded
@@ -1447,6 +1514,11 @@ public final class EnumType: NominalType {
     /// What LLVM is given it as, kept as a struct's layout is (StructType.writtenKept).
     public var llvmKept: LlvmType? = none
 
+    /// Its layout, as a struct's is kept (StructType.layoutKept). Names a
+    /// case's payload, which 'cases' holds too: let go of with them.
+    // sable:allow reference_cycle
+    var layoutKept: TypeLayout.EnumLayout? = none
+
     /// How many words a value of it is (SilType.words), or 0: not asked yet.
     var wordsKept: Int = 0
 
@@ -1465,25 +1537,12 @@ public final class EnumType: NominalType {
     override fn letGo() {
         super.letGo()
         cases = []
+        layoutKept = none
     }
 
     public fn caseIndex(_ name: String) -> Int => cases.firstIndex(where: { $0.name == name }) ?? -1
 
-    public override var isTrivial: Bool {
-        get {
-            if isNoncopyable {
-                return false
-            }
-
-            return cases.allSatisfy({ c in
-                if let payload = c.payload {
-                    return payload.isTrivial
-                }
-
-                return true
-            })
-        }
-    }
+    public override var isTrivial: Bool => SilType.holdsTrivial(self)
 }
 
 /// A class: a reference to a counted heap object with identity, whose

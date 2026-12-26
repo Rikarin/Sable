@@ -31,11 +31,11 @@ extension LanguageServer {
         }
 
         if !context.speculative {
-            return null()
+            return .Null
         }
 
         let analysis = try analysisOf(snapshot, document)
-        return hoverOf(analysis, none, document, offset) ?? null()
+        return hoverOf(analysis, none, document, offset) ?? JsonValue.Null
     }
 
     /// What to show over a position: the symbol a name there names, or an
@@ -71,9 +71,9 @@ extension LanguageServer {
             return none
         }
 
-        return object([
-            member("contents", object([member("kind", text("markdown")), member("value", text(markdown.build()))])),
-            member("range", Lsp.range(document.lines.rangeOf(token.span))),
+        return .Object(members: [
+            Member("contents", .Object(members: [Member("kind", .Text(value: "markdown")), Member("value", .Text(value: markdown.build()))])),
+            Member("range", Lsp.range(document.lines.rangeOf(token.span))),
         ])
     }
 
@@ -154,10 +154,10 @@ extension LanguageServer {
         let analysis = try analysisOf(snapshot, given)
         let document = analysis.snapshot.find(given.uri) ?? given
         guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = analysis.model(document.file).getSymbolOrOperatorOfToken(token), !symbol.declarations.isEmpty else {
-            return null()
+            return .Null
         }
 
-        return locationOf(analysis, symbol) ?? null()
+        return locationOf(analysis, symbol) ?? JsonValue.Null
     }
 
     /// Where a symbol is declared: its name in its declaration, in a
@@ -173,7 +173,7 @@ extension LanguageServer {
         }
 
         let span = LanguageServer.nameOrSignOf(symbol, declaration)?.span ?? declaration.span
-        return object([member("uri", text(uri)), member("range", Lsp.range(lines.rangeOf(span)))])
+        return .Object(members: [Member("uri", .Text(value: uri)), Member("range", Lsp.range(lines.rangeOf(span)))])
     }
 
     /// The token a declaration is shown at: its name, or an operator's sign.
@@ -384,8 +384,8 @@ extension LanguageServer {
     fn references(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let token = Lsp.get(parameters, "workDoneToken")
         if let given = token, progressShown.insert(Lsp.keyOf(given)) {
-            notify("$/progress", object([
-                member("token", given), member("value", object([member("kind", text("begin")), member("title", text("Finding references")), member("cancellable", boolean(false))])),
+            notify("$/progress", .Object(members: [
+                Member("token", given), Member("value", .Object(members: [Member("kind", .Text(value: "begin")), Member("title", .Text(value: "Finding references")), Member("cancellable", .Bool(value: false))])),
             ]))
         }
 
@@ -409,7 +409,7 @@ extension LanguageServer {
         }
 
         progressShown.remove(Lsp.keyOf(given))
-        notify("$/progress", object([member("token", given), member("value", object([member("kind", text("end"))]))]))
+        notify("$/progress", .Object(members: [Member("token", given), Member("value", .Object(members: [Member("kind", .Text(value: "end"))]))]))
     }
 
     fn findReferences(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
@@ -418,11 +418,11 @@ extension LanguageServer {
         var includeDeclaration = true
         var implementations = false
         if let context = Lsp.get(parameters, "context") {
-            if let given = Lsp.get(context, "includeDeclaration"), let on = asBool(given) {
+            if let given = Lsp.get(context, "includeDeclaration"), let on = given.bool {
                 includeDeclaration = on
             }
 
-            if let given = Lsp.get(context, "implementations"), let on = asBool(given) {
+            if let given = Lsp.get(context, "implementations"), let on = given.bool {
                 implementations = on
             }
         }
@@ -432,22 +432,45 @@ extension LanguageServer {
             let function = analysis.compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol {
             var found: JsonValue[] = []
             if includeDeclaration {
-                found.append(object([member("uri", text(document.uri)), member("range", Lsp.range(document.lines.rangeOf(token.span)))]))
+                found.append(.Object(members: [Member("uri", .Text(value: document.uri)), Member("range", Lsp.range(document.lines.rangeOf(token.span)))]))
             }
 
             for call in try calls(snapshot, analysis, function).calls {
                 if let name = call.syntax.expression.node.lastToken {
-                    found.append(object([
-                        member("uri", text(call.source.document.uri)), member("range", Lsp.range(call.source.document.lines.rangeOf(call.source.inDocument(name.span)))),
+                    found.append(.Object(members: [
+                        Member("uri", .Text(value: call.source.document.uri)), Member("range", Lsp.range(call.source.document.lines.rangeOf(call.source.inDocument(name.span)))),
                     ]))
                 }
             }
 
-            return array(found)
+            return .Array(items: found)
+        }
+
+        // A subscript by the element accesses it is chosen for.
+        if let token = SemanticModel.findToken(document.file.root, offset), let declaration = token.parent.flatMap({ SubscriptDeclarationSyntax.cast($0) }), declaration.subscriptKeyword == token, analysis.contains(document.file),
+            let function = analysis.compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol {
+            var found: JsonValue[] = []
+            if includeDeclaration {
+                found.append(.Object(members: [Member("uri", .Text(value: document.uri)), Member("range", Lsp.range(document.lines.rangeOf(token.span)))]))
+            }
+
+            for each in implementations ? LanguageServer.relatives(analysis, function) : [function] {
+                guard let indexed = each as? FunctionSymbol else {
+                    continue
+                }
+
+                for use in try elementAccesses(snapshot, analysis, indexed) {
+                    found.append(.Object(members: [
+                        Member("uri", .Text(value: use.source.document.uri)), Member("range", Lsp.range(use.source.document.lines.rangeOf(use.source.inDocument(use.token.span)))),
+                    ]))
+                }
+            }
+
+            return .Array(items: found)
         }
 
         guard let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol else {
-            return null()
+            return .Null
         }
 
         var locations: JsonValue[] = []
@@ -456,19 +479,19 @@ extension LanguageServer {
             var searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[] = []
             for found in try workspaceReferences(snapshot, analysis, each, document, edits, strict: false, &searched) {
                 if (includeDeclaration || !found.isDeclaration) && places.insert(LanguageServer.placeKey(found.document, found.span)) {
-                    locations.append(object([member("uri", text(found.document.uri)), member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
+                    locations.append(.Object(members: [Member("uri", .Text(value: found.document.uri)), Member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
                 }
             }
 
             // And those a generator copied from its input, there (#1211).
             for (other, counterpart, _) in searched {
                 for (input, span, _) in LanguageServer.mappedUses(other, counterpart) where places.insert(LanguageServer.placeKey(input, span)) {
-                    locations.append(object([member("uri", text(input.uri)), member("range", Lsp.range(input.lines.rangeOf(span)))]))
+                    locations.append(.Object(members: [Member("uri", .Text(value: input.uri)), Member("range", Lsp.range(input.lines.rangeOf(span)))]))
                 }
             }
         }
 
-        return array(locations)
+        return .Array(items: locations)
     }
 
     /// The token at an offset of a document as it is, and the symbol it names.
@@ -662,7 +685,7 @@ extension LanguageServer {
         let (analysis, edits) = try referenceAnalysis(snapshot, document)
         let (token, symbol) = LanguageServer.symbolAt(analysis, document, offset, edits)
         try LanguageServer.checkRenamable(analysis, symbol, edits)
-        return object([member("range", Lsp.range(document.lines.rangeOf(token!.span))), member("placeholder", text(token!.text))])
+        return .Object(members: [Member("range", Lsp.range(document.lines.rangeOf(token!.span))), Member("placeholder", .Text(value: token!.text))])
     }
 
     /// Refuses what cannot be renamed: nothing, what the compiler made up,
@@ -927,12 +950,12 @@ extension LanguageServer {
                 documents[uri] = document
             }
 
-            var edit = [member("range", Lsp.range(document.lines.rangeOf(span))), member("newText", text(RenameAround.text(around[LanguageServer.placeKey(document, span)], newName)))]
+            var edit = [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("newText", .Text(value: RenameAround.text(around[LanguageServer.placeKey(document, span)], newName)))]
             if apart {
-                edit.append(member("annotationId", text("prose")))
+                edit.append(Member("annotationId", .Text(value: "prose")))
             }
 
-            renames[uri, default: []].append(object(edit))
+            renames[uri, default: []].append(.Object(members: edit))
         }
 
         for (document, span) in code {
@@ -946,23 +969,23 @@ extension LanguageServer {
         if !annotations || prose.isEmpty {
             var changes: Member[] = []
             for uri in uris {
-                changes.append(member(uri, array(renames[uri]!)))
+                changes.append(Member(uri, .Array(items: renames[uri]!)))
             }
 
-            return object([member("changes", object(changes))])
+            return .Object(members: [Member("changes", .Object(members: changes))])
         }
 
         var edits: JsonValue[] = []
         for uri in uris {
-            let version = documents[uri]!.version.map { integer($0) } ?? null()
-            edits.append(object([member("textDocument", object([member("uri", text(uri)), member("version", version)])), member("edits", array(renames[uri]!))]))
+            let version = documents[uri]!.version.map { JsonValue.integer($0) } ?? JsonValue.Null
+            edits.append(.Object(members: [Member("textDocument", .Object(members: [Member("uri", .Text(value: uri)), Member("version", version)])), Member("edits", .Array(items: renames[uri]!))]))
         }
 
-        return object([
-            member("documentChanges", array(edits)),
-            member("changeAnnotations", object([member("prose", object([
-                member("label", text("Names in documentation")), member("description", text("written in backquotes in a doc comment, found by their text")),
-                member("needsConfirmation", boolean(true)),
+        return .Object(members: [
+            Member("documentChanges", .Array(items: edits)),
+            Member("changeAnnotations", .Object(members: [Member("prose", .Object(members: [
+                Member("label", .Text(value: "Names in documentation")), Member("description", .Text(value: "written in backquotes in a doc comment, found by their text")),
+                Member("needsConfirmation", .Bool(value: true)),
             ]))])),
         ])
     }
@@ -974,7 +997,7 @@ extension LanguageServer {
     /// compilation.
     fn documentSymbols(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
-        return array(LanguageServer.outline(document, LanguageServer.membersOfFile(document.file.root)))
+        return .Array(items: LanguageServer.outline(document, LanguageServer.membersOfFile(document.file.root)))
     }
 
     /// A file's own declarations.
@@ -1000,19 +1023,19 @@ extension LanguageServer {
             }
 
             var node = [
-                member("name", text(name)),
-                member("detail", text(LanguageServer.detailOf(declaration))),
-                member("kind", integer(SymbolDisplay.symbolKindOf(declaration))),
-                member("range", Lsp.range(document.lines.rangeOf(declaration.span))),
-                member("selectionRange", Lsp.range(document.lines.rangeOf(LanguageServer.selectionOf(declaration)))),
+                Member("name", .Text(value: name)),
+                Member("detail", .Text(value: LanguageServer.detailOf(declaration))),
+                Member("kind", .integer(SymbolDisplay.symbolKindOf(declaration))),
+                Member("range", Lsp.range(document.lines.rangeOf(declaration.span))),
+                Member("selectionRange", Lsp.range(document.lines.rangeOf(LanguageServer.selectionOf(declaration)))),
             ]
 
             let nested = LanguageServer.outline(document, children)
             if !nested.isEmpty {
-                node.append(member("children", array(nested)))
+                node.append(Member("children", .Array(items: nested)))
             }
 
-            symbols.append(object(node))
+            symbols.append(.Object(members: node))
         }
 
         return symbols
@@ -1153,15 +1176,15 @@ extension LanguageServer {
 
         let analysis = try analysisOf(snapshot, document)
         guard let token = SemanticModel.findToken(document.file.root, offset) else {
-            return null()
+            return .Null
         }
 
         let place = KnownPlace(analysis: analysis, model: analysis.model(document.file), token: token, root: document.file.root, speculative: false)
         guard let named = LanguageServer.typeAt(place) else {
-            return null()
+            return .Null
         }
 
-        return locationOf(analysis, named.originalDefinition) ?? null()
+        return locationOf(analysis, named.originalDefinition) ?? JsonValue.Null
     }
 
     /// The declared type of what is at a place: of the symbol named there,

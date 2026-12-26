@@ -353,6 +353,11 @@ struct UnitParts {
     static var optimizedSize: Int => Environment.variable("SABLE_OPTIMIZED_PART_SIZE")?.toInt() ?? 60_000
     static var optimizedMost: Int => 8
 
+    /// The most parts a dev build's library is split into: more, for it is
+    /// larger, and what LLVM holds of the parts it compiles at once is a
+    /// large share of what the build holds (#3921).
+    static var libraryMost: Int => 16
+
     /// The instructions of a group of the parts of a test harness built for
     /// the first time: few enough that what LLVM holds of those compiled at
     /// once is not what a large package's build needs its memory for (#5896).
@@ -713,12 +718,17 @@ struct UnitParts {
     /// A library's unit of a dev build, after its SIL passes, written in the
     /// parts 'groups' gives, the shared one first (docs/05 §5.4, "Libraries
     /// compiled optimized"): how it is split hangs on its code alone, never
-    /// on how many are compiled at once. None, for one too small to split.
-    static fn emitLibrary(_ silModule: SilModule, _ name: String, debugDirectory: String?, target: NativeTarget, sources: Dictionary<String, String>?) -> EmittedIr[] {
+    /// on how many are compiled at once. Each is given to 'compiling' as it is
+    /// written, before the next is. Whether it was split: not one too small.
+    static fn emitLibrary(_ silModule: SilModule, _ name: String, debugDirectory: String?, target: NativeTarget, sources: Dictionary<String, String>?, _ compiling: LibraryCompiler) -> Bool {
         LlvmEmitter.prepareParts(silModule)
-        let groups = UnitParts.groups(silModule, size: UnitParts.optimizedSize, most: UnitParts.optimizedMost)
+        let groups = UnitParts.groups(silModule, size: UnitParts.optimizedSize, most: UnitParts.libraryMost)
+        if groups.isEmpty {
+            return false
+        }
+
         let facts = ModuleFacts(silModule)
-        var made: EmittedIr[] = []
+        compiling.begin(groups.count)
         for group in groups {
             var own = Set<String>()
             for function in group.functions {
@@ -727,10 +737,10 @@ struct UnitParts {
 
             var part = EmitPart(group.file, own, copies: Set(UnitParts.copies(silModule, group.functions, own, facts)))
             part.anchor = "sable.unit.\(name)"
-            made.append(LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: true, sources: sources, part: part, facts: facts))
+            compiling.take(LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: true, sources: sources, part: part, facts: facts))
         }
 
-        return made
+        return true
     }
 
     /// Each part written ('emit') compiled to its object, on 'pool'

@@ -17,8 +17,9 @@ run-test-client.sh...), built by whoever runs this from their own copy.
 the other end given '--use_tls=true' and its own copy of them; without it,
 '--use_tls=false'. `--compression` adds the four compression cases, which
 only some implementations' programs have (C++'s, Java's; not Go's). Loopback
-only. It prints a line a case, how many passed and failed, and exits with 1
-if any failed."""
+only. It prints a line a case that failed, how many passed and failed, and
+exits with 1 if any failed: one that interop.sb's client ended before it
+came to has failed too."""
 
 import pathlib
 import socket
@@ -81,20 +82,29 @@ def stop(process):
         process.wait()
 
 
-def tally(lines):
-    passed = sum(1 for line in lines if line.startswith("ok "))
+def tally(cases, lines, status=0):
+    """What to exit with, for the cases asked for, the lines said of them
+    ("ok <case>", "failed <case>: <why>") and what the program that said
+    them ended with. A case nothing is said of has failed, and so has a
+    program that ends with something else than 0 for no case."""
+    passed = [case for case in cases if f"ok {case}" in lines]
     failed = [line for line in lines if not line.startswith("ok ")]
+    said = {line.split(" ", 1)[1].split(":", 1)[0] for line in failed if line.startswith("failed ")}
+    failed += [f"failed {case}: the client ended with {status} and said nothing of it" for case in cases if case not in passed and case not in said]
+    if status != 0 and not failed:
+        failed.append(f"the client ended with {status} after its last case")
     for line in failed:
         print(line)
-    print(f"interop: {passed} passed, {len(failed)} failed")
+    print(f"interop: {len(passed)} passed, {len(failed)} failed")
     return 1 if failed else 0
 
 
 def run_client(port, tls, cases):
-    """interop.sb's client against the server on the port: its lines."""
+    """interop.sb's client against the server on the port: what to exit
+    with."""
     secured = ["--tls", str(tls / "ca.pem"), TLS_NAME] if tls else []
     done = subprocess.run([str(INTEROP), "client", "127.0.0.1", str(port)] + secured + cases, stdout=subprocess.PIPE)
-    return done.stdout.decode().splitlines()
+    return tally(cases, done.stdout.decode().splitlines(), done.returncode)
 
 
 def option(name):
@@ -134,7 +144,7 @@ def main():
     if mode == "client":
         server = start([sys.argv[2], f"--port={port}"] + other_tls, port)
         try:
-            return tally(run_client(port, tls, cases))
+            return run_client(port, tls, cases)
         finally:
             stop(server)
 
@@ -142,7 +152,7 @@ def main():
     server = start([str(INTEROP), "server", str(port)] + secured, port)
     try:
         if mode == "self":
-            return tally(run_client(port, tls, cases))
+            return run_client(port, tls, cases)
 
         if tls:
             other_tls += ["--use_test_ca=true", f"--server_host_override={TLS_NAME}"]
@@ -156,7 +166,7 @@ def main():
             else:
                 said = done.stdout.decode(errors="replace").strip().splitlines()
                 lines.append(f"failed {case}: {said[-1] if said else done.returncode}")
-        return tally(lines)
+        return tally(cases, lines)
     finally:
         stop(server)
 

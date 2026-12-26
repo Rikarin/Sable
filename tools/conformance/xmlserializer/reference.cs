@@ -152,8 +152,7 @@ public class Texts {
 }
 
 public class Blob {
-    // A U8[] is a sequence of numbers in Sable, not bytes (byte[], base64).
-    [XmlArrayItem("item")] public List<byte> data = [];
+    public byte[] data = [];
 }
 
 public class Note {

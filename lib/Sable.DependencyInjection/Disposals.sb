@@ -30,7 +30,17 @@ public struct Disposals {
         return false
     }
 
-    /// Something made: kept, when it is Disposable or AsyncDisposable.
+    /// Whether any of it can only be waited for.
+    var mustWait: Bool => made.contains {
+        if case .Waits(let service) = $0 {
+            return !(service is any Disposable)
+        }
+
+        return false
+    }
+
+    /// Something made: kept, when it is Disposable or AsyncDisposable. An
+    /// object noted again is disposed once, in its first place.
     public mutating fn note(_ value: any Any) {
         if let waits = value as? any AsyncDisposable {
             made.append(.Waits(service: waits))
@@ -39,11 +49,73 @@ public struct Disposals {
         }
     }
 
+    // Disposes something made too late for whose it is: now, or by a task of
+    // its own where it must be waited for.
+    static fn end(_ value: any Any) {
+        var late = Disposals()
+        late.note(value)
+        if !late.mustWait {
+            late.disposeAll()
+            return
+        }
+
+        let waiting = SharedDisposals()
+        _ = waiting.noted(value)
+        _ = Task.detached { await waiting.disposeAsync() }
+    }
+
+    // Leaves each object where it was noted first. Done once, as it all ends,
+    // so that noting costs nothing more and a scope of much is no slower.
+    mutating fn keepFirst() {
+        if made.count < 2 {
+            return
+        }
+
+        var again = 0
+        if made.count <= Disposals.few {
+            for i in 1..<made.count {
+                if let object = made[i].object {
+                    for j in 0..<i {
+                        if made[j].object === object {
+                            again += 1
+                            break
+                        }
+                    }
+                }
+            }
+
+            if again == 0 {
+                return
+            }
+        }
+
+        // They are kept alive by being here, so an address is one object's.
+        var known: [ObjectIdentity: Bool] = [:]
+        known.reserveCapacity(made.count)
+        made.removeAll {
+            guard let object = $0.object else {
+                return false
+            }
+
+            let identity = ObjectIdentity(object)
+            if known[identity] != none {
+                return true
+            }
+
+            known[identity] = true
+            return false
+        }
+    }
+
+    // As many as are compared with each other: more go through a set.
+    static let few: Int = 4
+
     /// Disposes it all, the last made first. What is only AsyncDisposable, and
     /// cannot be waited for here, is a trap.
     // Taken out one at a time, since one may be released
     // by being disposed, and what it held before anything made earlier is.
     public mutating fn disposeAll() {
+        keepFirst()
         while !made.isEmpty {
             match made.removeLast() {
                 case .Ends(let service) => {
@@ -53,22 +125,25 @@ public struct Disposals {
                     if let ends = service as? any Disposable {
                         ends.dispose()
                     } else {
-                        fatalError("\(type(of: service).name) is only AsyncDisposable: its scope must be a withAsyncScope's, or its provider's disposeAsync be awaited")
+                        fatalError("\(type(of: service).name) is only AsyncDisposable: its scope must be a withAsyncScope's, or its provider's or its Owned's disposeAsync be awaited")
                     }
                 }
             }
         }
     }
 
-    /// Disposes it all, the last made first, waiting for each AsyncDisposable.
+    /// Disposes it all, the last made first, waiting for each AsyncDisposable,
+    /// which the task's cancellation is kept from: what it does as it ends is
+    /// not cut short.
     public mutating async fn disposeAllAsync() {
+        keepFirst()
         while !made.isEmpty {
             match made.removeLast() {
                 case .Ends(let service) => {
                     service.dispose()
                 }
                 case .Waits(let service) => {
-                    await service.disposeAsync()
+                    await withTaskCancellationShield { await service.disposeAsync() }
                 }
             }
         }

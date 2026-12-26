@@ -60,6 +60,35 @@ struct GrpcCallState {
     /// What records the call until it ends, where something does.
     var record: GrpcClientRecord? = none
 
+    /// The interceptors it is to be told to as it ends, if there are any.
+    var watch: GrpcCallWatch? = none
+
+    /// The response's trailer fields, as far as they have come.
+    var trailers: HttpHeaders {
+        get {
+            guard let response = self.response else {
+                return HttpHeaders()
+            }
+
+            if let sent = frames?.trailers {
+                return sent
+            }
+
+            let trailers = response.body.trailers
+            return trailers.isEmpty && response.headers.contains("grpc-status") ? response.headers : trailers
+        }
+    }
+
+    /// Who is to be told of the call's end, if anyone is, with what.
+    mutating fn takeWatch() -> (GrpcCallWatch, HttpHeaders, HttpHeaders)? {
+        guard let watch = self.watch else {
+            return none
+        }
+
+        self.watch = none
+        return (watch, response?.headers ?? HttpHeaders(), trailers)
+    }
+
     /// How long the end of a gRPC-Web response is waited for once its
     /// trailers have come, and how many bytes before it are passed over: a
     /// server that sends more, or nothing, has its connection closed.
@@ -160,6 +189,11 @@ final class GrpcCallCore {
 
         record?.end(status)
         timer?.cancel()
+        let watched = state.withLock { (all: inout GrpcCallState) in all.takeWatch() }
+        if let (watch, headers, trailers) = watched {
+            watch.tell(status, headers: headers, trailers: trailers)
+        }
+
         head.send(true)
         if let writer = self.writer {
             unsafe {
@@ -188,7 +222,8 @@ final class GrpcCallCore {
 /// A call of a gRPC method: its request messages sent with `send` and
 /// ended with `complete`, its response messages read with `receive` or
 /// `responses`, until the status the server ends it with. A unary call or
-/// a server's stream is begun with `unary` or `serverStreaming`; a stream
+/// a server's stream is begun with `unary`, or `unaryCall` where more than
+/// its response is of use, or `serverStreaming`; a stream
 /// of the client's or both ways, with `start`. The generated clients
 /// (`@protobuf`) make each.
 ///
@@ -250,15 +285,48 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// A call of the method begun: its request's head sent, with the
     /// options' metadata after the channel's interceptors have had it.
     public static fn start(_ channel: GrpcChannel, _ method: String, options given: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        let watch = GrpcCall<Request, Response>.watch(channel, method)
         let options = channel.limited(given, method)
         let deadline = GrpcDeadline.after(options.timeout)
-        if !Instrumentation.isRecording {
-            return try await begin(channel, method, options, deadline, none, none)
+        do {
+            var call: GrpcCall<Request, Response>? = none
+            if !Instrumentation.isRecording {
+                call = try await begin(channel, method, options, deadline, none, none)
+            } else {
+                call = try await recorded(channel, method, options) { (options, record) throws(GrpcStatus) in
+                    return try await begin(channel, method, options, deadline, none, record)
+                }
+            }
+
+            return call!.watched(watch)
+        } catch {
+            watch?.tell(error)
+            throw error
+        }
+    }
+
+    /// Who is to be told of a call's end that begins now, if anyone is.
+    static fn watch(_ channel: GrpcChannel, _ method: String) -> GrpcCallWatch? {
+        let interceptors = channel.options.interceptors
+        return interceptors.isEmpty ? none : GrpcCallWatch { interceptors: interceptors, method: method, begun: MonotonicClock().now() }
+    }
+
+    /// The call, its end to be told of; now, if it has ended.
+    fn watched(_ given: GrpcCallWatch?) -> GrpcCall<Request, Response> {
+        guard let watch = given else {
+            return self
         }
 
-        return try await recorded(channel, method, options) { (options, record) throws(GrpcStatus) in
-            return try await begin(channel, method, options, deadline, none, record)
+        let ended = state.withLock { (all: inout GrpcCallState) in
+            all.watch = watch
+            return all.status == none ? none : all.takeWatch()
         }
+
+        if let (watch, headers, trailers) = ended {
+            watch.tell(status!, headers: headers, trailers: trailers)
+        }
+
+        return self
     }
 
     /// The call the closure makes, recorded, with what carries its span to
@@ -462,20 +530,46 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     public static fn unary(_ channel: GrpcChannel, _ method: String, _ request: Request, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> Response {
         let call = try await attempted(channel, method, request, options)
         do {
-            guard let response = try await call.receive() else {
-                throw GrpcStatus(.internalError, "the server answered a unary call with no message")
-            }
-
-            if try await call.receive() != none {
-                throw GrpcStatus(.internalError, "the server answered a unary call with more than one message")
-            }
-
-            return response
+            return try await call.response()
         } catch {
             // Nobody else has the call: one not ended is given up.
             call.cancel()
             throw error
         }
+    }
+
+    /// A unary call as `unary` makes it, its request sent, returned for more
+    /// than its response to be read: the server's metadata, `headers()`, and
+    /// after `response()` its `trailers`, whether that threw or not.
+    ///
+    /// ```sable
+    /// /// What the server says the request cost, whether it served it or not.
+    /// fn cost<Q: ProtoCodable, R: ProtoCodable>(_ channel: GrpcChannel, _ request: Q, _ type: R.Type) async throws(GrpcStatus) -> String? {
+    ///     let call: GrpcCall<Q, R> = try await .unaryCall(channel, "/shop.Orders/Place", request)
+    ///     _ = try? await call.response()
+    ///     return call.trailers["x-cost"]
+    /// }
+    /// ```
+    public static fn unaryCall(_ channel: GrpcChannel, _ method: String, _ request: Request, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        return try await attempted(channel, method, request, options)
+    }
+
+    /// The one response of a unary call, to its end: the status thrown if
+    /// that is not `ok`, and `internalError` where the server sent no
+    /// response, or more than one. Asked for once; canceled as it waits, the
+    /// call goes on, but what it had of the response is lost.
+    public fn response() async throws(GrpcStatus) -> Response {
+        guard let response = try await receive() else {
+            throw GrpcStatus(.internalError, "the server answered a unary call with no message")
+        }
+
+        if try await receive() != none {
+            let failed = GrpcStatus(.internalError, "the server answered a unary call with more than one message")
+            core.end(failed)
+            throw failed
+        }
+
+        return response
     }
 
     /// A call of a server's stream: the request sent, the call returned for
@@ -490,12 +584,21 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// the call's deadline. A call is committed once a head without a
     /// status has come: what fails after it is not tried again.
     static fn attempted(_ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        if !Instrumentation.isRecording {
-            return try await attempts(channel, method, request, given, none)
-        }
+        let watch = GrpcCall<Request, Response>.watch(channel, method)
+        do {
+            var call: GrpcCall<Request, Response>? = none
+            if !Instrumentation.isRecording {
+                call = try await attempts(channel, method, request, given, none)
+            } else {
+                call = try await recorded(channel, method, given) { (options, record) throws(GrpcStatus) in
+                    return try await attempts(channel, method, request, options, record)
+                }
+            }
 
-        return try await recorded(channel, method, given) { (options, record) throws(GrpcStatus) in
-            return try await attempts(channel, method, request, options, record)
+            return call!.watched(watch)
+        } catch {
+            watch?.tell(error)
+            throw error
         }
     }
 
@@ -706,18 +809,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// response's are its header fields).
     public var trailers: HttpHeaders {
         get {
-            return state.withLock { all in
-                guard let response = all.response else {
-                    return HttpHeaders()
-                }
-
-                if let sent = all.frames?.trailers {
-                    return sent
-                }
-
-                let trailers = response.body.trailers
-                return trailers.isEmpty && response.headers.contains("grpc-status") ? response.headers : trailers
-            }
+            return state.withLock { $0.trailers }
         }
     }
 

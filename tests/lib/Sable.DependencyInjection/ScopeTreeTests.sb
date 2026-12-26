@@ -236,6 +236,221 @@ fn anOpenGenericOfAScopesProviderIsClosedApart() {
 
     // What the scope added is not the provider's.
     provider.withScope { scope in
-        expectThrows(ServiceError.self) { _ = try scope.resolve((any Repository<Order>).self) }
+        _ = expectThrows(ServiceError.self) { _ = try scope.resolve((any Repository<Order>).self) }
     }
+}
+
+struct Told {
+    let text: String
+}
+
+fn telling(_ key: String, _ dependency: ServiceDependency, _ ask: @escaping @Sendable (ServiceScope) throws -> String) -> ServiceDescriptor {
+    return .of(Told.self, .Transient, key, from: [ServiceDependency(Int.self), dependency]) { scope in Told { text: try ask(scope) } }
+}
+
+/// What the provider registered, made in a scope, sees the scope's own
+/// registrations however it asks for them; its singletons do not (#3931).
+@test(arguments: ["closure", "declared", "in turn", "optional", "deferred", "lazy", "all", "keyed", "scoped"])
+fn whatIsMadeInAScopeSeesItsRegistrations(_ way: String) {
+    var services = ServiceCollection()
+    services.addSingleton(Int.self, value: 1)
+    services.addSingleton(String.self, value: "app")
+    services.addSingleton(String.self, key: "k", value: "app")
+    services.addTransient(Told.self, key: "closure") { scope in Told { text: try scope.resolve(String.self) } }
+    services.add(telling("declared", ServiceDependency(String.self)) { scope in try scope.resolve(String.self) })
+    services.add(telling("in turn", ServiceDependency(String.self)) { scope in
+        _ = try scope.resolve(Int.self)
+        return try scope.resolve(String.self)
+    })
+
+    services.add(telling("optional", ServiceDependency(String.self, kind: .Optional)) { scope in
+        _ = try scope.resolve(Int.self)
+        return try scope.find(String.self) ?? "none"
+    })
+
+    services.add(telling("deferred", ServiceDependency(String.self, kind: .Deferred)) { scope in scope.factory(String.self)() })
+    services.add(telling("lazy", ServiceDependency(String.self, kind: .Deferred)) { scope in scope.lazily(String.self).value })
+    services.add(telling("all", ServiceDependency(String.self, kind: .All)) { scope in (try scope.resolveAll(String.self)).last ?? "none" })
+    services.add(telling("keyed", ServiceDependency(String.self, key: "k")) { scope in try scope.resolve(String.self, key: "k") })
+    services.add(.of(Told.self, .Scoped, "scoped", from: [ServiceDependency(String.self)]) { scope in Told { text: try scope.resolve(String.self) } })
+    services.add(.of(Int[].self, .Singleton, from: [ServiceDependency(String.self)]) { scope in [(try scope.resolve(String.self)).count] })
+    let provider = try! services.build()
+    try! provider.withScope(adding: { added in
+        // Scoped, which no singleton may hold: the provider's does not.
+        added.addScoped(String.self) { _scope in "scope" }
+        added.addSingleton(String.self, key: "k", value: "scope")
+        added.add(.of(F64.self, .Transient, from: [ServiceDependency(Int[].self)]) { scope in F64((try scope.resolve(Int[].self))[0]) })
+    }) { scope in
+        assertEqual((try! scope.resolve(Told.self, key: way)).text, "scope")
+        assertEqual(try! scope.resolve(F64.self), 3.0)
+        scope.withScope { inner in assertEqual((try! inner.resolve(Told.self, key: way)).text, "scope") }
+    }
+
+    provider.withScope { scope in assertEqual((try! scope.resolve(Told.self, key: way)).text, "app") }
+}
+
+// How many bytes the body takes for its objects, given back or not.
+fn bytes(_ body: () -> Void) -> Int {
+    Runtime.countMemory(true)
+    let before = MemoryStatistics.current().bytesAllocated
+    body()
+    let taken = MemoryStatistics.current().bytesAllocated - before
+    Runtime.countMemory(false)
+    return taken
+}
+
+/// What a scope takes does not grow with the scopes there have been, or with
+/// the keys asked for (#3928).
+@test
+fn aScopeIsNoDearerForThoseBeforeIt() {
+    var services = ServiceCollection()
+    services.addScoped(Int[].self) { _scope in [1] }
+    services.addScoped(Told.self, key: AnyKey()) { scope in Told { text: "\(scope.serviceKey!)" } }
+    let provider = try! services.build()
+    let own = {
+        try! provider.withScope(adding: { $0.addScoped(Told.self) { _scope in Told { text: "own" } } }) { scope in
+            assertEqual((try! scope.resolve(Told.self)).text, "own")
+            assertEqual(try! scope.resolve(Int[].self), [1])
+        }
+    }
+
+    let keyed = { (key: Int) in
+        provider.withScope { scope in assertEqual((try! scope.resolve(Told.self, key: key)).text, "\(key)") }
+    }
+
+    own()
+    keyed(100)
+    let (first, firstKeyed) = (bytes(own), bytes { keyed(100) })
+    for i in 0..<900 {
+        own()
+        keyed(i)
+    }
+
+    assertEqual(bytes(own), first)
+    assertEqual(bytes { keyed(899) }, firstKeyed)
+}
+
+/// Two scopes with registrations of their own, one after the other, whose
+/// tagged services are both kept by the scope they were begun in.
+@test
+fn taggedServicesOfTwoScopesAreApart() {
+    let record = Record()
+    let provider = try! ServiceCollection().build()
+    provider.withScope(tag: "outer") { outer in
+        for name in ["a", "b"] {
+            try! outer.withScope(adding: { added in
+                added.addScoped(Unit.self, tag: "outer") { _scope in Unit(record, name) }
+                added.addScoped(Told.self) { scope in Told { text: (try scope.resolve(Unit.self)).name } }
+            }) { scope in
+                assertEqual((try! scope.resolve(Told.self)).text, name)
+                expect((try! scope.resolve(Unit.self)) === (try! scope.resolve(Unit.self)))
+            }
+        }
+
+        assertEqual(record.all, "")
+    }
+
+    assertEqual(record.all, "disposed b disposed a")
+}
+
+// Disposed only by waiting.
+@immutable
+final class Slow: AsyncDisposable {
+    let record: Record
+    let name: String
+
+    init(_ record: Record, _ name: String) {
+        self.record = record
+        self.name = name
+    }
+
+    async fn disposeAsync() {
+        await Task.yield()
+        record.add("disposed-\(name)")
+    }
+}
+
+@test
+async fn aScopeBegunInAnotherMayBeWaitedFor() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Slow.self) { _scope in Slow(record, "slow") }
+    await (try! services.build()).withAsyncScope { outer in
+        let mine = try! outer.resolve(Slow.self)
+        await outer.withAsyncScope(tag: "inner") { inner in
+            expect(inner.parent === outer && inner.tag == "inner")
+            expect((try! inner.resolve(Slow.self)) !== mine)
+            await Task.yield()
+        }
+
+        assertEqual(record.all, "disposed-slow")
+    }
+
+    assertEqual(record.all, "disposed-slow disposed-slow")
+}
+
+@test
+async fn aScopeBegunInAnotherIsWaitedForAsItsClosureThrows() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Slow.self) { _scope in Slow(record, "slow") }
+    let provider = try! services.build()
+    await provider.withAsyncScope { outer in
+        await expectThrows(ServiceError.self) {
+            try await outer.withAsyncScope { inner in
+                _ = try inner.resolve(Slow.self)
+                _ = try inner.resolve(Int.self)
+            }
+        }
+
+        await expectThrows(ServiceError.self) {
+            try await outer.withAsyncScope(adding: { $0.addSingleton(Slow.self) { _scope in Slow(record, "own") } }) { inner in
+                _ = try inner.resolve(Slow.self)
+                _ = try inner.resolve(Int.self)
+            }
+        }
+    }
+
+    assertEqual(record.all, "disposed-slow disposed-own")
+}
+
+async fn named(_ scope: ServiceScope) throws -> String {
+    await Task.yield()
+    return try scope.resolve(String.self)
+}
+
+// What a scope adds that is to be waited for: a singleton as it is made,
+// which is made of the provider's, and each as it ends.
+@test(arguments: [false, true])
+async fn aScopeMayAddWhatMustBeWaitedFor(_ isNested: Bool) throws {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addSingleton(Int.self) { _scope in
+        await Task.yield()
+        record.add("made-int")
+        return 7
+    }
+
+    let provider = try await services.buildAsync()
+    let adding = { (own: inout ServiceCollection) in
+        own.add(.waiting(Slow.self, from: [ServiceDependency(Int.self)]) { scope in
+            await Task.yield()
+            record.add("made-slow")
+            return Slow(record, "own-\(try scope.resolve(Int.self))")
+        })
+
+        own.addScoped(String.self) { scope in (try scope.resolve(Slow.self)).name }
+    }
+
+    expectThrows(ServiceError.self) { try provider.withScope(adding: adding) { _scope in } }
+    var name = ""
+    if isNested {
+        name = try await provider.withAsyncScope { outer in try await outer.withAsyncScope(adding: adding, named) }
+    } else {
+        name = try await provider.withAsyncScope(tag: "own", adding: adding, named)
+    }
+
+    assertEqual(name, "own-7")
+    assertEqual(record.all, "made-int made-slow disposed-own-7")
+    expect(!provider.contains(Slow.self))
 }

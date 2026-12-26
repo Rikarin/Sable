@@ -84,6 +84,16 @@ struct Http2State {
     /// none.
     var idleSince: Duration = .zero
 
+    /// When a frame last came that is no PING nor an answer to one, when one
+    /// of those did, and when the first request since a frame came was begun, on the
+    /// handler's clock: what `watch` goes by.
+    var heardAt: Duration = .zero
+    var pongAt: Duration = .zero
+    var askedAt: Duration = .zero
+
+    /// What gives the connection up where the server falls silent.
+    var watcher: Task<()>? = none
+
     /// Whether no stream is left of a connection that is ending.
     var isSpent: Bool => (goawayLastStream != none || retired) && streams.isEmpty
 
@@ -195,11 +205,20 @@ final class Http2ClientConnection {
 
     /// A connection over the transport, its preface and settings sent and
     /// its reading task started: a response's header block, and its fields,
-    /// may have as many bytes as 'maxHeaderSize'. How long it is idle goes by
-    /// the clock given.
-    static fn start(_ transport: Transport, maxHeaderSize: Int, now: @escaping @Sendable () -> Duration) async throws(HttpError) -> Http2ClientConnection {
+    /// may have as many bytes as the options say. How long it is idle, or its
+    /// server silent, goes by the pool's clock.
+    static fn start(_ transport: Transport, _ options: HttpConnectionOptions, _ pool: ConnectionPool) async throws(HttpError) -> Http2ClientConnection {
+        let maxHeaderSize = options.maxResponseHeadersLength
+        let now = pool.now
         let connection = Http2ClientConnection(transport, maxHeaderSize, now)
-        connection.state.withLock { $0.idleSince = now() }
+        connection.state.withLock { all in
+            let at = now()
+            all.idleSince = at
+            all.heardAt = at
+            all.pongAt = at
+            all.askedAt = at
+        }
+
         var settings = Http2Settings()
         settings.enablePush = false
         settings.maxHeaderListSize = maxHeaderSize < 0x7FFFFFFF ? maxHeaderSize : 0x7FFFFFFF
@@ -218,7 +237,94 @@ final class Http2ClientConnection {
             _ = Task.detached { await connection.run() }
         }
 
+        if let delay = options.http2PingDelay {
+            let timeout = options.http2PingTimeout
+            let sleep = pool.sleep
+            unsafe {
+                let watcher = Task.detached { await connection.watch(delay, timeout, sleep) }
+                if connection.state.withLock({ all in
+                    all.watcher = watcher
+                    return all.failure != none
+                }) {
+                    watcher.cancel()
+                }
+            }
+        }
+
         return connection
+    }
+
+    /// How long nothing more is said of a server that answers PINGs and says
+    /// nothing else, at most: servers of gRPC end a connection that sends
+    /// them more often than each five minutes, after two too many.
+    static var longestPingDelay: Duration => .minutes(5)
+
+    /// Gives the connection up once nothing has come on it for the delay,
+    /// with a request that waits for something, and then no answer to a PING
+    /// within the timeout. A request given up counts till something comes:
+    /// one after another may time out before the delay is over.
+    fn watch(_ least: Duration, _ timeout: Duration, _ sleep: @Sendable async (Duration) throws -> ()) async {
+        let delay = least < .seconds(1) ? .seconds(1) : least
+        let longest = delay < Http2ClientConnection.longestPingDelay ? Http2ClientConnection.longestPingDelay : delay
+        var wait = delay
+        while true {
+            let left = state.withLock { all in
+                let last = all.heardAt < all.askedAt ? all.askedAt : all.heardAt
+                if last >= all.pongAt {
+                    // More than answers to PINGs has come, or been asked for.
+                    wait = delay
+                }
+
+                if all.streams.isEmpty && all.askedAt <= (all.heardAt < all.pongAt ? all.pongAt : all.heardAt) {
+                    return delay
+                }
+
+                return (last < all.pongAt ? all.pongAt : last) + wait - now()
+            }
+
+            if left > .zero {
+                if (try? await sleep(left)) == none {
+                    return
+                }
+
+                continue
+            }
+
+            // Written aside, as the writes may be held by one the server
+            // takes nothing of.
+            let connection = self
+            let at = now()
+            unsafe {
+                _ = Task.detached { try? await connection.write(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)).encoded()) }
+            }
+
+            if (try? await sleep(timeout)) == none {
+                return
+            }
+
+            if state.withLock({ $0.heardAt < at && $0.pongAt < at }) {
+                fail(.Io(.TimedOut))
+                return
+            }
+
+            wait = wait * 4 < longest ? wait * 4 : longest
+        }
+    }
+
+    /// A frame of the type has come: whether the connection has nothing left
+    /// to do. Not in the loop that reads them, which waits, and so would have
+    /// a closure of its own on the heap for each.
+    fn heard(_ type: Http2FrameType) -> Bool {
+        let at = now()
+        return state.withLock { all in
+            if type == .ping {
+                all.pongAt = at
+            } else {
+                all.heardAt = at
+            }
+
+            return all.isSpent
+        }
     }
 
     /// Whether a new stream may be started on it.
@@ -266,16 +372,20 @@ final class Http2ClientConnection {
     }
 
     fn fail(_ error: HttpError) {
-        let streams = state.withLock { all in
+        let (streams, watcher) = state.withLock { all in
             if all.failure == none {
                 all.failure = error
             }
 
             let live = all.streams
+            let watcher = all.watcher
             all.streams = Dictionary()
+            all.watcher = none
             all.wake()
-            return live
+            return (live, watcher)
         }
+
+        watcher?.cancel()
 
         for (_, stream) in streams {
             // One the server had ended has all that came of it.
@@ -817,6 +927,10 @@ final class Http2ClientConnection {
                     let id = all.nextStreamId
                     all.nextStreamId += 2
                     all.streams[id] = StreamState(events: events, sendWindow: all.peer.initialWindowSize, isSent: ending)
+                    if all.askedAt <= (all.heardAt < all.pongAt ? all.pongAt : all.heardAt) {
+                        all.askedAt = now()
+                    }
+
                     return id
                 }
             } catch {
@@ -1121,7 +1235,7 @@ final class Http2ClientConnection {
 
                 // A connection the server is ending, or the pool let go of,
                 // is closed once its last stream has.
-                if state.withLock({ $0.isSpent }) {
+                if heard(frame.type) {
                     fail(.Protocol(.noError, "the server ended the connection"))
                     return
                 }

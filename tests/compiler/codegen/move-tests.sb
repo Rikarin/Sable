@@ -5366,7 +5366,7 @@ fn main() {
     }
 
     match fs {
-        case [let x] => print({ x.n }())   //! S3058 'x' is @noncopy and only lent to this 'match' by the array
+        case [let x] => print({ x.n }())   //! S3058 'x' is @noncopy and only lent here by what holds it
         default => print("other")
     }
 }
@@ -6089,4 +6089,328 @@ fn main() {
     let e = Token()
     _ = Token[2](repeating: move e)
     print(e === e)                               //! S3057 'e' is used after its value was moved out of it
+}
+//=== a-move-out-of-a-local-s-place-takes-it
+//@ run: check
+module Test
+
+// Each is taken, given to a call as given to a name, so the use after it is
+// an error (#4286).
+struct Pair {
+    var a: String
+    var b: String
+}
+
+struct Outer {
+    var pair: Pair
+}
+
+fn eat(_ s: consuming String) {
+    print(s)
+}
+
+fn whole() {
+    let s = "s\(1)"
+    eat(move s)
+    print(s)
+}
+
+fn field() {
+    let p = Pair { a: "a\(1)", b: "b" }
+    eat(move p.a)
+    print(p.b)
+    print(p.a)
+}
+
+fn inner() {
+    let o = Outer { pair: Pair { a: "a\(1)", b: "b" } }
+    eat(move o.pair.a)
+    print(o.pair.b)
+    print(o.pair.a)
+}
+
+fn element() {
+    let t = ("a\(1)", "b")
+    eat(move t.0)
+    print(t.1)
+    print(t.0)
+}
+
+fn named() {
+    let t = ("a\(1)", "b")
+    let q = move t.0
+    print(q + t.0)
+}
+
+fn given(p: consuming Pair) {
+    eat(move p.a)
+    print(p.b)
+    print(p.a)
+}
+
+@main
+fn main() {
+}
+//=== a-move-out-of-a-local-s-place-leaves-the-rest
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct Pair {
+    var a: String
+    var b: String
+}
+
+fn eat(_ s: consuming String) {
+    print(s)
+}
+
+fn given(p: consuming Pair) {
+    eat(move p.b)
+    eat(move p.a)
+}
+
+fn count(_ xs: consuming Int[]) -> Int => xs.count
+
+@main
+fn main() {
+    var p = Pair { a: "a\(1)", b: "b\(1)" }
+    eat(move p.a)
+    p.a = "again\(p.b)"
+    print(p.a)
+    var t = (["x\(1)"], [1, 2])
+    print(count(move t.1))
+    print(t.0)
+    t.1 = [3]
+    print(t.1)
+    given(move p)
+    // An Int is copied, as there is nothing to hand over.
+    let n = 7
+    let m = move n
+    print(n + m)
+}
+//=== a-move-of-what-its-place-keeps-is-an-error
+//@ run: check
+module Test
+
+// Nothing can be taken out of any of these, which was a copy without a word
+// (#4286).
+struct Pair {
+    var a: String
+    var b: String
+
+    mutating fn take() -> String {
+        return move self.a
+    }
+
+    mutating fn give() {
+        eat(move a)
+    }
+
+    fn whole() -> Pair => move self
+}
+
+@noncopy struct File {
+    var name: String
+}
+
+class Node {
+    var name: String = "node"
+    static let last: String = "last"
+}
+
+fn eat(_ s: consuming String) {
+    print(s)
+}
+
+fn lent(_ s: String) {
+    eat(move s)
+    let t = move s
+    print(t)
+}
+
+fn lentField(_ p: Pair, _ t: (String, String)) {
+    eat(move p.a)
+    eat(move t.0)
+}
+
+fn changed(_ s: inout String) {
+    eat(move s)
+}
+
+fn referred(_ p: Pair&) {
+    eat(move p.a)
+}
+
+fn held(_ n: Node) {
+    eat(move n.name)
+    let taken = move n.name
+    print(taken)
+    eat(move Node.last)
+}
+
+fn elements() {
+    let xs = ["a\(1)", "b"]
+    eat(move xs[0])
+    let x = move xs[1]
+    print(x)
+}
+
+fn kept() {
+    let f = File { name: "f\(1)" }
+    eat(move f.name)
+}
+
+fn captured() {
+    var s = "s\(1)"
+    let add = () => { s += "!" }
+    add()
+    eat(move s)
+    add()
+}
+
+fn unwrapped(_ given: String?) {
+    let s = given
+    eat(move s!)
+}
+
+@main
+fn main() {
+}
+//=== a-move-of-a-calls-result-is-the-value
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct Person {
+    var first: String
+    var name: String => first + "!"
+}
+
+fn eat(_ s: consuming String) {
+    print(s)
+}
+
+fn made() -> String => "made\(1)"
+
+@main
+fn main() {
+    let p = Person { first: "p\(1)" }
+    eat(move p.name)
+    eat(move p.name)
+    let d = ["a": "x\(1)"]
+    eat(move d["a"]!)
+    let m = move made()
+    eat(move m)
+}
+//=== a-lent-noncopy-union-is-matched-where-it-is
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A @noncopy union or optional a function is only lent, a parameter or
+// 'self', is asked by 'match', 'if case' and 'if let' where it is, what a name
+// binds being lent too: it was refused, as if it were to be moved.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+@noncopy
+union Held {
+    One(File)
+    Two(File, Note)
+    None
+
+    fn size() -> Int => match self {
+        case .One(let f) => f.n
+        case .Two(let f, let note) => f.n + note.text.count
+        case .None => 0
+    }
+}
+
+fn look(_ f: File) -> Int => f.n
+
+fn number(_ h: Held) -> Int {
+    return match h {
+        case .One(let f) where look(f) > 100 => 100
+        case .One(let f) => look(f)
+        case .Two(_, let note) => note.text.count
+        default => -1
+    }
+}
+
+fn noteOf(_ h: Held) -> Note? {
+    if case .Two(_, let note) = h {
+        return note
+    }
+
+    return none
+}
+
+fn open(_ f: File?) -> Int {
+    if let file = f {
+        return file.n
+    }
+
+    return -1
+}
+
+fn main() {
+    let one = Held.One(File(n: 4))
+    print("\(number(one)) \(one.size()) \(number(one))")
+    let two = Held.Two(File(n: 5), Note("two!"))
+    print("\(number(two)) \(two.size())")
+    print(noteOf(two)!.text)
+    print(noteOf(one) == none)
+    print("\(number(.None)) \(number(.One(File(n: 200))))")
+    print("\(open(File(n: 6))) \(open(none))")
+    print("end")
+}
+//=== a-lent-noncopy-union-keeps-what-it-holds
+//@ run: check
+//@ view: claims
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+@noncopy
+union Held {
+    One(File)
+    None
+}
+
+fn eat(_ file: consuming File) -> Int => file.n
+
+fn taken(_ h: Held) -> Int => match h {
+    case .One(let f) => eat(move f)   //! S3059
+    case .None => 0
+}
+
+fn given(_ h: Held) -> File? {
+    if case .One(let f) = h {
+        return f   //! S3059
+    }
+
+    return none
+}
+
+fn main() {
+    print(taken(.None))
+    print(given(.None) == none)
 }

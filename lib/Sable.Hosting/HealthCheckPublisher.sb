@@ -100,21 +100,32 @@ public struct HealthCheckPublishing: Sendable {
     /// How long after a report the next is made.
     public var period: Duration
 
-    /// The checks five seconds after the host starts, then each thirty, as
-    /// .NET's.
-    public init(delay: Duration = .seconds(5), period: Duration = .seconds(30)) {
+    /// How long the checks of a report may take, whatever each one's own
+    /// timeout is, and then how long each publisher may take to tell of it.
+    /// A check that has not ended by then is told of as one that failed; a
+    /// publisher that has not is canceled, and logged. Either way the next
+    /// report is made.
+    public var timeout: Duration
+
+    /// The checks five seconds after the host starts, then each thirty, for
+    /// thirty at most, as .NET's.
+    public init(delay: Duration = .seconds(5), period: Duration = .seconds(30), timeout: Duration = .seconds(30)) {
         self.delay = delay
         self.period = period
+        self.timeout = timeout
     }
 }
 
 extension HostedServices {
     /// A service, "health checks", that runs the checks the predicate takes
     /// (all of them, unless it says) on the host's clock as the publishing
-    /// options say, and tells the publishers of
-    /// each report, one after another: the health of a worker, which
-    /// answers no HTTP probe (`mapHealthChecks` of Sable.Web is a web
-    /// application's). .NET's `HealthCheckPublisherHostedService`.
+    /// options say, and tells the publishers of each report, all at once:
+    /// the health of a worker, which answers no HTTP probe (`mapHealthChecks`
+    /// of Sable.Web is a web application's). .NET's
+    /// `HealthCheckPublisherHostedService`.
+    ///
+    /// As the host stops, the checks and the publishers under way are
+    /// canceled, and not waited for.
     ///
     /// ```sable
     /// let checks = HealthChecks()
@@ -141,7 +152,11 @@ final class HealthPublisherService: HostedService {
     let options: HealthCheckPublishing
     let predicate: @Sendable (HealthCheckRegistration) -> Bool
     let clock: HostClock
+    let elapsed: HealthClock
     let logger: Logger
+
+    // Each publisher's.
+    let attempts: Attempts[]
 
     init(
         _ checks: HealthChecks, _ publishers: (any HealthCheckPublisher)[], _ options: HealthCheckPublishing,
@@ -152,41 +167,76 @@ final class HealthPublisherService: HostedService {
         self.options = options
         self.predicate = predicate
         self.clock = clock
+        elapsed = HealthClock(clock)
         self.logger = logger
+        attempts = publishers.map { _publisher in Attempts() }.toArray()
     }
 
     async fn run(cancellation: CancellationToken) throws {
+        // Canceled whatever it is at as the host stops.
+        do {
+            try await withCancellation(cancellation) { try await self.publish() }
+        } catch {
+            return
+        }
+    }
+
+    // A report after another, until canceled.
+    async fn publish() throws {
         var wait = options.delay
-        while !cancellation.isCancellationRequested {
-            let due = clock.now().saturatingAdding(wait)
-            if !(await HealthPublisherService.sleep(clock, until: due, cancellation)) {
-                return
-            }
-
-            let report = await checks.report(predicate)
-            for publisher in publishers {
-                do {
-                    try await publisher.publish(report)
-                } catch {
-                    logger.error("a health check publisher failed", [field("error", error.description())])
-                }
-            }
-
+        while true {
+            try await clock.sleep(until: clock.now().saturatingAdding(wait))
+            let report = await self.report()
+            try Task.checkCancellation()
+            await tell(report)
+            try Task.checkCancellation()
             wait = options.period
         }
     }
 
-    // Sleeps until the time, or until the token is canceled: whether it
-    // was the time.
-    static async fn sleep(_ clock: HostClock, until due: UtcDateTime, _ cancellation: CancellationToken) async -> Bool {
-        do {
-            try await withCancellation(cancellation) {
-                try await clock.sleep(until: due)
+    // What the checks found by the timeout.
+    async fn report() -> HealthReport {
+        let making = Task.spawn { await self.checks.report(self.predicate) }
+        let timer = Task.spawn {
+            if await self.elapsed.sleep(for: self.options.timeout) {
+                making.cancel()
+                self.logger.warning("the health checks did not end in time", [field("timeout", "\(self.options.timeout)")])
             }
+        }
 
-            return true
-        } catch {
-            return false
+        let report = await making.value
+        timer.cancel()
+        return report
+    }
+
+    // The publishers told, each for as long as the timeout.
+    async fn tell(_ report: HealthReport) {
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<self.publishers.count {
+                group.spawn { await self.tell(i, report) }
+            }
+        }
+    }
+
+    async fn tell(_ i: Int, _ report: HealthReport) {
+        let publisher = publishers[i]
+        let end = await attempts[i].run(within: options.timeout, elapsed) {
+            do {
+                try await publisher.publish(report)
+                return none as String?
+            } catch {
+                return error.description()
+            }
+        }
+
+        match end {
+            case .Done(let failure) => {
+                if let error = failure {
+                    logger.error("a health check publisher failed", [field("error", error)])
+                }
+            }
+            case .TimedOut => logger.error("a health check publisher did not end in time", [field("timeout", "\(options.timeout)")])
+            case .Canceled => { }
         }
     }
 }

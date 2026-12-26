@@ -232,3 +232,102 @@ fn whatAHandlerAddsHasThePipelinesMasks() async {
     let line = ClefFormatter().format(event)
     expect(!line.contains("4111") && !line.contains("Lovelace"), line)
 }
+
+// Keeps the messages the host's own sink is given.
+@immutable
+final class Before: LogSink {
+    let messages: Mutex<String[]> = Mutex([])
+
+    fn write(_ record: LogRecord) {
+        messages.withLock { $0.append(record.message) }
+    }
+}
+
+struct Unbuilt: Error {
+    fn description() -> String => "unbuilt"
+}
+
+// Why a host was not built is in what it logged as it was.
+@test
+fn whatAHostThatIsNotBuiltLoggedIsNotLost() async {
+    let before = Before()
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.logging.sinks = [before]
+    builder.services.add("early") { context in
+        context.logging.logger("early").error("the reason")
+        throw Unbuilt()
+    }
+
+    builder.useLogPipeline { $0.writeTo(sink) }
+    builder.logging.logger("start").warning("said first")
+    expect((try? await builder.build()) == none)
+    builder.logging.logger("start").warning("said after")
+    expect(before.messages.withLock { $0 } == ["said first", "the reason", "said after"] && sink.messages.isEmpty, "\(before.messages.withLock { $0 })")
+}
+
+@test
+fn aHostOfAWrongLevelSaysWhatItLogged() async {
+    let before = Before()
+    var builder = ApplicationBuilder()
+    builder.logging.sinks = [before]
+    builder.configuration.addValues(["Serilog:MinimumLevel": "Loud"])
+    builder.useLogPipeline()
+    builder.logging.logger("start").warning("said first")
+    expect((try? await builder.build()) == none && before.messages.withLock { $0 } == ["said first"])
+}
+
+@test
+fn aPipelineIsClosedWhereALaterServiceFails() async {
+    let before = Before()
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.logging.sinks = [before]
+    builder.useLogPipeline { $0.writeTo(sink) }
+    builder.logging.logger("start").warning("said first")
+    builder.services.add("late") { context in
+        context.logging.logger("late").error("the reason")
+        throw Unbuilt()
+    }
+
+    expect((try? await builder.build()) == none)
+    expect(sink.messages == ["said first", "the reason"] && before.messages.withLock { $0 }.isEmpty)
+    expect(!(await Log.logger.flush()))
+    builder.logging.logger("start").warning("said after")
+    expect(before.messages.withLock { $0 } == ["said after"] && sink.messages.count == 2)
+    Log.reset()
+}
+
+@test
+fn aHostThatIsDisposedClosesItsPipeline() async throws {
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.useLogPipeline { $0.writeTo(sink) }
+    let host = try await builder.build()
+    host.logging.logger("a").info("kept")
+    await host.disposeAsync()
+    expect(sink.messages == ["kept"] && !(await Log.logger.flush()))
+    Log.reset()
+}
+
+@test
+fn whatIsPastWhatAHostKeepsIsCounted() async throws {
+    let said: Mutex<String[]> = Mutex([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.useLogPipeline { $0.writeTo(sink) }
+    let log = builder.logging.logger("start")
+    for i in 0..<1003 {
+        log.warning("\(i)")
+    }
+
+    let host = try await builder.build()
+    SelfLog.disable()
+    await host.disposeAsync()
+    expect(sink.messages.count == 1000 && said.withLock { $0 }.contains { $0.contains("3 records written before") }, "\(said.withLock { $0 })")
+    Log.reset()
+}

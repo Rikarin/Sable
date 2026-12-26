@@ -192,12 +192,19 @@ extension FunctionLowering {
             }
 
             selfAddress = newSlot(made, "self")
+            builtByAnother = SilGen.delegates(body)
 
             // An '@inline_layout' one's fields are changed in its block,
             // which is the empty value's to begin with.
             if FunctionLowering.inlineOf(made) != none, !SilGen.delegates(body), let slot = selfAddress {
                 _ = emit(StoreInst(builtin("inline_new", made), slot, .Assign))
             }
+        }
+
+        if initializing && function.type.thrown != none && SilGen.callsInitializer(body) {
+            let made = newSlot(.bool)
+            _ = emit(StoreInst(emit(IntegerLiteralInst(.bool, 0)), made, .Assign))
+            madeAt = made
         }
 
         // The entry point first gives every global its initial value.
@@ -318,6 +325,10 @@ extension FunctionLowering {
 
         if let throwAt = throwBlock {
             current = throwAt
+            if initializing {
+                leaveUnmade()
+            }
+
             writeBackInoutParameters()
             destroyOwnedParameters()
             deallocate()
@@ -352,6 +363,28 @@ extension FunctionLowering {
         }
     }
 
+    /// As an object's initializer throws: marks the object unmade, so that
+    /// letting go of it runs no deinit of its, unless what it calls had made
+    /// it, or has marked it already.
+    fn leaveUnmade() {
+        guard let object = entry?.arguments.first else {
+            return
+        }
+
+        guard let slot = madeAt else {
+            _ = emit(BuiltinInst("object_unmade", .unit, [object]))
+            return
+        }
+
+        let unmade = function.addBlock()
+        let after = function.addBlock()
+        jump(CondBranchInst(emit(LoadInst(slot)), after, [], unmade, []))
+        current = unmade
+        _ = emit(BuiltinInst("object_unmade", .unit, [object]))
+        branch(after)
+        current = after
+    }
+
     /// What an initializer returns: the value or object it built, taken
     /// out of its slot.
     fn takeSelf() -> SilValue {
@@ -380,7 +413,7 @@ extension FunctionLowering {
     /// running the deinit. (The type's deinit may not be lowered yet, so it
     /// is asked of the declaration.)
     fn selfFieldByField() -> StructType? {
-        guard let selfAt = selfAddress, let pointer = selfAt.type as? AddressType, let made = pointer.pointee as? StructType else {
+        guard !builtByAnother, let selfAt = selfAddress, let pointer = selfAt.type as? AddressType, let made = pointer.pointee as? StructType else {
             return none
         }
 

@@ -100,3 +100,152 @@ fn aFieldIsComparedWithAnother() {
     assertEqual(found(Span(from: 1, to: 1, most: none, again: none)) { $0.field(\.most).equal(\.again) }, [])
     assertEqual(found(Span(from: 1, to: 1, most: none, again: none)) { $0.field(\.most).notEqual(\.again) }, ["most NotEqual"])
 }
+
+struct Registration {
+    var password: String
+    var repeated: String
+    var pin: Int
+    var again: Int
+}
+
+/// Whether the text is in anything the failure says.
+fn says(_ failure: ValidationFailure, _ text: String) -> Bool {
+    return failure.message.contains(text) || (failure.attemptedValue ?? "").contains(text) || failure.placeholders.contains { $0.1.contains(text) }
+}
+
+@test
+fn aComparisonWithAFieldSaysItsNameAndNotItsValue() {
+    let values = Registration(password: "hunter2", repeated: "other", pin: 4711, again: 4712)
+    var rules = Rules<Registration>()
+    rules.field(\.repeated).equal(\.password).greaterThan(\.password).oneOf(["a"])
+    rules.field(\.again).lessThanOrEqual(\.pin).lessThan(\.pin)
+    rules.field(\.pin).notEqual(\.pin).greaterThanOrEqual(\.again)
+    let failures = (try! rules.check(values)).failures
+    assertEqual(failures.map { $0.message }, [
+        "'Repeated' must be equal to 'Password'.", "'Repeated' must be one of a. You entered other.",
+        "'Again' must be less than or equal to 'Pin'.", "'Again' must be less than 'Pin'.",
+        "'Pin' must not be equal to 'Pin'.", "'Pin' must be greater than or equal to 'Again'.",
+    ])
+    expect(failures[..<2].allSatisfy { !says($0, "hunter2") })
+    expect(failures[2..<4].allSatisfy { !says($0, "4711") } && failures[4...].allSatisfy { !says($0, "4712") })
+    assertEqual(failures[0].placeholders["ComparisonProperty"] ?? "", "Password")
+}
+
+@test
+fn aSensitiveFieldsValueIsInNoFailure() {
+    let values = Registration(password: "hunter2", repeated: "hunter3", pin: 4711, again: 0)
+    var rules = Rules<Registration>()
+    rules.field(\.password).sensitive().minLength(12).equal("swordfish").notEqual("hunter2").oneOf(["swordfish"]).must { _ in false }
+    rules.field(\.password).sensitive().minLength(12).message("{PropertyValue}!")
+    rules.field(\.password).custom { (value, context) in context.fail("no {PropertyValue}") }.sensitive()
+    rules.field(\.repeated).sensitive().equal(\.password)
+    rules.field(\.pin).sensitive().inRange(0...99)
+    let failures = (try! rules.check(values)).failures
+    assertEqual(failures.map { $0.message }, [
+        "'Password' must be at least 12 long. It is 7 long.", "'Password' must be equal to [redacted].", "'Password' must not be equal to [redacted].",
+        "'Password' must be one of [redacted]. You entered [redacted].", "The specified condition was not met for 'Password'.",
+        "[redacted]!", "no [redacted]", "'Repeated' must be equal to 'Password'.",
+        "'Pin' must be between 0 and 99. You entered [redacted].",
+    ])
+    expect(failures.allSatisfy { failure in
+        failure.attemptedValue == none && !["hunter2", "hunter3", "swordfish", "4711"].contains { says(failure, $0) }
+    })
+}
+
+struct Household {
+    var name: String
+    var owner: Registration
+    var others: Registration[]
+}
+
+@test
+fn aValueWithASensitiveFieldIsInNoFailureOfItsOwn() async {
+    let values = Registration(password: "hunter2", repeated: "other", pin: 4711, again: 0)
+    fn rules(_ add: (inout Rules<Registration>) -> ()) -> Rules<Registration> {
+        var rules = Rules<Registration>()
+        add(&rules)
+        return rules
+    }
+
+    fn hidden(_ rules: Rules<Registration>, _ count: Int = 1) async {
+        for result in [try! rules.check(values), await rules.validate(values)] {
+            expect(result.failures.count == count)
+            expect(result.failures.allSatisfy { !says($0, "hunter2") && $0.attemptedValue == none })
+        }
+    }
+
+    // Whether the field is said to be sensitive before the rule or after.
+    await hidden(rules { r in
+        r.must { _ in false }.message("{PropertyValue}")
+        r.model().custom { (_, context) in context.fail("{PropertyValue}") }
+        r.field(\.password).sensitive()
+    }, 2)
+
+    await hidden(rules { r in
+        r.field(\.password).sensitive()
+        r.when({ _ in true }, { $0.when({ _ in true }, { $0.must { _ in false } }) })
+    })
+
+    await hidden(rules { r in
+        r.when({ _ in false }, { $0.field(\.password).sensitive() })
+        r.field(\.pin).dependentRules { $0.must { _ in false } }
+    })
+
+    // One without is as it was.
+    let open = try! rules { $0.must { _ in false } }.check(values)
+    expect(says(open.failures[0], "hunter2"))
+    // Nested, of a field and of the whole; and what is nested has its own.
+    let nested = rules { $0.field(\.password).sensitive() }
+    var outer = Rules<Household>()
+    outer.field(\.owner).use(rules: nested).must { _ in false }
+    outer.each(\.others).must { _ in false }.use(rules: nested)
+    outer.must { _ in false }
+    outer.field(\.name).equal("x")
+    let failures = (try! outer.check(Household(name: "y", owner: values, others: [values]))).failures
+    expect(failures.count == 4 && failures.allSatisfy { !says($0, "hunter2") })
+    expect(failures[3].attemptedValue == "y")
+}
+
+final class Branch {
+    let next: Branch?
+
+    init(_ next: Branch? = none) {
+        self.next = next
+    }
+}
+
+struct BranchValidator: Validator<Branch> {
+    fn rules(_ r: inout Rules<Branch>) {
+        r.field(\.next).use(BranchValidator()).must { _ in false }
+        r.field(\.next).use(BranchValidator())
+        r.must { _ in true }
+    }
+}
+
+@test
+fn aTreesValidatorIsAskedOnceWhetherItHoldsASecret() {
+    // Its rules are its own, twice over: asked again in each, without end.
+    expect((try! BranchValidator().check(Branch(Branch(Branch())))).failures.count == 3)
+}
+
+// By what its own rules call it, whichever come first and in whatever block.
+@test
+fn aComparisonNamesTheOtherFieldAsItsRulesDo() {
+    let values = Registration(password: "hunter2", repeated: "other", pin: 4711, again: 4712)
+    var rules = Rules<Registration>()
+    rules.field(\.repeated).named("Repetition").equal(\.password)
+    rules.when((value) => true) { (rules: inout Rules<Registration>) in
+        rules.field(\.password).named("Passphrase").notEqual(\.repeated).dependentRules { (rules: inout Rules<Registration>) in
+            rules.field(\.again).equal(\.pin)
+        }
+    }
+
+    rules.field(\.pin).named("Code").greaterThan(\.again)
+    assertEqual((try! rules.check(values)).failures.map { $0.message }, [
+        "'Repetition' must be equal to 'Passphrase'.", "'Again' must be equal to 'Code'.", "'Code' must be greater than 'Again'.",
+    ])
+    // Other rules of the same type are their own.
+    var others = Rules<Registration>()
+    others.field(\.repeated).equal(\.password)
+    assertEqual((try! others.check(values)).failures[0].message, "'Repeated' must be equal to 'Password'.")
+}

@@ -70,6 +70,19 @@ public struct Resource: Sendable {
         return Resource(all)
     }
 
+    /// This resource with those of the attributes whose key it does not
+    /// have: its own win, as what the program and OTEL_RESOURCE_ATTRIBUTES
+    /// say does over what a metadata service does.
+    ///
+    /// ```sable
+    /// let run = Resource([KeyValue("cloud.platform", "gcp_cloud_run")])
+    /// let found = run.completed(with: [KeyValue("cloud.platform", "gcp_compute_engine"), KeyValue("cloud.region", "europe-west1")])
+    /// assert(found["cloud.platform"] == .Text("gcp_cloud_run") && found["cloud.region"] == .Text("europe-west1"))
+    /// ```
+    public fn completed(with attributes: KeyValue[]) -> Resource {
+        return Resource(attributes).merging(self.attributes)
+    }
+
     /// The SDK's own attributes: 'telemetry.sdk.name' "sable",
     /// 'telemetry.sdk.language' "sable", and its version.
     public static var sdk: Resource {
@@ -85,7 +98,7 @@ public struct Resource: Sendable {
     /// the SDK's attributes; the process ('process.pid',
     /// 'process.executable.name'); the host ('host.name', 'host.arch') and
     /// its system ('os.type'); the container's id, from /proc/self/cgroup
-    /// on Linux; Kubernetes' pod, namespace and node, as the downward API
+    /// or /proc/self/mountinfo on Linux; Kubernetes' pod, namespace and node, as the downward API
     /// sets KUBERNETES_SERVICE_HOST, POD_NAME, POD_NAMESPACE and NODE_NAME;
     /// then OTEL_RESOURCE_ATTRIBUTES, and OTEL_SERVICE_NAME, which wins.
     /// 'service.name' is "unknown_service:" and the executable's name
@@ -106,10 +119,10 @@ public struct Resource: Sendable {
             KeyValue("host.arch", Resource.hostArch(Platform.arch)), KeyValue("os.type", Resource.osType(Platform.os)),
         ])
         #if os(linux)
-        if let cgroup = try? File.read("/proc/self/cgroup") {
-            if let id = Resource.containerId(cgroup: cgroup) {
-                resource = resource.merging([KeyValue("container.id", id)])
-            }
+        let id = (try? File.read("/proc/self/cgroup")).flatMap { Resource.containerId(cgroup: $0) }
+            ?? (try? File.read("/proc/self/mountinfo")).flatMap { Resource.containerId(mountInfo: $0) }
+        if let id = id {
+            resource = resource.merging([KeyValue("container.id", id)])
         }
         #endif
         resource = resource.merging(Resource.kubernetes(environment))
@@ -178,6 +191,36 @@ public struct Resource: Sendable {
         return none
     }
 
+    /// The container's id a /proc/self/mountinfo names, where cgroup v2 has
+    /// /proc/self/cgroup say "0::/" and no more: the 64 hex digits of the
+    /// directory under `containers` whose file is mounted as /etc/hostname,
+    /// Docker's; none where there is none.
+    ///
+    /// ```sable
+    /// let id = "1d2f6f0c2a9e4b6c8e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d"
+    /// let mounts = "812 799 8:1 /var/lib/docker/containers/\(id)/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw\n"
+    /// assert(Resource.containerId(mountInfo: mounts) == id)
+    /// assert(Resource.containerId(mountInfo: "25 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n") == none)
+    /// ```
+    public static fn containerId(mountInfo: String) -> String? {
+        for line in mountInfo.split(separator: '\n') {
+            // An id, its parent's, the device, what of it is mounted, and where.
+            let fields = line.split(separator: ' ')
+            if fields.count < 5 || fields[4] != "/etc/hostname" {
+                continue
+            }
+
+            let parts = fields[3].split(separator: '/')
+            for i in 1..<parts.count.max(other: 1) {
+                if parts[i - 1] == "containers" && parts[i].count == 64 && Resource.isHex(parts[i]) {
+                    return parts[i]
+                }
+            }
+        }
+
+        return none
+    }
+
     /// What the cloud the process runs in says of it, in its environment
     /// variables and files, the network not asked: AWS Lambda, ECS and
     /// Elastic Beanstalk, Azure App Service, Functions and Container Apps,
@@ -218,7 +261,7 @@ public struct Resource: Sendable {
         } else if let config = read("/var/elasticbeanstalk/xray/environment.conf") {
             all.append(KeyValue("cloud.provider", "aws"))
             all.append(KeyValue("cloud.platform", "aws_elastic_beanstalk"))
-            if let conf = try? Sable.Serialize.Json.parse(bytes: config.utf8.toArray()) {
+            if let conf = try? JsonValue.parse(bytes: config.utf8.toArray()) {
                 Resource.add(&all, "service.instance.id", Resource.text(conf, "deployment_id"))
                 Resource.add(&all, "service.version", Resource.text(conf, "version_label"))
                 Resource.add(&all, "deployment.environment.name", Resource.text(conf, "environment_name"))
@@ -310,11 +353,11 @@ public struct Resource: Sendable {
 
     // A JSON object's text member.
     static fn text(_ object: JsonValue, _ key: String) -> String? {
-        guard let value = Sable.Serialize.Json.field(object, key) else {
+        guard let value = object[key] else {
             return none
         }
 
-        return asText(value)
+        return value.string
     }
 
     // Kubernetes' attributes, from what its downward API is told to set.

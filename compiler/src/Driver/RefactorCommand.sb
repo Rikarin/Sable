@@ -29,8 +29,16 @@ struct RefactorCommand {
         let place = parsed.value("place") ?? ""
         let json = QueryCommand.isJson(parsed)
         let given = parsed.values("new-name")
-        if what.isEmpty || place.isEmpty || (what == "rename") != (given.count == 1) || (parsed.flag("dry-run") && parsed.flag("apply")) {
-            return ToolCommands.badUsage("refactor")
+        if what == "rename" && given.count != 1 {
+            return ToolCommands.badUsage("refactor", given.isEmpty ? "'rename' takes the new name after the place" : "'rename' takes one new name, not \(given.count)")
+        }
+
+        if what != "rename", let extra = given.first {
+            return ToolCommands.badUsage("refactor", "only 'rename' takes a new name, so '\(extra)' is one argument too many")
+        }
+
+        if parsed.flag("dry-run") && parsed.flag("apply") {
+            return ToolCommands.badUsage("refactor", "--dry-run writes nothing and --apply writes the files: give one of them")
         }
 
         return QueryCommand.asking {
@@ -40,16 +48,16 @@ struct RefactorCommand {
                 return try RefactorCommand.list(session, asked, json)
             }
 
-            var edit = null()
+            var edit = JsonValue.Null
             if what == "rename" {
-                edit = try session.ask("textDocument/rename", ServerSession.parameters(asked, [member("newName", text(given[0]))]))
+                edit = try session.ask("textDocument/rename", ServerSession.parameters(asked, [Member("newName", .Text(value: given[0]))]))
             } else {
                 let options = try RefactorCommand.options(parsed)
-                edit = try session.ask("sable/refactor", object([
-                    member("uri", text(asked.document.uri)),
-                    member("range", Lsp.range(asked.document.lines.rangeOf(asked.span))),
-                    member("id", text(what)),
-                    member("options", options),
+                edit = try session.ask("sable/refactor", .Object(members: [
+                    Member("uri", .Text(value: asked.document.uri)),
+                    Member("range", Lsp.range(asked.document.lines.rangeOf(asked.span))),
+                    Member("id", .Text(value: what)),
+                    Member("options", options),
                 ]))
             }
 
@@ -76,7 +84,7 @@ struct RefactorCommand {
         var members: Member[] = []
         for name in ["name", "to", "module", "parameters"] {
             if let value = parsed.value(name) {
-                members.append(member(name, text(name == "to" ? LspWorkspace.fullPath(value) : value)))
+                members.append(Member(name, .Text(value: name == "to" ? LspWorkspace.fullPath(value) : value)))
             }
         }
 
@@ -88,19 +96,19 @@ struct RefactorCommand {
                     throw AskError("'--\(option) \(each)' is not '<name>=<\(option == "value" ? "expression" : "old name")>'")
                 }
 
-                pairs.append(member(String(each[each.startIndex..<at]), text(String(each[each.index(after: at)..<each.endIndex]))))
+                pairs.append(Member(String(each[each.startIndex..<at]), .Text(value: String(each[each.index(after: at)..<each.endIndex]))))
             }
 
             if !pairs.isEmpty {
-                members.append(member(key, object(pairs)))
+                members.append(Member(key, .Object(members: pairs)))
             }
         }
 
         if !parsed.values("method").isEmpty {
-            members.append(member("names", array(parsed.values("method").map { text($0) })))
+            members.append(Member("names", .Array(items: parsed.values("method").map { JsonValue.Text(value: $0) })))
         }
 
-        return object(members)
+        return .Object(members: members)
     }
 
     /// 'list': the refactorings offered at a place, each by the name the
@@ -151,7 +159,7 @@ struct RefactorCommand {
             return files.count - 1
         }
 
-        for (uri, edits) in membersOf(Lsp.get(edit, "changes") ?? object([])).map({ (uri: $0.key, edits: $0.value) }) {
+        for (uri, edits) in ((Lsp.get(edit, "changes") ?? JsonValue.Object(members: [])).members ?? []).map({ (uri: $0.key, edits: $0.value) }) {
             let index = at(uri)
             files[index].new = RefactorCommand.edited(files[index].new, Lsp.items(edits))
         }
@@ -190,7 +198,9 @@ struct RefactorCommand {
     }
 
     /// Shows what a file becomes: a unified diff, its files named from the
-    /// workspace's directory, as 'git apply' takes it there.
+    /// workspace's directory, as 'git apply' takes it there: its lines end
+    /// with '\n' on every system, each after the '\r' the file's own has
+    /// (#2871).
     static fn show(_ session: ServerSession, _ file: FileEdit, _ json: Bool) {
         let before = file.before.map { json ? session.shown($0) : session.named($0) }
         let after = file.after.map { json ? session.shown($0) : session.named($0) }
@@ -212,18 +222,16 @@ struct RefactorCommand {
         }
 
         if let from = before, let to = after, from != to {
-            Lines.out("rename from \(from)")
-            Lines.out("rename to \(to)")
+            Lines.write("rename from \(from)\nrename to \(to)\n")
         }
 
         if hunks.isEmpty {
             return
         }
 
-        Lines.out("--- \(before.map { "a/" + $0 } ?? "/dev/null")")
-        Lines.out("+++ \(after.map { "b/" + $0 } ?? "/dev/null")")
+        Lines.write("--- \(before.map { "a/" + $0 } ?? "/dev/null")\n+++ \(after.map { "b/" + $0 } ?? "/dev/null")\n")
         for line in hunks {
-            Lines.out(line)
+            Lines.write(line + "\n")
         }
     }
 

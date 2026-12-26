@@ -192,3 +192,42 @@ fn theNamesOfSilText() {
     UnitParts.names("struct_extract %0 : $App.Größe, #x", &names)
     expect(names.contains("App.Größe"))
 }
+
+/// A library's parts are compiled as they are written, and none is held but
+/// the last, until what the library's entry says is known (#3921).
+@test
+fn aLibrarysPartsAreCompiledAsTheyAreWritten() throws {
+    try withTemporaryDirectory({ root in
+        let staging = Path.join(root, "staging")
+        try Directory.create(staging)
+        let cache = BuildCache(Path.join(root, "cache"), identity: "a")
+        let library = LibraryUnit(cache, CacheKey("library", "std", "1.0.0", CacheKey.checksum("text"), "a", "host", [], [], []), "dev", "std", .host)
+        let pool = CodegenPool(none)
+        let compiler = LibraryCompiler(library, NativeOptions(), .host, unit: "std", staging, pool)
+        let silModule = try threeParts()
+        LlvmEmitter.prepareParts(silModule)
+        let facts = ModuleFacts(silModule)
+        var parts: EmittedIr[] = []
+        for (file, function) in [("", "main"), ("a.sb", "useA"), ("b.sb", "useB")] {
+            parts.append(LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: .host, optimized: true, sources: none, part: EmitPart(file, Set([function]), copies: Set()), facts: facts))
+        }
+
+        compiler.begin(parts.count)
+        for part in parts {
+            compiler.take(part)
+        }
+
+        let problem = pool.finish()
+        expect(problem == none, problem?.1 ?? "")
+        expect(parts.map { $0.isTaken } == [true, true, false])
+        expect(!library.exists)
+
+        compiler.finish(LibraryRecords(abi: "C\t1", asks: ["one"], roots: "", declared: none))
+        let failed = pool.finish()
+        expect(failed == none, failed?.1 ?? "")
+        expect(parts[2].isTaken)
+        expect(library.exists)
+        expect(library.objects.count == 3)
+        expect(try File.read(library.abi) == "C\t1")
+    })
+}

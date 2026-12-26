@@ -1409,8 +1409,14 @@ public final class OpaqueTypeSymbol: TypeSymbol {
     public let origin: Symbol?
 
     /// What 'some Sequence<Int>' says of the protocol's associated types,
-    /// in the order the protocol declares them.
+    /// in the order the protocol declares them; of a composition's, those of
+    /// each part after those of the part before.
     public let arguments: TypeSymbol[]
+
+    /// How many of the arguments each part of a composition has,
+    /// 'some Named & Sequence<Int>'; empty where the constraint is one
+    /// protocol, whose they all are.
+    public let argumentCounts: Int[]
 
     /// What the origin's type parameters stand for where this type is used.
     public let context: TypeSubstitution
@@ -1420,38 +1426,58 @@ public final class OpaqueTypeSymbol: TypeSymbol {
     /// type parameters are (docs/03 §3.2); 0 for any other.
     public let position: Int
 
-    public init(_ constraint: TypeSymbol, origin: Symbol? = none, context: TypeSubstitution? = none, arguments: TypeSymbol[] = [], position: Int = 0) {
+    public init(_ constraint: TypeSymbol, origin: Symbol? = none, context: TypeSubstitution? = none, arguments: TypeSymbol[] = [], argumentCounts: Int[] = [], position: Int = 0) {
         self.constraint = constraint
         self.origin = origin
         self.context = context ?? TypeSubstitution.empty
         self.arguments = arguments
+        self.argumentCounts = argumentCounts
         self.position = position
         super.init(none)
     }
 
     /// The same parameter's type, as the function's 'position'th 'some'
     /// parameter.
-    public fn at(_ position: Int) -> OpaqueTypeSymbol => OpaqueTypeSymbol(constraint, arguments: arguments, position: position)
+    public fn at(_ position: Int) -> OpaqueTypeSymbol => OpaqueTypeSymbol(constraint, arguments: arguments, argumentCounts: argumentCounts, position: position)
+
+    /// The arguments of each part of the constraint.
+    var argumentsByPart: (part: TypeSymbol, given: TypeSymbol[])[] {
+        get {
+            var all: (part: TypeSymbol, given: TypeSymbol[])[] = []
+            var at = 0
+            for (i, part) in CompositionTypeSymbol.partsOf(constraint).enumerated() {
+                let count = argumentCounts.isEmpty ? (i == 0 ? arguments.count : 0) : argumentCounts[i]
+                all.append((part: part, given: arguments[at..<(at + count)].toArray()))
+                at += count
+            }
+
+            return all
+        }
+    }
+
+    /// Each associated type the arguments say, and what they say it is.
+    public var said: (associated: TypeParameterSymbol, type: TypeSymbol)[] {
+        get {
+            var all: (associated: TypeParameterSymbol, type: TypeSymbol)[] = []
+            if arguments.isEmpty {
+                return all
+            }
+
+            for (part, given) in argumentsByPart {
+                if let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol {
+                    for (associated, type) in zip(proto.originalDefinition.associatedTypes, given) {
+                        all.append((associated: associated, type: type))
+                    }
+                }
+            }
+
+            return all
+        }
+    }
 
     /// What the arguments make an associated type of the constraint, or
     /// none where they say nothing.
-    public fn argumentFor(_ associated: TypeParameterSymbol) -> TypeSymbol? {
-        guard !arguments.isEmpty, let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol else {
-            return none
-        }
-
-        let declared = proto.originalDefinition.associatedTypes
-        var i = 0
-        while i < arguments.count && i < declared.count {
-            if declared[i] === associated {
-                return arguments[i]
-            }
-
-            i += 1
-        }
-
-        return none
-    }
+    public fn argumentFor(_ associated: TypeParameterSymbol) -> TypeSymbol? => said.first(where: { $0.associated === associated })?.type
 
     /// The concrete type behind it, which only code generation may look
     /// at; none for a parameter, or before the origin's body is bound.
@@ -1503,7 +1529,7 @@ public final class OpaqueTypeSymbol: TypeSymbol {
 
     /// The same opaque type, of another origin.
     public fn withOrigin(_ origin: Symbol?, context: TypeSubstitution? = none) -> OpaqueTypeSymbol {
-        return OpaqueTypeSymbol(constraint, origin: origin, context: context, arguments: arguments)
+        return OpaqueTypeSymbol(constraint, origin: origin, context: context, arguments: arguments, argumentCounts: argumentCounts)
     }
 
     public override fn spelled(_ how: TypeSpelling) -> String {
@@ -1511,7 +1537,7 @@ public final class OpaqueTypeSymbol: TypeSymbol {
             return "some " + constraint.spelled(how)
         }
 
-        return "some " + constraint.spelled(how) + "<" + TypeSymbol.join(arguments, ", ", how) + ">"
+        return "some " + argumentsByPart.map({ $0.part.spelled(how) + ($0.given.isEmpty ? "" : "<" + TypeSymbol.join($0.given, ", ", how) + ">") }).joined(separator: " & ")
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -1520,7 +1546,7 @@ public final class OpaqueTypeSymbol: TypeSymbol {
         }
 
         let sameOrigin = opaque.origin == none ? origin == none : origin != none && opaque.origin! === origin!
-        return sameOrigin && opaque.position == position && opaque.constraint.equals(constraint) && TypeSymbol.same(opaque.arguments, arguments) && opaque.context.sameAs(context)
+        return sameOrigin && opaque.position == position && opaque.constraint.equals(constraint) && TypeSymbol.same(opaque.arguments, arguments) && opaque.argumentCounts == argumentCounts && opaque.context.sameAs(context)
     }
 }
 

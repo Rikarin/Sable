@@ -20,7 +20,13 @@ final class NameScope {
     var names: String[] = []
     var symbols: Symbol[] = []
 
-    init() { }
+    /// Which names are seen here, those around it among them: the number of
+    /// the last declaration in sight (Binder.declarations).
+    var inSight: Int
+
+    init(inSight: Int = 0) {
+        self.inSight = inSight
+    }
 
     fn lookup(_ name: String) -> Symbol? {
         for (i, each) in names.enumerated() {
@@ -151,6 +157,17 @@ public final class Binder {
     /// The arguments bound only to choose an overload, by their node: bound
     /// again for real once the call has chosen.
     var speculated: Set<SyntaxNode> = Set()
+
+    /// What each argument bound as a question was, by its node: an argument
+    /// of an argument is asked again with each call around it (#2466).
+    var questions: Dictionary<SyntaxNode, AnsweredQuestion> = [:]
+
+    /// How many times something bound was found to throw or to wait, which
+    /// the code around it has a part in.
+    var effects: Int = 0
+
+    /// How many names were declared, which numbers them.
+    var declarations: Int = 0
 
     /// Whether a call names a generic type bare, 'Empty()', by the call's
     /// node: found once, by binding its callee as a question.
@@ -342,6 +359,10 @@ public final class Binder {
     /// end (BoundClosure.givesNothing).
     var closureGivesNothing: Bool = false
 
+    /// Whether the closure body just bound throws, and only what a rethrow
+    /// source around it throws.
+    var closureRethrowsOnly: Bool = false
+
     /// The loop whose 'next()' is being bound without 'for try'; none
     /// elsewhere.
     var iterating: ForStatementSyntax? = none
@@ -350,6 +371,10 @@ public final class Binder {
     /// its own parameters, and the locals that hold one (the C#'s HashSet,
     /// searched with '===').
     var rethrowSources: Symbol[] = []
+
+    /// The errors of the 'catch'es whose 'do' threw only what a rethrow
+    /// source throws: 'throw error' of one throws nothing else.
+    var rethrownErrors: Symbol[] = []
 
     /// The 'error' the inline catch being bound introduced.
     var catchError: LocalSymbol? = none
@@ -953,9 +978,21 @@ public final class Binder {
             }
         }
 
+        // As a call in code binds its own (bindInvocationArguments): '.Red',
+        // 'none' and '[]' wait for the parameter to say what they are.
+        for syntax in syntaxes {
+            addArrayArgument(syntax)
+        }
+
         var arguments: BoundExpression[] = []
         for syntax in syntaxes {
-            arguments.append(bindExpression(syntax))
+            if Binder.isClosure(syntax) {
+                arguments.append(BoundUnboundClosure(syntax.node))
+            } else if takesParameterType(syntax) {
+                arguments.append(speculate(syntax))
+            } else {
+                arguments.append(bindExpression(syntax))
+            }
         }
 
         var initializers: FunctionSymbol[] = []
@@ -979,7 +1016,7 @@ public final class Binder {
     }
 
     fn pushScope() {
-        locals.append(NameScope())
+        locals.append(NameScope(inSight: locals.last.map({ $0.inSight }) ?? 0))
     }
 
     fn popScope() {
@@ -1060,6 +1097,8 @@ public final class Binder {
 
         names.names.append(name)
         names.symbols.append(symbol)
+        declarations += 1
+        names.inSight = declarations
     }
 
     fn pushNarrowing(_ frame: Narrowings) {
@@ -1479,7 +1518,17 @@ public final class Binder {
         // A closure whose result is not written: the first value returned
         // says what it is.
         if inferringReturn {
-            let inferred = inferredResult(bindExpression(returned), returned.node, neverIsVoid: false)
+            let given = bindExpression(returned)
+
+            // 'return fatalError()' gives no value, as 'fatalError()' alone
+            // does: what else the closure returns says its result (#6131).
+            if given.type.equals(core.never) {
+                let result = BoundExpressionStatement(node, given)
+                record(node, result)
+                return result
+            }
+
+            let inferred = inferredResult(given, returned.node)
             let result = BoundReturn(node, inferred)
             record(node, result)
             return result
@@ -2035,6 +2084,12 @@ public final class Binder {
     // Conversions
     // -----------------------------------------------------------------------
 
+    /// Whether a literal's elements may be converted to an array's, each for
+    /// itself: embedded bytes are all of one type, and none is where one is
+    /// not.
+    fn isOfElement(_ literal: BoundArray, _ wanted: ArrayTypeSymbol) -> Bool =>
+        literal.bytes == none || conversions.classify(core.u8, wanted.elementType, true) != none
+
     /// An expression converted to the type its place wants, or an error
     /// where there is no conversion.
     fn convert(_ given: BoundExpression, _ target: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression {
@@ -2088,7 +2143,7 @@ public final class Binder {
         // An argument's array literal whose elements keep their type: each
         // literal of it checked against that type, as no conversion below
         // will check it.
-        if let argumentArray = expression as? BoundArray, let keptArray = argumentArray.type as? ArrayTypeSymbol {
+        if let argumentArray = expression as? BoundArray, argumentArray.bytes == none, let keptArray = argumentArray.type as? ArrayTypeSymbol {
             var keeps = true
             if let targetArray = target as? ArrayTypeSymbol {
                 keeps = keptArray.elementType.equals(targetArray.elementType) || !argumentArray.elements.allSatisfy({ $0 is BoundLiteral })
@@ -2124,7 +2179,7 @@ public final class Binder {
         // '[1, 2, 3]' where a 'U16[]' is wanted: each element takes the
         // element type — '[1.5, 3]' too, whose '3' the literal made an F64
         // first.
-        if let arrayLiteral = expression as? BoundArray, let literalArray = arrayLiteral.type as? ArrayTypeSymbol, let wantedArray = target as? ArrayTypeSymbol, !literalArray.elementType.equals(wantedArray.elementType), !arrayLiteral.elements.isEmpty, arrayLiteral.elements.allSatisfy({ Binder.writtenElement($0) is BoundLiteral }) || (literalArray.elementType is MetatypeTypeSymbol && wantedArray.elementType.equals(core.type)) {
+        if let arrayLiteral = expression as? BoundArray, let literalArray = arrayLiteral.type as? ArrayTypeSymbol, let wantedArray = target as? ArrayTypeSymbol, !literalArray.elementType.equals(wantedArray.elementType), !arrayLiteral.isEmpty, isOfElement(arrayLiteral, wantedArray), arrayLiteral.elements.allSatisfy({ Binder.writtenElement($0) is BoundLiteral }) || (literalArray.elementType is MetatypeTypeSymbol && wantedArray.elementType.equals(core.type)) {
             var elements: BoundExpression[] = []
             for element in arrayLiteral.elements {
                 elements.append(convert(Binder.writtenElement(element), wantedArray.elementType, element.syntax))

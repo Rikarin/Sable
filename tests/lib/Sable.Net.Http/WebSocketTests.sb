@@ -1601,3 +1601,430 @@ fn aCloseGoesOnWithAMessageReadInPart() async throws {
     expect(try await socket.receive() == .Text("hello"))
     expect(try await socket.receive() == none)
 }
+
+// ---- Ending it, closing one way, messages in parts, the answer (#3486) ---------
+
+/// A client and a server's end of a WebSocket over pipes.
+fn pair(compression: Bool = false, answer: HttpHeaders = HttpHeaders()) async throws -> (WebSocket, WebSocket) {
+    let up = Pipe()
+    let down = Pipe()
+    var options = WebSocketOptions()
+    options.compression = compression
+    let asked = options
+    let connecting = Task.spawn {
+        try? await WebSocket.connect(try! Url.parse("ws://localhost/"), reader: Http1Reader(down.reader), writer: up.writer, options: asked, ending: {
+            _ = Task.spawn {
+                await up.writer.complete()
+                await down.writer.complete()
+            }
+        })
+    }
+
+    let reader = Http1Reader(up.reader)
+    let head = require(try await reader.readRequestHead())
+    let server = try await WebSocket.accept(head, reader: reader, writer: down.writer, compression: compression, headers: answer, ending: {
+        _ = Task.spawn {
+            await up.writer.complete()
+            await down.writer.complete()
+        }
+    })
+
+    return ((await connecting.value)!, server)
+}
+
+/// The rest of a message read as it comes, in reads of so many bytes at
+/// most, each tried again where it is canceled.
+fn rest(_ reader: any AsyncReader, _ count: Int = 100) async throws(IoError) -> U8[] {
+    var all: U8[] = []
+    while true {
+        do {
+            let bytes = try await reader.read(upTo: count)
+            if bytes.isEmpty {
+                return all
+            }
+
+            all.append(contentsOf: bytes)
+        } catch IoError.Canceled {
+            continue
+        }
+    }
+}
+
+/// A message in fragments, with a ping between them, read as it comes, its
+/// reads canceled at any byte; an empty one, and one of which a `receive`
+/// had a part.
+@test
+fn aMessageIsReadAsItComes() async throws {
+    var bytes = maskedFrame(0x01, "h\u{E9}".utf8Bytes()[0..<2].toArray())
+    bytes.append(contentsOf: maskedFrame(0x89, [7, 8, 9]))
+    bytes.append(contentsOf: maskedFrame(0x00, []))
+    bytes.append(contentsOf: maskedFrame(0x80, "\u{E9}llo".utf8Bytes()[1...].toArray()))
+    bytes.append(contentsOf: maskedFrame(0x82, []))
+    bytes.append(contentsOf: maskedFrame(0x82, [1, 2, 3, 4, 5]))
+    bytes.append(contentsOf: maskedFrame(0x88, [3, 232]))
+    let writer = Halting(whole: -1)
+    let ends = Interrupted(bytes)
+    let socket = unsafe { WebSocket.over(ends, writer: writer, WebSocket.agree(HttpHeaders())) }
+    var messages: (WebSocketMessageType, U8[])[] = []
+    while !socket.isClosed {
+        do {
+            if messages.count == 2 {
+                // Its head and two of its bytes, for the next to go on with.
+                for _ in 0..<9 {
+                    _ = await thrownBy { () throws(HttpError) in _ = try await socket.receive() }
+                }
+            }
+
+            if let (type, reader) = try await socket.receiveStream() {
+                messages.append((type, try await rest(reader, 2)))
+            }
+        } catch let error as HttpError {
+            require(error.description() == "the request was canceled", error.description())
+        }
+    }
+
+    require(messages.count == 3)
+    expect(messages[0].0 == .text && messages[0].1 == "h\u{E9}llo".utf8Bytes())
+    expect(messages[1].0 == .binary && messages[1].1.isEmpty)
+    expect(messages[2].0 == .binary && messages[2].1 == [1, 2, 3, 4, 5])
+    expect(socket.closeStatus == .normalClosure)
+    expect(writer.bytes == [0x8A, 3, 7, 8, 9, 0x88, 2, 3, 232])
+}
+
+/// As much as one is asked to hold is no limit of a message read as it
+/// comes; and the next begins where it ends, read or not.
+@test(timeout: .seconds(60))
+fn aMessageReadInPartIsPassedOverForTheNext() async throws {
+    let input = Pipe(pauseWriterThreshold: 1 << 24)
+    let socket = WebSocket.over(input.reader, writer: Pipe().writer, WebSocket.agree(HttpHeaders()), maxMessageSize: 100)
+    let long = U8[](repeating: 5, count: 60000)
+    for first in [0x02, 0x00, 0x80] {
+        try await input.writer.write(maskedFrame(U8(first), long))
+    }
+
+    for text in ["one", "two"] {
+        try await input.writer.write(maskedFrame(0x81, text.utf8Bytes()))
+    }
+
+    let (_, reader) = try require(try await socket.receiveStream())
+    var got = 0
+    while got < 100_000 {
+        got += (try await reader.read(upTo: 5000)).count
+    }
+
+    expect(try await socket.receive() == .Text("one"))
+    let failure = await expectThrows(IoError.self) { _ = try await reader.read(upTo: 1) }
+    expect(failure?.description().contains("the rest of the message was passed over") == true)
+    // None of the next was read yet: it is what the third asks for.
+    let (type, _) = try require(try await socket.receiveStream())
+    expect(type == .text)
+    try await input.writer.write(maskedFrame(0x81, "three".utf8Bytes()))
+    expect(try await socket.receive() == .Text("three"))
+}
+
+/// Text that is not UTF-8, wherever that shows; the end of the connection
+/// or a close within the message.
+@test(arguments: ["bad", "cut", "ended", "closed"], timeout: .seconds(60))
+fn aMessageReadAsItComesSaysWhatEndsIt(_ how: String) async throws {
+    let input = Pipe()
+    let socket = WebSocket.over(input.reader, writer: Pipe().writer, WebSocket.agree(HttpHeaders()))
+    try await input.writer.write(maskedFrame(0x01, [0x68, 0xC3]))
+    let (frame, expected) = match how {
+        case "bad"   => (maskedFrame(0x80, [0x28]), "a text message is not UTF-8")
+        case "cut"   => (maskedFrame(0x80, []), "a text message is not UTF-8")
+        case "ended" => ([], "the connection ended without a close")
+        default      => (maskedFrame(0x88, [3, 232]), "the other end closed within a message")
+    }
+
+    try await input.writer.write(frame)
+    if how == "ended" {
+        await input.writer.complete()
+    }
+
+    let (_, reader) = try require(try await socket.receiveStream())
+    expect(try await reader.read(upTo: 10) == [0x68, 0xC3])
+    for _ in 0..<2 {
+        let failure = await expectThrows(IoError.self) { _ = try await reader.read(upTo: 10) }
+        expect(failure?.description().contains(expected) == true, "\(failure:?)")
+    }
+
+    expect(socket.isClosed && (try await socket.receive()) == none)
+}
+
+/// Compressed, whole and in parts, both ways of sending read by both ways
+/// of receiving.
+@test(arguments: [false, true], [0, 1, 5000, 200_000], timeout: .seconds(60))
+fn aMessageGoesInPartsWithNoneOfItLost(_ compressed: Bool, _ size: Int) async throws {
+    let (client, server) = try await pair(compression: compressed)
+    require(client.isCompressed == compressed)
+    var bytes: U8[] = []
+    for i in 0..<size {
+        bytes.append(U8(97 + (i * i / 7) % 23))
+    }
+
+    let message = bytes
+    for (sender, receiver) in [(client, server), (server, client)] {
+        for (sendsParts, readsParts) in [(true, false), (true, true), (false, true)] {
+            for type in [WebSocketMessageType.text, .binary] {
+                let sending = Task.spawn {
+                    await thrownBy { () throws(HttpError) in
+                        if sendsParts {
+                            try await sender.send(from: HttpBody(bytes: message), type: type)
+                        } else {
+                            try await sender.send(message, type: type)
+                        }
+                    }
+                }
+
+                var got: U8[] = []
+                if readsParts {
+                    let (kind, reader) = try require(try await receiver.receiveStream())
+                    expect(kind == type)
+                    got = try await rest(reader, 7000)
+                } else {
+                    expect(try await receiver.receive(into: &got) == type)
+                }
+
+                expect(await sending.value == "none")
+                expect(got == message, "\(got.count) bytes of \(size)")
+            }
+        }
+    }
+
+    client.abort()
+    server.abort()
+}
+
+/// Deflate streams that end within a message, or with it (RFC 7692 §7.2.3),
+/// the window going on.
+@test
+fn deflateStreamsThatEndAreReadAsTheyCome() async throws {
+    let final: U8[] = [0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00]
+    let copied: U8[] = [0xF2, 0x00, 0x11, 0x00, 0x00]
+    let frames = [
+        (ended(final, [0]), "Hello"), (copied, "Hello"), (ended(final, ended(final, [0])), "HelloHello"), (final, "Hello"), (copied, "Hello"),
+    ]
+    let input = Pipe()
+    for (payload, _) in frames {
+        try await input.writer.write(compressedFrame(payload))
+    }
+
+    let socket = WebSocket.over(input.reader, writer: Pipe().writer, WebSocket.agree(offering(["permessage-deflate"]), compression: true))
+    for i in 0..<frames.count {
+        let (_, reader) = try require(try await socket.receiveStream())
+        // What is passed over is in the window all the same.
+        if i != 1 {
+            expect(try await rest(reader) == frames[i].1.utf8Bytes(), "\(i)")
+        }
+    }
+}
+
+/// What gives a part each time it is told to, and then the end or an error.
+final class Told: AsyncReader {
+    let parts: Channel<U8[]> = Channel()
+    let fails: Bool
+
+    init(fails: Bool = false) {
+        self.fails = fails
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        guard let part = await parts.receive() else {
+            if Task.isCanceled {
+                throw .Canceled
+            }
+
+            if fails {
+                throw .UnexpectedEof
+            }
+
+            return []
+        }
+
+        return part
+    }
+}
+
+/// A part goes as soon as it is there; a ping goes between two, and another
+/// message after the last.
+@test(timeout: .seconds(60))
+fn onlyControlFramesGoBetweenTheParts() async throws {
+    let writer = Halting(whole: -1)
+    let socket = WebSocket.over(Pipe().reader, writer: writer, WebSocket.agree(HttpHeaders()))
+    let source = Told()
+    let sending = unsafe {
+        Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(from: source, type: .text) } }
+    }
+
+    source.parts.trySend([97])
+    await Task.settle()
+    expect(writer.bytes == [0x01, 1, 97])
+    let behind = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(text: "z") } }
+    await Task.settle()
+    try await socket.ping()
+    source.parts.trySend([98])
+    source.parts.close()
+    expect(await sending.value == "none" && await behind.value == "none")
+    expect(writer.bytes == [0x01, 1, 97, 0x89, 0, 0x00, 1, 98, 0x80, 0, 0x81, 1, 122])
+}
+
+/// A message that is not sent to its end breaks the WebSocket; one of which
+/// nothing was sent does not.
+@test(arguments: ["fails", "canceled", "fails at once"], timeout: .seconds(60))
+fn aMessageSentInPartIsBrokenOffWithTheConnection(_ how: String) async throws {
+    let endings = Atomic(0)
+    let writer = Halting(whole: -1)
+    let socket = WebSocket.over(Pipe().reader, writer: writer, WebSocket.agree(HttpHeaders()), ending: { endings.add(1) })
+    let source = Told(fails: how != "canceled")
+    let sending = unsafe {
+        Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(from: source, type: .binary) } }
+    }
+
+    if how != "fails at once" {
+        source.parts.trySend([1])
+        await Task.settle()
+        expect(writer.bytes == [0x02, 1, 1])
+    }
+
+    if how == "canceled" {
+        sending.cancel()
+        expect(await sending.value == "the request was canceled")
+    } else {
+        source.parts.close()
+        expect(await sending.value == IoError.UnexpectedEof.description())
+    }
+
+    let next = await thrownBy { () throws(HttpError) in try await socket.send(binary: [2]) }
+    if how == "fails at once" {
+        expect(next == "none" && !socket.isClosed && writer.bytes == [0x82, 1, 2])
+    } else {
+        expect(next != "none" && socket.isClosed && endings.load() == 1 && writer.bytes == [0x02, 1, 1])
+    }
+}
+
+/// A WebSocket ended at once sends nothing, and tells what waits.
+@test(timeout: .seconds(60))
+fn anAbortEndsWhatWaitsWithoutAClose() async throws {
+    let input = Pipe()
+    let writer = Halting(whole: 0)
+    let endings = Atomic(0)
+    let socket = WebSocket.over(input.reader, writer: writer, WebSocket.agree(HttpHeaders()), ending: {
+        endings.add(1)
+        writer.gate.close()
+        _ = Task.spawn { await input.writer.complete() }
+    })
+
+    let reading = Task.spawn { await thrownBy { () throws(HttpError) in _ = try await socket.receive() } }
+    let sending = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(text: "ab") } }
+    _ = await writer.waiting.receive()
+    let behind = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(text: "cd") } }
+    await Task.settle()
+    socket.abort()
+    let why = "the WebSocket failed (1006 abnormal closure): the WebSocket was aborted"
+    expect(await reading.value == why)
+    _ = await sending.value
+    expect(await behind.value == why)
+    expect(await thrownBy { () throws(HttpError) in try await socket.ping() } == why)
+    socket.abort()
+    expect(socket.closeStatus == .abnormalClosure && socket.isClosed && endings.load() == 1)
+    expect(try await socket.receive() == none)
+    expect(!writer.bytes.contains(0x88))
+}
+
+/// One end has said that it sends no more, and reads on until the other has
+/// too; then the connection is ended by whoever saw that last.
+@test(arguments: ["reads", "closes", "read already"], timeout: .seconds(60))
+fn oneEndMayCloseBeforeTheOther(_ how: String) async throws {
+    let input = Pipe()
+    let writer = Halting(whole: how == "read already" ? 0 : -1)
+    let endings = Atomic(0)
+    let socket = WebSocket.over(input.reader, writer: writer, WebSocket.agree(HttpHeaders()), ending: { endings.add(1) })
+    let finishing = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.finishSending(.goingAway, reason: "ab") } }
+    if how == "read already" {
+        _ = await writer.waiting.receive()
+    } else {
+        expect(await finishing.value == "none" && endings.load() == 0)
+        expect(writer.bytes == [0x88, 4, 3, 233, 97, 98])
+        // It is a close already; the second sends nothing.
+        try await socket.finishSending()
+        expect(await thrownBy { () throws(HttpError) in try await socket.send(text: "x") } != "none")
+    }
+
+    try await input.writer.write(textFrame("last"))
+    try await input.writer.write(clientsClose)
+    if how == "closes" {
+        try await socket.close()
+    }
+
+    expect(await readAll(socket) == ["last", "end"])
+    if how == "read already" {
+        expect(endings.load() == 0)
+        writer.gate.close()
+        expect(await finishing.value == "none")
+    }
+
+    expect(endings.load() == 1 && socket.closeStatus == .normalClosure)
+    expect(writer.bytes == [0x88, 4, 3, 233, 97, 98])
+}
+
+/// A close that is not taken breaks the WebSocket as its task is canceled.
+@test(timeout: .seconds(60))
+fn aCloseOneWayThatIsCanceledEndsTheConnection() async throws {
+    let writer = Halting(whole: 0)
+    let endings = Atomic(0)
+    let socket = WebSocket.over(Pipe().reader, writer: writer, WebSocket.agree(HttpHeaders()), ending: { endings.add(1) })
+    let finishing = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.finishSending() } }
+    _ = await writer.waiting.receive()
+    finishing.cancel()
+    expect(await finishing.value == "the request was canceled")
+    expect(endings.load() == 1 && socket.closeStatus == .abnormalClosure)
+}
+
+/// A message is being read as it comes as another task closes, which keeps
+/// the rest for its reader, up to the largest message.
+@test(arguments: [100, 5], timeout: .seconds(60))
+fn aCloseKeepsTheRestOfAMessageForItsReader(_ most: Int) async throws {
+    let input = Pipe()
+    let socket = WebSocket.over(input.reader, writer: Halting(whole: -1), WebSocket.agree(HttpHeaders()), maxMessageSize: most)
+    try await input.writer.write(maskedFrame(0x02, [1, 2]))
+    let (_, reader) = try require(try await socket.receiveStream())
+    expect(try await reader.read(upTo: 1) == [1])
+    try await input.writer.write(maskedFrame(0x00, [3, 4, 5]))
+    try await input.writer.write(maskedFrame(0x80, [6, 7]))
+    try await input.writer.write(textFrame("n"))
+    try await input.writer.write(clientsClose)
+    try await socket.close()
+    if most == 100 {
+        expect(try await rest(reader) == [2, 3, 4, 5, 6, 7])
+        expect(try await rest(reader).isEmpty)
+    } else {
+        let failure = await expectThrows(IoError.self) { _ = try await rest(reader) }
+        expect(failure?.description().contains("more of a message than 5 bytes") == true)
+    }
+
+    let next = most == 100 ? try await socket.receive() : none
+    expect(most != 100 || next == .Text("n"))
+    expect(socket.closeStatus == .normalClosure)
+}
+
+/// The fields of the server's answer, where it takes the WebSocket and where
+/// it does not.
+@test(timeout: .seconds(60))
+fn theHandshakesAnswerIsTold() async throws {
+    var answer = HttpHeaders()
+    answer.add("X-Session", "7")
+    let (client, server) = try await pair(answer: answer)
+    expect(client.responseHeaders["x-session"] == "7" && client.responseHeaders["Upgrade"] == "websocket")
+    expect(server.responseHeaders.isEmpty)
+    client.abort()
+    server.abort()
+    let input = Pipe()
+    try await input.writer.write("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=x\r\nContent-Length: 0\r\n\r\n".utf8Bytes())
+    let url = try Url.parse("ws://localhost/")
+    do {
+        _ = try await WebSocket.connect(url, reader: Http1Reader(input.reader), writer: Pipe().writer)
+        fail("it was refused")
+    } catch HttpError.Status(let status, let headers) {
+        expect(status == .unauthorized && headers["WWW-Authenticate"] == "Basic realm=x")
+    }
+}

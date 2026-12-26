@@ -12,7 +12,7 @@ struct ContainerWriter {
     let access: String
     var types: TypeWriter
 
-    // Whether a registration needs a scope, by its number.
+    // The registrations that need a scope, by number.
     var scoped: [Int: Bool] = [:]
 
     // Where a scoped one is kept.
@@ -37,10 +37,7 @@ struct ContainerWriter {
     }
 
     mutating fn write() -> String {
-        for i in 0..<graph.registrations.count {
-            _ = needsScope(i, [])
-        }
-
+        findScoped()
         writeBuild()
         writeProvider()
         writeScope()
@@ -48,39 +45,35 @@ struct ContainerWriter {
         return lines + "\n" + text.build()
     }
 
-    // Whether making it makes something scoped, on the way or later.
-    mutating fn needsScope(_ at: Int, _ above: Int[]) -> Bool {
-        let registration = graph.registrations[at]
-        if registration.isScoped || registration.isSingleton {
-            scoped[at] = registration.isScoped
-            return registration.isScoped
+    // Finds what needs a scope, as making it makes something scoped, on the
+    // way or later: from each scoped one to what asks for it, and on to what
+    // asks for that, each once.
+    mutating fn findScoped() {
+        var askers: Int[][] = []
+        while askers.count < graph.registrations.count {
+            askers.append([])
         }
 
-        if let known = scoped[at] {
-            return known
-        }
-
-        if above.contains(at) {
-            return false
-        }
-
-        var path = above
-        path.append(at)
-        var result = false
-        for need in registration.needs {
-            for target in need.targets {
-                if needsScope(target, path) {
-                    result = true
+        var left: Int[] = []
+        for (at, registration) in graph.registrations.enumerated() {
+            if registration.isScoped {
+                scoped[at] = true
+                left.append(at)
+            } else if !registration.isSingleton {
+                for need in registration.needs {
+                    for target in need.targets {
+                        askers[target].append(at)
+                    }
                 }
             }
         }
 
-        // One on a round through a Lazy is known once the round is.
-        if result || above.isEmpty {
-            scoped[at] = result
+        while !left.isEmpty {
+            for asker in askers[left.removeLast()] where scoped[asker] == none {
+                scoped[asker] = true
+                left.append(asker)
+            }
         }
-
-        return result
     }
 
     fn isScoped(_ at: Int) -> Bool {
@@ -131,13 +124,14 @@ struct ContainerWriter {
     mutating fn arguments(_ needs: Need[], _ inScope: Bool) -> String {
         var all: String[] = []
         for need in needs {
+            // Its default is what it is given.
+            if need.targets.isEmpty && need.hasDefault && !need.isDeferred {
+                continue
+            }
+
             var value = ""
             match need.kind {
                 case .One => {
-                    if need.targets.isEmpty {
-                        continue
-                    }
-
                     value = giving(need.targets[0], inScope)
                 }
                 case .Optional => {
@@ -299,9 +293,16 @@ struct ContainerWriter {
         return all
     }
 
+    // Whether it is a service to whoever sees the container. A public one's
+    // provider and scope conform to nothing of a type the module keeps to
+    // itself: they answer 'resolve' for it, and no other module sees that.
+    fn isShown(_ at: Int) -> Bool {
+        return !declaration.isPublic || graph.registrations[at].service.isPublic
+    }
+
     mutating fn conformances(_ inScope: Bool) -> String {
         var all = ["ServiceContainer"]
-        for at in provided(inScope) {
+        for at in provided(inScope) where isShown(at) {
             all.append("Provides<\(types.source(graph.registrations[at].service))>")
         }
 
@@ -429,9 +430,8 @@ struct ContainerWriter {
     mutating fn writeProvided(_ inScope: Bool) {
         for at in provided(inScope) {
             let registration = graph.registrations[at]
-            let shown = registration.service.isPublic ? access : ""
             text.appendLine()
-            text.appendLine("    \(shown)fn provide(_ _type: \(types.name(registration.service)).Type) -> \(types.source(registration.service)) {")
+            text.appendLine("    \(isShown(at) ? access : "")fn \(isShown(at) ? "provide" : "resolve")(_ _type: \(types.name(registration.service)).Type) -> \(types.source(registration.service)) {")
             text.appendLine("        return \(giving(at, inScope))")
             text.appendLine("    }")
         }

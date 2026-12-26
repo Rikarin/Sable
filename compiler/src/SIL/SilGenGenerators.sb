@@ -6,8 +6,8 @@ module Compiler.SIL
 //
 // A generator's call builds its sequence, a struct of what it captured —
 // 'self' and its arguments, by value — and runs nothing; the sequence's
-// 'makeIterator()' builds the iterator: the captured values again, a resume
-// state of 0, and a field for every slot the body uses, each empty. The
+// 'makeIterator()' builds the iterator: a field for every slot the body uses,
+// each empty, the captured values again, and a resume state of 0. The
 // iterator's 'next()' runs the body from where the state says it stopped
 // until it yields or ends.
 //
@@ -27,7 +27,10 @@ module Compiler.SIL
 // are empty, and copying or destroying the iterator — dropping it part-way
 // — copies or destroys exactly what the body holds. The iterator is an
 // ordinary struct: no allocation, and a copy goes on from where the
-// original was, separately.
+// original was, separately. A struct lets its fields go from the first to
+// the last, so the slots come first, the last made before the others, and
+// what was captured after them: what a body left part-way holds goes in the
+// order it would at its end (#4320).
 //
 // The C#'s ClosureKey names a generator by its function's identity hash;
 // here by the symbol's serial. Its _resumes, keyed by reference, is keyed
@@ -58,36 +61,27 @@ struct GeneratorClosure {
 /// body with a 'defer', an object the iterator holds, whose deinit resumes
 /// the body to leave it — running the defers still pending — when the last
 /// iterator holding it goes. 'storage' is the iterator struct, or the frame
-/// object; 'captured', how many captured values come first; 'deinit', for
-/// a frame object, its deinit.
+/// object; 'captured', how many captured values it has, from the field
+/// 'first' on, with the state after them; 'deinit', for a frame object, its
+/// deinit.
 final class GeneratorFrame {
     let resume: SilFunction
     let source: SourceLines
     let captured: Int
+    let first: Int
     let storage: NominalType
     let deinitFunction: SilFunction?
 
-    init(_ resume: SilFunction, _ source: SourceLines, _ captured: Int, _ storage: NominalType, _ deinitFunction: SilFunction?) {
+    init(_ resume: SilFunction, _ source: SourceLines, _ captured: Int, from first: Int, _ storage: NominalType, _ deinitFunction: SilFunction?) {
         self.resume = resume
         self.source = source
         self.captured = captured
+        self.first = first
         self.storage = storage
         self.deinitFunction = deinitFunction
     }
 
     var boxed: Bool => storage is ClassType
-}
-
-extension GeneratorState {
-    /// Adds a field to where the state is: the C#'s Fields.Add, as
-    /// 'fields' gives a copy.
-    fn addField(_ name: String, _ type: SilType) {
-        if let box = storage as? ClassType {
-            box.fields.append((name: name, type: type))
-        } else if let structType = storage as? StructType {
-            structType.fields.append((name: name, type: type))
-        }
-    }
 }
 
 extension SilGen {
@@ -359,16 +353,16 @@ extension SilGen {
             externalTypes[made.name] = made.type
         }
 
-        resumes[iterator] = GeneratorFrame(resume, source, captured, storage, deinitFunction)
+        resumes[iterator] = GeneratorFrame(resume, source, captured, from: state.first, storage, deinitFunction)
         return true
     }
 
     /// The captured values, read from where a generator's state is: copies,
     /// since the body writes there.
-    static fn capturedValues(_ block: SilBlock, _ frame: SilValue, _ fields: (name: String, type: SilType)[], _ captured: Int) -> (values: SilValue[], copies: SilValue[]) {
+    static fn capturedValues(_ block: SilBlock, _ frame: SilValue, _ fields: (name: String, type: SilType)[], _ captured: Int, from first: Int = 0) -> (values: SilValue[], copies: SilValue[]) {
         var values: SilValue[] = []
         var copies: SilValue[] = []
-        for i in 0..<captured {
+        for i in first..<(first + captured) {
             let field = block.append(SilGen.frameField(frame, i))
             if fields[i].type.isTrivial {
                 values.append(block.append(LoadInst(field, .Trivial)))
@@ -476,7 +470,7 @@ extension SilGen {
             }
 
             let storageFields = frame.boxed ? (frame.storage as! ClassType).fields : iterator.fields
-            let read = SilGen.capturedValues(entry, state, storageFields, frame.captured)
+            let read = SilGen.capturedValues(entry, state, storageFields, frame.captured, from: frame.first)
             let values = read.values
             let copies = read.copies
             var allHeld = copies
@@ -537,10 +531,10 @@ extension SilGen {
 
         let storage = block.append(AllocStackInst(iterator))
         for i in 0..<captured.count {
-            _ = block.append(StoreInst(captured[i], block.append(StructElementAddrInst(storage, i)), .Init))
+            _ = block.append(StoreInst(captured[i], block.append(StructElementAddrInst(storage, frame.first + i)), .Init))
         }
 
-        let state = block.append(StructElementAddrInst(storage, captured.count))
+        let state = block.append(StructElementAddrInst(storage, frame.first + captured.count))
         _ = block.append(StoreInst(block.append(IntegerLiteralInst(.int, 0)), state, .Init))
         let started = block.append(LoadInst(storage, iterator.isTrivial ? .Trivial : .Take))
         _ = block.append(DeallocStackInst(storage))
@@ -717,12 +711,35 @@ extension FunctionLowering {
         let entry = self.entry!
 
         // Each slot, the iterator's field instead, in its place in the
-        // entry.
+        // entry: in a frame object after what is there; in the iterator
+        // itself before it, the last made first, as a struct lets its fields
+        // go in their order (#4320).
         var fields: Dictionary<AllocStackInst, SilInstruction> = [:]
-        for slot in allocations {
-            let index = state.fields.count
-            state.addField("\(slot.variableName ?? "$slot")$\(index)", slot.elementType)
-            fields[slot] = SilGen.frameField(iterator!, index)
+        let given = state.fields.count
+        var made: (name: String, type: SilType)[] = []
+        for (i, slot) in allocations.enumerated() {
+            made.append((name: "\(slot.variableName ?? "$slot")$\(given + i)", type: slot.elementType))
+        }
+
+        if let structType = state.storage as? StructType {
+            var laid = made.reversed().toArray()
+            laid.append(contentsOf: structType.fields)
+            structType.fields = laid
+            state.first = made.count
+            state.state += made.count
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let field = instruction as? StructElementAddrInst, field.address === iterator! {
+                        field.fieldIndex += made.count
+                    }
+                }
+            }
+        } else if let box = state.storage as? ClassType {
+            box.fields.append(contentsOf: made)
+        }
+
+        for (i, slot) in allocations.enumerated() {
+            fields[slot] = SilGen.frameField(iterator!, state.boxed ? given + i : made.count - 1 - i)
         }
 
         CoroutineSplit.slotsToFields(function, fields)

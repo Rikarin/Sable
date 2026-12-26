@@ -174,6 +174,10 @@ public final class XmlReader {
     var scopeUris: String[] = []
     var scopeCounts: Int[] = []
 
+    // How many the element the reader is at the end of declared, in scope
+    // until it goes on.
+    var endedScopes: Int = 0
+
     // Whether there were ever more than a few, and then where each prefix
     // is among those in scope, the innermost last.
     var hasManyScopes: Bool = false
@@ -639,6 +643,10 @@ public final class XmlReader {
     }
 
     fn step() throws(XmlError) -> XmlNodeKind? {
+        if endedScopes > 0 {
+            leaveScope()
+        }
+
         if pendingEnd {
             pendingEnd = false
             endElement()
@@ -721,6 +729,67 @@ public final class XmlReader {
 
         if needsMore {
             throw fail("the element to skip is not all there: more bytes are needed")
+        }
+    }
+
+    /// The text of the element the reader is at the start of, CDATA's too,
+    /// comments and processing instructions left out; the reader is at its
+    /// end then. An error if the reader is at no start tag, or if the
+    /// element holds another, or a reference to an entity that is not read.
+    /// A streaming reader's element must be all there: `elementText(from:)`
+    /// reads on as it needs.
+    ///
+    /// ```sable
+    /// let reader = XmlReader("<item><price>12</price><unit>kg</unit></item>")
+    /// _ = try! reader.next()
+    /// var seen: [String: String] = [:]
+    /// while try! reader.next() == .StartElement {
+    ///     let name = reader.name
+    ///     seen[name] = try! reader.elementText()
+    /// }
+    /// assert(seen == ["price": "12", "unit": "kg"])
+    /// ```
+    public fn elementText() throws(XmlError) -> String {
+        var building = try XmlTextBuilder(self)
+        while let kind = try next() {
+            if try building.add(kind, of: self) {
+                return xmlString(building.text)
+            }
+        }
+
+        throw fail("the element is not all there: more bytes are needed")
+    }
+
+    /// The element the reader is at the start of as a tree; the reader is at
+    /// its end then. So a document too big for a tree is read an element at
+    /// a time. An error if the reader is at no start tag. A streaming
+    /// reader's element must be all there: `element(from:)` reads on as it
+    /// needs.
+    ///
+    /// ```sable
+    /// let reader = XmlReader("<feed><entry id='1'><title>A</title></entry><entry id='2'/></feed>")
+    /// var entries: XmlElement[] = []
+    /// while let kind = try! reader.next() {
+    ///     if kind == .StartElement && reader.name == "entry" {
+    ///         entries.append(try! reader.element())
+    ///     }
+    /// }
+    /// assert(entries.map({ $0.attribute("id")! }) == ["1", "2"] && entries[0].text == "A")
+    /// ```
+    public fn element() throws(XmlError) -> XmlElement {
+        var building = try XmlElementBuilder(self)
+        while let kind = try next() {
+            if building.add(kind, of: self) {
+                return building.root
+            }
+        }
+
+        throw fail("the element is not all there: more bytes are needed")
+    }
+
+    fn requireElement() throws(XmlError) {
+        if kind != .StartElement {
+            throw fail("the reader is not at the start of an element")
         }
     }
 
@@ -1195,8 +1264,7 @@ public final class XmlReader {
                 held.kind = 2
                 held.safe = -1
                 try comment()
-                markBuffered(.Comment)
-                return true
+                return markComment()
             }
 
             if starts("<![CDATA[") {
@@ -1279,6 +1347,24 @@ public final class XmlReader {
             held.safe = -1
             held.name = target
             try until(true, "a processing instruction")
+        }
+
+        return markInstruction(target)
+    }
+
+    // The comment in the buffer is the node; false if they are left out.
+    fn markComment() -> Bool {
+        if options.ignoresComments {
+            return false
+        }
+
+        markBuffered(.Comment)
+        return true
+    }
+
+    fn markInstruction(_ target: String) -> Bool {
+        if options.ignoresProcessingInstructions {
+            return false
         }
 
         markBuffered(.ProcessingInstruction)
@@ -1553,7 +1639,18 @@ public final class XmlReader {
         scopePlaces.modify(scopePrefixes[place], default: []) { $0.append(place) }
     }
 
-    fn lookup(_ p: String) -> String? {
+    /// The namespace the prefix ("" for the default) stands for where the
+    /// reader is, for a name in a value, as `xsi:type`'s: in an element's
+    /// start tag and at its end its own declarations are among those. "" for
+    /// a default there is none of, and none for a prefix not bound.
+    ///
+    /// ```sable
+    /// let reader = XmlReader("<a xmlns:x='urn:x' kind='x:Dog'/>")
+    /// _ = try! reader.next()
+    /// assert(reader.namespace(forPrefix: "x") == "urn:x")
+    /// assert(reader.namespace(forPrefix: "y") == none)
+    /// ```
+    public fn namespace(forPrefix p: String) -> String? {
         if hasManyScopes && p != "xml" && p != "xmlns" {
             if let place = scopePlaces[p]?.last {
                 return scopeUris[place]
@@ -1657,7 +1754,7 @@ public final class XmlReader {
 
         self.prefix = namePrefix[qualified]
         localName = nameLocal[qualified]
-        guard let uri = lookup(self.prefix) else {
+        guard let uri = self.namespace(forPrefix: self.prefix) else {
             throw fail("the prefix \(self.prefix), which is not bound to a namespace", at: nodeStart)
         }
 
@@ -1675,7 +1772,7 @@ public final class XmlReader {
             if (flags & xmlNameXmlns) != 0 {
                 attributeNamespace = xmlNamespaceXmlns
             } else if !attributePrefix.isEmpty {
-                guard let bound = lookup(attributePrefix) else {
+                guard let bound = self.namespace(forPrefix: attributePrefix) else {
                     throw fail("the prefix \(attributePrefix), which is not bound to a namespace")
                 }
 
@@ -1807,6 +1904,19 @@ public final class XmlReader {
         endElement()
     }
 
+    // The declarations of the element ended are in scope no more.
+    fn leaveScope() {
+        while endedScopes > 0 {
+            if hasManyScopes {
+                scopePlaces.modify(scopePrefixes[scopePrefixes.count - 1]) { $0.removeLast() }
+            }
+
+            scopePrefixes.removeLast()
+            scopeUris.removeLast()
+            endedScopes -= 1
+        }
+    }
+
     fn endElement() {
         let qualified = openNames.removeLast()
         let uri = openNamespaces.removeLast()
@@ -1820,17 +1930,7 @@ public final class XmlReader {
             localName = name
         }
 
-        var declared = scopeCounts.removeLast()
-        while declared > 0 {
-            if hasManyScopes {
-                scopePlaces.modify(scopePrefixes[scopePrefixes.count - 1]) { $0.removeLast() }
-            }
-
-            scopePrefixes.removeLast()
-            scopeUris.removeLast()
-            declared -= 1
-        }
-
+        endedScopes = scopeCounts.removeLast()
         if openNames.isEmpty {
             state = 2
         }

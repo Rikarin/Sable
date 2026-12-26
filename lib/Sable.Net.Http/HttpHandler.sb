@@ -45,15 +45,40 @@ public union RetryDecision: Sendable {
     /// The response, or the error, is the request's.
     Stop
 
-    /// Sent again after the delay.
+    /// Sent again after the delay, as the other end asked for one: just
+    /// that.
     RetryAfter(Duration)
+
+    /// Sent again after a delay of the program's own, drawn at random from
+    /// half of it to all, so that what failed for many at once is not asked
+    /// by all of them at once again.
+    BackOff(Duration)
+
+    /// The delay, the draw being a number in 0..<1; none to stop.
+    ///
+    /// ```sable
+    /// assert(RetryDecision.BackOff(.seconds(4)).delay(drawn: 0.5) == .seconds(3))
+    /// assert(RetryDecision.RetryAfter(.seconds(4)).delay(drawn: 0.5) == .seconds(4))
+    /// assert(RetryDecision.Stop.delay(drawn: 0.5) == none)
+    /// ```
+    public fn delay(drawn: F64) -> Duration? {
+        return match self {
+            case .Stop                  => none
+            case .RetryAfter(let delay) => delay
+            case .BackOff(let most)     => most - .nanoseconds(Int(F64(most.totalNanoseconds / 2) * (1 - drawn)))
+        }
+    }
 }
 
 /// A handler that sends a request again, through the one it is in front of,
 /// while its policy says to: by default up to three more times, a second
-/// apart and twice as long each time, after an I/O error, a 408, 429, 502,
-/// 503 or 504. A request whose body cannot be sent again is sent once.
-/// The delays are waited on the clock given.
+/// apart at most and twice as long each time (`RetryDecision.BackOff`), or
+/// as long as the response's `Retry-After` says, after an error another
+/// attempt may not meet (`HttpError.isTransient`), a 408, 429, 502, 503 or
+/// 504. A request whose body cannot be sent again is sent once. The delays
+/// are waited on the clock given, and drawn by the `random` given.
+/// Sable.Resilience's `ResilienceHandler` does more: a circuit breaker,
+/// hedging, a rate limit, a time for each attempt.
 ///
 /// The standard policy sends again only a request that may be sent twice
 /// (`HttpRequest.isRepeatable`): a GET, a PUT or a DELETE, or one with an
@@ -67,8 +92,8 @@ public union RetryDecision: Sendable {
 /// fake.respond(.serviceUnavailable)
 /// fake.respond(.ok, text: "at last")
 /// let retrying = RetryHandler(fake, clock: TestClock(), policy: { _, attempt, outcome in
-///     if case .Ok(let status) = outcome {
-///         if status == .serviceUnavailable && attempt < 3 {
+///     if case .Ok(let response) = outcome {
+///         if response.status == .serviceUnavailable && attempt < 3 {
 ///             return .RetryAfter(.zero)
 ///         }
 ///     }
@@ -84,48 +109,77 @@ public final class RetryHandler: HttpHandler {
     public let inner: any HttpHandler
 
     /// After the request's attempt (1 for the first) and what it came to —
-    /// a response, or the error thrown — whether to send it again.
-    let policy: @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision
+    /// a response, whose body is still to be read, or the error thrown —
+    /// whether to send it again.
+    let policy: @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision
 
+    let limit: Duration?
+
+    // The time on the clock, since any moment, and a wait on it.
+    let elapsed: @Sendable () -> Duration
     let sleep: @Sendable async (Duration) throws -> ()
 
-    /// Retrying through the handler as the policy says, waiting on the clock.
-    public init<C: Clock>(_ inner: any HttpHandler, clock: C, policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
+    // A number in 0..<1.
+    let random: @Sendable () -> F64
+
+    /// Retrying through the handler as the policy says, waiting on the
+    /// clock. `within` is the time all the attempts have, the client's
+    /// timeout: a delay that would go past it is not waited, and what the
+    /// attempt before it came to is the request's. `random` gives the
+    /// numbers in 0..<1 that delays are drawn by, for a test to say them.
+    ///
+    /// ```sable
+    /// let fake = FakeHttpHandler()
+    /// var busy = HttpHeaders()
+    /// busy["Retry-After"] = "60"
+    /// fake.respond(.serviceUnavailable, headers: busy)
+    /// let client = HttpClient(RetryHandler(fake, clock: TestClock(), within: .seconds(10)))
+    /// assert((try! await client.get("https://example.com/")).status == .serviceUnavailable)
+    /// ```
+    public init<C: Clock>(
+        _ inner: any HttpHandler, clock: C, within limit: Duration? = none, random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) },
+        policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = RetryHandler.standard
+    ) {
         self.inner = inner
         self.policy = policy
+        self.limit = limit
+        self.random = random
+        let began = clock.now()
+        elapsed = { clock.now().durationSince(began) }
         sleep = { duration in try await clock.sleep(for: duration) }
     }
 
     /// Retrying through the handler as the policy says, waiting on the
     /// monotonic clock.
-    public convenience init(_ inner: any HttpHandler, policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
-        self.init(inner, clock: MonotonicClock(), policy: policy)
+    public convenience init(
+        _ inner: any HttpHandler, within limit: Duration? = none,
+        policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = RetryHandler.standard
+    ) {
+        self.init(inner, clock: MonotonicClock(), within: limit, policy: policy)
     }
 
-    /// The policy by default: up to 4 attempts, after an I/O error or a
-    /// status that says to try later, waiting 1, 2 and 4 seconds, of a
+    /// The policy by default: up to 4 attempts, after an error another may
+    /// not meet (`HttpError.isTransient`) or a status that says to try
+    /// later, backing off 1, 2 and 4 seconds, or waiting as long as the
+    /// response's `Retry-After` says (`HttpHeaders.retryDelay`), of a
     /// request that may be sent twice (`HttpRequest.isRepeatable`).
-    public static fn standard(_ request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+    public static fn standard(_ request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpResponse, HttpError>) -> RetryDecision {
         if attempt >= 4 || !request.isRepeatable {
             return .Stop
         }
 
-        let delay = Duration.seconds(1 << (attempt - 1))
+        let backOff = RetryDecision.BackOff(.seconds(1 << (attempt - 1)))
         match outcome {
-            case .Ok(let status) => {
-                let code = status.code
+            case .Ok(let response) => {
+                let code = response.status.code
                 if code == 408 || code == 429 || code == 502 || code == 503 || code == 504 {
-                    return .RetryAfter(delay)
+                    return response.headers.retryDelay.map { RetryDecision.RetryAfter($0) } ?? backOff
                 }
 
                 return .Stop
             }
             case .Err(let error) => {
-                if case .Io(_) = error {
-                    return .RetryAfter(delay)
-                }
-
-                return .Stop
+                return error.isTransient ? backOff : .Stop
             }
             default => {
                 return .Stop
@@ -134,6 +188,7 @@ public final class RetryHandler: HttpHandler {
     }
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let began = elapsed()
         var attempt = 1
         var next = request
         while true {
@@ -150,7 +205,7 @@ public final class RetryHandler: HttpHandler {
             var failure: HttpError? = none
             do {
                 let got = try await inner.send(next)
-                decision = canRetry ? policy(next, attempt, .Ok(got.status)) : .Stop
+                decision = canRetry ? policy(next, attempt, .Ok(got)) : .Stop
                 response = got
             } catch {
                 if case .Canceled = error {
@@ -161,31 +216,33 @@ public final class RetryHandler: HttpHandler {
                 failure = error
             }
 
-            match decision {
-                case .Stop => {
-                    if let got = response {
-                        return got
-                    }
+            var delay = decision.delay(drawn: decision == .Stop ? 0 : random())
+            if let limit = limit, let wanted = delay, wanted >= limit - (elapsed() - began) {
+                delay = none
+            }
 
-                    throw failure!
+            guard let wait = delay else {
+                if let got = response {
+                    return got
                 }
-                case .RetryAfter(let delay) => {
-                    if let got = response {
-                        got.body.close()
-                    }
 
-                    if delay > Duration.zero {
-                        do {
-                            try await sleep(delay)
-                        } catch {
-                            throw .Canceled
-                        }
-                    }
+                throw failure!
+            }
 
-                    next.body = replay
-                    attempt += 1
+            if let got = response {
+                got.body.close()
+            }
+
+            if wait > Duration.zero {
+                do {
+                    try await sleep(wait)
+                } catch {
+                    throw .Canceled
                 }
             }
+
+            next.body = replay
+            attempt += 1
         }
     }
 }

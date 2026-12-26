@@ -134,3 +134,85 @@ fn anOpenGenericMayBeKeyed() {
     expect((try! provider.find(Log<Int>.self)) == none)
     assertEqual((try! provider.resolve(Log<Int>.self, key: "k")).category(), "Int")
 }
+
+@injectable
+final class AnyHolder<Item>: Holder<Item> {
+    init() { }
+}
+
+extension String: Sized {
+    fn size() -> Int { return count }
+}
+
+/// One whose constraints are not met is left out, wherever it is registered
+/// (#3873).
+@test(arguments: [false, true])
+fn anOpenGenericThatDoesNotFitIsLeftOut(_ isLast: Bool) {
+    var services = ServiceCollection()
+    if isLast {
+        services.addTransient(open: Holder.self, AnyHolder.self)
+        services.addTransient(open: Holder.self, SizedHolder.self)
+    } else {
+        services.addTransient(open: Holder.self, SizedHolder.self)
+        services.addTransient(open: Holder.self, AnyHolder.self)
+    }
+
+    services.addTransient(WantsHolder.self)
+    let provider = try! services.build()
+    _ = try! provider.resolve(WantsHolder.self)
+    expect((try! provider.resolve((any Holder<Int>).self)) is AnyHolder<Int>)
+    assertEqual((try! provider.resolveAll((any Holder<Int>).self)).count, 1)
+
+    // Both fit: the last one.
+    assertEqual((try! provider.resolveAll((any Holder<String>).self)).count, 2)
+    expect(((try! provider.resolve((any Holder<String>).self)) is SizedHolder<String>) == isLast)
+}
+
+@test
+fn whereNoOpenGenericFitsOneIsSaidAndAllAreNone() {
+    var services = ServiceCollection()
+    services.addTransient(open: Holder.self, SizedHolder.self)
+    let provider = try! services.build()
+    let why = "any OpenGenericTests.Holder<Int> cannot be made from OpenGenericTests.SizedHolder: a type argument does not meet its constraints"
+    for _ in 0..<2 {
+        assertEqual((try! provider.resolveAll((any Holder<Int>).self)).count, 0)
+        expectThrows(saying: why) { _ = try provider.resolve((any Holder<Int>).self) }
+        expectThrows(saying: why) { _ = try provider.find((any Holder<Int>).self) }
+    }
+
+    expect(!provider.contains((any Holder<Int>).self))
+
+    // One a scope adds, or the provider has for one added to a scope, does.
+    try! provider.withScope(adding: { $0.addTransient((any Holder<Int>).self) { _scope in AnyHolder<Int>() } }) { scope in
+        expect((try! scope.resolve((any Holder<Int>).self)) is AnyHolder<Int>)
+    }
+
+    var plain = ServiceCollection()
+    plain.addTransient((any Holder<Int>).self) { _scope in AnyHolder<Int>() }
+    try! (try! plain.build()).withScope(adding: { $0.addTransient(open: Holder.self, SizedHolder.self) }) { scope in
+        expect((try! scope.resolve((any Holder<Int>).self)) is AnyHolder<Int>)
+    }
+}
+
+/// A key no open generic has leaves nothing behind (#3929).
+@test
+fn anUnknownKeyIsNotKept() {
+    var services = ServiceCollection()
+    services.addScoped(open: Log.self, Log.self)
+    services.addTransient(open: Holder.self, AnyHolder.self, key: "held")
+    services.addSingleton(String.self, value: "x")
+    let provider = try! services.build()
+    let ask = { (i: Int) in
+        expect((try! provider.find(String.self, key: "a tenant's key, \(i)")) == none)
+        assertEqual((try! provider.resolveAll(Log<Int>.self, key: i)).count, 0)
+    }
+
+    ask(-1)
+    let before = MemoryStatistics.current().liveObjects
+    for i in 0..<200 {
+        ask(i)
+    }
+
+    assertEqual(MemoryStatistics.current().liveObjects - before, 0)
+    _ = try! provider.resolve((any Holder<Int>).self, key: "held")
+}

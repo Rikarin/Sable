@@ -157,31 +157,56 @@ public final class XmlDocument {
         }
     }
 
+    // The node the reader is at, which is no element.
+    fn add(_ kind: XmlNodeKind, of reader: XmlReader) {
+        if kind == .Declaration {
+            hasDeclaration = true
+            version = reader.version
+            encoding = reader.encoding
+            standalone = reader.standalone
+        } else if kind == .DocumentType {
+            documentType = reader.name
+            internalSubset = reader.value
+            publicId = reader.publicId
+            systemId = reader.systemId
+            documentTypeAt = children.count
+        } else if let node = xmlNode(kind, of: reader) {
+            add(node)
+        }
+    }
+
     // A node read, after the others.
     fn add(_ node: XmlNode) {
         children.append(node)
     }
 
-    /// The document the reader reads, from where it is to the end; an error
-    /// where a streaming reader needs more bytes for that. One given all of
-    /// them is told so (`finish`), and `read(from:source:)` reads on as it
-    /// needs.
+    /// The document the reader reads, from where it is to the end: an error
+    /// once it has read the root element's start tag, as what is left is no
+    /// document. It is an error too where a streaming reader needs more
+    /// bytes: one given all of them is told so (`finish`), and
+    /// `read(from:source:)` reads on as it needs.
     ///
     /// ```sable
     /// let document = try! XmlDocument.read(from: XmlReader("<a><b>1</b></a>"))
     /// assert(document.root.element("b")!.text == "1")
     /// ```
     public static fn read(from reader: XmlReader) throws(XmlError) -> XmlDocument {
-        var building = XmlDocumentBuilder()
+        try requireStart(reader)
+        let document = XmlDocument()
         while let kind = try reader.next() {
-            building.add(kind, of: reader)
+            if kind == .StartElement {
+                document.idAttributes = reader.declaredIds
+                document.append(.Element(try reader.element()))
+            } else {
+                document.add(kind, of: reader)
+            }
         }
 
         if reader.needsMore {
             throw reader.fail("the document is not all there: more bytes are needed")
         }
 
-        return building.document
+        return document
     }
 
     /// The document a streaming reader reads, from where it is to the end,
@@ -194,12 +219,23 @@ public final class XmlDocument {
     /// assert(document.root.name == "a" && document.root.text == "hi")
     /// ```
     public static fn read<R: Reader>(from reader: XmlReader, source: inout R, upTo count: Int = 65536) throws(XmlStreamError) -> XmlDocument {
-        var building = XmlDocumentBuilder()
-        while let kind = try reader.next(from: &source, upTo: count) {
-            building.add(kind, of: reader)
+        do {
+            try requireStart(reader)
+        } catch {
+            throw .Syntax(error: error)
         }
 
-        return building.document
+        let document = XmlDocument()
+        while let kind = try reader.next(from: &source, upTo: count) {
+            if kind == .StartElement {
+                document.idAttributes = reader.declaredIds
+                document.append(.Element(try reader.element(from: &source, upTo: count)))
+            } else {
+                document.add(kind, of: reader)
+            }
+        }
+
+        return document
     }
 
     /// The document a streaming reader reads, from where it is to the end,
@@ -213,63 +249,100 @@ public final class XmlDocument {
     /// }
     /// ```
     public static fn read<R: AsyncReader>(from reader: XmlReader, source: R, upTo count: Int = 65536) async throws(XmlStreamError) -> XmlDocument {
-        var building = XmlDocumentBuilder()
-        while let kind = try await reader.next(from: source, upTo: count) {
-            building.add(kind, of: reader)
+        do {
+            try requireStart(reader)
+        } catch {
+            throw .Syntax(error: error)
         }
 
-        return building.document
+        let document = XmlDocument()
+        while let kind = try await reader.next(from: source, upTo: count) {
+            if kind == .StartElement {
+                document.idAttributes = reader.declaredIds
+                document.append(.Element(try await reader.element(from: source, upTo: count)))
+            } else {
+                document.add(kind, of: reader)
+            }
+        }
+
+        return document
+    }
+
+    // What is read is a document only from before its root element on.
+    static fn requireStart(_ reader: XmlReader) throws(XmlError) {
+        if reader.state != 0 {
+            throw reader.fail("the reader is past the start of the root element, and a document is read from before it")
+        }
     }
 }
 
-// A document made of the nodes a reader is at, one after another.
-struct XmlDocumentBuilder {
-    let document: XmlDocument = XmlDocument()
-    var openNames: XmlElement[] = []
+// The tree of an element a reader is at the start of, made of the nodes it is
+// at after it, one after another.
+struct XmlElementBuilder {
+    let root: XmlElement
+    var open: XmlElement[]
 
-    mutating fn add(_ kind: XmlNodeKind, of reader: XmlReader) {
-        var node: XmlNode? = none
+    init(_ reader: XmlReader) throws(XmlError) {
+        try reader.requireElement()
+        root = xmlElement(of: reader)
+        open = [root]
+    }
+
+    // Whether the node is the element's end.
+    mutating fn add(_ kind: XmlNodeKind, of reader: XmlReader) -> Bool {
+        if kind == .StartElement {
+            let element = xmlElement(of: reader)
+            open[open.count - 1].adopt(.Element(element))
+            open.append(element)
+        } else if kind == .EndElement {
+            open.removeLast()
+        } else if let node = xmlNode(kind, of: reader) {
+            open[open.count - 1].adopt(node)
+        }
+
+        return open.isEmpty
+    }
+}
+
+// The text of an element a reader is at the start of, made the same way.
+struct XmlTextBuilder {
+    let name: String
+    var text: U8[] = []
+
+    init(_ reader: XmlReader) throws(XmlError) {
+        try reader.requireElement()
+        name = reader.name
+    }
+
+    // Whether the node is the element's end.
+    mutating fn add(_ kind: XmlNodeKind, of reader: XmlReader) throws(XmlError) -> Bool {
         match kind {
-            case .Declaration => {
-                document.hasDeclaration = true
-                document.version = reader.version
-                document.encoding = reader.encoding
-                document.standalone = reader.standalone
-            }
-            case .DocumentType => {
-                document.documentType = reader.name
-                document.internalSubset = reader.value
-                document.publicId = reader.publicId
-                document.systemId = reader.systemId
-                document.documentTypeAt = document.children.count
-            }
-            case .StartElement => {
-                let element = XmlElement(reader.name, namespace: reader.namespace)
-                element.attributes = reader.attributes
-                if openNames.isEmpty {
-                    document.idAttributes = reader.declaredIds
-                    element.owner = document
-                    document.add(.Element(element))
-                } else {
-                    openNames[openNames.count - 1].adopt(.Element(element))
-                }
-
-                openNames.append(element)
-            }
-            case .EndElement            => { openNames.removeLast() }
-            case .Text                  => { node = .Text(reader.value) }
-            case .CData                 => { node = .CData(reader.value) }
-            case .Comment               => { node = .Comment(reader.value) }
-            case .ProcessingInstruction => { node = .ProcessingInstruction(target: reader.name, data: reader.value) }
-            case .EntityReference       => { node = .EntityReference(reader.name) }
+            case .EndElement                      => return true
+            case .Text, .CData                    => text.append(utf8: reader.value)
+            case .Comment, .ProcessingInstruction => { }
+            case .StartElement                    => throw reader.fail("<\(reader.name)> in <\(name)>, whose text is asked for", at: reader.nodeStart)
+            default                               => throw reader.fail("the entity \(reader.name), which is not read, in <\(name)>, whose text is asked for", at: reader.nodeStart)
         }
 
-        if let node = node {
-            if openNames.isEmpty {
-                document.add(node)
-            } else {
-                openNames[openNames.count - 1].adopt(node)
-            }
-        }
+        return false
+    }
+}
+
+// The element the reader is at the start of, with its attributes.
+fn xmlElement(of reader: XmlReader) -> XmlElement {
+    let element = XmlElement(reader.name, namespace: reader.namespace)
+    element.attributes = reader.attributes
+    return element
+}
+
+// The node the reader is at, if it is one of a tree and no element.
+fn xmlNode(_ kind: XmlNodeKind, of reader: XmlReader) -> XmlNode? {
+    return match kind {
+        case .Text                  => .Text(reader.value)
+        case .CData                 => .CData(reader.value)
+        case .Comment               => .Comment(reader.value)
+        case .ProcessingInstruction => .ProcessingInstruction(target: reader.name, data: reader.value)
+        case .EntityReference       => .EntityReference(reader.name)
+        default                     => none
     }
 }

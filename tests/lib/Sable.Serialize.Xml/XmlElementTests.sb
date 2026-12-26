@@ -153,3 +153,132 @@ fn anAttributeSetAgainKeepsItsNamespace() throws {
     made.setAttribute("r:k", "8")
     assertEqual(made.attributes, try Xml.parse("<m xmlns:r='urn:r' xmlns='' r:k='8'/>").root.attributes)
 }
+
+// The index is looked for from where it was last: right after whatever is
+// done to the nodes before and after it.
+@test
+fn anIndexIsRightAfterInsertsAndRemovals() throws {
+    var random = SeededRandomNumberGenerator(seed: 7)
+    let root = XmlElement("r")
+    for i in 0..<400 {
+        let at = Int.random(in: 0..<root.children.count + 1, using: &random)
+        let elements = root.elements
+        match Int.random(in: 0..<6, using: &random) {
+            case 0 => root.insert(.Text("t"), at: at)
+            case 1 => {
+                if at < root.children.count {
+                    root.remove(at: at)
+                }
+            }
+            case 2 => {
+                if !elements.isEmpty {
+                    // Moved within its own parent.
+                    root.insert(.Element(elements[at % elements.count]), at: at)
+                }
+            }
+            case 3 => {
+                if !elements.isEmpty {
+                    _ = elements[at % elements.count].removeFromParent()
+                }
+            }
+            default => root.insert(.Element(XmlElement("e\(i)")), at: at)
+        }
+
+        if i % 3 != 0 {
+            continue
+        }
+
+        var last: XmlElement? = none
+        for j in 0..<root.children.count {
+            if let element = root.children[j].element {
+                expect(element.index == j)
+                expect(element.previousElement === last && last?.nextElement === (last == none ? none : element))
+                last = element
+            }
+        }
+
+        expect(last?.nextElement == none)
+    }
+}
+
+@test
+fn anIndexInADocumentIsRightToo() throws {
+    let document = try Xml.parse("<a/>")
+    document.insert(.Comment("1"), at: 0)
+    document.insert(.Comment("2"), at: 0)
+    expect(document.root.index == 2)
+    document.remove(at: 0)
+    expect(document.root.index == 1)
+    expect(XmlElement("a").index == none)
+}
+
+@test
+fn anElementWithItsDeclarationPrints() throws {
+    let whole = XmlElement("a", namespace: "urn:x", attributes: [XmlAttribute("xmlns", "urn:x")])
+    expect(try Xml.print(whole) == "<a xmlns=\"urn:x\"/>")
+    let prefixed = XmlElement("p:a", namespace: "urn:p", attributes: [XmlAttribute("xmlns:p", "urn:p")])
+    expect(try Xml.print(prefixed) == "<p:a xmlns:p=\"urn:p\"/>")
+
+    let later = XmlElement("a", namespace: "urn:x")
+    later.setAttribute("xmlns", "urn:x")
+    expect(try Xml.print(later) == "<a xmlns=\"urn:x\"/>")
+    let bare = XmlElement("a")
+    bare.setAttribute("xmlns", "urn:x")
+    expect(try bare.namespace == "urn:x" && Xml.print(bare) == "<a xmlns=\"urn:x\"/>")
+
+    let parsed = try Xml.parse("<a xmlns:p='urn:p' p:x='1'><p:b/></a>").root
+    parsed.setAttribute("xmlns:p", "urn:q")
+    expect(parsed.attribute("x", namespace: "urn:q") == "1" && parsed.elements[0].namespace == "urn:p")
+    expect(try Xml.print(parsed) == "<a xmlns:p=\"urn:q\" p:x=\"1\"><p:b xmlns:p=\"urn:p\"/></a>")
+
+    let parent = XmlElement("a", attributes: [XmlAttribute("xmlns:p", "urn:p")], children: [.Element(XmlElement("p:b", namespace: "urn:p"))])
+    expect(try Xml.print(parent) == "<a xmlns:p=\"urn:p\"><p:b/></a>")
+}
+
+@test
+fn anElementIsInTheNamespaceItsAttributesDeclare() throws {
+    let bound = XmlAttribute("xmlns:p", "urn:p")
+    expect(XmlElement("p:a", attributes: [bound], text: "x").namespace == "urn:p")
+    expect(XmlElement("a", attributes: [bound]).namespace == "")
+    expect(XmlElement("a", attributes: [XmlAttribute("xmlns", "urn:x")]).namespace == "urn:x")
+    expect(bound.namespace == "http://www.w3.org/2000/xmlns/" && XmlAttribute("b", "1").namespace == "")
+}
+
+// Without namespaces an attribute named xmlns is one like another.
+@test
+fn aTreeReadWithoutNamespacesPrints() throws {
+    let text = "<p:a xmlns=\"urn:x\" xmlns:p=\"urn:p\"><b/></p:a>"
+    let document = try Xml.parse(text, XmlOptions(namespaces: false))
+    expect(document.root.attributes[0].namespace == "" && document.root.namespace == "")
+    expect(try Xml.print(document, XmlPrintOptions(namespaces: false)) == text)
+}
+
+@test
+fn theNameIsTheOneThingARenameSets() throws {
+    let root = try Xml.parse("<p:a xmlns:p='urn:p' xmlns:q='urn:q'><p:b p:k='1'/></p:a>").root
+    let b = root.elements[0]
+    b.name = "q:c"
+    expect(b.localName == "c" && b.prefix == "q" && b.namespace == "urn:p")
+    expect(root.element("c", namespace: "urn:p") === b && root.element("b", namespace: "urn:p") == none)
+    expect(try root.select("n:c", namespaces: ["n": "urn:p"]).count == 1)
+    let text = try Xml.print(root)
+    expect(text == "<p:a xmlns:p=\"urn:p\" xmlns:q=\"urn:q\"><q:c xmlns:q=\"urn:p\" p:k=\"1\"/></p:a>", text)
+
+    b.attributes[0].name = "r:l"
+    expect(b.attribute("l", namespace: "urn:p") == "1" && b.attribute("k", namespace: "urn:p") == none)
+    expect(b.attributes[0].prefix == "r" && b.attributes[0] == XmlAttribute("r:l", "1", namespace: "urn:p"))
+    expect(try Xml.parse(Xml.print(root)).root.elements[0].attribute("l", namespace: "urn:p") == "1")
+
+    // One prefix cannot be both.
+    root.name = "q:a"
+    let error = expectThrows(XmlError.self) { _ = try Xml.print(root) }
+    expect(error?.reason == "the prefix 'q' bound twice on <q:a>, now to 'urn:p'", error?.reason ?? "none")
+}
+
+@test
+fn anAttributesNameSetChangesItsPartsAndItsDebugTextNamesEach() {
+    var attribute = XmlAttribute("p:b", "1")
+    attribute.name = "q:c"
+    expect(attribute == XmlAttribute("q:c", "1"))
+    expect(attribute.debugDescription() == "XmlAttribute(name: \"q:c\", localName: \"c\", prefix: \"q\", namespace: \"\", value: \"1\")")
+}

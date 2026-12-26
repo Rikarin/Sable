@@ -51,11 +51,14 @@ extension FunctionLowering {
             return endEvaluated(heldNodes, none)
         }
 
-        if heldNodes.isEmpty {
-            return callHere(given)
+        let result = heldNodes.isEmpty ? callHere(given) : endEvaluated(heldNodes, callHere(given))
+
+        // The object is made once its superclass's initializer returns (#2138).
+        if let made = madeAt, result != none, given.receiver is BoundSuperAccess, given.function.functionKind == .Initializer {
+            _ = emit(StoreInst(emit(IntegerLiteralInst(.bool, 1)), made, .Assign))
         }
 
-        return endEvaluated(heldNodes, callHere(given))
+        return result
     }
 
     fn callHere(_ given: BoundCall) -> SilValue? {
@@ -163,7 +166,7 @@ extension FunctionLowering {
                     return runBlocking(call)
                 }
 
-                if OldSpelling.current(callee.name) == "sleepUncanceled" {
+                if callee.name == "sleepUncanceled" {
                     guard let nanoseconds = expression(call.arguments[0]) else {
                         return none
                     }
@@ -286,7 +289,15 @@ extension FunctionLowering {
         let inheritedInit = generator.compilation.inheritedInitializers[callee] != none
         if callee.functionKind == .Initializer && callee.isSynthesized && callee.parameters.isEmpty
             && !inheritedInit, let superAccess = call.receiver as? BoundSuperAccess {
-            return superImplicitInit(call, superAccess)
+            return superImplicitInit(superAccess.baseType)
+        }
+
+        // 'self.init()' in a class's or an actor's 'convenience init' that has
+        // only the implicit initializer: the same, of its own fields (#2601).
+        // One with a superclass has its initializers, or none.
+        if callee.functionKind == .Initializer && callee.isSynthesized && callee.parameters.isEmpty && !inheritedInit,
+            let made = call.receiver as? BoundSelfAccess, let own = sub(made.type) as? NamedTypeSymbol {
+            return superImplicitInit(own)
         }
 
         // A class or actor's implicit 'init()'.
@@ -496,7 +507,7 @@ extension FunctionLowering {
         // 'super.init(...)': the superclass's initializing half, given this
         // object; 'self.init(...)' in a class's initializer: its own
         // class's other one, likewise.
-        let superInit = callee.functionKind == .Initializer && (call.receiver is BoundSuperAccess || call.receiver is BoundSelfAccess)
+        let superInit = SilGen.isInitializerCall(call)
         if superInit {
             name = SilGen.initializerName(name)
             type = SilGen.initializerType(type)
@@ -892,15 +903,12 @@ extension FunctionLowering {
 
         // Into an actor, or onto the main actor, from outside it: a hop
         // there and back (SilGen.Actors.cs).
-        let (hops, main) = crossing(callee, call.receiver)
         var back: SilValue? = none
-        if hops && (main || (!arguments.isEmpty && arguments[0].type is ClassType)) {
-            var actorValue: SilValue? = none
-            if !main {
-                actorValue = arguments[0]
-            }
-
-            back = hopInto(actorValue, arguments)
+        let crosses = crossing(callee, call.receiver)
+        if crosses == .Main {
+            back = hopInto(none, arguments)
+        } else if crosses == .Actor, let entered = arguments.first, entered.type is ClassType {
+            back = hopInto(entered, arguments)
         }
 
         // A 'rethrows' callee given functions that throw nothing throws
@@ -915,6 +923,12 @@ extension FunctionLowering {
 
         if !cannotThrow {
             cannotThrow = rethrowsNothing(call, callee)
+        }
+
+        // Whether the object was made is for the initializer of its own class
+        // to say from here on, which marks one it leaves unmade.
+        if superInit, let made = madeAt, call.receiver is BoundSelfAccess {
+            _ = emit(StoreInst(emit(IntegerLiteralInst(.bool, 1)), made, .Assign))
         }
 
         let invoked = invoke(code, type, arguments, &borrows, call.syntax, throwing: callee.thrownType.map({ call.substitution.apply($0) }), cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments, outs: outArguments)

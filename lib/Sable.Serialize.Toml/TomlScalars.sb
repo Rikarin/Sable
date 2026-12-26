@@ -1,94 +1,106 @@
 module Sable.Serialize.Toml
 
+import Sable.Serialize
 import Sable.Text
 import Sable.Time
 
 // TOML's numbers, dates and times, from the bytes of one.
 
-// The integer or float the bytes are, or none; and a finite float's digits.
-fn tomlNumber(_ word: U8[], _ digits: inout String?) -> TomlValue? {
-    var start = 0
-    if word[0] == 0x2B || word[0] == 0x2D {
-        start = 1
+// Whether the bytes from one place to another are the ASCII text.
+fn tomlIs(_ bytes: U8[], _ start: Int, _ end: Int, _ text: String) -> Bool {
+    let other = text.utf8
+    if end - start != other.count {
+        return false
     }
 
-    let rest = word.count - start
-    if rest == 3 {
-        let name = asciiText(word, start)
-        if name == "inf" {
-            return .Float(value: word[0] == 0x2D ? -F64.infinity : .infinity)
-        }
-
-        if name == "nan" {
-            return .Float(value: .nan)
+    for i in 0..<other.count {
+        if bytes[start + i] != other[i] {
+            return false
         }
     }
 
-    if start == 0 && rest > 2 && word[0] == 0x30 {
-        let base = word[1] == 0x78 ? 16 : word[1] == 0x6F ? 8 : word[1] == 0x62 ? 2 : 0
+    return true
+}
+
+// The integer or float the bytes from 'from' to 'end' are, or none.
+fn tomlNumber(_ bytes: U8[], _ from: Int, _ end: Int) -> TomlValue? {
+    let isNegative = bytes[from] == 0x2D
+    let start = isNegative || bytes[from] == 0x2B ? from + 1 : from
+    if tomlIs(bytes, start, end, "inf") {
+        return .Float(value: isNegative ? -F64.infinity : .infinity)
+    }
+
+    if tomlIs(bytes, start, end, "nan") {
+        return .Float(value: .nan)
+    }
+
+    if start == from && end - start > 2 && bytes[start] == 0x30 {
+        let mark = bytes[start + 1]
+        let base = mark == 0x78 ? 16 : mark == 0x6F ? 8 : mark == 0x62 ? 2 : 0
         if base > 0 {
-            if let value = tomlDigits(word, 2, word.count, base, false) {
-                return .Integer(value: value)
-            }
-
-            return none
+            return tomlDigits(bytes, start + 2, end, base, false).map({ .Integer(value: $0) })
         }
     }
 
-    var i = digitsEnd(word, start)
-    if i == start || word[start] == 0x30 && i > start + 1 {
+    var i = digitsEnd(bytes, start, end)
+    if i == start || bytes[start] == 0x30 && i > start + 1 {
         return none
     }
 
-    if i == word.count {
-        if let value = tomlDigits(word, start, i, 10, word[0] == 0x2D) {
-            return .Integer(value: value)
-        }
-
-        return none
+    if i == end {
+        return tomlDigits(bytes, start, end, 10, isNegative).map({ .Integer(value: $0) })
     }
 
-    if word[i] == 0x2E {
-        let end = digitsEnd(word, i + 1)
-        if end == i + 1 {
+    if bytes[i] == 0x2E {
+        let after = digitsEnd(bytes, i + 1, end)
+        if after == i + 1 {
             return none
         }
 
-        i = end
+        i = after
     }
 
-    if i < word.count && (word[i] == 0x65 || word[i] == 0x45) {
+    if i < end && (bytes[i] == 0x65 || bytes[i] == 0x45) {
         i += 1
-        if i < word.count && (word[i] == 0x2B || word[i] == 0x2D) {
+        if i < end && (bytes[i] == 0x2B || bytes[i] == 0x2D) {
             i += 1
         }
 
-        let end = digitsEnd(word, i)
-        if end == i {
+        let after = digitsEnd(bytes, i, end)
+        if after == i {
             return none
         }
 
-        i = end
+        i = after
     }
 
-    if i != word.count {
+    if i != end {
         return none
     }
 
+    // As JSON writes it, where it is, but for a '+' before it and with
+    // underscores in it.
+    let first = bytes[from] == 0x2B ? start : from
+    if !bytes[first..<end].contains(0x5F) {
+        return .Float(value: jsonFloat(bytes, first, end))
+    }
+
+    let plain = tomlFloatDigits(bytes, from, end)
+    return .Float(value: jsonFloat(plain, 0, plain.count))
+}
+
+// A finite float's digits in JSON's grammar, as they are written there but
+// for underscores and a '+' before them.
+fn tomlFloatDigits(_ bytes: U8[], _ start: Int, _ end: Int) -> U8[] {
     var plain: U8[] = []
-    for byte in word {
-        if byte != 0x5F && !(byte == 0x2B && plain.isEmpty) {
-            plain.append(byte)
+    plain.reserveCapacity(end - start)
+    for i in start..<end {
+        if bytes[i] != 0x5F && !(bytes[i] == 0x2B && i == start) {
+            plain.append(bytes[i])
         }
     }
 
-    let text = asciiText(plain, 0)
-    if let value = try? F64.parse(text) {
-        digits = move text
-        return .Float(value: value)
-    }
-
-    return none
+    return plain
 }
 
 fn asciiText(_ bytes: U8[], _ from: Int) -> String {
@@ -99,10 +111,10 @@ fn asciiText(_ bytes: U8[], _ from: Int) -> String {
 
 // The end of the run of decimal digits there, with underscores between
 // them; the start itself when there is none, or an underscore is elsewhere.
-fn digitsEnd(_ word: U8[], _ start: Int) -> Int {
+fn digitsEnd(_ word: U8[], _ start: Int, _ end: Int) -> Int {
     var i = start
-    while i < word.count && (isDigit(word[i]) || word[i] == 0x5F) {
-        if word[i] == 0x5F && (i == start || i + 1 >= word.count || !isDigit(word[i + 1])) {
+    while i < end && (isDigit(word[i]) || word[i] == 0x5F) {
+        if word[i] == 0x5F && (i == start || i + 1 >= end || !isDigit(word[i + 1])) {
             return start
         }
 
@@ -145,51 +157,51 @@ fn tomlDigits(_ word: U8[], _ start: Int, _ end: Int, _ base: Int, _ negative: B
 }
 
 // Whether the word is an integer's, of more than 64 bits.
-fn tomlIntegerOverflows(_ word: String) -> Bool {
-    let bytes = word.utf8Bytes()
-    let signed = bytes[0] == 0x2B || bytes[0] == 0x2D
-    let start = signed ? 1 : 0
-    return bytes.count - start >= 19 && bytes[start] != 0x30 && digitsEnd(bytes, start) == bytes.count
+fn tomlIntegerOverflows(_ bytes: U8[], _ from: Int, _ end: Int) -> Bool {
+    let start = bytes[from] == 0x2B || bytes[from] == 0x2D ? from + 1 : from
+    return end - start >= 19 && bytes[start] != 0x30 && digitsEnd(bytes, start, end) == end
 }
 
-// The date, the time or both that the bytes are, or none.
-fn tomlMoment(_ word: U8[]) -> TomlValue? {
-    if word[2] == 0x3A {
-        if let (time, end) = tomlTime(word, 0) {
-            return end == word.count ? .LocalTime(value: time) : none
+// The date, the time or both that the bytes from 'start' to 'end' are, five
+// at least, or none.
+fn tomlMoment(_ bytes: U8[], _ start: Int, _ end: Int) -> TomlValue? {
+    if bytes[start + 2] == 0x3A {
+        if let (time, after) = tomlTime(bytes, start, end) {
+            return after == end ? .LocalTime(value: time) : none
         }
 
         return none
     }
 
-    guard word.count >= 10 && word[4] == 0x2D && word[7] == 0x2D, let year = twoOrMore(word, 0, 4), let month = twoOrMore(word, 5, 2),
-        let day = twoOrMore(word, 8, 2), let date = Date.of(year: year, month: month, day: day) else {
+    guard end - start >= 10 && bytes[start + 4] == 0x2D && bytes[start + 7] == 0x2D, let year = digits(bytes, start, 4, end),
+        let month = digits(bytes, start + 5, 2, end), let day = digits(bytes, start + 8, 2, end), let date = Date.of(year: year, month: month, day: day) else {
         return none
     }
 
-    if word.count == 10 {
+    let split = start + 10
+    if split == end {
         return .LocalDate(value: date)
     }
 
-    if word[10] != 0x54 && word[10] != 0x74 && word[10] != 0x20 {
+    if bytes[split] != 0x54 && bytes[split] != 0x74 && bytes[split] != 0x20 {
         return none
     }
 
-    guard let (time, end) = tomlTime(word, 11) else {
+    guard let (time, zone) = tomlTime(bytes, split + 1, end) else {
         return none
     }
 
     let local = LocalDateTime(date: date, time: time)
-    if end == word.count {
+    if zone == end {
         return .LocalDateTime(value: local)
     }
 
-    if word[end] == 0x5A || word[end] == 0x7A {
-        return end + 1 == word.count ? .OffsetDateTime(value: local.withOffset(.utc)) : none
+    if bytes[zone] == 0x5A || bytes[zone] == 0x7A {
+        return zone + 1 == end ? .OffsetDateTime(value: local.withOffset(.utc)) : none
     }
 
-    guard word.count == end + 6 && word[end + 3] == 0x3A && (word[end] == 0x2B || word[end] == 0x2D), let hours = twoOrMore(word, end + 1, 2),
-        let minutes = twoOrMore(word, end + 4, 2) else {
+    guard end == zone + 6 && bytes[zone + 3] == 0x3A && (bytes[zone] == 0x2B || bytes[zone] == 0x2D), let hours = digits(bytes, zone + 1, 2, end),
+        let minutes = digits(bytes, zone + 4, 2, end) else {
         return none
     }
 
@@ -198,12 +210,12 @@ fn tomlMoment(_ word: U8[]) -> TomlValue? {
     }
 
     let seconds = (hours * 60 + minutes) * 60
-    return .OffsetDateTime(value: local.withOffset(UtcOffset.of(seconds: word[end] == 0x2D ? -seconds : seconds)!))
+    return .OffsetDateTime(value: local.withOffset(UtcOffset.of(seconds: bytes[zone] == 0x2D ? -seconds : seconds)!))
 }
 
 // The number of exactly that many digits there, or none.
-fn twoOrMore(_ word: U8[], _ start: Int, _ count: Int) -> Int? {
-    if start + count > word.count {
+fn digits(_ word: U8[], _ start: Int, _ count: Int, _ end: Int) -> Int? {
+    if start + count > end {
         return none
     }
 
@@ -219,36 +231,37 @@ fn twoOrMore(_ word: U8[], _ start: Int, _ count: Int) -> Int? {
     return value
 }
 
-// 'HH:MM:SS', and a fraction if there is one, cut off after nanoseconds; and
-// where it ends. A leap second, 60, is the last second of its minute, as it
-// is to Sable.Time.
-fn tomlTime(_ word: U8[], _ start: Int) -> (TimeOfDay, Int)? {
-    if word.count < start + 8 || word[start + 2] != 0x3A || word[start + 5] != 0x3A {
+// 'HH:MM', with ':SS' and a fraction of that if they are there, cut off
+// after nanoseconds; and where it ends. A leap second, 60, is the last second
+// of its minute, as it is to Sable.Time.
+fn tomlTime(_ word: U8[], _ start: Int, _ end: Int) -> (TimeOfDay, Int)? {
+    guard let hour = digits(word, start, 2, end), start + 2 < end && word[start + 2] == 0x3A, let minute = digits(word, start + 3, 2, end) else {
         return none
     }
 
-    guard let hour = twoOrMore(word, start, 2), let minute = twoOrMore(word, start + 3, 2), let second = twoOrMore(word, start + 6, 2) else {
-        return none
-    }
-
-    if second > 60 {
-        return none
-    }
-
+    var second = 0
     var nanosecond = 0
-    var i = start + 8
-    if i < word.count && word[i] == 0x2E {
-        let first = i + 1
-        i = first
-        var unit = 100000000
-        while i < word.count && isDigit(word[i]) {
-            nanosecond += (Int(word[i]) - 0x30) * unit
-            unit = unit / 10
-            i += 1
+    var i = start + 5
+    if i < end && word[i] == 0x3A {
+        guard let written = digits(word, i + 1, 2, end), written <= 60 else {
+            return none
         }
 
-        if i == first {
-            return none
+        second = written
+        i += 3
+        if i < end && word[i] == 0x2E {
+            let first = i + 1
+            i = first
+            var unit = 100000000
+            while i < end && isDigit(word[i]) {
+                nanosecond += (Int(word[i]) - 0x30) * unit
+                unit = unit / 10
+                i += 1
+            }
+
+            if i == first {
+                return none
+            }
         }
     }
 

@@ -57,6 +57,41 @@ public final class QuicTokenCache: Sendable {
     }
 }
 
+/// What a listener's tokens are made under, of its `tokenKey`: a key for
+/// stateless resets, and another for the tokens that validate a client's
+/// address, so that nothing authenticated for one is good for the other.
+/// What an address token was made at is the wall clock's time, the one a
+/// server started anew, and another of the same key, have too.
+@immutable
+final class QuicTokenKeys {
+    let reset: SymmetricKey
+    let address: SymmetricKey
+
+    /// The time it is, if it is not the system's to say
+    /// (`TlsServerOptions.time`).
+    let time: UtcDateTime?
+
+    init(_ key: SymmetricKey, time: UtcDateTime?) {
+        reset = try! Hkdf<Sha256>.deriveKey(from: key, info: "sable quic stateless reset".utf8Bytes(), byteCount: 32)
+        address = try! Hkdf<Sha256>.deriveKey(from: key, info: "sable quic address token".utf8Bytes(), byteCount: 32)
+        self.time = time
+    }
+
+    var now: UtcDateTime => time ?? .now()
+
+    /// How far ahead of this server's clock another's that made a token may
+    /// be.
+    static var skew: Duration => .seconds(5)
+
+    /// Whether what was made at the time, in nanoseconds of Unix's, is no
+    /// older than the lifetime, and not of a time to come.
+    static fn isFresh(_ made: Int, now: UtcDateTime, lifetime: Duration) -> Bool {
+        // The sum of a time that is none does not overflow: it is another's.
+        let age = now.saturatingUnixNanoseconds &- made
+        return age >= -skew.totalNanoseconds && age <= lifetime.totalNanoseconds
+    }
+}
+
 extension QuicEngine {
     /// The first byte of a NEW_TOKEN's token, told apart from a Retry's,
     /// whose first byte is a connection id's length, 20 at most.
@@ -65,16 +100,16 @@ extension QuicEngine {
     /// A NEW_TOKEN's token for a client at the address: the mark, when it
     /// was made, and an HMAC of both and the address's IP — not its port,
     /// which a NAT may change — under the key.
-    static fn addressToken(for address: SocketAddress, key: SymmetricKey, at now: Instant) -> U8[] {
+    static fn addressToken(for address: SocketAddress, key: SymmetricKey, at now: UtcDateTime) -> U8[] {
         var token = [QuicEngine.addressTokenMark]
-        appendNumber(&token, now.durationSince(.origin).totalNanoseconds, 8)
+        appendNumber(&token, now.saturatingUnixNanoseconds, 8)
         token.append(contentsOf: QuicEngine.addressTag(token, address, key))
         return token
     }
 
     /// Whether the token is a NEW_TOKEN's of the key for the address, made
     /// no longer than the lifetime before now.
-    static fn checkAddressToken(_ token: U8[:], address: SocketAddress, key: SymmetricKey, now: Instant, lifetime: Duration) -> Bool {
+    static fn checkAddressToken(_ token: U8[:], address: SocketAddress, key: SymmetricKey, now: UtcDateTime, lifetime: Duration) -> Bool {
         if token.count != 9 + 32 || token[0] != QuicEngine.addressTokenMark {
             return false
         }
@@ -89,8 +124,7 @@ extension QuicEngine {
             made = made << 8 | Int(token[i])
         }
 
-        let age = now.durationSince(.origin).totalNanoseconds - made
-        return age >= 0 && age <= lifetime.totalNanoseconds
+        return QuicTokenKeys.isFresh(made, now: now, lifetime: lifetime)
     }
 
     static fn addressTag(_ head: U8[:], _ address: SocketAddress, _ key: SymmetricKey) -> U8[] {

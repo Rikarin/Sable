@@ -154,6 +154,18 @@ conformance is of. The checker and the code generator ask one rule
   one of `extension Named where Self: Sized` is there only for the types that
   are known to be `Sized`.
 
+Of two defaults that a type both has, the witness is the one whose extension
+asks more of it, whatever the order they are written in: of `extension Named`
+and `extension Named where Self: Sized`, a type that is `Sized` has the second,
+called directly, in generic code and through an `any Named` alike. An extension
+asks more where whatever meets its `where` clause meets the other's: `where Item
+== Int` more than `where Item: Numeric`. Where neither does, of `where Self:
+Sized` and `where Self: Named2` say, the conformance of a type that is both is
+an error (S3008), and the type declares the member itself. A default of a
+protocol that refines this one comes before all of them, and what two unrelated
+protocols' extensions both give is ambiguous where it is used (spec/SYNTAX.md
+§11).
+
 Where no member of the type does, the protocol's own default is the witness,
 for a generic and for an `any P` alike, and a member of the same name that
 differs is an overload beside it: with `extension P { fn f() -> Int { return 1
@@ -360,6 +372,16 @@ dynamically dispatched through the witness table. This is Swift's model and it
 is a known source of confusion, so the compiler warns when an extension member
 shadows a requirement-like name in a way that will surprise.
 
+A conformance belongs to the class that says it, and so does what meets each
+requirement: that class's member, the nearest base's, or the protocol's
+default. A class derived from it changes the answer by an `override` alone. A
+member it declares anew, of the requirement's name, is one more member of its
+own: called on a value known to be of the derived class, and by nothing that
+knows the protocol, whether the object became an `any P` from its own type,
+its base's, or by a cast from `any Any`, or is a `T: P` (#2237). It is Swift's
+rule. A derived class that says the conformance again (`class F: C, P`) meets
+the requirements by its own members, as a type of its own.
+
 ### Operators that follow from others
 
 `!=` follows from `==`, and `>`, `<=` and `>=` from `<`. A type that declares
@@ -377,6 +399,26 @@ anything else, a query builder's `==` giving an expression, gives no `!=`:
 An operator the type declares, or a protocol it conforms to requires, is the
 one used, not derived; `Comparable`'s extension gives the three in terms of
 `<` for any conformer.
+
+One rule says who answers an operator, whatever the code that uses it knows of
+the type (`Level(1) > Level(2)`, a `T: Ranked`, an `any Ranked`, a `Type`
+opened):
+
+1. the type's own, declared in it or in an extension of it. The operators
+   the language gives a number, a `Bool`, a `Char`, a `String` and an enum
+   or a union without payloads are their own as declared ones are: a
+   program's `protocol Negates { prefix operator ! (operand: Self) -> Self }`
+   is met by `Bool` (#2263);
+2. a protocol's default, from an extension of it. It is called, not replaced
+   by what would follow from the type's `<` or `==`; only `Comparable`'s own
+   defaults, which say the same, are not called at all (#2264). A requirement
+   and its default are one operator, not two to choose between (#2267);
+3. what follows from `==` or `<`.
+
+An operator a protocol's extension declares is found by either operand that
+conforms, as a member of the extension is by its receiver, and the other
+operand is converted to what its parameter says: `L() + 5` and `5 * L()`, of
+`operator + (a: Self, b: Int)` and `operator * (a: Int, b: Self)` (#2268).
 
 An operator a protocol requires is used wherever a member of the protocol
 is: on a `T: P`, on a `some P` (a parameter's is a type parameter), and on
@@ -546,10 +588,10 @@ Mitigations, in the order they should be implemented:
 
 A generic parameter constrained to an integer type, `N: Int`, is a value
 parameter: it stands for a number rather than a type, is given one as
-`Buf<Int, 4>` (or inferred from such a type, or from an inline array's size:
-`fn first<N: Int>(_ xs: Int[N])` called with an `Int[3]` is given 3), reads as
-that number in the body, and sizes an array as `T[N]`. Each instance is a
-type of its own. A type's `where` predicates over its value parameters — whole numbers,
+`Buf<Int, 4>` or `Buf<Int, -1>` (or inferred from such a type, or from an
+inline array's size: `fn first<N: Int>(_ xs: Int[N])` called with an `Int[3]`
+is given 3), reads as that number in the body, and sizes an array as `T[N]`.
+Each instance is a type of its own. A type's `where` predicates over its value parameters — whole numbers,
 `true`, `false` and operators — are evaluated for the numbers each
 instance written with them is given, and a false one is S3421. A number the
 parameter's type does not hold, `Small<256>` of a `Small<N: U8>`, is S3420,
@@ -897,6 +939,9 @@ The subtyping relation is deliberately small:
   () -> T      <: () throws -> T          (effects: one that throws less,
   () throws(E) -> T  <: () throws -> T     or does not suspend, is one
   () -> T      <: async () -> T            that may)
+  () throws(E) -> T  <: () throws(F) -> T  when each E is an F: a class derived
+                                          from it, E ∈ F of a union, an 'any P'
+                                          that E conforms to
   F?           <: G?           when F <: G, both function types   (none stays none)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
@@ -905,7 +950,10 @@ Function variance applies each rule above to the parts: a parameter the
 other way round from the result, and a function type inside another by the
 same rule, so `(() -> Animal) -> ()` is a `(() -> Dog) -> ()` but not the
 reverse. An `inout` parameter is invariant. It composes with the effects:
-a `(Animal) throws(E) -> Dog` is an `async (Dog) throws -> Animal?`. Where
+a `(Animal) throws(E) -> Dog` is an `async (Dog) throws -> Animal?`. A
+function that throws an error of any other type is not one, even where the
+error wanted is `From` it, nor is one with a bare `throws` where `throws(E)`
+is wanted: a closure that catches says what becomes of the error. Where
 the parts differ only in classes, each object passed as the same pointer
 either way, the function is used as it is. Otherwise it is wrapped in a
 closure that holds it and converts each argument on the way in and the

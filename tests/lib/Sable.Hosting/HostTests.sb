@@ -5,6 +5,7 @@ module HostTests
 
 import Sable.Concurrency
 import Sable.Configuration
+import Sable.Diagnostics
 import Sable.Hosting
 import Sable.IO
 import Sable.Process
@@ -210,9 +211,27 @@ fn aServiceThatIgnoresItsCancellationIsWaitedForNoLongerThanTheTimeout() async {
     // What could not be told in time has not stopped in time either.
     assertEqual(await running.value, "not stopped in time: stuck, a")
     expect(host.lifetime.stopped.isCancellationRequested)
-    // Told all the same.
-    await record.awaitLine("end-a")
-    expect(!record.all.contains("stop-a"))
+    // Told all the same, and cleared up once their runs have ended.
+    await record.awaitLine("stop-a")
+    await record.awaitLine("stop-stuck")
+    expect(record.count("end-a") == 1)
+}
+
+@test
+fn aServiceThatHadEndedIsStoppedPastTheTimeoutToo() async {
+    let record = Record()
+    let clock = FakeHostClock()
+    let builder = quietBuilder(clock)
+    builder.services.add("listener", Recorded("listener", record, failing: "brief"))
+    builder.services.add("stuck", Recorded("stuck", record, failing: "run stuck"))
+    let host = try! await builder.build()
+    let running = Task.spawn { await outcome(host) }
+    await record.awaitLine("run-listener")
+    await record.awaitLine("run-stuck")
+    host.lifetime.requestStop()
+    await clock.pass(.seconds(30))
+    assertEqual(await running.value, "not stopped in time: stuck, listener")
+    await record.awaitLine("stop-listener")
 }
 
 @test
@@ -446,4 +465,73 @@ fn theSystemsClockSleepsUntilAnyTime() async {
     expect(await sleeper.value)
     expect(await forever.value)
     expect((try? await HostClock.system.sleep(until: .fromUnix(.min))) != none)
+}
+
+// A service that starts and stops as it is let.
+@immutable
+final class Gated: HostedService {
+    let record: Record
+    let starts: Promise<Bool, Never> = Promise()
+    let stops: Promise<Bool, Never> = Promise()
+
+    init(_ record: Record) {
+        self.record = record
+    }
+
+    fn start(cancellation: CancellationToken) async throws {
+        record.add("starting")
+        _ = await starts.value()
+    }
+
+    fn run(cancellation: CancellationToken) async throws {
+        _ = await cancellation.cancellationRequested()
+    }
+
+    fn stop(cancellation: CancellationToken) async throws {
+        record.add("stopping")
+        _ = await stops.value()
+    }
+}
+
+// No systemd listens, so what it would be told is what the host warns of.
+@test
+fn systemdIsToldOfAReloadOnlyWhileTheHostRuns() async {
+    unsafe {
+        Environment.set("NOTIFY_SOCKET", "/nowhere/to/be/found")
+        Environment.remove("WATCHDOG_USEC")
+    }
+
+    let log = InMemoryLogSink()
+    let record = Record()
+    let gated = Gated(record)
+    let builder = quietBuilder(FakeHostClock())
+    builder.logging.minimumLevel = .Warning
+    builder.logging.sinks = [log]
+    builder.useSystemd()
+    builder.configuration.add(Reloaded(record, failing: false))
+    builder.services.add("gated", gated)
+    let host = try! await builder.build()
+    host.lifetime.onReload { record.add("reloaded") }
+    let running = Task.spawn { await outcome(host) }
+    // As it starts: the configuration is reloaded all the same.
+    await record.awaitLine("starting")
+    host.reload()
+    await record.awaitLine("reloaded")
+    expect(record.count("reload") == 1)
+    gated.starts.succeed(true)
+    _ = await host.lifetime.started.cancellationRequested()
+    host.reload()
+    await record.awaitLine("reloaded", 2)
+    // The turn of the one before is over once the next has reloaded.
+    host.reload()
+    await record.awaitLine("reloaded", 3)
+    host.lifetime.requestStop()
+    await record.awaitLine("stopping")
+    host.reload()
+    await record.awaitLine("reloaded", 4)
+    gated.stops.succeed(true)
+    assertEqual(await running.value, "")
+    let told = log.records.filter { $0.message == "systemd was not told" }.map { "\($0.fields[0].value)" }.toArray()
+    let all = told.joined(separator: " ")
+    expect(all.hasPrefix("READY=1 RELOADING=1 READY=1 RELOADING=1 ") && all.hasSuffix("STOPPING=1"), all)
 }

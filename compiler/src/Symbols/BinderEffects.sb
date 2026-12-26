@@ -82,6 +82,8 @@ extension Binder {
     /// nothing marked it. The mark is lexical, as in Swift: 'try' covers
     /// everything in the expression it is written on.
     fn markThrows(_ span: TextSpan, _ what: String, _ given: TypeSymbol, viaParameter: Bool = false) {
+        effects += 1
+
         // What the requirements in force make Never cannot throw: a loop
         // over S, where S.Failure == Never, needs no 'try'.
         if throwsNothing(given) {
@@ -237,22 +239,29 @@ extension Binder {
         return TypeBinder.rethrownType(types)
     }
 
-    /// True when one of the throwing arguments is a parameter of the
-    /// function being bound, which is what lets one 'rethrows' function
-    /// pass its closure on to another.
+    /// True when what the throwing arguments throw comes from the parameters
+    /// of the function being bound, which is what lets one 'rethrows'
+    /// function pass its closure on to another. One that throws an error of
+    /// its own beside it makes the call throw that.
     fn passesOwnParameter(_ arguments: BoundExpression[]) -> Bool {
+        var passes = false
         for argument in arguments {
-            if let function = argument.type as? FunctionTypeSymbol, function.thrownType != none, isRethrowSource(argument) {
-                return true
+            if let thrown = (argument.type as? FunctionTypeSymbol)?.thrownType, !throwsNothing(thrown) {
+                if !isRethrowSource(argument) {
+                    return false
+                }
+
+                passes = true
             }
         }
 
-        return false
+        return passes
     }
 
     /// Whether an expression is one of the throwing closures a 'rethrows'
-    /// body is allowed to throw through: its own parameters, and the
-    /// locals that hold one.
+    /// body is allowed to throw through: its own parameters, the locals
+    /// that hold one, and a closure that throws only what those throw,
+    /// '{ try body($0) }' (#2521).
     fn isRethrowSource(_ expression: BoundExpression) -> Bool {
         if let conversion = expression as? BoundConversion {
             return isRethrowSource(conversion.operand)
@@ -266,13 +275,17 @@ extension Binder {
             return rethrowSources.contains(where: { $0 === access.local })
         }
 
+        if let closure = expression as? BoundClosure {
+            return closure.rethrowsOnly || (closure.wrapped.map { isRethrowSource($0) } ?? false)
+        }
+
         return false
     }
 
     /// Notes that a name now holds a closure the body may rethrow from,
     /// when the value it was given was one.
     fn trackRethrowSource(_ name: Symbol, _ value: BoundExpression?) {
-        guard rethrowing, let given = value else {
+        guard !rethrowSources.isEmpty, let given = value else {
             return
         }
 
@@ -357,6 +370,7 @@ extension Binder {
     /// 'await' is written, where that is not in front of it.
     fn markAsync(_ span: TextSpan, _ what: String, hint: String = "") {
         suspendedInAwait = true
+        effects += 1
         if !inAsyncContext {
             if wasRefusedAsync {
                 return
@@ -723,6 +737,12 @@ extension Binder {
                 errorLocal = caught
             }
 
+            // What the closure parameters threw, under the name it has here.
+            let named = errorLocal ?? (pattern as? BoundBindingPattern)?.local ?? (pattern as? BoundTypeTestPattern)?.local
+            if thrownByBody != none && !threwOwn, let caught = named {
+                rethrownErrors.append(caught)
+            }
+
             var guardExpression: BoundExpression? = none
             if let clauseWhere = clause.whereClause {
                 guardExpression = bindWhere(clauseWhere.condition)
@@ -741,31 +761,46 @@ extension Binder {
         // With no catch, every error leaves, for an enclosing 'do' to match
         // and a closure's type to claim.
         var catchesEverything = false
+        var leaving: TypeSymbol? = none
         if statement.catches.isEmpty {
             thrownInBody = TypeBinder.errorUnion(thrownInBody, thrownByBody)
             threwOwnError = threwOwnError || threwOwn
+            unsentErrors.append(contentsOf: unsentByBody)
         } else if let thrown = thrownByBody {
-            catchesEverything = checkUncaught(statement, catches, thrown, threwOwn)
-        }
-
-        if !catchesEverything {
+            leaving = checkUncaught(statement, catches, thrown, threwOwn)
+            catchesEverything = leaving == none
+            if let left = leaving {
+                unsentErrors.append(contentsOf: unsentByBody.filter { left.equals(thrown) || Binder.isAmong($0.type, left) })
+            }
+        } else {
             unsentErrors.append(contentsOf: unsentByBody)
         }
 
         let result = BoundDo(statement.node, body, catches)
         result.catchesEverything = catchesEverything
+        result.leaving = leaving
         record(statement.node, result)
         return result
+    }
+
+    /// Whether an error, or a case of one that is a union, is a case of
+    /// what leaves a 'do'.
+    static fn isAmong(_ error: TypeSymbol, _ leaving: TypeSymbol) -> Bool {
+        let left = StructuralUnionTypeSymbol.of(leaving)?.cases ?? [leaving]
+        let parts = StructuralUnionTypeSymbol.of(error)?.cases ?? [error]
+        return left.contains(where: { each in
+            parts.contains(where: { $0.equals(each) })
+        })
     }
 
     /// Checks where an error goes when the catches of a 'do' do not take
     /// every error its body throws: what they miss leaves the 'do', as in
     /// Swift, and has to have somewhere to go like any other throw.
-    /// Whether the catches were found to take every error, so that none
-    /// leaves.
-    fn checkUncaught(_ statement: DoStatementSyntax, _ catches: BoundCatch[], _ thrown: TypeSymbol, _ threwOwn: Bool) -> Bool {
+    /// What may leave: of 'EA | EB' where the catches take every EA, an EB
+    /// alone (#2510); none where the catches were found to take every error.
+    fn checkUncaught(_ statement: DoStatementSyntax, _ catches: BoundCatch[], _ thrown: TypeSymbol, _ threwOwn: Bool) -> TypeSymbol? {
         if thrown.isError {
-            return false
+            return thrown
         }
 
         let checker = Exhaustiveness(core, conversions.equivalence)
@@ -776,7 +811,7 @@ extension Binder {
             }
 
             guard let pattern = clause.pattern else {
-                return true
+                return none
             }
 
             rows.append(checker.lower(pattern))
@@ -784,7 +819,7 @@ extension Binder {
 
         var missing = checker.missing(rows, thrown)
         if checker.hasErrors {
-            return false
+            return thrown
         }
 
         // Not known to take every error, so they may leave.
@@ -793,7 +828,19 @@ extension Binder {
         }
 
         if missing.isEmpty {
-            return true
+            return none
+        }
+
+        var leaving = thrown
+        if !checker.gaveUp, let structural = StructuralUnionTypeSymbol.of(thrown) {
+            var left: TypeSymbol? = none
+            for each in structural.cases where checker.isUseful(rows, ConstructorPattern(Exhaustiveness.typeCaseConstructor(each), [WildPattern()]), thrown) {
+                left = TypeBinder.errorUnion(left, each)
+            }
+
+            if !checker.gaveUp {
+                leaving = left ?? thrown
+            }
         }
 
         // The errors are named by their types, not by the patterns of a match.
@@ -823,7 +870,7 @@ extension Binder {
 
         // What escapes is part of what this body throws, for an enclosing
         // 'do' to match and a closure's type to claim.
-        thrownInBody = TypeBinder.errorUnion(thrownInBody, thrown)
+        thrownInBody = TypeBinder.errorUnion(thrownInBody, leaving)
         threwOwnError = threwOwnError || threwOwn
 
         if rethrowing && catchDepth == 0 {
@@ -831,16 +878,16 @@ extension Binder {
                 error(.ERR_RethrowsThrowsItsOwn, span, "the catches do not cover \(witness), so that error leaves this 'do', and a 'rethrows' function may only throw what one of its own closure parameters throws")
             }
 
-            return false
+            return leaving
         }
 
         if !canThrowHere() {
             reportNowhere(span, "the catches do not cover \(witness), so that error has nowhere to go: add a catch for it, or declare 'throws'")
-            return false
+            return leaving
         }
 
-        checkErrorFits(thrown, span, "this 'do', whose catches do not cover \(witness),")
-        return false
+        checkErrorFits(leaving, span, "this 'do', whose catches do not cover \(witness),")
+        return leaving
     }
 
     // -----------------------------------------------------------------------
@@ -862,9 +909,14 @@ extension Binder {
 
     fn bindThrowCore(_ statement: SyntaxNode, _ throwKeyword: SyntaxToken, _ expression: ExpressionSyntax) -> BoundThrow {
         let value = bindExpression(expression, expectedType: declaredThrows)
+        effects += 1
         thrownInBody = TypeBinder.errorUnion(thrownInBody, value.type)
         noteThrown(value.type, expression.node.span)
-        threwOwnError = true
+
+        // 'throw error', what a 'catch' was given by a 'do' that threw only
+        // what the closure parameters throw, is no error of its own (#2521).
+        let passesOn = passesErrorOn(value)
+        threwOwnError = threwOwnError || !passesOn
         if tryDepth > 0 && canThrowHere() {
             threwInTry = true
         }
@@ -874,13 +926,27 @@ extension Binder {
             checkErrorFits(value.type, expression.node.span, "this")
         }
 
-        if rethrowing && catchDepth == 0 && !rethrownAlso {
+        if rethrowing && catchDepth == 0 && !rethrownAlso && !passesOn {
             error(.ERR_RethrowsThrowsItsOwn, throwKeyword.span, "a 'rethrows' function may only throw what one of its own closure parameters throws")
         } else if !canThrowHere() {
             reportNowhere(throwKeyword.span, "this function does not declare 'throws', so it cannot throw")
         }
 
         return BoundThrow(statement, value)
+    }
+
+    /// Whether what is thrown is the error of a 'catch' whose 'do' threw
+    /// only what a rethrow source throws.
+    fn passesErrorOn(_ value: BoundExpression) -> Bool {
+        if let conversion = value as? BoundConversion {
+            return passesErrorOn(conversion.operand)
+        }
+
+        guard let access = value as? BoundLocalAccess else {
+            return false
+        }
+
+        return rethrownErrors.contains(where: { $0 === access.local })
     }
 
     // -----------------------------------------------------------------------

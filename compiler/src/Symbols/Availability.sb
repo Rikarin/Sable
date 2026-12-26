@@ -42,6 +42,25 @@ struct Availability {
         return none
     }
 
+    /// What two of them say together, as of a member and of the extension it
+    /// is in: the platforms on both, each from the later version.
+    static fn both(_ first: Availability?, _ second: Availability?) -> Availability? {
+        guard let one = first, let other = second else {
+            return first ?? second
+        }
+
+        var platforms: (String, OsVersion?)[] = []
+        for (name, version) in one.platforms where other.isOn(name) {
+            platforms.append((name, Availability.max(version, other.versionOn(name))))
+        }
+
+        for (name, version) in other.platforms where one.others && !one.platforms.contains(where: { $0.0 == name }) {
+            platforms.append((name, version))
+        }
+
+        return Availability(platforms, one.others && other.others)
+    }
+
     /// What the arguments say, or why they are wrong: each a platform,
     /// 'macos', or one with its version as a string, 'macos: "14"', or '*'.
     /// The C#'s 'out string? error' is the second of the pair; it names the
@@ -116,30 +135,29 @@ struct Availability {
 
     /// The oldest version of 'os' that code at 'node' may count on beyond
     /// the build's minimum: the one an enclosing 'if #available(...)' or
-    /// 'while' body, or an earlier 'guard #available(...)' of an enclosing
-    /// block, has checked. None for none.
+    /// 'while' body, a condition before it in the same list, or an earlier
+    /// 'guard #available(...)' of an enclosing block, 'case' or script, has
+    /// checked. None for none.
     static fn checked(_ node: SyntaxNode?, _ os: String) -> OsVersion? {
         var known: OsVersion? = none
         var child = node
         while let current = child, let parent = Compilation.syntaxParent(current) {
             if let statement = IfStatementSyntax.cast(parent) {
-                if current == statement.body.node {
-                    known = Availability.max(known, Availability.asked(statement.conditions, os))
-                }
+                known = Availability.max(known, Availability.asked(statement.conditions, os, by: current, body: statement.body.node))
             } else if let loop = WhileStatementSyntax.cast(parent) {
-                if current == loop.body.node {
-                    known = Availability.max(known, Availability.asked(loop.conditions, os))
-                }
+                known = Availability.max(known, Availability.asked(loop.conditions, os, by: current, body: loop.body.node))
+            } else if let guarded = GuardStatementSyntax.cast(parent) {
+                known = Availability.max(known, Availability.asked(guarded.conditions, os, by: current, body: none))
             } else if let block = BlockSyntax.cast(parent) {
-                for statement in block.statements {
-                    if statement.node.span.start >= current.span.start {
-                        break
-                    }
-
-                    if let guarded = GuardStatementSyntax.cast(statement.node) {
-                        known = Availability.max(known, Availability.asked(guarded.conditions, os))
-                    }
-                }
+                known = Availability.max(known, Availability.guarded(block.statements.map({ $0.node }), before: current, os))
+            } else if let each = SwitchCaseSyntax.cast(parent) {
+                known = Availability.max(known, Availability.guarded(each.statements.map({ $0.node }), before: current, os))
+            } else if let each = MatchCaseBlockSyntax.cast(parent) {
+                known = Availability.max(known, Availability.guarded(each.statements.map({ $0.node }), before: current, os))
+            } else if let file = CompilationUnitSyntax.cast(parent), TopLevelStatementSyntax.cast(current) != none {
+                // Of a script's statements alone: a function declared after
+                // the guard may be called before it.
+                known = Availability.max(known, Availability.guarded(file.members.compactMap({ TopLevelStatementSyntax.cast($0)?.statement.node }), before: current, os))
             }
 
             child = parent
@@ -148,10 +166,43 @@ struct Availability {
         return known
     }
 
-    /// What the '#available' conditions of a list say of 'os', together.
-    static fn asked(_ conditions: SeparatedSyntaxList<ConditionSyntax>, _ os: String) -> OsVersion? {
+    /// What the 'guard's among a list of statements that are before one of
+    /// them say of 'os'.
+    static fn guarded(_ statements: SyntaxNode[], before current: SyntaxNode, _ os: String) -> OsVersion? {
+        var known: OsVersion? = none
+        for statement in statements {
+            if statement.span.start >= current.span.start {
+                break
+            }
+
+            if let guarded = GuardStatementSyntax.cast(statement) {
+                known = Availability.max(known, Availability.asked(guarded.conditions, os, before: none))
+            }
+        }
+
+        return known
+    }
+
+    /// What the conditions of a statement say of 'os' to a part of it: all
+    /// of them to its body, those before it to one of themselves, and none
+    /// to an 'else'.
+    static fn asked(_ conditions: SeparatedSyntaxList<ConditionSyntax>, _ os: String, by part: SyntaxNode, body: SyntaxNode?) -> OsVersion? {
+        if let runs = body, part == runs {
+            return Availability.asked(conditions, os, before: none)
+        }
+
+        return conditions.contains(where: { $0.node == part }) ? Availability.asked(conditions, os, before: part) : none
+    }
+
+    /// What the '#available' conditions of a list say of 'os', together, or
+    /// those before one of them.
+    static fn asked(_ conditions: SeparatedSyntaxList<ConditionSyntax>, _ os: String, before last: SyntaxNode?) -> OsVersion? {
         var known: OsVersion? = none
         for condition in conditions {
+            if let end = last, condition.node == end {
+                break
+            }
+
             if let expression = ExpressionConditionSyntax.cast(condition.node), let builtin = BuiltinExpressionSyntax.cast(expression.expression.node),
                 builtin.nameToken.name == "available", let list = builtin.argumentList, let asked = Availability.of(list, sigil: "#").0, let version = asked.versionOn(os) {
                 known = Availability.max(known, version)

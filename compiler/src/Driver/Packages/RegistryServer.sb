@@ -9,8 +9,8 @@ module Main
 // It checks what it is given as a client would, and more: the token, the
 // namespace, the owner's signature, the checksum, and that the archive's
 // 'package.sb', evaluated, is the package and version its entry claims.
-// Writes to the store (publish, yank, owners) are made one at a time (the C#'s lock on
-// '_writing'). A '--listen' URL with a path serves under it: a request's
+// Writes to the store (publish, yank, owners) are made one at a time, by the
+// store's own lock (RegistryLock). A '--listen' URL with a path serves under it: a request's
 // path is taken relative to it, as the C#'s is; one outside it, which
 // HttpListener would not take, is routed by its path alone.
 
@@ -41,8 +41,14 @@ struct RegistryTokens {
             throw PackageError("'\(user.name)' is not a user name: lower-case letters, digits, '-' and '_'")
         }
 
+        // Two at once would each write the tokens they read.
+        let held = try RegistryLock.take(root)
+        defer {
+            held.close()
+        }
+
         let token = "sbl_" + Hex.encode(SecureRandom.bytes(24))
-        var all = RegistryTokens.load(root)
+        var all = try RegistryTokens.load(root)
         all.append(RegistryJson.object([
             ("sha256", RegistryJson.string(RegistryTokens.hash(token))),
             ("user", RegistryJson.string(user.name)),
@@ -50,12 +56,18 @@ struct RegistryTokens {
             ("reserved", RegistryJson.bool(user.reserved)),
         ]))
         let path = RegistryTokens.pathIn(root)
+        // Written whole beside it and moved, so that no one reads half of it,
+        // and nothing is lost where the disk is full.
+        let temporary = path + ".tmp"
         do {
-            try Directory.create(root, recursive: true)
-            try File.write(path, RegistryJson.indented(RegistryJson.object([("tokens", RegistryJson.list(all))])) + "\n")
+            try File.write(temporary, "")
             if Library.hostOs() != "windows" {
-                try File.setPermissions(path, FilePermissions(mode: 0o600))
+                // Its owner's alone, before anything is in it.
+                try File.setPermissions(temporary, FilePermissions(mode: 0o600))
             }
+
+            try File.write(temporary, RegistryJson.indented(RegistryJson.object([("tokens", RegistryJson.list(all))])) + "\n")
+            try File.move(from: temporary, to: path, overwrite: true)
         } catch {
             throw PackageError("\(path): \(error)")
         }
@@ -64,9 +76,9 @@ struct RegistryTokens {
     }
 
     /// Whom a token stands for; none for one the server never issued.
-    static fn find(_ root: String, _ token: String) -> RegistryUser? {
+    static fn find(_ root: String, _ token: String) throws(PackageError) -> RegistryUser? {
         let hash = RegistryTokens.hash(token)
-        for t in RegistryTokens.load(root) {
+        for t in try RegistryTokens.load(root) {
             guard let known = ClangJson.string(t, "sha256"), RegistryTokens.same(known, hash) else {
                 continue
             }
@@ -94,14 +106,28 @@ struct RegistryTokens {
         return difference == 0
     }
 
-    static fn load(_ root: String) -> ClangNode[] {
+    /// The tokens issued: none where there is no file of them. One that
+    /// cannot be read, or is damaged, is an error and not an empty one, which
+    /// the next token would be written over (#3094).
+    static fn load(_ root: String) throws(PackageError) -> ClangNode[] {
         let path = RegistryTokens.pathIn(root)
         if !File.exists(path) {
             return []
         }
 
-        let (parsed, _) = RegistryJson.parse((try? File.read(path)) ?? "")
-        return ClangJson.items(ClangJson.get(parsed, "tokens"))
+        var text = ""
+        do {
+            text = try File.read(path)
+        } catch {
+            throw PackageError("\(path): \(error)")
+        }
+
+        let (parsed, why) = RegistryJson.parse(text)
+        guard let all = ClangJson.get(parsed, "tokens")?.items else {
+            throw PackageError("\(path) is damaged (\(why.isEmpty ? "it has no list of tokens" : why)), and is left as it is: put back a copy of it, or remove it, and issue every token again")
+        }
+
+        return all
     }
 
     static fn hash(_ token: String) -> String => "\(HashAlgorithm.Sha256.digest(of: token.utf8Bytes()))"
@@ -124,12 +150,14 @@ struct RegistryServer {
     /// The largest archive accepted: a registry is for source.
     static var maximumArchive: Int => 32 * 1024 * 1024
 
+    /// The most a request to publish is: the largest archive as it is sent,
+    /// in base64, and half as much again, so that an archive somewhat too
+    /// large is told its own size.
+    static var maximumPublish: Int => maximumArchive * 2
+
     /// The most a request to yank a version or change the owners is: names,
     /// a key and a signature.
     static var maximumRequest: Int => 16 * 1024
-
-    /// Held while the store is written: one write at a time.
-    static let writing: Mutex<Int> = Mutex(0)
 
     /// Serves the registry under 'root' at 'address' until the process is
     /// stopped, each request logged ('PUT /api/v1/packages 200') to
@@ -148,7 +176,11 @@ struct RegistryServer {
 
         let basePath = RegistryServer.unescape(url.path)
         let failure: String? = Thread.blockOn {
-            let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { request in
+            var options = HttpServerOptions(endpoints: [endpoint])
+            // The largest of its own limits, which 'admitted' says for each
+            // request: the web server's is less than an archive may be (#3097).
+            options.limits.maxRequestBodySize = RegistryServer.maximumPublish
+            let server = HttpServer(options: options) { request in
                 let reply = await RegistryServer.handle(root, basePath, request)
                 var headers = HttpHeaders()
                 headers.add("Content-Type", reply.type)
@@ -224,6 +256,11 @@ struct RegistryServer {
             reply = RegistryServer.error(refusal.status, refusal.message)
         } catch let error as PackageError {
             reply = RegistryServer.error(400, error.message)
+        } catch let error as HttpError {
+            reply = RegistryServer.error(400, "a malformed request: \(error)")
+            if case .ContentTooLarge(let most) = error {
+                reply = RegistryServer.error(413, "the request is too large: its body may have at most \(RegistryServer.grouped(most)) bytes")
+            }
         } catch {
             reply = RegistryServer.error(400, "a malformed request: \(error)")
         }
@@ -243,7 +280,7 @@ struct RegistryServer {
         }
 
         _ = try RegistryServer.user(root, request)
-        return isPublish ? RegistryServer.maximumArchive * 2 : RegistryServer.maximumRequest
+        return isPublish ? RegistryServer.maximumPublish : RegistryServer.maximumRequest
     }
 
     static fn noEndpoint(_ method: String, _ path: String) -> RegistryRefusal => RegistryRefusal(status: 404, message: "no such endpoint: \(method) /\(path)")
@@ -329,7 +366,7 @@ struct RegistryServer {
             }
 
             try RegistryServer.checkArchive(entry, archive)
-            _ = try RegistryServer.writing.withLock { (_: inout Int) throws in try store.publishSigned(entry, archive) }
+            _ = try store.publishSigned(entry, archive)
             return RegistryServer.json(RegistryJson.object([("published", RegistryJson.string("\(entry.name) \(entry.version)"))]))
         }
 
@@ -343,7 +380,7 @@ struct RegistryServer {
             let name = try RegistryServer.field(body, "name")
             let key = try RegistryServer.field(body, "key")
             let signature = try RegistryServer.field(body, "signature")
-            try RegistryServer.writing.withLock { (_: inout Int) throws in try store.yankSigned(name, version, yanked, key, signature) }
+            try store.yankSigned(name, version, yanked, key, signature)
             return RegistryServer.json(RegistryJson.object([("ok", RegistryJson.bool(true))]))
         }
 
@@ -358,7 +395,7 @@ struct RegistryServer {
             let owner = try RegistryServer.field(body, "owner")
             let key = try RegistryServer.field(body, "key")
             let signature = try RegistryServer.field(body, "signature")
-            try RegistryServer.writing.withLock { (_: inout Int) throws in try store.changeOwnerSigned(name, owner, action == "add", key, signature) }
+            try store.changeOwnerSigned(name, owner, action == "add", key, signature)
             return RegistryServer.json(RegistryJson.object([("ok", RegistryJson.bool(true))]))
         }
 
@@ -388,7 +425,17 @@ struct RegistryServer {
             throw RegistryRefusal(status: 401, message: "this needs a token: 'sable login'")
         }
 
-        guard let user = RegistryTokens.find(root, String(header.dropFirst(7)).trimmed()) else {
+        var found: RegistryUser? = none
+        do {
+            found = try RegistryTokens.find(root, String(header.dropFirst(7)).trimmed())
+        } catch {
+            // Whoever runs the server is told what is wrong; whoever asks,
+            // only that it is not their token.
+            Lines.error("sable: \(error.message)")
+            throw RegistryRefusal(status: 500, message: "the registry cannot read its tokens")
+        }
+
+        guard let user = found else {
             throw RegistryRefusal(status: 401, message: "an unknown token")
         }
 
@@ -417,11 +464,21 @@ struct RegistryServer {
         }
     }
 
+    /// What is wrong with an archive of so many bytes; none where the
+    /// registry takes it.
+    static fn sizeProblem(_ count: Int) -> String? {
+        if count <= RegistryServer.maximumArchive {
+            return none
+        }
+
+        return "the archive is \(RegistryServer.grouped(count)) bytes; the registry takes at most \(RegistryServer.grouped(RegistryServer.maximumArchive))"
+    }
+
     /// That the archive is the package its entry says, by the manifest
     /// inside it.
     static fn checkArchive(_ entry: IndexEntry, _ archive: U8[]) throws {
-        if archive.count > RegistryServer.maximumArchive {
-            throw RegistryRefusal(status: 413, message: "the archive is \(RegistryServer.grouped(archive.count)) bytes; the registry takes at most \(RegistryServer.grouped(RegistryServer.maximumArchive))")
+        if let problem = RegistryServer.sizeProblem(archive.count) {
+            throw RegistryRefusal(status: 413, message: problem)
         }
 
         let files = try Registry.unpack(archive)

@@ -51,6 +51,7 @@ extension QuicEngine {
             return none
         }
 
+        pacedUntil = none
         let start = datagram.count
         if phase == .Closing {
             if !closePending {
@@ -340,12 +341,15 @@ extension QuicEngine {
         let headerCount = datagram.count - start
         var left = room - headerCount - 16
         let isProbe = spaces[index].probes > 0
-        let canSend = isProbe || congestion.canSend(headerCount + 16 + 64)
+        var canSend = isProbe || congestion.canSend(headerCount + 16 + 64)
         let ackDue = spaces[index].ackPending && spaces[index].ackDeadline != none && !(now < spaces[index].ackDeadline!)
         var wantsToSend = left >= QuicEngine.leastPayload && hasSomethingToSend(index)
         if wantsToSend && !canSend {
             congestion.full(now)
             wantsToSend = false
+        } else if wantsToSend && !isProbe && index == 2, let later = congestion.pace(maxDatagramSize, rtt: rtt, now: now) {
+            pacedUntil = later
+            (canSend, wantsToSend) = (false, false)
         }
 
         if left < QuicEngine.leastPayload || (!ackDue && !wantsToSend && !isProbe) {
@@ -364,7 +368,7 @@ extension QuicEngine {
         }
 
         if canSend {
-            eliciting = fill(index, &datagram, &frames, left: left, now)
+            eliciting = fill(index, &datagram, &frames, left: left)
         }
 
         if isProbe && !eliciting {
@@ -416,12 +420,12 @@ extension QuicEngine {
         }
 
         let holds = holdsStreams
-        for (id, stream) in streams {
-            if holds && isHeld(id) {
+        for id in owing {
+            guard let stream = streams[id], !(holds && isHeld(id)) else {
                 continue
             }
 
-            if stream.resetPending || stream.stopSendingPending || stream.receiveLimitPending {
+            if stream.owesControl {
                 return true
             }
 
@@ -443,7 +447,7 @@ extension QuicEngine {
 
     /// The frames of the space put in the payload, as many as fit in so
     /// many more bytes: whether any elicits an ACK.
-    mutating fn fill(_ index: Int, _ payload: inout U8[], _ frames: inout SentFrames, left room: Int, _ now: Instant) -> Bool {
+    mutating fn fill(_ index: Int, _ payload: inout U8[], _ frames: inout SentFrames, left room: Int) -> Bool {
         let limit = payload.count + room
         var eliciting = false
         // What validates a path goes before all else: a server that may
@@ -487,8 +491,8 @@ extension QuicEngine {
             eliciting = true
         }
 
-        if newTokenPending && limit - payload.count >= 3 + 41, let key = resetKey {
-            QuicFrame.NewToken(QuicEngine.addressToken(for: remoteAddress, key: key, at: now)).encode(into: &payload)
+        if newTokenPending && limit - payload.count >= 3 + 41, let keys = tokenKeys {
+            QuicFrame.NewToken(QuicEngine.addressToken(for: remoteAddress, key: keys.address, at: keys.now)).encode(into: &payload)
             frames.append(.NewToken)
             newTokenPending = false
             eliciting = true
@@ -570,18 +574,16 @@ extension QuicEngine {
     /// RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA of the streams that
     /// owe them.
     mutating fn fillStreamControl(_ payload: inout U8[], _ frames: inout SentFrames, _ limit: Int) -> Bool {
-        var owing: Int[] = []
         let holds = holdsStreams
-        for (id, stream) in streams {
-            if (stream.resetPending || stream.stopSendingPending || stream.receiveLimitPending) && !(holds && isHeld(id)) {
-                owing.append(id)
-            }
-        }
-
         var eliciting = false
-        for id in owing {
+        for i in 0..<owing.count {
+            let id = owing[i]
             if limit - payload.count < 1 + 8 * 3 {
                 break
+            }
+
+            if !(streams[id]?.owesControl ?? false) || holds && isHeld(id) {
+                continue
             }
 
             var stream = streams.remove(id)!
@@ -613,7 +615,8 @@ extension QuicEngine {
     }
 
     /// STREAM frames of the streams with data to send, those of the highest
-    /// priority first, and of the lowest number among them.
+    /// priority first, and of the lowest number among them. Those that owe
+    /// nothing any more leave `owing`.
     mutating fn fillStreams(_ payload: inout U8[], _ frames: inout SentFrames, _ limit: Int) -> Bool {
         var ready = readyStreams
         readyStreams = []
@@ -623,13 +626,27 @@ extension QuicEngine {
         }
 
         let holds = holdsStreams
-        for (id, stream) in streams {
-            if stream.resetCode == none, let buffer = stream.send {
-                if buffer.hasPending && !(holds && isHeld(id)) {
-                    ready.append((stream.priority, id))
-                }
+        var kept = 0
+        for i in 0..<owing.count {
+            let id = owing[i]
+            guard let stream = streams[id] else {
+                continue
+            }
+
+            let hasData = stream.hasData
+            if !hasData && !stream.owesControl {
+                streams.modify(id) { $0.isListed = false }
+                continue
+            }
+
+            owing[kept] = id
+            kept += 1
+            if hasData && !(holds && isHeld(id)) {
+                ready.append((stream.priority, id))
             }
         }
+
+        owing.removeLast(owing.count - kept)
 
         if ready.isEmpty {
             return false

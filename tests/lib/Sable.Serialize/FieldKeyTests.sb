@@ -1,0 +1,73 @@
+module FieldKeyTests
+
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
+import Sable.Serialize.MessagePack
+import Sable.Serialize.Toml
+import Sable.Serialize.Yaml
+import Sable.Testing
+
+// The key of a field as a conformance by hand gives it (#3685).
+
+@derive(Equatable, Debug)
+struct Header: Serializable {
+    var algorithm: Int
+    var kind: String
+    var note: String?
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.beginStruct("Header", count: note == none ? 2 : 3)
+        try encoder.encodeField(FieldKey(-1))
+        try encoder.encodeInt(algorithm)
+        try encoder.encodeField(FieldKey("kind"))
+        try encoder.encodeString(kind)
+        if let note = note {
+            try encoder.encodeField(FieldKey(24))
+            try encoder.encodeString(note)
+        }
+
+        try encoder.endStruct()
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Header {
+        return Header {
+            algorithm: try decoder.field(FieldKey(-1)).decodeInt(),
+            kind: try decoder.field(FieldKey("kind")).decodeString(),
+            note: decoder.hasField(FieldKey(24)) ? try decoder.field(FieldKey(24)).decodeString() : none,
+        }
+    }
+}
+
+@test
+fn aKeyIsItsNameOrANumber() {
+    let named = FieldKey("7")
+    let numbered = FieldKey(7)
+    expect(named.name == numbered.name && named.number == none && numbered.number == 7)
+    expect(named != numbered && numbered == FieldKey(7))
+    expect(FieldKey(Int.min).name == "-9223372036854775808")
+}
+
+@test
+fn aConformanceByHandNumbersItsFields() throws {
+    for header in [Header { algorithm: 5, kind: "k", note: none }, Header { algorithm: 5, kind: "k", note: "n" }] {
+        let cbor = try Cbor.encode(header)
+        expect(cbor[1] == 0x20 && cbor[2] == 0x05)
+        expect(try Cbor.decode(Header.self, from: cbor) == header)
+        let packed = try MessagePack.encode(header)
+        expect(packed[1] == 0xFF && packed[2] == 0x05)
+        expect(try MessagePack.decode(Header.self, from: packed) == header)
+        expect((try Json.encode(header)).hasPrefix("{\"-1\":5,\"kind\":\"k\""))
+        expect(try Json.decode(Header.self, from: Json.encode(header)) == header)
+        expect(try Toml.decode(Header.self, from: Toml.encode(header)) == header)
+        expect(try Yaml.decode(Header.self, from: Yaml.encode(header)) == header)
+    }
+}
+
+@test
+fn aNumberedFieldThatIsMissingIsNamedByItsDigits() {
+    expect(expectThrows(SerializeError.self) { _ = try Json.decode(Header.self, from: "{\"kind\":\"k\"}") } == .MissingField(path: "$['-1']"))
+    // The text "-1" is not the number -1 where a key may be either.
+    let text: U8[] = [0xA2, 0x62, 0x2D, 0x31, 0x05, 0x64, 0x6B, 0x69, 0x6E, 0x64, 0x61, 0x6B]
+    expect(expectThrows(SerializeError.self) { _ = try Cbor.decode(Header.self, from: text) } == .MissingField(path: "$['-1']"))
+}

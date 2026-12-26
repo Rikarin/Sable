@@ -391,8 +391,8 @@ enum PetsApi { }
 @test
 fn theClientsDocumentIsTheServers() throws {
     let served = try petApp().openApiDocument(petOptions())
-    let written = try parse(PetsApi.openApiDocument)
-    expect(same(served, written), "the server's document differs from the client's: \(differences(served, written))")
+    let written = try JsonValue.parse(PetsApi.openApiDocument)
+    expect(served == written, "the server's document differs from the client's: \(differences(served, written))")
 }
 
 @test
@@ -409,7 +409,7 @@ fn theClientCallsTheServerItWasWrittenFrom() async throws {
     expect(try await client.petName(id: 1) == "Rex")
     try await client.deletePet(id: 1)
     let error = await expectThrows(HttpError.self) { _ = try await client.getPet(id: 1) }
-    if case .Some(.Status(let status)) = error {
+    if case .Some(.Status(let status, _)) = error {
         expect(status == HttpStatus.notFound)
     } else {
         expect(false, "getPet of a deleted pet did not throw its status")
@@ -456,23 +456,23 @@ fn theLastOfAKeyGivenTwiceIsTheClients() async throws {
     app.get("/first") { () in JsonBody(["id": 7]) }
     let thing = try await TwiceApi.Client(TestServer(app).client()).current()
     expect(thing.id == 7)
-    expect(asText(field(try parse(TwiceApi.openApiDocument), "openapi")!) == "3.1.1")
+    expect((try JsonValue.parse(TwiceApi.openApiDocument))["openapi"]!.string == "3.1.1")
 }
 
 // ---- What a document says ----------------------------------------------------------
 
 /// The operation of the method at the path of the document.
 fn operation(_ document: JsonValue, _ path: String, _ method: String) -> JsonValue? {
-    return field(document, "paths").flatMap({ field($0, path) }).flatMap({ field($0, method) })
+    return document["paths"].flatMap({ $0[path] }).flatMap({ $0[method] })
 }
 
 /// The document's text at the JSON pointer, rendered.
 fn at(_ document: JsonValue, _ path: String, _ method: String, _ key: String) -> String {
-    guard let found = operation(document, path, method).flatMap({ field($0, key) }) else {
+    guard let found = operation(document, path, method).flatMap({ $0[key] }) else {
         return "nothing"
     }
 
-    return render(found)
+    return found.text()
 }
 
 @test(arguments: [
@@ -490,8 +490,8 @@ fn at(_ document: JsonValue, _ path: String, _ method: String, _ key: String) ->
 fn aRouteParameterIsThePathsOfItsConstraintsSchema(_ template: String, _ schema: String) throws {
     let app = WebApplication()
     app.get(template) { () in "x" }
-    let parameters = operation(try app.openApiDocument(), "/a/{id}", "get").flatMap({ field($0, "parameters") })
-    expect(parameters.map(render) == "[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":\(schema)}]")
+    let parameters = operation(try app.openApiDocument(), "/a/{id}", "get").flatMap({ $0["parameters"] })
+    expect(parameters.map({ $0.text() }) == "[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":\(schema)}]")
 }
 
 @test
@@ -512,7 +512,7 @@ fn handlersTypesSayWhatTheyReadAndAnswer() throws {
     expect(at(document, "/bytes", "post", "responses") == #"{"200":{"description":"OK"}}"#)
     expect(at(document, "/form", "post", "requestBody") == #"{"content":{"multipart/form-data":{"schema":{"type":"object"}},"application/x-www-form-urlencoded":{"schema":{"type":"object"}}},"required":true}"#)
     expect(at(document, "/three", "put", "requestBody") == ##"{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true}"##)
-    expect(keysOf(operation(document, "/three", "put").flatMap({ field($0, "responses") }) ?? .Null) == ["200", "default"])
+    expect((operation(document, "/three", "put").flatMap({ $0["responses"] }) ?? .Null).keys == ["200", "default"])
     expect(at(document, "/three", "put", "responses").contains(#""text/plain":{"schema":{"type":"string"}}"#))
     expect(at(document, "/events", "get", "responses") == #"{"200":{"description":"OK","content":{"text/event-stream":{"schema":{"type":"string"}}}}}"#)
     expect(at(document, "/action", "get", "responses") == #"{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}"#)
@@ -530,11 +530,11 @@ fn endpointsAndGroupsSayMore() throws {
     app.map([], "/any") { () in "any" }
     app.map([HttpMethod("PURGE")], "/purge") { () in "purged" }
     let document = try app.openApiDocument()
-    expect(keysOf(field(document, "paths")!) == ["/api/one", "/api/two", "/both"])
-    expect(render(operation(document, "/api/one", "get")!) == #"{"tags":["api","first"],"summary":"One","description":"The first","operationId":"one","responses":{"200":{"description":"OK","content":{"text/plain":{"schema":{"type":"string"}}}}},"security":[{"key":[],"bearer":["read"]}]}"#)
+    expect(document["paths"]!.keys == ["/api/one", "/api/two", "/both"])
+    expect(operation(document, "/api/one", "get")!.text() == #"{"tags":["api","first"],"summary":"One","description":"The first","operationId":"one","responses":{"200":{"description":"OK","content":{"text/plain":{"schema":{"type":"string"}}}}},"security":[{"key":[],"bearer":["read"]}]}"#)
     expect(at(document, "/api/two", "post", "description") == #""from the group""#)
     expect(at(document, "/api/two", "post", "requestBody") == ##"{"content":{"application/pet+json":{"schema":{"$ref":"#/components/schemas/Pet"}}}}"##)
-    expect(keysOf(operation(document, "/api/two", "post").flatMap({ field($0, "responses") }) ?? .Null) == ["201", "default"])
+    expect((operation(document, "/api/two", "post").flatMap({ $0["responses"] }) ?? .Null).keys == ["201", "default"])
     expect(at(document, "/both", "get", "operationId") == #""both_get""#)
     expect(at(document, "/both", "post", "operationId") == #""both_post""#)
 }
@@ -600,17 +600,17 @@ fn onlyTheTypesOfWhatADocumentHasAreInIt() throws {
 
     options.transformDocument { document in
         // What it adds itself is its own matter.
-        var schemas = membersOf(field(field(document, "components")!, "schemas")!)
-        schemas.append(member("Added", object([])))
-        document = try! replacing(document, "/components/schemas", object(schemas))
+        var schemas = document["components"]!["schemas"]!.members ?? []
+        schemas.append(Member("Added", .Object(members: [])))
+        document = try! replacing(document, "/components/schemas", .Object(members: schemas))
     }
 
     let document = try app.openApiDocument(options)
-    expect(keysOf(field(document, "paths")!) == ["/changed", "/shown", "/pet"])
-    let schemas = field(field(document, "components")!, "schemas")!
-    expect(keysOf(schemas) == ["ShownPart", "Shown", "Pet", "Added"])
-    expect(keysOf(field(field(schemas, "Shown")!, "properties")!) == ["part"])
-    let text = render(document)
+    expect(document["paths"]!.keys == ["/changed", "/shown", "/pet"])
+    let schemas = document["components"]!["schemas"]!
+    expect(schemas.keys == ["ShownPart", "Shown", "Pet", "Added"])
+    expect(schemas["Shown"]!["properties"]!.keys == ["part"])
+    let text = document.text()
     expect(!text.contains("ecret") && !text.contains("password") && !text.contains("hash") && !text.contains("salt"))
 }
 
@@ -621,7 +621,7 @@ fn aDocumentOfNoTypeLeftHasNoSchemas() throws {
         throw HttpError.Canceled
     }.excludeFromDescription()
 
-    expect(keysOf(try app.openApiDocument()) == ["openapi", "info", "paths"])
+    expect((try app.openApiDocument()).keys == ["openapi", "info", "paths"])
 }
 
 @test
@@ -641,7 +641,7 @@ fn everySchemeRequiredIsNeeded() throws {
     options.addSecurityScheme("key", .ApiKey(name: "X-Key", location: .Header), isRequired: true)
     options.addSecurityScheme("basic", .Http(scheme: "basic", bearerFormat: none))
     let document = try app.openApiDocument(options)
-    expect(render(field(document, "security")!) == #"[{"bearer":[],"key":[]}]"#)
+    expect(document["security"]!.text() == #"[{"bearer":[],"key":[]}]"#)
     expect(at(document, "/plain", "get", "security") == "nothing")
     expect(at(document, "/own", "get", "security") == #"[{"oauth":["a","b"],"key":[],"bearer":[]}]"#)
     expect(at(document, "/either", "get", "security") == #"[{"oauth":[],"bearer":[],"key":[]},{"basic":[],"bearer":[],"key":[]},{"bearer":[],"key":[]}]"#)
@@ -650,7 +650,7 @@ fn everySchemeRequiredIsNeeded() throws {
     // The options' own alternatives, given before or after.
     options.security = [OpenApiSecurityRequirement("oauth", scopes: ["a"]), OpenApiSecurityRequirement("basic")]
     let other = try app.openApiDocument(options)
-    expect(render(field(other, "security")!) == #"[{"oauth":["a"],"bearer":[],"key":[]},{"basic":[],"bearer":[],"key":[]}]"#)
+    expect(other["security"]!.text() == #"[{"oauth":["a"],"bearer":[],"key":[]},{"basic":[],"bearer":[],"key":[]}]"#)
     expect(at(other, "/own", "get", "security") == #"[{"oauth":["a","b"],"key":[],"bearer":[]}]"#)
 }
 
@@ -675,8 +675,8 @@ fn twoRoutesThatAreOneOperationAreRefused() async throws {
 
     word.excludeFromDescription()
     let document = try app.openApiDocument()
-    let item = field(field(document, "paths")!, "/items/{id}")!
-    expect(keysOf(item) == ["get", "post"])
+    let item = document["paths"]!["/items/{id}"]!
+    expect(item.keys == ["get", "post"])
     expect(at(document, "/items/{id}", "get", "summary") == #""by number""#)
 }
 
@@ -696,7 +696,7 @@ fn aDescriptionGivenIsInPlaceOfTheOneThere() throws {
 fn aMethodGivenTwiceIsOneOperation() throws {
     let app = WebApplication()
     app.map([.get, .get], "/twice") { () in "x" }
-    expect(keysOf(field(field(try app.openApiDocument(), "paths")!, "/twice")!) == ["get"])
+    expect((try app.openApiDocument())["paths"]!["/twice"]!.keys == ["get"])
 }
 
 @test
@@ -713,19 +713,19 @@ fn optionsSayWhatTheWholeApiIs() throws {
     options.addSecurityScheme("tls", .MutualTls)
     options.transformOperations { operation in operation.operationId = "\(operation.method.name.asciiLowercased())\(operation.path.replacing("/", with: "_"))" }
     options.transformDocument { document in
-        var members = membersOf(document)
-        members.append(member("x-checked", boolean(true)))
-        document = object(members)
+        var members = document.members ?? []
+        members.append(Member("x-checked", .Bool(value: true)))
+        document = .Object(members: members)
     }
 
     let document = try app.openApiDocument(options)
-    expect(render(field(document, "info")!) == #"{"title":"X","version":"0.1","description":"All of X"}"#)
-    expect(render(field(document, "servers")!) == #"[{"url":"https://x.example"}]"#)
-    expect(render(field(field(document, "components")!, "securitySchemes")!) == #"{"key":{"type":"apiKey","name":"X-Key","in":"header"},"bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT"},"basic":{"type":"http","scheme":"basic"},"oidc":{"type":"openIdConnect","openIdConnectUrl":"https://id.example"},"tls":{"type":"mutualTLS"}}"#)
-    expect(render(field(document, "security")!) == #"[{"bearer":[]}]"#)
+    expect(document["info"]!.text() == #"{"title":"X","version":"0.1","description":"All of X"}"#)
+    expect(document["servers"]!.text() == #"[{"url":"https://x.example"}]"#)
+    expect(document["components"]!["securitySchemes"]!.text() == #"{"key":{"type":"apiKey","name":"X-Key","in":"header"},"bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT"},"basic":{"type":"http","scheme":"basic"},"oidc":{"type":"openIdConnect","openIdConnectUrl":"https://id.example"},"tls":{"type":"mutualTLS"}}"#)
+    expect(document["security"]!.text() == #"[{"bearer":[]}]"#)
     expect(at(document, "/x", "get", "operationId") == #""get_x""#)
-    expect(field(document, "x-checked") != none)
-    expect(keysOf(document) == ["openapi", "info", "servers", "paths", "components", "security", "x-checked"])
+    expect(document["x-checked"] != none)
+    expect(document.keys == ["openapi", "info", "servers", "paths", "components", "security", "x-checked"])
 }
 
 @test
@@ -734,26 +734,26 @@ fn anOperationSaysItsPartsAsADocumentHasThem() {
     var id = OpenApiParameter("id", location: .Path)
     id.description = "Its id"
     id.isDeprecated = true
-    id.example = integer(7)
+    id.example = .integer(7)
     operation.add(id)
     operation.add(OpenApiParameter("id", location: .Path, schema: operation.schema(of: Int.self)))
     operation.add("X-Trace", location: .Header, of: String.self, isRequired: true)
     operation.add(OpenApiParameter("session", location: .Cookie))
     operation.accepts(contentType: "text/plain", schema: none)
-    operation.accepts(contentType: "text/plain", schema: object([member("type", text("string"))]))
+    operation.accepts(contentType: "text/plain", schema: .Object(members: [Member("type", .Text(value: "string"))]))
     var body = operation.requestBody!
     body.description = "A body"
     operation.requestBody = body
     operation.produces(status: 200, contentType: "application/json", schema: operation.schema(of: Pet.self), description: "The pet")
-    operation.responses[0].content[0].example = object([member("id", integer(1))])
+    operation.responses[0].content[0].example = .Object(members: [Member("id", .integer(1))])
     operation.produces(status: 200, contentType: "text/plain")
     operation.producesProblem(status: 404)
     operation.isDeprecated = true
-    operation.extensions.append(member("x-internal", boolean(true)))
+    operation.extensions.append(Member("x-internal", .Bool(value: true)))
     expect(operation.parameters.count == 3)
     expect(OpenApiParameterLocation.Cookie.name == "cookie")
-    expect(render(operation.json()) == ##"{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"X-Trace","in":"header","required":true,"schema":{"type":"string"}},{"name":"session","in":"cookie","schema":{"type":"string"}}],"requestBody":{"description":"A body","content":{"text/plain":{"schema":{"type":"string"}}},"required":true},"responses":{"200":{"description":"The pet","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Pet"},"example":{"id":1}},"text/plain":{}}},"404":{"description":"Not Found","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetails"}}}}},"deprecated":true,"x-internal":true}"##)
-    expect(render(id.json()) == #"{"name":"id","in":"path","description":"Its id","required":true,"deprecated":true,"schema":{"type":"string"},"example":7}"#)
+    expect(operation.json().text() == ##"{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"X-Trace","in":"header","required":true,"schema":{"type":"string"}},{"name":"session","in":"cookie","schema":{"type":"string"}}],"requestBody":{"description":"A body","content":{"text/plain":{"schema":{"type":"string"}}},"required":true},"responses":{"200":{"description":"The pet","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Pet"},"example":{"id":1}},"text/plain":{}}},"404":{"description":"Not Found","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetails"}}}}},"deprecated":true,"x-internal":true}"##)
+    expect(id.json().text() == #"{"name":"id","in":"path","description":"Its id","required":true,"deprecated":true,"schema":{"type":"string"},"example":7}"#)
 }
 
 @test
@@ -763,13 +763,13 @@ fn theDocumentIsServedAsJsonAndYamlAndExplored() async throws {
     app.mapApiExplorer("/docs", document: "/openapi.yaml</script>")
     let client = TestServer(app).client()
     let json = try await client.getText("/openapi.json")
-    expect(same(try parse(json), try app.openApiDocument()))
+    expect((try JsonValue.parse(json)) == (try app.openApiDocument()))
     let yaml = try await client.getText("/openapi.yaml")
     expect(yaml.hasPrefix("openapi: 3.1.1\ninfo:\n  title: Pets\n  version: 1.0.0\n  description: The pets of a test\n"))
     expect(yaml.contains("        \"200\":\n"))
     let page = try await client.getText("/docs")
     expect(page.hasPrefix("<!DOCTYPE html>") && page.contains("const documentUrl = \"/openapi.yaml\\u003c/script>\";"))
-    expect(keysOf(field(try app.openApiDocument(), "paths")!) == ["/pets", "/pets/{id}", "/pets/{id}/name"])
+    expect((try app.openApiDocument())["paths"]!.keys == ["/pets", "/pets/{id}", "/pets/{id}/name"])
 }
 
 @test
@@ -777,9 +777,9 @@ fn everyKindOfValueIsWrittenInYaml() async throws {
     let app = WebApplication()
     var options = OpenApiOptions(title: "Y", version: "1")
     options.transformDocument { document in
-        var members = membersOf(document)
-        members.append(member("x-values", array([null(), boolean(false), number(1.5), number(1e300), integer(-3)])))
-        document = object(members)
+        var members = document.members ?? []
+        members.append(Member("x-values", .Array(items: [.Null, .Bool(value: false), .Number(value: 1.5), .Number(value: 1e300), .integer(-3)])))
+        document = .Object(members: members)
     }
 
     app.mapOpenApi("/openapi.yml", options)
@@ -795,9 +795,9 @@ fn aNumberIsWrittenInYamlWithAllItsDigits() async throws {
         + "123456789012345678901234567890,0.12345678901234567890123,1e400,1e20,0,-7,2.5]"
     var options = OpenApiOptions()
     options.transformDocument { document in
-        var members = membersOf(document)
-        members.append(member("x-values", try! parse(written)))
-        document = object(members)
+        var members = document.members ?? []
+        members.append(Member("x-values", try! JsonValue.parse(written)))
+        document = .Object(members: members)
     }
 
     app.mapOpenApi("/openapi.yaml", options)
@@ -822,10 +822,10 @@ fn aTextIsATextInYaml() async throws {
     let app = WebApplication()
     var options = OpenApiOptions(title: "1.0", version: "2.0")
     options.transformDocument { document in
-        var members = membersOf(document)
-        members.append(member("x-values", array(texts.map((each) => text(each)))))
-        members.append(member("x-keys", object(texts.map((each) => member(each, text(each))))))
-        document = object(members)
+        var members = document.members ?? []
+        members.append(Member("x-values", .Array(items: texts.map((each) => JsonValue.Text(value: each)))))
+        members.append(Member("x-keys", .Object(members: texts.map((each) => Member(each, .Text(value: each))))))
+        document = .Object(members: members)
     }
 
     app.mapOpenApi("/openapi.yaml", options)
@@ -838,8 +838,8 @@ fn aTextIsATextInYaml() async throws {
         let keys = read["x-keys"]!.entries
         require(values.count == texts.count && keys.count == texts.count)
         for i in 0..<texts.count {
-            expect(values[i].string == texts[i], "\(schema): \(render(text(texts[i])))")
-            expect(keys[i].key.string == texts[i] && keys[i].value.string == texts[i], "\(schema): the key \(render(text(texts[i])))")
+            expect(values[i].string == texts[i], "\(schema): \(JsonValue.Text(value: texts[i]).text())")
+            expect(keys[i].key.string == texts[i] && keys[i].value.string == texts[i], "\(schema): the key \(JsonValue.Text(value: texts[i]).text())")
         }
     }
 }
@@ -946,7 +946,7 @@ fn controllersSayWhatTheirActionsBindAndReturn() throws {
     let app = WebApplication()
     try app.mapControllers()
     let document = try app.openApiDocument()
-    expect(render(operation(document, "/api/pets", "get")!) == ##"{"tags":["pets"],"operationId":"pets_list","parameters":[{"name":"page","in":"query","schema":{"type":"integer"}},{"name":"tag","in":"query","schema":{"type":"array","items":{"type":"string"}}},{"name":"X-Area","in":"header","schema":{"type":"string"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Pet"}}}}}}}"##)
+    expect(operation(document, "/api/pets", "get")!.text() == ##"{"tags":["pets"],"operationId":"pets_list","parameters":[{"name":"page","in":"query","schema":{"type":"integer"}},{"name":"tag","in":"query","schema":{"type":"array","items":{"type":"string"}}},{"name":"X-Area","in":"header","schema":{"type":"string"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Pet"}}}}}}}"##)
     expect(at(document, "/api/pets/{id}", "get", "operationId") == #""pet""#)
     expect(at(document, "/api/pets/{id}", "get", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}]"#)
     expect(at(document, "/api/pets", "post", "requestBody") == ##"{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true}"##)
@@ -1016,8 +1016,8 @@ fn anOperationSaysOfItsMethodsActionsAlone() throws {
     actions[2].methods = [.get, .post]
     expect(try app.mapActions(actions).count == 1)
     let document = try app.openApiDocument()
-    expect(render(operation(document, "/versions/{id}", "get")!) == #"{"tags":["versions"],"operationId":"versions_find","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"#)
-    expect(render(operation(document, "/versions/{id}", "post")!) == ##"{"tags":["versions"],"operationId":"versions_save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true},"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"##)
+    expect(operation(document, "/versions/{id}", "get")!.text() == #"{"tags":["versions"],"operationId":"versions_find","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"#)
+    expect(operation(document, "/versions/{id}", "post")!.text() == ##"{"tags":["versions"],"operationId":"versions_save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true},"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"##)
 }
 
 // ---- Types of one name ---------------------------------------------------------------
@@ -1069,7 +1069,7 @@ struct Order2 {
 
 /// The schemas' names and what each is, in the order of their names.
 fn schemasOf(_ document: JsonValue) -> String[] {
-    var all = membersOf(field(field(document, "components")!, "schemas")!).map((m) => "\(m.key) \(render(field(m.value, "properties")!))")
+    var all = (document["components"]!["schemas"]!.members ?? []).map((m) => "\(m.key) \(m.value["properties"]!.text())")
     all.sort()
     return all
 }
@@ -1106,13 +1106,31 @@ fn typesOfOneNameInOneOperationHaveASchemaEach() throws {
     app.post("/orders") { (order: JsonBody<First.Order>) in JsonBody(Second.Order(lines: [], parent: [])) }.produces(First.Line.self, status: 201).produces(Third.Line.self, status: 202)
     let document = try app.openApiDocument()
     expect(at(document, "/orders", "post", "requestBody").contains(##""#/components/schemas/Order""##))
-    let responses = operation(document, "/orders", "post").flatMap((o) => field(o, "responses"))!
-    expect(render(field(responses, "200")!).contains(##""#/components/schemas/Order2""##))
-    expect(render(field(responses, "201")!).contains(##""#/components/schemas/Line""##) && render(field(responses, "202")!).contains(##""#/components/schemas/Line""##))
+    let responses = operation(document, "/orders", "post").flatMap((o) => o["responses"])!
+    expect(responses["200"]!.text().contains(##""#/components/schemas/Order2""##))
+    expect(responses["201"]!.text().contains(##""#/components/schemas/Line""##) && responses["202"]!.text().contains(##""#/components/schemas/Line""##))
     assertEqual(schemasOf(document), [
         #"Line {"sku":{"type":"integer"}}"#, #"Line2 {"name":{"type":"string"}}"#,
         ##"Order {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order"}}}"##,
         ##"Order2 {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line2"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order2"}}}"##,
+    ])
+}
+
+@derive(Serializable)
+struct Lines {
+    var first: First.Line
+    var second: Second.Line
+    var third: Third.Line
+}
+
+// The third says the same as the first.
+@test
+fn typesOfOneNameInOneTypeHaveASchemaEach() throws {
+    let app = WebApplication()
+    app.get("/lines") { () in JsonBody(Lines(first: First.Line(sku: 1), second: Second.Line(name: "n"), third: Third.Line(sku: 2))) }
+    assertEqual(schemasOf(try app.openApiDocument()), [
+        #"Line {"sku":{"type":"integer"}}"#, #"Line2 {"name":{"type":"string"}}"#,
+        ##"Lines {"first":{"$ref":"#/components/schemas/Line"},"second":{"$ref":"#/components/schemas/Line2"},"third":{"$ref":"#/components/schemas/Line"}}"##,
     ])
 }
 

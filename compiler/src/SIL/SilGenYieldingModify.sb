@@ -121,8 +121,10 @@ extension FunctionLowering {
         let modify = found.modify
 
         // 'd[k]! += 1': the right side and the operands evaluated first.
+        // An operator of the program's own, only where it cannot reach the
+        // receiver, whose entry is out of its place while it runs (#2241).
         if let compound = compoundOperands(assignment) {
-            if !FunctionLowering.callsAlone(assignment.value, compound, [assignment.target], true) {
+            if !callsAlone(assignment.value, compound, [assignment.target], ownRoot(subscripted.receiver)) {
                 return none
             }
 
@@ -150,7 +152,7 @@ extension FunctionLowering {
         }
 
         let own = ownRoot(subscripted.receiver)
-        return FunctionLowering.callsAlone(assignment.value, operands, reads, own) ? YieldingAssignment(subscripted, modify, reads, operands) : none
+        return callsAlone(assignment.value, operands, reads, own) ? YieldingAssignment(subscripted, modify, reads, operands) : none
     }
 
     /// Whether a mutating call on its own, its value not used, goes through
@@ -170,7 +172,7 @@ extension FunctionLowering {
         // Unspecialized code (#297), as for an assignment; and an async
         // closure, which may hop onto an actor whose state it changes
         // (onActorFor), as a call on its own is not.
-        if !genericMetadata.isEmpty || function.type.isAsync && inClosure {
+        if !genericMetadata.isEmpty || function.type.isAsync && isClosure {
             return none
         }
 
@@ -335,10 +337,10 @@ extension FunctionLowering {
     /// Whether what the closure evaluates of 'value' — all but the
     /// 'operands', evaluated first, and the 'places', the value yielded —
     /// can run inside a closure that neither throws nor waits, while the
-    /// receiver is held: calls only where 'allowCalls' says nothing they
-    /// could reach is the receiver, and none that throws, waits or is given
-    /// a place to change.
-    static fn callsAlone(_ value: BoundExpression, _ operands: BoundExpression[], _ places: BoundExpression[], _ allowCalls: Bool) -> Bool {
+    /// receiver is held: a call or an operator only where 'allowCalls' says
+    /// nothing it could reach is the receiver, or it reaches nothing of the
+    /// program's, and none that throws, waits or is given a place to change.
+    fn callsAlone(_ value: BoundExpression, _ operands: BoundExpression[], _ places: BoundExpression[], _ allowCalls: Bool) -> Bool {
         var skipped = Set<BoundNode>()
         for operand in operands {
             skipped.insert(operand)
@@ -356,14 +358,25 @@ extension FunctionLowering {
             }
 
             if let call = node as? BoundCall {
-                if !allowCalls || call.function.thrownType != none || call.function.isAsync
+                if !allowCalls && !FunctionLowering.reachesNothing(call.function) || call.function.thrownType != none || call.function.isAsync
                     || call.function.parameters.contains(where: { $0.modifier == .InOut || $0.modifier == .Out }) {
                     return false
                 }
             }
 
-            if node is BoundIndirectCall || node is BoundTry || node is BoundClosure {
+            if node is BoundIndirectCall || node is BoundTry || node is BoundClosure || node is BoundFromExpression && !allowCalls {
                 return false
+            }
+
+            if !allowCalls {
+                if let binary = node as? BoundBinaryOperator, let method = binary.method,
+                    !operatorReachesNothing(method, SilGen.selfOperand(method) == 0 ? binary.left : binary.right, binary.owners) {
+                    return false
+                }
+
+                if let unary = node as? BoundUnaryOperator, let method = unary.method, !operatorReachesNothing(method, unary.operand, .empty) {
+                    return false
+                }
             }
 
             if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Await || unary.operatorKind == .AddressOf {
@@ -375,6 +388,35 @@ extension FunctionLowering {
             }
         }
 
+        return true
+    }
+
+    /// Whether a function runs no code of the program's: the standard
+    /// library's own, given nothing whose requirements it could call, nor a
+    /// function.
+    static fn reachesNothing(_ function: FunctionSymbol) -> Bool {
+        if function.builtin != none {
+            return true
+        }
+
+        if !SilGen.isStandardLibraryMember(function) || function.parameters.contains(where: { $0.type is FunctionTypeSymbol }) {
+            return false
+        }
+
+        if let owner = SilGen.ownerOf(function), owner.typeKind == .Protocol {
+            return false
+        }
+
+        return SilGen.typeParametersOf(function).allSatisfy({ $0.constraints.isEmpty })
+    }
+
+    /// The same of an operator, as the type of the operand that has it has it.
+    fn operatorReachesNothing(_ method: FunctionSymbol, _ conformer: BoundExpression, _ owners: TypeSubstitution) -> Bool {
+        if let callee = operatorWitness(method, conformer.type, asking: owners) {
+            return FunctionLowering.reachesNothing(callee)
+        }
+
+        // The compiler's own, for a builtin type.
         return true
     }
 

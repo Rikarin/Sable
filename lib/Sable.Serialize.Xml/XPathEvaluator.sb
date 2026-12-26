@@ -216,10 +216,20 @@ final class XPathEvaluator {
     fn apply(_ step: XPathStep, _ contexts: XPathNode[]) throws(XPathError) -> XPathNode[] {
         var all: XPathNode[] = []
         for context in contexts {
-            var chosen: XPathNode[] = []
-            xpathAxis(step.axis, context, step.test, &chosen)
+            // The place a first predicate names: no node after it is made.
+            let place = step.predicates.isEmpty ? 0 : xpathPlace(step.predicates[0])
+            var chosen = xpathAxis(step.axis, context, step.test, upTo: place > 0 ? place : .max)
+            var isFirst = place > 0
+            if place > 0 {
+                chosen = chosen.count < place ? [] : [chosen[place - 1]]
+            }
+
             for predicate in step.predicates {
-                chosen = try filter(chosen, predicate)
+                if isFirst {
+                    isFirst = false
+                } else {
+                    chosen = try filter(chosen, predicate)
+                }
             }
 
             all.append(contentsOf: chosen)
@@ -404,115 +414,242 @@ fn xpathRoot(_ node: XPathNode) -> XPathNode {
     return XPathNode(.Root, node.document == none ? node.top : none, node.document, node.top, [])
 }
 
-// ---- Axes (§2.2) and node tests (§2.3) ----------------------------------
-
-// Adds the nodes of the axis from the context that pass the test, in the
-// axis's order: document order, or its reverse for a reverse axis.
-fn xpathAxis(_ axis: Int, _ context: XPathNode, _ test: XPathTest, _ chosen: inout XPathNode[]) {
-    let principal: XPathNodeKind = axis == xpathAttribute ? .Attribute : axis == xpathNamespace ? .Namespace : .Element
-    var all: XPathNode[] = []
-    if axis == xpathChild {
-        context.appendChildren(&all)
-    } else if axis == xpathDescendant {
-        xpathDescendants(context, &all)
-    } else if axis == xpathDescendantOrSelf {
-        all.append(context)
-        xpathDescendants(context, &all)
-    } else if axis == xpathSelf {
-        all.append(context)
-    } else if axis == xpathParent {
-        if let parent = context.parent {
-            all.append(parent)
-        }
-    } else if axis == xpathAncestor {
-        xpathAncestors(context, &all)
-    } else if axis == xpathAncestorOrSelf {
-        all.append(context)
-        xpathAncestors(context, &all)
-    } else if axis == xpathAttribute {
-        all = context.attributes
-    } else if axis == xpathNamespace {
-        all = context.namespaces()
-    } else if axis == xpathFollowingSibling {
-        if context.kind != .Attribute && context.kind != .Namespace {
-            if let parent = context.parent {
-                let own = context.path[context.path.count - 1]
-                for sibling in parent.children {
-                    if sibling.path[sibling.path.count - 1] > own {
-                        all.append(sibling)
-                    }
-                }
-            }
-        }
-    } else if axis == xpathPrecedingSibling {
-        if context.kind != .Attribute && context.kind != .Namespace {
-            if let parent = context.parent {
-                let own = context.path[context.path.count - 1]
-                for sibling in parent.children {
-                    if sibling.path[sibling.path.count - 1] < own {
-                        all.append(sibling)
-                    }
-                }
-
-                all.reverse()
-            }
-        }
-    } else if axis == xpathFollowing {
-        var at = context
-        if context.kind == .Attribute || context.kind == .Namespace {
-            at = context.parent!
-            xpathDescendants(at, &all)
-        }
-
-        while let parent = at.parent {
-            let own = at.path[at.path.count - 1]
-            for sibling in parent.children {
-                if sibling.path[sibling.path.count - 1] > own {
-                    all.append(sibling)
-                    xpathDescendants(sibling, &all)
-                }
-            }
-
-            at = parent
-        }
-    } else {
-        // Preceding: what comes before, not the ancestors, nearest first.
-        var at = context
-        if context.kind == .Attribute || context.kind == .Namespace {
-            at = context.parent!
-        }
-
-        while let parent = at.parent {
-            let own = at.path[at.path.count - 1]
-            var before: XPathNode[] = []
-            for sibling in parent.children {
-                if sibling.path[sibling.path.count - 1] < own {
-                    before.append(sibling)
-                    xpathDescendants(sibling, &before)
-                }
-            }
-
-            before.reverse()
-            all.append(contentsOf: before)
-            at = parent
-        }
+// The position a predicate names as a number, `[2]`'s; 0 if it is another
+// expression, or no node's position.
+fn xpathPlace(_ predicate: XPathExpression) -> Int {
+    guard case .Number(let number) = predicate else {
+        return 0
     }
 
-    for node in all {
-        if xpathPasses(test, node, principal) {
-            chosen.append(node)
-        }
-    }
+    return number >= 1.0 && number <= 1_000_000_000.0 && number == number.floor() ? Int(number) : 0
 }
 
-fn xpathDescendants(_ node: XPathNode, _ all: inout XPathNode[]) {
-    var children: XPathNode[] = []
-    node.appendChildren(&children)
-    for child in children {
-        all.append(child)
-        if child.kind == .Element {
-            xpathDescendants(child, &all)
+// ---- Axes (§2.2) and node tests (§2.3) ----------------------------------
+
+// The nodes of the axis from the context that pass the test, in the axis's
+// order: document order, or its reverse for a reverse axis. No more than as
+// many as are wanted, the first of them.
+fn xpathAxis(_ axis: Int, _ context: XPathNode, _ test: XPathTest, upTo wanted: Int = .max) -> XPathNode[] {
+    var walk = XPathWalk(context, test, wanted)
+    match axis {
+        case xpathChild      => walk.children(deep: false)
+        case xpathDescendant => walk.children(deep: true)
+        case xpathDescendantOrSelf => {
+            if !walk.add(context) {
+                walk.children(deep: true)
+            }
         }
+        case xpathFollowingSibling, xpathPrecedingSibling => {
+            if context.kind != .Attribute && context.kind != .Namespace, let parent = context.parent {
+                walk.siblings(parent, context, backwards: axis == xpathPrecedingSibling, deep: false)
+            }
+        }
+        case xpathFollowing, xpathPreceding => {
+            var at = context
+            if context.kind == .Attribute || context.kind == .Namespace {
+                at = context.parent!
+                if axis == xpathFollowing {
+                    walk.enter(at)
+                    walk.children(deep: true)
+                }
+            }
+
+            // Preceding is what comes before, not the ancestors.
+            while !walk.isFull, let parent = at.parent {
+                walk.siblings(parent, at, backwards: axis == xpathPreceding, deep: true)
+                at = parent
+            }
+        }
+        default => {
+            let principal: XPathNodeKind = axis == xpathAttribute ? .Attribute : axis == xpathNamespace ? .Namespace : .Element
+            var all: XPathNode[] = []
+            if axis == xpathAttribute {
+                all = context.attributes
+            } else if axis == xpathNamespace {
+                all = context.namespaces()
+            } else {
+                if axis == xpathSelf || axis == xpathAncestorOrSelf {
+                    all.append(context)
+                }
+
+                if axis == xpathParent, let parent = context.parent {
+                    all.append(parent)
+                } else if axis != xpathSelf && axis != xpathParent {
+                    xpathAncestors(context, &all)
+                }
+            }
+
+            for node in all {
+                if xpathPasses(test, node, principal) {
+                    walk.chosen.append(node)
+                }
+            }
+        }
+    }
+
+    return walk.chosen
+}
+
+// A walk of the children and descendants of a tree, which makes a node only
+// of what passes the test, and ends once it has as many as are wanted.
+struct XPathWalk {
+    let test: XPathTest
+    let wanted: Int
+
+    // The element whose children are walked, none for the document; where it
+    // is in the tree.
+    var holder: XmlElement?
+    var path: Int[]
+    let context: XPathNode
+    var chosen: XPathNode[] = []
+
+    init(_ context: XPathNode, _ test: XPathTest, _ wanted: Int) {
+        self.test = test
+        self.wanted = wanted
+        self.context = context
+        holder = context.kind == .Element ? context.holder : none
+        path = context.path
+    }
+
+    var isFull: Bool => chosen.count >= wanted
+
+    // The walk is of that node's children from here on.
+    mutating fn enter(_ node: XPathNode) {
+        holder = node.kind == .Element ? node.holder : none
+        path = node.path
+    }
+
+    // The node if it passes; whether there are enough then.
+    @discardable
+    mutating fn add(_ node: XPathNode) -> Bool {
+        if xpathPasses(test, node, .Element) {
+            chosen.append(node)
+        }
+
+        return isFull
+    }
+
+    // The nodes after the one in its parent, or before it, nearest first,
+    // and those in them if it is deep.
+    mutating fn siblings(_ parent: XPathNode, _ node: XPathNode, backwards: Bool, deep: Bool) {
+        if parent.kind == .Root && context.document == none {
+            return
+        }
+
+        enter(parent)
+        let nodes = holder?.children ?? context.document!.children
+        let own = node.path[node.path.count - 1]
+        if backwards {
+            walk(nodes, from: own.min(nodes.count) - 1, by: -1, deep)
+        } else {
+            walk(nodes, from: own + 1, by: 1, deep)
+        }
+    }
+
+    // The nodes in the one entered.
+    mutating fn children(deep: Bool) {
+        if let holder = holder {
+            walk(holder.children, from: 0, by: 1, deep)
+        } else if context.kind == .Root {
+            if let document = context.document {
+                walk(document.children, from: 0, by: 1, deep)
+            } else {
+                walk([.Element(context.top!)], from: 0, by: 1, deep)
+            }
+        }
+    }
+
+    // The nodes from that one on, or back.
+    mutating fn walk(_ nodes: XmlNode[], from start: Int, by step: Int, _ deep: Bool) {
+        var i = start
+        while i >= 0 && i < nodes.count && !isFull {
+            match nodes[i] {
+                case .Element(let element) => {
+                    // An element comes before what is in it.
+                    if step > 0 {
+                        self.element(element, i)
+                    }
+
+                    if deep && !isFull && !element.children.isEmpty {
+                        let outer = holder
+                        holder = element
+                        path.append(i)
+                        walk(element.children, from: step > 0 ? 0 : element.children.count - 1, by: step, deep)
+                        path.removeLast()
+                        holder = outer
+                    }
+
+                    if step < 0 && !isFull {
+                        self.element(element, i)
+                    }
+                }
+                case .Text(let text)     => self.text(nodes, i, text)
+                case .CData(let text)    => self.text(nodes, i, text)
+                case .EntityReference(_) => { }
+                case .Comment(let text) => {
+                    let passes = match test {
+                        case .Node, .Comment => true
+                        default              => false
+                    }
+
+                    if passes {
+                        made(.Comment, i, "", text)
+                    }
+                }
+                case .ProcessingInstruction(let target, let data) => {
+                    let passes = match test {
+                        case .Node                              => true
+                        case .ProcessingInstruction(let wanted) => wanted == none || wanted == target
+                        default                                 => false
+                    }
+
+                    if passes {
+                        made(.ProcessingInstruction, i, target, data)
+                    }
+                }
+            }
+
+            i += step
+        }
+    }
+
+    mutating fn element(_ element: XmlElement, _ i: Int) {
+        match test {
+            case .Node => { }
+            case .Name(let namespace, let local) => {
+                if let local = local, element.localName != local {
+                    return
+                }
+
+                if let namespace = namespace, element.namespace != namespace {
+                    return
+                }
+            }
+            default => return
+        }
+
+        var path = self.path
+        path.append(i)
+        chosen.append(context.at(.Element, element, path))
+    }
+
+    // A piece of text, which is a node where it is the first of its run and
+    // the run holds a character.
+    mutating fn text(_ nodes: XmlNode[], _ i: Int, _ text: String) {
+        let passes = match test {
+            case .Node, .Text => true
+            default           => false
+        }
+
+        if passes && (holder != none || context.document!.isFragment) && xpathStartsRun(nodes, i) && !xpathRunIsEmpty(nodes, i) {
+            made(.Text, i, "", xpathRun(nodes, i, text))
+        }
+    }
+
+    mutating fn made(_ kind: XPathNodeKind, _ i: Int, _ title: String, _ content: String) {
+        var path = self.path
+        path.append(i)
+        chosen.append(context.at(kind, holder, path, title, content))
     }
 }
 
@@ -776,11 +913,9 @@ fn xpathIds(_ value: XPathValue, _ node: XPathNode) -> XPathNode[] {
         }
     }
 
-    var all: XPathNode[] = []
     var found: XPathNode[] = []
     let declared = node.document?.idAttributes ?? [:]
-    xpathDescendants(xpathRoot(node), &all)
-    for each in all {
+    for each in xpathAxis(xpathDescendant, xpathRoot(node), .Node) {
         if each.kind == .Element {
             var id = each.holder!.attribute("id", namespace: xmlNamespaceXml)
             if id == none {

@@ -64,7 +64,9 @@ public struct QuicEngine: Sendable {
     let firstAddress: SocketAddress
 
     let options: QuicConnectionOptions
-    let resetKey: SymmetricKey?
+
+    /// What a server's tokens are made under; none of a client.
+    let tokenKeys: QuicTokenKeys?
     var tls: QuicTls
     var spaces: PacketSpace[] = [PacketSpace(), PacketSpace(), PacketSpace()]
 
@@ -81,6 +83,16 @@ public struct QuicEngine: Sendable {
     /// The streams with data to send, of a packet being filled, by priority
     /// and id: kept from one packet to the next.
     var readyStreams: (Int, Int)[] = []
+
+    /// When there is room again for a datagram that the window has room for
+    /// and that waits for the ones before it to be spread out
+    /// (`QuicCongestion.pace`).
+    var pacedUntil: Instant? = none
+
+    /// The streams that owe a control frame or have data to send, each once
+    /// (`keep`), and some that did till they were last looked at: a packet
+    /// is filled from these alone, however many are open.
+    var owing: Int[] = []
 
     /// Which of a space's sent packets an ACK or a loss takes out, and
     /// those it takes: kept from one to the next.
@@ -390,7 +402,7 @@ public struct QuicEngine: Sendable {
     /// The length of the connection ids this end issues.
     static var idLength: Int => 8
 
-    init(isClient: Bool, remote: SocketAddress, options: QuicConnectionOptions, resetKey: SymmetricKey?, tls: QuicTls, originalDestination: U8[:], version: QuicVersion, now: Instant) {
+    init(isClient: Bool, remote: SocketAddress, options: QuicConnectionOptions, tokenKeys: QuicTokenKeys?, tls: QuicTls, originalDestination: U8[:], version: QuicVersion, now: Instant) {
         self.isClient = isClient
         self.version = version
         self.firstVersion = version
@@ -399,7 +411,7 @@ public struct QuicEngine: Sendable {
         self.receivingFrom = remote
         self.firstAddress = remote
         self.options = options.isWithinBounds ? options : options.bounded()
-        self.resetKey = resetKey
+        self.tokenKeys = tokenKeys
         self.tls = tls
         self.originalDestination = originalDestination.toArray()
         self.addressValidated = isClient
@@ -424,7 +436,7 @@ public struct QuicEngine: Sendable {
         let first = QuicEngine.spoken(options.connection)[0]
         let parameters = QuicEngine.parameters(options.connection, source: source, version: first)
         let tls = TlsClientConnection(host: host, options: options.tls, quicTransportParameters: parameters.encoded())
-        self.init(isClient: true, remote: address, options: options.connection, resetKey: none, tls: .Client(tls), originalDestination: destination, version: first, now: now)
+        self.init(isClient: true, remote: address, options: options.connection, tokenKeys: none, tls: .Client(tls), originalDestination: destination, version: first, now: now)
         localIds = [LocalConnectionId(sequence: 0, id: source, token: SecureRandom.bytes(16))]
         nextLocalSequence = 1
         peerIds = [PeerConnectionId(sequence: 0, id: destination, token: none)]
@@ -445,14 +457,19 @@ public struct QuicEngine: Sendable {
 
     /// A server's end of the connection a client's first datagram begins:
     /// none if it begins none, an Initial packet that opens, at least 1200
-    /// bytes long, of a version the options speak. The datagram is received. Its
-    /// Destination Connection ID is the one the Initial keys are of; a listener that sent a Retry
-    /// says which the client used first, and what the Retry's source was,
-    /// or that a token of NEW_TOKEN's validated the client's address. With
-    /// the listener's key, stateless reset tokens are made of it, and so are
-    /// the tokens the client is given for next time. The datagram's ECN
-    /// codepoint is counted as `receive`'s is.
-    public static fn accepting(_ datagram: U8[:], from address: SocketAddress, options: QuicListenerOptions, now: Instant, originalDestination: U8[]? = none, retrySource: U8[]? = none, resetKey: SymmetricKey? = none, addressValidated: Bool = false, ecn: EcnCodepoint = .NotEct) -> QuicEngine? {
+    /// bytes long, of a version the options speak. The datagram is received.
+    /// Its Destination Connection ID is the one the Initial keys are of; a
+    /// listener that sent a Retry says which the client used first, and what
+    /// the Retry's source was, or that a token of NEW_TOKEN's validated the
+    /// client's address. Stateless reset tokens, and the tokens the client
+    /// is given for next time, are made of the options' `tokenKey`. The
+    /// datagram's ECN codepoint is counted as `receive`'s is.
+    public static fn accepting(_ datagram: U8[:], from address: SocketAddress, options: QuicListenerOptions, now: Instant, originalDestination: U8[]? = none, retrySource: U8[]? = none, addressValidated: Bool = false, ecn: EcnCodepoint = .NotEct) -> QuicEngine? {
+        let keys = QuicTokenKeys(options.tokenKey, time: options.tls.time)
+        return accepting(datagram, from: address, options: options, now: now, originalDestination: originalDestination, retrySource: retrySource, keys: keys, addressValidated: addressValidated, ecn: ecn)
+    }
+
+    static fn accepting(_ datagram: U8[:], from address: SocketAddress, options: QuicListenerOptions, now: Instant, originalDestination: U8[]?, retrySource: U8[]?, keys: QuicTokenKeys, addressValidated: Bool, ecn: EcnCodepoint) -> QuicEngine? {
         guard let header = QuicPacketHeader.parse(datagram, at: 0, idLength: QuicEngine.idLength) else {
             return none
         }
@@ -462,16 +479,16 @@ public struct QuicEngine: Sendable {
             return none
         }
 
-        var engine = QuicEngine(server: options, address: address, destination: header.destination.toArray(), originalDestination: originalDestination ?? header.destination.toArray(), retrySource: retrySource, resetKey: resetKey, validated: addressValidated, version: version, now: now)
+        var engine = QuicEngine(server: options, address: address, destination: header.destination.toArray(), originalDestination: originalDestination ?? header.destination.toArray(), retrySource: retrySource, keys: keys, validated: addressValidated, version: version, now: now)
         engine.receive(datagram, from: address, now: now, ecn: ecn)
         // What only looks like an Initial packet, of which nothing opened,
         // begins nothing.
         return engine.packetsReceived == 0 && engine.error == none ? none : engine
     }
 
-    init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[]?, resetKey: SymmetricKey?, validated: Bool, version: QuicVersion, now: Instant) {
+    init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[]?, keys: QuicTokenKeys, validated: Bool, version: QuicVersion, now: Instant) {
         let source = SecureRandom.bytes(QuicEngine.idLength)
-        let token = QuicEngine.resetToken(source, key: resetKey)
+        let token = QuicEngine.resetToken(source, key: keys.reset)
         var parameters = QuicEngine.parameters(options.connection, source: source, version: version)
         parameters.originalDestinationConnectionId = originalDestination.toArray()
         parameters.retrySourceConnectionId = retrySource
@@ -482,12 +499,12 @@ public struct QuicEngine: Sendable {
         var preferredToken: U8[] = []
         if let preferred = options.preferredAddress {
             preferredId = SecureRandom.bytes(QuicEngine.idLength)
-            preferredToken = QuicEngine.resetToken(preferredId, key: resetKey)
+            preferredToken = QuicEngine.resetToken(preferredId, key: keys.reset)
             parameters.preferredAddress = QuicPreferredAddress(v4: preferred.ip.isV4 ? preferred : none, v6: preferred.ip.isV4 ? none : preferred, connectionId: preferredId, statelessResetToken: preferredToken)
         }
 
         let tls = TlsServerConnection(options: options.tls, quicTransportParameters: parameters.encoded(), earlyDataContext: QuicEngine.earlyDataContext(parameters))
-        self.init(isClient: false, remote: address, options: options.connection, resetKey: resetKey, tls: .Server(tls), originalDestination: originalDestination, version: version, now: now)
+        self.init(isClient: false, remote: address, options: options.connection, tokenKeys: keys, tls: .Server(tls), originalDestination: originalDestination, version: version, now: now)
         self.retrySource = retrySource
         // The version is chosen once the ClientHello says which the client
         // offers, its TLS connection made again if it changes; a server
@@ -503,7 +520,7 @@ public struct QuicEngine: Sendable {
         // validated (RFC 9000 §8.1.2), as has one with a token of
         // NEW_TOKEN's.
         addressValidated = retrySource != none || validated
-        issuesTokens = resetKey != none && options.issuesTokens
+        issuesTokens = options.issuesTokens
         localIds = [LocalConnectionId(sequence: 0, id: source, token: token)]
         nextLocalSequence = 1
         if options.preferredAddress != none {
@@ -689,6 +706,7 @@ public struct QuicEngine: Sendable {
             }
 
             QuicEngine.earliest(&earliest, lossTimer)
+            QuicEngine.earliest(&earliest, pacedUntil)
             QuicEngine.earliest(&earliest, idleDeadline)
             if phase == .Handshaking {
                 QuicEngine.earliest(&earliest, handshakeDeadline)

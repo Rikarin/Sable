@@ -1,0 +1,173 @@
+module Sable.Serialize.MessagePack
+
+import Sable.Serialize
+
+/// MessagePack read a value or a token at a time, one value after another:
+/// a log file's, or a protocol's messages with nothing between them, as a
+/// `MessagePackEncoder` given several values writes them.
+///
+/// ```sable
+/// var reader = MessagePackReader([0x01, 0x92, 0x02, 0xC0, 0x03])
+/// assert(try! reader.decode(Int.self)! == 1)
+/// assert(reader.position == 1)
+/// assert(try! reader.next()! == .BeginArray(count: 2))
+/// assert(try! reader.next()! == .Integer(value: 2))
+/// assert(try! reader.next()! == .Null)
+/// assert(try! reader.next()! == .End)
+/// assert(try! reader.decode(Int.self)! == 3)
+/// assert(try! reader.decode(Int.self) == none)
+/// ```
+///
+/// Bytes that come in pieces, a socket's, may end inside a value: that is an
+/// error too, but `isCut` says that it is this one, and the reader has not
+/// moved, so the value is read again from `position` once more are there.
+///
+/// ```sable
+/// var received: U8[] = [0x05, 0xA3, 0x61, 0x62]
+/// var reader = MessagePackReader(received)
+/// assert(try! reader.decode(Int.self)! == 5)
+/// assert((try? reader.decode(String.self)) == none)
+/// assert(reader.isCut && reader.position == 1)
+/// received.append(0x63)
+/// var more = MessagePackReader(received[1...])
+/// assert(try! more.decode(String.self)! == "abc")
+/// ```
+public struct MessagePackReader {
+    var cursor: MessagePackCursor
+
+    // How many more values each array and map open holds.
+    var left: Int[] = []
+
+    /// A reader of the bytes, whose values may nest no deeper than that.
+    public init(_ bytes: U8[:], maximumDepth: Int = SerializeLimits.maximumDepth) {
+        self.cursor = MessagePackCursor(bytes, maximumDepth)
+    }
+
+    /// How many bytes have been read.
+    public var position: Int => cursor.at
+
+    /// How many arrays and maps the next token is in.
+    public var depth: Int => left.count
+
+    /// Whether the last call threw because the bytes end inside a value,
+    /// rather than for bytes that are wrong whatever comes after them. Where
+    /// an array or a map says it holds more values than there are bytes, it
+    /// is so before they are looked at.
+    public var isCut: Bool => cursor.isCut
+
+    // Whether no value is next: what is open ends, or the bytes do.
+    var isAtEnd: Bool => left.isEmpty ? cursor.at == cursor.bytes.count : left[left.count - 1] == 0
+
+    /// The next token; none at the end of the bytes, after a whole value.
+    public mutating fn next() throws(SerializeError) -> MessagePackToken? {
+        if isAtEnd {
+            cursor.isCut = false
+            return left.popLast() == none ? none : .End
+        }
+
+        let start = cursor.at
+        let head = try step()
+        if head.kind == .Array {
+            return .BeginArray(count: head.length)
+        }
+
+        if head.kind == .Map {
+            return .BeginMap(count: head.length)
+        }
+
+        return scalar(messagePackScalar(cursor.bytes, start, head.kind))
+    }
+
+    // Reads past the head of the value here, and its data.
+    mutating fn step() throws(SerializeError) -> MessagePackHead {
+        let head = try cursor.head(depth: left.count)
+        counted()
+        cursor.at += head.size
+        if head.isHolder {
+            left.append(head.children)
+        } else {
+            cursor.at += head.length
+        }
+
+        return head
+    }
+
+    // A value of what is open is read.
+    mutating fn counted() {
+        if !left.isEmpty {
+            left[left.count - 1] -= 1
+        }
+    }
+
+    fn scalar(_ value: MessagePackValue) -> MessagePackToken {
+        return match value {
+            case .Bool(let value)      => .Bool(value: value)
+            case .Integer(let value)   => .Integer(value: value)
+            case .Unsigned(let value)  => .Unsigned(value: value)
+            case .Float(let value)     => .Float(value: value)
+            case .Text(let value)      => .Text(value: value)
+            case .Bytes(let value)     => .Bytes(value: value)
+            case .Extension(let value) => .Extension(value: value)
+            case _                     => .Null
+        }
+    }
+
+    /// Reads past the next value and all it holds, with no strings made of
+    /// it; false where there is none, at the end of the array or map open,
+    /// whose `.End` is still to be read, or of the bytes.
+    @discardable
+    public mutating fn skip() throws(SerializeError) -> Bool {
+        if isAtEnd {
+            cursor.isCut = false
+            return false
+        }
+
+        let before = self
+        let open = left.count
+        do {
+            _ = try step()
+            while left.count > open {
+                if left[left.count - 1] == 0 {
+                    left.removeLast()
+                } else {
+                    _ = try step()
+                }
+            }
+        } catch {
+            let isCut = cursor.isCut
+            self = before
+            cursor.isCut = isCut
+            throw error
+        }
+
+        return true
+    }
+
+    /// The next value as the type; none where there is none, as for
+    /// `skip()`. An error's path is from the value (`$`), and one of the
+    /// type's leaves the reader after the value, to go on with the next.
+    /// `rejectUnknownMembers` and `structs` are as in `MessagePack.decode`.
+    public mutating fn decode<T: Serializable>(_ type: T.Type, rejectUnknownMembers: Bool = false, structs: MessagePackStructs = .Maps) throws(SerializeError) -> T? {
+        if isAtEnd {
+            cursor.isCut = false
+            return none
+        }
+
+        var parser = MessagePackParser(cursor, outer: left.count)
+        let document: MessagePackDocument
+        do {
+            document = try parser.whole()
+        } catch {
+            cursor.isCut = parser.cursor.isCut
+            throw error
+        }
+
+        cursor = parser.cursor
+        counted()
+        document.structs = structs
+        let root = MessagePackDecoder(document, 0, parent: none, key: none, index: -1, scope: .root(rejectUnknownMembers: rejectUnknownMembers))
+        let value = try T.decode(from: root)
+        try root.requireEveryMemberRead()
+        return value
+    }
+}

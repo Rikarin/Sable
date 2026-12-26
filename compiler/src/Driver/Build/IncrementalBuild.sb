@@ -582,9 +582,7 @@ final class LibrariesMade {
     /// Waits for what is still compiled, and leaves no record behind.
     fn end() {
         _ = pool.finish()
-        if !records.isEmpty {
-            try? Directory.remove(staging, recursive: true)
-        }
+        try? Directory.remove(staging, recursive: true)
     }
 }
 
@@ -770,10 +768,6 @@ struct LoweredUnit {
     /// For a unit compiled in parts (UnitParts): each part, with its module
     /// where it was written, none where its object is kept.
     var parts: (part: UnitPart, ir: EmittedIr?)[] = []
-
-    /// For a library's unit written in parts (UnitParts.emitLibrary): each,
-    /// the shared one first; none for one written whole ('ir').
-    var libraryParts: EmittedIr[] = []
 
     /// What lowering said of the unit: among it, a library's generic code
     /// compiled once.
@@ -2159,6 +2153,15 @@ struct IncrementalBuild {
                     fronts.add(unit.name, compilation, unit.trees, roots: info.roots, relied: info.relied, layouts: info.layouts, timings, keeping: plan)
                 }
 
+                // A library's parts are compiled as they are written, its
+                // records beside their objects until its entry is made.
+                let records = unit.isLibrary ? Path.join(made.staging, unit.entry!.hash) : ""
+                var compiler: LibraryCompiler? = none
+                if let library = unit.library {
+                    _ = try? Directory.create(records, recursive: true)
+                    compiler = LibraryCompiler(library, settings.forLibrary.native, target, unit: unit.name, records, pool)
+                }
+
                 var lowered = IncrementalBuild.lower(
                     compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
@@ -2167,7 +2170,7 @@ struct IncrementalBuild {
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
                     parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
                     split: settings.splitsOptimized && !unit.isLibrary && partsContext?.seen(unit.name) == true ? partsContext : none,
-                    kept: keeping[unit.name], settles: settles
+                    kept: keeping[unit.name], settles: settles, compiling: compiler
                 )
                 // Of a unit of which parts were kept, the front record says
                 // whether a body kept is reached by what lowering said now
@@ -2268,6 +2271,7 @@ struct IncrementalBuild {
                     // The units before it are compiled all the same, as the
                     // C# waits for theirs before it returns: none is left in
                     // the cache with its '.abi' and no object.
+                    compiler?.discard()
                     _ = pool.finish()
                 }
 
@@ -2339,20 +2343,21 @@ struct IncrementalBuild {
                 let ir = lowered.ir
                 let name = unit.name
                 if let kept = unit.library {
-                    let native = settings.forLibrary.native
                     let abi = lowered.abi
                     let asks = lowered.asks
                     let symbolBytes = IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
                     // What the passes after this one read of it.
-                    let records = Path.join(made.staging, unit.entry!.hash)
-                    _ = try? Directory.create(records, recursive: true)
                     let staged = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, target, records: records)
                     if staged.writeRecords(abi, asks, roots, symbolBytes, in: records) {
                         made.records[name] = records
                         made.warnings[name] = IncrementalBuild.inOrder(unit.trees, fileWarnings[name] ?? [:])
                     }
 
-                    kept.compile(lowered.libraryParts.isEmpty ? [ir!] : lowered.libraryParts, native, abi, asks, roots, target, symbolBytes, unit: name, records, pool)
+                    if let whole = ir {
+                        kept.compile(whole, settings.forLibrary.native, abi, asks, roots, target, symbolBytes, unit: name, pool)
+                    } else {
+                        compiler!.finish(LibraryRecords(abi: abi, asks: asks, roots: roots, declared: symbolBytes))
+                    }
                 } else {
                     let (asks, relied) = (lowered.asks.map({ $0 + "\n" }).joined(), IncrementalBuild.rootLines(lowered.unit?.relied))
                     let unwritten = BuildUnit.writeRecords([(path: unit.abiPath, text: lowered.abi), (path: unit.asksPath, text: asks), (path: unit.rootsPath, text: roots), (path: unit.reliedPath, text: relied)])
@@ -3281,7 +3286,7 @@ struct IncrementalBuild {
         written: ProgramSources? = none,
         leads: Bool = false, pluginUnit: String? = none, libraryName: String = "std", hot: String? = none, patch: Bool = false, session: Bool = false,
         promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: UnitPartsContext? = none, kept: KeptPlan? = none,
-        settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none
+        settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none, compiling: LibraryCompiler? = none
     ) -> LoweredUnit {
         // Only the files a change reached (KeptParts): as before where what
         // that lowers is not what the parts kept lack.
@@ -3471,7 +3476,6 @@ struct IncrementalBuild {
         // objects are not kept written. One that counts its calls for a
         // profile is written whole.
         var inParts: (part: UnitPart, ir: EmittedIr?)[] = []
-        var libraryParts: EmittedIr[] = []
         var ir: EmittedIr? = none
         var shared: Dictionary<String, String> = [:]
         var wholeKeys: Dictionary<String, String> = [:]
@@ -3487,10 +3491,9 @@ struct IncrementalBuild {
             }
 
             shared = KeptParts.sharedPrints(silModule)
-        } else if library && settings.splitsLibrary && silModule.unit != none && silModule.profileSites == none && silModule.pluginUnit == none {
+        } else if let taking = compiling, library && settings.splitsLibrary && silModule.unit != none && silModule.profileSites == none && silModule.pluginUnit == none {
             let emitting = steps.begin(.Emit)
-            libraryParts = UnitParts.emitLibrary(silModule, libraryName, debugDirectory: debugDirectory, target: target, sources: embedded)
-            if libraryParts.isEmpty {
+            if !UnitParts.emitLibrary(silModule, libraryName, debugDirectory: debugDirectory, target: target, sources: embedded, taking) {
                 ir = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: true, sources: embedded)
             }
 
@@ -3549,7 +3552,6 @@ struct IncrementalBuild {
         }
 
         lowered.parts = inParts
-        lowered.libraryParts = libraryParts
         lowered.wholeKeys = wholeKeys
         lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder
@@ -3691,13 +3693,6 @@ struct IncrementalBuild {
             return .failed(errors)
         }
 
-        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none, sees: IncrementalBuild.filesOf([trees]))
-        if !lowered.errors.isEmpty {
-            return .failed(lowered.errors)
-        }
-
-        let native = settings.forLibrary.native
-        let declared = IncrementalBuild.symbolsOf(lowered.copies, trees, program.options, lowered: compilation)
         guard let staging = try? Scratch.directory(startingWith: "sable-warm-") else {
             return .failed(["cannot make a temporary directory in '\(Environment.temporaryDirectory)'"])
         }
@@ -3707,8 +3702,24 @@ struct IncrementalBuild {
             _ = staging.path
         }
 
+        let native = settings.forLibrary.native
         let pool = CodegenPool(none)
-        unit.compile(lowered.libraryParts.isEmpty ? [lowered.ir!] : lowered.libraryParts, native, lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), target, declared, unit: "std", "\(staging.path)", pool)
+        let compiler = LibraryCompiler(unit, native, target, unit: "std", "\(staging.path)", pool)
+        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none, sees: IncrementalBuild.filesOf([trees]), compiling: compiler)
+        if !lowered.errors.isEmpty {
+            compiler.discard()
+            _ = pool.finish()
+            return .failed(lowered.errors)
+        }
+
+        let declared = IncrementalBuild.symbolsOf(lowered.copies, trees, program.options, lowered: compilation)
+        let roots = IncrementalBuild.rootLines(lowered.unit?.roots)
+        if let whole = lowered.ir {
+            unit.compile(whole, native, lowered.abi, lowered.asks, roots, target, declared, unit: "std", pool)
+        } else {
+            compiler.finish(LibraryRecords(abi: lowered.abi, asks: lowered.asks, roots: roots, declared: declared))
+        }
+
         if let failed = pool.finish() {
             return .failed(["internal error: compiling the standard library failed:\n\(failed.1)"])
         }

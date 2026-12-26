@@ -885,3 +885,84 @@ class Answers(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answers)
 print(f"registry at http://127.0.0.1:{server.server_address[1]}/", flush=True)
 server.serve_forever()
+//=== a-damaged-file-of-tokens-is-the-servers-error
+// #3094: one cut short counted as none, so that the next token was the only
+// one, and a request was told that its token is unknown.
+start token sable registry token --root server --user alice | -
+wait token ^(?P<alice>sbl_\S+)$
+end token
+copy cut.json server/tokens.json
+sable registry token --root server --user bob
+file server/tokens.json
+start server sable registry serve --root server --listen http://127.0.0.1:0/
+wait server Serving the registry in .* at (?P<url>http://\S+)
+sable login --registry {url} --token {alice}
+kill server
+//--- cut.json
+{
+  "tokens": [
+    {
+      "sha256": "00
+//=== an-archive-of-32-mib-is-taken-and-a-larger-one-is-refused
+// #3097: 32 MiB was the limit said, and the web server's own, 30 MB of a
+// body that has the archive in base64, the one held to. The client refuses a
+// larger one itself, so the server is sent it by hand; the last is more than
+// it reads.
+start token sable registry token --root server --user alice | -
+wait token ^(?P<alice>sbl_\S+)$
+end token
+start server sable registry serve --root server --listen http://127.0.0.1:0/
+wait server Serving the registry in .* at (?P<url>http://\S+)
+sable login --registry {url} --token {alice}
+env SABLE_REGISTRY={url}
+$ {python} -I {case}/size.py {case}/under 33540000
+cd under
+sable publish --allow-dirty --allow-untagged --no-verify | grep ^\s*Published|^error
+$ {python} -I {case}/size.py {case}/over 33560000
+cd over
+sable publish --allow-dirty --allow-untagged --no-verify | grep ^\s*Published|^error
+$ {python} -I {case}/send.py {url} {alice}
+kill server
+//--- size.py
+import sys
+
+with open(f"{sys.argv[1]}/data.bin", "wb") as file:
+    file.write(bytes(int(sys.argv[2])))
+//--- send.py
+import base64, http.client, json, sys, urllib.parse
+
+url, alice = urllib.parse.urlsplit(sys.argv[1]), sys.argv[2]
+archive = bytes(33560000)
+entry = {"version": "1.0.0", "checksum": "sha256:" + "0" * 64, "dependencies": [], "features": {}, "yanked": False, "key": "k", "signature": "s"}
+body = json.dumps({"name": "alice/over", "entry": entry, "archive": base64.b64encode(archive).decode()}).encode()
+
+
+def answer(given):
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=120)
+    given(connection)
+    response = connection.getresponse()
+    print(response.status, json.loads(response.read())["error"])
+    connection.close()
+
+
+def head(connection):
+    connection.putrequest("PUT", "/api/v1/packages")
+    connection.putheader("Authorization", f"Bearer {alice}")
+    connection.putheader("Content-Length", "90000000")
+    connection.endheaders()
+
+
+answer(lambda c: c.request("PUT", "/api/v1/packages", body, {"Authorization": f"Bearer {alice}"}))
+answer(head)
+//--- under/package.sb
+import Sable.Build
+
+let manifest = Package { name: "alice/under", version: "1.0.0" }
+//--- under/src/lib.sb
+module Under
+//--- over/package.sb
+import Sable.Build
+
+let manifest = Package { name: "alice/over", version: "1.0.0" }
+//--- over/src/lib.sb
+module Over

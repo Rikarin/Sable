@@ -49,7 +49,7 @@ public struct JsonWriter {
     var encodesHigh: U64 = 0
 
     /// A writer of compact JSON, or as the options say (`sortKeys` aside,
-    /// which is the printer's).
+    /// which is the printer's and the encoder's).
     public init(options: PrintOptions = compact()) {
         self.options = options
         self.indent = options.indent
@@ -92,6 +92,70 @@ public struct JsonWriter {
     /// How many arrays and objects are open.
     public var depth: Int => nesting
 
+    /// Where the value written next goes, `$.items[3].name`, as an error says
+    /// it: worked out when asked, by reading what is written. It is "$" where
+    /// what is open was begun in bytes that are flushed.
+    ///
+    /// ```sable
+    /// var writer = JsonWriter()
+    /// writer.writeBeginObject()
+    /// writer.writeKey("tags")
+    /// writer.writeBeginArray()
+    /// writer.writeInt(1)
+    /// assert(writer.path == "$.tags[1]")
+    /// ```
+    public var path: String {
+        get {
+            var options = relaxed()
+            options.maxDepth = .max
+            options.allowMultipleValues = true
+            // Of each array and object open: how many values are in it, or
+            // the key of the one that is next.
+            var counts: Int[] = []
+            var keys: String?[] = []
+            var reader = JsonReader(buffer[0..<count], options, isFinal: true, isText: true)
+            while let token = (try? reader.next()) ?? none {
+                if token == .Key {
+                    keys[keys.count - 1] = reader.text()
+                    continue
+                }
+
+                if token == .BeginObject || token == .BeginArray {
+                    counts.append(0)
+                    keys.append(none)
+                    continue
+                }
+
+                if token == .EndObject || token == .EndArray {
+                    counts.removeLast()
+                    keys.removeLast()
+                }
+
+                if !counts.isEmpty {
+                    counts[counts.count - 1] += 1
+                    keys[keys.count - 1] = none
+                }
+            }
+
+            var path = "$"
+            if counts.count != nesting {
+                return path
+            }
+
+            for i in 0..<nesting {
+                let word = i / 64 == (nesting - 1) / 64 ? kinds : outer[i / 64]
+                let shift = i / 64 == (nesting - 1) / 64 ? (nesting - 1) % 64 - i % 64 : 63 - i % 64
+                if (word >> U64(shift) & 1) == 0 {
+                    path += "[\(counts[i])]"
+                } else if let key = keys[i] {
+                    path += jsonPathKey(key)
+                }
+            }
+
+            return path
+        }
+    }
+
     /// The bytes written and not yet flushed.
     public var pending: U8[:] => buffer[0..<count]
 
@@ -106,8 +170,7 @@ public struct JsonWriter {
     /// with none, and may write another document. In a debug build, traps unless what was begun was ended.
     public mutating fn takeBytes() -> U8[] {
         assert(nesting == 0 && !isAfterKey, "JSON is taken with an array or an object not ended")
-        var taken = move buffer
-        buffer = []
+        var taken = Memory.replace(&buffer, with: [])
         taken.removeLast(taken.count - count)
         flushed += count
         count = 0
@@ -321,7 +384,7 @@ public struct JsonWriter {
     /// or infinity, which are refused.
     public mutating fn writeFloat(_ value: F64) throws(SerializeError) {
         if !value.isFinite {
-            throw .InvalidValue(path: "$", reason: "JSON has no \(value)")
+            throw .InvalidValue(path: path, reason: "JSON has no \(value)")
         }
 
         beforeValue(24)
@@ -343,7 +406,7 @@ public struct JsonWriter {
     /// ```
     public mutating fn writeF32(_ value: F32) throws(SerializeError) {
         if !value.isFinite {
-            throw .InvalidValue(path: "$", reason: "JSON has no \(value)")
+            throw .InvalidValue(path: path, reason: "JSON has no \(value)")
         }
 
         beforeValue(24)
@@ -485,7 +548,7 @@ public struct JsonWriter {
     /// assert(writer.toString() == "[1.000000000000000000001,{\"a\":0}]")
     /// ```
     public mutating fn writeRaw(_ json: String) {
-        assert((try? parse(json)) != none, "what is written as JSON is not")
+        assert((try? JsonValue.parse(json)) != none, "what is written as JSON is not")
         beforeValue(json.utf8Count)
         append(json)
         isAfterValue = true

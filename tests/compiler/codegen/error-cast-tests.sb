@@ -779,3 +779,203 @@ let h: () throws(any Fault) -> Void = { () throws(A) in throw A(n: 10) }
 do { try h() } catch { print(error.mine()) }
 do { do { try f(2) } catch let e as B { print("B \(e.n)") } } catch { print("other") }
 }
+//=== a-rethrows-function-adapts-its-closure-and-throws-its-error-on
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2521: '{ try body($0) }' and the 'error' of a 'catch' throw only what the
+// closure parameter threw, called with one that throws and one that does not.
+module Test
+
+enum Fail: Error {
+    One
+    Two
+}
+
+fn each(_ xs: Int[], _ f: (Int) throws -> Void) rethrows {
+    for x in xs {
+        try f(x)
+    }
+}
+
+fn adapted(_ body: (Int) throws -> Void) rethrows {
+    try each([1, 2]) { try body($0) }
+}
+
+fn mapped(_ body: (Int) throws -> Int) rethrows -> Int[] => try [1, 2].map { try body($0) + 1 }
+
+fn cleaned(_ body: (Int) throws -> Void) rethrows {
+    do {
+        try body(1)
+    } catch {
+        print("failed")
+        throw error
+    }
+}
+
+fn held(_ body: (Int) throws(Fail) -> Void) rethrows {
+    try each([2]) { n in
+        do {
+            try body(n)
+        } catch let e as Fail {
+            print("again")
+            throw e
+        }
+    }
+}
+
+fn main() {
+    adapted { print($0) }
+    print(mapped { $0 * 10 })
+    cleaned { print("clean \($0)") }
+    held { print("held \($0)") }
+    print((try? adapted { n in
+        print("sees \(n)")
+        if n == 2 {
+            throw Fail.Two
+        }
+    }) == none)
+    do {
+        _ = try mapped { _ in throw Fail.One }
+    } catch {
+        print("mapped \(error)")
+    }
+
+    do {
+        try cleaned { _ in throw Fail.Two }
+    } catch {
+        print("cleaned \(error)")
+    }
+
+    do {
+        try held { _ throws(Fail) in throw .One }
+    } catch let e {
+        print("held \(e)")
+    }
+}
+//=== only-the-errors-the-catches-leave-leave-a-do
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2510: of 'EA | EB' whose EAs are all caught, an EB leaves, for the
+// function, an outer 'do' and a closure's type.
+module Test
+
+union EA {
+    X
+    Y(String)
+}
+
+union EB {
+    P(String)
+}
+
+struct EC {
+    let n: Int
+}
+
+fn ta(_ n: Int) throws(EA) {
+    if n == 1 {
+        throw .X
+    }
+
+    if n == 2 {
+        throw .Y("y\(n)")
+    }
+}
+
+fn tb(_ n: Int) throws(EB) {
+    if n == 3 {
+        throw .P("p\(n)")
+    }
+}
+
+fn tc(_ n: Int) throws(EC) {
+    if n == 4 {
+        throw EC(n: n)
+    }
+}
+
+fn partial(_ n: Int) throws(EB) {
+    do {
+        try ta(n)
+        try tb(n)
+    } catch let e as EA {
+        print("ea \(e:?)")
+    }
+}
+
+fn nested(_ n: Int) {
+    do {
+        do {
+            try ta(n)
+            try tb(n)
+        } catch let e as EA {
+            print("inner \(e:?)")
+        }
+    } catch let e as EB {
+        print("outer \(e:?)")
+    }
+}
+
+fn someOf(_ n: Int) throws(EA | EC) {
+    do {
+        try ta(n)
+        try tb(n)
+        try tc(n)
+    } catch let e as EB {
+        print("eb \(e:?)")
+    }
+}
+
+fn main() {
+    let closed = { (n: Int) throws(EB) in
+        do {
+            try ta(n)
+            try tb(n)
+        } catch let e as EA {
+            print("closure \(e:?)")
+        }
+    }
+
+    for n in 0...4 {
+        print("- \(n)")
+        do {
+            try partial(n)
+        } catch let e {
+            print("left \(e:?)")
+        }
+
+        nested(n)
+        do {
+            try someOf(n)
+        } catch let e as EC {
+            print("ec \(e.n)")
+        } catch let e as EA {
+            print("ea \(e:?)")
+        }
+
+        do {
+            try closed(n)
+        } catch .P(let p) {
+            print("closed \(p)")
+        }
+    }
+}
+//=== a-catch-with-a-where-does-not-keep-its-errors-in
+//@ run: check
+//@ view: claims
+module Test
+
+public union EA { X, Y }
+public union EB { P }
+
+public fn ta() throws(EA) { throw .X }
+public fn tb() throws(EB) { throw .P }
+
+public fn guarded(_ yes: Bool) throws(EB) {
+    do {   //! S3054 'EA'
+        try ta()
+        try tb()
+    } catch let e as EA where yes {
+        print("ea \(e:?)")
+    }
+}

@@ -1482,10 +1482,19 @@ extension FunctionLowering {
     /// on a generic type, takes its type arguments from the operand's —
     /// from what the operand refers to, when it is passed by reference.
     fn userUnary(_ unary: BoundUnaryOperator, _ method: FunctionSymbol) -> SilValue? {
-        let callee = operatorWitness(method, unary.operand.type) ?? method
         var owner = sub(unary.operand.type)
         if let reference = owner as? ReferenceTypeSymbol {
             owner = reference.referencedType
+        }
+
+        // A requirement no function meets is met by the compiler's own
+        // operator, and is itself nothing to call (#2263).
+        guard let callee = operatorWitness(method, unary.operand.type) else {
+            if let named = owner as? NamedTypeSymbol, core.appliesBuiltin(method, to: named), let kind = FunctionLowering.builtinUnary(method.name) {
+                return expression(BoundUnaryOperator(unary.syntax, named, kind, unary.operand))
+            }
+
+            return missing(unary, "'\(method.name)' for '\(owner.toDisplayString())'")
         }
 
         // A superclass's, met for a subclass's operand, takes it as that
@@ -1509,13 +1518,45 @@ extension FunctionLowering {
             } else if declaring.isGenericDefinition {
                 substitution = .forType(owner)
             } else if declaring.originalDefinition.typeKind == .Protocol, let selfParameter = declaring.originalDefinition.selfTypeParameter, !(owner is TypeParameterSymbol) {
-                substitution = TypeSubstitution([selfParameter: owner])
+                substitution = givenBy(callee, declaring.originalDefinition, selfParameter, owner, .empty)
             }
         }
 
         let call = BoundCall(unary.syntax, none, callee, [operand], type: unary.type)
         call.substitution = substitution
         return expression(call)
+    }
+
+    /// What a protocol extension's operator is made for where 'owner' is
+    /// its Self: the protocol's own type arguments, as the operator was
+    /// found with ('asked') or as the type conforms to the protocol, and its
+    /// associated types.
+    fn givenBy(_ callee: FunctionSymbol, _ proto: NamedTypeSymbol, _ selfParameter: TypeParameterSymbol, _ owner: TypeSymbol, _ asked: TypeSubstitution) -> TypeSubstitution {
+        var map = [selfParameter: owner]
+        if !proto.typeParameters.isEmpty {
+            for parameter in proto.typeParameters {
+                if let known = asked.lookup(parameter) {
+                    map[parameter] = sub(known)
+                }
+            }
+
+            if let instance = generator.instanceGiving(callee, owner) {
+                map = SilGen.withProtocolArguments(instance, map)
+            }
+        }
+
+        return SilGen.withAssociatedTypes(callee, TypeSubstitution(map))
+    }
+
+    /// The compiler's own prefix operator of a name.
+    static fn builtinUnary(_ name: String) -> UnaryOperatorKind? {
+        return match name {
+            case "!" => .Not
+            case "~" => .Complement
+            case "-" => .Negate
+            case "+" => .Plus
+            default  => none
+        }
     }
 
     /// 'a == b' through an operator the program declares: a call to it.
@@ -1562,23 +1603,12 @@ extension FunctionLowering {
         let conformer = passed[SilGen.selfOperand(method)]
         guard let callee = operatorWitness(method, conformer.type, asking: binary.owners, given: passed.map({ sub($0.type) })) else {
             // An enum that says it is Equatable and writes no '==' of its
-            // own is compared by case, as one that says nothing is.
-            let kind = binary.operatorKind
-            if method.name == "==" && (kind == .Equal || kind == .NotEqual || kind == .UserDefined), let named = sub(binary.left.type) as? NamedTypeSymbol, named.typeKind == .Enum,
-                let enumType = lowerType(binary.left.type), FunctionLowering.isPayloadFree(enumType) {
-                guard let left = borrow(binary.left) else {
-                    return none
-                }
-
-                guard let right = borrow(binary.right) else {
-                    end(left)
-                    return none
-                }
-
-                let compared = sameCase(left, right, binary.operatorKind != .NotEqual)
-                end(right)
-                end(left)
-                return compared
+            // own is compared by case, as one that says nothing is; and a
+            // builtin type's operator with no function in the library is the
+            // compiler's own (#2263).
+            if let named = sub(conformer.type) as? NamedTypeSymbol, core.appliesBuiltin(method, to: named),
+                let kind = binary.operatorKind == .UserDefined ? SilGen.operatorKindOf(method.name) : binary.operatorKind {
+                return self.binary(BoundBinaryOperator(binary.syntax, binary.type, kind, binary.left, binary.right))
             }
 
             return missing(binary, "'\(method.name)' for '\(sub(conformer.type).toDisplayString())'")
@@ -1684,7 +1714,7 @@ extension FunctionLowering {
             call.substitution = .forType(owner)
         } else if let declaring = SilGen.ownerOf(callee), declaring.originalDefinition.typeKind == .Protocol, let selfParameter = declaring.originalDefinition.selfTypeParameter,
             !(owner is TypeParameterSymbol) {
-            call.substitution = TypeSubstitution([selfParameter: owner])
+            call.substitution = givenBy(callee, declaring.originalDefinition, selfParameter, owner, binary.owners)
         } else {
             call.substitution = .empty
         }

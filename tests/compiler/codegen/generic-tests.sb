@@ -3127,3 +3127,365 @@ fn main() {
 //@ run: run -O2
 //@ agree:
 //@ env: SABLE_CHECK_LEAKS=1
+//=== a-constraint-gives-a-protocol-its-associated-types
+//@ agree: interpret
+module Test
+
+// 'S: Sequence<Int>' says what 'some Sequence<Int>' does, in a type
+// parameter's constraint and in a 'where' (#4293).
+fn total<S: Sequence<Int>>(_ s: S) -> Int {
+    var sum = 0
+    for x in s { sum += x }
+    return sum
+}
+
+fn pairs<A, B, S1, S2>(_ a: S1, _ b: S2) -> (A, B)[]
+    where S1: Sequence<A>,
+          S2: Sequence<B>,
+          A: Sendable {
+    var made: (A, B)[] = []
+    var others = b.makeIterator()
+    for x in a {
+        guard let y = others.next() else { break }
+        made.append((x, y))
+    }
+    return made
+}
+
+struct Bag<T, S: Sequence<T>> {
+    var of: S
+
+    fn first() -> T? {
+        for x in of { return x }
+        return none
+    }
+}
+
+struct Sums<S: Sequence> {
+    var of: S
+}
+
+extension Sums where S: Sequence<Int> {
+    fn sum() -> Int => total(of)
+}
+
+fn joined<S: Sequence<String> & Sendable>(_ s: S) -> String {
+    var made = ""
+    for x in s { made += x }
+    return made
+}
+
+@main
+fn main() {
+    print(total([1, 2, 3]))
+    print(total(1...4))
+    for (n, s) in pairs([1, 2], ["a", "b", "c"]) { print("\(n)\(s)") }
+    print(Bag<Int, Int[]>(of: [7, 8]).first()!)
+    print(Sums(of: [4, 5]).sum())
+    print(joined(["x", "y"]))
+}
+//=== a-constraint-that-gives-an-associated-type-is-asked-of-what-is-given
+//@ run: check
+module Test
+
+fn total<S: Sequence<Int>>(_ s: S) -> Int => 0
+
+fn both<S>(_ s: S) where S: Sequence<Int, Never, Int> { }
+
+fn held(_ s: any Sequence<Int>) { }
+
+@main
+fn main() {
+    print(total(["a"]))
+}
+//=== a-closure-is-given-the-types-of-an-existential-a-union-and-a-thrown-error
+//@ agree: interpret
+// #2554: a type parameter in an 'any P<T>', in a union or in what a function
+// type throws is settled before the closure is bound, and one that only a
+// closure's own result says is inferred from it.
+module Test
+
+protocol Source<T> {
+    fn get() -> T
+}
+
+struct One: Source<Int> {
+    fn get() -> Int => 1
+}
+
+struct Oops<T: Sendable>: Error {
+    let value: T
+}
+
+fn existential<T>(_ v: T, _ f: (any Source<T>) -> T) -> T => f(One() as! any Source<T>)
+
+fn either<T>(_ v: T, _ f: (T | String) -> Int) -> Int => f(v) + f("s")
+
+fn throwing<T: Sendable>(_ v: T, _ f: (() throws(Oops<T>) -> Int) -> T) -> T => f({ throw Oops(value: v) })
+
+fn made<T>(_ f: () -> (any Source<T>)) -> T => f().get()
+
+fn main() {
+    print(existential(5) { s in s.get() })
+    print(either(5) { v in v is String ? 1 : 20 })
+    let back = throwing(3) { g in
+        do {
+            return try g()
+        } catch let e {
+            return e.value
+        }
+    }
+
+    print(back)
+    print(made { One() as any Source<Int> })
+}
+//=== a-member-two-unrelated-protocols-give-is-ambiguous
+//@ run: check
+//@ view: claims
+// #2505: the order the protocols are listed in chose one.
+module Test
+
+public protocol A1 { }
+public protocol B1 { }
+public protocol Wide: A1 { }
+public protocol Asks {
+    fn m() -> String
+}
+
+public struct S: A1, B1 { }
+public struct R: B1, A1 { }
+public struct Own: A1, B1 {
+    public fn m() -> String => "own"
+}
+
+public struct Refined: A1, Wide { }
+public struct Asked: A1, Asks {
+    public fn m() -> String => "asked"
+}
+
+extension A1 {
+    fn m() -> String => "a"
+    var p: String => "pa"
+}
+
+extension B1 {
+    fn m() -> String => "b"
+    var p: String => "pb"
+}
+
+extension Wide {
+    fn m() -> String => "wide"
+    var p: String => "pwide"
+}
+
+public fn one<T: A1 & B1>(_ t: T) -> String => t.m()   //! S3008 'extension A1'
+public fn two<T: B1 & A1>(_ t: T) -> String => t.m()   //! S3008 'extension B1'
+public fn three(_ t: any A1 & B1) -> String => t.m()   //! S3008
+public fn four<T: A1 & B1>(_ t: T) -> String => t.p   //! S3008 'p' is ambiguous between that of 'A1' and 'B1'
+
+fn main() {
+    print(S().m())   //! S3008
+    print(R().m())   //! S3008
+    print(S().p)   //! S3008
+}
+//=== of-two-protocols-members-the-types-own-and-the-refined-ones-are-chosen
+//@ agree: interpret
+module Test
+
+protocol A1 { }
+protocol B1 { }
+protocol Wide: A1 { }
+protocol Asks {
+    fn m() -> String
+}
+
+struct S: A1, B1 { }
+struct R: B1, A1 { }
+struct Own: A1, B1 {
+    fn m() -> String => "own"
+}
+
+struct Refined: A1, Wide { }
+struct Asked: A1, Asks {
+    fn m() -> String => "asked"
+}
+
+extension A1 {
+    fn m() -> String => "a"
+    var p: String => "pa"
+}
+
+extension B1 {
+    fn m() -> String => "b"
+    var p: String => "pb"
+}
+
+extension Wide {
+    fn m() -> String => "wide"
+    var p: String => "pwide"
+}
+
+fn wide<T: A1 & Wide>(_ t: T) -> String => t.m() + " " + t.p
+fn edge<T: Wide & A1>(_ t: T) -> String => t.m() + " " + t.p
+fn asks<T: A1 & Asks>(_ t: T) -> String => t.m()
+fn askedFirst<T: Asks & A1>(_ t: T) -> String => t.m()
+
+fn main() {
+    let s = S()
+    print("\((s as any A1).m()) \((s as any B1).m()) \((s as any B1).p)")
+    print(Own().m())
+    print("\(Refined().m()) \(Refined().p)")
+    print("\(wide(Refined())) \(edge(Refined()))")
+    print("\(asks(Asked())) \(askedFirst(Asked()))")
+}
+//=== a-type-parameter-is-inferred-through-the-types-own-where-clause
+//@ agree: interpret
+// 'where S.Element == T' of a type says what T is once S is known, as a
+// function's does, for an initializer written and for a memberwise one.
+module Test
+
+struct Bag<T, S: Sequence> where S.Element == T, S.Failure == Never {
+    let source: S
+
+    init(of source: S) {
+        self.source = source
+    }
+
+    static fn made(from source: S) -> Bag<T, S> => Bag(of: source)
+
+    fn first() -> T? {
+        for each in source {
+            return each
+        }
+
+        return none
+    }
+}
+
+struct Pair<T, S: Sequence> where S.Element == T {
+    let source: S
+}
+
+extension Pair {
+    init(also source: S) {
+        self.source = source
+    }
+}
+
+fn main() {
+    print(Bag(of: [7, 8]).first()!)
+    print(Bag.made(from: ["a", "b"]).first()!)
+    let pair: Pair<Int, Int[]> = Pair(source: [1])
+    print(Pair(source: ["c"]).source.count + pair.source.count + Pair(also: 1...3).source.count)
+}
+//=== a-some-of-several-protocols-gives-each-its-associated-types
+//@ agree: interpret
+// #2753: in either order, and two of them with arguments.
+module Test
+
+protocol Named {
+    fn name() -> String
+}
+
+protocol Keyed {
+    associatedtype Key
+    fn key() -> Key
+}
+
+extension Int[]: Named {
+    fn name() -> String => "ints"
+}
+
+struct Words: Named, Sequence, Keyed {
+    let words: String[]
+
+    fn name() -> String => "words"
+    fn key() -> Int => 40 + words.count
+    fn makeIterator() -> WordIterator => WordIterator(words: words)
+}
+
+struct WordIterator: Iterator {
+    let words: String[]
+    var at = 0
+
+    init(words: String[]) {
+        self.words = words
+    }
+
+    mutating fn next() -> String? {
+        at += 1
+        return at <= words.count ? words[at - 1] : none
+    }
+}
+
+fn sum(_ s: some Sequence<Int> & Named) -> Int {
+    var total = 0
+    for x in s {
+        total += x
+    }
+
+    print(s.name())
+    return total
+}
+
+fn other(_ s: some Named & Sequence<Int>) -> Int {
+    var total = 1
+    for x in s {
+        total += x
+    }
+
+    return total
+}
+
+fn both(_ s: some Sequence<String> & Named & Keyed<Int>) -> Int {
+    var letters = s.key()
+    for w in s {
+        letters += w.count
+    }
+
+    return letters
+}
+
+fn hidden() -> some Named & Sequence<Int> => [4, 5]
+
+fn main() {
+    print(sum([1, 2]))
+    print(other([1, 2]))
+    print(both(Words(words: ["ab", "c"])))
+    var total = 0
+    for x in hidden() {
+        total += x
+    }
+
+    print("\(hidden().name()) \(total)")
+}
+//=== a-some-of-several-protocols-is-held-to-what-it-says
+//@ run: check
+//@ view: claims
+module Test
+
+protocol Named { }
+
+struct Letters: Named, Sequence {
+    fn makeIterator() -> LetterIterator => LetterIterator()
+}
+
+struct LetterIterator: Iterator {
+    mutating fn next() -> String? => none
+}
+
+struct Numbers: Named, Sequence {
+    fn makeIterator() -> NumberIterator => NumberIterator()
+}
+
+struct NumberIterator: Iterator {
+    mutating fn next() -> Int? => none
+}
+
+fn two(_ s: some Named & Sequence<Int>) { }
+fn twice(_ s: some Sequence<Int> & Sequence<String>) { }   //! S3000 'Sequence' is written twice here
+
+fn main() {
+    two(Numbers())
+    two(Letters())   //! S3007 'some Named & Sequence<Int, Never>'
+}

@@ -1,0 +1,230 @@
+module JsonReaderValueTests
+
+import Sable.IO
+import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Testing
+import Sable.Text
+
+// JsonReader's value() and decode(_:): the whole value it is at, of a
+// document that is there or comes in pieces.
+
+let everyKind = #"{"a": null, "b": true, "c": false, "d": -1.5e2, "e": "x\u00e9", "f": [], "g": {"h": [1, {"i": "]"}]}, "j": 123456789012345678901}"#
+
+@derive(Serializable, Equatable, Debug)
+struct Part {
+    var id: Int
+    var tags: String[]
+}
+
+fn bytesOf(_ text: String) -> U8[] {
+    return text.utf8Bytes()
+}
+
+/// The document by its members' values, a chunk of that many bytes at a time.
+fn membersIn(_ text: String, _ size: Int) throws -> String[] {
+    var reader = JsonReader.streaming()
+    let bytes = bytesOf(text)
+    var given = 0
+    var all: String[] = []
+    var key: String? = none
+    while true {
+        if let name = key {
+            if let value = try reader.value() {
+                all.append(name + "=" + value.text())
+                key = none
+                continue
+            }
+        } else if let token = try reader.next() {
+            if token == .Key {
+                key = try reader.string()
+            }
+
+            continue
+        }
+
+        if reader.isAtEnd {
+            return all
+        }
+
+        if given == bytes.count {
+            reader.finish()
+        } else {
+            let end = (given + size).min(bytes.count)
+            reader.append(bytes[given..<end])
+            given = end
+        }
+    }
+}
+
+let wanted = ["a=null", "b=true", "c=false", "d=-150", "e=\"xé\"", "f=[]", "g={\"h\":[1,{\"i\":\"]\"}]}", "j=123456789012345678901"]
+
+@test
+fn aValueOfEachKindFollowsItsKey() throws {
+    var reader = JsonReader(everyKind)
+    var all: String[] = []
+    expect(try reader.next() == .BeginObject)
+    while try reader.next() == .Key {
+        let name = try reader.string()
+        all.append(name + "=" + require(try reader.value()).text())
+        expect(reader.depth == 1)
+    }
+
+    assertEqual(all, wanted)
+    expect(try reader.next() == none && reader.isAtEnd)
+}
+
+@test(arguments: [1, 2, 3, 7, 1000])
+fn aValueInPiecesIsNoneUntilItIsWhole(_ size: Int) throws {
+    assertEqual(try membersIn(everyKind, size), wanted)
+}
+
+@test
+fn aValueOfEachKindInAnArrayIsTheOneTheReaderIsAt() throws {
+    var reader = JsonReader(#"[null, true, 2, "s", [3, [4]], {"a": 5}]"#)
+    _ = try reader.next()
+    var all: String[] = []
+    var last: String[] = []
+    while try reader.next() != .EndArray {
+        all.append(require(try reader.value()).text())
+        last.append("\(reader.token!)")
+    }
+
+    assertEqual(all, ["null", "true", "2", "\"s\"", "[3,[4]]", "{\"a\":5}"])
+    assertEqual(last, ["Null", "True", "Number", "String", "EndArray", "EndObject"])
+    expect(reader.isAtEnd)
+}
+
+@test
+fn aValueMayBeTheDocument() throws {
+    var reader = JsonReader(" [1] ")
+    expect(require(try reader.value()).text() == "[1]")
+    expect(try reader.next() == none && reader.isAtEnd)
+    var marked = JsonReader([0xEF, 0xBB, 0xBF, 0x5B, 0x5D])
+    expect(require(try marked.decode(Int[].self)).isEmpty)
+}
+
+@test
+fn whereNoValueIsIsAnError() throws {
+    var reader = JsonReader("[1]")
+    _ = try reader.next()
+    _ = try reader.next()
+    _ = try reader.next()
+    expect(reader.token == .EndArray)
+    expectThrows(saying: "line 1, column 3: found ']' where a value was expected") { _ = try reader.value() }
+    var empty = JsonReader("")
+    expectThrows { _ = try empty.value() }
+    var cut = JsonReader("{\"a\": [1, ")
+    _ = try cut.next()
+    _ = try cut.next()
+    expectThrows { _ = try cut.value() }
+    var wrong = JsonReader.streaming()
+    wrong.append(bytesOf("{\"a\": [1, x"))
+    _ = try wrong.next()
+    _ = try wrong.next()
+    expectThrows(saying: "line 1, column 11: found 'x' where a value was expected") { _ = try wrong.value() }
+}
+
+@test
+fn anElementIsDecodedAtATime() throws {
+    let text = #"{"meta": {"n": 2}, "items": [{"id": 1, "tags": ["a"]}, {"id": 2, "tags": []}], "end": 0}"#
+    let wanted = [Part(id: 1, tags: ["a"]), Part(id: 2, tags: [])]
+    var reader = JsonReader(text)
+    var parts: Part[] = []
+    while let token = try reader.next() {
+        if token == .Key && !reader.valueEquals("items") {
+            try reader.skipValue()
+        } else if token == .BeginObject && reader.depth == 3 {
+            parts.append(require(try reader.decode(Part.self)))
+        }
+    }
+
+    assertEqual(parts, wanted)
+    for size in [1, 2, 5, 64] {
+        var source = MemoryStream(bytesOf(text))
+        var streamed = JsonReader.streaming()
+        var taken: Part[] = []
+        while let token = try streamed.next(from: &source, upTo: size) {
+            if token == .Key && !streamed.valueEquals("items") {
+                try streamed.skipValue(from: &source, upTo: size)
+            } else if token == .BeginObject && streamed.depth == 3 {
+                taken.append(try streamed.decode(Part.self, from: &source, upTo: size))
+            }
+        }
+
+        assertEqual(taken, wanted)
+    }
+}
+
+/// The text, no more than asked for at a time.
+final class Slowly: AsyncReader {
+    let bytes: U8[]
+    var given = 0
+
+    init(_ text: String) {
+        bytes = bytesOf(text)
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let start = given
+        given = (given + count).min(bytes.count)
+        return bytes[start..<given].toArray()
+    }
+}
+
+@test
+fn anElementIsTakenAsATaskReadsIt() async throws {
+    let source = Slowly(#"{"a": [1, [2, 3]], "b": {"id": 1, "tags": ["t"]}}"#)
+    var reader = JsonReader.streaming()
+    _ = try await reader.next(from: source, upTo: 3)
+    _ = try await reader.next(from: source, upTo: 3)
+    expect((try await reader.value(from: source, upTo: 3)).text() == "[1,[2,3]]")
+    _ = try await reader.next(from: source, upTo: 3)
+    assertEqual(try await reader.decode(Part.self, from: source, upTo: 3), Part(id: 1, tags: ["t"]))
+    expect(try await reader.next(from: source, upTo: 3) == .EndObject)
+}
+
+@test
+fn aValueThatIsNotOfTheTypeIsSaidWhereItIs() throws {
+    var reader = JsonReader("[\n  {\"id\": \"x\", \"tags\": []}]")
+    _ = try reader.next()
+    _ = try reader.next()
+    expectThrows(saying: "line 2, column 3: $.id: expected an integer, found a string") { _ = try reader.decode(Part.self) }
+}
+
+// The bytes looked at while the value came are not looked at again, nor is
+// what the reader has read since of any matter to it.
+@test
+fn aReaderThatGoesOnByItselfIsNotHeldBack() throws {
+    var reader = JsonReader.streaming()
+    reader.append(bytesOf("{\"a\": [1, 2"))
+    _ = try reader.next()
+    _ = try reader.next()
+    expect(try reader.value() == none)
+    expect(try reader.next() == .BeginArray && try reader.next() == .Number)
+    reader.append(bytesOf(", 3], \"b\": [4"))
+    expect(try reader.next() == .Number && try reader.int() == 2)
+    expect(require(try reader.value()).text() == "2")
+    expect(try reader.next() == .Number && try reader.next() == .EndArray && try reader.next() == .Key)
+    expect(try reader.value() == none)
+    reader.append(bytesOf("5]}"))
+    expect(require(try reader.value()).text() == "[45]")
+}
+
+@test
+fn theOptionsHoldForAValue() throws {
+    var strictly = JsonReader(#"{"a": {"b": 1, "b": 2}}"#, options: ParseOptions(rejectDuplicateKeys: true))
+    _ = try strictly.next()
+    _ = try strictly.next()
+    expectThrows { _ = try strictly.value() }
+    var options = relaxed()
+    options.reportComments = true
+    var reader = JsonReader("{\"a\": /* c */ [1, /* d */ 2,]}", options: options)
+    _ = try reader.next()
+    _ = try reader.next()
+    expect(require(try reader.value()).text() == "[1,2]")
+    var deep = JsonReader.streaming(ParseOptions(maxDepth: 2))
+    deep.append(bytesOf("[[["))
+    _ = try deep.next()
+    expectThrows { _ = try deep.value() }
+}

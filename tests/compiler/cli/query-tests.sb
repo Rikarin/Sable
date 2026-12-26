@@ -28,7 +28,7 @@ sable query usages src/nothing.sb:1:1
 sable query usages shapes.sb:90:1
 sable query usages Square.side
 sable query type shapes.sb:1:1
-sable query callers | grep usage
+sable query callers | grep ^sable
 //--- package.sb
 import Sable.Build
 
@@ -139,8 +139,8 @@ sable refactor rename Crate 9
 sable refactor nothing half
 sable refactor extract-local half
 sable refactor change-signature sized --value from
-sable refactor rename half | grep usage
-sable refactor rename half other --apply --dry-run | grep usage
+sable refactor rename half | grep ^sable
+sable refactor rename half other --apply --dry-run | grep ^sable
 sable check -q
 //--- package.sb
 import Sable.Build
@@ -234,3 +234,97 @@ import os, stat, sys
 again = sys.argv[1] == "-w"
 for path in sys.argv[1 + again:]:
     os.chmod(path, stat.S_IREAD | stat.S_IWRITE if again else stat.S_IREAD)
+//=== a-subscript-is-used-by-the-elements-taken-of-it
+//@ steps
+// #2874: 'x[...]', 'x?[...]' and 'self[...]', read and written, each for the
+// subscript chosen; one that meets a requirement has the requirement's too.
+sable query usages Shape.subscript
+sable query callers Shape.subscript
+sable query usages Grid.subscript
+sable query usages src/main.sb:23:5
+sable query usages Unused.subscript
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+struct Shape {
+    let n: Int
+    init(_ x: Int) { n = x }
+    subscript(_ i: Int) -> Int => i
+    fn go() -> Int => self[2]
+}
+
+protocol Grid {
+    subscript(at: Int) -> Int { get }
+}
+
+struct Row: Grid {
+    var cells: Int[]
+
+    subscript(at: Int) -> Int {
+        get { return cells[at] }
+        set { cells[at] = newValue }
+    }
+
+    // Another, which 'at' does not name.
+    subscript(name: String) -> Int => cells[name.utf8Count]
+}
+
+struct Unused {
+    subscript(_ i: Int) -> Int => i
+}
+
+fn first<G: Grid>(_ g: G) -> Int => g[at: 0]
+
+fn main() {
+    let s = Shape(1)
+    print(s[3] + s.go())
+    var row = Row { cells: [1, 2] }
+    row[at: 0] = 4
+    row[at: 1] += 5
+    let maybe: Row? = row
+    print((maybe?[at: 0] ?? 0) + row[name: "a"] + first(row) + [1, 2][0])
+}
+//=== a-diff-on-a-terminal-is-what-git-apply-takes
+//@ steps
+//@ requires: git
+// #2871: its lines end with a line feed on every system, after the file's own
+// carriage return where it has one.
+$ {python} -I apply.py {sable}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/feeds.sb
+module App
+
+public fn area() -> Int => 1
+
+public fn feeds() -> Int {
+    return area()
+}
+//--- src/returns.sb
+module App
+
+public fn returns() -> Int {
+    return area() + 1
+}
+//--- apply.py
+import subprocess
+import sys
+
+with open("src/returns.sb", "rb") as file:
+    text = file.read().replace(b"\n", b"\r\n")
+with open("src/returns.sb", "wb") as file:
+    file.write(text)
+diff = subprocess.run([sys.argv[1], "refactor", "rename", "area", "surface"], stdout=subprocess.PIPE).stdout
+subprocess.run(["git", "init", "-q", "."])
+applied = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "-"], input=diff, stderr=subprocess.PIPE)
+print(applied.returncode, applied.stderr.decode())
+for name in ("feeds", "returns"):
+    with open(f"src/{name}.sb", "rb") as file:
+        text = file.read()
+    print(name, text.count(b"surface"), text.count(b"\r\n"), text.count(b"\n"))

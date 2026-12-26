@@ -22,11 +22,14 @@ public final class ServiceScope {
     /// Whose scope it is.
     public let provider: ServiceProvider
 
-    // Where singletons, and what is asked of the provider itself, are made.
-    let isRoot: Bool
     var kept: (any Any)?[] = []
 
-    // In the order kept: released the last first.
+    // Those of entries with no place, by their slot: few, and made only as
+    // the program runs.
+    var keptApart: [Int: any Any] = [:]
+
+    // In the order kept, released the last first: a place, or for one with
+    // none, its slot below zero.
     var order: Int[] = []
     var disposals: Disposals = Disposals()
 
@@ -37,6 +40,9 @@ public final class ServiceScope {
     // where its own end.
     var next: Int = 0
     var end: Int = 0
+
+    // Where singletons, and what is asked of the provider itself, are made.
+    let isRoot: Bool
     var isDisposed: Bool = false
 
     /// The scope it was begun in, if it was begun in one.
@@ -125,6 +131,15 @@ public final class ServiceScope {
         return try find(type, key: key) ?? fallback()
     }
 
+    /// The same where that may be none too: a parameter's `T? = value`.
+    public fn find<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none, otherwise fallback: () -> T?) throws(ServiceError) -> T? {
+        guard let found = try find(type, key: key) else {
+            return fallback()
+        }
+
+        return found
+    }
+
     /// Every registration of the type and the key, in the order they were
     /// added; none, if there are none.
     public fn resolveAll<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> T[] {
@@ -134,6 +149,12 @@ public final class ServiceScope {
         }
 
         return all
+    }
+
+    /// The same, or what the closure gives if there are none.
+    public fn resolveAll<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none, otherwise fallback: () -> T[]) throws(ServiceError) -> T[] {
+        let all = try resolveAll(type, key: key)
+        return all.isEmpty ? fallback() : all
     }
 
     /// One of a type that is not registered, made from its own dependencies:
@@ -200,8 +221,8 @@ public final class ServiceScope {
     }
 
     /// What the closure makes of a scope begun in this one with registrations
-    /// of its own besides those there are here: Autofac's
-    /// `BeginLifetimeScope(builder => …)`.
+    /// of its own besides those there are here, which all that is made in it
+    /// sees: Autofac's `BeginLifetimeScope(builder => …)`, as the provider's.
     public fn withScope<R>(tag: String? = none, adding: (inout ServiceCollection) -> Void, _ body: (ServiceScope) throws -> R) throws -> R {
         let own = try provider.child(adding)
         defer {
@@ -209,6 +230,33 @@ public final class ServiceScope {
         }
 
         return try ServiceScope(own, isRoot: false, tag: tag, parent: self).run(body)
+    }
+
+    /// What the closure makes of a scope begun in this one, as `withScope`,
+    /// waiting for each AsyncDisposable it made as it ends.
+    ///
+    /// ```sable
+    /// @immutable
+    /// final class Connection: AsyncDisposable {
+    ///     async fn disposeAsync() { await Task.yield() }
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addScoped(Connection.self) { _scope in Connection() }
+    /// await (try! services.build()).withAsyncScope { outer in
+    ///     await outer.withAsyncScope { inner in
+    ///         assert((try! inner.resolve(Connection.self)) !== (try! outer.resolve(Connection.self)))
+    ///     }
+    /// }
+    /// ```
+    public async fn withAsyncScope<R, E: Error>(tag: String? = none, _ body: async (ServiceScope) throws(E) -> R) throws(E) -> R {
+        return try await ServiceScope(provider, isRoot: false, tag: tag, parent: self).runAsync(body)
+    }
+
+    /// What the closure makes of a scope begun in this one with registrations
+    /// of its own, waiting as the provider's `withAsyncScope(adding:)` does.
+    public async fn withAsyncScope<R>(tag: String? = none, adding: (inout ServiceCollection) -> Void, _ body: async (ServiceScope) throws -> R) throws -> R {
+        return try await provider.withAsyncChild(tag, adding, self, body)
     }
 
     /// The service, made in a scope of its own that whoever has it ends,
@@ -356,6 +404,17 @@ public final class ServiceScope {
         }
     }
 
+    async fn runAsync<R, E: Error>(_ body: async (ServiceScope) throws(E) -> R) throws(E) -> R {
+        do {
+            let result = try await body(self)
+            await disposeAsync()
+            return result
+        } catch {
+            await disposeAsync()
+            throw error
+        }
+    }
+
     // The entry's service, made when it is first wanted.
     fn lazily<T>(_ type: T.Type, _ entry: ServiceEntry) -> LazyService<T> {
         if !isRoot {
@@ -481,6 +540,8 @@ public final class ServiceScope {
     }
 
     /// The registration's service.
+    // Inlined, so that a caller that has it from an array retains nothing.
+    @inline(always)
     package fn give<T>(_ registration: Registration<T>) throws(ServiceError) -> T {
         if registration.isMade {
             try check(registration.entry)
@@ -583,6 +644,14 @@ public final class ServiceScope {
         }
 
         making.append(Making { of: .passUnretained(entry), next: next, end: end })
+        if provider.parent != none {
+            // The links are to the entries of the provider this one's was
+            // added to: what is made here is made of its own first.
+            next = 0
+            end = 0
+            return
+        }
+
         next = entry.firstLink
         end = next + entry.linkCount
     }
@@ -593,25 +662,44 @@ public final class ServiceScope {
         end = ended.end
     }
 
-    fn keep(_ instance: any Any, at slot: Int) {
+    // The entry's service, if it is made here already.
+    fn held(_ entry: ServiceEntry) -> (any Any)? {
+        let place = entry.place
+        if place < 0 {
+            return keptApart[entry.slot]
+        }
+
+        return place < kept.count ? kept[place] : none
+    }
+
+    fn keep(_ instance: any Any, of entry: ServiceEntry) {
+        let place = entry.place
+        if place < 0 {
+            keptApart[entry.slot] = instance
+            order.append(-1 - entry.slot)
+            return
+        }
+
         if kept.isEmpty {
             kept.reserveCapacity(provider.places)
             order.reserveCapacity(provider.places)
         }
 
-        while kept.count <= slot {
+        while kept.count <= place {
             kept.append(none)
         }
 
-        kept[slot] = instance
-        order.append(slot)
+        kept[place] = instance
+        order.append(place)
     }
 
-    fn note(_ value: any Any) {
-        if isRoot {
-            provider.note(value)
-        } else {
+    // What was made of the service, to dispose. Where the provider was
+    // disposed as it was made, it is disposed now, and given to nobody.
+    fn note(_ value: any Any, of key: ServiceKey) throws(ServiceError) {
+        if !isRoot {
             disposals.note(value)
+        } else if !provider.note(value) {
+            throw .Disposed(service: key)
         }
     }
 
@@ -646,7 +734,12 @@ public final class ServiceScope {
 
     fn release() {
         while !order.isEmpty {
-            kept[order.removeLast()] = none
+            let last = order.removeLast()
+            if last < 0 {
+                keptApart[-1 - last] = none
+            } else {
+                kept[last] = none
+            }
         }
     }
 }

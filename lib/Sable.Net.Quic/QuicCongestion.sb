@@ -53,7 +53,8 @@ struct QuicRtt: Sendable {
 
 /// The congestion window (RFC 9002 §7, and RFC 9438 for CUBIC): how many
 /// bytes may be in flight, grown as packets are acknowledged and cut when
-/// they are lost.
+/// they are lost; and how many of them may go at once, the rest over the
+/// round trip.
 struct QuicCongestion: Sendable {
     let algorithm: QuicCongestionControl
     let datagramSize: Int
@@ -85,12 +86,71 @@ struct QuicCongestion: Sendable {
     /// time that does not count towards the epoch.
     var idleSince: Instant? = none
 
+    /// How many bytes may go now, as of when it was last counted (`pace`).
+    var budget: Int = 0
+    var budgetAt: Instant? = none
+
+    /// When more was to go, where some waited for that.
+    var heldUntil: Instant? = none
+
     init(_ algorithm: QuicCongestionControl, datagramSize: Int) {
         self.algorithm = algorithm
         self.datagramSize = datagramSize
+        window = QuicCongestion.initialWindow(datagramSize)
+    }
+
+    static fn initialWindow(_ datagramSize: Int) -> Int {
         let tenDatagrams = 10 * datagramSize
         let atMost = 14720 > 2 * datagramSize ? 14720 : 2 * datagramSize
-        window = tenDatagrams < atMost ? tenDatagrams : atMost
+        return tenDatagrams < atMost ? tenDatagrams : atMost
+    }
+
+    /// The least wait for more to go: a timer for each datagram would cost
+    /// more than it spreads.
+    static var leastPause: Duration => .milliseconds(1)
+
+    /// How late a timer may be: Windows' go off every 15.6 ms.
+    static var latest: Duration => .milliseconds(20)
+
+    /// When a datagram of the size may go, if not now: a window opened at
+    /// once, after an idle time or by one ACK, would else go in one burst
+    /// and overflow what queues on the way (RFC 9002 §7.7). No more than the
+    /// initial window goes at once, or what is due in twice the least pause,
+    /// and more is due at 1.25 times the window for each round trip, twice
+    /// before the first loss, as the window doubles in it. A round trip of
+    /// 2 ms or less, a local network's, holds nothing back that way. Where
+    /// some waited and the timer was late, all that was due since goes, or a
+    /// clock that is coarse beside the round trip would slow it down.
+    mutating fn pace(_ size: Int, rtt: QuicRtt, now: Instant) -> Instant? {
+        if !rtt.hasSample {
+            return none
+        }
+
+        let share = window < threshold ? 2.0 : 1.25
+        let rate = share * F64(window) / F64(rtt.smoothed > 0 ? rtt.smoothed : 1)
+        if let at = budgetAt, !(at < now) { } else {
+            let initial = F64(QuicCongestion.initialWindow(datagramSize))
+            let due = 2.0 * F64(QuicCongestion.leastPause.totalNanoseconds) * rate
+            var most = initial > due ? initial : due
+            if let until = heldUntil, now - until <= QuicCongestion.latest {
+                most = F64(window) > most ? F64(window) : most
+            }
+
+            heldUntil = none
+            let since = budgetAt != none ? F64((now - budgetAt!).totalNanoseconds) : 0.0
+            let left = budgetAt != none ? F64(budget) + since * rate : most
+            budget = Int(left < most ? left : most)
+            budgetAt = now
+        }
+
+        if budget >= size {
+            return none
+        }
+
+        let pause = Duration.nanoseconds(Int(F64(size - budget) / rate) + 1)
+        let until = now + (pause > QuicCongestion.leastPause ? pause : QuicCongestion.leastPause)
+        heldUntil = until
+        return until
     }
 
     var minimumWindow: Int => 2 * datagramSize
@@ -110,6 +170,7 @@ struct QuicCongestion: Sendable {
 
     mutating fn sent(_ size: Int) {
         bytesInFlight += size
+        budget = budget > size ? budget - size : 0
     }
 
     /// There is data to send and no room in the window for it. CUBIC's

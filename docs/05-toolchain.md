@@ -69,7 +69,17 @@ each file and each body too),
 human|json` (json: every line on standard output one JSON object — each
 diagnostic, status line and line of the command's own output — for editors
 and CI; "JSON messages" below), `-j <n>` and `--offline`; and `sable -V` prints the version.
-None of them changes what a build produces.
+None of them changes what a build produces. What the command line does not
+say is taken from `SABLE_VERBOSITY`, `SABLE_COLOR`, `SABLE_MESSAGE_FORMAT`,
+`SABLE_JOBS` and `SABLE_OFFLINE` ("Commands of packages" below has their
+values), where they are set and not empty; a value that is none of theirs is
+an error that names the variable (#2928).
+
+A command line that a command cannot take is answered with what is wrong with
+it and where its options are, "see 'sable build --help'", on standard error,
+and exit status 2; not with the help itself, which is longer than a screen
+(#2895). So are options that do not go together, rather than one of them being
+dropped (#2892).
 
 **A program run for an editor** (#1175). With `--message-format json`,
 `sable run` writes the object `{"type":"run","executable":<path>,
@@ -316,16 +326,18 @@ said again) says all it said then, whatever form that run's messages had.
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,
 which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,
-`test` and `bench` end what they started, remove it, and end as the signal
+`test`, `bench`, `fuzz` and `tool` end what they started, remove it, and end as the signal
 ends a program, so that a shell is told so (on Windows with
 `STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
 signal is the program's, which may catch it: `sable run` waits for it, and
 ends by the signal if the program did, else with the program's exit code, also
 where the program was quicker to end than `sable run` to hear the signal
-(#1662). A
+(#1662); so it is with a tool, a package's command, and a command handed to a
+pinned toolchain (#3023). A
 command that is killed can end nothing itself: what it had started does so
 (#1691). A harness of `sable test` or `sable bench`, and a program of `sable
-run`, is started with `SABLE_ENDS_WITH` set to the command's process, which
+run` or `sable tool run`, a package's command (`sable <name>`) and the `sable`
+of a pinned toolchain that a command is handed to, is started with `SABLE_ENDS_WITH` set to the command's process, which
 the runtime takes out of its environment as it starts, and watches: once
 that process has ended, however it did, within a quarter of a second (at
 once on Windows), it is killed too. So is all a harness has started, on
@@ -354,7 +366,9 @@ are, options among them; sable's own options, written before the name,
 through the environment: `SABLE_COLOR` (`auto`, `always`, `never`; `never`
 sets `NO_COLOR` too), `SABLE_VERBOSITY` (`quiet`, `normal`, `verbose`),
 `SABLE_MESSAGE_FORMAT`, `SABLE_JOBS` and `SABLE_OFFLINE=1` when given; `SABLE`,
-the path of the compiler running, to call back into the same toolchain; and
+the path of the compiler running, to call back into the same toolchain, which
+takes the options from there: `sable --offline db migrate` is offline
+throughout; and
 `SABLE_WORKSPACE_ROOT`, in a workspace. Its exit status is sable's. `sable
 --help` lists the commands found from where it is run, `sable help <name>`
 runs `sable-<name> --help`, and `sable completions` writes their names into
@@ -362,7 +376,9 @@ the script. Listing resolves, builds and fetches nothing, so that it is
 instant and works offline: it reads the manifests on disk alone, so a tool's
 command is listed when its `executables` names it or the tool is a `.path`
 package. A registry or git tool that names none is left out, though `sable
-<name>` still runs it. A name found nowhere is `sable: no command '<name>'`, as for any
+<name>` still runs it. Where the workspace or its tools cannot be read, a
+command of `$SABLE_HOME/bin` is not run in the place of one the workspace may
+have: that error is said, and the exit status is 1. A name found nowhere is `sable: no command '<name>'`, as for any
 unknown command, followed by where it was looked for.
 
 `PATH` is not looked in. Build scripts refuse `PATH` on purpose (§5.6,
@@ -1110,7 +1126,9 @@ Windows, where a link needs developer mode or an administrator, it is
 `bin/sable` beside it does the same in `sh`, for Git Bash, MSYS2 and
 Cygwin, which run no `.cmd` by its bare name.
 `uninstall` refuses the default, which would leave `bin/sable` running
-nothing. `list --available` (#1178) lists, after what is installed, each
+nothing, and on Windows one that is in use, whose program cannot be deleted;
+it renames the toolchain before it deletes it, so that one is there whole or
+not at all. `list --available` (#1178) lists, after what is installed, each
 toolchain released where `install` downloads from, the newest first: its
 date, whether it has a build for this platform, and its notes' address, so
 that an editor can offer them. Where `$SABLE_RELEASES` is GitHub's (the
@@ -1289,6 +1307,9 @@ let manifest = Package {
   (`source = "git+<url>?tag=v2.1.0#<commit>"`); a moving branch stays at
   that commit until `sable update <name>`, or until the manifest names
   another reference. A pinned commit already checked out builds offline.
+  With `--offline` nothing is fetched, submodules neither: what the cache has
+  is used, and what it has not is an error that names the repository. A
+  submodule's relative URL (`../data.git`) is taken from the dependency's.
   A package from git is, like a registry package, a workspace of its own,
   and a published package cannot depend on git alone.
 - `tools:` are packages whose executables the build runs, as .NET's local
@@ -2156,7 +2177,7 @@ import `env` by the name `requestFrame` (`env` when only the name is
 written), lowered to LLVM's `wasm-import-module` and `wasm-import-name`,
 for which wasm-ld needs no definition. `@export("js", "frame") public fn
 frame(_ milliseconds: F64)` is a function the page calls: on WebAssembly
-every `@export` is an export of the module by its name (`wasm-export-name`,
+every `@export` function is an export of the module by its name (`wasm-export-name`,
 and `llvm.compiler.used`, without which link-time optimization drops it
 before wasm-ld sees it is exported). What crosses is what crosses to C —
 integers, floats, `Bool`, a `RawPtr` (an address in the module's memory,
@@ -3040,11 +3061,12 @@ not kept: <why>` and `reached after lowering: <body> (<why>)`.
 checked and lowered whole in the same process: each file is checked and
 its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
-functions it had and the key the whole unit's lowering gives it; the
-shared part's functions are as kept; and the unit's roots, types and asks
-are the same, and what it relied on of other units. An internal error says which,
-and writes the IR of a part that differs (`<hash>.reached.ll`,
-`<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
+functions it had and the key the whole unit's lowering gives it, but for
+the globals the unit has since; the shared part's functions are as kept;
+and the unit's roots and types are the same, what it relied on of other
+units, and what it asks, but for what a body that is gone asked before. An
+internal error says which, and writes the IR of a part that differs
+(`<hash>.reached.ll`, `<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
 checking and lowering that body alone (and again with lines added above
 it), a generic's body, an instance asked for anew, an added overload, a
 changed signature, a new conformance and an extension changing what a
@@ -3721,6 +3743,12 @@ no metadata or witness table folds, as each names its type or points to its
 metadata), but not in a debug build, linked with `/OPT:NOICF` so that a
 debugger and a backtrace tell them apart (#762); wasm-ld leaves out what
 nothing reaches unasked.
+The witnesses of the library's errors — of `Error` and what it refines, for
+each type of its that is one and is not generic — are its units' too
+(#4312): a program that holds a `CryptoError` as `any Error`, as a failed
+`try!` does to say it, makes the witness table, whose entries name them, and
+reads neither the error's file nor those of `Error`'s defaults.
+
 What the units' constructors register (witness tables, error erasers; the
 describers where a unit may ask for one, #928) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs
@@ -3788,9 +3816,12 @@ profile's library — `-O3`, ThinLTO bitcode, no debug information, no
 release build leaves its code generation to the link, which does it for what
 the program uses alone, and on every thread. So a large one is split after
 its SIL passes (`UnitParts.emitLibrary`), as an optimized unit compiled again
-is (`UnitParts.groups`, above): at most 8 parts of 60,000 SIL instructions or
+is (`UnitParts.groups`, above): at most 16 parts of 60,000 SIL instructions or
 more, each a run of its files, compiled side by side to objects of the one
-archive (`std.o`, `std.1.o`, …). How it is split hangs on its code alone,
+archive (`std.o`, `std.1.o`, …). Each is compiled as soon as it is written
+(`LibraryCompiler`), and the next is written once fewer than `-j` compile, so
+that the IR of a few is held at once and not of all (#3921); the last one done
+writes the entry. How it is split hangs on its code alone,
 not on `-j`. A linker takes from an archive the objects something names, and
 the shared part registers what the library has for the whole of it, so each
 other part names it (`EmitPart.anchor`) and it is never left out. The SIL
@@ -4290,7 +4321,9 @@ decides where they come from, and every reader goes through it
 (`LibrarySource`, `compiler/src/Symbols/LibrarySource.sb`). Its files, by
 name and content, are hashed into the compiler's identity, with a mark that
 it reads a checkout: nothing the build cache holds from the embedded library
-is used with it, and two runs over the same files share their entries. Among
+is used with it, and two runs over the same files share their entries.
+(`sable --version` says the executable's own identity, with a checkout or
+without.) Among
 them the library's own unit: a build that finds it kept declares the library
 from the symbols beside it (`std.symbols`), as with the embedded one, and the
 first build of a library changed declares it from its source (until 0.24.0
@@ -4586,13 +4619,34 @@ by what was found. What is said of an instance is the same wherever it is
 made, and what one keeps of an argument it is given is an error, said at a
 call or in the instance (`RootChecker.reportKept`), after which what that
 module lowered is lowered again in each module that reaches it
-(`CheckedFunctions.refuse`), to be said at each call. A module is lowered
+(`CheckedFunctions.refuse`), to be said at each call. An instance of a
+library function is not lowered at all where one alike was (#4302,
+SilGenAlike.sb): of types of the program's the checks on SIL can tell no
+difference between, which hold data alone (no reference, closure, region or
+object), are of no generic type, can be copied, and conform to the same
+protocols of the library, whose requirements are plain functions of such
+values. Its root summary is the other's. One given a reference or a closure
+is lowered for each type, as what it keeps is said at its calls. A module is lowered
 as the whole is, of its own files: nothing a build's unit makes only for
 another unit to ask for (no `SilUnitInfo`: its classes' describers, the
 tables and answers other units ask about), and each file's declarations
-are walked once for all the modules (`SilProgram.walking`). With no entry
+are walked once for all the modules (`SilProgram.walking`). What every
+module works out of the declarations alike is worked out once too (#4301,
+`DeclaredProgram`): the functions' names, accessors, the classes inherited
+from, the entry point, and which functions wait to be reached. A module reads
+it, and adds what the bodies of its own files declare; what it lowered is
+added to what those before it did, not copied. With no entry
 point, the module checked last orders every global of the program
 (`SilUnit.setsUpGlobals`), as the whole does (S3411).
+
+A generic body is lowered as an instance of it, so one nothing calls is
+given one for the checks alone (`SilGenStandIns.sb`, #4287): a type
+parameter that asks nothing of its type is a struct nothing is known of,
+`@noncopy` for a `T: ~Copyable`, and one with constraints is the first type
+that meets them, of a few of the library's, of the module's own, or `any P`.
+Of that instance the checks on SIL are said and nothing else. A body no such
+type is found for is checked once something calls it, as is a generic
+function in a body.
 
 A module by itself sees less than the whole, so what it finds is not what
 is said: a module that finds an error is checked once more after the
@@ -4619,9 +4673,7 @@ too, the lints beside) 4,470 MB, from 5,085 MB (12% less). The processor
 time is the same within the spread of runs: 23.95 to 24.6 s warm against
 23.5 to 24.0 s, 35.0 to 36.4 s cold against 34.4 to 36.0 s, 47.9 to
 50.1 s for the package against 47.1 to 49.2 s (1 to 2% more on average,
-pairs from 0 to 0.8 s apart). What is left of that is each module's
-lowering naming and declaring every function of the program it does not
-lower, as a build's unit does. What is left of the peak is the trees,
+pairs from 0 to 0.8 s apart). What is left of the peak is the trees,
 declarations and bodies of the whole (about 1.7 GB)
 with the SIL of the largest module, Compiler.SIL.
 
@@ -4742,8 +4794,11 @@ release's package is a user's: the release profile's units unverified.
 manifest's `[registry] path`, or `--registry`). A directory registry is a
 private or local one: `index/<name>.json` (the owners' keys, every key that
 ever owned it, the signed changes of the owners, and each version with its checksum, dependencies and ECDSA
-P-256 signature) and `blobs/<sha256>.tar`. A network registry serves the same
-files, and an API for writing:
+P-256 signature) and `blobs/<sha256>.tar`. Who writes to it holds the system's
+lock on its file `.lock` from reading an index to writing it, so two at once
+come one after the other, and where a file system has no locks nothing is
+published (#3093). A network registry serves the same files, and an API for
+writing:
 
 ```
 GET  config.json                     {"api": "v1"}: is it there
@@ -4776,7 +4831,8 @@ one for `0.0.0.0`.
 A path in the URL is one it serves under; a host's name is refused. A request
 that writes is refused before its body is read where there is no such endpoint
 or its token is not the registry's (#3096), and one to yank or change owners has
-at most 16 KB of it.
+at most 16 KB of it. An archive has at most 32 MiB, which `sable publish` says
+before it sends a larger one and the server answers 413 to (#3097).
 
 A signature is worth what is known of its key, and the index that has the
 signature has the owners' keys too (#3098). So the first use of a package,
@@ -4806,7 +4862,8 @@ is an error (#2857).
 
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for
 the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
-(`--allow-untagged`), and failing tests (`--no-verify`). `search`,
+(`--allow-untagged`), and failing tests (`--no-verify`), which are what `sable
+test` runs of the package: a package with nothing to test passes (#3091). `search`,
 `install` (a package's binaries, built with the release profile, into
 `~/.sable/bin`), `uninstall`, `owner` and `cache list|prune|clean|warm` (§5.4,
 "The build cache") exist. The package `install` unpacks is a workspace of its
@@ -4958,7 +5015,8 @@ the declarations but cannot read, write or run anything.
   is an LF however the file writes it (spec/lexical.md §1).
   A file that is not UTF-8 is refused and left as it is, as by every command
   that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
-  the bytes that are not text would not come back.
+  the bytes that are not text would not come back. So is one that would not
+  parse as formatted, which is a bug of the formatter's (#2841).
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always

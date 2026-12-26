@@ -602,7 +602,7 @@ sable dump sil main.sb --each-pass | grep ^// after (lowering|promote-slots)$
 sable dump tree main.sb main.sb | grep ^===|^CompilationUnit
 sable dump symbols main.sb | grep ^#0
 sable dump bound main.sb | grep ^body FunctionDeclaration
-sable dump bytecode main.sb | grep ^usage
+sable dump bytecode main.sb | grep ^sable
 //--- main.sb
 module Main
 
@@ -739,7 +739,7 @@ sable test victim.sb --harness-out victim.sb
 sable bench victim.sb --harness-out victim.sb
 sable bindgen some.h -o some.h
 file victim.sb words.txt shared.sb some.h
-sable build victim.sb --emit sil -o victim.sb | grep -c ^sil
+sable build victim.sb --emit sil -o victim.sb
 file victim.sb
 //--- victim.sb
 module Victim
@@ -833,3 +833,68 @@ import os, stat, sys
 again = sys.argv[1] == "-w"
 for path in sys.argv[1 + again:]:
     os.chmod(path, stat.S_IREAD | stat.S_IWRITE if again else stat.S_IREAD)
+//=== the-version-is-the-compilers-whatever-library-it-reads
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// Its own identity, not one with the library's files in it, each of which was
+// read for it (#6001).
+$ {python} -I version.py {sable} {root}
+//--- version.py
+import os, subprocess, sys
+sable, root = sys.argv[1:]
+def version(library):
+    environment = dict(os.environ)
+    environment.pop("SABLE_LIBRARY_SOURCE", None)
+    if library:
+        environment["SABLE_LIBRARY_SOURCE"] = library
+    done = subprocess.run([sable, "--version"], env=environment, capture_output=True, text=True, encoding="utf-8")
+    return done.returncode, done.stdout, done.stderr
+print("the same" if version(None) == version(root) else f"{version(None)} and {version(root)}")
+//=== a-large-file-is-embedded-in-one-piece
+//@ steps
+//@ timeout: 120
+// Each byte was a literal of its own, which every pass went through: 2 MB
+// took 36 s to run (#2432). Embedded alone, and in a directory's files, and
+// changed in a copy of it, and as an inline array and a slice.
+$ {python} -I made.py
+sable run embeds.sb
+sable run -O2 embeds.sb
+sable interpret embeds.sb
+//--- made.py
+data = bytes(i * 167 >> 3 & 255 for i in range(3 << 20)) + b"\x07"
+open("res/large.bin", "wb").write(data)
+open("res/none.bin", "wb").write(b"")
+//--- res/five.bin
+~abc
+//--- embeds.sb
+module Main
+
+let large = #embed("res/large.bin", bytes: true)
+
+fn last(_ bytes: U8[:]) -> U8 => bytes[bytes.count - 1]
+
+fn main() {
+    print("\(large.count) \(large[0]) \(large[1000]) \(large[large.count - 1])")
+    var changed = large
+    changed[0] = 9
+    changed.append(1)
+    print("\(changed.count) \(changed[0]) \(large.count) \(large[0]) \(last(large)) \(last(#embed("res/large.bin", bytes: true)))")
+    for file in #embed(directory: "res", matching: "*.bin", bytes: true) {
+        print("\(file.path) \(file.bytes.count)")
+    }
+    let inline: U8[5] = #embed("res/five.bin", bytes: true)
+    let empty = #embed("res/none.bin", bytes: true)
+    let view: U8[:] = #embed("res/five.bin", bytes: true)
+    print("\(inline[0]) \(empty.count) \(view.count) \(view[3])")
+}
+//=== embedded-bytes-are-no-array-of-another-type
+//@ run: check {file}
+// Said once, not for each byte.
+module Main
+
+fn main() {
+    let wide: I32[] = #embed("five.bin", bytes: true)
+    print(wide.count)
+}
+//--- five.bin
+~abc

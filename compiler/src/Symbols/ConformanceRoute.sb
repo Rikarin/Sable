@@ -285,11 +285,17 @@ public struct WitnessRule {
     let proto: NamedTypeSymbol?
     let routes: (route: ConformanceRoute, instance: NamedTypeSymbol)[]
 
+    /// The class nearest to the conformer that says it conforms, itself or
+    /// one it derives from: what a class below that one declares, but an
+    /// override, meets nothing (docs/03 §3.2, #2237).
+    let saying: NamedTypeSymbol?
+
     public init(_ type: NamedTypeSymbol, _ asked: Symbol) {
         conformer = type.originalDefinition
         requirement = WitnessRule.requirementOf(asked)
         proto = requirement?.containingSymbol as? NamedTypeSymbol
         var found: (route: ConformanceRoute, instance: NamedTypeSymbol)[] = []
+        var nearest: NamedTypeSymbol? = none
 
         // The conformance is the class's that declares it, for each that
         // derives from it.
@@ -299,6 +305,7 @@ public struct WitnessRule {
                 let declared = ConformanceRoute.declared(giver, wanted)
                 if !declared.isEmpty {
                     found = declared
+                    nearest = nearest ?? giver
                 }
 
                 at = ConformanceSight.superclassOf(giver)?.originalDefinition
@@ -306,6 +313,7 @@ public struct WitnessRule {
         }
 
         routes = found
+        saying = nearest
     }
 
     /// The requirement a member of a protocol is, or, a default its
@@ -349,7 +357,52 @@ public struct WitnessRule {
             return true
         }
 
-        return routes.contains(where: { each in fits(member, wanted, definition, each.route, .forType(each.instance)) })
+        return !isBelow(member) && routes.contains(where: { each in fits(member, wanted, definition, each.route, .forType(each.instance)) })
+    }
+
+    /// Whether a member is one that a class deriving from the one that
+    /// conforms declares anew. An object is known by its base class as often
+    /// as by its own, and has one answer: the base class's, its override's
+    /// or the protocol's default. An initializer makes the class it is of.
+    fn isBelow(_ member: Symbol) -> Bool {
+        guard let conforming = saying, conformer.typeKind == .Class, conformer !== conforming, (member as? FunctionSymbol)?.functionKind != .Initializer else {
+            return false
+        }
+
+        var declared = member
+        if let function = member as? FunctionSymbol, let overridden = ConformanceChecker.rootOverridden(function) {
+            declared = overridden
+        }
+
+        guard let owner = ConformanceChecker.classOf(declared) else {
+            return false
+        }
+
+        // The classes below the one that conforms.
+        var at: NamedTypeSymbol? = conformer
+        var isAbove = true
+        while let below = at, below !== conforming {
+            if below === owner {
+                isAbove = false
+            }
+
+            at = ConformanceSight.superclassOf(below)?.originalDefinition
+        }
+
+        // An 'override var' stands for the property it overrides, declared by
+        // the first class above that has one of the name.
+        if !isAbove, let property = declared as? FieldSymbol, property.isOverride {
+            var above: NamedTypeSymbol? = conforming
+            while let ancestor = above {
+                if ancestor.members(named: property.name).contains(where: { ($0 as? FieldSymbol)?.isStatic == property.isStatic }) {
+                    return false
+                }
+
+                above = ConformanceSight.superclassOf(ancestor)?.originalDefinition
+            }
+        }
+
+        return !isAbove
     }
 
     fn fits(_ member: Symbol, _ wanted: Symbol, _ definition: NamedTypeSymbol, _ route: ConformanceRoute, _ arguments: TypeSubstitution) -> Bool {

@@ -309,9 +309,38 @@ extension FunctionLowering {
     /// 'equal' false, different ones).
     fn sameCase(_ left: SilValue, _ right: SilValue, _ equal: Bool) -> SilValue {
         let enumType = left.type as! EnumType
+        if let known = right as? EnumInst {
+            return isCase(left, known.caseIndex, equal)
+        }
+
+        if let known = left as? EnumInst {
+            return isCase(right, known.caseIndex, equal)
+        }
+
         let first = caseNumber(left, enumType)
         let second = caseNumber(right, enumType)
         return emit(BuiltinInst(equal ? "cmp_eq_Int" : "cmp_ne_Int", .bool, [first, second]))
+    }
+
+    /// Whether a payload-free enum's value is the case (or, with 'equal'
+    /// false, another one): a block for it and one for the rest, however many
+    /// cases there are.
+    fn isCase(_ value: SilValue, _ caseIndex: Int, _ equal: Bool) -> SilValue {
+        if (value.type as! EnumType).cases.count == 1 {
+            return emit(IntegerLiteralInst(.bool, equal ? 1 : 0))
+        }
+
+        let joined = function.addBlock()
+        let answer = joined.addArgument(.bool)
+        let same = function.addBlock()
+        let other = function.addBlock()
+        jump(SwitchEnumInst(value, [(caseIndex: caseIndex, target: same)], other))
+        current = same
+        branch(joined, [emit(IntegerLiteralInst(.bool, equal ? 1 : 0))])
+        current = other
+        branch(joined, [emit(IntegerLiteralInst(.bool, equal ? 0 : 1))])
+        current = joined
+        return answer
     }
 
     /// A plain enum's value as the integer its case is: one block per case,
@@ -689,6 +718,10 @@ extension FunctionLowering {
             }
         }
 
+        if lent == none, let given = lentUnion(matched.subject) {
+            lent = (place: given, kept: none, ends: false)
+        }
+
         var subject: SilValue = UnitValue.instance
         if lent == none {
             guard let evaluated = expression(matched.subject) else {
@@ -832,9 +865,9 @@ extension FunctionLowering {
         locate((arm.isDefault ? none : arm.patterns.first?.syntax) ?? arm.syntax)
     }
 
-    /// An arm of a match that 'asksElementsInPlace': each pattern tested
-    /// against the array where it is, borrowed for the test, and the 'where'
-    /// asked.
+    /// An arm of a match that 'asksElementsInPlace', or whose subject is
+    /// only lent ('lentUnion'): each pattern tested against it where it is,
+    /// an array borrowed for the test, and the 'where' asked.
     fn enterLendingArm(_ arm: BoundMatchArm, _ place: SilValue, _ body: SilBlock, _ nextArm: SilBlock, _ decision: SilDecision?, _ index: Int) {
         if arm.isDefault {
             branch(body)
@@ -844,10 +877,7 @@ extension FunctionLowering {
                 let array = place.type is AddressType ? emit(LoadBorrowInst(place)) : place
                 let found = function.addBlock()
                 let missed = function.addBlock()
-                let outer = lendsElements
-                lendsElements = true
-                pattern(arm.patterns[i], array, found, missed)
-                lendsElements = outer
+                lending(arm.patterns[i], array, found, missed)
                 for (block, next) in [(found, body), (missed, nextPattern)] {
                     current = block
                     if place.type is AddressType {
@@ -1437,8 +1467,7 @@ extension FunctionLowering {
             let optional = resultType as! EnumType
             branch(after, [emit(EnumInst(optional, optional.caseIndex("None"), none))])
         } else if tryExpression.tryKind == .Force {
-            _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "'try!' caught an error"))
-            jump(UnreachableInst())
+            stopsForced(error, errorKind(thrownHere, errorType), tryExpression.syntax)
         } else if tryExpression.tryKind == .Fallback, let fallback = tryExpression.fallback {
             if let local = tryExpression.errorLocal {
                 bindLocal(local, error, tryExpression.syntax)

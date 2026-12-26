@@ -383,6 +383,9 @@ by a closure that changes it, wherever that may be called from (docs/03 §3.5);
 `if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
 are lowered to a nominal tagged union.
+A union that mentions itself, as `Json` does, is one type and uses no type
+parameter of what it is declared in (S2005): a generic `union` is a type for
+each.
 
 ---
 
@@ -490,8 +493,13 @@ let first = &bag.items[0]           // an 'Item&'
 A reference is read as what it refers to: a member of an `Item&` is the
 item's, and a reference to an optional, `Int?&` or `T?&`, unwraps as the
 optional does — `value!`, `if let`, `guard let`, `while let`, `value?.count`,
-`switch`, `match` and `if case let v?`. `&value!` is refused (S3060), as
-`&x!` of an optional is: what the optional holds is read out as a copy.
+`switch`, `match` and `if case let v?`. So does every other use: a pattern
+takes apart what it refers to (`match s { case .Circle(let r) => … }` of a
+`Shape&`, `let (a, b) = pair`), `for` goes over it, `as?` and `is` ask of it,
+a call calls it, and it is given where what it refers to could be, an `Int[]&`
+for an `Int[:]` and a `P&` for an `any Q`. `.A` where a `U&` is wanted is a
+case of `U`. `&value!` is refused (S3060), as `&x!` of an optional is: what the
+optional holds is read out as a copy.
 
 What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter
@@ -744,6 +752,7 @@ extension Sequence {                     // for every sequence, each its own
   `finally` on `Dispose`. A `defer` body cannot `yield` (S3481), nor, in an
   `async` generator, `await` (S3484): dropping an iterator waits for nothing,
   whether a loop left early drops it or code that called `next()` itself.
+  The locals go then too, the last made first, as at the end of their scope.
 - **`async`.** An `async` generator's result is `some AsyncSequence<T>` (or
   `some AsyncIterator<T>`); its body may `await`, and `for await` goes
   through it.
@@ -799,6 +808,11 @@ These rules choose of functions, methods, initializers, subscripts and
 operators alike, prefix and postfix ones too: of a `-` in an `extension Box
 where T: FloatingPoint` and one in an `extension Box where T == F64`, `-b` of a
 `Box<F64>` is the second.
+
+Of the initializers of a generic type made without its type arguments, each
+says them for itself, as each of a generic function's overloads does: beside
+`init(item: T)` and `init(_ all: T[])` in `Cell<T>`, `Cell([true])` is the
+second and a `Cell<Bool>`, and `Cell(item: [true])` a `Cell<Bool[]>`.
 
 Of two that take the same arguments, one with no variadic parameter comes
 before one with, and then the one that leaves fewer parameters to their
@@ -871,7 +885,8 @@ enum cases.
   call to one is written with `try`, and a protocol's `init` requirement may
   throw, met by a conformer's initializer that throws that or nothing. One
   that throws part way through made nothing: the fields it had set are
-  destroyed, those it had not are left alone, and no `deinit` runs.
+  destroyed, those it had not are left alone, and no `deinit` runs. After a
+  `self.init(…)` it is made, and a throw then ends it as any value is ended.
 - Structs may conform to protocols, be generic, and nest other types.
 - `@noncopy struct` makes the type move-only and may declare `deinit`, which no
   other value type, nor an extension, may (S3674): it has no one end. The
@@ -933,15 +948,23 @@ public open class Document: Serializable, Equatable {
 - `convenience init` must delegate to a designated `init`, `self.init(…)`
   (S3141); a struct's initializer may delegate the same way. One that
   delegates leaves the fields' initial values to the one it calls.
-- An initializer may throw (§6). An object whose initializer throws — its
-  own, a superclass's it calls, or the one it delegates to, before or after
-  that call — is let go of unmade: the fields set so far are destroyed, its
-  memory is freed when nothing else holds it, and no `deinit` of its runs,
-  its class's or a superclass's.
+- An initializer may throw (§6). Once the `super.init(…)` or `self.init(…)`
+  it calls has returned, the object is made: one that throws after that is let
+  go of as any object is, and its `deinit`s run, its class's and each
+  superclass's. One whose initializer throws before that call or in its
+  superclass's, or calls neither, is let go of unmade: the fields set so far
+  are destroyed, its memory is freed when nothing else holds it, and no
+  `deinit` of its runs. So for a struct: a throw after `self.init(…)` runs its
+  `deinit`.
 - A class that declares no `init`, whose own stored fields all have initial
   values, is made with `init()` — or, a subclass, inherits its superclass's
   initializers, each of which sets the subclass's fields and then calls the
-  one it inherits.
+  one it inherits. It is called as that one is: `unsafe` where that is, on the
+  main actor or `nonisolated`, `@available` and `@deprecated` as it, and with
+  its `where` clause, of what the subclass gives the superclass's type
+  parameters. It inherits those that its own code may call: not a `private`
+  one, nor an `internal` one of another module. Where none is left, no object
+  of the subclass could be made, and that is an error (S3678).
 - A subclass's own initializer calls `super.init(…)` on every path that
   returns, or delegates with `self.init(…)` (S3143), once: not again on the
   same path, nor in a loop. Either is called in the initializer's own body
@@ -1150,7 +1173,12 @@ type can be used there (`x.same(x)`); a result of that type is put back in an
 A protocol's associated types may be given in angle brackets after a `some`,
 in the order the protocol declares them: `some Sequence<Int>` is a sequence
 whose `Element` is `Int`, which its users may rely on, and `some
-Iterator<String>` an iterator of strings.
+Iterator<String>` an iterator of strings. Each protocol of a composition may be
+given its own: `some Named & Sequence<Int>`. The constraint of a type parameter
+takes them too, and says the same: `<S: Sequence<Int>>` and `where S:
+Sequence<Int>` are `S: Sequence` with `S.Element == Int`, and with what the
+protocol gives as the default of each it leaves out, `S.Failure == Never` (§18).
+Not after `any`: what is in the box may be a sequence of anything.
 
 ```sable
 fn total(_ values: some Sequence<Int>) -> Int {
@@ -1184,6 +1212,13 @@ One that fits every instance alike, as `flush` does, is ambiguous (S3008):
 the value converted to one of them, `s as any Sink<Int>`, says which. A static
 member or an initializer that does is reached through a type parameter held to
 one of them, `T: Sink<Int>`.
+
+So is a method or a property that the extensions of two protocols both give,
+neither of which refines the other: the order a type or a constraint lists them
+in chooses none (S3008), and `(s as any A).m()` says whose is meant. The type's
+own comes before a protocol's, that of a protocol before what one it refines
+gives, and what a protocol asks for, which is the type's, before what the
+extension of an unrelated one gives.
 
 ### Protocol composition
 
@@ -1247,7 +1282,7 @@ public union Tree<T> {
 Unions may have methods, computed properties, static members, and protocol
 conformances, exactly like structs, but no stored properties (S3144): a
 union's value is a case and its payload, and there is nowhere beside them to
-keep a field.
+keep a field. So it is with an enum, whose value is a case.
 
 A case that holds its union by value is recursive, and boxed, however it gets
 there: through structs, tuples, optionals, inline arrays and other unions.
@@ -1685,7 +1720,8 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   argument given as well is of that `T`. Where an argument or the result's
   context already says what `T` is, none are written; the library names a
   type at a call by a metatype parameter (docs/06 §6.4, "Naming a type at a
-  call").
+  call"). Written without a call they name the instance, a value as any
+  function is: `let wide = lanes<8>`, `names.map(parse<Int>)`.
 - An argument says what `T` is by its supertypes too, where its own type does
   not: for `fn show<T>(_ box: Box<T>)` and `class Ints: Box<Int>`,
   `show(Ints())` is of `Int`, and a type conforming to `Source<Int>` given for
@@ -1775,8 +1811,9 @@ written through its accessors. `get` or `set` written alone is the plain one,
 it does not have, as for any computed property; but one with a `set` has a
 `get` too (S3677), as every computed property and subscript does, and none has
 two of a kind (S2000). Descriptions and reflection show the storage under the
-property's name. An extension cannot add one,
-since `field` is storage.
+property's name. An extension cannot add one, since `field` is storage, and a
+protocol, an enum and a union have none (S3144): neither a protocol's property
+nor one of an enum's or a union's value says `field`.
 
 ```sable
 struct Account {
@@ -1963,6 +2000,11 @@ A subscript is seen where a method of its access level is: indexing through
 one the code does not see is S3040, and one hidden there hides no other. So
 is an operator, and with it what follows from it: `a != b` where the type's
 `==` is `private`, `a += b` where its `+` is.
+
+`x[i]` and `x(i)` find an `operator []` and an `operator ()` as they find a
+method: the type's own before its superclass's, then what an extension of a
+protocol it conforms to gives, and on a type parameter or a `some P` what its
+constraints require. They are not found on an `any P`.
 
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol
@@ -3240,7 +3282,14 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   function that `throws`, in a closure or a `do` that throws an `any Error`
   as well, and a function that `throws(Counter)` is no value of a type that
   `throws`. A `throws(Counter)` keeps the type, so it may throw any.
-- `rethrows` means "throws iff a closure parameter throws". `rethrows(E)`
+- What the catches of a `do` leave of the errors its body throws leaves it: of
+  an `EA | EB` whose every `EA` is caught, an `EB`, for the function, a `do`
+  around it and a closure's type alike. A `catch … where` catches nothing for
+  certain.
+- `rethrows` means "throws iff a closure parameter throws". Its body may throw
+  what a closure of its own throws that throws only what the parameters do,
+  `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given
+  by a `do` that threw nothing else. `rethrows(E)`
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an
   array with closures that cannot throw it needs no `try`.
@@ -3793,7 +3842,6 @@ written into the program as a constant is. A parameter may be an
 | Attribute | Applies to | Effect |
 |---|---|---|
 | `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself, nor one that throws |
-| `@inlinable` | fn | A library's generic function compiled once whose body its interface carries, so that an optimized program built against the library specializes it for the types it knows, whatever its size; without it, only small ones and `@inline(always)` ones are (docs/06 §6.2) |
 | `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
 | `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
 | `@inline_layout` | struct, union | Contiguous pointer-free layout |
@@ -3820,7 +3868,7 @@ written into the program as a constant is. A parameter may be an
 | `@generator("name", members: [...], always: true)` | fn in `generators/` | A source generator, run for declarations marked `@name`; `members` are the attributes it reads on fields, cases and parameters; `always` runs a package generator for every package (docs/08) |
 | `@discardable` | fn | Result may be ignored without `_ =` |
 | `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
-| `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it |
+| `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it; on a field of a struct that derives `Validatable`, it is in no failure either |
 | `@MainActor` | a type, an extension, a function, a property, a subscript, an operator | Main-executor isolation |
 | `@frozen` | union | Never gains a case: another module may match it without `default` |
 
@@ -3892,6 +3940,11 @@ version; without it, the platforms named are the only ones. Linux and WASI
 have no versions; a version of them, an unknown platform, one named twice,
 or a version that is not one is S3094.
 
+An extension's `@available`, or `@deprecated`, speaks of every member it
+declares, as if written on each; a member that says its own as well is held to
+both. An accessor has none (S3093): it is written on the property or the
+subscript.
+
 A build is for the oldest version of its target's system that it names: the
 minimum (docs/05 §5.2.12; macOS 13, Windows 10, iOS 17 and Android API 28
 by default). A use of a
@@ -3900,8 +3953,10 @@ unless the version is known where the use is:
 
 - in the body of `if` or `while` whose conditions include
   `#available(...)` for that version or a later one;
+- in a condition after that one in the same `if`, `while` or `guard`, which
+  runs only where it holds;
 - after `guard #available(...) else { ... }` in the same block or one
-  around it;
+  around it, in the same `case`, or in a script's statements after it;
 - in a declaration marked `@available` with that version or a later one,
   or anything inside one, closures and nested types included.
 
@@ -3934,7 +3989,8 @@ statement of a block that gives a value.
 Sable.Core's raw memory: `RawPtr<T>`, an address and the type of what is
 there (`RawPtr<Opaque>` for C's `void *`), and `NonNull<T>`, one that is not
 null; `UnsafeBuffer<T>`, a run of values that, once made, is a checked
-random-access collection; `NativeMemory`, bytes at any alignment;
+random-access collection, and never `Sendable` (§19): its elements are written
+by whoever has a copy of it; `NativeMemory`, bytes at any alignment;
 `MemoryLayout<T>`'s `size`, `stride` and `alignment`; and `Memory.swap`,
 `replace` and `take`, which are safe. Making a pointer, stepping it and
 comparing it are safe; allocating, reading, writing and freeing through one
@@ -4005,7 +4061,9 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@extern("c")` alone takes the C name to be the function's, and
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
-body (S3223). What crosses is passed by value and must be something C has the
+body (S3223). No two `@export`s of a program give one name, and none gives a
+name of Sable's runtime or, in a program rather than a library, `main`
+(S3223). What crosses is passed by value and must be something C has the
 same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,
 `F64`, `Bool`, a `RawPtr`, a `@flags`
 enum (the integer it is), or a struct of those, which is passed as the
@@ -4022,7 +4080,8 @@ C's, and a struct that holds one beside other fields does not cross by value.)
 `@export("name") unsafe var count: Int = 0` names a stored variable of the
 module for C, which reads and writes its storage by that name; it holds its
 initial value once the program has started. It is `unsafe` (§3), since C may
-write it from any thread.
+write it from any thread. A Windows DLL exports it as it does a function, and
+a C program that links the DLL declares it `__declspec(dllimport)`.
 A variadic C function takes `CVarArg...` (Sable.Core: the integers of up to 64
 bits, the floats, `Bool` and `RawPtr`; no other type can conform, S3224) after
 at least one fixed parameter, and an `@extern` alone may: each
@@ -4057,8 +4116,9 @@ On WebAssembly the module's host is the other side: a page's JavaScript
 (docs/05 §5.2.16). `@extern("js", "module.name")` declares a function the
 host gives, imported from `module` by `name`; `@extern("js", "name")` and
 `@extern("js")` alone import from `env`. `@export("js", "name")` is a
-function the host calls by `name`; on WebAssembly every `@export` is an
-export of the module. Both are what `"c"` is in every other way — what
+function the host calls by `name`; on WebAssembly every `@export` function is
+an export of the module, and an `@export` variable is seen by the C linked
+into it but not by the host, which calls a function to read or write it. Both are what `"c"` is in every other way — what
 crosses, `unsafe fn` for a pointer, no generics, `async` or `throws` — and
 are for wasm32 alone (S3223 elsewhere).
 

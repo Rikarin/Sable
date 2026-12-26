@@ -223,10 +223,12 @@ extension SilGen {
         }
 
         // A variadic one is the array of what it is given, gathered by the
-        // caller.
+        // caller. One of Self, 'encodeArray(_ elements: Self[])', is the
+        // array it is, as a result of Self[] is.
         var consumed: Int[] = []
         for parameter in requirement.parameters {
-            guard let type = slot(parameter.type) else {
+            let isValue = parameter.modifier == .None && !parameter.isByReference
+            guard let type = slot(parameter.type) ?? (isValue ? arrayOfSelf(arguments.apply(parameter.type), selfParameter, ownParameters) : none) else {
                 return none
             }
 
@@ -665,7 +667,7 @@ extension SilGen {
             unspecialized[name] = (symbol: requirement, shape: compiledOnce.shape)
         }
 
-        if silModule.find(name) != none {
+        if silModule.find(name) != none || template == none && isWitnessElsewhere(name, concrete, protocolType, type) {
             return name
         }
 
@@ -768,29 +770,28 @@ extension SilGen {
             // '>', '<=', '>=' and '!=' bound with a method are derived from
             // it ('<' the other way round); as requirements of their own
             // (Comparable's), they are the conformer's own, applied (#348) —
-            // or, met by the protocol's default, derived from '<' as the
-            // default does, which no instance of the default is made for.
+            // or, met by Comparable's own default, derived from '<' as that
+            // default does, which no instance of it is made for. Any other
+            // protocol's default is called, as code that knows the type
+            // calls it (#2264).
             var method = requirement
             if kind == .NotEqual || kind == .GreaterThan || kind == .LessThanOrEqual || kind == .GreaterThanOrEqual {
                 let basis = kind == .NotEqual ? "==" : "<"
                 var own: FunctionSymbol? = none
                 if let named = concrete as? NamedTypeSymbol {
                     own = SilGen.implementation(named, requirement)
+                } else if let optional = concrete as? OptionalTypeSymbol {
+                    own = SilGen.implementation(core.optional.construct([optional.underlyingType]), requirement)
                 } else if let array = concrete as? ArrayTypeSymbol {
                     own = arrayImplementation(array, requirement)
                 }
 
-                var byDefault = own == none
-                if let found = own, let extended = found.containingSymbol as? ExtensionSymbol, extended.extendedType.typeKind == .Protocol {
-                    byDefault = true
-                }
-
                 var derivedFrom: FunctionSymbol? = none
-                if byDefault {
+                if own.map({ core.followsFromLess($0) }) ?? true {
                     for each in SilGen.protocolClosure([protocolType]) {
                         for candidate in each.members {
                             if derivedFrom == none, let function = candidate as? FunctionSymbol, function.functionKind == .Operator, function.name == basis,
-                                function.containingSymbol is NamedTypeSymbol {
+                                function.containingSymbol is NamedTypeSymbol, function.parameters.count == 2, function.parameters.allSatisfy({ Binder.isSelf($0.type, of: each) }) {
                                 derivedFrom = function
                             }
                         }
@@ -807,6 +808,13 @@ extension SilGen {
             let applied = BoundBinaryOperator(syntax, requirement.returnType, kind, BoundParameterAccess(syntax, left), BoundParameterAccess(syntax, right), method: method)
             applied.owners = made.substitution
             call = applied
+        }
+
+        // A prefix one no function meets is the compiler's own ('!' of a
+        // Bool, #2263).
+        if requirement.functionKind == .Operator && requirement.parameters.count == 1, let conformer = concrete as? NamedTypeSymbol, SilGen.implementation(conformer, requirement) == none,
+            core.appliesBuiltin(requirement, to: conformer), let kind = FunctionLowering.builtinUnary(requirement.name) {
+            call = BoundUnaryOperator(syntax, conformer, kind, accesses()[0])
         }
 
         // A subscript is indexed, as code that knows the type indexes it: an
@@ -944,7 +952,7 @@ extension SilGen {
             name = "$generic$witness$\(instanceArgument(concrete, value))$\(SilGen.sanitize(tableName(concrete, protocolType)))$\(index)$\(field.name)"
         }
 
-        if silModule.find(name) != none {
+        if silModule.find(name) != none || template == none && isWitnessElsewhere(name, concrete, protocolType, type) {
             return name
         }
 

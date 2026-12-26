@@ -9,7 +9,7 @@ import Sable.Diagnostics
 // (up-down counters, gauges) are as collected.
 @immutable
 final class MetricDeltas {
-    let last: Mutex<[String: MetricValue]> = Mutex([:])
+    let last: Mutex<[MetricSource: [KeyValue[]: MetricValue]]> = Mutex([:])
     let lastTime: Atomic<Int>
 
     init(start: Int) {
@@ -33,20 +33,24 @@ final class MetricDeltas {
                     continue
                 }
 
+                // Taken out while it is changed, so that it is not copied.
+                let source = MetricSource { meter: metric.meter, version: metric.meterVersion, name: metric.name, unit: metric.unit, kind: kind }
+                var held = last.remove(source) ?? [:]
                 var points: MetricPoint[] = []
                 for point in metric.points {
-                    let key = MetricDeltas.key(metric, point.attributes)
+                    let key = MetricDeltas.ordered(point.attributes)
                     var value = point.value
-                    if let before = last[key] {
+                    if let before = held[key] {
                         value = MetricPoints.delta(point.value, before) ?? point.value
                     }
 
-                    last[key] = point.value
+                    held[key] = point.value
                     // Only the exemplars measured since the last export.
                     let exemplars = point.exemplars.filter { $0.time > start }
                     points.append(MetricPoint { attributes: point.attributes, value: value, exemplars: exemplars })
                 }
 
+                last[source] = held
                 all.append(MetricData {
                     meter: metric.meter, meterVersion: metric.meterVersion, name: metric.name, unit: metric.unit,
                     description: metric.description, kind: metric.kind, isInteger: metric.isInteger, points: points, time: metric.time,
@@ -57,10 +61,26 @@ final class MetricDeltas {
         return (all, start)
     }
 
-    // The meter, the instrument and the attributes, in an order of their own.
-    static fn key(_ metric: MetricData, _ attributes: KeyValue[]) -> String {
-        var parts = attributes.map { $0.description() }
-        parts.sort()
-        return metric.meter + "\n" + metric.meterVersion + "\n" + metric.name + "\n" + parts.joined(separator: "\n")
+    // The attributes by their keys, whatever order they were given in: most
+    // are in it, and are not copied. They tell points apart themselves, not
+    // as text: a 200 and a "200" are written alike.
+    static fn ordered(_ attributes: KeyValue[]) -> KeyValue[] {
+        for i in 1..<attributes.count.max(other: 1) {
+            if attributes[i].key < attributes[i - 1].key {
+                return attributes.sorted { $0.key < $1.key }
+            }
+        }
+
+        return attributes
     }
+}
+
+// The instrument a point is of.
+@derive(Equatable, Hashable)
+struct MetricSource {
+    let meter: String
+    let version: String
+    let name: String
+    let unit: String
+    let kind: InstrumentKind
 }

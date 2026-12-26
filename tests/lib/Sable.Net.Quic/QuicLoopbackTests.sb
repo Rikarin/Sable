@@ -72,7 +72,7 @@ fn streamsSideBySideEachCarryTheirOwnBytes() async throws {
 
     expect(await server.value == 8)
     await connection.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -98,7 +98,7 @@ fn theServerOpensAStreamToTheClient() async throws {
     expect(try await stream.readAll() == [7, 7])
     let serverConnection = await server.value
     await serverConnection.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -147,7 +147,7 @@ fn aStreamTheWriterAbortsThrowsDisconnectedWithThePeersCode() async throws {
     let (disconnected, code) = await server.value
     expect(disconnected && code == 0x42)
     await connection.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -178,7 +178,7 @@ fn aReaderThatAbortsStopsTheWriter() async throws {
 
     expect(same(stopped, .StreamAborted(9)))
     await serverConnection.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -211,7 +211,7 @@ fn aConnectionClosedByThePeerEndsItsWaitingCalls() async throws {
         expect(false, "a closed connection opened a stream")
     } catch { }
 
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -250,7 +250,7 @@ fn datagramsGoBothWays() async throws {
     expect(echoed == [1, 2, 0])
     await connection.close(errorCode: 0)
     await server.value
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -271,7 +271,7 @@ fn aListenerThatValidatesAddressesSendsARetryFirst() async throws {
     stream.finishWriting()
     expect(await server.value == [3])
     await connection.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -285,7 +285,7 @@ fn aListenerAnswersAnUnknownVersionWithTheVersionsItSpeaks() async throws {
     // The ids swapped, then versions 1 and 2.
     expect(answer[5..<13].toArray() == [2, 5, 6, 4, 1, 2, 3, 4])
     expect(answer[13..<21].toArray() == [0, 0, 0, 1, 0x6B, 0x33, 0x43, 0xCF] && answer.count == 21)
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -297,14 +297,14 @@ fn aListenerAnswersAPacketOfNoConnectionWithAStatelessReset() async throws {
     let answer = try require(try await ask(listener, packet))
     expect(answer.count < packet.count && answer.count >= 21)
     expect((answer[0] & 0xC0) == 0x40)
-    listener.close()
+    await listener.close()
 }
 
 @test
 fn aClosedListenerAcceptsNoMore() async throws {
     let identity = QuicTestIdentity()
     let listener = listen(identity)
-    listener.close()
+    await listener.close()
     do {
         _ = try await listener.accept()
         expect(false, "a closed listener accepted")
@@ -326,7 +326,7 @@ fn aClientThatDoesNotTrustTheServerFailsToConnect() async throws {
         }
     }
 
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -353,7 +353,7 @@ fn aHostByNameIsReachedAtWhicheverAddressAnswers() async throws {
     expect(try await stream.readAll() == [1, 2, 3])
     expect(await server.value)
     await connection.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -371,7 +371,7 @@ fn aHostWhoseServerRefusesTheHandshakeThrowsAtOnce() async {
     }
 
     expect(failed)
-    listener.close()
+    await listener.close()
 }
 
 // What this end no longer reads did not come whole: neither a read that
@@ -415,7 +415,7 @@ fn aReadThisEndAbortsThrows() async throws {
     let (serverConnection, _, _) = await server.value
     await connection.close(errorCode: 0)
     await serverConnection.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 /// Whether nothing has the client's port, once no task can go on: a
@@ -459,7 +459,7 @@ fn aClientItsServerClosesLetsItsSocketGoAtOnce() async throws {
     await server.close(errorCode: 7)
     await expectThrows(QuicError.self) { _ = try await connection.acceptStream() }
     expect(await isFree(port))
-    listener.close()
+    await listener.close()
 }
 
 /// A socket on the loopback that a thread waits at, no task: a task would
@@ -567,8 +567,12 @@ fn relayed() async throws -> Relayed {
     serving.connection = QuicConnectionOptions(clock: serverClock)
     var dialing = identity.clientOptions()
     dialing.connection = QuicConnectionOptions(clock: clientClock)
-    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serving)
+    // With room for a window at once, of which none is to be lost.
+    let own = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try own.setReceiveBufferSize(4 << 20)
+    let listener = try QuicListener.over(own, options: serving)
     let between = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try between.setReceiveBufferSize(4 << 20)
     let holds = Atomic(false)
     let held: Channel<(Bool, U8[])> = Channel()
     let found: Oneshot<SocketAddress> = Oneshot()
@@ -589,11 +593,12 @@ fn relayed() async throws -> Relayed {
 // A machine that was slow for a moment, or slept, finds the idle time up
 // before it has read what had come meanwhile: the peer is there, and the
 // connection goes on, also where a call of its own has woken it meanwhile
-// (#5937): its last read was left out for that. The datagram is sent as the
+// (#5937): its last read was left out for that; and what came where the
+// client was, as it moves to another socket (#5998). The datagram is sent as the
 // connection's task has woken for the idle time: another may still read it
 // first, seldom, so it is done a few times over.
-@test(arguments: [true, false], [false, true], timeout: .seconds(10))
-fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) async throws {
+@test(arguments: [true, false], ["", "woken", "moving"], timeout: .seconds(10))
+fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, _ how: String) async throws {
     try skip(if: Platform.processorCount < 2, "one processor runs one task at a time")
     for _ in 0..<5 {
         let pair = try await relayed()
@@ -609,6 +614,18 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) asy
         }
 
         let clock = isClient ? pair.clientClock : pair.serverClock
+        var moving: Task<Bool>? = none
+        var own: QuicStream? = none
+        if isClient && how == "moving" {
+            // What is on the way is what the time counts from, not the move.
+            own = try await idle.openStream(bidirectional: false)
+            try await own!.write([1])
+            await clock.inner.advance(by: .seconds(29))
+            moving = Task.spawn { (try? await idle.migrate()) == true }
+            await Task.settle()
+            require(idle.localAddress.port != pair.clientAddress.port, "it does not move")
+        }
+
         let to = isClient ? pair.clientAddress : pair.listener.localAddress
         clock.step.store(1)
         let datagram = waiting
@@ -623,7 +640,7 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) asy
                 _ = try? await pair.between.send([1], to: marker.address)
             }
 
-            if isWoken {
+            if how == "woken" {
                 idle.beginUse()
                 idle.endUse()
             }
@@ -641,7 +658,10 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) asy
         await Task.settle()
         require(idle.error == none, "\(idle.error:?)")
         writing.cancel()
-        pair.listener.close()
+        moving?.cancel()
+        _ = await moving?.value
+        own = none
+        await pair.listener.close()
         // Closed with nothing between: the client waits for no answer.
         pair.between.close()
         let closing = Task.spawn { await pair.client.close(errorCode: 0) }
@@ -690,7 +710,7 @@ fn aClientWhoseSocketFailsSaysSo() async throws {
     let reading = Task.spawn { await expectThrows(QuicError.self) { _ = try await client.acceptStream() } }
     socket.close()
     expect(same(await reading.value, .Io(.Disconnected)))
-    listener.close()
+    await listener.close()
 }
 
 @test
@@ -718,7 +738,7 @@ fn aListenerGoesOnAfterAnErrorThatPasses() async throws {
     let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions(), over: own)
     expect(try await listener.accept().remoteAddress == address)
     await client.close(errorCode: 0)
-    listener.close()
+    await listener.close()
 }
 
 @test(timeout: .seconds(60))
@@ -734,7 +754,7 @@ fn aCloseIsSentBeforeTheListenerClosesAfterIt() async throws {
         let client = try await dial(identity, listener, clientOptions)
         let server = try await listener.accept()
         await server.close(errorCode: 7)
-        listener.close()
+        await listener.close()
         let ended = await expectThrows(QuicError.self) { _ = try await client.acceptStream() }
         try require(same(ended, .Application(7, reason: "", byPeer: true)), "\(ended:?)")
     }
@@ -778,5 +798,197 @@ fn reloadedTlsOptionsAreForTheConnectionsMadeAfterThem() async throws {
         await connection.close(errorCode: 0)
     }
 
-    listener.close()
+    await listener.close()
+}
+
+// ---- Pacing (#3516) ----------------------------------------------------------
+
+/// What the relay holds sent on, the client's datagrams 20 ms after they came
+/// on the client's clock, and counted; the server's at once.
+fn slowly(_ pair: Relayed, _ counted: Atomic<Int>) async {
+    // One after another, in their order.
+    let way = Channel<(Instant, U8[])>()
+    let carrying = Task.spawn {
+        while let (due, bytes) = await way.receive() {
+            try? await pair.clientClock.inner.sleep(until: due)
+            _ = try? await pair.between.send(bytes, to: pair.listener.localAddress)
+        }
+    }
+
+    while let (fromServer, bytes) = await pair.held.receive() {
+        if fromServer {
+            _ = try? await pair.between.send(bytes, to: pair.clientAddress)
+        } else {
+            counted.add(bytes.count)
+            way.trySend((pair.clientClock.inner.now() + Duration.milliseconds(20), bytes))
+        }
+    }
+
+    way.close()
+    await carrying.value
+}
+
+// The connection's task waits, by its clock, for what the engine paces: a
+// window that is open after an idle time does not go at one instant, and does
+// go as the time does.
+@test(timeout: .seconds(60))
+fn aConnectionSpendsItsWindowOverTheRoundTrip() async throws {
+    let pair = try await relayed()
+    let read = Atomic(0)
+    let reading = Task.spawn {
+        let stream = try! await pair.server.acceptStream()
+        while let bytes = try? await stream.read(upTo: 65536), !bytes.isEmpty {
+            read.add(bytes.count)
+        }
+    }
+
+    await Task.settle()
+    pair.holds.store(true)
+    let counted = Atomic(0)
+    let carrying = Task.spawn { await slowly(pair, counted) }
+    let stream = try await pair.client.openStream(bidirectional: false)
+    // The window is no larger than all that was sent.
+    let (first, second) = (1_000_000, 800_000)
+    for count in [first, second] {
+        let before = read.load()
+        counted.store(0)
+        let writing = Task.spawn { try! await stream.write(pattern(count)) }
+        await writing.value
+        await Task.settle()
+        if count == second {
+            expect(pair.client.smoothedRtt >= Duration.milliseconds(15), "\(pair.client.smoothedRtt)")
+            // It comes by way of the system: all of it has once some did and no more does.
+            var burst = 0
+            for _ in 0..<1000 where burst == 0 || burst != counted.load() {
+                burst = counted.load()
+                try await Task.sleep(for: .milliseconds(5))
+            }
+
+            expect(burst > 0 && burst < 280_000, "\(burst) bytes at one instant")
+        }
+
+        for _ in 0..<20_000 where read.load() < before + count {
+            await pair.clientClock.inner.advance(by: .milliseconds(1))
+            await pair.serverClock.inner.advance(by: .milliseconds(1))
+        }
+
+        require(read.load() == before + count, "\(read.load() - before) of \(count) bytes came")
+        // Idle, but not for too long.
+        await pair.clientClock.inner.advance(by: .seconds(5))
+        await pair.serverClock.inner.advance(by: .seconds(5))
+    }
+
+    stream.finishWriting()
+    pair.held.close()
+    await pair.listener.close()
+    pair.between.close()
+    let closing = Task.spawn { await pair.client.close(errorCode: 0) }
+    await closing.value
+    while !(await isFree(pair.clientAddress.port)) {
+        await pair.clientClock.inner.advance(by: .seconds(31))
+    }
+
+    await reading.value
+    while !carrying.isFinished {
+        await pair.clientClock.inner.advance(by: .milliseconds(20))
+    }
+}
+
+// ---- A listener that ends (#3499) ----------------------------------------------
+
+/// Whether the port is let go of, which a connection's task may do a moment
+/// later.
+fn isFreed(_ port: Int) async -> Bool {
+    for _ in 0..<500 {
+        if await isFree(port) {
+            return true
+        }
+
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+
+    return false
+}
+
+/// Opens once a client has the server's word that the handshake is over, by
+/// its trace.
+@immutable
+final class Confirmed: QuicQlogSink {
+    let told: Oneshot<Bool> = Oneshot()
+
+    fn write(_ record: String, connection id: String) {
+        if record.contains("packet_received") && record.contains("\"handshake_done\"") {
+            told.send(true)
+        }
+    }
+}
+
+/// Each client hears of it at once, not from its idle timeout: of a
+/// connection that was accepted and of one that waits to be.
+@test(timeout: .seconds(20))
+fn aListenerThatClosesTellsItsClients() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let first = try await dial(identity, listener)
+    let server = try await listener.accept()
+    // A client is connected before the server has its last message, and one
+    // whose handshake the server has not seen the end of is refused.
+    let confirmed = Confirmed()
+    var options = identity.clientOptions()
+    options.connection.qlog = confirmed
+    let second = try await dial(identity, listener, options)
+    _ = await confirmed.told.receive()
+    await listener.close(errorCode: 9, reason: "restarting")
+    for client in [first, second] {
+        expect(same(await expectThrows(QuicError.self) { _ = try await client.acceptStream() }, .Application(9, reason: "restarting", byPeer: true)))
+    }
+
+    expect(server.isClosed)
+    expect(await isFreed(listener.localAddress.port))
+    // Again, it does nothing.
+    await listener.close()
+}
+
+@test(timeout: .seconds(20))
+fn aListenerThatStopsAcceptingGoesOnForItsConnections() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let client = try await dial(identity, listener)
+    let server = try await listener.accept()
+    listener.stopAccepting()
+    expect(same(await expectThrows(QuicError.self) { _ = try await listener.accept() }, .Closed))
+    expect(same(await expectThrows(QuicError.self) { _ = try await dial(identity, listener) }, .Transport(.connectionRefused, reason: "", byPeer: true)))
+    let stream = try await client.openStream(bidirectional: true)
+    try await stream.write([1, 2, 3])
+    stream.finishWriting()
+    let other = try await server.acceptStream()
+    expect(try await other.readAll() == [1, 2, 3])
+    other.finishWriting()
+    expect(try await stream.readAll().isEmpty)
+    await client.close(errorCode: 0)
+    // Its socket closes with its last connection.
+    _ = try? await server.acceptStream()
+    expect(await isFreed(listener.localAddress.port))
+}
+
+/// A client whose handshake is under way is told too.
+@test(timeout: .seconds(20))
+fn aHandshakeUnderWayIsRefusedOnceTheListenerStopsAccepting() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    var client = QuicEngine(host: "localhost", address: listener.localAddress, options: identity.clientOptions(), now: .now())
+    while client.error == none {
+        while let datagram = client.poll(now: .now()) {
+            try await socket.send(datagram, to: listener.localAddress)
+        }
+
+        let got = try await socket.receive()
+        listener.stopAccepting()
+        client.receive(got.bytes, from: got.source, now: .now())
+    }
+
+    expect(same(client.error, .Transport(.connectionRefused, reason: "", byPeer: true)), "\(client.error:?)")
+    socket.close()
+    expect(await isFreed(listener.localAddress.port))
 }

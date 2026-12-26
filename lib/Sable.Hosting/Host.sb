@@ -14,13 +14,19 @@ import Sable.Time
 /// soon as its `start` is done. They stop in the reverse order, each ended
 /// before the next is told: what a service uses outlasts it. All of stopping
 /// is given `HostOptions.shutdownTimeout`: when that runs out, every service
-/// left is told, its task canceled, and waited for no more.
+/// left is told, its task canceled, and waited for no more. Its `stop` is
+/// begun all the same, its token canceled, as soon as its `run` has ended;
+/// `HostError.ShutdownTimedOut` names it.
 ///
 /// It stops when SIGTERM or SIGINT comes, a service fails whose policy that
 /// is, `ApplicationLifetime.requestStop` is called, or the task that runs it
 /// is canceled. A SIGINT that comes while it is stopping ends the program
 /// there, with status 130. While it runs, its configuration is reloaded as
 /// the files it is read from change (`HostOptions.reloadOnChange`).
+///
+/// Its container is disposed as it stops. A host that is never run is to be
+/// disposed instead (`disposeAsync`): what its container has made may have to
+/// be waited for, which cannot be done as the host goes.
 ///
 /// ```sable
 /// let builder = ApplicationBuilder()
@@ -33,24 +39,28 @@ import Sable.Time
 /// try! await host.run()
 /// ```
 @immutable
-public final class Host {
+public final class Host: AsyncDisposable {
     let context: HostContext
     let options: HostOptions
     let runs: ServiceRun[]
     let systemd: Bool
 
-    // Whether to be a Windows service, and whether it is one.
-    let windowsService: Bool
-    let isService: Atomic<Bool>
+    // Whether it is a Windows service, whose manager is to be told.
+    let isService: Bool
+
+    // What the service managers were told last, one thing at a time.
+    let telling: AsyncMutex
+    let stage: Atomic<Int>
     let begun: Atomic<Bool>
 
-    init(context: HostContext, options: HostOptions, runs: ServiceRun[], systemd: Bool, windowsService: Bool) {
+    init(context: HostContext, options: HostOptions, runs: ServiceRun[], systemd: Bool, isService: Bool) {
         self.context = context
         self.options = options
         self.runs = runs
         self.systemd = systemd
-        self.windowsService = windowsService
-        isService = Atomic(false)
+        self.isService = isService
+        telling = AsyncMutex()
+        stage = Atomic(Host.starting)
         begun = Atomic(false)
     }
 
@@ -67,13 +77,14 @@ public final class Host {
     public var logging: HostLogging => context.logging
 
     /// Runs the host until it has stopped, throwing what went wrong first,
-    /// if anything did. A host is run once: a second time traps.
+    /// if anything did. A host is run once: a second time traps, and so does
+    /// one that was disposed.
     ///
     /// A service the host gave up waiting for is a task that runs on, and a
     /// program does not end before its tasks have: after ShutdownTimedOut,
     /// end it (`Process.exit`), as `runToExit` does.
     public fn run() async throws(HostError) {
-        precondition(!begun.exchange(true), "a host is run once")
+        precondition(!begun.exchange(true), "a host is run once, and not once it was disposed")
         // A task of its own: canceling the one that called stops the host,
         // which takes time of its own to stop.
         let serving = Task.detached { await self.serve() }
@@ -81,6 +92,23 @@ public final class Host {
         let failure = await withTaskCancellationHandler(operation: { await serving.value }, onCancel: { lifetime.requestStop() })
         if let error = failure {
             throw error
+        }
+    }
+
+    /// Gives up a host that will not be run: disposes what its container has
+    /// made, waiting for what must be waited for. One that was run, or is
+    /// running, disposes it as it stops: this does nothing.
+    ///
+    /// ```sable
+    /// let host = try! await ApplicationBuilder().build()
+    /// await host.disposeAsync()
+    /// assert(host.context.container.isDisposed)
+    /// ```
+    public async fn disposeAsync() {
+        if !begun.exchange(true) {
+            await context.container.disposeAsync()
+            await lifetime.abandon()
+            await tellWindows(WindowsService.stopped)
         }
     }
 
@@ -99,10 +127,6 @@ public final class Host {
 
     // The host's life, and what went wrong in it.
     fn serve() async -> HostError? {
-        if windowsService {
-            isService.store(await Task.blocking { WindowsService.connect() })
-        }
-
         let signals = listen()
         var watching: Task<Void>? = none
         if options.reloadOnChange {
@@ -161,14 +185,14 @@ public final class Host {
 
         if started == runs.count && !stopping.isCancellationRequested {
             log(.Info, "started", [field("environment", environment.name)])
-            await notify(Systemd.ready)
+            await enter(Host.ready, Systemd.ready)
             lifetime.startedSource.cancel()
             _ = await stopping.cancellationRequested()
         }
 
         lifetime.requestStop()
         log(.Info, "stopping", [])
-        await notify(Systemd.stopping)
+        await enter(Host.stopping, Systemd.stopping)
 
         let late = await stop(started, current, deadline, failure)
         timer.cancel()
@@ -267,8 +291,13 @@ public final class Host {
 
             one.source.cancel()
             var ended = await finish(one.run, current, deadline)
-            // Nothing is begun past the deadline.
-            if ended && !deadline.isCancellationRequested {
+            if !ended || deadline.isCancellationRequested {
+                // Its stop is told of the deadline, and not waited for.
+                if one.hasStop {
+                    ended = false
+                    stopLate(one, deadline.token)
+                }
+            } else {
                 let service = one.service
                 let step = ServiceStep()
                 step.begin { try await service.stop(cancellation: deadline.token) }
@@ -287,6 +316,20 @@ public final class Host {
         }
 
         return late
+    }
+
+    // Has the service clear up once its run has ended, whenever that is.
+    fn stopLate(_ one: ServiceRun, _ deadline: CancellationToken) {
+        _ = Task.detached {
+            await one.run.over.wait()
+            do {
+                try await one.service.stop(cancellation: deadline)
+            } catch {
+                if !(error is CancellationError) {
+                    self.log(.Error, "a service did not stop cleanly", [field("service", one.name), field("error", error.description())])
+                }
+            }
+        }
     }
 
     // Waits for the step to end: false when the deadline came first.
@@ -353,24 +396,54 @@ public final class Host {
     }
 
     /// Reloads the configuration, then runs `ApplicationLifetime.onReload`'s
-    /// handlers, in a task of its own: what a SIGHUP does.
+    /// handlers, in a task of its own: what a SIGHUP does. systemd is told
+    /// of it only while the host runs, not as it starts or stops: that it is
+    /// ready again would say so of a host that is not.
     public fn reload() {
         _ = Task.detached {
-            await self.lifetime.reload {
+            let isTold = Atomic(false)
+            await self.lifetime.reload({
                 self.log(.Info, "reloading", [])
-                await self.notify(Systemd.reloading)
+                isTold.store(await self.tellIfReady(Systemd.reloading))
                 do {
                     try await self.configuration.reload()
                 } catch {
                     self.log(.Error, "the configuration was not reloaded", [field("error", error.description())])
                 }
-            }
-
-            await self.notify(Systemd.ready)
+            }, then: {
+                if isTold.load() {
+                    _ = await self.tellIfReady(Systemd.ready)
+                }
+            })
         }
     }
 
     // ---- Service managers --------------------------------------------------
+
+    static let starting: Int = 0
+    static let ready: Int = 1
+    static let stopping: Int = 2
+
+    // The managers told that the host is at the next of these.
+    fn enter(_ next: Int, _ state: String) async {
+        try? await telling.withLock {
+            self.stage.store(next)
+            await self.notify(state)
+        }
+    }
+
+    // They are told this only if the host is running, before they are told
+    // that it stops: whether they were.
+    fn tellIfReady(_ state: String) async -> Bool {
+        return (try? await telling.withLock {
+            if self.stage.load() != Host.ready {
+                return false
+            }
+
+            await self.notify(state)
+            return true
+        }) ?? false
+    }
 
     // What systemd is told, and a Windows service's manager as it can be.
     fn notify(_ state: String) async {
@@ -391,7 +464,7 @@ public final class Host {
     }
 
     fn tellWindows(_ call: Int) async {
-        if !isService.load() {
+        if !isService {
             return
         }
 

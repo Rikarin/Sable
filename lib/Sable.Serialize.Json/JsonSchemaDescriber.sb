@@ -5,8 +5,9 @@ import Sable.Serialize
 // The Describer JsonSchema.of uses: a JSON Schema (draft 2020-12) of what
 // the type writes as JSON, as JsonEncoder writes it. A named struct or
 // union is a definition under '$defs', referred to by '$ref' wherever it
-// is, so that a type that holds itself is a schema that does; an enum is
-// its names. A generic type is written out where it is, its name being the
+// is, so that a type that holds itself is a schema that does; its name is the
+// type's own, and of several types that have one, the second's is numbered 2.
+// An enum is its names. A generic type is written out where it is, its name being the
 // same whatever its arguments: one that holds itself, three deep, is
 // anything there.
 
@@ -22,15 +23,25 @@ const describingTuple = 6
 // How deep a generic type is written out in itself.
 const genericNesting = 3
 
+// A schema as a part of another object, among whose members its own are: what
+// it says of its own, with nothing of those it has not, and of the rest that a
+// map in it holds, what each must be. The two are one where it says nothing of
+// others: 'isWhole'.
+struct SchemaPart {
+    var schema: JsonValue?
+    var rests: JsonValue[] = []
+    var isWhole = true
+}
+
 struct DescribeFrame {
     var kind: Int
     var name: String? = none
     var generic = false
     var unique = false
     var children: JsonValue[] = []
+    var parts: SchemaPart[] = []
     var properties: Member[] = []
     var needed: JsonValue[] = []
-    var flattened: JsonValue[] = []
     var key: String? = none
     var keyRequired = false
     var flatten = false
@@ -44,7 +55,18 @@ final class JsonSchemaDescriber: Describer {
     var frames: DescribeFrame[] = []
     var result: JsonValue = .Bool(value: true)
     var definitions: Member[] = []
+
+    // The whole names of the types being described, each in the one before.
     var describing: String[] = []
+
+    // Each definition's name, by the type's whole one, and how many types
+    // there are of each name.
+    var names: [String: String] = [:]
+    var counts: [String: Int] = [:]
+
+    // What a type is as a part of another, by its whole name, where that is not
+    // its definition.
+    var partsOfNames: [String: SchemaPart] = [:]
 
     // What a definition's name follows in a '$ref': "#/$defs/" in a
     // schema's own document, "#/components/schemas/" in OpenAPI's.
@@ -56,19 +78,22 @@ final class JsonSchemaDescriber: Describer {
 
     // The schema made, with its definitions.
     fn document() -> JsonValue {
-        var members = [member("$schema", text("https://json-schema.org/draft/2020-12/schema"))]
-        for m in membersOf(result) {
+        var members = [Member("$schema", .Text(value: "https://json-schema.org/draft/2020-12/schema"))]
+        for m in result.members ?? [] {
             members.append(m)
         }
 
         if !definitions.isEmpty {
-            members.append(member("$defs", object(definitions)))
+            members.append(Member("$defs", .Object(members: definitions)))
         }
 
-        return object(members)
+        return .Object(members: members)
     }
 
-    fn emit(_ schema: JsonValue) {
+    // The value described: its schema, and as a part of another where that is
+    // not the same.
+    fn emit(_ schema: JsonValue, as given: SchemaPart? = none) {
+        let part = given ?? SchemaPart(schema: schema)
         if frames.isEmpty {
             result = schema
             return
@@ -77,90 +102,123 @@ final class JsonSchemaDescriber: Describer {
         var top = frames.removeLast()
         if top.kind == describingStruct {
             if top.flatten {
-                top.flattened.append(schema)
+                top.parts.append(part)
                 top.flatten = false
             } else if let key = top.key {
-                top.properties.append(member(key, schema))
+                top.properties.append(Member(key, schema))
                 if top.keyRequired {
-                    top.needed.append(text(key))
+                    top.needed.append(.Text(value: key))
                 }
 
                 top.key = none
             }
         } else {
             top.children.append(schema)
+            top.parts.append(part)
         }
 
         frames.append(top)
     }
 
     fn typed(_ name: String) -> Member {
-        return member("type", text(name))
+        return Member("type", .Text(value: name))
+    }
+
+    // An object of these members of a schema's and of what the parts say, which
+    // sees all of the fields before it says what the rest are.
+    fn join(_ own: Member[], _ parts: SchemaPart[]) -> (JsonValue, SchemaPart) {
+        let others = parts.compactMap { $0.schema }
+        let rests = parts.flatMap { $0.rests }
+        var known = own
+        if !others.isEmpty {
+            var all = [JsonValue.Object(members: own)]
+            all.append(contentsOf: others)
+            known = [Member("allOf", .Array(items: all))]
+        }
+
+        if rests.isEmpty {
+            return (.Object(members: known), SchemaPart(schema: .Object(members: known)))
+        }
+
+        var whole = known
+        let rest = rests.count == 1 ? rests[0] : .Object(members: [Member("anyOf", .Array(items: rests))])
+        whole.append(Member(others.isEmpty ? "additionalProperties" : "unevaluatedProperties", rest))
+        return (.Object(members: whole), SchemaPart(schema: .Object(members: known), rests: rests, isWhole: false))
     }
 
     fn reference(_ name: String) -> JsonValue {
-        return object([member("$ref", text(referencePrefix + escapePointerToken(name)))])
+        return .Object(members: [Member("$ref", .Text(value: referencePrefix + escapePointerToken(name)))])
     }
 
-    fn isDefined(_ name: String) -> Bool {
-        for m in definitions {
-            if m.key == name {
-                return true
-            }
+    // The type's name without its module's and those of the types it is in.
+    fn ownName(_ whole: String) -> String {
+        return whole.split('.').last.map { $0.toString() } ?? whole
+    }
+
+    // A name for the definition of the type: its own, unless another's is.
+    fn nameDefinition(_ whole: String) {
+        let own = ownName(whole)
+        var name = own
+        var n = counts[own] ?? 0
+        while n > 0 && counts[name] != none {
+            n += 1
+            name = "\(own)\(n)"
         }
 
-        return describing.contains(name)
+        counts[own] = n.max(1)
+        counts[name] = counts[name] ?? 1
+        names[whole] = name
     }
 
     fn describeAny() {
-        emit(object([]))
+        emit(.Object(members: []))
     }
 
     fn describeNull() {
-        emit(object([typed("null")]))
+        emit(.Object(members: [typed("null")]))
     }
 
     fn describeBool() {
-        emit(object([typed("boolean")]))
+        emit(.Object(members: [typed("boolean")]))
     }
 
     fn describeInt(bits: Int, format: String?) {
         var members = [typed("integer")]
         if bits < 64 {
-            members.append(member("minimum", integer(-(1 << (bits - 1)))))
-            members.append(member("maximum", integer((1 << (bits - 1)) - 1)))
+            members.append(Member("minimum", .integer(-(1 << (bits - 1)))))
+            members.append(Member("maximum", .integer((1 << (bits - 1)) - 1)))
         }
 
-        emit(object(members))
+        emit(.Object(members: members))
     }
 
     fn describeUInt(bits: Int) {
-        var members = [typed("integer"), member("minimum", integer(0))]
+        var members = [typed("integer"), Member("minimum", .integer(0))]
         if bits < 64 {
-            members.append(member("maximum", integer((1 << bits) - 1)))
+            members.append(Member("maximum", .integer((1 << bits) - 1)))
         }
 
-        emit(object(members))
+        emit(.Object(members: members))
     }
 
     fn describeFloat(bits: Int) {
-        emit(object([typed("number")]))
+        emit(.Object(members: [typed("number")]))
     }
 
     // A Char is one character; a LocalDateTime's format JSON Schema has not,
     // having none for a date and time with no offset.
     fn describeString(format: String?) {
         if format == "char" {
-            emit(object([typed("string"), member("minLength", integer(1)), member("maxLength", integer(1))]))
+            emit(.Object(members: [typed("string"), Member("minLength", .integer(1)), Member("maxLength", .integer(1))]))
         } else if let named = format, named != "local-date-time" {
-            emit(object([typed("string"), member("format", text(named))]))
+            emit(.Object(members: [typed("string"), Member("format", .Text(value: named))]))
         } else {
-            emit(object([typed("string")]))
+            emit(.Object(members: [typed("string")]))
         }
     }
 
     fn describeBytes() {
-        emit(object([typed("string"), member("contentEncoding", text("base64"))]))
+        emit(.Object(members: [typed("string"), Member("contentEncoding", .Text(value: "base64"))]))
     }
 
     fn beginOptional() {
@@ -169,12 +227,12 @@ final class JsonSchemaDescriber: Describer {
 
     fn endOptional() {
         let frame = frames.removeLast()
-        emit(object([member("anyOf", array([only(frame), object([typed("null")])]))]))
+        emit(.Object(members: [Member("anyOf", .Array(items: [only(frame), .Object(members: [typed("null")])]))]))
     }
 
     // The one schema the frame was given.
     fn only(_ frame: DescribeFrame) -> JsonValue {
-        return frame.children.isEmpty ? object([]) : frame.children[0]
+        return frame.children.isEmpty ? .Object(members: []) : frame.children[0]
     }
 
     fn beginSequence(unique: Bool) {
@@ -183,12 +241,12 @@ final class JsonSchemaDescriber: Describer {
 
     fn endSequence() {
         let frame = frames.removeLast()
-        var members = [typed("array"), member("items", only(frame))]
+        var members = [typed("array"), Member("items", only(frame))]
         if frame.unique {
-            members.append(member("uniqueItems", boolean(true)))
+            members.append(Member("uniqueItems", .Bool(value: true)))
         }
 
-        emit(object(members))
+        emit(.Object(members: members))
     }
 
     fn beginMap() {
@@ -197,7 +255,7 @@ final class JsonSchemaDescriber: Describer {
 
     fn endMap() {
         let frame = frames.removeLast()
-        emit(object([typed("object"), member("additionalProperties", only(frame))]))
+        emit(.Object(members: [typed("object"), Member("additionalProperties", only(frame))]), as: SchemaPart(schema: none, rests: [only(frame)], isWhole: false))
     }
 
     // Whether the named type is to be described: false when it is only
@@ -218,14 +276,18 @@ final class JsonSchemaDescriber: Describer {
             }
 
             if nested >= genericNesting {
-                emit(object([]))
+                emit(.Object(members: []))
                 return false
             }
         }
 
-        if !generic && isDefined(named) {
-            emit(reference(named))
-            return false
+        if !generic {
+            if let known = names[named] {
+                emit(reference(known), as: partsOfNames[named])
+                return false
+            }
+
+            nameDefinition(named)
         }
 
         describing.append(named)
@@ -234,18 +296,20 @@ final class JsonSchemaDescriber: Describer {
 
     // The schema of the named type made: a definition referred to, or
     // itself where it is.
-    fn finish(_ schema: JsonValue, _ frame: DescribeFrame) {
+    fn finish(_ schema: JsonValue, _ part: SchemaPart, _ frame: DescribeFrame) {
         guard let named = frame.name else {
-            emit(schema)
+            emit(schema, as: part)
             return
         }
 
         describing.removeLast()
         if frame.generic {
-            emit(schema)
+            emit(schema, as: part)
         } else {
-            definitions.append(member(named, schema))
-            emit(reference(named))
+            let name = names[named] ?? named
+            definitions.append(Member(name, schema))
+            partsOfNames[named] = part.isWhole ? none : part
+            emit(reference(name), as: partsOfNames[named])
         }
     }
 
@@ -273,31 +337,22 @@ final class JsonSchemaDescriber: Describer {
 
     fn endStruct() {
         let frame = frames.removeLast()
-        var members = [typed("object"), member("properties", object(frame.properties))]
+        var members = [typed("object"), Member("properties", .Object(members: frame.properties))]
         if !frame.needed.isEmpty {
-            members.append(member("required", array(frame.needed)))
+            members.append(Member("required", .Array(items: frame.needed)))
         }
 
-        var schema = object(members)
-        if !frame.flattened.isEmpty {
-            var all = [schema]
-            for part in frame.flattened {
-                all.append(part)
-            }
-
-            schema = object([member("allOf", array(all))])
-        }
-
-        finish(schema, frame)
+        let (schema, part) = join(members, frame.parts)
+        finish(schema, part, frame)
     }
 
     fn describeEnum(_ name: String, cases: String[]) {
         var names: JsonValue[] = []
         for c in cases {
-            names.append(text(c))
+            names.append(.Text(value: c))
         }
 
-        emit(object([typed("string"), member("enum", array(names))]))
+        emit(.Object(members: [typed("string"), Member("enum", .Array(items: names))]))
     }
 
     fn beginUnion(_ name: String, generic: Bool, tag: String?, content: String?, untagged: Bool) -> Bool {
@@ -317,18 +372,22 @@ final class JsonSchemaDescriber: Describer {
     fn describeUnitCase(_ name: String) {
         let frame = currentUnion()
         if frame.untagged {
-            emit(object([typed("null")]))
+            emit(.Object(members: [typed("null")]))
         } else if let tag = frame.tag {
             emit(tagged(tag, name))
         } else {
-            emit(object([member("const", text(name))]))
+            emit(.Object(members: [Member("const", .Text(value: name))]))
         }
     }
 
     // An object with the tag of the case, and what else.
     fn tagged(_ tag: String, _ name: String, _ more: Member[] = [], _ needed: JsonValue[] = []) -> JsonValue {
-        var properties = [member(tag, object([member("const", text(name))]))]
-        var needs = [text(tag)]
+        return .Object(members: taggedMembers(tag, name, more, needed))
+    }
+
+    fn taggedMembers(_ tag: String, _ name: String, _ more: Member[] = [], _ needed: JsonValue[] = []) -> Member[] {
+        var properties = [Member(tag, .Object(members: [Member("const", .Text(value: name))]))]
+        var needs = [JsonValue.Text(value: tag)]
         for m in more {
             properties.append(m)
         }
@@ -337,7 +396,7 @@ final class JsonSchemaDescriber: Describer {
             needs.append(n)
         }
 
-        return object([typed("object"), member("properties", object(properties)), member("required", array(needs))])
+        return [typed("object"), Member("properties", .Object(members: properties)), Member("required", .Array(items: needs))]
     }
 
     fn beginCase(_ name: String) {
@@ -349,26 +408,35 @@ final class JsonSchemaDescriber: Describer {
         let payload = only(frame)
         let owner = currentUnion()
         if owner.untagged {
-            emit(payload)
+            emit(payload, as: frame.parts.first)
         } else if let tag = owner.tag {
             if let content = owner.content {
-                emit(tagged(tag, frame.caseName, [member(content, payload)], [text(content)]))
+                emit(tagged(tag, frame.caseName, [Member(content, payload)], [.Text(value: content)]))
             } else {
-                emit(object([member("allOf", array([tagged(tag, frame.caseName), payload]))]))
+                let (schema, part) = join(taggedMembers(tag, frame.caseName), frame.parts)
+                emit(schema, as: part)
             }
         } else {
-            emit(object([
+            emit(.Object(members: [
                 typed("object"),
-                member("properties", object([member(frame.caseName, payload)])),
-                member("required", array([text(frame.caseName)])),
-                member("additionalProperties", boolean(false)),
+                Member("properties", .Object(members: [Member(frame.caseName, payload)])),
+                Member("required", .Array(items: [.Text(value: frame.caseName)])),
+                Member("additionalProperties", .Bool(value: false)),
             ]))
         }
     }
 
     fn endUnion() {
         let frame = frames.removeLast()
-        finish(object([member(frame.untagged ? "anyOf" : "oneOf", array(frame.children))]), frame)
+        if frame.children.isEmpty {
+            // A union of no cases, of which there is no value.
+            let never = JsonValue.Object(members: [Member("not", .Object(members: []))])
+            finish(never, SchemaPart(schema: never), frame)
+            return
+        }
+
+        let schema = JsonValue.Object(members: [Member(frame.untagged ? "anyOf" : "oneOf", .Array(items: frame.children))])
+        finish(schema, SchemaPart(schema: schema), frame)
     }
 
     fn beginTuple(count: Int) {
@@ -377,11 +445,13 @@ final class JsonSchemaDescriber: Describer {
 
     fn endTuple() {
         let frame = frames.removeLast()
-        emit(object([
-            typed("array"),
-            member("prefixItems", array(frame.children)),
-            member("items", boolean(false)),
-            member("minItems", integer(frame.children.count)),
-        ]))
+        var members = [typed("array")]
+        if !frame.children.isEmpty {
+            members.append(Member("prefixItems", .Array(items: frame.children)))
+        }
+
+        members.append(Member("items", .Bool(value: false)))
+        members.append(Member("minItems", .integer(frame.children.count)))
+        emit(.Object(members: members))
     }
 }

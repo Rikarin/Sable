@@ -284,7 +284,8 @@ extension Compilation {
     }
 
     /// The attributes of a field that are rules: those that are nothing
-    /// else.
+    /// else, and '@sensitive', which keeps the value out of failures as it
+    /// does out of logs.
     fn validationRulesOf(_ field: FieldSymbol) -> AttributeSyntax[] {
         guard field.declaringSyntax.count == 1, let declaration = FieldDeclarationSyntax.cast(field.declaringSyntax[0]), let scope = fileScopeOf(declaration.node) else {
             return []
@@ -293,7 +294,7 @@ extension Compilation {
         var rules: AttributeSyntax[] = []
         for attribute in Compilation.attributesOf(declaration.node) {
             let name = Compilation.attributeName(attribute)
-            if !name.isEmpty && Compilation.knownAttribute(name) == none && !Compilation.isGeneratorAttribute(scope.tree, attribute, name).0 && userAttributeType(attribute, scope) == none {
+            if !name.isEmpty && (Compilation.knownAttribute(name) == none || name == Compilation.sensitiveAttribute) && !Compilation.isGeneratorAttribute(scope.tree, attribute, name).0 && userAttributeType(attribute, scope) == none {
                 rules.append(attribute)
             }
         }
@@ -614,20 +615,15 @@ extension Compilation {
                 }
             }
 
-            // 'pack(into:)' and 'pack(into:against:)' share a name, and are
-            // told apart by their labels: one the type declares is not made.
-            var declared = false
-            for existing in type.members(named: memberName) {
-                guard let f = existing as? FunctionSymbol else {
-                    declared = true
-                    break
+            // One the type declares is not made: the very member, not
+            // another of its name (#2604).
+            let declared = type.members(named: memberName).contains(where: { existing in
+                guard let f = existing as? FunctionSymbol, self.derivedByFunction[f] == none else {
+                    return false
                 }
 
-                if derivedByFunction[f] == none && (!packs || Compilation.hasLabels(f, Compilation.packLabels(member))) {
-                    declared = true
-                    break
-                }
-            }
+                return self.isDerivable(f, member, type, selfType)
+            })
 
             if declared {
                 // An implied '==' the type already has is the one to use.
@@ -683,14 +679,80 @@ extension Compilation {
         return SerializeOptions.check(type, { self.reportDeclaration(.ERR_CannotDerive, $0, $1) })
     }
 
-    /// The labels of a member of BitPackable: what tells its two 'pack's,
-    /// and two 'unpack's, apart.
-    static fn packLabels(_ member: DerivedMember) -> String[] {
+    /// Whether a method or an operator the type declares is the one
+    /// '@derive' would make, in what tells two of a name apart: static or
+    /// not, its type parameters, and its parameters' labels and types. A
+    /// 'hash(seed:)', or an '==' of the type and an 'Int', stands beside the
+    /// derived one.
+    fn isDerivable(_ function: FunctionSymbol, _ member: DerivedMember, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> Bool {
+        if member == .Equals || member == .LessThan {
+            return function.functionKind == .Operator && function.parameters.count == 2 && function.parameters.allSatisfy({ self.takes($0, selfType, type) })
+        }
+
+        // An operator's name is no method's, nor the other way round.
+        let isGeneric = member == .Encode || member == .Decode || member == .Describe || member == .Parse
+        guard function.functionKind == .Ordinary, function.isStatic == Compilation.isDerivedStatic(member),
+            function.typeParameters.count == (isGeneric ? 1 : 0), Compilation.hasLabels(function, Compilation.derivedLabels(member)) else {
+            return false
+        }
+
+        // What each of those not generic takes first.
+        let first: TypeSymbol? = match member {
+            case .Hash                   => getModule("Sable.Core")?.type(named: "Hasher")
+            case .Arbitrary              => testingType("Choices")
+            case .Pack, .PackAgainst     => bitPackingType("BitWriter")
+            case .Unpack, .UnpackAgainst => bitPackingType("BitReader")
+            case .Rules                  => validationType("Rules")?.construct([selfType])
+            default                      => none
+        }
+
+        if let wanted = first, !takes(function.parameters[0], wanted, type) {
+            return false
+        }
+
+        return function.parameters.count < 2 || takes(function.parameters[1], selfType, type)
+    }
+
+    /// Whether a parameter is of the type. A type written as an associated
+    /// type of a parameter's, 'T.Item', is not one, and is left alone: what
+    /// 'T' conforms to is not bound yet.
+    fn takes(_ parameter: ParameterSymbol, _ wanted: TypeSymbol, _ type: NamedTypeSymbol) -> Bool {
+        if let written = parameter.declaringSyntax.first, let syntax = ParameterSyntax.cast(written) {
+            var parameters = type.typeParameters
+            parameters.append(contentsOf: (parameter.containingSymbol as? FunctionSymbol)?.typeParameters ?? [])
+            for node in syntax.type.node.descendantNodesAndSelf() {
+                guard let name = QualifiedNameSyntax.cast(node) else {
+                    continue
+                }
+
+                let text = name.node.text.trimmed()
+                if parameters.contains(where: { text.hasPrefix($0.name + ".") }) {
+                    return false
+                }
+            }
+        }
+
+        return parameter.type.equals(wanted)
+    }
+
+    static fn isDerivedStatic(_ member: DerivedMember) -> Bool {
         return match member {
-            case .Pack        => ["into"]
-            case .PackAgainst => ["into", "against"]
-            case .Unpack      => ["from"]
-            default           => ["from", "against"]
+            case .Equals, .LessThan, .Decode, .Describe, .Arbitrary, .Rules, .Unpack, .UnpackAgainst, .Cases, .Parse => true
+            default                                                                                                  => false
+        }
+    }
+
+    /// The labels of the member '@derive' makes, which for BitPackable's are
+    /// what tells its two 'pack's, and two 'unpack's, apart.
+    static fn derivedLabels(_ member: DerivedMember) -> String[] {
+        return match member {
+            case .Hash, .Pack                 => ["into"]
+            case .Encode, .Describe           => ["to"]
+            case .Decode, .Arbitrary, .Unpack => ["from"]
+            case .PackAgainst                 => ["into", "against"]
+            case .UnpackAgainst               => ["from", "against"]
+            case .Rules, .Parse               => ["_"]
+            default                           => []
         }
     }
 
@@ -740,7 +802,7 @@ extension Compilation {
     fn declareDerivedMember(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol, _ member: DerivedMember, _ attribute: AttributeSyntax, _ hasher: NamedTypeSymbol?) -> FunctionSymbol {
         let isOperator = member == .Equals || member == .LessThan
         let function = FunctionSymbol(Compilation.derivedName(member), type, attribute.node, type.declaredAccessibility, isOperator ? .Operator : .Ordinary)
-        function.isStatic = isOperator || member == .Decode || member == .Describe || member == .Arbitrary || member == .Rules || member == .Unpack || member == .UnpackAgainst
+        function.isStatic = Compilation.isDerivedStatic(member)
 
         // 'pack(into writer: inout BitWriter)', 'static unpack(from reader:
         // inout BitReader) throws(BitReadError) -> Self', and each with
@@ -773,7 +835,6 @@ extension Compilation {
 
         // 'static cases() -> Self[]'.
         if member == .Cases {
-            function.isStatic = true
             function.parameters = []
             function.returnTypeResolver = { ArrayTypeSymbol(selfType, .Grow) }
             type.addMember(function)
@@ -782,7 +843,6 @@ extension Compilation {
 
         // 'static parse<S: StringProtocol>(_ text: S) throws(ParseError) -> Self'.
         if member == .Parse {
-            function.isStatic = true
             let text = TypeParameterSymbol("S", function, none, 0)
             if let stringProtocol = coreProtocol("StringProtocol") {
                 text.constraints = [stringProtocol]
@@ -928,7 +988,7 @@ extension Compilation {
             }
 
             let what = owner == none ? "its field '\(field)'" : "the payload '\(field)' of its case '\(owner!)'"
-            let message = "'\(type.name)' cannot derive '\(proto.name)': \(what) is of type '\(fieldType.toDisplayString())', which is not '\(proto.name)'"
+            let message = "'\(type.name)' cannot derive '\(proto.name)': \(what) is of type '\(fieldType.toDisplayString())'\(DerivedConformance.culprit(fieldType, proto)), which is not '\(proto.name)'"
             reportDeclaration(.error(.ERR_DerivedFieldDoesNotConform, at, message), tree)
         }
     }
@@ -984,7 +1044,36 @@ struct DerivedConformance {
             return DerivedConformance.fieldConforms(array.elementType, proto, context)
         }
 
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy({ DerivedConformance.fieldConforms($0, proto, context) })
+        }
+
         return false
+    }
+
+    /// The element of a tuple, or of a tuple an optional or an array holds,
+    /// that keeps a field from conforming: ", whose element '1' is of type
+    /// 'Tag'", or nothing where the field holds no tuple of the kind.
+    static fn culprit(_ type: TypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence? = none) -> String {
+        if proto.name != "Equatable" {
+            return ""
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return DerivedConformance.culprit(optional.underlyingType, proto, context)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return DerivedConformance.culprit(array.elementType, proto, context)
+        }
+
+        guard let tuple = type as? TupleTypeSymbol, let at = tuple.elementTypes.firstIndex(where: { !DerivedConformance.fieldConforms($0, proto, context) }) else {
+            return ""
+        }
+
+        let element = tuple.elementTypes[at]
+        let inner = DerivedConformance.culprit(element, proto, context)
+        return inner.isEmpty ? ", whose element '\(tuple.elementNames[at] ?? "\(at)")' is of type '\(element.toDisplayString())'" : inner
     }
 
     /// What a derived member reads: a struct's stored fields, or every

@@ -73,6 +73,7 @@ public final class CoreTypes {
     var rangeExpressionKnown: NamedTypeSymbol? = none
     var collectionKnown: NamedTypeSymbol? = none
     var sequenceKnown: NamedTypeSymbol? = none
+    var comparableKnown: NamedTypeSymbol? = none
     var asyncSequenceKnown: NamedTypeSymbol? = none
     var dictionaryKnown: NamedTypeSymbol? = none
     var simdKnown: NamedTypeSymbol? = none
@@ -457,6 +458,68 @@ public final class CoreTypes {
             }
 
             return sequenceKnown
+        }
+    }
+
+    /// 'Comparable', whose extension gives '>', '<=' and '>=' in terms of
+    /// '<': declared in lib/Sable.Core/Equatable.sb.
+    var comparable: NamedTypeSymbol? {
+        get {
+            if comparableKnown == none {
+                comparableKnown = declaredProtocol("Comparable")
+            }
+
+            return comparableKnown
+        }
+    }
+
+    /// Whether an operator is the default Sable.Core itself gives a
+    /// 'Comparable', which says what follows from '<' and is therefore
+    /// replaced by the derivation. Any other protocol's default says what
+    /// it says, and is called (#2264).
+    public fn followsFromLess(_ method: FunctionSymbol) -> Bool {
+        guard let extended = method.containingSymbol as? ExtensionSymbol, let known = comparable, let home = extended.declaringModule else {
+            return false
+        }
+
+        return home === unit && extended.extendedType.originalDefinition === known
+    }
+
+    /// Whether the compiler itself applies an operator a protocol requires
+    /// to values of a type, with no function that stands for it: what of a
+    /// builtin type, and the '==' and '!=' of an enum or of a union whose
+    /// cases carry nothing, by case. Only where every operand is 'Self', and
+    /// the result what the operator gives (#2263).
+    public fn appliesBuiltin(_ requirement: FunctionSymbol, to type: NamedTypeSymbol) -> Bool {
+        guard requirement.functionKind == .Operator, let proto = (requirement.containingSymbol as? NamedTypeSymbol)?.originalDefinition, let own = proto.selfTypeParameter,
+            requirement.parameters.allSatisfy({ $0.type === own && !$0.isByReference }) else {
+            return false
+        }
+
+        let givesBool = requirement.returnType.equals(bool)
+        let givesSelf = requirement.returnType === own || requirement.returnType.equals(type)
+        if requirement.parameters.count == 1 {
+            return requirement.fixity == .Prefix && givesSelf && match requirement.name {
+                case "!"      => type.equals(bool)
+                case "~"      => isInteger(type)
+                case "-", "+" => isNumeric(type)
+                default       => false
+            }
+        }
+
+        guard requirement.parameters.count == 2 else {
+            return false
+        }
+
+        let isCases = type.typeKind == .Enum || type.typeKind == .Union && !type.members.contains(where: { ($0 as? UnionCaseSymbol)?.hasPayload ?? false })
+        return match requirement.name {
+            case "==", "!="           => givesBool && (isCases || isNumeric(type) || type.equals(bool) || type.equals(char) || type.equals(string))
+            case "<", ">", "<=", ">=" => givesBool && (isNumeric(type) || type.equals(char))
+            case "+"                  => givesSelf && (isNumeric(type) || type.equals(string))
+            case "-", "*", "/", "%"   => givesSelf && isNumeric(type)
+            case "&", "|", "^"        => givesSelf && (isInteger(type) || type.equals(bool))
+            case "<<", ">>"           => givesSelf && isInteger(type)
+            default                   => false
         }
     }
 

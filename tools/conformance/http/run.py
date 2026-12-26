@@ -102,10 +102,19 @@ def h2spec(program, ports):
     with tempfile.TemporaryDirectory(prefix="sable-h2spec-") as directory:
         for name, port, extra in zip(names, ports, flags):
             report = pathlib.Path(directory) / f"{port}.xml"
-            subprocess.run([program, "-h", "127.0.0.1", "-p", str(port), "-o", "5", "-j", str(report)] + extra,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+            status = subprocess.run([program, "-h", "127.0.0.1", "-p", str(port), "-o", "5", "-j", str(report)] + extra,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600).returncode
             passed, expected, skipped, bad = 0, 0, 0, []
-            for case in ElementTree.parse(report).getroot().iter("testcase"):
+            if not report.exists():
+                print(f"h2spec, {name}: it ended with {status} and wrote no report")
+                failed += 1
+                continue
+            cases = list(ElementTree.parse(report).getroot().iter("testcase"))
+            if not cases:
+                print(f"h2spec, {name}: it ended with {status} and its report has no case")
+                failed += 1
+                continue
+            for case in cases:
                 what = (case.get("package"), case.get("classname"))
                 error = case.find("error")
                 if error is None:
@@ -139,7 +148,12 @@ def redbot(command, host, port, asset):
             print(f"  {path}: REDbot said nothing to read: {done.stderr.decode(errors='replace').strip()[-300:]}")
             failed += 1
             continue
-        notes = [note for entry in entries for note in entry.get("_red_messages", [])]
+        # An answer looked at has notes, if only good ones.
+        notes = [note for entry in entries for note in entry.get("_red_messages") or []]
+        if done.returncode != 0 or not notes:
+            print(f"  {path}: REDbot ended with {done.returncode} and has {len(notes)} notes of {len(entries)} answers: {done.stderr.decode(errors='replace').strip()[-300:]}")
+            failed += 1
+            continue
         bad = [note for note in notes if note.get("level") == "BAD"
                or (note.get("level") == "WARN" and note.get("note_id") not in ALLOWED_WARNINGS)]
         for note in bad:

@@ -23,28 +23,81 @@ enum TomlOrigin {
     Inline
 }
 
-// A value of a TOML document, and where in the text it is.
+// A value that is neither an array nor a table, and where it is written.
+struct TomlScalar {
+    let value: TomlValue
+    let start: Int
+    let end: Int
+}
+
+// Where a table's member that is no array or table is written: its 'key =
+// value', and where it is a statement, on lines of its own, where what is
+// between it and the one before starts, and where its last line ends, with
+// its comment and line break; -1 where it is not.
+struct TomlLine {
+    let itemStart: Int
+    var leadStart: Int = -1
+    var lineEnd: Int = -1
+}
+
+// An array's element or a table's member. One that is no array or table
+// itself has no object of its own: an array may have millions.
+union TomlPart {
+    Scalar(TomlScalar)
+    Node(TomlNode)
+
+    var value: TomlValue {
+        get {
+            return match self {
+                case .Scalar(let scalar) => scalar.value
+                case .Node(let node)     => node.value
+            }
+        }
+    }
+
+    // Where it is written; -1 for a table under a header.
+    var start: Int {
+        get {
+            return match self {
+                case .Scalar(let scalar) => scalar.start
+                case .Node(let node)     => node.start
+            }
+        }
+    }
+
+    var end: Int {
+        get {
+            return match self {
+                case .Scalar(let scalar) => scalar.end
+                case .Node(let node)     => node.end
+            }
+        }
+    }
+
+    var kindName: String {
+        get {
+            return match self {
+                case .Scalar(let scalar) => scalar.value.kindName
+                case .Node(let node)     => node.kindName
+            }
+        }
+    }
+}
+
+// A table or an array of a TOML document, and where in the text it is; or,
+// made only as TomlDocument asks for it, any other value.
 final class TomlNode {
     let origin: TomlOrigin
 
     // How many tables and arrays it is in.
     let depth: Int
+    let isArray: Bool
+
+    // Made by [[header]] lines rather than written as a value.
+    let isTableArray: Bool
 
     // A value that is neither an array nor a table.
     var scalar: TomlValue? = none
-
-    // A finite float's digits, of which the F64 may not hold all, in JSON's
-    // grammar.
-    var digits: String? = none
-    var isArray: Bool = false
-
-    // Made by [[header]] lines rather than written as a value.
-    var isTableArray: Bool = false
-
-    // A table's keys and values, or an array's elements.
-    var keys: String[] = []
-    var children: TomlNode[] = []
-    var places: Dictionary<String, Int> = Dictionary()
 
     // Where the value is written, -1 for one that is not in one place.
     var start: Int = -1
@@ -67,38 +120,91 @@ final class TomlNode {
     // Where the last of its statements starts.
     var lastStatement: Int = -1
 
-    // The items of an array or an inline table: an inline table's as they
-    // are written, a dotted key's once.
+    // An array's elements, or a table's values with the key of each, and
+    // where each that has no object is written.
+    var parts: TomlPart[] = []
+    var keys: String[] = []
+    var lines: TomlLine[] = []
+    var places: Dictionary<String, Int> = Dictionary()
+
+    // Where the items of an inline table start and end, as they are written,
+    // a dotted key's once.
     var itemStarts: Int[] = []
     var itemEnds: Int[] = []
 
-    init(origin: TomlOrigin, depth: Int) {
-        self.origin = origin
-        self.depth = depth
-    }
+    // The document's text, for a float's digits: the document's own table's
+    // alone.
+    var source: U8[]? = none
 
     // A dotted key or a header has made a table of it since: an implicit
     // one, defined.
     var defined: TomlOrigin? = none
+
+    init(origin: TomlOrigin, depth: Int, isArray: Bool = false, isTableArray: Bool = false) {
+        self.origin = origin
+        self.depth = depth
+        self.isArray = isArray
+        self.isTableArray = isTableArray
+    }
 
     // What the table is now.
     var state: TomlOrigin => defined ?? origin
 
     var isTable: Bool => origin != .Value
 
-    // The child of the key, in a table.
-    fn child(_ key: String) -> TomlNode? {
+    // The value or element there as a node, which is made for one that has
+    // none.
+    fn node(_ index: Int) -> TomlNode {
+        match parts[index] {
+            case .Node(let node) => return node
+            case .Scalar(let scalar) => {
+                let made = TomlNode(origin: .Value, depth: depth + 1)
+                made.scalar = scalar.value
+                made.start = scalar.start
+                made.end = scalar.end
+                made.itemStart = scalar.start
+                if !isArray {
+                    let line = lines[index]
+                    made.itemStart = line.itemStart
+                    made.isStatement = line.lineEnd >= 0
+                    made.leadStart = line.leadStart
+                    made.lineEnd = line.lineEnd
+                }
+
+                return made
+            }
+        }
+    }
+
+    // How many items an array or an inline table has, and where they are.
+    var itemCount: Int => isArray ? parts.count : itemStarts.count
+
+    fn itemStart(_ index: Int) -> Int {
+        return isArray ? parts[index].start : itemStarts[index]
+    }
+
+    fn itemEnd(_ index: Int) -> Int {
+        return isArray ? parts[index].end : itemEnds[index]
+    }
+
+    // The value of the key, in a table.
+    fn part(_ key: String) -> TomlPart? {
         if let place = places[key] {
-            return children[place]
+            return parts[place]
         }
 
         return none
     }
 
-    fn add(_ key: String, _ node: TomlNode) {
-        places[key] = children.count
+    fn child(_ key: String) -> TomlNode? {
+        return places[key].map({ self.node($0) })
+    }
+
+    fn add(_ key: String, _ part: TomlPart, at itemStart: Int = -1) {
+        places[key] = parts.count
         keys.append(key)
-        children.append(node)
+        parts.append(part)
+        lines.append(TomlLine(itemStart: itemStart))
     }
 
     // What an error calls it.
@@ -124,8 +230,9 @@ final class TomlNode {
             }
 
             var items: TomlValue[] = []
-            for child in children {
-                items.append(child.value)
+            items.reserveCapacity(parts.count)
+            for part in parts {
+                items.append(part.value)
             }
 
             return .Array(items: items)
@@ -135,8 +242,8 @@ final class TomlNode {
     var table: TomlTable {
         get {
             var made = TomlTable()
-            for i in 0..<keys.count {
-                made[keys[i]] = children[i].value
+            for i in 0..<parts.count {
+                made[keys[i]] = parts[i].value
             }
 
             return made

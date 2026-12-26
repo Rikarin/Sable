@@ -68,7 +68,7 @@ public final class XmlEncoder: Encoder {
     /// The XML written.
     public fn text() throws(SerializeError) -> String {
         if !rooted {
-            throw .InvalidValue(path: "$", reason: "nothing was written")
+            throw invalid("nothing was written")
         }
 
         do {
@@ -78,20 +78,72 @@ public final class XmlEncoder: Encoder {
         }
     }
 
-    // The writer's error, as the value's.
-    fn failed(_ error: XmlError) -> SerializeError {
-        return .InvalidValue(path: "$", reason: error.description())
+    /// Where the value encoded next goes: `$.items[3].name`. An element is
+    /// known by its name, a map's entry by its key and a sequence's by its
+    /// place, as the decoder has them.
+    public var path: String {
+        get {
+            var path = openPath(writer.openNames.count)
+            if let attribute = pendingAttribute {
+                path += jsonPathKey(attribute)
+            } else if pendingText {
+                path += jsonPathKey("#text")
+            } else if let key = pendingKey ?? pendingName {
+                path += jsonPathKey(key)
+            } else if let last = kinds.last, last {
+                path += "[\(writer.children)]"
+            }
+
+            return path
+        }
+    }
+
+    // Of each element that holds others, whether it is a sequence's.
+    var kinds: Bool[] {
+        get {
+            var kinds: Bool[] = []
+            for i in 0..<sequences.count {
+                if !flattened[i] {
+                    kinds.append(sequences[i])
+                }
+            }
+
+            return kinds
+        }
+    }
+
+    // The path of as many of the elements open.
+    fn openPath(_ count: Int) -> String {
+        var path = "$"
+        let kinds = self.kinds
+        let open = writer.open()
+        for i in 1..<count.max(1) {
+            if i - 1 < kinds.count && kinds[i - 1] {
+                path += "[\(open[i].index)]"
+            } else {
+                path += jsonPathKey(open[i].key ?? open[i].name)
+            }
+        }
+
+        return path
+    }
+
+    // The writer's error, as the value's whose element is open, or its
+    // attribute's of that name.
+    fn failed(_ error: XmlError, at attribute: String? = none) -> SerializeError {
+        let path = openPath(writer.openNames.count)
+        return .InvalidValue(path: path + (attribute.map { jsonPathKey($0) } ?? ""), reason: error.description())
     }
 
     // A new element started for the value written next; the key, if it is
     // a map's entry, is for the caller to write.
     fn element(_ fallback: String) throws(SerializeError) {
         if flattening {
-            throw .InvalidValue(path: "$", reason: "only a struct or a map can be flattened")
+            throw invalid("only a struct or a map can be flattened")
         }
 
         if pendingAttribute != none || pendingText {
-            throw .InvalidValue(path: "$", reason: "an attribute or text that is not a scalar")
+            throw invalid("an attribute or text that is not a scalar")
         }
 
         var name = fallback
@@ -103,11 +155,9 @@ public final class XmlEncoder: Encoder {
             name = "item"
         }
 
-        pendingName = none
-        pendingCase = false
         if sequences.isEmpty {
             if rooted {
-                throw .InvalidValue(path: "$", reason: "a second root value")
+                throw invalid("a second root value")
             }
 
             rooted = true
@@ -116,19 +166,23 @@ public final class XmlEncoder: Encoder {
         do {
             try writer.startElement(name)
         } catch {
-            throw failed(error)
+            throw invalid(error.description())
         }
+
+        pendingName = none
+        pendingCase = false
     }
 
     // The entry's key, on the element just started.
     fn key() throws(SerializeError) {
         if let key = pendingKey {
-            pendingKey = none
             do {
                 try writer.setAttribute("key", key)
             } catch {
-                throw failed(error)
+                throw .InvalidValue(path: openPath(writer.openNames.count - 1) + jsonPathKey(key), reason: error.description())
             }
+
+            pendingKey = none
         }
     }
 
@@ -138,7 +192,7 @@ public final class XmlEncoder: Encoder {
             do {
                 try writer.setAttribute(attribute, text, from: 1)
             } catch {
-                throw failed(error)
+                throw failed(error, at: attribute)
             }
 
             return
@@ -218,7 +272,7 @@ public final class XmlEncoder: Encoder {
     public fn encodeNull() throws(SerializeError) {
         if let attribute = pendingAttribute, writer.attributeAt(attribute, from: 1) >= 0 {
             // Left out, it would be read as what the other holds.
-            throw .InvalidValue(path: "$", reason: "the attribute '\(attribute.dropFirst(1))' is there already")
+            throw invalid("the attribute '\(attribute.dropFirst(1))' is there already")
         }
 
         if pendingName != none && pendingKey == none && !pendingCase || pendingAttribute != none || pendingText {
@@ -237,7 +291,7 @@ public final class XmlEncoder: Encoder {
 
         try key()
         do {
-            try writer.attribute("xsi:nil", "true", namespace: xmlNamespaceXsi)
+            try writer.write(attribute: "xsi:nil", "true")
             try writer.endElement()
         } catch {
             throw failed(error)
@@ -345,7 +399,10 @@ public final class XmlEncoder: Encoder {
 
     /// The entry's key, as its `key` attribute.
     public fn encodeKey(_ key: String) throws(SerializeError) {
-        try names.add(key)
+        if !names.add(key) {
+            throw invalid(MemberNames.twice(key))
+        }
+
         pendingName = "entry"
         pendingKey = key
     }
@@ -361,7 +418,10 @@ public final class XmlEncoder: Encoder {
     /// The field's name: an element's, an attribute's after `@`, or the
     /// element's text for `#text`.
     public fn encodeField(_ key: String) throws(SerializeError) {
-        try names.add(key)
+        if !names.add(key) {
+            throw invalid(MemberNames.twice(key))
+        }
+
         pendingCase = false
         if key.hasPrefix("@") {
             pendingAttribute = key
@@ -377,7 +437,10 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn flattenNext() throws(SerializeError) {
-        try names.flattenNext()
+        if !names.flattenNext() {
+            throw invalid(MemberNames.counted)
+        }
+
         flattening = true
     }
 
@@ -389,7 +452,10 @@ public final class XmlEncoder: Encoder {
     /// An element around one of the case's name, which holds the payload.
     public fn beginCase(_ name: String, of type: String) throws(SerializeError) {
         try enter(type, sequence: false, 1)
-        try names.add(name)
+        if !names.add(name) {
+            throw invalid(MemberNames.twice(name))
+        }
+
         pendingName = name
         pendingCase = true
     }

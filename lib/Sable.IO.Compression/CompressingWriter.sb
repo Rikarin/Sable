@@ -7,6 +7,10 @@ import Sable.IO
 /// with their own encoders. `finish()` writes the end of the stream; letting
 /// go of the writer does too, where nothing is left to report a failure to.
 ///
+/// Once the writer it writes to has thrown, the stream has a hole: the error
+/// is thrown again by every `write`, `flush` and `finish` after it, and
+/// letting go writes nothing.
+///
 /// ```sable
 /// let writer = GzipWriter(MemoryStream())
 /// try! writer.write([1, 2, 3])
@@ -20,6 +24,9 @@ public final class CompressingWriter<Encoder: Compressor, Inner: Writer>: Writer
     public var inner: Inner
     var isFinished: Bool
 
+    // What the writer written to threw first.
+    var failure: IoError? = none
+
     /// Compressing by the encoder, and writing to the writer.
     public init(_ inner: Inner, encoder: Encoder = Encoder()) {
         self.inner = inner
@@ -28,7 +35,7 @@ public final class CompressingWriter<Encoder: Compressor, Inner: Writer>: Writer
     }
 
     deinit {
-        if !isFinished {
+        if !isFinished && failure == none {
             var buffer = ByteBuffer()
             encoder.finish(into: &buffer)
             try? inner.write(buffer.bytes)
@@ -37,29 +44,53 @@ public final class CompressingWriter<Encoder: Compressor, Inner: Writer>: Writer
     }
 
     public fn write(_ bytes: U8[:]) throws(IoError) {
+        if let failure = failure {
+            throw failure
+        }
+
         precondition(!isFinished, "writing after the end of the stream")
         var buffer = ByteBuffer()
         encoder.compress(bytes, into: &buffer)
         if !buffer.isEmpty {
-            try inner.write(buffer.bytes)
+            try give(buffer.bytes)
+        }
+    }
+
+    // The bytes written on, or a failure to that is thrown from now on: how
+    // much of them the writer took is not known, so that neither they nor
+    // what comes after them can be written.
+    fn give(_ bytes: U8[:]) throws(IoError) {
+        do {
+            try inner.write(bytes)
+        } catch {
+            failure = error
+            throw error
         }
     }
 
     /// Everything written so far written on, so that it can be decompressed:
     /// at some cost in size.
     public fn flush() throws(IoError) {
+        if let failure = failure {
+            throw failure
+        }
+
         if !isFinished {
             var buffer = ByteBuffer()
             encoder.flush(into: &buffer)
-            try inner.write(buffer.bytes)
+            try give(buffer.bytes)
         }
 
-        try inner.flush()
+        try flushInner()
     }
 
     /// The end of the stream written, and the writer flushed. Nothing can be
     /// written after; finishing again does nothing.
     public fn finish() throws(IoError) {
+        if let failure = failure {
+            throw failure
+        }
+
         if isFinished {
             return
         }
@@ -67,7 +98,16 @@ public final class CompressingWriter<Encoder: Compressor, Inner: Writer>: Writer
         isFinished = true
         var buffer = ByteBuffer()
         encoder.finish(into: &buffer)
-        try inner.write(buffer.bytes)
-        try inner.flush()
+        try give(buffer.bytes)
+        try flushInner()
+    }
+
+    fn flushInner() throws(IoError) {
+        do {
+            try inner.flush()
+        } catch {
+            failure = error
+            throw error
+        }
     }
 }

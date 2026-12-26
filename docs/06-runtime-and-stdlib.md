@@ -4671,8 +4671,10 @@ a reference-counted runtime (#244):
   open, and every thread's stack every few milliseconds into a speedscope
   file: a thread of the program's own takes them while the trace runs
   (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
-  and Linux, a suspension on Windows), keeps their addresses, and names each
-  once as the trace takes them. The trace takes the events and the stacks
+  and Linux, a suspension on Windows), keeps their addresses with the one time
+  the round was taken at, and names each
+  once as the trace takes them. A sample weighs the time to the next round,
+  whatever was asked for: a round is late by what taking it costs. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
   it leaves what it gave until then written, and the trace says it exited;
   one that is itself stopped early leaves a trace that ends as the next

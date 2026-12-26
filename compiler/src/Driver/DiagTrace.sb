@@ -76,10 +76,50 @@ struct DiagTraceSamples {
         return false
     }
 
+    /// The times samples were taken at, one for all the threads', in order.
+    var rounds: Int[] {
+        get {
+            var times: Int[] = []
+            for time in samples.map({ $0.microseconds }).sorted() {
+                if times.isEmpty || times[times.count - 1] != time {
+                    times.append(time)
+                }
+            }
+
+            return times
+        }
+    }
+
+    /// What a sample taken at each time stands for (#3043): the time to the
+    /// next, whatever the interval asked for, as a round is late by what
+    /// taking it costs and by the timer's step; the last as the one before
+    /// it, and one alone the interval.
+    fn weights(_ interval: Int) -> [Int: Int] {
+        let times = rounds
+        var weights: [Int: Int] = [:]
+        for (i, time) in times.enumerated() {
+            weights[time] = i + 1 < times.count ? times[i + 1] - time : i > 0 ? time - times[i - 1] : interval
+        }
+
+        return weights
+    }
+
+    /// How far apart the samples were, where that is twice the interval asked
+    /// for or more; none where it was kept to, or nothing tells.
+    fn keptInstead(of interval: Int) -> Int? {
+        let times = rounds
+        if times.count < 2 {
+            return none
+        }
+
+        let kept = (times[times.count - 1] - times[0]) / (times.count - 1)
+        return kept >= interval * 2 ? kept : none
+    }
+
     /// The samples as a speedscope file (https://www.speedscope.app): one
     /// sampled profile, each sample's stack from its outermost frame, each
-    /// weighing the interval they were taken at; those of threads waiting
-    /// left out unless 'waiting'.
+    /// weighing the time it stands for; those of threads waiting left out
+    /// unless 'waiting'.
     fn speedscope(_ pid: Int, _ interval: Int, _ waiting: Bool) -> String {
         var kept: (microseconds: Int, frames: String[])[] = []
         for sample in samples {
@@ -118,6 +158,7 @@ struct DiagTraceSamples {
             json.append("{\"name\":\(JsonText.quoted(name))}")
         }
 
+        let standsFor = weights(interval)
         var start = 0
         var end = 0
         for (i, sample) in kept.enumerated() {
@@ -125,8 +166,9 @@ struct DiagTraceSamples {
                 start = sample.microseconds
             }
 
-            if i == 0 || sample.microseconds > end {
-                end = sample.microseconds
+            let until = sample.microseconds + (standsFor[sample.microseconds] ?? interval)
+            if i == 0 || until > end {
+                end = until
             }
         }
 
@@ -140,10 +182,9 @@ struct DiagTraceSamples {
             json.append("]")
         }
 
-        // Each sample stands for the time to the next of its thread: the interval.
         json.append("],\"weights\":[")
-        for i in 0..<kept.count {
-            json.append(i == 0 ? "\(interval)" : ",\(interval)")
+        for (i, sample) in kept.enumerated() {
+            json.append("\(i == 0 ? "" : ",")\(standsFor[sample.microseconds] ?? interval)")
         }
 
         json.append("]}]}")
@@ -285,6 +326,9 @@ extension DiagCommand {
 
             let left = allThreads ? "" : " (\(stacks.samples.count - working) of threads waiting left out)"
             Lines.error("sable diag: \(working) sample(s) of the threads' stacks written to \(samplesOutput)\(left)")
+            if let kept = stacks.keptInstead(of: microseconds) {
+                Lines.error("sable diag: they were taken every \(DiagCommand.milliseconds(kept)) ms, not every \(DiagCommand.milliseconds(microseconds)) ms, and are weighed by that")
+            }
         }
 
         return stopped == none ? 0 : 1
@@ -346,6 +390,12 @@ extension DiagCommand {
 
         json.append("]}")
         return json.build()
+    }
+
+    /// Microseconds as milliseconds, to a tenth from one on.
+    static fn milliseconds(_ microseconds: Int) -> String {
+        let shown = microseconds < 1000 ? microseconds : microseconds / 100 * 100
+        return SilPrinter.roundTrip(F64.converting(shown) / 1000.0)
     }
 
     /// A counter's name up to its first '.'.

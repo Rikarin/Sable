@@ -1,0 +1,791 @@
+module Compiler.SIL
+
+// Which operation a builtin is: its name, looked up once for each
+// instruction (BuiltinInst.operation), where the interpreter compared it with
+// some hundred others each time the instruction ran (#1942).
+//
+// One of its own for each builtin SilInterpreter.perform does itself; for
+// those a file of its own does (the threads', the network's), that they are
+// its; and for arithmetic, which operation on numbers of which type.
+// BuiltinOperationTests.sb asks it of every name there is.
+
+import Sable.Collections
+
+/// A type arithmetic is of, as a builtin's name ends with it.
+@derive(CaseIterable, Equatable)
+public enum NumberKind {
+    Int
+    I8
+    I16
+    I32
+    I64
+    U8
+    U16
+    U32
+    U64
+    UInt
+    I128
+    U128
+    F64
+    F32
+    F16
+    BF16
+    Bool
+    Char
+
+    public var type: SilType {
+        get {
+            match self {
+                case .Int  => return .int
+                case .I8   => return .i8
+                case .I16  => return .i16
+                case .I32  => return .i32
+                case .I64  => return .i64
+                case .U8   => return .u8
+                case .U16  => return .u16
+                case .U32  => return .u32
+                case .U64  => return .u64
+                case .UInt => return .uInt
+                case .I128 => return .i128
+                case .U128 => return .u128
+                case .F64  => return .f64
+                case .F32  => return .f32
+                case .F16  => return .f16
+                case .BF16 => return .bf16
+                case .Bool => return .bool
+                case .Char => return .char
+            }
+        }
+    }
+}
+
+/// An operation on numbers, a name's part before the type's: 'add' of
+/// 'add_Int'.
+@derive(CaseIterable, Equatable)
+public enum ArithmeticOperation {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    And
+    Or
+    Xor
+    Not
+    Shl
+    Shr
+    Min
+    Max
+    Neg
+    Abs
+    Equal
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+    Select
+    WrappingAdd
+    WrappingSub
+    WrappingMul
+    WrappingNeg
+    WrappingAbs
+
+    public var name: String {
+        get {
+            match self {
+                case .Add            => return "add"
+                case .Sub            => return "sub"
+                case .Mul            => return "mul"
+                case .Div            => return "div"
+                case .Rem            => return "rem"
+                case .And            => return "and"
+                case .Or             => return "or"
+                case .Xor            => return "xor"
+                case .Not            => return "not"
+                case .Shl            => return "shl"
+                case .Shr            => return "shr"
+                case .Min            => return "min"
+                case .Max            => return "max"
+                case .Neg            => return "neg"
+                case .Abs            => return "abs"
+                case .Equal          => return "cmp_eq"
+                case .NotEqual       => return "cmp_ne"
+                case .Less           => return "cmp_lt"
+                case .LessOrEqual    => return "cmp_le"
+                case .Greater        => return "cmp_gt"
+                case .GreaterOrEqual => return "cmp_ge"
+                case .Select         => return "select"
+                case .WrappingAdd    => return "wrapping_add"
+                case .WrappingSub    => return "wrapping_sub"
+                case .WrappingMul    => return "wrapping_mul"
+                case .WrappingNeg    => return "wrapping_neg"
+                case .WrappingAbs    => return "wrapping_abs"
+            }
+        }
+    }
+
+    /// Whether it traps where an integer's result does not fit, or there is
+    /// none.
+    public var mayTrap: Bool {
+        get {
+            match self {
+                case .Add, .Sub, .Mul, .Div, .Rem, .Shl, .Shr, .Neg, .Abs => return true
+                default                                                   => return false
+            }
+        }
+    }
+}
+
+/// What the numeric protocols (FixedWidthInteger, BinaryFloatingPoint) are
+/// made of, as ArithmeticOperation.
+@derive(CaseIterable, Equatable)
+public enum NumericIntrinsic {
+    CountLeadingZeros
+    CountTrailingZeros
+    CountOnes
+    ByteSwap
+    BitReverse
+    RotateLeft
+    RotateRight
+    AddOverflow
+    SubOverflow
+    MulOverflow
+    AddSaturating
+    SubSaturating
+    MulHigh
+    Sqrt
+    Floor
+    Ceil
+    Trunc
+    NextUp
+    Round
+    RoundEven
+    Copysign
+    Minimum
+    Maximum
+    Remainder
+    Fma
+    Scale
+    Exponent
+
+    public var name: String {
+        get {
+            match self {
+                case .CountLeadingZeros  => return "count_leading_zeros"
+                case .CountTrailingZeros => return "count_trailing_zeros"
+                case .CountOnes          => return "count_ones"
+                case .ByteSwap           => return "byte_swap"
+                case .BitReverse         => return "bit_reverse"
+                case .RotateLeft         => return "rotate_left"
+                case .RotateRight        => return "rotate_right"
+                case .AddOverflow        => return "add_overflow"
+                case .SubOverflow        => return "sub_overflow"
+                case .MulOverflow        => return "mul_overflow"
+                case .AddSaturating      => return "add_saturating"
+                case .SubSaturating      => return "sub_saturating"
+                case .MulHigh            => return "mul_high"
+                case .Sqrt               => return "sqrt"
+                case .Floor              => return "floor"
+                case .Ceil               => return "ceil"
+                case .Trunc              => return "trunc"
+                case .NextUp             => return "next_up"
+                case .Round              => return "round"
+                case .RoundEven          => return "round_even"
+                case .Copysign           => return "copysign"
+                case .Minimum            => return "minimum"
+                case .Maximum            => return "maximum"
+                case .Remainder          => return "remainder"
+                case .Fma                => return "fma"
+                case .Scale              => return "scale"
+                case .Exponent           => return "exponent"
+            }
+        }
+    }
+}
+
+/// Which operation a builtin is.
+@derive(Equatable)
+public union BuiltinOperation {
+    /// Not looked up yet (BuiltinInst.operation); of a name nothing has, the
+    /// other.
+    Unasked
+    Unknown
+
+    /// 'add_Int', 'cmp_lt_F32'; 'count_ones_U8'; and a number of the first
+    /// type as the second, checked or its low bits kept.
+    Arithmetic(ArithmeticOperation, NumberKind)
+    Intrinsic(NumericIntrinsic, NumberKind)
+    Convert(NumberKind, NumberKind)
+    Wrap(NumberKind, NumberKind)
+
+    /// A call of the runtime's by the table's kinds (SilBuiltins.runtimeCallKinds),
+    /// by its place there.
+    RuntimeCall(Int)
+
+    // By family, the name saying the rest.
+    Print
+    TextOf
+    ProcessorHas
+    TaskRuntime
+    ProgramEnd
+    LocalExecutor
+    OfRuntimeAlone
+    Inline
+    Threads
+    Tasks
+    NetIntoSlice
+    FileIntoSlice
+    Net
+    Processes
+    Signals
+    FileSystem
+    Files
+    ClassConforms
+    GlobalAtExit
+    GlobalGone
+    GlobalEndUsed
+    GlobalSetUp
+    KeptField
+    ClassIs
+    Raw
+    Atomics
+    Epochs
+    Locks
+    Accesses
+    Simd
+    BytesLoad
+    BytesStore
+    BytesRandom
+    BytesSecureZero
+    FloatFunction
+    Metadata
+    OverflowAt
+    Overflowed
+    Bitcast
+    Carried
+    ExpressionError
+
+    // One each.
+    AddressBegin
+    AddressEnd
+    AddressMovedBack
+    AddressToInt
+    ArrayAddress
+    ArrayAddressUnique
+    ArrayAppend
+    ArrayAppendAll
+    ArrayAppendHoles
+    ArrayAppendRepeating
+    ArrayAppendRoom
+    ArrayAppendTaken
+    ArrayAppendUtf8
+    ArrayCapacity
+    ArrayClear
+    ArrayCount
+    ArrayElementAddr
+    ArrayElementAddrUnique
+    ArrayElementRef
+    ArrayEmpty
+    ArrayEndLend
+    ArrayGet
+    ArrayGetBorrowed
+    ArrayInitOnce
+    ArrayLendRange
+    ArrayLiteral
+    ArrayLiteralStack
+    ArrayMakeUnique
+    ArrayOfSlice
+    ArrayOfSliceTake
+    ArrayRemoveLast
+    ArrayReserve
+    ArrayReturnRange
+    ArraySet
+    ArraySetUnique
+    ArrayShares
+    ArraySlice
+    ArraySliceBorrowed
+    ArrayStoreSlice
+    ArrayTake
+    ArrayTakeOrCopy
+    ArrayTruncate
+    ArrayUnshare
+    BacktraceCapture
+    BlackBox
+    BytesCount
+    BytesFind
+    BytesFindAny
+    CAddress
+    CharFromInt
+    CharIsDigit
+    CharToInt
+    ClosureContext
+    ClosureContextBorrowed
+    CmpEqString
+    CmpNeString
+    CoverageHit
+    CryptoMontgomery
+    DebuggerAttached
+    DebuggerBreak
+    DiagnosticsEvent
+    EnumCase
+    EnumTakePayload
+    EnvAll
+    EnvBytes
+    EnvRemove
+    EnvSet
+    FixedLend
+    FixedLendEnd
+    FixedLendMut
+    FixedLendMutCopy
+    FixedLendSlice
+    FixedRepeating
+    FixedRestore
+    Forget
+    FunctionIs
+    HashSeed
+    HeapReport
+    IoArgument
+    IoArgumentBytes
+    IoArgumentCount
+    IoEnvironment
+    IoFileExists
+    IoIsDirectory
+    IoListDirectory
+    IoMakeDirectory
+    IoReadFile
+    IoReadLine
+    IoRemoveFile
+    IoSucceeded
+    IoWrite
+    IoWriteError
+    IoWriteFile
+    LentBack
+    LentKept
+    LentKeptView
+    LentKeptWithAddresses
+    MakeImmortal
+    Measurement
+    MemoryAllocations
+    MemoryCounting
+    MemoryStatistic
+    NoContext
+    ObjectAddress
+    ObjectKept
+    ObjectMovedOut
+    ObjectUnmade
+    PanicCatch
+    ProcessChangeDirectory
+    ProcessCurrentDirectory
+    ProcessErrorOutput
+    ProcessExecutablePath
+    ProcessId
+    ProcessNotify
+    ProcessService
+    ProcessStatus
+    ProfileCount
+    PtyAttach
+    PtyCall
+    PtyName
+    PtyOpen
+    RandomBits
+    RefIdentical
+    RefIsUnique
+    RegionAlloc
+    RegionCreate
+    RegionPop
+    RegionPush
+    RegionReset
+    Share
+    ShareAt
+    ShareGlobal
+    ShareGlobalAt
+    ShareInto
+    ShareIntoAt
+    SliceAddress
+    SliceEnd
+    SliceEndLend
+    SliceLendRange
+    SliceOf
+    SliceOfBorrowed
+    SliceOfTake
+    SliceReinterpret
+    SliceReturnRange
+    StringAppend
+    StringAt
+    StringBufferCopy
+    StringBufferGrow
+    StringBufferMake
+    StringBufferTake
+    StringBufferValid
+    StringCompare
+    StringConcat
+    StringConcatMany
+    StringCount
+    StringCountRange
+    StringCursorNext
+    StringCursorScalar
+    StringFromAsciiWords
+    StringFromChar
+    StringFromUtf8Unchecked
+    StringSlice
+    StringSplit
+    StringUtf8At
+    StringUtf8Bytes
+    StringUtf8Count
+    StringUtf8LastU64
+    StringUtf8Lend
+    StringUtf8LoadU64
+    StringUtf8Slice
+    SystemNumber
+    SystemText
+    TerminalIs
+    TerminalMode
+    TerminalRead
+    TerminalShow
+    TerminalSize
+    TerminalStyles
+    TimeMonotonic
+    TimeSleep
+    TimeSuspending
+    TimeWallClock
+    Trap
+    TrapExpected
+    TrapHookSet
+    TrapHookTake
+    TrapUncaught
+    TrustFree
+    TrustLoad
+    Unlikely
+    Utf8Validate
+    ValueBarrier
+    VectorBytes
+    Watchdog
+    WillThrow
+
+    /// Each name of one operation.
+    static let byName: Dictionary<String, BuiltinOperation> = BuiltinOperation.table()
+
+    /// The families, by what their names start with: a longer prefix before
+    /// one it starts with.
+    static let families: (String, BuiltinOperation)[] = [
+        ("print_", .Print),
+        ("string_from_", .TextOf),
+        ("sable_local_", .LocalExecutor),
+        ("sable_", .OfRuntimeAlone),
+        ("inline_", .Inline),
+        ("thread_", .Threads),
+        ("task_local_", .Threads),
+        ("task_", .Tasks),
+        ("async_", .Tasks),
+        ("net_", .Net),
+        ("process_", .Processes),
+        ("signal_", .Signals),
+        ("fs_", .FileSystem),
+        ("file_", .Files),
+        ("class_conforms:", .ClassConforms),
+        (SilBuiltins.keptFieldPrefix, .KeptField),
+        (SilBuiltins.classTest, .ClassIs),
+        ("raw_", .Raw),
+        ("atomic_", .Atomics),
+        ("epoch_", .Epochs),
+        ("lock_", .Locks),
+        ("rwlock_", .Locks),
+        ("condition_", .Locks),
+        ("access_", .Accesses),
+        (SimdBuiltins.namePrefix, .Simd),
+        ("bytes_load_", .BytesLoad),
+        ("bytes_store_", .BytesStore),
+        (FloatFunctions.namePrefix, .FloatFunction),
+        ("metadata_", .Metadata),
+        ("object_metadata", .Metadata),
+        ("callable_", .Metadata),
+        ("describe_", .Metadata),
+        ("value_witness_", .Metadata),
+        ("box_", .Metadata),
+        ("witness_", .Metadata),
+        ("opaque_", .Metadata),
+        ("opened_", .Metadata),
+        ("union_", .Metadata),
+        ("reconvene_", .Metadata),
+        ("overflow_at_", .OverflowAt),
+        ("overflowed_", .Overflowed),
+        ("bitcast_", .Bitcast),
+    ]
+
+    /// Those with a name of their own.
+    static let own: (String, BuiltinOperation)[] = [
+        ("sable_processor_has", .ProcessorHas),
+        ("sable_task_shield_enter", .TaskRuntime),
+        ("sable_task_shield_leave", .TaskRuntime),
+        ("sable_task_handle_canceled", .TaskRuntime),
+        ("sable_task_handle_finished", .TaskRuntime),
+        ("sable_tasks_ending", .ProgramEnd),
+        ("sable_task_background_sleep", .ProgramEnd),
+        ("bytes_net_receive_many", .NetIntoSlice),
+        ("bytes_net_read", .NetIntoSlice),
+        ("bytes_net_receive", .NetIntoSlice),
+        ("bytes_file_read", .FileIntoSlice),
+        (SilBuiltins.globalAtExit, .GlobalAtExit),
+        (SilBuiltins.globalGone, .GlobalGone),
+        (SilBuiltins.globalEndUsed, .GlobalEndUsed),
+        (SilBuiltins.globalSetUp, .GlobalSetUp),
+        ("bytes_from_raw", .Raw),
+        ("array_append_raw", .Raw),
+        ("bytes_random", .BytesRandom),
+        ("bytes_secure_zero", .BytesSecureZero),
+        ("generic_describe", .Metadata),
+        ("generic_debug_describe", .Metadata),
+        ("existential_cast", .Metadata),
+        (SilGen.carriedBuiltin, .Carried),
+        (SilGen.expressionErrorBuiltin, .ExpressionError),
+        ("address_begin", .AddressBegin),
+        ("address_end", .AddressEnd),
+        (LentAddresses.builtin, .AddressMovedBack),
+        ("address_to_int", .AddressToInt),
+        ("array_address", .ArrayAddress),
+        ("array_address_unique", .ArrayAddressUnique),
+        ("array_append", .ArrayAppend),
+        ("array_append_all", .ArrayAppendAll),
+        ("array_append_holes", .ArrayAppendHoles),
+        ("array_append_repeating", .ArrayAppendRepeating),
+        ("array_append_room", .ArrayAppendRoom),
+        ("array_append_taken", .ArrayAppendTaken),
+        ("array_append_utf8", .ArrayAppendUtf8),
+        ("array_capacity", .ArrayCapacity),
+        ("array_clear", .ArrayClear),
+        ("array_count", .ArrayCount),
+        ("array_element_addr", .ArrayElementAddr),
+        ("array_element_addr_unique", .ArrayElementAddrUnique),
+        ("array_element_ref", .ArrayElementRef),
+        ("array_empty", .ArrayEmpty),
+        ("array_end_lend", .ArrayEndLend),
+        ("array_get", .ArrayGet),
+        ("array_get_borrowed", .ArrayGetBorrowed),
+        // An 'array_get' marked so, by the time it is SIL (SilGenBuiltins).
+        ("array_get_in_bounds", .ArrayGet),
+        ("array_init_once", .ArrayInitOnce),
+        ("array_lend_range", .ArrayLendRange),
+        ("array_literal", .ArrayLiteral),
+        ("array_literal_stack", .ArrayLiteralStack),
+        ("array_make_unique", .ArrayMakeUnique),
+        ("array_of_slice", .ArrayOfSlice),
+        ("array_of_slice_take", .ArrayOfSliceTake),
+        ("array_remove_last", .ArrayRemoveLast),
+        ("array_reserve", .ArrayReserve),
+        ("array_return_range", .ArrayReturnRange),
+        ("array_set", .ArraySet),
+        ("array_set_unique", .ArraySetUnique),
+        ("array_shares", .ArrayShares),
+        ("array_slice", .ArraySlice),
+        ("array_slice_borrowed", .ArraySliceBorrowed),
+        ("array_store_slice", .ArrayStoreSlice),
+        ("array_take", .ArrayTake),
+        ("array_take_or_copy", .ArrayTakeOrCopy),
+        ("array_truncate", .ArrayTruncate),
+        ("array_unshare", .ArrayUnshare),
+        ("backtrace_capture", .BacktraceCapture),
+        ("black_box", .BlackBox),
+        ("bytes_count", .BytesCount),
+        ("bytes_find", .BytesFind),
+        ("bytes_find_any", .BytesFindAny),
+        ("c_address", .CAddress),
+        ("char_from_Int", .CharFromInt),
+        ("char_is_digit", .CharIsDigit),
+        ("char_to_Int", .CharToInt),
+        ("closure_context", .ClosureContext),
+        ("closure_context_borrowed", .ClosureContextBorrowed),
+        ("cmp_eq_String", .CmpEqString),
+        ("cmp_ne_String", .CmpNeString),
+        ("coverage_hit", .CoverageHit),
+        ("sable_crypto_montgomery", .CryptoMontgomery),
+        ("debugger_attached", .DebuggerAttached),
+        ("debugger_break", .DebuggerBreak),
+        ("diagnostics_event", .DiagnosticsEvent),
+        ("enum_case", .EnumCase),
+        ("enum_take_payload", .EnumTakePayload),
+        ("env_all", .EnvAll),
+        ("env_bytes", .EnvBytes),
+        ("env_remove", .EnvRemove),
+        ("env_set", .EnvSet),
+        ("fixed_lend", .FixedLend),
+        ("fixed_lend_end", .FixedLendEnd),
+        ("fixed_lend_mut", .FixedLendMut),
+        ("fixed_lend_mut_copy", .FixedLendMutCopy),
+        ("fixed_lend_slice", .FixedLendSlice),
+        ("fixed_repeating", .FixedRepeating),
+        ("fixed_restore", .FixedRestore),
+        ("forget", .Forget),
+        ("function_is", .FunctionIs),
+        ("hash_seed", .HashSeed),
+        ("heap_report", .HeapReport),
+        ("io_argument", .IoArgument),
+        ("io_argument_bytes", .IoArgumentBytes),
+        ("io_argument_count", .IoArgumentCount),
+        ("io_environment", .IoEnvironment),
+        ("io_file_exists", .IoFileExists),
+        ("io_is_directory", .IoIsDirectory),
+        ("io_list_directory", .IoListDirectory),
+        ("io_make_directory", .IoMakeDirectory),
+        ("io_read_file", .IoReadFile),
+        ("io_read_line", .IoReadLine),
+        ("io_remove_file", .IoRemoveFile),
+        ("io_succeeded", .IoSucceeded),
+        ("io_write", .IoWrite),
+        ("io_write_error", .IoWriteError),
+        ("io_write_file", .IoWriteFile),
+        (HeldStorage.back, .LentBack),
+        (HeldStorage.kept, .LentKept),
+        (HeldStorage.keptView, .LentKeptView),
+        (HeldStorage.keptWithAddresses, .LentKeptWithAddresses),
+        ("make_immortal", .MakeImmortal),
+        ("measurement", .Measurement),
+        ("memory_allocations", .MemoryAllocations),
+        ("memory_counting", .MemoryCounting),
+        ("memory_statistic", .MemoryStatistic),
+        ("no_context", .NoContext),
+        ("object_address", .ObjectAddress),
+        ("object_kept", .ObjectKept),
+        ("object_moved_out", .ObjectMovedOut),
+        ("object_unmade", .ObjectUnmade),
+        ("panic_catch", .PanicCatch),
+        ("process_change_directory", .ProcessChangeDirectory),
+        ("process_current_directory", .ProcessCurrentDirectory),
+        ("process_error_output", .ProcessErrorOutput),
+        ("process_executable_path", .ProcessExecutablePath),
+        ("process_id", .ProcessId),
+        ("process_notify", .ProcessNotify),
+        ("process_service", .ProcessService),
+        ("process_status", .ProcessStatus),
+        ("profile_count", .ProfileCount),
+        ("pty_attach", .PtyAttach),
+        ("pty_call", .PtyCall),
+        ("pty_name", .PtyName),
+        ("pty_open", .PtyOpen),
+        ("random_bits", .RandomBits),
+        ("ref_identical", .RefIdentical),
+        ("ref_is_unique", .RefIsUnique),
+        ("region_alloc", .RegionAlloc),
+        ("region_create", .RegionCreate),
+        ("region_pop", .RegionPop),
+        ("region_push", .RegionPush),
+        ("region_reset", .RegionReset),
+        ("share", .Share),
+        ("share_at", .ShareAt),
+        ("share_global", .ShareGlobal),
+        ("share_global_at", .ShareGlobalAt),
+        ("share_into", .ShareInto),
+        ("share_into_at", .ShareIntoAt),
+        ("slice_address", .SliceAddress),
+        ("slice_end", .SliceEnd),
+        ("slice_end_lend", .SliceEndLend),
+        ("slice_lend_range", .SliceLendRange),
+        ("slice_of", .SliceOf),
+        ("slice_of_borrowed", .SliceOfBorrowed),
+        ("slice_of_take", .SliceOfTake),
+        ("slice_reinterpret", .SliceReinterpret),
+        ("slice_return_range", .SliceReturnRange),
+        ("string_append", .StringAppend),
+        ("string_at", .StringAt),
+        ("string_buffer_copy", .StringBufferCopy),
+        ("string_buffer_grow", .StringBufferGrow),
+        ("string_buffer_make", .StringBufferMake),
+        ("string_buffer_take", .StringBufferTake),
+        ("string_buffer_valid", .StringBufferValid),
+        ("string_compare", .StringCompare),
+        ("string_concat", .StringConcat),
+        ("string_concat_many", .StringConcatMany),
+        ("string_count", .StringCount),
+        ("string_count_range", .StringCountRange),
+        ("string_cursor_next", .StringCursorNext),
+        ("string_cursor_scalar", .StringCursorScalar),
+        ("string_from_ascii_words", .StringFromAsciiWords),
+        ("string_from_Char", .StringFromChar),
+        ("string_from_utf8_unchecked", .StringFromUtf8Unchecked),
+        ("string_slice", .StringSlice),
+        ("string_split", .StringSplit),
+        ("string_utf8_at", .StringUtf8At),
+        ("string_utf8_bytes", .StringUtf8Bytes),
+        ("string_utf8_count", .StringUtf8Count),
+        ("string_utf8_last_U64", .StringUtf8LastU64),
+        ("string_utf8_lend", .StringUtf8Lend),
+        ("string_utf8_load_U64", .StringUtf8LoadU64),
+        ("string_utf8_slice", .StringUtf8Slice),
+        ("system_number", .SystemNumber),
+        ("system_text", .SystemText),
+        ("terminal_is", .TerminalIs),
+        ("terminal_mode", .TerminalMode),
+        ("terminal_read", .TerminalRead),
+        ("terminal_show", .TerminalShow),
+        ("terminal_size", .TerminalSize),
+        ("terminal_styles", .TerminalStyles),
+        ("time_monotonic", .TimeMonotonic),
+        ("time_sleep", .TimeSleep),
+        ("time_suspending", .TimeSuspending),
+        ("time_wall_clock", .TimeWallClock),
+        ("trap", .Trap),
+        ("trap_expected", .TrapExpected),
+        ("trap_hook_set", .TrapHookSet),
+        ("trap_hook_take", .TrapHookTake),
+        ("trap_uncaught", .TrapUncaught),
+        ("trust_free", .TrustFree),
+        ("trust_load", .TrustLoad),
+        ("unlikely", .Unlikely),
+        ("utf8_validate", .Utf8Validate),
+        ("value_barrier", .ValueBarrier),
+        ("vector_bytes", .VectorBytes),
+        ("watchdog", .Watchdog),
+        ("will_throw", .WillThrow),
+    ]
+}
+
+extension BuiltinOperation {
+    /// The operation a name is; '.Unknown' of one there is none of.
+    public static fn named(_ name: String) -> BuiltinOperation {
+        if let found = BuiltinOperation.byName[name] {
+            return found
+        }
+
+        for (prefix, family) in BuiltinOperation.families {
+            if name.hasPrefix(prefix) {
+                return family
+            }
+        }
+
+        return .Unknown
+    }
+
+    static fn table() -> Dictionary<String, BuiltinOperation> {
+        var table: Dictionary<String, BuiltinOperation> = [:]
+        for (index, call) in SilBuiltins.runtimeCallKinds.enumerated() {
+            table[call.name] = .RuntimeCall(index)
+        }
+
+        let kinds = NumberKind.cases()
+        for kind in kinds {
+            let type = kind.type.description
+            for operation in ArithmeticOperation.cases() {
+                table["\(operation.name)_\(type)"] = .Arithmetic(operation, kind)
+            }
+
+            if kind == .Bool || kind == .Char {
+                continue
+            }
+
+            for intrinsic in NumericIntrinsic.cases() {
+                table["\(intrinsic.name)_\(type)"] = .Intrinsic(intrinsic, kind)
+            }
+
+            for to in kinds where to != .Bool && to != .Char {
+                table["convert_\(type)_\(to.type.description)"] = .Convert(kind, to)
+                table["wrap_\(type)_\(to.type.description)"] = .Wrap(kind, to)
+            }
+        }
+
+        for (name, operation) in BuiltinOperation.own {
+            table[name] = operation
+        }
+
+        return table
+    }
+}

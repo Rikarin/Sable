@@ -1,0 +1,100 @@
+module Compiler.SIL
+
+// Which operation a builtin is (BuiltinOperation): asked once for each
+// instruction, and known of every builtin there is, so that none is found by
+// comparing its name with all the others each time it runs (#1942).
+
+import Sable.Collections
+import Sable.Testing
+
+@test
+fn everyBuiltinIsAnOperation() {
+    var unknown: String[] = []
+    for name in SilBuiltins.names {
+        if case .Unknown = BuiltinOperation.named(name) {
+            unknown.append(name)
+        }
+    }
+
+    unknown.sort()
+    expect(unknown == [], "BuiltinOperation.sb has none for \(unknown)")
+}
+
+@test
+fn everyNameOfTheTableIsItsOperations() {
+    // One that a name of the family's prefix hides would never be asked for.
+    for (name, operation) in BuiltinOperation.own {
+        expect("\(BuiltinOperation.named(name))" == "\(operation)", name)
+    }
+
+    for (index, call) in SilBuiltins.runtimeCallKinds.enumerated() {
+        guard let found = SilBuiltins.runtimeCall(call.name) else {
+            fail("no runtime call \(call.name)")
+            continue
+        }
+
+        expect(found.result == call.kinds.at(0), "\(index): \(call.name)")
+    }
+}
+
+@test
+fn theInterpreterAnswersAllArithmetic() {
+    // A type with a way of its own (an Int, an F64) must leave out none of the
+    // operations its builtins have: a wrapping negation of an Int was none.
+    var asked = 0
+    for name in SilBuiltins.names {
+        guard case .Arithmetic(let op, let kind) = BuiltinOperation.named(name) else {
+            continue
+        }
+
+        // No unsigned type has the negation of another number.
+        let number = op == .Neg ? 0 : 1
+        var one: AnyValue
+        if kind == .Bool {
+            one = true
+        } else if kind == .Char {
+            one = 'a'
+        } else if SilType.floatBits(kind.type) != none {
+            one = SilInterpreter.realOf(F64(number), kind.type)
+        } else {
+            one = SilInterpreter.narrow(I128(number), kind.type)
+        }
+
+        var operands = [one, one]
+        match op {
+            case .Not, .Neg, .Abs, .WrappingNeg, .WrappingAbs => operands = [one]
+            case .Select                                      => operands = [true, one, one]
+            default                                           => { }
+        }
+
+        do {
+            let answer = try SilInterpreter.number(.Arithmetic(op, kind), operands)
+            expect(answer != none, "no answer to \(name)")
+        } catch {
+            fail("\(name) traps")
+        }
+
+        asked += 1
+    }
+
+    expect(asked > 100, "\(asked) operations")
+}
+
+@test
+fn anInstructionLooksItsNameUpOnce() {
+    let one = IntegerLiteralInst(.int, 1)
+    let add = BuiltinInst("add_Int", .int, [one, one])
+    expect(add.lookedUp == .Unasked)
+    expect(add.operation == .Arithmetic(.Add, .Int))
+    expect(add.lookedUp == .Arithmetic(.Add, .Int))
+    add.rename("wrapping_add_Int")
+    expect(add.operation == .Arithmetic(.WrappingAdd, .Int))
+}
+
+@test(arguments: [
+    ("cmp_le_U8", BuiltinOperation.Arithmetic(.LessOrEqual, .U8)), ("count_ones_I128", .Intrinsic(.CountOnes, .I128)), ("convert_U8_Int", .Convert(.U8, .Int)), ("wrap_Int_BF16", .Wrap(.Int, .BF16)),
+    ("cmp_eq_String", .CmpEqString), ("string_from_Char", .StringFromChar), ("string_from_U8", .TextOf), ("simd_add", .Simd), ("metadata_name", .Metadata), ("sable_nothing_of_it", .OfRuntimeAlone), ("no_such_builtin", .Unknown),
+])
+fn aNameSaysItsOperation(_ name: String, _ operation: BuiltinOperation) {
+    expect(BuiltinOperation.named(name) == operation)
+}

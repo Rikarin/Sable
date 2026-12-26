@@ -154,6 +154,18 @@ conformance is of. The checker and the code generator ask one rule
   one of `extension Named where Self: Sized` is there only for the types that
   are known to be `Sized`.
 
+Of two defaults that a type both has, the witness is the one whose extension
+asks more of it, whatever the order they are written in: of `extension Named`
+and `extension Named where Self: Sized`, a type that is `Sized` has the second,
+called directly, in generic code and through an `any Named` alike. An extension
+asks more where whatever meets its `where` clause meets the other's: `where Item
+== Int` more than `where Item: Numeric`. Where neither does, of `where Self:
+Sized` and `where Self: Named2` say, the conformance of a type that is both is
+an error (S3008), and the type declares the member itself. A default of a
+protocol that refines this one comes before all of them, and what two unrelated
+protocols' extensions both give is ambiguous where it is used (spec/SYNTAX.md
+§11).
+
 Where no member of the type does, the protocol's own default is the witness,
 for a generic and for an `any P` alike, and a member of the same name that
 differs is an overload beside it: with `extension P { fn f() -> Int { return 1

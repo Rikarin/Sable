@@ -1766,11 +1766,16 @@ public struct ConformanceChecker {
         for requirement in proto.members {
             if let function = requirement as? FunctionSymbol, function.isAbstract {
                 ConformanceChecker.checkFunction(type, proto, arguments, site, function, diagnostics, hasBuiltins)
+                ConformanceChecker.checkDefaults(type, proto, function, site, diagnostics)
                 continue
             }
 
             guard let field = requirement as? FieldSymbol else {
                 continue
+            }
+
+            if field.containingSymbol is NamedTypeSymbol {
+                ConformanceChecker.checkDefaults(type, proto, field, site, diagnostics)
             }
 
             if field.isAbstract {
@@ -1811,6 +1816,68 @@ public struct ConformanceChecker {
         if let ext = blamed, diagnostics.count > before {
             ext.refusedFor = site.name
         }
+    }
+
+    /// Of the defaults that a protocol's extensions give a type for one
+    /// requirement, the one of the extension that asks most is its witness.
+    /// Where none asks all the others do, nothing says which (S3008).
+    static fn checkDefaults(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ requirement: Symbol, _ site: ConformanceSite, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let given = proto.members(named: requirement.name).filter { $0.containingSymbol is ExtensionSymbol && ConformanceChecker.isLike($0, requirement) }
+        if given.count < 2 || !given.contains(where: { ($0.containingSymbol as? ExtensionSymbol)?.isConstrained == true }) {
+            return
+        }
+
+        let rule = WitnessRule(type, requirement)
+        var sight = ConformanceSight(type, proto)
+        let defaults = given.filter { sight.counts($0) && rule.allows($0) }
+        guard var best = defaults.first else {
+            return
+        }
+
+        for other in defaults.dropFirst(1) where Binder.moreAsked(other, best) === other {
+            best = other
+        }
+
+        guard let rival = defaults.first(where: { $0 !== best && Binder.moreAsked(best, $0) !== best }),
+            let one = best.containingSymbol as? ExtensionSymbol, let two = rival.containingSymbol as? ExtensionSymbol else {
+            return
+        }
+
+        // The type's own, or one of a protocol that refines this one, comes first.
+        for member in ConformanceChecker.findMembers(type, proto, requirement.name) where ConformanceChecker.isLike(member, requirement) {
+            let owner = ((member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol)?.originalDefinition
+            if owner.map({ $0.typeKind != .Protocol || $0 !== proto && Binder.refines($0, proto) }) ?? false, rule.allows(member) {
+                return
+            }
+        }
+
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_AmbiguousOverload,
+            site.at,
+            "'\(site.name)' has two defaults for '\(proto.name)''s '\(requirement.name)', of 'extension \(proto.name)\(ConformanceChecker.asked(one))' and of 'extension \(proto.name)\(ConformanceChecker.asked(two))', "
+            + "and neither extension asks all that the other does: declare its own '\(requirement.name)'"
+        )
+    }
+
+    /// Whether a member is of the requirement's kind, as an overload is not.
+    static fn isLike(_ member: Symbol, _ requirement: Symbol) -> Bool {
+        if let given = member as? FunctionSymbol, let wanted = requirement as? FunctionSymbol {
+            return given.functionKind == wanted.functionKind && given.isStatic == wanted.isStatic && given.typeParameters.count == wanted.typeParameters.count
+                && ConformanceChecker.sameLabels(given, wanted) && given.parameters.count == wanted.parameters.count
+        }
+
+        return member is FieldSymbol && requirement is FieldSymbol
+    }
+
+    /// An extension's 'where' clause, " where Self: K", or nothing.
+    static fn asked(_ ext: ExtensionSymbol) -> String {
+        var parts = ext.sameTypeRequirements.map { "\($0.left.toDisplayString()) == \($0.right.toDisplayString())" }
+        for each in ext.conformanceRequirements {
+            parts.append("\(each.subject.toDisplayString()): \(each.constraint.toDisplayString())")
+        }
+
+        return parts.isEmpty ? "" : " where \(parts.joined(separator: ", "))"
     }
 
     /// What a conformer makes an associated type, said or inferred, is held

@@ -935,6 +935,11 @@ change in place keeps every reference in the block leading where it did, and
 traps where the value one leads to is replaced; an array that grows, or a
 string assigned, does not replace the struct it is the first field of.
 
+The offset is signed, so one of `<u32>` reaches 2 GiB either way, one of
+`<u16>` 32 KiB and one of `<u8>` 127 bytes on and 128 back. Setting a reference
+to a value farther away, or a change that moves its value so far, traps ("a
+relative reference does not fit its width").
+
 ### Zero-copy serialization
 
 ```sable

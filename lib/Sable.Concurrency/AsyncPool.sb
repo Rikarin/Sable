@@ -209,7 +209,7 @@ public final class AsyncPool<T> {
     public var idleCount: Int => core.state.withLock { $0.idle.count }
 
     /// How many rents wait for an object.
-    public var waitingCount: Int => core.state.withLock { $0.waiters.count }
+    public var waitingCount: Int => core.state.withLock { $0.waiters.count - $0.left }
 
     /// Whether it has been closed.
     public var isClosed: Bool => core.state.withLock { $0.closed }
@@ -328,6 +328,9 @@ final class AsyncPoolWaiter {
 const poolRoom = -1
 const poolClosed = -2
 
+// What one that was canceled first marks itself with: it is passed over.
+const poolLeft = -3
+
 struct AsyncPoolIdle {
     let cell: Int
     let since: Duration
@@ -337,19 +340,52 @@ struct AsyncPoolState {
     var idle: AsyncPoolIdle[] = []
     var total: Int = 0
     var waiters: ValueQueue<AsyncPoolWaiter> = ValueQueue()
+
+    // How many of the waiters have left. They are taken out as their turn
+    // comes, or once they are more than half, so that leaving costs no search.
+    var left: Int = 0
     var closed: Bool = false
 
     init() { }
 
     // The first waiter given what came back, if one waits.
     mutating fn handOver(_ what: Int) -> AsyncPoolWaiter? {
-        if waiters.isEmpty {
+        guard let first = nextWaiter() else {
             return none
         }
 
-        let first = waiters.removeFirst()
         first.given.store(what)
         return first
+    }
+
+    // The first waiter that has not left, taken out.
+    mutating fn nextWaiter() -> AsyncPoolWaiter? {
+        while !waiters.isEmpty {
+            let first = waiters.removeFirst()
+            if first.given.load() != poolLeft {
+                return first
+            }
+
+            left -= 1
+        }
+
+        return none
+    }
+
+    // The waiter, which was given nothing yet, waits no more.
+    mutating fn leave(_ waiter: AsyncPoolWaiter) {
+        waiter.given.store(poolLeft)
+        left += 1
+        if left * 2 <= waiters.count {
+            return
+        }
+
+        var kept = ValueQueue<AsyncPoolWaiter>()
+        while let other = nextWaiter() {
+            kept.append(other)
+        }
+
+        waiters = kept
     }
 }
 
@@ -502,15 +538,8 @@ final class AsyncPoolCore<T> {
             let canceled = Task.isCanceled
             let given = state.withLock { (state: inout AsyncPoolState) in
                 if waiter.given.load() == 0 && canceled {
-                    var kept = ValueQueue<AsyncPoolWaiter>()
-                    while !state.waiters.isEmpty {
-                        let other = state.waiters.removeFirst()
-                        if other !== waiter {
-                            kept.append(other)
-                        }
-                    }
-
-                    state.waiters = kept
+                    state.leave(waiter)
+                    return 0
                 }
 
                 return waiter.given.load()
@@ -726,8 +755,7 @@ final class AsyncPoolCore<T> {
         let waiters = state.withLock { (state: inout AsyncPoolState) in
             state.closed = true
             var all: AsyncPoolWaiter[] = []
-            while !state.waiters.isEmpty {
-                let waiter = state.waiters.removeFirst()
+            while let waiter = state.nextWaiter() {
                 waiter.given.store(poolClosed)
                 all.append(waiter)
             }

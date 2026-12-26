@@ -1527,6 +1527,13 @@ parameters in scope as they are in its own declaration: `extension Outer.Inner
 where T: Equatable` is of those whose `T` is. Arguments after its name are of
 its own parameters alone.
 
+Constrained extensions may each give a method or a computed property of one
+name, `var word: String` of `extension Box where T == Int` and of `extension Box
+where T == String`: a use means the one whose condition the type meets, and of
+several it meets the one that asks more; where neither does it is ambiguous
+(S3008). Two properties of one name under the same condition, or one beside a
+property that has none, are S2000.
+
 ### What a file sees of them
 
 A member an extension gives a type is seen in a file where the extension is in

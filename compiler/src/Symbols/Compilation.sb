@@ -1809,9 +1809,15 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)), !Compilation.isPropertyDefault(declaration, container, existing) {
+        let accessibility = Compilation.accessibilityOf(declaration.modifiers, container)
+        let conditional = declaration.accessors != none && Compilation.isConstrained(container)
+        if let existing = Compilation.findExisting(container, name, accessibility, butConditional: conditional), !Compilation.isPropertyDefault(declaration, container, existing) {
             reportDuplicate(binding.identifier, name, existing, in: container)
             return
+        }
+
+        if conditional, let ext = container as? ExtensionSymbol {
+            checkConditions(ext, name, binding.identifier, accessibility)
         }
 
         let modifiers = declaration.modifiers
@@ -3248,7 +3254,9 @@ public final class Compilation {
     /// are not looked at here (checkRedeclaration).
     /// 'declaration': a type's or an alias's, which repeats one in a body
     /// only in the same block.
-    static fn findExisting(_ container: Symbol, _ name: String, _ accessibility: Accessibility, _ declaration: SyntaxNode? = none) -> Symbol? {
+    /// 'butConditional': not a computed property of another constrained
+    /// extension, whose condition may differ (checkConditions).
+    static fn findExisting(_ container: Symbol, _ name: String, _ accessibility: Accessibility, _ declaration: SyntaxNode? = none, butConditional: Bool = false) -> Symbol? {
         var members: Symbol[] = []
         if let moduleSymbol = container as? ModuleSymbol {
             members = moduleSymbol.members(named: name)
@@ -3267,12 +3275,38 @@ public final class Compilation {
         }
 
         for member in members {
+            if butConditional && Compilation.isConditionalProperty(member) && member.containingSymbol !== container {
+                continue
+            }
+
             if !(member is FunctionSymbol) && Compilation.repeats(member, container, accessibility) {
                 return member
             }
         }
 
         return none
+    }
+
+    /// Whether a member is a computed property that only a constrained
+    /// extension gives.
+    static fn isConditionalProperty(_ member: Symbol) -> Bool => (member as? FieldSymbol)?.isComputed == true && Compilation.isConstrained(member.containingSymbol)
+
+    /// Two constrained extensions may each give a computed property of one
+    /// name, as they may a method: a use means the one whose condition
+    /// holds. Under one condition they are one declared twice, said once the
+    /// conditions are read.
+    fn checkConditions(_ ext: ExtensionSymbol, _ name: String, _ identifier: SyntaxToken, _ accessibility: Accessibility) {
+        for member in ext.extendedType.members(named: name) {
+            guard Compilation.isConditionalProperty(member), let other = member.containingSymbol as? ExtensionSymbol, other !== ext, Compilation.repeats(member, ext, accessibility) else {
+                continue
+            }
+
+            typeBinder.deferLate(about: member, [unowned self] {
+                if Binder.asksAll(of: other, ext) && Binder.asksAll(of: ext, other) {
+                    self.reportDuplicate(identifier, name, member, in: ext)
+                }
+            })
+        }
     }
 
     /// Whether a member that 'container' is to have, seen at 'accessibility',

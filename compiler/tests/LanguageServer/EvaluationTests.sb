@@ -1,0 +1,128 @@
+module Main
+
+// What evaluating an expression may do, and what is evaluated before it in
+// its statement (LanguageServer/Evaluation.sb): what the refactorings ask
+// before they write an expression elsewhere (#3125, #3126, #3146, #3147).
+// What they make of it is in tests/compiler/lsp/refactor-meaning.sb.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+/// A function 'go' with a statement in it, and what the statement may name.
+fn evaluated(_ statement: String) -> (analysis: Analysis, document: LspDocument) {
+    let document = looseDocument("""
+        module App
+
+        final class Box {
+            var n: Int = 0
+            let name: String = "box"
+            var seen: Int => n + 1
+        }
+
+        struct Pair {
+            var a: Int = 1
+            let b: Int = 2
+            var sum: Int => a + b
+            fn told() -> Int => a
+            mutating fn grow(by n: Int) { a += n }
+        }
+
+        nonisolated(unsafe) var total = 0
+        let fixed = 3
+
+        fn f() -> Int => 1
+        fn bump(_ n: inout Int) -> Int => n
+        fn two(_ a: Int, _ b: Int) { }
+        fn asked(_ a: @autoclosure () -> Int) { }
+
+        fn go(_ given: Int, _ box: Box, _ xs: Int[], _ o: Int?) {
+            var own = 1
+            var kept = 1
+            var pair = Pair()
+            let keeps = { kept += 1 }
+            \(statement)
+        }
+
+        """)
+    return (analysis: looseAnalysis(document, 1), document: document)
+}
+
+/// What an effect is, a word each, the variables by their names.
+fn words(_ effects: Effects) -> String {
+    var said: String[] = []
+    if effects.calls {
+        said.append("calls")
+    }
+
+    if effects.readsShared {
+        said.append("reads")
+    }
+
+    if effects.writesShared {
+        said.append("writes")
+    }
+
+    if effects.leaves {
+        said.append("leaves")
+    }
+
+    said.append(contentsOf: effects.reads.map({ "reads \($0.name)" }).sorted())
+    said.append(contentsOf: effects.writes.map({ "writes \($0.name)" }).sorted())
+    return said.joined(separator: ", ")
+}
+
+/// The expression written last with a text in a document.
+fn expression(_ document: LspDocument, _ text: String) -> SyntaxNode {
+    return document.file.root.descendantNodes().filter({ ExpressionSyntax.cast($0) != none && $0.text == text }).last(where: { _ in true })!
+}
+
+@test(arguments: [
+    ("given + 1", ""), ("fixed * 2", ""), ("box.name", ""), ("xs.count", ""), ("(given, \"\\(given)\")", ""), ("own + 1", "reads own"), ("pair.a", "reads pair"), ("pair.b", "reads pair"),
+    ("kept", "reads"), ("total", "reads"), ("box.n", "reads"), ("f()", "calls"), ("box.seen", "calls"), ("pair.sum", "calls, reads pair"), ("pair.told()", "calls, reads pair"),
+    ("\"\\(box)\"", "calls"), ("xs[given]", "leaves"), ("o!", "leaves"), ("bump(&own)", "calls, writes own"), ("bump(&box.n)", "calls, writes"), ("given > 1 ? own : f()", "calls, reads own"),
+    ("{ own + 1 }", "reads"),
+])
+fn whatAnExpressionDoes(_ written: String, _ does: String) {
+    let (analysis, document) = evaluated("let v = \(written)")
+    let node = expression(document, written)
+    let model = analysis.model(document.file).getMemberModel(SemanticModel.findMember(document.file.root, node.span.start)!)
+    expect(words(Evaluation(model, around: node).effects(of: node)) == does)
+}
+
+@test(arguments: [
+    ("two(f(), given)", "given", "calls"), ("two(given, f())", "f()", ""), ("two(own, f())", "f()", "reads own"), ("pair.grow(by: f())", "f()", ""), ("own += f()", "f()", ""),
+    ("box.n = f()", "f()", ""), ("two(bump(&own), own + 5)", "own + 5", "calls, writes own"), ("own = xs[given] + f()", "f()", "leaves"), ("two(own, bump(&own))", "bump(&own)", "reads own"),
+])
+fn whatComesBeforeAPart(_ statement: String, _ part: String, _ does: String) {
+    let (analysis, document) = evaluated(statement)
+    let node = expression(document, part)
+    let model = analysis.model(document.file).getMemberModel(SemanticModel.findMember(document.file.root, node.span.start)!)
+    let whole = LanguageServer.statementAround(node, false)!.statement
+    let (before, isDelayed) = Evaluation(model, around: node).before(node, in: whole)
+    expect(words(before) == does)
+    expect(!isDelayed)
+}
+
+@test
+fn anAutoclosuresArgumentIsEvaluatedLater() {
+    let (analysis, document) = evaluated("asked(f())")
+    let node = expression(document, "f()")
+    let model = analysis.model(document.file).getMemberModel(SemanticModel.findMember(document.file.root, node.span.start)!)
+    expect(Evaluation(model, around: node).before(node, in: LanguageServer.statementAround(node, false)!.statement).isDelayed)
+}
+
+@test
+fn whatCallsAndWhatOthersReachKeepTheirOrder() {
+    var calls = Effects()
+    calls.calls = true
+    var reads = Effects()
+    reads.readsShared = true
+    var leaves = Effects()
+    leaves.leaves = true
+    expect(calls.clashes(with: calls) && calls.clashes(with: reads) && reads.clashes(with: calls) && leaves.clashes(with: calls))
+    expect(!reads.clashes(with: reads) && !leaves.clashes(with: leaves) && !calls.clashes(with: Effects()))
+    expect(Effects().isNone && !reads.isNone && !reads.mayBeTold && leaves.mayBeTold)
+}

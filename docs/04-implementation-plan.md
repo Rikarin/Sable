@@ -3296,7 +3296,9 @@ member at a time.
   it has taken one (`window/workDoneProgress/create`), which can be
   canceled there or with `$/cancelRequest`: the request is answered
   `RequestCancelled` (-32800) between two files.
-- Refactorings (`EditPlan.sb`, #1201). Of functions: inline a call, or a
+- Refactorings (`EditPlan.sb`, #1201). Of a member's code: an explicit type
+  for a local, an expression to a local and back, statements to a function;
+  of a file, its imports sorted, the unused gone. Of functions: inline a call, or a
   function at every call; change a signature; a parameter or a constant from
   an expression; a computed property to a function, a closure to a local
   function, `if` to `guard`, an `if` chain to `match`, a closure after the
@@ -3318,8 +3320,18 @@ member at a time.
   No edit is given untried: the plan is made into new texts, the packages it
   reaches are compiled with them, and it is refused where there is a new
   error, where a name in what it changed or moved would name another
-  declaration than it did, where a literal would be of another type, or where
-  a doc example that mentions what changed no longer compiles.
+  declaration than it did, a closure's `$0` among them, where a literal, a
+  closure or a local would be of another type, or where a doc example that
+  mentions what changed no longer compiles.
+
+  That compares names and types, not what happens when. So a refactoring that
+  writes an expression elsewhere first asks what evaluating it may do and what
+  is evaluated before it there (`Evaluation.sb`, by the rules of docs/02
+  §2.3), and refuses where that could be told: two calls in another order, a
+  variable read after what changes it, a getter run twice or never, a `try`
+  taken out of its `try?`. A call is taken to do anything, but to a variable
+  that nothing outside the function holds. An arithmetic operator that ends
+  the program is not looked for.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred

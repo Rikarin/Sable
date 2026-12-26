@@ -1761,7 +1761,8 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     by a PING: HttpConnectionOptions.http2PingDelay), both
                     over TCP or a connection the program makes (a Unix
                     socket, a pipe: HttpConnector), and HTTP/3 over
-                    Sable.Net.Quic (to https origins, asked for or offered by Alt-Svc; QPACK
+                    Sable.Net.Quic (to https origins, asked for or offered by Alt-Svc, which
+                    is tried beside the TCP connection there is; QPACK
                     with the static table alone), follows redirects (a request
                     with a secret in its body within its origin alone,
                     HttpRequest.onlySameOriginRedirects; to another origin

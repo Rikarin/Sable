@@ -379,6 +379,10 @@ struct PoolState {
     /// The offers of HTTP/3, by origin: they outlive its connections.
     var offers: Dictionary<String, Http3Offer> = Dictionary()
 
+    /// What tries the HTTP/3 an origin offers while requests go over TCP, by
+    /// origin.
+    var attempts: Dictionary<String, Task<()>> = Dictionary()
+
     /// How often every connection kept was closed.
     var closings: Int = 0
 
@@ -748,6 +752,19 @@ final class ConnectionPool {
         }
     }
 
+    /// The same where no other request is in; false, and it is not, where one
+    /// is.
+    fn enterOpeningAtOnce(_ key: String) -> Bool {
+        return opening.withLock { all in
+            if all[key] != none {
+                return false
+            }
+
+            all[key] = WaitingRequests()
+            return true
+        }
+    }
+
     /// Out: the one that has waited longest is let in.
     fn leaveOpening(_ key: String) {
         opening.withLock { all in
@@ -892,9 +909,20 @@ final class ConnectionPool {
     }
 
     /// The origin's HTTP/3 connection from now on; one opened while the
-    /// opening gate was held, so no other came first.
-    fn adoptHttp3(_ key: String, _ connection: Http3ClientConnection) {
-        let replaced = state.withLock { all in
+    /// opening gate was held, so no other came first. False where an attempt
+    /// made it, and the connections kept were closed since that began, which
+    /// canceled it.
+    @discardable
+    fn adoptHttp3(_ key: String, _ connection: Http3ClientConnection, fromAttempt: Bool = false) -> Bool {
+        let (isKept, replaced) = state.withLock { (all: inout PoolState) -> (Bool, Http3ClientConnection?) in
+            if fromAttempt {
+                if Task.isCanceled {
+                    return (false, none)
+                }
+
+                all.attempts.remove(key)
+            }
+
             var old: Http3ClientConnection? = none
             all.origins.modify(key, default: OriginConnections()) { entry in
                 old = entry.http3
@@ -903,10 +931,72 @@ final class ConnectionPool {
             }
 
             startSweeping(&all)
-            return old
+            return (true, old)
         }
 
         replaced?.retire()
+        return isKept
+    }
+
+    /// Whether the origin has a connection over TCP, in use or not.
+    fn hasTcp(_ key: String) -> Bool {
+        return state.withLock { all in
+            guard let entry = all.origins[key] else {
+                return false
+            }
+
+            return entry.http1Count > 0 || entry.http2?.isUsable == true
+        }
+    }
+
+    /// The HTTP/3 the origin offers tried, unless it is already, by a task of
+    /// its own, while requests go over the connections there are (RFC 7838
+    /// §2.4): kept for those after once it is made, and let be for a while
+    /// where it cannot be. Closing the connections kept cancels it, and it
+    /// keeps no program going.
+    fn tryHttp3(_ key: String, within limit: Duration, _ connect: @escaping @Sendable async () throws(HttpError) -> Http3ClientConnection) {
+        let opening = key + " h3"
+        if !enterOpeningAtOnce(opening) {
+            return
+        }
+
+        let pool = self
+        state.withLock { all in
+            if all.isOver || http3IsOpen(all, key) {
+                leaveOpening(opening)
+                return
+            }
+
+            all.attempts[key] = Task.detached {
+                do {
+                    let made = try await within(limit, { try await pool.pause(for: $0) }, { _ in .Io(.TimedOut) }, connect)
+                    if !pool.adoptHttp3(key, made, fromAttempt: true) {
+                        Http3ClientConnection.closeLater(made)
+                    }
+                } catch {
+                    if !Task.isCanceled {
+                        pool.blockHttp3(key)
+                        _ = pool.state.withLock { $0.attempts.remove(key) }
+                    }
+                }
+
+                pool.leaveOpening(opening)
+            }
+        }
+    }
+
+    /// Whether the origin has an HTTP/3 connection that takes requests.
+    fn http3IsOpen(_ all: PoolState, _ key: String) -> Bool {
+        return all.origins[key]?.http3?.isUsable == true
+    }
+
+    /// The attempts canceled, for what they would make not to be kept.
+    static fn cancelAttempts(_ all: inout PoolState) {
+        for (_, attempt) in all.attempts {
+            attempt.cancel()
+        }
+
+        all.attempts = Dictionary()
     }
 
     /// What the origin's Alt-Svc said of HTTP/3: the port it is offered on
@@ -1003,6 +1093,7 @@ final class ConnectionPool {
     fn closeUnused() -> Bool {
         return state.withLock { all in
             all.closings += 1
+            ConnectionPool.cancelAttempts(&all)
             var left = Dictionary<String, OriginConnections>()
             for (key, given) in all.origins {
                 var entry = given
@@ -1040,6 +1131,7 @@ final class ConnectionPool {
         state.withLock { all in
             all.closings += 1
             all.isOver = isOver
+            ConnectionPool.cancelAttempts(&all)
             all.offers = Dictionary()
             all.sweeper?.cancel()
             all.sweeper = none

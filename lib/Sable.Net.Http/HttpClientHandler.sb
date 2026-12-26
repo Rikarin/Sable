@@ -14,7 +14,8 @@ import Sable.Time
 /// HTTP/2 where TLS's ALPN chooses it or the request asks for it
 /// exactly, and HTTP/3 over QUIC to https origins where the request asks
 /// for it or the origin's `Alt-Svc` offers it to a request that may go
-/// higher; follows redirects, decompresses bodies, keeps cookies and goes
+/// higher, tried beside the TCP connection the origin has, which requests
+/// take until it is there; follows redirects, decompresses bodies, keeps cookies and goes
 /// through a proxy as its options say. It is shared by the tasks that use
 /// it, and its connections with them.
 ///
@@ -451,6 +452,17 @@ public final class HttpClientHandler: HttpHandler {
                 port = needsHttp3 || !pool.isHttp3Blocked(key) ? request.url.effectivePort ?? 443 : none
             } else if request.versionPolicy == .OrHigher {
                 port = pool.http3Port(key)
+                if let offered = port, pool.http3(key) == none && pool.hasTcp(key) {
+                    // A server may offer what does not reach it: the request
+                    // does not wait to find out, and those after it have the
+                    // connection once it is made.
+                    let (host, options, pool) = (HttpClientHandler.bare(request.url.hostname), self.options, self.pool)
+                    pool.tryHttp3(key, within: options.connectTimeout ?? .minutes(1)) { () async throws(HttpError) in
+                        try await Http3ClientConnection.connect(host: host, port: offered, options: options, now: pool.now)
+                    }
+
+                    port = none
+                }
             }
 
             if let at = port {

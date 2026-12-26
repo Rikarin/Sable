@@ -2279,10 +2279,16 @@ public final class Binder {
             return convert(read(expression, of: known.type), target, syntax)
         }
 
+        // A 'rest' narrowed to an 'Int | String', where the wider union it
+        // is declared is wanted: 'rest' as it is, not joined again.
+        if conversion == .UnionInjection, StructuralUnionTypeSymbol.of(expression.type) != none, let known = knownConversion(expression, target), known.kind == .Identity {
+            return convert(read(expression, of: known.type), target, syntax)
+        }
+
         guard let kind = conversion else {
             if !expression.hasError && !target.isError {
                 let hint = Binder.writtenClosureHint(expression.type, target) ?? (Binder.expand(target) is FunctionTypeSymbol ? "" : Binder.namedFunctionHint([expression]))
-                error(.ERR_TypeMismatch, syntax.span, (Binder.describeOpenLiteral(expression).map { "expected '\(target.toDisplayString())' but found \($0)" } ?? Binder.describeMismatch(target, expression.type)) + hint)
+                error(.ERR_TypeMismatch, syntax.span, (Binder.describeOpenLiteral(expression).map { "expected '\(target.toDisplayString())' but found \($0)" } ?? Binder.describeMismatch(target, expression.type)) + hint + severalBases(expression.type, target))
             }
 
             return BoundError(syntax, [expression])
@@ -2352,6 +2358,14 @@ public final class Binder {
             }
         }
 
+        // A Dog joins an 'Animal | Int' as the Animal it is.
+        if kind == .UnionInjection, let joined = StructuralUnionTypeSymbol.of(Binder.unwrapped(target)) {
+            let own = conversions.equivalence.canonical(Binder.unwrapped(expression.type))
+            if StructuralUnionTypeSymbol.of(own) == none, !joined.cases.contains(where: { $0.equals(own) }), let base = conversions.bases(of: own, among: joined).first {
+                expression = convert(expression, expression.type is OptionalTypeSymbol ? OptionalTypeSymbol(base) : base, syntax)
+            }
+        }
+
         // 'c ? a : b' refers to whichever place it picks: each arm becomes a
         // reference.
         if kind == .Reference, let choice = expression as? BoundConditional {
@@ -2376,6 +2390,21 @@ public final class Binder {
         }
 
         return converted
+    }
+
+    /// For a message that a value is of no one type of a union: the several
+    /// of them it derives from, or nothing.
+    fn severalBases(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
+        guard let joined = StructuralUnionTypeSymbol.of(Binder.unwrapped(target)) else {
+            return ""
+        }
+
+        let bases = conversions.bases(of: Binder.unwrapped(source), among: joined)
+        if bases.count < 2 {
+            return ""
+        }
+
+        return ": it is \(bases.map({ "'\(joined.shown($0))'".withArticle() }).joined(separator: " and ")), so say which with 'as'"
     }
 
     /// An array literal's element as written: the literal a conversion

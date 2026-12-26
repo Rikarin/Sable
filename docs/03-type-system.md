@@ -941,7 +941,10 @@ The subtyping relation is deliberately small:
                                            a T?? boxes the T? it holds, and a T?
                                            where an 'any P' is wanted is boxed whole)
   T.Type       <: Type                    (metatype erasure)
-  T            <: A | B        when T ∈ {A, B}   (union injection)
+  T            <: A | B        when T ∈ {A, B}, or T derives from exactly one
+                                          class of them   (union injection)
+  A | B        <: A | B | C    each value under its own type, or the class it derives from
+  T?           <: (A | B)?     when T <: A | B            (none stays none)
   A | B        <: any Any                 (what the union holds, boxed: §3.1; not a @noncopy one)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)

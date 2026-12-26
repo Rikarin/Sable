@@ -4970,7 +4970,8 @@ the declarations but cannot read, write or run anything.
   is an LF however the file writes it (spec/lexical.md §1).
   A file that is not UTF-8 is refused and left as it is, as by every command
   that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
-  the bytes that are not text would not come back.
+  the bytes that are not text would not come back. So is one that would not
+  parse as formatted, which is a bug of the formatter's (#2841).
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always

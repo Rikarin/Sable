@@ -5121,7 +5121,8 @@ provider.withScope { scope in
     for any other; one that was being made is disposed at once. A container's
     `resolve` never throws, so there it is given, already disposed.
   - What must be waited for is, by a container's `withScope`, which must then
-    be awaited, and by `withAsyncScope` and the `disposeAsync` of a
+    be awaited, and by `withAsyncScope`, of a provider or of a scope, with
+    registrations of its own or without, and the `disposeAsync` of a
     `ServiceProvider` and an `Owned`; an `Owned` only let go ends in a task of
     its own then. It is shielded from the task's cancellation, so a request
     given up still flushes and rolls back what it must.

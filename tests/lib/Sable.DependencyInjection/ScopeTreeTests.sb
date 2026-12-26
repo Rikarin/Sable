@@ -352,3 +352,105 @@ fn taggedServicesOfTwoScopesAreApart() {
 
     assertEqual(record.all, "disposed b disposed a")
 }
+
+// Disposed only by waiting.
+@immutable
+final class Slow: AsyncDisposable {
+    let record: Record
+    let name: String
+
+    init(_ record: Record, _ name: String) {
+        self.record = record
+        self.name = name
+    }
+
+    async fn disposeAsync() {
+        await Task.yield()
+        record.add("disposed-\(name)")
+    }
+}
+
+@test
+async fn aScopeBegunInAnotherMayBeWaitedFor() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Slow.self) { _scope in Slow(record, "slow") }
+    await (try! services.build()).withAsyncScope { outer in
+        let mine = try! outer.resolve(Slow.self)
+        await outer.withAsyncScope(tag: "inner") { inner in
+            expect(inner.parent === outer && inner.tag == "inner")
+            expect((try! inner.resolve(Slow.self)) !== mine)
+            await Task.yield()
+        }
+
+        assertEqual(record.all, "disposed-slow")
+    }
+
+    assertEqual(record.all, "disposed-slow disposed-slow")
+}
+
+@test
+async fn aScopeBegunInAnotherIsWaitedForAsItsClosureThrows() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Slow.self) { _scope in Slow(record, "slow") }
+    let provider = try! services.build()
+    await provider.withAsyncScope { outer in
+        await expectThrows(ServiceError.self) {
+            try await outer.withAsyncScope { inner in
+                _ = try inner.resolve(Slow.self)
+                _ = try inner.resolve(Int.self)
+            }
+        }
+
+        await expectThrows(ServiceError.self) {
+            try await outer.withAsyncScope(adding: { $0.addSingleton(Slow.self) { _scope in Slow(record, "own") } }) { inner in
+                _ = try inner.resolve(Slow.self)
+                _ = try inner.resolve(Int.self)
+            }
+        }
+    }
+
+    assertEqual(record.all, "disposed-slow disposed-own")
+}
+
+async fn named(_ scope: ServiceScope) throws -> String {
+    await Task.yield()
+    return try scope.resolve(String.self)
+}
+
+// What a scope adds that is to be waited for: a singleton as it is made,
+// which is made of the provider's, and each as it ends.
+@test(arguments: [false, true])
+async fn aScopeMayAddWhatMustBeWaitedFor(_ isNested: Bool) throws {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addSingleton(Int.self) { _scope in
+        await Task.yield()
+        record.add("made-int")
+        return 7
+    }
+
+    let provider = try await services.buildAsync()
+    let adding = { (own: inout ServiceCollection) in
+        own.add(.waiting(Slow.self, from: [ServiceDependency(Int.self)]) { scope in
+            await Task.yield()
+            record.add("made-slow")
+            return Slow(record, "own-\(try scope.resolve(Int.self))")
+        })
+
+        own.addScoped(String.self) { scope in (try scope.resolve(Slow.self)).name }
+    }
+
+    expectThrows(ServiceError.self) { try provider.withScope(adding: adding) { _scope in } }
+    var name = ""
+    if isNested {
+        name = try await provider.withAsyncScope { outer in try await outer.withAsyncScope(adding: adding, named) }
+    } else {
+        name = try await provider.withAsyncScope(tag: "own", adding: adding, named)
+    }
+
+    assertEqual(name, "own-7")
+    assertEqual(record.all, "made-int made-slow disposed-own-7")
+    expect(!provider.contains(Slow.self))
+}

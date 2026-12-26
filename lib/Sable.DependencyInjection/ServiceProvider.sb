@@ -203,13 +203,39 @@ public final class ServiceProvider {
     /// What the closure makes of a new scope, which ends as it does, waiting
     /// for each AsyncDisposable it made.
     public async fn withAsyncScope<R, E: Error>(tag: String? = none, _ body: async (ServiceScope) throws(E) -> R) throws(E) -> R {
-        let scope = ServiceScope(self, isRoot: false, tag: tag)
+        return try await ServiceScope(self, isRoot: false, tag: tag).runAsync(body)
+    }
+
+    /// What the closure makes of a new scope that has registrations of its
+    /// own besides the provider's, as `withScope(adding:)`, waiting: for its
+    /// own singletons whose making waits, before the closure is run, and for
+    /// each AsyncDisposable, its singletons too, as it ends.
+    ///
+    /// ```sable
+    /// let provider = try! ServiceCollection().build()
+    /// try! await provider.withAsyncScope(adding: { services in
+    ///     services.addSingleton(Int.self) { _scope in
+    ///         await Task.yield()
+    ///         return 7
+    ///     }
+    /// }) { scope in
+    ///     assert(try! scope.resolve(Int.self) == 7)
+    /// }
+    /// ```
+    public async fn withAsyncScope<R>(tag: String? = none, adding: (inout ServiceCollection) -> Void, _ body: async (ServiceScope) throws -> R) throws -> R {
+        return try await withAsyncChild(tag, adding, none, body)
+    }
+
+    async fn withAsyncChild<R>(_ tag: String?, _ adding: (inout ServiceCollection) -> Void, _ parent: ServiceScope?, _ body: async (ServiceScope) throws -> R) throws -> R {
+        var services = ServiceCollection()
+        adding(&services)
+        let own = try await services.buildAsync(under: self)
         do {
-            let result = try await body(scope)
-            await scope.disposeAsync()
+            let result = try await ServiceScope(own, isRoot: false, tag: tag, parent: parent).runAsync(body)
+            await own.disposeAsync()
             return result
         } catch {
-            await scope.disposeAsync()
+            await own.disposeAsync()
             throw error
         }
     }

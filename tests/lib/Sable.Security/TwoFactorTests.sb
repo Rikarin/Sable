@@ -589,3 +589,49 @@ async fn aUsersSecretsAreNotPrinted() throws {
     assertEqual("\(SignInResult.NotAllowed(reason: "r"))", "SignInResult.NotAllowed(reason: \"r\")")
     expect("\(Claim("tenant", "acme"))".contains("value: \"acme\""))
 }
+
+// ---- How a user signed in ------------------------------------------------------------------
+
+@test(arguments: [
+    (TwoFactorMethod.Authenticator, "otp"), (.Email, "otp"), (.RecoveryCode, "otp"), (.Phone, "sms"),
+])
+async fn aPrincipalSaysHowItSignedIn(_ method: TwoFactorMethod, _ name: String) throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let admins = Policy.authenticated.requireClaim(.authenticationMethod, "mfa")
+    fn methods(_ result: SignInResult) -> String[]? {
+        return result.principal?.all(.authenticationMethod).map { $0.value }
+    }
+
+    _ = try await users.create(userName: "bob", password: "correct horse")
+    let alone = try await users.signIn("bob", password: "correct horse")
+    assertEqual(methods(alone), ["pwd"])
+    expect(!admins.allows(alone.principal!))
+    var (ada, totp, codes) = try await enrolled(users)
+    ada.emailConfirmed = true
+    ada.phoneNumber = "+15555550100"
+    ada = try await users.update(ada)
+    ada.phoneNumberConfirmed = true
+    ada = try await users.update(ada)
+    await clock.advance(by: .seconds(30))
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    let code = match method {
+        case .Authenticator => totp.code(at: users.now)
+        case .RecoveryCode  => codes[0]
+        default             => users.twoFactorCode(for: ada, challenge: pending, method: method)
+    }
+
+    let result = try await users.signIn(challenge: pending, code: code, method: method)
+    assertEqual(methods(result), ["pwd", name, "mfa"])
+    expect(admins.allows(result.principal!))
+}
+
+// What was shown first is in the challenge, and signed with it.
+@test
+async fn aChallengeSaysHowItsUserBeganAndIsNotChanged() throws {
+    let users = manager(TestClock(at: start))
+    _ = try await enrolled(users)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    expect(pending.contains(".pwd~"))
+    assertEqual(try await users.twoFactorUser(challenge: pending.replacing(".pwd~", with: ".hwk~")), none)
+}

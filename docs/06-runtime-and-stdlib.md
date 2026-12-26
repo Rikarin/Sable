@@ -5634,6 +5634,19 @@ share one model of who is calling.
   undecided too, an "all" is where no part is not met, and an "any" where
   no part is met. So a policy allows only what it would whatever the
   missing handler had said, and the reason names the requirement.
+- **How a user signed in is in the principal**: an `amr` claim
+  (`ClaimType.authenticationMethod`) for each method a `UserManager` was
+  shown, by RFC 8176's names: "pwd"; "hwk" or, of a passkey that is synced,
+  "swk", with "user"; "otp" or "sms"; and "mfa" where they were two factors.
+  A second factor's challenge keeps the first's, signed. So a policy may ask
+  for one:
+
+  ```sable
+  let admins = Policy.role("admin").requireClaim(.authenticationMethod, "mfa")
+  ```
+
+  A `principal(for:)` made again is given those of the one before
+  (`authenticationMethods:`), or it says none.
 - **A role that changes as a user is added to it.** `UserManager.addToRole`
   looks the role up again once the user is saved: renamed meanwhile, the user
   has its new name, and deleted, they are out of it again and the call throws

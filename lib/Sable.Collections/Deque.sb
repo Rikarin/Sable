@@ -18,6 +18,7 @@ public final class Deque<Element> {
     /// A deque of the sequence's values, in their order. What going
     /// through them throws, it throws.
     public init<S: Sequence>(_ values: S) throws(S.Failure) where S.Element == Element {
+        slots.reserveCapacity(Deque.size(for: values.underestimatedCount))
         for try value in values {
             slots.append(value)
         }
@@ -77,6 +78,42 @@ public final class Deque<Element> {
         slots[slot(0)] = value
     }
 
+    /// Adds the values at the back, in order. Room is made for them once
+    /// where the sequence knows how many it has. Where going through them
+    /// throws, those before stay. The deque itself may be given.
+    ///
+    /// ```sable
+    /// let deque = Deque([1])
+    /// deque.append(contentsOf: [2, 3])
+    /// deque.append(contentsOf: deque)
+    /// assert(deque.toArray() == [1, 2, 3, 1, 2, 3])
+    /// ```
+    public fn append<S: Sequence>(contentsOf values: S) throws(S.Failure) where S.Element == Element {
+        // Before room is made: the values may be this deque's.
+        var iterator = values.makeIterator()
+        reserveCapacity(used + values.underestimatedCount)
+        while let value = try iterator.next() {
+            append(value)
+        }
+    }
+
+    /// Adds the values at the front, the first of them foremost: as they
+    /// were, before what was there. Where going through them throws, nothing
+    /// is added.
+    ///
+    /// ```sable
+    /// let deque = Deque([3])
+    /// deque.prepend(contentsOf: [1, 2])
+    /// assert(deque.toArray() == [1, 2, 3])
+    /// ```
+    public fn prepend<S: Sequence>(contentsOf values: S) throws(S.Failure) where S.Element == Element {
+        let added = try values.toArray()
+        reserveCapacity(used + added.count)
+        for i in 0..<added.count {
+            prepend(added[added.count - 1 - i])
+        }
+    }
+
     /// Removes the front element and gives it back, or none when empty.
     @discardable
     public fn removeFirst() -> Element? {
@@ -98,6 +135,74 @@ public final class Deque<Element> {
 
         tail = tail &- 1
         return slots.take(at: tail & (slots.count &- 1))
+    }
+
+    /// Removes so many elements from the front; more than there are traps.
+    ///
+    /// ```sable
+    /// let deque = Deque([1, 2, 3, 4])
+    /// deque.removeFirst(3)
+    /// assert(deque.toArray() == [4])
+    /// ```
+    public fn removeFirst(_ count: Int) {
+        precondition(count >= 0 && count <= used, "cannot remove \(count) of \(used) elements")
+        for _ in 0..<count {
+            removeFirst()
+        }
+    }
+
+    /// Removes so many elements from the back; more than there are traps.
+    ///
+    /// ```sable
+    /// let deque = Deque([1, 2, 3, 4])
+    /// deque.removeLast(3)
+    /// assert(deque.toArray() == [1])
+    /// ```
+    public fn removeLast(_ count: Int) {
+        precondition(count >= 0 && count <= used, "cannot remove \(count) of \(used) elements")
+        for _ in 0..<count {
+            removeLast()
+        }
+    }
+
+    /// Keeps the elements `keep` says to keep, in their order. All are asked
+    /// about before any is removed: where the closure throws, nothing is
+    /// changed.
+    ///
+    /// ```sable
+    /// let deque = Deque([1, 2, 3, 4])
+    /// deque.retain(where: { $0 % 2 == 0 })
+    /// assert(deque.toArray() == [2, 4])
+    /// ```
+    public fn retain(where keep: (Element) throws -> Bool) rethrows {
+        var refused: Int[] = []
+        for i in 0..<used {
+            if !(try keep(slots[slot(i)])) {
+                refused.append(i)
+            }
+        }
+
+        if refused.isEmpty {
+            return
+        }
+
+        // Taken out here, and let go of when no element is out of its place.
+        var taken: Element[] = []
+        taken.reserveCapacity(refused.count)
+        for i in refused {
+            taken.append(slots.take(at: checked(i)))
+        }
+
+        var gaps = 0
+        for i in refused[0]..<used {
+            if gaps < refused.count && refused[gaps] == i {
+                gaps += 1
+            } else {
+                slots[slot(i - gaps)] = slots.take(at: slot(i))
+            }
+        }
+
+        tail = tail &- gaps
     }
 
     /// The front element, or none.
@@ -181,8 +286,20 @@ public final class Deque<Element> {
         }
     }
 
-    /// Removes every element.
-    public fn removeAll() {
+    /// Removes every element; with `keepingCapacity: true` the room is kept,
+    /// for as many again.
+    ///
+    /// ```sable
+    /// let deque = Deque([1, 2])
+    /// deque.removeAll(keepingCapacity: true)
+    /// assert(deque.isEmpty && deque.capacity >= 2)
+    /// ```
+    public fn removeAll(keepingCapacity: Bool = false) {
+        if keepingCapacity {
+            removeFirst(used)
+            return
+        }
+
         slots = []
         head = 0
         tail = 0
@@ -197,6 +314,34 @@ public final class Deque<Element> {
         if minimumCapacity > slots.count {
             resize(minimumCapacity)
         }
+    }
+
+    /// Gives back the room that the elements it holds do not need: a power
+    /// of two of places, 8 the fewest, and none for an empty deque.
+    ///
+    /// ```sable
+    /// let deque = Deque(0..<100)
+    /// deque.removeFirst(90)
+    /// deque.shrinkToFit()
+    /// assert(deque.capacity == 16 && deque.first == 90)
+    /// ```
+    public fn shrinkToFit() {
+        let held = used
+        let size = Deque.size(for: held)
+        if size == slots.count {
+            return
+        }
+
+        var fewer: Element[] = []
+        fewer.reserveCapacity(size)
+        for i in 0..<held {
+            fewer.append(slots.take(at: slot(i)))
+        }
+
+        fewer.append(holes: size - held)
+        slots = fewer
+        head = 0
+        tail = held
     }
 
     /// The elements moved to the front of the storage, in order, with room

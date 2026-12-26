@@ -27,7 +27,7 @@ public final class PriorityQueue<Element: Comparable> {
     public init<S: Sequence>(_ values: S) throws(S.Failure) where S.Element == Element {
         before = none
         items = try values.toArray()
-        heapify()
+        PriorityQueue.heapify(&items, before)
     }
 
     /// The sequence's values, first whatever the comparator puts first,
@@ -35,7 +35,7 @@ public final class PriorityQueue<Element: Comparable> {
     public init<S: Sequence>(_ values: S, using comparator: Comparator<Element>) throws(S.Failure) where S.Element == Element {
         before = (a, b) => comparator.areInIncreasingOrder(a, b)
         items = try values.toArray()
-        heapify()
+        PriorityQueue.heapify(&items, before)
     }
 
     /// First whatever 'before' puts ahead: '(a, b) => a > b' for largest first.
@@ -78,7 +78,81 @@ public final class PriorityQueue<Element: Comparable> {
 
         let to = above(end, value, before)
         items.append(value)
-        put(value, at: end, to)
+        PriorityQueue.put(&items, value, at: end, to)
+    }
+
+    /// Adds the values. Where they are many beside what is there, the heap
+    /// is made again with them, which takes time linear in both together;
+    /// a few are pushed one at a time. Where going through them throws,
+    /// nothing is added.
+    ///
+    /// ```sable
+    /// let queue = PriorityQueue([4, 1])
+    /// queue.push(contentsOf: [3, 0, 2])
+    /// assert(queue.drainSorted() == [0, 1, 2, 3, 4])
+    /// ```
+    public fn push<S: Sequence>(contentsOf values: S) throws(S.Failure) where S.Element == Element {
+        let added = try values.toArray()
+        let held = items.count
+        if PriorityQueue.isCheaperMadeAgain(held, added.count) {
+            // Made beside the queue's own, which is as it was where the
+            // ordering panics.
+            var made: Element[] = []
+            made.reserveCapacity(held + added.count)
+            made.append(contentsOf: items)
+            made.append(contentsOf: added)
+            PriorityQueue.heapify(&made, before)
+            items = made
+            return
+        }
+
+        // Fewer than there are: the first that does not fit makes room for
+        // them all, as the room doubles.
+        for value in added {
+            push(value)
+        }
+    }
+
+    // Whether making a heap of 'held' and 'added' elements, two comparisons
+    // for each, is less work than as many pushes, each of at most as many
+    // comparisons as the heap is deep.
+    static fn isCheaperMadeAgain(_ held: Int, _ added: Int) -> Bool {
+        if added >= held {
+            return added > 1
+        }
+
+        let depth = 63 - held.leadingZeroCount
+        return 2 * (held + added) < added * depth
+    }
+
+    /// Keeps the elements `keep` says to keep, asked in no particular order.
+    /// All are asked about before any is removed: where the closure throws,
+    /// nothing is changed.
+    ///
+    /// ```sable
+    /// let queue = PriorityQueue([5, 2, 4, 1])
+    /// queue.retain(where: { $0 > 2 })
+    /// assert(queue.drainSorted() == [4, 5])
+    /// ```
+    public fn retain(where keep: (Element) throws -> Bool) rethrows {
+        var kept = try items.filter(keep)
+        if kept.count < items.count {
+            PriorityQueue.heapify(&kept, before)
+            items = kept
+        }
+    }
+
+    /// Room for so many elements in all, so that pushing up to that many
+    /// grows nothing.
+    ///
+    /// ```sable
+    /// let queue = PriorityQueue<Int>()
+    /// queue.reserveCapacity(100)
+    /// queue.push(contentsOf: 0..<100)
+    /// assert(queue.count == 100)
+    /// ```
+    public fn reserveCapacity(_ minimumCapacity: Int) {
+        items.reserveCapacity(minimumCapacity)
     }
 
     /// Removes the element that goes first and gives it back; none when
@@ -100,10 +174,10 @@ public final class PriorityQueue<Element: Comparable> {
             return first
         }
 
-        let to = below(0, items[end], among: end, before)
+        let to = PriorityQueue.below(items, 0, items[end], among: end, before)
         let last = items.removeLast()
         let first = items[0]
-        put(last, at: 0, to)
+        PriorityQueue.put(&items, last, at: 0, to)
         return first
     }
 
@@ -211,7 +285,7 @@ public final class PriorityQueue<Element: Comparable> {
     fn replace(_ at: Int, _ value: Element, among count: Int) {
         let up = at > 0 && goesAhead(value, items[(at - 1) / 2])
         if let before = before {
-            put(value, at: at, up ? above(at, value, before) : below(at, value, among: count, before))
+            PriorityQueue.put(&items, value, at: at, up ? above(at, value, before) : PriorityQueue.below(items, at, value, among: count, before))
             return
         }
 
@@ -250,7 +324,7 @@ public final class PriorityQueue<Element: Comparable> {
     // Where the value belongs on the way from 'start' to the leaves of the
     // first 'count' elements: past each child that goes ahead of it, the one
     // of the two that goes first. Nothing is moved.
-    fn below(_ start: Int, _ value: Element, among count: Int, _ before: (Element, Element) -> Bool) -> Int {
+    static fn below(_ items: Element[:], _ start: Int, _ value: Element, among count: Int, _ before: (Element, Element) -> Bool) -> Int {
         var to = start
         while true {
             var child = to * 2 + 1
@@ -274,7 +348,7 @@ public final class PriorityQueue<Element: Comparable> {
 
     // The value put at 'to', on the way from 'at' to the root or to the
     // leaves, those between moved over by one to where 'at' was.
-    fn put(_ value: Element, at: Int, _ to: Int) {
+    static fn put(_ items: inout Element[], _ value: Element, at: Int, _ to: Int) {
         if to <= at {
             var child = at
             while child > to {
@@ -299,15 +373,7 @@ public final class PriorityQueue<Element: Comparable> {
         items[at] = held
     }
 
-    fn siftDown(_ start: Int) {
-        if let before = before {
-            put(items[start], at: start, below(start, items[start], among: items.count, before))
-        } else {
-            PriorityQueue.siftDownAscending(&items, start, items.count)
-        }
-    }
-
-    // The same two, comparing with 'sortsBefore'. The array is theirs alone while they
+    // The same three, comparing with 'sortsBefore'. The array is theirs alone while they
     // run, so that it is checked once for another reference to it, not at
     // each element moved.
     static fn siftUpAscending(_ items: inout Element[], _ start: Int) {
@@ -385,17 +451,25 @@ public final class PriorityQueue<Element: Comparable> {
     }
 
     // Floyd's: each parent sifted down, the last first.
-    fn heapify() {
+    static fn heapify(_ items: inout Element[], _ before: ((Element, Element) -> Bool)?) {
         var at = items.count / 2 - 1
         while at >= 0 {
-            siftDown(at)
+            if let before = before {
+                let value = items[at]
+                let to = PriorityQueue.below(items, at, value, among: items.count, before)
+                PriorityQueue.put(&items, value, at: at, to)
+            } else {
+                PriorityQueue.siftDownAscending(&items, at, items.count)
+            }
+
             at -= 1
         }
     }
 
-    /// Removes every element.
-    public fn removeAll() {
-        items = []
+    /// Removes every element; with `keepingCapacity: true` the room is kept,
+    /// for as many again.
+    public fn removeAll(keepingCapacity: Bool = false) {
+        items.removeAll(keepingCapacity: keepingCapacity)
     }
 
     /// The elements in the order they would come out, leaving the queue as it is.

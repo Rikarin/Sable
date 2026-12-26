@@ -4782,8 +4782,11 @@ release's package is a user's: the release profile's units unverified.
 manifest's `[registry] path`, or `--registry`). A directory registry is a
 private or local one: `index/<name>.json` (the owners' keys, every key that
 ever owned it, the signed changes of the owners, and each version with its checksum, dependencies and ECDSA
-P-256 signature) and `blobs/<sha256>.tar`. A network registry serves the same
-files, and an API for writing:
+P-256 signature) and `blobs/<sha256>.tar`. Who writes to it holds the system's
+lock on its file `.lock` from reading an index to writing it, so two at once
+come one after the other, and where a file system has no locks nothing is
+published (#3093). A network registry serves the same files, and an API for
+writing:
 
 ```
 GET  config.json                     {"api": "v1"}: is it there

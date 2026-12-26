@@ -969,6 +969,11 @@ final class RegionCell: StorageReference {
         held = value
     }
 
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        _ = try peek()
+        return take()
+    }
+
     /// What the cell holds, for the region to destroy as it goes.
     fn take() -> AnyValue {
         let value = held
@@ -1547,6 +1552,31 @@ abstract class StorageReference {
 
     /// The value, or none when the storage is empty.
     abstract fn peek() throws(SilTrap) -> AnyValue
+
+    /// The value to change and 'set' again at once, or none when the storage
+    /// is empty: where the storage can, it lets go of it meanwhile, so that
+    /// an aggregate nothing else holds is changed where it is.
+    fn takeOut() throws(SilTrap) -> AnyValue => try peek()
+
+    /// An aggregate's 'count' parts, taken out, all none where it holds
+    /// nothing yet.
+    final fn takeParts(_ count: Int) throws(SilTrap) -> AnyValue[] => StorageReference.parts(try takeOut(), count)
+
+    /// The 'count' parts of what an aggregate's storage held.
+    static fn parts(_ held: AnyValue, _ count: Int) -> AnyValue[] {
+        if let whole = held as? AnyValue[] {
+            return whole
+        }
+
+        var parts = AnyValue[](repeating: none, count: count)
+        if let carried = held as? CarriedValue {
+            for i in 0..<count {
+                parts[i] = carried.part(i)
+            }
+        }
+
+        return parts
+    }
 }
 
 /// An 'alloc_stack'.
@@ -1570,11 +1600,18 @@ final class Slot: StorageReference {
     }
 
     override fn peek() throws(SilTrap) -> AnyValue => held
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        let value = held
+        held = none
+        return value
+    }
 }
 
-/// A field or element inside an aggregate at another address. Writing
-/// replaces the whole aggregate with a changed copy, so that a struct value
-/// someone else holds never changes under them.
+/// A field or element inside an aggregate at another address. Writing takes
+/// the aggregate out of its storage and puts it back changed: an array, it
+/// is copied where someone else holds it, so that a struct value of theirs
+/// never changes under them, and only there.
 ///
 /// An initializer fills an empty aggregate one field at a time, so writing
 /// into one that holds nothing yet makes it; reading a part that was never
@@ -1613,19 +1650,48 @@ final class Element: StorageReference {
     }
 
     override fn set(_ value: AnyValue) throws(SilTrap) {
-        var copy = AnyValue[](repeating: none, count: count)
-        let held = try parent.peek()
-        if let whole = held as? AnyValue[] {
-            copy = whole
-        } else if let carried = held as? CarriedValue {
-            // The rest of it as it is.
-            for i in 0..<count {
-                copy[i] = carried.part(i)
-            }
+        try exchange(value)
+    }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue => try exchange(none)
+
+    /// The part replaced, and what it was. Each aggregate from the storage
+    /// down to the part is taken out of the one around it, and put back once.
+    @discardable
+    private fn exchange(_ value: AnyValue) throws(SilTrap) -> AnyValue {
+        if !(parent is Element) {
+            var parts = try parent.takeParts(count)
+            let old = parts[index]
+            parts[index] = value
+            try parent.set(parts)
+            return old
         }
 
-        copy[index] = value
-        try parent.set(copy)
+        var path = [self]
+        while let outer = path[path.count - 1].parent as? Element {
+            path.append(outer)
+        }
+
+        let storage = path[path.count - 1].parent
+        var parts = try storage.takeParts(path[path.count - 1].count)
+        var around: AnyValue[][] = []
+        for i in (1..<path.count).reversed() {
+            let inner = parts[path[i].index]
+            parts[path[i].index] = none
+            around.append(parts)
+            parts = StorageReference.parts(inner, path[i - 1].count)
+        }
+
+        let old = parts[index]
+        parts[index] = value
+        for i in 1..<path.count {
+            var outer = around.removeLast()
+            outer[path[i].index] = parts
+            parts = outer
+        }
+
+        try storage.set(parts)
+        return old
     }
 }
 
@@ -1673,6 +1739,11 @@ final class EnumPayload: StorageReference {
 
         try parent.set(EnumValue(caseIndex, value))
     }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        _ = try peek()
+        return (try parent.takeOut() as? EnumValue)?.payload ?? none
+    }
 }
 
 /// An element of an array, passed inout: the array is the only reference to
@@ -1700,6 +1771,13 @@ final class ArrayElement: StorageReference {
     override fn set(_ value: AnyValue) throws(SilTrap) {
         (try SilInterpreter.alive(array)).elements[index] = value
     }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        let holder = try SilInterpreter.alive(array)
+        let value = holder.elements[index]
+        holder.elements[index] = none
+        return value
+    }
 }
 
 /// A field of an object.
@@ -1725,6 +1803,13 @@ final class Field: StorageReference {
 
     override fn set(_ value: AnyValue) throws(SilTrap) {
         (try SilInterpreter.alive(instance)).fields[index] = value
+    }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        let holder = try SilInterpreter.alive(instance)
+        let value = holder.fields[index]
+        holder.fields[index] = none
+        return value
     }
 }
 

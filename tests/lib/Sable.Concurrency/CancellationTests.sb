@@ -730,3 +730,81 @@ fn aTimeLimitEndsTheWaitForAPromiseAndAThread() async throws {
     gate.release()
     assertEqual(try await thread.valueOrCanceled().get(), 5)
 }
+
+// ---- What a body gives once canceled (#3298) -----------------------------------
+
+/// A job taken once it was canceled as it slept.
+fn takesLate(_ jobs: Channel<Int>, _ clock: TestClock<Instant>) async throws -> Int {
+    do {
+        try await clock.sleep(for: .hours(1))
+    } catch { }
+
+    return jobs.tryReceive() ?? -1
+}
+
+/// An error of its own once it was canceled as it slept.
+fn failsLate(_ clock: TestClock<Instant>) async throws -> Int {
+    try? await clock.sleep(for: .hours(1))
+    throw Broken()
+}
+
+@test(arguments: ["clock", "token", "caller", "token's caller"], timeout: .seconds(60))
+fn aValueGivenOnceCanceledIsNotLost(_ by: String) async {
+    let jobs = Channel<Int>()
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let taker = Task.spawn {
+        return await ended {
+            if by == "clock" || by == "caller" {
+                return try await withTimeout(.seconds(1), clock: clock) { try await takesLate(jobs, clock) }
+            }
+
+            return try await withCancellation(source.token) { try await takesLate(jobs, clock) }
+        }
+    }
+
+    await Task.settle()
+    await jobs.send(7)
+    match by {
+        case "clock" => await clock.advance(by: .seconds(1))
+        case "token" => source.cancel()
+        case _       => taker.cancel()
+    }
+
+    assertEqual(await taker.value, "7")
+    assertEqual(jobs.count, 0)
+}
+
+@test(timeout: .seconds(60))
+fn anErrorOnceCanceledIsTheLimits() async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let limited = Task.spawn { await ended { try await withTimeout(.seconds(1), clock: clock) { try await failsLate(clock) } } }
+    let stopped = Task.spawn { await ended { try await withCancellation(source.token) { try await failsLate(clock) } } }
+    await Task.settle()
+    source.cancel()
+    await clock.advance(by: .seconds(1))
+    assertEqual(await limited.value, "\(TimeoutError(.seconds(1)))")
+    assertEqual(await stopped.value, "\(CancellationError())")
+    // Before that, it is the body's own.
+    assertEqual(await ended { try await withTimeout(.seconds(1), clock: clock) { () throws -> Int in
+        throw Broken()
+    } }, "\(Broken())")
+
+    assertEqual(await ended { try await withCancellation(CancellationToken.never) { () throws -> Int in
+        throw Broken()
+    } }, "\(Broken())")
+}
+
+@test
+fn aBodyIsNotRunOnceItsTokenIsCanceled() async {
+    let source = CancellationTokenSource()
+    source.cancel()
+    let ran = Atomic(0)
+    for _ in 0..<100 {
+        let how = await ended { try await withCancellation(source.token) { ran.add(1) } }
+        assertEqual(how, "\(CancellationError())")
+    }
+
+    assertEqual(ran.load(), 0)
+}

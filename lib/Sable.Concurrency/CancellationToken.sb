@@ -94,39 +94,28 @@ public struct CancellationRegistration: Sendable {
 
 /// Runs the body as a child task that the token's cancellation cancels,
 /// as a task group's cancellation would: the bridge from a token to
-/// structured cancellation. What the body gives, this gives; what it
-/// throws, CancellationError among it, this throws.
+/// structured cancellation. What the body gives, this gives, though it give
+/// it once canceled: nothing it took is lost. What it throws, this throws, but
+/// for an error it throws once canceled, which is `CancellationError` here.
+/// With a token that is canceled already the body is not run, and this throws
+/// `CancellationError`.
 ///
 /// ```sable
 /// let source = CancellationTokenSource()
 /// source.cancel()
 /// do {
 ///     try await withCancellation(source.token) {
-///         try await Task.sleep(nanoseconds: 1_000_000_000)
+///         print("not run")
 ///     }
 ///     assert(false)
 /// } catch { }
 /// ```
 public fn withCancellation<T: Sendable>(_ token: CancellationToken, _ body: @Sendable async () throws -> T) async throws -> T {
-    // The body against a child that waits for the token: the first to
-    // finish wins, and the other is canceled — the waiter by its task's
-    // cancellation, which ends its wait.
-    let raced = try await withThrowingTaskGroup(of: Raced<T>.self) { group in
-        group.spawn { Raced.Finished(try await body()) }
-        group.spawn {
-            _ = await token.cancellationRequested()
-            return .Stopped
-        }
-
-        let first = try await group.next()!
-        group.cancelAll()
-        return first
+    try token.throwIfCancellationRequested()
+    let ended = try await raced(body, until: { _ = await token.cancellationRequested() })
+    if case .Gave(let value) = ended {
+        return value
     }
 
-    return match raced {
-        case .Finished(let value) => value
-        case .Stopped => {
-            throw CancellationError()
-        }
-    }
+    throw CancellationError()
 }

@@ -1031,7 +1031,21 @@ extension Binder {
     }
 
     fn reportInaccessible(_ member: Symbol, _ syntax: SyntaxNode) {
-        error(.ERR_NotAccessible, syntax.span, "'\(member.name)' is \(Visibility.describe(member, member.declaredAccessibility))")
+        error(.ERR_NotAccessible, syntax.span, "\(Binder.unseenName(member)) is \(Visibility.describe(member, member.declaredAccessibility))")
+    }
+
+    /// What a member that is not seen is called where that is said: which
+    /// operator, of those of the name, by its operands.
+    static fn unseenName(_ member: Symbol) -> String {
+        guard let function = member as? FunctionSymbol else {
+            return "'\(member.name)'"
+        }
+
+        return match function.functionKind {
+            case .Operator  => "'operator \(Binder.signature(function))'"
+            case .Subscript => "this subscript"
+            case _          => "'\(member.name)'"
+        }
     }
 
     fn isAccessible(_ member: Symbol) -> Bool {
@@ -1082,6 +1096,10 @@ extension Binder {
     /// the file does not see, and an explicit implementation, which is the
     /// protocol's member and not one of the type's own name (SYNTAX.md §7).
     fn reaches(_ member: Symbol) -> Bool => !Binder.isExplicit(member) && (seesAll || Visibility.reaches(member, scope))
+
+    /// Whether an operator counts where the code here is: it is seen as a
+    /// method of its access level is (#6264).
+    fn seesOperator(_ member: Symbol) -> Bool => reaches(member) && (seesAll || isAccessible(member))
 
     /// Of the members a type has of a name, those that count in this file.
     fn reached(_ members: Symbol[]) -> Symbol[] {
@@ -1183,6 +1201,12 @@ extension Binder {
 
         let hidden = !Visibility.reaches(member, scope)
         if hidden && !Visibility.importShows(member, scope) {
+            reportInaccessible(member, at)
+            return true
+        }
+
+        // An operator of a type this file sees, or of its own module.
+        if !hidden, (member as? FunctionSymbol)?.functionKind == .Operator, !isAccessible(member) {
             reportInaccessible(member, at)
             return true
         }
@@ -1590,8 +1614,9 @@ extension Binder {
             }
 
             // A concrete method does not hide a generic one of the same
-            // labels, nor one that takes another named type.
-            if a.isStatic != b.isStatic || !Binder.sameLabels(a, b) || a.typeParameters.isEmpty != b.typeParameters.isEmpty {
+            // labels, nor one that takes another named type. What is
+            // overridden is hidden, whatever its index is called (#4278).
+            if a.isStatic != b.isStatic || !(a.acceptsLabels(of: b) || a.isOverride && ConformanceChecker.sameLabels(a, b)) || a.typeParameters.isEmpty != b.typeParameters.isEmpty {
                 return false
             }
 
@@ -1622,20 +1647,6 @@ extension Binder {
         }
 
         return !a.equals(b)
-    }
-
-    static fn sameLabels(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
-        if a.parameters.count != b.parameters.count {
-            return false
-        }
-
-        for i in 0..<a.parameters.count {
-            if (a.parameters[i].label ?? a.parameters[i].name) != (b.parameters[i].label ?? b.parameters[i].name) {
-                return false
-            }
-        }
-
-        return true
     }
 
     /// A type's bases in the order its members are looked for in them: a

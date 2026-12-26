@@ -779,3 +779,55 @@ fn anApplesSdksVersionIsReadFromItsSettings() throws {
     try File.write(settings, "Version = 15.2")
     expect(AppleLinkFiles.version(sdk) == none)
 }
+
+/// 'fn <name>()' of one block: 'calls' calls of 'callee', which gives a
+/// number, each kept in the slots there are, in turn, all read at the end.
+fn callingFunction(_ n: LlvmNative, _ name: String, _ callee: String, calls: Int, slots: Int) -> LlvmRef {
+    let c = n.c
+    let type = c.functionType(n.i64, n.list([]), 0, 0)
+    let known = callee.withCString { c.getNamedFunction(n.llvmModule, $0.pointer) }
+    let called = known.isNull ? callee.withCString { c.addFunction(n.llvmModule, $0.pointer, type) } : known
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, c.functionType(n.void, n.list([]), 0, 0)) }
+    let block = "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    c.appendExistingBasicBlock(function, block)
+    let builder = c.createBuilderInContext(n.context)
+    c.positionBuilderAtEnd(builder, block)
+    let held = (0..<slots).map({ _ in
+        "".withCString { c.buildAlloca(builder, n.i64, $0.pointer) }
+    }).toArray()
+
+    for i in 0..<calls {
+        let made = "".withCString { c.buildCall2(builder, type, called, n.list([]), 0, $0.pointer) }
+        if !held.isEmpty {
+            _ = c.buildStore(builder, made, held[i % slots])
+        }
+    }
+
+    for slot in held {
+        _ = c.buildStore(builder, c.constInt(n.i64, 0, 0), slot)
+    }
+
+    _ = c.buildRetVoid(builder)
+    c.disposeBuilder(builder)
+    return function
+}
+
+/// A call counts as the blocks LLVM makes of it once it has the runtime's
+/// functions in it: 2,000 objects made in one block and held to its end took
+/// 48 s, and nothing said that the function is a large one (#5413).
+@test
+fn whatIsHeldAcrossManyCallsCountsAsAcrossBlocks() {
+    let options = NativeOptions.of(true, false)
+    let n = LlvmNative(LlvmLibrary.chosen(), options.targetOrHost, name: "program")
+    let few = LlvmCompile.work(n, callingFunction(n, "few", "make", calls: 1000, slots: 1000))
+    let many = LlvmCompile.work(n, callingFunction(n, "many", "make", calls: 4000, slots: 4000))
+    expect(few > 900_000 && few < LlvmCompile.mostWork, "\(few)")
+    expect(many > LlvmCompile.mostWork, "\(many)")
+    // None held, a few held, and calls of what LLVM has itself.
+    let passing = LlvmCompile.work(n, callingFunction(n, "passing", "make", calls: 4000, slots: 0))
+    expect(passing < 10_000, "\(passing)")
+    let near = LlvmCompile.work(n, callingFunction(n, "near", "make", calls: 4000, slots: 10))
+    expect(near < 100_000, "\(near)")
+    let own = LlvmCompile.work(n, callingFunction(n, "own", "llvm.readcyclecounter", calls: 4000, slots: 4000))
+    expect(own == 0, "\(own)")
+}

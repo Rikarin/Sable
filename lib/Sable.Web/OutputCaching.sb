@@ -56,6 +56,13 @@ public struct OutputCachePolicy: Sendable {
     /// out together.
     public var tags: String[] = []
 
+    /// Whether requests that come while a response like theirs is being made
+    /// wait for it, so that a page not kept yet, or just expired, is made
+    /// once however many ask for it. One that turns out not to be kept (it
+    /// failed, was canceled, or is one client's own) is nobody else's: each
+    /// that waited then makes its own, all at once.
+    public var allowsLocking: Bool = true
+
     public init(duration: Duration = Duration.minutes(1)) {
         self.duration = duration
     }
@@ -256,6 +263,10 @@ public final class OutputCacheMiddleware: Middleware {
     /// kept.
     public let maximumSize: Int
     let entries: MemoryCache<String, CachedResponse>
+
+    /// The responses being made that may be kept, by their keys: each
+    /// completed once it is known whether it was.
+    let making: Mutex<Dictionary<String, Promise<Bool, Never>>> = Mutex(Dictionary())
     let index: KeptIndex
     let clock: WebClock
 
@@ -420,10 +431,72 @@ public final class OutputCacheMiddleware: Middleware {
 
         let request = context.request
         let key = OutputCacheMiddleware.key(context, policy)
-        let known = context.outputVariations.count
         if let kept = entries.get(key) {
             return kept.response(to: request, now: clock.now())
         }
+
+        if !policy.allowsLocking {
+            return try await make(context, policy, key, next).0
+        }
+
+        // A HEAD's response is not kept: nobody waits for it.
+        let own = Promise<Bool, Never>()
+        let isHead = request.method == .head
+        let others = making.withLock { (all: inout Dictionary<String, Promise<Bool, Never>>) in
+            let others = all[key]
+            if others == none && !isHead {
+                all[key] = own
+            }
+
+            return others
+        }
+
+        if let others {
+            // Made once more where the one waited for is not kept, or was
+            // evicted at once.
+            if await OutputCacheMiddleware.wait(for: others), let kept = entries.get(key) {
+                return kept.response(to: request, now: clock.now())
+            }
+
+            return try await make(context, policy, key, next).0
+        }
+
+        if isHead {
+            return try await make(context, policy, key, next).0
+        }
+
+        var isKept = false
+        defer {
+            making.withLock { $0[key] = none }
+            own.succeed(isKept)
+        }
+
+        // Kept since it was looked for, by one that was done just before.
+        if let kept = entries.get(key) {
+            isKept = true
+            return kept.response(to: request, now: clock.now())
+        }
+
+        let (response, wasKept) = try await make(context, policy, key, next)
+        isKept = wasKept
+        return response
+    }
+
+    /// Whether the response being made was kept, once that is known: false
+    /// at once if the task that waits is canceled.
+    static fn wait(for other: Promise<Bool, Never>) async -> Bool {
+        let told = Oneshot<Bool>()
+        unsafe {
+            _ = Task.detached { told.send(await other.value()) }
+        }
+
+        return await told.receive() ?? false
+    }
+
+    /// The response the rest of the pipeline makes, and whether it was kept.
+    async fn make(_ context: RequestContext, _ policy: OutputCachePolicy, _ key: String, _ next: Next) throws -> (HttpResponse, Bool) {
+        let request = context.request
+        let known = context.outputVariations.count
 
         // What a middleware outside this one gave the response, which it
         // gives each one anew.
@@ -431,7 +504,7 @@ public final class OutputCacheMiddleware: Middleware {
         var response = try await next.run(context)
         if response.status != .ok || request.method == .head || context.principal.isAuthenticated || OutputCacheMiddleware.isPersonal(response.headers)
             || OutputCacheMiddleware.isPersonal(context.responseHeaders) {
-            return response
+            return (response, false)
         }
 
         var headers = response.headers
@@ -444,29 +517,31 @@ public final class OutputCacheMiddleware: Middleware {
         }
 
         if !OutputCacheMiddleware.covers(policy, headers) {
-            return response
+            return (response, false)
         }
 
         // The policy does not tell apart what a middleware inside this one
         // read of the query.
         for variation in context.outputVariations[known...] {
             if let name = variation.query, !policy.varyByQuery.contains("*") && !policy.varyByQuery.contains(name) {
-                return response
+                return (response, false)
             }
         }
 
         guard let length = response.body.length else {
-            return response
+            return (response, false)
         }
 
         if length > maximumBodyLength || length > maximumSize {
-            return response
+            return (response, false)
         }
 
         let bytes = try await response.body.bytes(limit: maximumBodyLength)
         var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType, at: clock.now())
         let size = kept.size(under: key)
+        var isKept = false
         if size <= maximumSize {
+            isKept = true
             // Known before it is kept, so that it cannot leave the cache
             // first and be known still.
             kept.tags = policy.tags
@@ -481,10 +556,11 @@ public final class OutputCacheMiddleware: Middleware {
                 // One of its tags was evicted meanwhile, or it was, for
                 // others' room.
                 entries.remove(key)
+                isKept = false
             }
         }
 
         response.body = HttpBody(bytes: bytes, contentType: response.body.contentType)
-        return response
+        return (response, isKept)
     }
 }

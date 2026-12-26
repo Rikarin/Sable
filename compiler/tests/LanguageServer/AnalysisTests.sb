@@ -161,3 +161,38 @@ fn aBodyEditIsAnsweredFromTheAnalysisBeforeItWhereNoGeneratorRan() {
     let edited = looseDocument("module App\n\nimport Sable.Testing\n\nfn f() -> Int {\n    return 2\n}\n")
     expect(!BodyEdits.between(withGenerators, snapshotOf(2, edited)).answers)
 }
+
+final class Watched {
+    weak var analysis: Analysis? = none
+}
+
+/// An analysis a newer one takes the place of is not freed by the loop, in
+/// the middle of what it does (#5882): it is kept until the loop hands it to
+/// a thread, and that thread lets go of it last.
+@test
+fn anAnalysisGivenUpIsFreedOnAThreadOfItsOwn() {
+    let cache = AnalysisCache()
+    let start: (LspSnapshot, String) -> AnalysisBuild = { snapshot, key in
+        let build = AnalysisBuild(snapshot, key)
+        build.outcome.withLock({ $0 = (done: true, analysis: looseAnalysis(looseDocument("module A\n"), snapshot.generation), panic: none) })
+        return build
+    }
+
+    let document = looseDocument("module A\n")
+    _ = asked(cache, snapshotOf(1, document), start)
+    expect(cache.ended({ _ in }))
+    expect(cache.letGo() == none, "nothing was given up")
+    let old = Watched()
+    old.analysis = cache.latestOf("")
+    cache.bound(require(cache.latestOf("")))
+
+    let edited = looseDocument("module A\n\nfn f() {}\n")
+    _ = asked(cache, snapshotOf(2, edited), start)
+    expect(cache.ended({ _ in }))
+    cache.bound(require(cache.latestOf("")))
+    expect(cache.latestOf("")?.snapshot.generation == 2)
+    expect(old.analysis != none, "freed by the loop")
+    let thread = require(cache.letGo())
+    thread.join()
+    expect(old.analysis == none, "still held")
+}

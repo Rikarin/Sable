@@ -234,6 +234,7 @@ public final class QuicConnection {
     package static async fn connect(
         host: String, port: Int, options: QuicClientOptions, resolve: @Sendable async (String, IpFamily) throws(IoError) -> IpAddress[]
     ) throws(QuicError) -> QuicConnection {
+        try options.connection.check()
         // A server that answered and refused ends the race, as a
         // connection would: its error is the outcome. Silence, or a socket
         // that fails, lets the other addresses be tried; what the last of
@@ -300,7 +301,8 @@ public final class QuicConnection {
     /// A socket given, bound as the caller needs it, is the connection's
     /// from then on, and closed with it; with none, one is bound to a port
     /// the system chooses. One that fails ends the connection with
-    /// QuicError.Io.
+    /// QuicError.Io, which is also thrown, with nothing sent, for options
+    /// that cannot be (`QuicConnectionOptions`).
     ///
     /// ```sable
     /// // From an address of this machine's, of the several it may have.
@@ -310,6 +312,13 @@ public final class QuicConnection {
     /// }
     /// ```
     public static async fn connect(to address: SocketAddress, host: String, options: QuicClientOptions = QuicClientOptions(), over given: UdpSocket? = none) throws(QuicError) -> QuicConnection {
+        do {
+            try options.connection.check()
+        } catch {
+            given?.close()
+            throw error
+        }
+
         var socket = given
         if socket == none {
             do {
@@ -490,7 +499,8 @@ public final class QuicConnection {
     ///   seconds or, on a slow path, three probe timeouts.
     ///
     /// A task canceled as it waits for the answer throws, and the connection
-    /// goes on with the old socket too.
+    /// goes on with the old socket too. Called while another task moves the
+    /// connection, it waits for that move's end, and then moves it again.
     ///
     /// ```sable
     /// fn moved(_ connection: QuicConnection) async throws(QuicError) -> Bool {
@@ -505,6 +515,22 @@ public final class QuicConnection {
     public fn migrate() async throws(QuicError) -> Bool {
         if !isClient {
             return false
+        }
+
+        // One at a time: the socket another call gives up, or goes back to,
+        // is not one to come from.
+        _ = try await waitUntil { (engine: inout QuicEngine) -> Bool? in
+            if engine.isMigrating {
+                return none
+            }
+
+            engine.isMigrating = true
+            return true
+        }
+
+        defer {
+            shared.withLock { $0.engine.isMigrating = false }
+            kick()
         }
 
         let old = socket
@@ -605,9 +631,11 @@ public final class QuicConnection {
 
     /// The connection closed with the application's code and a reason for
     /// the peer's logs: its streams end, and the peer is told, a reason too
-    /// long for one datagram cut short. Returns once the close is sent, so
+    /// long for one datagram cut short. The code must be from 0 to
+    /// `QuicVarint.max`. Returns once the close is sent, so
     /// that a listener closed after it cuts nothing off.
     public fn close(errorCode: Int, reason: String = "") async {
+        checkErrorCode(errorCode)
         // The waiter is counted under the lock that closes the engine: once
         // the lock is let go, the connection's task may send the close, wait
         // out the closing period and end, waking those counted by then.
@@ -940,22 +968,18 @@ public final class QuicConnection {
             }
 
             let later = self.now
-            if item == none && inbox.isEmpty && shared.withLock({ $0.engine.isIdleOver(at: later) }) {
-                await receiveWaiting()
-            }
-
-            shared.withLock { state in
+            // Idle for too long by all that was handed over, what waits
+            // unread is looked at too, whatever woke this: a call of this
+            // end's says nothing of the peer.
+            if shared.withLock({ state in
                 if let first = item {
                     QuicConnection.take(first, &state.engine, later, &spent)
                 }
 
-                while let more = inbox.tryReceive() {
-                    QuicConnection.take(more, &state.engine, later, &spent)
-                }
-
-                if let at = state.engine.nextTimeout, !(later < at) {
-                    state.engine.handleTimeout(now: later)
-                }
+                return takeAll(&state.engine, later, &spent, last: false)
+            }) {
+                await receiveWaiting()
+                _ = shared.withLock { state in takeAll(&state.engine, later, &spent, last: true) }
             }
 
             item = none
@@ -963,6 +987,25 @@ public final class QuicConnection {
                 QuicConnection.handedBuffers.trySend(spent.removeLast())
             }
         }
+    }
+
+    /// What was handed over taken by the engine, and its timer seen to if
+    /// that is up: but not, unless this is the last look, where the
+    /// connection would end as idle, which is given as true.
+    fn takeAll(_ engine: inout QuicEngine, _ now: Instant, _ spent: inout U8[][], last: Bool) -> Bool {
+        while let more = inbox.tryReceive() {
+            QuicConnection.take(more, &engine, now, &spent)
+        }
+
+        if let at = engine.nextTimeout, !(now < at) {
+            if !last && engine.isIdleOver(at: now) {
+                return true
+            }
+
+            engine.handleTimeout(now: now)
+        }
+
+        return false
     }
 
     /// The most datagrams polled and sent at a time: two of sendmmsg's

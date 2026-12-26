@@ -674,8 +674,16 @@ extension Binder {
             return known
         }
 
+        // A lookup, once for each call: no search the budget is to end, or a
+        // literal of ten thousand calls would spend it (#5493).
+        let before = steps
+        let named = speculate(callee, none)
+        if !budgetSpent {
+            steps = before
+        }
+
         var bare = false
-        if let type = speculate(callee, none) as? BoundTypeExpression {
+        if let type = named as? BoundTypeExpression {
             if type.openAlias != none {
                 bare = true
             } else if let generic = type.referencedType as? NamedTypeSymbol {
@@ -877,7 +885,10 @@ extension Binder {
     /// before a closure's result is (bindResolvedCall). Without
     /// 'supertypes', so is what an argument says only by what it derives
     /// from or conforms to, or by the place a 'T&' parameter refers to.
-    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true, supertypes: Bool = true) -> TypeSubstitution {
+    /// A closure that gives no value and never ends, '{ throw Bad.A }', says
+    /// nothing of its result: it is Void where nothing else says what it is,
+    /// and open without 'voids' (#2495).
+    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true, supertypes: Bool = true, voids: Bool = true) -> TypeSubstitution {
         var inferrable: TypeParameterSymbol[] = []
         for parameter in function.typeParameters {
             inferrable.append(parameter)
@@ -897,6 +908,7 @@ extension Binder {
         var literalArguments: BoundExpression[] = []
         var elementLiterals: ElementLiteral[] = []
         var generics: (wanted: FunctionTypeSymbol, group: BoundFunctionGroup)[] = []
+        var unsaidResults: TypeSymbol[] = []
         for i in 0..<arguments.count {
             if slots[i] >= function.parameters.count {
                 break
@@ -911,6 +923,11 @@ extension Binder {
 
             if supertypes {
                 wanted = Binder.referredTo(wanted, arguments[i])
+            }
+
+            if let closure = arguments[i] as? BoundClosure, closure.givesNothing, let taken = Binder.expand(wanted) as? FunctionTypeSymbol {
+                unsaidResults.append(taken.returnType)
+                wanted = FunctionTypeSymbol(taken.parameterTypes, core.void, isAsync: taken.isAsync, thrownType: taken.thrownType)
             }
 
             // An array literal for a 'T[N]' is of as many elements as it has.
@@ -954,6 +971,14 @@ extension Binder {
                 continue
             }
 
+            // One for a 'T' that is the whole array: '[1, 2]' beside an
+            // 'F32[]' is an array of F32s (#2497).
+            if Binder.expand(wanted) is TypeParameterSymbol, let array = arguments[i] as? BoundArray, isNumberArray(array) {
+                literalWanted.append(wanted)
+                literalArguments.append(array)
+                continue
+            }
+
             // An array literal some of whose elements wait for the type it
             // is of, '[Length.of(1), .of(2)]': the others say what that is,
             // as they would alone (#1128).
@@ -992,6 +1017,10 @@ extension Binder {
             for i in 0..<arguments.count {
                 if i >= slots.count || slots[i] >= function.parameters.count {
                     break
+                }
+
+                if (arguments[i] as? BoundClosure)?.givesNothing ?? false {
+                    continue
                 }
 
                 let parameter = function.parameters[slots[i]]
@@ -1042,14 +1071,13 @@ extension Binder {
             literalWanted = []
         }
 
+        let told = map
         for j in 0..<literalWanted.count {
             let wanted = literalWanted[j]
             let argument = literalArguments[j]
             // A float literal where an integer one decided: both are floats.
-            if let parameter = wanted as? TypeParameterSymbol, let earlier = map[parameter],
-                earlier.equals(core.int), argument.type.equals(core.f64),
-                Binder.hasOtherLiteral(literalWanted, literalArguments, wanted, argument) {
-                map[parameter] = core.f64
+            if let parameter = Binder.expand(wanted) as? TypeParameterSymbol, told[parameter] == none, let earlier = map[parameter], let both = floated(earlier, argument.type) {
+                map[parameter] = both
                 continue
             }
 
@@ -1060,9 +1088,15 @@ extension Binder {
             Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
+        if literals && voids && Binder.anyUnsettled(inferrable, map) {
+            for result in unsaidResults {
+                _ = Binder.unifyWrapping(result, core.void, inferrable, &map)
+            }
+        }
+
         // What only a literal settled says the rest: 'init(each a: A) where
         // B == A[]' of 'Two(each: 8)'.
-        if !literalWanted.isEmpty && Binder.anyUnsettled(inferrable, map) {
+        if !(literalWanted.isEmpty && unsaidResults.isEmpty) && Binder.anyUnsettled(inferrable, map) {
             Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
@@ -1215,23 +1249,38 @@ extension Binder {
         return false
     }
 
-    /// Whether another literal than 'argument' is passed for 'wanted'.
-    static fn hasOtherLiteral(_ wanted: TypeSymbol[], _ arguments: BoundExpression[], _ parameter: TypeSymbol, _ argument: BoundExpression) -> Bool {
-        for k in 0..<wanted.count {
-            if wanted[k] === parameter && arguments[k] !== argument {
-                return true
-            }
-        }
-
-        return false
-    }
-
+    /// Whether an argument is a number that says only by default which type
+    /// it is of: a literal, an expression of literals alone, '1 + 1', or a
+    /// conditional of those (docs/03 §3.5, #2497).
     fn isNumericLiteral(_ expression: BoundExpression) -> Bool {
-        guard expression is BoundLiteral else {
+        guard expression.type.equals(core.int) || expression.type.equals(core.f64) else {
             return false
         }
 
-        return expression.type.equals(core.int) || expression.type.equals(core.f64)
+        return expression is BoundLiteral || Binder.isNumberWritten(expression.syntax)
+    }
+
+    static fn isNumberWritten(_ syntax: SyntaxNode) -> Bool {
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(syntax) {
+            return Binder.isNumberWritten(parenthesized.expression.node)
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(syntax) {
+            return Binder.isNumberWritten(conditional.whenTrue.node) && Binder.isNumberWritten(conditional.whenFalse.node)
+        }
+
+        return Binder.isLiteralOnly(syntax)
+    }
+
+    /// Where a later literal's type is a float and an earlier one's an
+    /// integer, alone or in an array of them: the type both are of, as both
+    /// are floats. None for any other two.
+    fn floated(_ earlier: TypeSymbol, _ later: TypeSymbol) -> TypeSymbol? {
+        if let one = earlier as? ArrayTypeSymbol, let other = later as? ArrayTypeSymbol {
+            return floated(one.elementType, other.elementType).map { ArrayTypeSymbol($0, one.arrayKind) }
+        }
+
+        return earlier.equals(core.int) && later.equals(core.f64) ? core.f64 : none
     }
 
     /// How many elements an argument written as an array literal has; none
@@ -1557,7 +1606,7 @@ extension Binder {
             return true
         }
 
-        return (parameter.label ?? parameter.name) == written
+        return parameter.acceptedLabel == written
     }
 
     /// Whether a call's labels are those of a function's parameters, one for one.
@@ -1811,7 +1860,9 @@ extension Binder {
                     return none
                 }
 
-                return first == .Identity && second == .Identity ? .Identity : .LiteralTyping
+                // As far from the type wanted as its farther branch: of 'E'
+                // and 'E?', 'c ? .A : .B' is the first's (#2498).
+                return first == .Identity && second == .Identity ? .Identity : Binder.costlier(.LiteralTyping, Binder.costlier(first, second))
             }
         }
 
@@ -2246,7 +2297,7 @@ extension Binder {
     /// parameter has. None where neither is.
     static fn labelProblem(_ candidate: FunctionSymbol, _ labels: String?[], _ slots: Int[]) -> String? {
         let parameters = candidate.parameters
-        let what = candidate.functionKind == .Subscript ? "index" : "argument"
+        let (what, first) = Binder.argumentsCounted(candidate)
         var last: (label: String, at: Int)? = none
         for i in 0..<slots.count {
             guard i < labels.count, let label = labels[i], label != Binder.trailingClosureLabel else {
@@ -2255,7 +2306,7 @@ extension Binder {
 
             guard let named = parameters.firstIndex(where: { Binder.namesParameter($0, label) }) else {
                 if slots[i] >= parameters.count {
-                    return "\(what) \(i + 1) is labeled '\(label)', and no parameter is"
+                    return "\(what) \(i + first) is labeled '\(label)', and no parameter is"
                 }
 
                 continue
@@ -2263,14 +2314,25 @@ extension Binder {
 
             if let before = last, named <= before.at {
                 return named == before.at
-                    ? "\(what) \(i + 1), '\(label):', is given twice"
-                    : "\(what) \(i + 1), '\(label):', must come before '\(before.label):'"
+                    ? "\(what) \(i + first), '\(label):', is given twice"
+                    : "\(what) \(i + first), '\(label):', must come before '\(before.label):'"
             }
 
             last = (label: label, at: named)
         }
 
         return none
+    }
+
+    /// What an argument of a call is, and the number the first of a
+    /// resolution's has as the program counts them: an 'operator []' and an
+    /// 'operator ()' take the value they are used on before what is written.
+    static fn argumentsCounted(_ function: FunctionSymbol) -> (what: String, first: Int) {
+        if function.functionKind == .Operator && (function.name == "[]" || function.name == "()") {
+            return (what: function.name == "[]" ? "index" : "argument", first: 0)
+        }
+
+        return (what: function.functionKind == .Subscript ? "index" : "argument", first: 1)
     }
 
     /// A member an extension of an array declares.
@@ -2297,14 +2359,18 @@ extension Binder {
     }
 
     static fn plural(_ count: Int, _ noun: String) -> String {
-        return count == 1 ? "1 \(noun)" : "\(count) \(noun)s"
+        if count == 1 {
+            return "1 \(noun)"
+        }
+
+        return noun == "index" ? "\(count) indices" : "\(count) \(noun)s"
     }
 
     /// A candidate as the source would declare it: 'insert(_: T, at: Int)'.
     static fn signature(_ function: FunctionSymbol) -> String {
         var parameters: String[] = []
         for parameter in function.parameters {
-            parameters.append("\(parameter.label ?? parameter.name): \(parameter.type.toDisplayString())")
+            parameters.append("\(parameter.acceptedLabel): \(parameter.type.toDisplayString())")
         }
 
         return "\(function.writtenName)(\(parameters.joined(separator: ", ")))"
@@ -2320,6 +2386,7 @@ extension Binder {
         var noneMisfit: String? = none
         let substitution = Binder.combine(outer, infer(candidate, arguments, labels, outer, supertypes: supertypes))
         let parameters = candidate.parameters
+        let (what, first) = Binder.argumentsCounted(candidate)
 
         var needed = 0
         for parameter in parameters {
@@ -2333,7 +2400,7 @@ extension Binder {
         let slots = Binder.align(candidate, labels, arguments.count)
 
         if arguments.count < needed {
-            return reject("it needs \(Binder.plural(needed, "argument")), and this passes \(arguments.count)")
+            return reject("it needs \(Binder.plural(needed - 1 + first, what)), and this passes \(arguments.count - 1 + first)")
         }
 
         if !variadic && !arguments.isEmpty && slots[slots.count - 1] >= parameters.count {
@@ -2341,7 +2408,7 @@ extension Binder {
                 return reject(wrong)
             }
 
-            return reject("it takes \(Binder.plural(parameters.count, "argument")), and this passes \(arguments.count)")
+            return reject("it takes \(Binder.plural(parameters.count - 1 + first, what)), and this passes \(arguments.count - 1 + first)")
         }
 
         // A parameter a label passed over must have a default to take.
@@ -2381,36 +2448,35 @@ extension Binder {
                 // unlabeled.
                 if let repeated = written {
                     return reject(
-                        "argument \(i + 1) is labeled '\(repeated)', and it is another element "
+                        "\(what) \(i + first) is labeled '\(repeated)', and it is another element "
                         + "of '\(parameter.name)', which takes its label only on the first"
                     )
                 }
             } else if let label = written {
                 // A written label must match the parameter's.
-                let expected = parameter.label ?? parameter.name
+                let expected = parameter.acceptedLabel
                 if expected != label {
-                    let what = candidate.functionKind == .Subscript ? "index" : "argument"
                     if let wrong = Binder.labelProblem(candidate, labels, slots) {
                         return reject(wrong)
                     }
 
                     if expected == "_" {
-                        return reject("\(what) \(i + 1) is labeled '\(label)', and the parameter\(parameter.name == "_" ? "" : " '\(parameter.name)'") takes no label: leave out '\(label):'")
+                        return reject("\(what) \(i + first) is labeled '\(label)', and the parameter\(parameter.name == "_" ? "" : " '\(parameter.name)'") takes no label: leave out '\(label):'")
                     }
 
-                    return reject("\(what) \(i + 1) is labeled '\(label)', and the parameter is '\(expected)'")
+                    return reject("\(what) \(i + first) is labeled '\(label)', and the parameter is '\(expected)'")
                 }
-            } else if i < labels.count, let requiredLabel = parameter.label, requiredLabel != "_" {
+            } else if i < labels.count, i + first > 0, let requiredLabel = parameter.label, requiredLabel != "_" {
                 // The parameter declares a distinct external label, so one
                 // is required at the call site; a subscript's index wants
                 // any label it declares written out, 'g[row: 1]' for
                 // 'subscript(row row: Int)' (SYNTAX.md §13).
                 if candidate.functionKind == .Subscript {
-                    return reject("index \(i + 1) needs the label '\(requiredLabel):'")
+                    return reject("\(what) \(i + first) needs the label '\(requiredLabel):'")
                 }
 
                 if requiredLabel != parameter.name {
-                    return reject("argument \(i + 1) needs the label '\(requiredLabel):'")
+                    return reject("\(what) \(i + first) needs the label '\(requiredLabel):'")
                 }
             }
 
@@ -2431,7 +2497,7 @@ extension Binder {
             // a closure one that takes a function, '.Fast' one of a type
             // that could have such a member, which a function's does not.
             if arguments[i] is BoundUnboundClosure, let unbound = ExpressionSyntax.cast(arguments[i].syntax), let mismatch = Binder.shapeMismatch(unbound, wanted) {
-                return reject("argument \(i + 1) is \(mismatch), and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
+                return reject("\(what) \(i + first) is \(mismatch), and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
             }
 
             // Whatever type a closure turns out to have is a function's,
@@ -2445,7 +2511,7 @@ extension Binder {
             // two does not fit a '(A) -> Void', whatever A may be.
             if let functions = arguments[i] as? BoundFunctionGroup, let functionType = wanted as? FunctionTypeSymbol,
                 functions.candidates.allSatisfy({ ($0.containingSymbol is ModuleSymbol || $0.isStatic) && $0.parameters.count != functionType.parameterTypes.count }) {
-                return reject("argument \(i + 1) takes \(Binder.plural(functions.candidates[0].parameters.count, "argument")), and '\(parameter.name)' is '\(wanted.toDisplayString())'")
+                return reject("\(what) \(i + first) takes \(Binder.plural(functions.candidates[0].parameters.count, "argument")), and '\(parameter.name)' is '\(wanted.toDisplayString())'")
             }
 
             // Nor is a key path a value of a type parameter in scope, which
@@ -2456,7 +2522,7 @@ extension Binder {
             }
 
             if keyPath != none && wanted is TypeParameterSymbol && !Binder.mentionsUnsettled(wanted, candidate.typeParameters, substitution) {
-                return reject("argument \(i + 1) is a key path, and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
+                return reject("\(what) \(i + first) is a key path, and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
             }
 
             // A key path not bound yet leads somewhere, which a 'KeyPath<T, V?>'
@@ -2465,7 +2531,7 @@ extension Binder {
             if let path = keyPath, let ends = keyPathArguments(wanted), let led = keyPathValue(path, ends.root, isOpen: Binder.mentionsUnsettled(ends.root, candidate.typeParameters, substitution)) {
                 let to = ends.value
                 if to is OptionalTypeSymbol && !(led is OptionalTypeSymbol) && Binder.mentionsUnsettled(to, candidate.typeParameters, substitution) {
-                    return reject("argument \(i + 1) is a key path to '\(led.toDisplayString())', and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
+                    return reject("\(what) \(i + first) is a key path to '\(led.toDisplayString())', and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
                 }
 
                 if (to is OptionalTypeSymbol) != (led is OptionalTypeSymbol) {
@@ -2485,14 +2551,14 @@ extension Binder {
             // the two are of one type: a 'Dog' lent as an 'inout Animal' could
             // be given a Cat (#1405).
             if parameter.modifier == .InOut || parameter.modifier == .Out, !Binder.mentionsUnsettled(wanted, candidate.typeParameters, substitution), !lends(arguments[i], as: wanted) {
-                return reject(lentMisfit("argument \(i + 1)", arguments[i], wanted, "'\(parameter.name)'"))
+                return reject(lentMisfit("\(what) \(i + first)", arguments[i], wanted, "'\(parameter.name)'"))
             }
 
             let byContext = classifyByContext(arguments[i], wanted)
             // '[ShaderStage.Vertex, .Fragment]' is the flags of the enum its
             // elements are of, and of no other.
             if byContext == none, let flagsSyntax = ExpressionSyntax.cast(arguments[i].syntax), isFlagsLiteral(flagsSyntax, wanted) {
-                return reject("argument \(i + 1) holds flags that are not '\(wanted.toDisplayString())'")
+                return reject("\(what) \(i + first) holds flags that are not '\(wanted.toDisplayString())'")
             }
 
             var conversion = byContext
@@ -2537,7 +2603,7 @@ extension Binder {
             guard let kind = conversion, !inconsistent else {
                 let (given, taken) = Binder.toldApart(arguments[i].type, wanted)
                 return reject(
-                    "argument \(i + 1) is \(given), "
+                    "\(what) \(i + first) is \(given), "
                     + "and '\(parameter.name)' takes \(taken)\(Binder.writtenClosureHint(arguments[i].type, wanted) ?? Binder.whyNotBoxed(arguments[i].type, wanted))"
                 )
             }
@@ -2564,7 +2630,7 @@ extension Binder {
 
             if let waiting = arguments[i] as? BoundUnboundClosure, let written = ExpressionSyntax.cast(waiting.syntax), isMisshapen(written, wanted) {
                 cost += Binder.misshapenArgumentCost
-                noneMisfit = noneMisfit ?? "argument \(i + 1) \(Binder.shapeOf(written, wanted)), and '\(parameter.name)' takes '\(wanted.toDisplayString())'"
+                noneMisfit = noneMisfit ?? "\(what) \(i + first) \(Binder.shapeOf(written, wanted)), and '\(parameter.name)' takes '\(wanted.toDisplayString())'"
             }
         }
 
@@ -2794,7 +2860,7 @@ extension Binder {
     }
 
     static fn namesParameter(_ parameter: ParameterSymbol, _ label: String) -> Bool {
-        return (parameter.label ?? parameter.name) == label
+        return parameter.acceptedLabel == label
     }
 
     /// The arguments from 'from' on written without a label, a trailing

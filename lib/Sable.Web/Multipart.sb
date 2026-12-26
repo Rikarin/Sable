@@ -297,6 +297,11 @@ public final class MultipartReader {
     let options: FormOptions
     var buffer: U8[] = []
     var start: Int = 0
+
+    /// Up to where the buffer is known to have no delimiter begin from
+    /// 'start' on, where that is past it: no byte is searched again, however
+    /// few are read at a time.
+    var searched: Int = 0
     var ended: Bool = false
     var finished: Bool = false
     var parts: Int = 0
@@ -348,6 +353,7 @@ public final class MultipartReader {
 
         if start > 0 && start >= buffer.count / 2 {
             buffer = buffer[start...].toArray()
+            searched = searched > start ? searched - start : 0
             start = 0
         }
 
@@ -361,16 +367,23 @@ public final class MultipartReader {
         return true
     }
 
-    /// Where the delimiter is in the buffer from 'from', if it is there:
+    /// Where the delimiter is in the buffer from 'start', if it is there:
     /// the boundary followed by "--" or the end of its line, as text that
     /// only begins with it is not one; -1 if one may be at the buffer's end
     /// and more must be read to tell.
-    fn find(_ from: Int) -> Int? {
-        var i = from
+    fn find() -> Int? {
+        var i = searched > start ? searched : start
         let last = buffer.count - delimiter.count
         while i <= last {
-            if buffer[i] == delimiter[0] && buffer[i..<i + delimiter.count] == delimiter[0..<delimiter.count] {
+            guard let next = buffer[i...last].firstIndex(of: delimiter[0]) else {
+                i = last + 1
+                break
+            }
+
+            i += next
+            if buffer[i..<i + delimiter.count] == delimiter[0..<delimiter.count] {
                 let after = i + delimiter.count
+                searched = i
                 if after + 1 >= buffer.count {
                     return ended ? i : -1
                 }
@@ -384,6 +397,7 @@ public final class MultipartReader {
             i += 1
         }
 
+        searched = i
         return none
     }
 
@@ -409,6 +423,7 @@ public final class MultipartReader {
             withLineEnd.append(contentsOf: buffer[start...])
             buffer = withLineEnd
             start = 0
+            searched = 0
             try await skipPast()
         }
 
@@ -437,7 +452,7 @@ public final class MultipartReader {
     /// The bytes read past up to and through the next delimiter.
     fn skipPast() async throws(IoError) {
         while true {
-            if let at = find(start) {
+            if let at = find() {
                 if at >= 0 {
                     start = at + delimiter.count
                     return
@@ -460,9 +475,11 @@ public final class MultipartReader {
     /// A part's header fields: past the line's end after the delimiter, up
     /// to an empty line.
     fn readHead() async throws(IoError) -> HttpHeaders {
+        // How many of the bytes from 'start' on begin no empty line.
+        var looked = 0
         while true {
             // The rest of the delimiter's line, then the fields.
-            var i = start
+            var i = start + looked
             while i + 3 < buffer.count {
                 if buffer[i] == 13 && buffer[i + 1] == 10 && buffer[i + 2] == 13 && buffer[i + 3] == 10 {
                     if i - start > options.maxPartHeadSize {
@@ -481,6 +498,7 @@ public final class MultipartReader {
                 i += 1
             }
 
+            looked = i - start
             if buffer.count - start > options.maxPartHeadSize {
                 throw .InvalidData(what: "a part's header fields are longer than \(options.maxPartHeadSize) bytes")
             }
@@ -543,7 +561,7 @@ public final class MultipartReader {
     /// delimiter is then read past.
     fn partBytes(_ count: Int) async throws(IoError) -> Int {
         while true {
-            if let candidate = find(start) {
+            if let candidate = find() {
                 if candidate < 0 {
                     _ = try await fill()
                     continue

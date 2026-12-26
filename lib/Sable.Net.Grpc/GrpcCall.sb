@@ -8,6 +8,33 @@ import Sable.Net.Http
 import Sable.Serialize.Protobuf
 import Sable.Time
 
+/// When a call is over, whatever it is at, and how long it was given.
+struct GrpcDeadline: Sendable {
+    let at: Instant
+    let given: Duration
+
+    /// That of a call made now with the timeout, if it has one.
+    static fn after(_ timeout: Duration?) -> GrpcDeadline? {
+        guard let given = timeout else {
+            return none
+        }
+
+        return GrpcDeadline { at: MonotonicClock().now().saturatingAdding(given), given: given }
+    }
+
+    /// What is left of it: a nanosecond once it has passed.
+    var left: Duration {
+        get {
+            let left = at.durationSince(MonotonicClock().now())
+            return left > .zero ? left : .nanoseconds(1)
+        }
+    }
+
+    var hasPassed: Bool => MonotonicClock().now() >= at
+
+    var status: GrpcStatus => GrpcStatus(.deadlineExceeded, "the deadline of \(given) passed")
+}
+
 /// What a call holds as it goes.
 struct GrpcCallState {
     /// The response's head, once it has come.
@@ -27,8 +54,8 @@ struct GrpcCallState {
     /// What ends it at its deadline.
     var deadline: Task<()>? = none
 
-    /// When its deadline passes, and how long it was given.
-    var expires: (Instant, Duration)? = none
+    /// When its deadline passes.
+    var expires: GrpcDeadline? = none
 
     /// What records the call until it ends, where something does.
     var record: GrpcClientRecord? = none
@@ -57,347 +84,21 @@ struct GrpcCallState {
     static var waitCanceled: GrpcStatus => GrpcStatus(.canceled, "the task was canceled while it waited")
 }
 
-/// A call of a gRPC method: its request messages sent with `send` and
-/// ended with `complete`, its response messages read with `receive` or
-/// `responses`, until the status the server ends it with. A unary call or
-/// a server's stream is begun with `unary` or `serverStreaming`; a stream
-/// of the client's or both ways, with `start`. The generated clients
-/// (`@protobuf`) make each.
-///
-/// The response's header fields are `headers()`, its trailers `trailers`
-/// once it has ended; a status not `ok` is thrown, by `receive` and by
-/// `send` once the call has ended. `cancel` ends the call, and its
-/// deadline (`GrpcCallOptions.timeout`) ends it `deadlineExceeded`; the
-/// server is told of either, whether or not it has answered, by its
-/// stream's reset: only `complete` ends the requests as all there are.
-///
-/// A task canceled while it waits for a response is thrown `canceled`,
-/// and the call goes on: another task may read it, or `cancel` it. `unary`
-/// and `serverStreaming`, which hold a call nobody else has, cancel it.
-///
-/// Where something listens (`Instrumentation`), a call is a client span
-/// named for its method, whose context goes in its metadata, and is
-/// measured by `rpc.client.call.duration`, until its status has come: by
-/// OpenTelemetry's gRPC conventions, one however often it is tried again.
+/// A call as what sends it, its timer and whoever has it share it: the
+/// tasks have this, and not the call, whose end is so that of its last
+/// holder.
 @immutable
-public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
-    /// The method called: "/helloworld.Greeter/SayHello".
-    public let method: String
-
-    /// What later requests are written to; none for a call whose one
-    /// request went with its head (unary and server-streaming).
+final class GrpcCallCore {
     let writer: PipeWriter?
 
     /// What has the requests end with an error, once the call fails.
     let requests: GrpcRequestsCut
-    let compressed: Bool
-    let maxReceive: Int
-    let web: GrpcWebMode?
     let state: Mutex<GrpcCallState> = Mutex(GrpcCallState())
     let head: Oneshot<Bool> = Oneshot()
-    let reading: AsyncMutex = AsyncMutex()
-    let writing: AsyncMutex = AsyncMutex()
 
-    init(_ method: String, _ writer: PipeWriter?, _ requests: GrpcRequestsCut, _ compressed: Bool, _ maxReceive: Int, _ web: GrpcWebMode?) {
-        self.method = method
+    init(_ writer: PipeWriter?, _ requests: GrpcRequestsCut) {
         self.writer = writer
         self.requests = requests
-        self.compressed = compressed
-        self.maxReceive = maxReceive
-        self.web = web
-    }
-
-    /// A call of the method begun: its request's head sent, with the
-    /// options' metadata after the channel's interceptors have had it.
-    public static fn start(_ channel: GrpcChannel, _ method: String, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        if !Instrumentation.isRecording {
-            return try await begin(channel, method, options, none, none)
-        }
-
-        return try await recorded(channel, method, options) { (options, record) throws(GrpcStatus) in
-            return try await begin(channel, method, options, none, record)
-        }
-    }
-
-    /// The call the closure makes, recorded, with what carries its span to
-    /// the server in its metadata.
-    static fn recorded(
-        _ channel: GrpcChannel, _ method: String, _ given: GrpcCallOptions,
-        _ make: async (GrpcCallOptions, GrpcClientRecord) throws(GrpcStatus) -> GrpcCall<Request, Response>
-    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        let record = GrpcClientRecord(channel, method)
-        var options = given
-        record.inject(&options.metadata)
-        do {
-            let call = try await make(options, record)
-            let ended = call.state.withLock { (all: inout GrpcCallState) in
-                if all.status == none {
-                    all.record = record
-                }
-
-                return all.status
-            }
-
-            if let status = ended {
-                record.end(status)
-            }
-
-            return call
-        } catch {
-            record.end(error)
-            throw error
-        }
-    }
-
-    /// A call begun, as `start`; with its one request, if it is given, sent
-    /// as the request's body, so that no stream is kept for more.
-    static fn begin(
-        _ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ single: Request?, _ record: GrpcClientRecord?
-    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        var headers = options.metadata
-        for interceptor in channel.options.interceptors {
-            try await interceptor.intercept(method, &headers)
-        }
-
-        let web = channel.options.web
-        if let mode = web {
-            headers.set("x-grpc-web", "1")
-            headers.set("accept", mode.contentType)
-        } else {
-            headers.set("te", "trailers")
-        }
-
-        headers.set("grpc-accept-encoding", "gzip")
-        if !headers.contains("user-agent") {
-            headers.set("user-agent", "grpc-sable/0.1")
-        }
-
-        if options.compressed {
-            headers.set("grpc-encoding", "gzip")
-        }
-
-        if let timeout = options.timeoutField {
-            headers.set("grpc-timeout", timeout)
-        }
-
-        let contentType = web?.contentType ?? "application/grpc"
-        var writer: PipeWriter? = none
-        let requests = GrpcRequestsCut()
-        let body: HttpBody
-        if let message = single {
-            var frame = GrpcFrame.encode(message: message, compressed: options.compressed)
-            if web == .Text {
-                frame = grpcWebText(frame)
-            }
-
-            body = HttpBody(bytes: frame, contentType: contentType)
-        } else {
-            let pipe = Pipe()
-            writer = pipe.writer
-            body = HttpBody(stream: GrpcRequestStream(pipe.reader, requests), contentType: contentType)
-        }
-
-        var request = HttpRequest(.post, try channel.url(method), headers: headers, body: body)
-        // The metadata and the message are for this server: a call is not
-        // redirected to another, whose answer would be no gRPC of its.
-        request.onlySameOriginRedirects = true
-        if web == none {
-            request.version = .Http2
-            request.versionPolicy = .Exact
-        }
-
-        let call = GrpcCall<Request, Response>(method, writer, requests, options.compressed, channel.options.maxReceiveMessageSize, web)
-        // The deadline runs from before the request is sent: the server's
-        // reset at its own may come before this task runs again.
-        if let timeout = options.timeout {
-            let expires = MonotonicClock().now().saturatingAdding(timeout)
-            call.state.withLock { $0.expires = (expires, timeout) }
-        }
-
-        let sender = channel.sender
-        // The sending task has none of this one's: the call's span, and
-        // whether what an exporter sends is not to be recorded, are given it.
-        let context = record?.span.context
-        let suppressed = (Tracing.isListening || Metrics.isCollecting) && Instrumentation.isSuppressed
-        unsafe {
-            let sending = Task.detached {
-                do {
-                    let response: HttpResponse
-                    if suppressed {
-                        response = try await Instrumentation.suppressed { () throws(HttpError) in try await sender.send(request) }
-                    } else if let span = context, span.isValid {
-                        response = try await Tracing.withContext(span) { () throws(HttpError) in try await sender.send(request) }
-                    } else {
-                        response = try await sender.send(request)
-                    }
-
-                    call.arrived(response)
-                } catch {
-                    // The body is not closed: one that is reads as ended,
-                    // to what may still be sending it.
-                    call.end(.of(error))
-                }
-            }
-
-            call.state.withLock { $0.sending = sending }
-        }
-
-        if let timeout = options.timeout {
-            unsafe {
-                let timer = Task.detached {
-                    do {
-                        try await Task.sleep(nanoseconds: timeout.totalNanoseconds)
-                    } catch {
-                        return
-                    }
-
-                    call.end(GrpcStatus(.deadlineExceeded, "the deadline of \(timeout) passed"))
-                }
-
-                call.state.withLock { $0.deadline = timer }
-            }
-        }
-
-        return call
-    }
-
-    /// A unary call: the request sent, and the one response it is
-    /// answered with.
-    public static fn unary(_ channel: GrpcChannel, _ method: String, _ request: Request, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> Response {
-        let call = try await attempted(channel, method, request, options)
-        do {
-            guard let response = try await call.receive() else {
-                throw GrpcStatus(.internalError, "the server answered a unary call with no message")
-            }
-
-            if try await call.receive() != none {
-                throw GrpcStatus(.internalError, "the server answered a unary call with more than one message")
-            }
-
-            return response
-        } catch {
-            // Nobody else has the call: one not ended is given up.
-            call.cancel()
-            throw error
-        }
-    }
-
-    /// A call of a server's stream: the request sent, the call returned for
-    /// its responses to be read.
-    public static fn serverStreaming(_ channel: GrpcChannel, _ method: String, _ request: Request, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        return try await attempted(channel, method, request, options)
-    }
-
-    /// A call of one request, sent; tried again as the method's retry
-    /// policy says while it fails before the server has answered (its
-    /// head not come, or come with its status: trailers-only), all within
-    /// the call's deadline. A call is committed once a head without a
-    /// status has come: what fails after it is not tried again.
-    static fn attempted(_ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        if !Instrumentation.isRecording {
-            return try await attempts(channel, method, request, given, none)
-        }
-
-        return try await recorded(channel, method, given) { (options, record) throws(GrpcStatus) in
-            return try await attempts(channel, method, request, options, record)
-        }
-    }
-
-    static fn attempts(
-        _ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions, _ record: GrpcClientRecord?
-    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        let config = channel.options.serviceConfig?.method(method)
-        var options = given
-        if options.timeout == none {
-            options.timeout = config?.timeout
-        }
-
-        guard let policy = config?.retryPolicy else {
-            return try await begin(channel, method, options, request, record)
-        }
-
-        let clock = MonotonicClock()
-        let begun = clock.now()
-        var attempt = 1
-        while true {
-            var tried = options
-            if attempt > 1 {
-                tried.metadata.set("grpc-previous-rpc-attempts", "\(attempt - 1)")
-            }
-
-            if let timeout = options.timeout {
-                let left = timeout - clock.now().durationSince(begun)
-                tried.timeout = left > .zero ? left : .nanoseconds(1)
-            }
-
-            let call = try await begin(channel, method, tried, request, record)
-            do {
-                try await call.awaitHead()
-            } catch {
-                call.cancel()
-                throw error
-            }
-
-            guard let failed = call.uncommitted() else {
-                _ = channel.throttle(failed: false)
-                return call
-            }
-
-            if !policy.retries(failed.code) {
-                _ = channel.throttle(failed: false)
-                return call
-            }
-
-            if !channel.throttle(failed: true) || attempt >= policy.maxAttempts || failed.code == .deadlineExceeded {
-                return call
-            }
-
-            var wait = Duration.nanoseconds(.random(in: 0...policy.backoff(after: attempt).totalNanoseconds))
-            if let pushback = call.pushback() {
-                // A signed number of 32 bits: one below 0, or that is none,
-                // says not to try again.
-                guard let millis = try? I32.parse(pushback), millis >= 0 else {
-                    return call
-                }
-
-                wait = .milliseconds(Int(millis))
-            }
-
-            if let timeout = options.timeout, clock.now().durationSince(begun).saturatingAdd(wait) >= timeout {
-                return call
-            }
-
-            call.cancel()
-            do {
-                try await Task.sleep(nanoseconds: wait.totalNanoseconds)
-            } catch {
-                throw GrpcCallState.waitCanceled
-            }
-
-            attempt += 1
-        }
-    }
-
-    /// How the call failed, if it did before it was committed: with no
-    /// head, with a head not of 200, or with a trailers-only response.
-    fn uncommitted() -> GrpcStatus? {
-        return state.withLock { all in
-            guard let head = all.response else {
-                return all.status
-            }
-
-            if head.status.code != 200 {
-                return GrpcStatus(GrpcStatusCode(httpStatus: head.status.code), "the response was \(head.status)")
-            }
-
-            return GrpcStatus.of(fields: head.headers)
-        }
-    }
-
-    /// The pushback a trailers-only response gives: how long the server
-    /// asks the client to wait, or not to retry at all.
-    fn pushback() -> String? {
-        return state.withLock { $0.response?.headers["grpc-retry-pushback-ms"] }
     }
 
     fn arrived(_ response: HttpResponse) {
@@ -428,10 +129,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         // the stream at its own) fails for the deadline.
         var status = given
         if status.code != .ok {
-            if let (expires, timeout) = state.withLock({ $0.expires }) {
-                if MonotonicClock().now() >= expires {
-                    status = GrpcStatus(.deadlineExceeded, "the deadline of \(timeout) passed")
-                }
+            if let expires = state.withLock({ $0.expires }), expires.hasPassed {
+                status = expires.status
             }
         }
 
@@ -484,6 +183,407 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             sending?.cancel()
         }
     }
+}
+
+/// A call of a gRPC method: its request messages sent with `send` and
+/// ended with `complete`, its response messages read with `receive` or
+/// `responses`, until the status the server ends it with. A unary call or
+/// a server's stream is begun with `unary` or `serverStreaming`; a stream
+/// of the client's or both ways, with `start`. The generated clients
+/// (`@protobuf`) make each.
+///
+/// The response's header fields are `headers()`, its trailers `trailers`
+/// once it has ended; a status not `ok` is thrown, by `receive` and by
+/// `send` once the call has ended. `cancel` ends the call, and its
+/// deadline (`GrpcCallOptions.timeout`) ends it `deadlineExceeded`; the
+/// server is told of either, whether or not it has answered, by its
+/// stream's reset: only `complete` ends the requests as all there are.
+///
+/// A task canceled while it waits for a response is thrown `canceled`,
+/// and the call goes on: another task may read it, or `cancel` it. `unary`
+/// and `serverStreaming`, which hold a call nobody else has, cancel it.
+///
+/// A call let go of before its end is canceled there and then, as `cancel`
+/// does, and what records it ends with it.
+///
+/// Where something listens (`Instrumentation`), a call is a client span
+/// named for its method, whose context goes in its metadata, and is
+/// measured by `rpc.client.call.duration`, until its status has come: by
+/// OpenTelemetry's gRPC conventions, one however often it is tried again.
+@immutable
+public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
+    /// The method called: "/helloworld.Greeter/SayHello".
+    public let method: String
+
+    let compressed: Bool
+    let maxReceive: Int
+    let web: GrpcWebMode?
+    let core: GrpcCallCore
+
+    /// The core's, which each message looks at.
+    let state: Mutex<GrpcCallState>
+    let head: Oneshot<Bool>
+    let reading: AsyncMutex = AsyncMutex()
+    let writing: AsyncMutex = AsyncMutex()
+
+    init(_ method: String, _ core: GrpcCallCore, _ compressed: Bool, _ maxReceive: Int, _ web: GrpcWebMode?) {
+        self.method = method
+        self.core = core
+        state = core.state
+        head = core.head
+        self.compressed = compressed
+        self.maxReceive = maxReceive
+        self.web = web
+    }
+
+    /// Let go of before its end, nothing can read it any more.
+    deinit {
+        if state.withLock({ $0.status == none }) {
+            core.end(GrpcStatus(.canceled, "the call was let go of"))
+        }
+    }
+
+    /// What later requests are written to; none for a call whose one
+    /// request went with its head (unary and server-streaming).
+    var writer: PipeWriter? => core.writer
+
+    /// A call of the method begun: its request's head sent, with the
+    /// options' metadata after the channel's interceptors have had it.
+    public static fn start(_ channel: GrpcChannel, _ method: String, options given: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        let options = channel.limited(given, method)
+        let deadline = GrpcDeadline.after(options.timeout)
+        if !Instrumentation.isRecording {
+            return try await begin(channel, method, options, deadline, none, none)
+        }
+
+        return try await recorded(channel, method, options) { (options, record) throws(GrpcStatus) in
+            return try await begin(channel, method, options, deadline, none, record)
+        }
+    }
+
+    /// The call the closure makes, recorded, with what carries its span to
+    /// the server in its metadata.
+    static fn recorded(
+        _ channel: GrpcChannel, _ method: String, _ given: GrpcCallOptions,
+        _ make: async (GrpcCallOptions, GrpcClientRecord) throws(GrpcStatus) -> GrpcCall<Request, Response>
+    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        let record = GrpcClientRecord(channel, method)
+        var options = given
+        record.inject(&options.metadata)
+        do {
+            let call = try await make(options, record)
+            let ended = call.core.state.withLock { (all: inout GrpcCallState) in
+                if all.status == none {
+                    all.record = record
+                }
+
+                return all.status
+            }
+
+            if let status = ended {
+                record.end(status)
+            }
+
+            return call
+        } catch {
+            record.end(error)
+            throw error
+        }
+    }
+
+    /// A call begun, as `start`; with its one request, if it is given, sent
+    /// as the request's body, so that no stream is kept for more. The
+    /// deadline is the call's, made before this: what its interceptors take
+    /// of it is gone.
+    static fn begin(
+        _ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ deadline: GrpcDeadline?, _ single: Request?, _ record: GrpcClientRecord?
+    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        var headers = options.metadata
+        if !channel.options.interceptors.isEmpty {
+            headers = try await intercepted(channel.options.interceptors, method, headers, deadline)
+        }
+
+        let web = channel.options.web
+        if let mode = web {
+            headers.set("x-grpc-web", "1")
+            headers.set("accept", mode.contentType)
+        } else {
+            headers.set("te", "trailers")
+        }
+
+        headers.set("grpc-accept-encoding", "gzip")
+        if !headers.contains("user-agent") {
+            headers.set("user-agent", "grpc-sable/0.1")
+        }
+
+        if options.compressed {
+            headers.set("grpc-encoding", "gzip")
+        }
+
+        if let left = deadline?.left {
+            headers.set("grpc-timeout", GrpcCallOptions(timeout: left).timeoutField!)
+        }
+
+        let contentType = web?.contentType ?? "application/grpc"
+        var writer: PipeWriter? = none
+        let requests = GrpcRequestsCut()
+        let body: HttpBody
+        if let message = single {
+            var frame = GrpcFrame.encode(message: message, compressed: options.compressed)
+            if web == .Text {
+                frame = grpcWebText(frame)
+            }
+
+            body = HttpBody(bytes: frame, contentType: contentType)
+        } else {
+            let pipe = Pipe()
+            writer = pipe.writer
+            body = HttpBody(stream: GrpcRequestStream(pipe.reader, requests), contentType: contentType)
+        }
+
+        var request = HttpRequest(.post, try channel.url(method), headers: headers, body: body)
+        // The metadata and the message are for this server: a call is not
+        // redirected to another, whose answer would be no gRPC of its.
+        request.onlySameOriginRedirects = true
+        if web == none {
+            request.version = .Http2
+            request.versionPolicy = .Exact
+        }
+
+        let core = GrpcCallCore(writer, requests)
+        let call = GrpcCall<Request, Response>(method, core, options.compressed, channel.options.maxReceiveMessageSize, web)
+        // Known before the request is sent: the server's reset at its own may
+        // come before this task runs again.
+        if deadline != none {
+            core.state.withLock { $0.expires = deadline }
+        }
+
+        let sender = channel.sender
+        // The sending task has none of this one's: the call's span, and
+        // whether what an exporter sends is not to be recorded, are given it.
+        let context = record?.span.context
+        let suppressed = (Tracing.isListening || Metrics.isCollecting) && Instrumentation.isSuppressed
+        unsafe {
+            let sending = Task.detached {
+                do {
+                    let response: HttpResponse
+                    if suppressed {
+                        response = try await Instrumentation.suppressed { () throws(HttpError) in try await sender.send(request) }
+                    } else if let span = context, span.isValid {
+                        response = try await Tracing.withContext(span) { () throws(HttpError) in try await sender.send(request) }
+                    } else {
+                        response = try await sender.send(request)
+                    }
+
+                    core.arrived(response)
+                } catch {
+                    // The body is not closed: one that is reads as ended,
+                    // to what may still be sending it.
+                    core.end(.of(error))
+                }
+            }
+
+            // Not kept where it is done already, with the call or its head.
+            core.state.withLock { (all: inout GrpcCallState) in
+                if all.status == none && all.response == none {
+                    all.sending = sending
+                }
+            }
+        }
+
+        if let deadline = deadline {
+            unsafe {
+                let timer = Task.detached {
+                    do {
+                        try await Task.sleep(nanoseconds: deadline.left.totalNanoseconds)
+                    } catch {
+                        return
+                    }
+
+                    core.end(deadline.status)
+                }
+
+                // The call may have ended meanwhile, and nothing would cancel
+                // it any more.
+                let isOver = core.state.withLock { (all: inout GrpcCallState) in
+                    if all.status == none {
+                        all.deadline = timer
+                        return false
+                    }
+
+                    return true
+                }
+
+                if isOver {
+                    timer.cancel()
+                }
+            }
+        }
+
+        return call
+    }
+
+    static fn intercepted(_ interceptors: (any GrpcClientInterceptor)[], _ method: String, _ given: HttpHeaders) async throws(GrpcStatus) -> HttpHeaders {
+        var headers = given
+        for interceptor in interceptors {
+            try await interceptor.intercept(method, &headers)
+        }
+
+        return headers
+    }
+
+    /// The metadata as the interceptors leave it, each run in turn; past the
+    /// deadline the one that runs is canceled, and the call has failed.
+    static fn intercepted(
+        _ interceptors: (any GrpcClientInterceptor)[], _ method: String, _ given: HttpHeaders, _ deadline: GrpcDeadline?
+    ) async throws(GrpcStatus) -> HttpHeaders {
+        guard let limit = deadline else {
+            return try await intercepted(interceptors, method, given)
+        }
+
+        var headers = given
+        do {
+            headers = try await withTimeout(limit.left) { try await intercepted(interceptors, method, given) }
+        } catch let refused as GrpcStatus {
+            throw refused
+        } catch {
+            throw limit.hasPassed ? limit.status : GrpcCallState.waitCanceled
+        }
+
+        if limit.hasPassed {
+            throw limit.status
+        }
+
+        return headers
+    }
+
+    /// A unary call: the request sent, and the one response it is
+    /// answered with.
+    public static fn unary(_ channel: GrpcChannel, _ method: String, _ request: Request, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> Response {
+        let call = try await attempted(channel, method, request, options)
+        do {
+            guard let response = try await call.receive() else {
+                throw GrpcStatus(.internalError, "the server answered a unary call with no message")
+            }
+
+            if try await call.receive() != none {
+                throw GrpcStatus(.internalError, "the server answered a unary call with more than one message")
+            }
+
+            return response
+        } catch {
+            // Nobody else has the call: one not ended is given up.
+            call.cancel()
+            throw error
+        }
+    }
+
+    /// A call of a server's stream: the request sent, the call returned for
+    /// its responses to be read.
+    public static fn serverStreaming(_ channel: GrpcChannel, _ method: String, _ request: Request, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        return try await attempted(channel, method, request, options)
+    }
+
+    /// A call of one request, sent; tried again as the method's retry
+    /// policy says while it fails before the server has answered (its
+    /// head not come, or come with its status: trailers-only), all within
+    /// the call's deadline. A call is committed once a head without a
+    /// status has come: what fails after it is not tried again.
+    static fn attempted(_ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        if !Instrumentation.isRecording {
+            return try await attempts(channel, method, request, given, none)
+        }
+
+        return try await recorded(channel, method, given) { (options, record) throws(GrpcStatus) in
+            return try await attempts(channel, method, request, options, record)
+        }
+    }
+
+    static fn attempts(
+        _ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions, _ record: GrpcClientRecord?
+    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        let options = channel.limited(given, method)
+        let deadline = GrpcDeadline.after(options.timeout)
+        guard let policy = channel.options.serviceConfig?.method(method)?.retryPolicy else {
+            return try await begin(channel, method, options, deadline, request, record)
+        }
+
+        var attempt = 1
+        while true {
+            var tried = options
+            if attempt > 1 {
+                tried.metadata.set("grpc-previous-rpc-attempts", "\(attempt - 1)")
+            }
+
+            let call = try await begin(channel, method, tried, deadline, request, record)
+            do {
+                try await call.awaitHead()
+            } catch {
+                call.cancel()
+                throw error
+            }
+
+            guard let failed = call.uncommitted() else {
+                _ = channel.throttle(failed: false)
+                return call
+            }
+
+            if !policy.retries(failed.code) {
+                _ = channel.throttle(failed: false)
+                return call
+            }
+
+            if !channel.throttle(failed: true) || attempt >= policy.maxAttempts || failed.code == .deadlineExceeded {
+                return call
+            }
+
+            var wait = Duration.nanoseconds(.random(in: 0...policy.backoff(after: attempt).totalNanoseconds))
+            if let pushback = call.pushback() {
+                // A signed number of 32 bits: one below 0, or that is none,
+                // says not to try again.
+                guard let millis = try? I32.parse(pushback), millis >= 0 else {
+                    return call
+                }
+
+                wait = .milliseconds(Int(millis))
+            }
+
+            if let limit = deadline, wait >= limit.left {
+                return call
+            }
+
+            call.cancel()
+            do {
+                try await Task.sleep(nanoseconds: wait.totalNanoseconds)
+            } catch {
+                throw GrpcCallState.waitCanceled
+            }
+
+            attempt += 1
+        }
+    }
+
+    /// How the call failed, if it did before it was committed: with no
+    /// head, with a head not of 200, or with a trailers-only response.
+    fn uncommitted() -> GrpcStatus? {
+        return state.withLock { all in
+            guard let head = all.response else {
+                return all.status
+            }
+
+            if head.status.code != 200 {
+                return GrpcStatus(GrpcStatusCode(httpStatus: head.status.code), "the response was \(head.status)")
+            }
+
+            return GrpcStatus.of(fields: head.headers)
+        }
+    }
+
+    /// The pushback a trailers-only response gives: how long the server
+    /// asks the client to wait, or not to retry at all.
+    fn pushback() -> String? {
+        return state.withLock { $0.response?.headers["grpc-retry-pushback-ms"] }
+    }
 
     /// The call ended with the status the server gave in its response.
     /// Over HTTP/1.1, which gRPC-Web may be over, a connection is used
@@ -491,11 +591,11 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// the frame of trailers: that is read then.
     fn endAsSaid(_ status: GrpcStatus, _ response: HttpResponse) async {
         if web == none {
-            end(status)
+            core.end(status)
             return
         }
 
-        end(status, isOver: true)
+        core.end(status, isOver: true)
         // Read by this task alone, which waits for it.
         let body = unsafe { response.body }
         unsafe {
@@ -593,7 +693,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     /// The call ended `canceled`, the server told.
     public fn cancel() {
-        end(GrpcStatus(.canceled, "the call was canceled"))
+        core.end(GrpcStatus(.canceled, "the call was canceled"))
     }
 
     /// How the call ended, once it has.
@@ -694,7 +794,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         if frames == none {
             if response.status.code != 200 {
                 let failed = GrpcStatus(GrpcStatusCode(httpStatus: response.status.code), "the response was \(response.status)")
-                end(failed)
+                core.end(failed)
                 throw failed
             }
 
@@ -707,7 +807,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             let type = response.headers["content-type"] ?? ""
             if !type.hasPrefix("application/grpc") {
                 let failed = GrpcStatus(.unknown, "the response is '\(type)', not gRPC")
-                end(failed)
+                core.end(failed)
                 throw failed
             }
 
@@ -741,7 +841,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 failed = .of(cause)
             }
 
-            end(failed)
+            core.end(failed)
             throw state.withLock { $0.status } ?? failed
         }
 
@@ -751,7 +851,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 return try Response.parse(message)
             } catch {
                 let failed = GrpcStatus(.internalError, "a response cannot be read: \(error.description())")
-                end(failed)
+                core.end(failed)
                 throw failed
             }
         }

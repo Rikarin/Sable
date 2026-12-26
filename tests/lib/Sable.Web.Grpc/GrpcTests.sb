@@ -135,13 +135,14 @@ final class Served {
     }
 }
 
-fn serve(_ options: GrpcServiceOptions = GrpcServiceOptions()) async -> Served {
+fn serve(_ options: GrpcServiceOptions = GrpcServiceOptions(), maxRequestBodySize: Int? = 30_000_000) async -> Served {
     let app = WebApplication()
     app.mapGrpcService(Calculator(), options: options)
     app.mapGrpcService(health)
     app.mapGrpcService(GrpcReflectionService([Calculator(), health]))
     var serverOptions = HttpServerOptions()
     serverOptions.endpoints = [.loopback(port: 0)]
+    serverOptions.limits.maxRequestBodySize = maxRequestBodySize
     let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
     try! await server.start(cancellation: .never)
     let source = CancellationTokenSource()
@@ -532,10 +533,12 @@ struct Stamp: GrpcClientInterceptor {
 }
 
 struct Gate: GrpcServerInterceptor {
-    fn intercept(_ context: GrpcContext) async throws(GrpcStatus) {
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws {
         if context.metadata["x-name"] == none {
             throw GrpcStatus(.unauthenticated, "who is calling?")
         }
+
+        try await next()
     }
 }
 
@@ -688,6 +691,28 @@ fn reflectionListsTheServicesAndTheirFiles() async throws {
     expect(try await call.receive() == none)
     channel.close()
     await served.stop()
+}
+
+@test
+fn aMessageIsReadByTheDescriptorsReflectionGives() async throws {
+    // What a client without the `.proto` file has: the symbol's name, and
+    // what the server answers.
+    let served = await serve()
+    let channel = channel(served)
+    let call = try await Reflection.start(channel, "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo")
+    var registry = ProtoRegistry()
+    try registry.add(files(try await ask(call, .FileContainingSymbol("demo.Total"))))
+    // The reflection's own, by the same.
+    try registry.add(files(try await ask(call, .FileContainingSymbol("grpc.reflection.v1.ServerReflection"))))
+    await call.complete()
+    channel.close()
+    await served.stop()
+    let type = registry.message("demo.Total")!
+    var asked = GrpcReflection.ServerReflectionRequest()
+    asked.messageRequest = .FileByFilename("Demo.proto")
+    let message = try ProtoMessage.parse(asked.serializedBytes(), as: registry.message("grpc.reflection.v1.ServerReflectionRequest")!, registry: registry)
+    expect(message.value("file_by_filename").text == "Demo.proto" && message.whichOneof("message_request") == "file_by_filename")
+    expect(type.fields.map({ $0.name }) == Demo.Total.protoDescriptor.fields.map({ $0.name }))
 }
 
 @test
@@ -1145,4 +1170,305 @@ fn aMethodPastItsCallHasItsServicesStill(_ kind: String) async throws {
     answered.send(true)
     expect(await after.receive() == true)
     expect(await over.receive() == true)
+}
+
+// ---- The limits of a call --------------------------------------------------------
+
+/// Each message is held to the longest one taken, and a stream of them to
+/// nothing, however small the server's limit on a request's body.
+@test
+fn aClientsStreamIsAsLongAsItIs() async throws {
+    var options = GrpcServiceOptions()
+    options.maxReceiveMessageSize = 8
+    let served = await serve(options, maxRequestBodySize: 20)
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel)
+    let sum = try await client.sum()
+    for i in 1...100 {
+        try await sum.send(number(i))
+    }
+
+    await sum.complete()
+    let total = try await sum.receive()!
+    expect(total.count == 100 && total.sum == 5050)
+    let running = try await client.running()
+    for i in 1...20 {
+        try await running.send(number(i))
+        expect(try await running.receive()!.count == I32(i))
+    }
+
+    await running.complete()
+    expect(try await running.receive() == none)
+    // One message is held to its own limit, not to the body's.
+    expect(try await client.echo(number(1 << 40)).value == 1 << 40)
+    let refused = await expectThrows(GrpcStatus.self) { _ = try await client.echo(number(-1)) }
+    expect(refused?.code == .resourceExhausted)
+    channel.close()
+    await served.stop()
+}
+
+/// A call of one request takes no second.
+@test
+fn aCallOfOneRequestTakesNoSecond() async throws {
+    let app = application(.unary("/demo.Given/Run", { (request: Demo.Number, _context: GrpcContext) throws in request }))
+    var body = GrpcFrame.encode(message: number(1))
+    body.append(contentsOf: GrpcFrame.encode(message: number(2)))
+    let request = HttpServerRequest(.post, "/demo.Given/Run", headers: HttpHeaders([HttpField("content-type", "application/grpc")]), body: HttpBody(bytes: body, contentType: "application/grpc"))
+    let response = await app.handle(request)
+    expect(response.headers["grpc-status"] == "13")
+}
+
+// ---- The health service's watchers ----------------------------------------------
+
+/// Two tasks set a service's status at once, over and over: each watcher is
+/// told last what it was set to last.
+@test(timeout: .seconds(60))
+fn everyWatcherEndsWithTheStatusThereIs() async throws {
+    let health = GrpcHealthService()
+    let gone = CancellationTokenSource()
+    let app = WebApplication()
+    app.use { context, next in
+        context.cancellation = gone.token
+        return try await next.run(context)
+    }
+
+    app.mapGrpcService(health)
+    var watchers: GrpcFrameReader[] = []
+    for _ in 0..<8 {
+        let body = HttpBody(bytes: GrpcFrame.encode(message: GrpcHealthCheckRequest(service: "x")), contentType: "application/grpc")
+        let response = await app.handle(HttpServerRequest(.post, "/grpc.health.v1.Health/Watch", headers: HttpHeaders([HttpField("content-type", "application/grpc")]), body: body))
+        watchers.append(GrpcFrameReader(response.body))
+    }
+
+    for round in 0..<100 {
+        let tasks = [GrpcServingStatus.Serving, .NotServing].map { status in
+            Task.detached { health.setStatus("x", status) }
+        }
+
+        for task in tasks {
+            await task.value
+        }
+
+        let now = health.status("x")!
+        for i in 0..<watchers.count {
+            var seen = GrpcServingStatus.Unknown
+            while seen != now {
+                seen = try GrpcHealthCheckResponse.parse(try await watchers[i].next()!).status
+            }
+        }
+
+        // One still to be told what was set first is told so before this.
+        health.setStatus("x", .ServiceUnknown)
+        for i in 0..<watchers.count {
+            let next = try GrpcHealthCheckResponse.parse(try await watchers[i].next()!).status
+            expect(next == .ServiceUnknown, "round \(round): \(next) after \(now)")
+        }
+    }
+
+    gone.cancel()
+}
+
+// ---- Sending from another task ---------------------------------------------------
+
+/// A method of streams both ways sends from a second task while its own waits
+/// for a request: the client sends none until it has what was sent.
+@test(timeout: .seconds(60))
+fn aMethodSendsFromAnotherTaskWhileItWaits() async throws {
+    let app = WebApplication()
+    app.mapGrpcService(Given(method: .duplex("/demo.Given/Run", { (requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+        let senders = [1, 2].map { from in
+            Task.spawn {
+                for i in 0..<50 {
+                    try? await responses.send(number(from * 100 + i))
+                }
+            }
+        }
+
+        var asked = 0
+        for try await request in requests {
+            asked += request.value
+        }
+
+        for sender in senders {
+            await sender.value
+        }
+
+        try await responses.send(number(asked))
+    })))
+
+    var serverOptions = HttpServerOptions()
+    serverOptions.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let served = Served(server, source, Task.spawn { try! await server.run(cancellation: token) })
+    let channel = channel(served)
+    let call = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, "/demo.Given/Run", options: GrpcCallOptions())
+    var came: Int[][] = [[], []]
+    for _ in 0..<100 {
+        let value = try await call.receive()!.value
+        came[value / 100 - 1].append(value % 100)
+    }
+
+    // Each task's in the order it sent them, none mixed into another's.
+    expect(came[0] == (0..<50).toArray() && came[1] == (0..<50).toArray())
+    try await call.send(number(7))
+    await call.complete()
+    expect(try await call.receive()!.value == 7)
+    expect(try await call.receive() == none)
+    channel.close()
+    await served.stop()
+}
+
+// ---- Policies ----------------------------------------------------------------------
+
+/// Who has the key is known.
+struct KeyScheme: AuthenticationScheme {
+    var name: String => "Key"
+
+    async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult {
+        if context.header("X-Key") != "k" {
+            return .NoResult
+        }
+
+        return .Success(principal: .authenticated("ada", scheme: name), properties: AuthenticationProperties())
+    }
+
+    async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        return HttpResponse(.unauthorized)
+    }
+}
+
+/// A policy of a service holds for its methods, and one of a method for that
+/// alone.
+@test
+fn aServiceAndAMethodMayHaveAPolicy() async throws {
+    let app = WebApplication()
+    app.use(AuthenticationMiddleware(Authentication([KeyScheme()])))
+    app.use(AuthorizationMiddleware())
+    let guarded = app.mapGrpcService(Given(method: .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in request }))).requireAuthorization()
+    expect(guarded.endpoints.count == 1)
+    app.group("/v1").mapGrpcService(Calculator()).method("Fail").requireAuthorization()
+    let call = { (path: String, key: String?) async in
+        var headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+        if let key {
+            headers.add("X-Key", key)
+        }
+
+        let response = await app.handle(HttpServerRequest(.post, path, headers: headers, body: HttpBody(bytes: GrpcFrame.encode(message: number(1)), contentType: "application/grpc")))
+        return response.isSuccess
+    }
+
+    expect(!(await call("/demo.Given/Run", none)))
+    expect(await call("/demo.Given/Run", "k"))
+    expect(await call("/v1/demo.Calculator/Echo", none))
+    expect(!(await call("/v1/demo.Calculator/Fail", none)))
+    expect(await call("/v1/demo.Calculator/Fail", "k"))
+}
+
+// ---- Interceptors around calls -----------------------------------------------------
+
+/// Notes each call as it begins and as it ends, with its status and how long
+/// it took by a clock that stands still, and names an `IoError` not found.
+struct Noting: GrpcServerInterceptor {
+    let name: String
+    let notes: Mutex<String[]>
+    let clock: TestClock<Instant> = TestClock()
+
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws {
+        notes.withLock { $0.append("\(name) begins \(context.method)") }
+        let began = clock.now()
+        var status = GrpcStatusCode.ok
+        defer {
+            notes.withLock { $0.append("\(name) ends \(status.name) \((clock.now() - began).totalSeconds)") }
+        }
+
+        do {
+            try await next()
+        } catch {
+            if let given = error as? GrpcStatus {
+                status = given.code
+                throw given
+            }
+
+            status = .notFound
+            throw GrpcStatus(.notFound, "\(name) found nothing")
+        }
+    }
+}
+
+/// A method's work, noted, which may fail.
+fn work(_ notes: Mutex<String[]>, _ fails: Bool) throws(IoError) {
+    notes.withLock { $0.append("runs") }
+    if fails {
+        throw .UnexpectedEof
+    }
+}
+
+/// The interceptors of the application are around those of the service, and
+/// both around the method, of each of the four kinds; the inner names an error
+/// and the outer sees its status, and what the client has.
+@test(timeout: .seconds(60), arguments: ["unary", "server's stream", "client's stream", "both ways"], [false, true])
+fn interceptorsRunAroundACall(_ kind: String, _ fails: Bool) async throws {
+    let notes = Mutex<String[]>([])
+    let path = "/demo.Given/Run"
+    let method: GrpcMethod = match kind {
+        case "unary" => .unary(path, { (request: Demo.Number, context: GrpcContext) throws in
+            try work(notes, fails)
+            return request
+        })
+        case "server's stream" => .serverStreaming(path, { (request: Demo.Number, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            try await responses.send(request)
+            try work(notes, fails)
+        })
+        case "client's stream" => .clientStreaming(path, { (requests: GrpcRequests<Demo.Number>, context: GrpcContext) throws in
+            try work(notes, fails)
+            return number(1)
+        })
+        default => .duplex(path, { (requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            try await responses.send(number(1))
+            try work(notes, fails)
+        })
+    }
+
+    let app = WebApplication()
+    app.use(Noting(name: "first", notes: notes))
+    app.use(Noting(name: "second", notes: notes))
+    var options = GrpcServiceOptions()
+    options.interceptors = [Noting(name: "third", notes: notes)]
+    app.mapGrpcService(Given(method: method), options: options)
+    // Another service, which said nothing of any.
+    app.mapGrpcService(GrpcHealthService())
+    let response = await app.handle(asked())
+    _ = try await response.body.bytes()
+    let ended = response.headers["grpc-status"] ?? response.body.trailers["grpc-status"]
+    let said = response.headers["grpc-message"] ?? response.body.trailers["grpc-message"]
+    expect(ended == (fails ? "5" : "0"))
+    expect(said == (fails ? "third found nothing" : none))
+    let code = fails ? GrpcStatusCode.notFound.name : GrpcStatusCode.ok.name
+    expect(notes.withLock { $0 } == [
+        "first begins \(path)", "second begins \(path)", "third begins \(path)", "runs", "third ends \(code) 0", "second ends \(code) 0", "first ends \(code) 0",
+    ])
+    notes.withLock { $0 = [] }
+    let headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+    let body = HttpBody(bytes: GrpcFrame.encode(message: GrpcHealthCheckRequest(service: "")), contentType: "application/grpc")
+    _ = await app.handle(HttpServerRequest(.post, "/grpc.health.v1.Health/Check", headers: headers, body: body))
+    expect(notes.withLock { $0.count } == 4)
+}
+
+struct Silent: GrpcServerInterceptor {
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws { }
+}
+
+/// One that neither runs the call nor says why leaves it no response.
+@test
+fn aCallAnInterceptorKeepsToItselfHasAnInternalError() async throws {
+    let app = WebApplication()
+    app.use(Silent())
+    app.mapGrpcService(Calculator())
+    let response = await app.handle(HttpServerRequest(
+        .post, "/demo.Calculator/Echo", headers: HttpHeaders([HttpField("content-type", "application/grpc")]),
+        body: HttpBody(bytes: GrpcFrame.encode(message: number(1)), contentType: "application/grpc")))
+    expect(response.headers["grpc-status"] == "13")
 }

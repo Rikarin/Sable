@@ -1419,3 +1419,166 @@ fn eachOfABodysValuesIsValidated() async throws {
     let found = await call(app, .post, "/many/found", json, body: HttpBody(text: "[{\"quantity\":0},{\"quantity\":0}]"))
     expect((try await found.body.text()).contains("[0].quantity,[1].quantity"))
 }
+
+/// A handler that says it was called and waits for its gate, and the
+/// requests asked of it at once.
+@immutable
+final class Page {
+    let calls: Mutex<Int> = Mutex(0)
+    let began: Channel<Int> = Channel()
+    let gate: Promise<(), Never> = Promise()
+
+    fn made() async -> Int {
+        let call = calls.withLock { (n: inout Int) in
+            n += 1
+            return n
+        }
+
+        try? await began.send(call)
+        await gate.value()
+        return call
+    }
+}
+
+/// However many ask at once for a page that is not kept, the handler runs
+/// once, and again once it has expired; a HEAD waits as they do.
+@test(timeout: .seconds(60))
+fn aPageBeingMadeIsMadeOnce() async throws {
+    let clock = TestClock()
+    let page = Page()
+    let cache = OutputCacheMiddleware(clock: clock)
+    let waiting = Mutex(0)
+    let app = WebApplication()
+    app.use { context, next in
+        waiting.withLock { $0 += 1 }
+        return try await next.run(context)
+    }
+
+    app.use(cache)
+    app.get("/page") { () async in "\(await page.made())" }.cacheOutput()
+    let first = Task.spawn { try! await (await app.handle(HttpServerRequest(.get, "/page"))).body.text() }
+    expect(try await page.began.receive() == 1)
+    let others = (0..<20).map { i in
+        Task.spawn { try! await (await app.handle(HttpServerRequest(i == 0 ? .head : .get, "/page"))).body.text() }
+    }
+
+    // Another page is not held up by it.
+    app.get("/other") { () in "other" }.cacheOutput()
+    expect(try await (await app.handle(HttpServerRequest(.get, "/other"))).body.text() == "other")
+    // Nothing goes on until the page is made.
+    await clock.advance(by: .zero)
+    page.gate.succeed(())
+    expect(await first.value == "1")
+    for other in others {
+        expect(await other.value == "1")
+    }
+
+    expect(page.calls.withLock { $0 } == 1)
+    await clock.advance(by: .seconds(61))
+    let again = (0..<20).map { _ in
+        Task.spawn { try! await (await app.handle(HttpServerRequest(.get, "/page"))).body.text() }
+    }
+
+    for one in again {
+        expect(await one.value == "2")
+    }
+}
+
+/// One whose response is not kept, fails or is canceled leaves nobody
+/// waiting, nor with its own response: they all go on, none after another.
+@test(timeout: .seconds(60), arguments: ["private", "fails", "canceled", "a stream"])
+fn aPageThatIsNotKeptIsMadeByEach(_ how: String) async throws {
+    let page = Page()
+    let all = Promise<(), Never>()
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware())
+    app.get("/page") { () async throws in
+        let call = page.calls.withLock { (n: inout Int) in
+            n += 1
+            return n
+        }
+
+        try await page.began.send(call)
+        if call == 1 {
+            if how == "canceled" {
+                try await Task.sleep(for: .seconds(3600))
+            }
+
+            await page.gate.value()
+            if how == "fails" {
+                throw IoError.UnexpectedEof
+            }
+        } else {
+            // Until all three are at work: none waits for another.
+            await all.value()
+        }
+
+        var response = HttpResponse(.ok, body: HttpBody(text: "\(call)"))
+        if how == "private" {
+            response.headers.set("Cache-Control", "private")
+        }
+
+        if how == "a stream" {
+            response.body = HttpBody(stream: HttpBody(text: "\(call)"))
+        }
+
+        return response
+    }.cacheOutput()
+
+    let ask = {
+        Task.spawn { (try? await (await app.handle(HttpServerRequest(.get, "/page"))).body.text()) ?? "none" }
+    }
+
+    let first = ask()
+    expect(try await page.began.receive() == 1)
+    let others = [ask(), ask(), ask()]
+    // Until all of them wait for the first.
+    await TestClock().advance(by: .zero)
+    if how == "canceled" {
+        first.cancel()
+    } else {
+        page.gate.succeed(())
+    }
+
+    var came: Int[] = []
+    for _ in 0..<3 {
+        came.append(try await page.began.receive()!)
+    }
+
+    expect(came.sorted() == [2, 3, 4])
+    all.succeed(())
+    var texts: String[] = []
+    for other in others {
+        texts.append(await other.value)
+    }
+
+    expect(texts.sorted() == ["2", "3", "4"])
+    _ = await first.value
+}
+
+/// One that waits and is canceled goes at once, and a policy may have none
+/// wait.
+@test(timeout: .seconds(60))
+fn oneThatWaitsForAPageMayGo() async throws {
+    let page = Page()
+    var each = OutputCachePolicy()
+    each.allowsLocking = false
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware(policies: ["default": OutputCachePolicy(), "each": each]))
+    app.get("/page") { () async in "\(await page.made())" }.cacheOutput()
+    app.get("/each") { () async in "\(await page.made())" }.cacheOutput("each")
+    let first = Task.spawn { _ = await app.handle(HttpServerRequest(.get, "/page")) }
+    expect(try await page.began.receive() == 1)
+    let gone = Task.spawn { await app.handle(HttpServerRequest(.get, "/page")).status }
+    await TestClock().advance(by: .zero)
+    gone.cancel()
+    let many = [Task.spawn { _ = await app.handle(HttpServerRequest(.get, "/each")) }, Task.spawn { _ = await app.handle(HttpServerRequest(.get, "/each")) }]
+    _ = try await page.began.receive()
+    _ = try await page.began.receive()
+    page.gate.succeed(())
+    _ = await gone.value
+    await first.value
+    for one in many {
+        await one.value
+    }
+}

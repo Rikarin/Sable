@@ -4,13 +4,110 @@ module Compiler.SIL
 
 import Sable.Collections
 
-/// What the two passes below ask of a function.
-struct Handed {
+/// What the two passes below ask of a function, its blocks and their
+/// edges as they were when made: found once, where a function of thousands
+/// of loops or appends would otherwise be read whole for each (#2345). An
+/// instruction taken out or put in is noted, and the blocks changed once,
+/// by 'finish'.
+final class Handed {
+    let function: SilFunction
+
+    /// The uses, which whoever changes the function keeps as they are.
+    let uses: Uses
+
+    /// The blocks that lead to each.
+    var before: Dictionary<SilBlock, SilBlock[]> = [:]
+
+    /// Where each instruction is in its block.
+    var places: Dictionary<SilInstruction, Int> = [:]
+
+    /// What 'finish' takes out, and what it puts after an instruction.
+    var gone: Set<SilInstruction> = Set()
+    var added: Dictionary<SilInstruction, SilInstruction> = [:]
+
+    /// The blocks 'finish' is to change.
+    var changed: Set<SilBlock> = Set()
+
+    /// How many instructions and blocks were looked at: what a test bounds
+    /// the passes' work by.
+    var work: Int = 0
+
+    init(_ function: SilFunction) {
+        self.function = function
+        uses = Uses(function)
+        for block in function.blocks {
+            work += block.instructions.count
+            for i in 0..<block.instructions.count {
+                places[block.instructions[i]] = i
+            }
+
+            for next in SilEdit.distinct(block.successors) {
+                before[next, default: []].append(block)
+            }
+        }
+    }
+
+    /// The blocks that lead to the block, each once.
+    fn leading(_ block: SilBlock) -> SilBlock[] => before[block] ?? []
+
+    /// The instruction leaves the function.
+    fn takeOut(_ instruction: SilInstruction) {
+        gone.insert(instruction)
+        changed.insert(instruction.block!)
+        for operand in LiveUses.distinctOperands(instruction) {
+            uses.forget(instruction, operand)
+        }
+    }
+
+    /// The instruction, which uses values the other's block has, comes after the other.
+    fn put(_ instruction: SilInstruction, after other: SilInstruction) {
+        added[other] = instruction
+        changed.insert(other.block!)
+        for operand in LiveUses.distinctOperands(instruction) {
+            uses.add(instruction, operand)
+        }
+    }
+
+    /// The instruction takes the place of another, and what used that uses it.
+    fn exchange(_ old: SilInstruction, _ made: SilInstruction) {
+        let at = places[old]!
+        old.block!.instructions[at] = made
+        places[made] = at
+        for operand in LiveUses.distinctOperands(old) {
+            uses.forget(old, operand)
+        }
+
+        for operand in LiveUses.distinctOperands(made) {
+            uses.add(made, operand)
+        }
+
+        uses.move(old, made)
+    }
+
+    /// Takes out and puts in what was noted.
+    fn finish() {
+        for block in changed {
+            var kept: SilInstruction[] = []
+            kept.reserveCapacity(block.instructions.count + 1)
+            for instruction in block.instructions {
+                if !gone.contains(instruction) {
+                    kept.append(instruction)
+                }
+
+                if let next = added[instruction] {
+                    kept.append(next)
+                }
+            }
+
+            block.instructions = kept
+        }
+    }
+
     /// Whether an array was handed to the function to end: an owned
     /// parameter, or what a call gave back. One made here is left alone:
     /// nothing copies its elements for nobody, and it may be in the frame.
-    static fn over(_ value: SilValue, _ function: SilFunction) -> Bool {
-        guard value.type is ArrayType, Handed.moves((value.type as! ArrayType).element) else {
+    fn over(_ value: SilValue) -> Bool {
+        if !Handed.mayBeOver(value) {
             return false
         }
 
@@ -28,18 +125,18 @@ struct Handed {
         }
 
         // A throwing call's, on the way that did not throw.
-        var given = false
-        for before in function.blocks {
-            if let last = before.instructions.last, before.successors.contains(where: { $0 === block }) {
-                guard let call = last as? TryApplyInst, call.normal === block else {
-                    return false
-                }
+        let leading = self.leading(block)
+        work += leading.count
+        return !leading.isEmpty && leading.allSatisfy({ ($0.instructions.last as? TryApplyInst)?.normal === block })
+    }
 
-                given = true
-            }
+    /// Whether 'over' is worth asking of the value, by the value alone.
+    static fn mayBeOver(_ value: SilValue) -> Bool {
+        guard let array = value.type as? ArrayType, Handed.moves(array.element) else {
+            return false
         }
 
-        return given
+        return value is ApplyInst || value is SilArgument
     }
 
     /// Whether an element's copy is worth a move: it holds a reference, and
@@ -48,53 +145,81 @@ struct Handed {
         return !element.isTrivial && !SilGen.isMoveOnly(element) && !SilType.isInMemory(element) && !SilType.isIndirect(element) && !SilType.mentionsOpaque(element)
     }
 
-    /// Whether a path from just after one instruction comes to one of some
-    /// others before it comes to 'stop'.
-    static fn reaches(_ from: SilInstruction, _ targets: Set<SilInstruction>, stop: SilInstruction?) -> Bool {
-        guard let block = from.block else {
-            return true
+    /// The instructions of some that a path from an instruction of a block
+    /// on, by its place there, comes to first: before another of them, and
+    /// before 'stop'.
+    fn first(_ block: SilBlock, _ start: Int, of targets: Set<SilInstruction>, stop: SilInstruction?) -> Set<SilInstruction> {
+        var found = Set<SilInstruction>()
+        var seen = Set<SilBlock>()
+        var pending = [(block: block, start: start)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if let end = meets(next.block, next.start, targets, stop) {
+                if targets.contains(end) {
+                    found.insert(end)
+                }
+
+                continue
+            }
+
+            for successor in next.block.successors {
+                if seen.insert(successor) {
+                    pending.append((block: successor, start: 0))
+                }
+            }
         }
 
-        return Handed.reaches(block, SilEdit.indexOf(block.instructions, from) + 1, targets, stop: stop)
+        return found
     }
 
-    /// The same, from an instruction of a block on, by its place there.
-    static fn reaches(_ block: SilBlock, _ start: Int, _ targets: Set<SilInstruction>, stop: SilInstruction?) -> Bool {
-        var seen = Set<SilBlock>()
+    /// The first of the block's instructions, from a place on, that is one of some or 'stop'.
+    fn meets(_ block: SilBlock, _ start: Int, _ targets: Set<SilInstruction>, _ stop: SilInstruction?) -> SilInstruction? {
+        for i in start..<block.instructions.count {
+            work += 1
+            let instruction = block.instructions[i]
+            if targets.contains(instruction) || instruction === stop {
+                return instruction
+            }
+        }
+
+        return none
+    }
+
+    /// The blocks from whose end a path comes to one of some instructions
+    /// before it comes to 'stop': found from those back, so that where
+    /// every way to them comes by 'stop', a loop is all that is walked, and
+    /// not what follows it.
+    fn comingTo(_ targets: Set<SilInstruction>, stop: SilInstruction) -> Set<SilBlock> {
+        var found = Set<SilBlock>()
         var pending: SilBlock[] = []
-        // Whether the walk goes on past the block's instructions from 'start'.
-        fn found(_ block: SilBlock, _ start: Int) -> Bool {
-            for i in start..<block.instructions.count {
-                let instruction = block.instructions[i]
-                if targets.contains(instruction) {
-                    return true
-                }
-
-                if let end = stop, instruction === end {
-                    return false
-                }
+        var own = Set<SilBlock>()
+        for target in targets {
+            let block = target.block!
+            if own.insert(block), let first = meets(block, 0, targets, stop), targets.contains(first) {
+                pending.append(block)
             }
-
-            for next in block.successors {
-                if seen.insert(next) {
-                    pending.append(next)
-                }
-            }
-
-            return false
         }
 
-        if found(block, start) {
-            return true
-        }
-
+        // Each is come to from its start.
         while !pending.isEmpty {
-            if found(pending.removeLast(), 0) {
-                return true
+            for leading in self.leading(pending.removeLast()) {
+                if found.insert(leading) && !own.contains(leading) && meets(leading, 0, targets, stop) == none {
+                    pending.append(leading)
+                }
             }
         }
 
-        return false
+        return found
+    }
+
+    /// Whether a path from just after the instruction comes to one of some
+    /// before it comes to 'stop', given the blocks that 'comingTo' found.
+    fn comes(_ from: SilInstruction, to targets: Set<SilInstruction>, stop: SilInstruction, _ coming: Set<SilBlock>) -> Bool {
+        if let first = meets(from.block!, places[from]! + 1, targets, stop) {
+            return targets.contains(first)
+        }
+
+        return coming.contains(from.block!)
     }
 }
 
@@ -113,25 +238,35 @@ public final class TakeAppended: SilFunctionPass {
     public var name: String => "take-appended"
 
     public fn run(_ function: SilFunction) {
-        var known: Uses? = none
+        _ = TakeAppended.taken(function)
+    }
+
+    /// Runs the pass; what it knew of the function, which counts its work,
+    /// where there was an append to ask about.
+    static fn taken(_ function: SilFunction) -> Handed? {
+        var known: Handed? = none
         for block in function.blocks {
             for instruction in block.instructions {
                 guard let append = instruction as? BuiltinInst, append.name == "array_append_all", append.operands.count == 2, (append.operands[0].type as? AddressType)?.pointee is ArrayType,
-                    let view = append.operands[1] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, view.block === block, Handed.over(view.operands[0], function) else {
+                    let view = append.operands[1] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, view.block === block, Handed.mayBeOver(view.operands[0]) else {
                     continue
                 }
 
-                let uses = known ?? Uses(function)
-                known = uses
-                if take(append, view, uses) {
-                    known = none
+                let handed = known ?? Handed(function)
+                known = handed
+                if handed.over(view.operands[0]) {
+                    TakeAppended.take(append, view, handed)
                 }
             }
         }
+
+        known?.finish()
+        return known
     }
 
-    fn take(_ append: BuiltinInst, _ view: BuiltinInst, _ uses: Uses) -> Bool {
+    static fn take(_ append: BuiltinInst, _ view: BuiltinInst, _ handed: Handed) {
         let array = view.operands[0]
+        let uses = handed.uses
 
         // The view: appended, then let go of.
         var letGo: SilInstruction? = none
@@ -141,14 +276,14 @@ public final class TakeAppended: SilFunctionPass {
             }
 
             guard user is DestroyValueInst, letGo == none, user.block === append.block else {
-                return false
+                return
             }
 
             letGo = user
         }
 
         guard let viewEnd = letGo else {
-            return false
+            return
         }
 
         // The array: nothing but its end after the view, on every path, and
@@ -164,41 +299,28 @@ public final class TakeAppended: SilFunctionPass {
             }
         }
 
+        // A path ends where the array does: nothing uses it after that.
         let made = array as? SilInstruction
-        if Handed.reaches(view, others, stop: made) {
-            return false
+        let used = others.union(ends)
+        let after = handed.first(view.block!, handed.places[view]! + 1, of: used, stop: made)
+        if after.isEmpty || !after.isDisjoint(with: others) {
+            return
         }
 
         // An end the view comes before on one path and not on another stays
         // one path's, and the array with it.
-        var after: SilInstruction[] = []
-        for end in ends {
-            var only = Set<SilInstruction>()
-            only.insert(end)
-            if !Handed.reaches(view, only, stop: made) {
-                continue
-            }
-
-            let missed = made.map({ Handed.reaches($0, only, stop: view) }) ?? Handed.reaches((array as! SilArgument).block, 0, only, stop: view)
-            if missed {
-                return false
-            }
-
-            after.append(end)
-        }
-
-        if after.isEmpty {
-            return false
+        let from = made.map({ (block: $0.block!, start: handed.places[$0]! + 1) }) ?? (block: (array as! SilArgument).block, start: 0)
+        if !handed.first(from.block, from.start, of: ends, stop: view).isDisjoint(with: after) {
+            return
         }
 
         for end in after {
-            SilEdit.remove(end.block!, end)
+            handed.takeOut(end)
         }
 
-        SilEdit.remove(viewEnd.block!, viewEnd)
+        handed.takeOut(viewEnd)
         view.rename("slice_of_take")
         append.rename("array_append_taken")
-        return true
     }
 }
 
@@ -221,26 +343,35 @@ public final class TakeWalked: SilFunctionPass {
     public var name: String => "take-walked"
 
     public fn run(_ function: SilFunction) {
-        var known: Uses? = none
-        var dominators: DominatorTree? = none
+        _ = TakeWalked.taken(function)
+    }
+
+    /// Runs the pass; what it knew of the function, which counts its work,
+    /// where there was a loop to ask about.
+    static fn taken(_ function: SilFunction) -> Handed? {
+        var known: Handed? = none
+        let dominators = DominatorsOnce(function)
         for block in function.blocks {
             for instruction in block.instructions {
-                guard let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, !slot.unmanaged, slot.elementType is ArrayType, Handed.over(store.value, function) else {
+                guard let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, !slot.unmanaged, slot.elementType is ArrayType, Handed.mayBeOver(store.value) else {
                     continue
                 }
 
-                let uses = known ?? Uses(function)
-                known = uses
-                let tree = dominators ?? DominatorTree(function)
-                dominators = tree
-                if take(function, store, slot, uses, tree) {
-                    known = none
+                let handed = known ?? Handed(function)
+                known = handed
+                if handed.over(store.value) {
+                    TakeWalked.take(store, slot, handed, dominators)
                 }
             }
         }
+
+        known?.finish()
+        return known
     }
 
-    fn take(_ function: SilFunction, _ given: StoreInst, _ slot: AllocStackInst, _ uses: Uses, _ dominators: DominatorTree) -> Bool {
+    static fn take(_ given: StoreInst, _ slot: AllocStackInst, _ handed: Handed, _ dominators: DominatorsOnce) {
+        let uses = handed.uses
+
         // The slot: given the array, and the empty one after the loop; read
         // for its count, and for one element a turn.
         var element: BuiltinInst? = none
@@ -252,7 +383,7 @@ public final class TakeWalked: SilFunctionPass {
                 }
 
                 guard store.address === slot, (store.value as? BuiltinInst)?.name == "array_empty" else {
-                    return false
+                    return
                 }
             } else if user is LoadBorrowInst || (user as? LoadInst)?.kind == .Copy {
                 for reader in uses.of(user) {
@@ -261,26 +392,26 @@ public final class TakeWalked: SilFunctionPass {
                     }
 
                     guard let get = reader as? BuiltinInst, get.name == "array_get_borrowed", element == none, let from = user as? LoadBorrowInst else {
-                        return false
+                        return
                     }
 
                     element = get
                     borrow = from
                 }
             } else if !(user is DestroyAddrInst || user is DeallocStackInst) {
-                return false
+                return
             }
         }
 
         guard let each = element, let lent = borrow else {
-            return false
+            return
         }
 
         // The loop's variable, which holds the element unretained.
         let readers = uses.of(each)
         guard readers.count == 1, let bound = readers[0] as? StoreInst, bound.value === each, let variable = bound.address as? AllocStackInst, variable.unmanaged,
-            TakeWalked.goesUp(each.operands[1], bound, given, function) else {
-            return false
+            TakeWalked.goesUp(each.operands[1], bound, given, handed) else {
+            return
         }
 
         // Everything that reads it, and the end of the array's borrow: none may
@@ -302,7 +433,7 @@ public final class TakeWalked: SilFunctionPass {
                     reads.insert(reader)
                 }
             } else {
-                return false
+                return
             }
         }
 
@@ -310,46 +441,45 @@ public final class TakeWalked: SilFunctionPass {
             reads.insert(end)
         }
 
+        if copies.isEmpty {
+            return
+        }
+
+        let coming = handed.comingTo(reads, stop: bound)
         var unique: BuiltinInst? = none
         for copy in copies {
-            guard let home = copy.block, let from = given.block, from === home || dominators.dominates(from, home), bound.block === home || dominators.dominates(bound.block!, home),
-                !Handed.reaches(copy, reads, stop: bound) else {
+            guard let home = copy.block, let from = given.block, from === home || dominators.get().dominates(from, home), bound.block === home || dominators.get().dominates(bound.block!, home),
+                !handed.comes(copy, to: reads, stop: bound, coming) else {
                 continue
             }
 
             var sole = unique
             if sole == none {
                 let asked = SilEdit.placed(BuiltinInst("ref_is_unique", .bool, [slot]), from, given.location)
-                from.instructions.insert(asked, at: SilEdit.indexOf(from.instructions, given) + 1)
+                handed.put(asked, after: given)
                 unique = asked
                 sole = asked
             }
 
             let taken = SilEdit.placed(BuiltinInst("array_take_or_copy", copy.type, [slot, each.operands[1], sole!]), home, copy.location)
-            home.instructions[SilEdit.indexOf(home.instructions, copy)] = taken
-            uses.redirect(copy, taken)
+            handed.exchange(copy, taken)
 
             // It reads the element where the copy did: one before it, which
             // the uses may give after it, must still find it.
             reads.insert(taken)
         }
-
-        return unique != none
     }
 
     /// Whether the index is a loop's, from where it starts up, never back:
     /// so that no element is asked for twice. Each way round adds to it; the
     /// others begin the loop, with an array of its own ('given').
-    static fn goesUp(_ index: SilValue, _ turn: SilInstruction, _ given: SilInstruction, _ function: SilFunction) -> Bool {
-        guard let argument = index as? SilArgument, argument.block !== function.entry, let at = argument.block.arguments.firstIndex(of: argument) else {
+    static fn goesUp(_ index: SilValue, _ turn: SilInstruction, _ given: SilInstruction, _ handed: Handed) -> Bool {
+        guard let argument = index as? SilArgument, argument.block !== handed.function.entry, let at = argument.block.arguments.firstIndex(of: argument) else {
             return false
         }
 
-        for block in function.blocks {
-            guard let last = block.instructions.last, block.successors.contains(where: { $0 === argument.block }) else {
-                continue
-            }
-
+        for block in handed.leading(argument.block) {
+            let last = block.terminator!
             var passed: SilValue[] = []
             if let branch = last as? BranchInst {
                 passed.append(branch.operands[at])
@@ -372,7 +502,7 @@ public final class TakeWalked: SilFunctionPass {
 
                 var begins = Set<SilInstruction>()
                 begins.insert(last)
-                if Handed.reaches(turn, begins, stop: given) {
+                if handed.comes(turn, to: begins, stop: given, handed.comingTo(begins, stop: given)) {
                     return false
                 }
             }

@@ -1340,3 +1340,315 @@ public final class Records {
         return last.heldCount
     }
 }
+//=== a-kept-harness-is-run-for-its-own-sources-alone
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1
+// #2896: a harness is kept with the key of what it was built from. The
+// record of the sources before beside the harness of those after, as a run
+// ended between the two leaves them, does not pass one for the other.
+sable -q test | grep ^test
+copy target/harness/app/test.json before.json
+write src/lib.sb "module App\n\npublic fn answer() -> Int {\n    return 41\n}\n"
+sable -q test | grep ^test
+copy before.json target/harness/app/test.json
+write src/lib.sb "module App\n\npublic fn answer() -> Int {\n    return 42\n}\n"
+sable -q test | grep ^test
+// Kept once more: nothing is compiled, and one program is.
+sable -q test | grep ^test
+$ {python} -I kept.py
+//--- kept.py
+import os
+
+names = os.listdir("target/harness/app")
+print(len([n for n in names if n.startswith("test-") and "." not in n]), "program kept, and", "test.json" in names)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn answer() -> Int {
+    return 42
+}
+//--- tests/answer.sb
+module AnswerTests
+
+import App
+import Sable.Testing
+
+@test
+fn isTheAnswer() {
+    expect(answer() == 42)
+}
+//=== a-kept-benchmark-harness-is-run-for-its-own-build-alone
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// #2896, for 'sable bench': the record of the unoptimized harness beside
+// the optimized one.
+sable -q bench -O0 --list
+copy target/harness/app/bench.json before.json
+sable -q bench --list
+copy before.json target/harness/app/bench.json
+sable -q bench -O0 --list
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn answer() -> Int {
+    return 42
+}
+//--- benches/answer.sb
+module AnswerBenches
+
+import App
+import Sable.Testing
+
+#if DEBUG
+@bench
+fn unoptimized() {
+    blackBox(answer())
+}
+#else
+@bench
+fn optimized() {
+    blackBox(answer())
+}
+#endif
+//=== a-report-has-the-member-that-does-not-compile
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1
+// #2913: its tests did not run, and a report that left it out would pass
+// for a run that was whole.
+sable -q test --junit out.xml --trx out.trx --json out.json | grep ^test|workspace|^  [a-z]+:
+file out.xml | grep -o <testsuite name="[^"]*" tests="\d+" failures="\d+" errors="\d+"|<(?:error|failure) message="[^"]*" type="[^"]*"
+file out.trx | grep -o testName="[^"]*"|outcome="[^"]*"|<Counters total="\d+" executed="\d+" passed="\d+" failed="\d+"
+file out.json | grep -o "name":"[^"]*","location":"[^"]*","outcome":"[^"]*"|"event":"ended","passed":\d+,"failed":\d+
+// One package, over the report of a run that passed.
+cd good
+sable -q test --junit one.xml | grep ^test
+write good/src/lib.sb "module Good\n\npublic fn one() -> Int {\n    return true\n}\n"
+sable -q test --junit one.xml | grep ^test
+file one.xml | grep -o <testsuites tests="\d+" failures="\d+" errors="\d+"|classname="[^"]*" name="[^"]*"
+// As it goes, and for a file named.
+sable -q test --json - | grep -o "event":"[^"]*"|"name":"[^"]*"|"outcome":"[^"]*"
+sable -q test src/lib.sb --junit file.xml | grep ^test
+file file.xml | grep -o classname="[^"]*" name="[^"]*"
+//--- workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["bad", "good"] }
+//--- bad/package.sb
+import Sable.Build
+
+let manifest = Package { name: "bad", version: "0.1.0" }
+//--- bad/src/lib.sb
+module Bad
+
+public fn one() -> Int {
+    return "one"
+}
+//--- bad/tests/one.sb
+module BadTests
+
+import Bad
+import Sable.Testing
+
+@test
+fn isOne() {
+    expect(one() == 1)
+}
+//--- good/package.sb
+import Sable.Build
+
+let manifest = Package { name: "good", version: "0.1.0" }
+//--- good/src/lib.sb
+module Good
+
+public fn one() -> Int {
+    return 1
+}
+//--- good/tests/one.sb
+module GoodTests
+
+import Good
+import Sable.Testing
+
+@test
+fn isOne() {
+    expect(one() == 1)
+}
+//=== a-filter-builds-only-the-tests-it-can-select
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1
+//@ timeout: 900
+// #5896: the files of the tests a filter cannot select are not built, but
+// for what the others reach of them, and the run says how many were left.
+// A class, its extension in another file with a helper in a third.
+sable -q test ReaderTests
+// A function's name, in the extension; a part of one; a whole name.
+sable -q test readsTwo | grep ^test
+sable -q test sOn | grep ^test
+sable -q test --exact App.ReaderTests.readsOne | grep ^test
+// An argument of a case, and tags and names in a filter.
+sable -q test apple | grep ^test
+sable -q test --filter "tag:slow & !name:*Two" | grep ^test
+sable -q test readsTwo --list
+sable -q test readsTwo --json - | grep -o "event":"ended","passed":\d+|"filteredOut":\d+|"notBuilt":\d+
+// A name there is none of is no error, as before.
+sable -q test nothingOfTheKind | grep ^test
+// What is wrong with a file is said where one of its tests is asked for,
+// or something in it is reached, and by a run of them all; the reports of a
+// run without it do not say that all is well: they count what was not built.
+copy edits/broken.sb tests/broken.sb
+sable -q test ReaderTests | grep ^test
+sable -q test isBroken | grep ^error
+sable -q test | grep ^error|^test result
+$ {python} -I remove.py
+// The whole harness, kept, is what a filter runs from then on; and one built
+// for a filter is not what the next run without it takes.
+sable -q test | grep ^test result
+sable -q test ReaderTests | grep ^test result
+write src/lib.sb "module App\n\npublic fn one() -> Int {\n    return 0 + 1\n}\n"
+sable -q test ReaderTests | grep ^test result
+sable -q test | grep ^test result
+//--- remove.py
+import os
+
+os.remove("tests/broken.sb")
+//--- edits/broken.sb
+module App
+
+import Sable.Testing
+
+@test
+fn isBroken() {
+    let one: Int = "one"
+    expect(one == 1)
+}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn one() -> Int {
+    return 1
+}
+//--- tests/reader.sb
+module App
+
+import Sable.Testing
+
+@suite
+struct ReaderTests {
+    let held: Held
+
+    init(held: Held) {
+        self.held = held
+    }
+
+    @test
+    fn readsOne() {
+        expect(held.n == 2)
+    }
+}
+//--- tests/more.sb
+module App
+
+import Sable.Testing
+
+extension ReaderTests {
+    @test(tags: ["slow"])
+    fn readsTwo() {
+        expect(held.n + one() == 3)
+    }
+}
+//--- tests/held.sb
+module App
+
+import Sable.Testing
+
+final class Held: Fixture {
+    let n: Int
+
+    init() {
+        n = 2
+    }
+}
+
+@test(tags: ["slow"])
+fn heldIsApart() {
+    expect(Held().n == 2)
+}
+//--- tests/cases.sb
+module App
+
+import Sable.Testing
+
+@test(arguments: ["apple", "pear"])
+fn eats(_ what: String) {
+    expect(!what.isEmpty)
+}
+//=== a-filter-selects-a-test-a-generator-wrote
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1
+//@ timeout: 1200
+// #5896: a generated test is found by its name, with what it reaches in the
+// file of a test the filter leaves out, and is left out by one that is not
+// its own.
+sable -q test isGenerated | grep ^test
+sable -q test --filter "name:*.byHand" | grep ^test
+sable -q test --list
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "written",
+    version: "0.1.0",
+    targets: [.library(path: "src/lib.sb")],
+}
+//--- src/lib.sb
+module Written
+
+public fn one() -> Int => 1
+//--- generators/Tested.sb
+module WrittenGenerators
+
+import Sable.Generators
+
+@generator("tested")
+fn tested(_ declaration: Declaration, into output: inout Output) {
+    output.add(file: "\(declaration.name).tested.sb", "import Sable.Testing\n\n@test\nfn isGenerated\(declaration.name)() {\n    expect(\(declaration.name)().value() == 5)\n}\n")
+}
+//--- tests/hand.sb
+module HandTests
+
+import Sable.Testing
+import Written
+
+@tested
+struct Hello {
+    fn value() -> Int {
+        return one() + 4
+    }
+}
+
+@test
+fn byHand() {
+    expect(Hello().value() == 5)
+}
+//--- tests/other.sb
+module OtherTests
+
+import Sable.Testing
+import Written
+
+@test
+fn isOne() {
+    expect(one() == 1)
+}

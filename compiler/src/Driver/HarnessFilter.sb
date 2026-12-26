@@ -1,0 +1,226 @@
+module Main
+
+// Which tests the harness's arguments select, as far as that can be said
+// before the harness is built: 'sable test Parser' of a package with fifty
+// thousand tests writes and compiles only those it may run, and what they
+// reach (#5896, docs/05 §5.1, "Only what a filter can select is built").
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing.{ TestFilter }
+
+/// The names and the filters among the harness's arguments
+/// (Sable.Testing's TestOptions reads the same).
+struct HarnessFilter {
+    var names: String[] = []
+    var expression: TestFilter? = none
+    var exact: Bool = false
+
+    /// The names and the filters as they were written, by which a harness
+    /// built for them is known.
+    var text: String = ""
+
+    /// The options of the harness's that take a value, those of its own
+    /// processes too.
+    static var valued: String[] => ["filter", "seed", "cases-scale", "run-test", "role", "timeout", "attempt", "grace"]
+
+    /// Of the arguments; none and what is wrong, where a filter is.
+    static fn of(_ harnessArguments: String[]) -> (filter: HarnessFilter?, problem: String?) {
+        var found = HarnessFilter()
+        var i = 0
+        while i < harnessArguments.count {
+            let argument = harnessArguments[i]
+            i += 1
+            if !argument.hasPrefix("--") {
+                found.names.append(argument)
+                found.text += "name \(argument)\n"
+            } else if argument == "--exact" {
+                found.exact = true
+                found.text += "exact\n"
+            } else if HarnessFilter.valued.contains(String(argument.dropFirst(2))) && i < harnessArguments.count {
+                let value = harnessArguments[i]
+                i += 1
+                if argument == "--filter" {
+                    found.text += "filter \(value)\n"
+                    do {
+                        let given = try TestFilter(value)
+                        found.expression = found.expression?.either(given) ?? given
+                    } catch {
+                        return (filter: none, problem: "'--filter \(value)': \(error.message)")
+                    }
+                }
+            }
+        }
+
+        return (filter: found, problem: none)
+    }
+
+    /// Whether every test is selected.
+    var isEmpty: Bool => names.isEmpty && expression == none
+
+    /// Whether one of that name and place, with no tags, is selected.
+    fn selects(_ name: String, _ location: String) -> Bool {
+        let isNamed = names.isEmpty || names.contains(where: { exact ? name == $0 : name.contains($0) })
+        return isNamed && expression?.matches(name: name, location: location, tags: []) != false
+    }
+
+    /// Those of the tests it may select: every one it does, and those of
+    /// which that is only known once their cases are. A test is numbered
+    /// among those of its name ('#2'), so they come with it.
+    fn chosen(_ tests: TestFunction[]) -> TestFunction[] {
+        if isEmpty {
+            return tests
+        }
+
+        var named = Set<String>()
+        for test in tests where maySelect(test) {
+            named.insert(test.qualifiedName)
+        }
+
+        return tests.filter { named.contains($0.qualifiedName) }
+    }
+
+    /// Whether it may select the test, or a case of it.
+    fn maySelect(_ test: TestFunction) -> Bool {
+        let name = test.qualifiedName
+        if !names.isEmpty && !names.contains(where: { exact ? HarnessFilter.unnumbered($0) == name || $0.hasPrefix(name + "(") : HarnessFilter.has($0, test) != false }) {
+            return false
+        }
+
+        return expression?.maySelect(location: test.location, tags: test.kind == .Fuzz ? ["fuzz"] : test.tags, named: { $0.contains('*') ? HarnessFilter.fits($0, test) : HarnessFilter.has($0, test) }) != false
+    }
+
+    /// A name without the '#2' that tells it from another of the name.
+    static fn unnumbered(_ name: String) -> String {
+        guard let (before, number) = name.splitLastOnce("#"), !number.isEmpty && !number.contains(where: { !$0.isAsciiDigit }) else {
+            return name
+        }
+
+        return before
+    }
+
+    /// Whether the test's name has the text in it; none where only its
+    /// cases' arguments, or its number, say.
+    static fn has(_ text: String, _ test: TestFunction) -> Bool? {
+        let name = test.qualifiedName
+        if name.contains(text) {
+            return true
+        }
+
+        // A number alone may be a test's among those of its name.
+        if !text.contains(where: { !$0.isAsciiDigit }) {
+            return none
+        }
+
+        // What of the text would be in the function's own name, where a
+        // case's parenthesis or a number follows it.
+        let word = text.prefix(while: { HarnessFilter.isOfWord($0) }).toString()
+        let next = text.dropFirst(word.count).first
+        if name.hasSuffix(word) && (next == '#' || next != none && HarnessFilter.hasCases(test)) {
+            return none
+        }
+
+        return HarnessFilter.casesMayHave(word, test) ? none : false
+    }
+
+    /// The same of a pattern of a filter's, with a '*' for any run of
+    /// characters, which is the whole name.
+    static fn fits(_ pattern: String, _ test: TestFunction) -> Bool? {
+        let parts = pattern.split(separator: '*')
+        let name = test.qualifiedName
+        if !HarnessFilter.hasCases(test) {
+            // A number may follow it still.
+            let isIt = (try? TestFilter("name:\"\(pattern)\""))?.matches(name: name, location: "", tags: []) ?? true
+            return isIt ? true : pattern.contains('#') ? none : false
+        }
+
+        // '*Slow*' and 'Suite.*': known where the function's name says it.
+        let head = parts[0]
+        let tail = parts[parts.count - 1]
+        if !name.hasPrefix(head) && !head.hasPrefix(name) {
+            return false
+        }
+
+        if tail.isEmpty && parts.count == 2 && name.hasPrefix(head) {
+            return true
+        }
+
+        if head.isEmpty && tail.isEmpty && parts.count == 3 {
+            return HarnessFilter.has(parts[1], test)
+        }
+
+        return none
+    }
+
+    static fn hasCases(_ test: TestFunction) -> Bool => !test.arguments.isEmpty || test.kind == .Fuzz
+
+    static fn isOfWord(_ c: Char) -> Bool => c.isAsciiLetter || c.isAsciiDigit || c == '_' || c == '.'
+
+    /// Whether the name of a case of the test, past the function's, may have
+    /// the word: what its arguments say of themselves ('describeArgument').
+    /// Known where they are written as numbers, strings, truth values and
+    /// lists of them, for parameters of such types; else it may.
+    static fn casesMayHave(_ word: String, _ test: TestFunction) -> Bool {
+        // 'corpus 1-9', or the file of an input.
+        if test.kind == .Fuzz {
+            return true
+        }
+
+        if test.arguments.isEmpty {
+            return false
+        }
+
+        // Numbers are not said as they are written: '0x10', '1_000'.
+        if !word.contains(where: { $0.isAsciiLetter }) {
+            return true
+        }
+
+        if !test.symbol.parameters.dropLast(test.fixtures.count).allSatisfy({ HarnessFilter.isPlain($0.type) }) {
+            return true
+        }
+
+        for argument in test.arguments {
+            for token in argument.node.descendantTokens() {
+                if !HarnessFilter.isKnown(token) || token.text.contains(word) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a value of the type says of itself what its literal does.
+    static fn isPlain(_ type: TypeSymbol) -> Bool {
+        if let array = type as? ArrayTypeSymbol {
+            return HarnessFilter.isPlain(array.elementType)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return HarnessFilter.isPlain(optional.underlyingType)
+        }
+
+        return ["Int", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "UInt", "Bool", "Char", "String"].contains(type.toDisplayString())
+    }
+
+    /// A token of a literal whose value is said as it is written, letter for
+    /// letter: no escape, no character above ASCII, no name of anything.
+    static fn isKnown(_ token: SyntaxToken) -> Bool {
+        let text = token.text
+        if text.contains(where: { $0 == '\\' || $0 < ' ' || $0 > '~' }) {
+            return false
+        }
+
+        if text == "true" || text == "false" || text == "none" {
+            return true
+        }
+
+        guard let first = text.first else {
+            return true
+        }
+
+        return !(first.isAsciiLetter || first == '_')
+    }
+}

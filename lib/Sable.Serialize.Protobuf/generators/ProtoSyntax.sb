@@ -7,8 +7,8 @@ import Sable.Text
 // and services with their methods. proto2, proto3 and editions (2023 and
 // 2024): each field's presence and encoding are found as its syntax, its
 // label and the features around it say. Options are read and passed over
-// but for `packed`, `json_name`, `features`, `deprecated`, `allow_alias` and
-// `deprecated_legacy_json_field_conflicts`.
+// but for `default`, `packed`, `json_name`, `features`, `deprecated`,
+// `allow_alias` and `deprecated_legacy_json_field_conflicts`.
 
 /// A token of a `.proto` file.
 struct ProtoToken {
@@ -16,6 +16,10 @@ struct ProtoToken {
     var kind: String
     var text: String
     var line: Int
+
+    /// A string's bytes, which its text is of but for those that are not
+    /// UTF-8.
+    var bytes: U8[] = []
 }
 
 /// The tokens of the text, comments left out; a problem if it has one.
@@ -123,9 +127,10 @@ fn tokenize(_ text: String) -> (ProtoToken[], String?) {
             if !tokens.isEmpty && tokens[tokens.count - 1].kind == "string" {
                 joined.append(contentsOf: value)
                 tokens[tokens.count - 1].text = .fromUtf8Lossy(joined)
+                tokens[tokens.count - 1].bytes = joined
             } else {
                 joined = value
-                tokens.append(ProtoToken(kind: "string", text: .fromUtf8Lossy(value), line: line))
+                tokens.append(ProtoToken(kind: "string", text: .fromUtf8Lossy(value), line: line, bytes: value))
             }
 
             continue
@@ -298,6 +303,13 @@ struct ProtoFieldSyntax {
     /// and what its option `packed` says, if it has it.
     var packedWanted: Bool = false
     var packedGiven: Bool? = none
+
+    /// The default it gives, if it does: as a descriptor's `default_value`
+    /// has it, as an expression of the generated code, and the constant that
+    /// is it. An enum's is found with its type.
+    var defaultBytes: U8[]? = none
+    var defaultLiteral: String = ""
+    var defaultProperty: String = ""
 
     /// The options it gives.
     var given: ProtoGiven = ProtoGiven()
@@ -625,6 +637,22 @@ struct ProtoFileSyntax {
     /// Whether it is one of the well-known types' files, whose types the
     /// library has.
     var isLibrary: Bool = false
+
+    /// The package whose input it is, or "" for the generator's own.
+    var packageName: String = ""
+
+    /// The other `@protobuf` enum that has its types, and that enum's module;
+    /// "" where they are generated here.
+    var owner: String = ""
+    var ownerModule: String = ""
+
+    /// That enum as the generated code names it, and as a declaration beside
+    /// it does.
+    var ownerRoot: String = ""
+    var ownerPath: String = ""
+
+    /// Whether its types are generated here.
+    var isGenerated: Bool => !isLibrary && owner.isEmpty
 }
 
 /// Reads a file's tokens into what it declares.
@@ -741,6 +769,20 @@ struct ProtoParser {
 
     mutating fn integer() -> Int {
         let negative = take("-")
+        let text = current.text
+        let value = unsigned()
+        // Far past any number a declaration may have, and far from an Int's
+        // end.
+        if problem == none && value > 0xFFFFFFFFFFFFF {
+            at -= 1
+            fail("the number \(text) is too large")
+        }
+
+        return problem != none ? 0 : negative ? -Int(value) : Int(value)
+    }
+
+    /// A number without a sign, in any of its forms, that fits 64 bits.
+    mutating fn unsigned() -> U64 {
         if current.kind != "int" {
             fail("expected a number but found '\(current.text)'")
             return 0
@@ -748,7 +790,7 @@ struct ProtoParser {
 
         let text = current.text
         var digits = text.utf8Bytes()[0...]
-        var base = 10
+        var base: U64 = 10
         if text.hasPrefix("0x") || text.hasPrefix("0X") {
             base = 16
             digits = digits[2...]
@@ -757,14 +799,14 @@ struct ProtoParser {
             digits = digits[1...]
         }
 
-        var value = 0
+        var value: U64 = 0
         for b in digits {
-            var digit = 16
+            var digit: U64 = 16
             if isDigit(b) {
-                digit = Int(b - 0x30)
+                digit = U64(b - 0x30)
             } else if isLetter(b) {
                 // In lower case; a letter past 'f' is no digit.
-                digit = Int((b | 0x20) - 0x61) + 10
+                digit = U64((b | 0x20) - 0x61) + 10
             }
 
             if digit >= base {
@@ -772,9 +814,7 @@ struct ProtoParser {
                 return 0
             }
 
-            // Far past any number a declaration may have, and far from an
-            // Int's end.
-            if value > 0xFFFFFFFFFFFF {
+            if value > (U64.max - digit) / base {
                 fail("the number \(text) is too large")
                 return 0
             }
@@ -788,7 +828,7 @@ struct ProtoParser {
         }
 
         at += 1
-        return negative ? -value : value
+        return value
     }
 
     /// Numbers of a `reserved` or an `extensions`: `100 to 199, 500, 1000
@@ -932,8 +972,21 @@ struct ProtoParser {
 
     /// A feature's value, a name, kept in the options, if what they are of
     /// may give it.
-    mutating fn feature(_ name: String, _ options: inout ProtoOptions) {
-        let value = ident()
+    ///
+    /// 'text': whether it is one of a FeatureSet in text format, where a
+    /// value may be given by its number.
+    mutating fn feature(_ name: String, _ options: inout ProtoOptions, text: Bool = false) {
+        var value = ""
+        if text && (current.kind == "int" || current.kind == "symbol" && current.text == "-") {
+            let number = integer()
+            value = "\(number)"
+            if let known = protoFeatures.first(where: { $0.name == name }), number >= known.first && number - known.first < known.values.count {
+                value = known.values[number - known.first]
+            }
+        } else {
+            value = ident()
+        }
+
         if problem != none {
             return
         }
@@ -976,7 +1029,7 @@ struct ProtoParser {
             } else {
                 let name = ident()
                 expect(":")
-                feature(name, &options)
+                feature(name, &options, text: true)
             }
 
             _ = take(",") || take(";")
@@ -1344,6 +1397,101 @@ struct ProtoParser {
         return field
     }
 
+    /// The value of a field's option `default`, which its type may have: an
+    /// enum's is the name of its value, to be found with it.
+    mutating fn defaultValue(_ field: inout ProtoFieldSyntax) {
+        if field.defaultBytes != none {
+            fail("the default of '\(field.name)' is given twice")
+        } else if file.syntax == "proto3" {
+            fail("a field of proto3 gives no default")
+        } else if field.label == "repeated" || field.isMap {
+            fail("a repeated field or a map has no default")
+        }
+
+        if problem != none {
+            return
+        }
+
+        guard let type = scalar(field.type) else {
+            if current.kind != "ident" {
+                fail("the default of an enum is the name of its value, not '\(current.text)'")
+                return
+            }
+
+            field.defaultBytes = ident().utf8Bytes()
+            return
+        }
+
+        if field.type == "string" || field.type == "bytes" {
+            let bytes = current.bytes
+            let text = string()
+            field.defaultBytes = field.type == "string" ? bytes : escapedBytes(bytes)
+            field.defaultLiteral = field.type == "string" ? literal(text) : "[" + bytes.map { "0x" + hexBytes[Int($0)] }.joined(", ") + "]"
+            return
+        }
+
+        var text = ""
+        if field.type == "bool" {
+            if !isAt("true") && !isAt("false") {
+                fail("the default of a bool is true or false, not '\(current.text)'")
+                return
+            }
+
+            text = ident()
+            field.defaultLiteral = text
+        } else if field.type == "double" || field.type == "float" {
+            let value = float()
+            text = field.type == "double" ? doubleText(value) : floatText(value)
+            field.defaultLiteral = match text {
+                case "nan"  => ".nan"
+                case "inf"  => ".infinity"
+                case "-inf" => "-\(type.sable).infinity"
+                case _      => text.contains('.') || text.contains('e') ? text : text + ".0"
+            }
+        } else {
+            let line = current
+            let negative = take("-")
+            let signed = type.sable == "Int" || type.sable == "I32"
+            let bits: U64 = type.sable == "I32" || type.sable == "U32" ? 32 : 64
+            let value = unsigned()
+            if problem != none {
+                return
+            }
+
+            let most = !signed ? U64.max >> (64 - bits) : (1 << (bits - 1)) - (negative ? 0 : 1)
+            if value > most || negative && !signed {
+                at -= 1
+                fail("\(line.text == "-" ? "-" : "")\(value) is not of type '\(field.type)'")
+                return
+            }
+
+            text = (negative && value != 0 ? "-" : "") + "\(value)"
+            field.defaultLiteral = text
+        }
+
+        field.defaultBytes = text.utf8Bytes()
+    }
+
+    /// A number with a point or without, `inf` or `nan`, after its sign.
+    mutating fn float() -> F64 {
+        let negative = take("-")
+        var value = 0.0
+        if take("inf") {
+            value = .infinity
+        } else if take("nan") {
+            value = .nan
+        } else if current.kind == "int" && current.text.hasPrefix("0") {
+            value = F64(unsigned())
+        } else if current.kind == "int" || current.kind == "float", let parsed = try? F64.parse(current.text) {
+            value = parsed
+            at += 1
+        } else {
+            fail("expected a number but found '\(current.text)'")
+        }
+
+        return negative ? -value : value
+    }
+
     /// A field's options in brackets, if it has them, and what its label,
     /// its syntax and its features make of its presence and encoding.
     mutating fn parseFieldOptions(_ field: inout ProtoFieldSyntax, _ outer: ProtoFeatures) {
@@ -1370,6 +1518,8 @@ struct ProtoParser {
                     }
 
                     field.packedGiven = ident() == "true"
+                } else if option == "default" {
+                    defaultValue(&field)
                 } else if option == "json_name" {
                     field.json = string()
                     field.hasJsonName = true
@@ -1507,4 +1657,56 @@ struct ProtoParser {
         service.given = options.given
         file.services.append(service)
     }
+}
+
+/// The float in as many digits as read back as it, as protoc writes a
+/// default: 15 or 17 for a double, 6 or 9 for a float.
+fn doubleText(_ value: F64) -> String {
+    if value.isNaN {
+        return "nan"
+    }
+
+    let text = "\(value:.15g)"
+    return (try? F64.parse(text)) == value ? text : "\(value:.17g)"
+}
+
+fn floatText(_ given: F64) -> String {
+    let value = F64(F32(given))
+    if value.isNaN {
+        return "nan"
+    }
+
+    let text = "\(value:.6g)"
+    return (try? F64.parse(text)).map({ F64(F32($0)) }) == value ? text : "\(value:.9g)"
+}
+
+/// The bytes as protoc writes a default of them: a C string's escapes, each
+/// byte that is no printable ASCII in three octal digits.
+fn escapedBytes(_ bytes: U8[]) -> U8[] {
+    var built: U8[] = []
+    for b in bytes {
+        let named: U8 = match b {
+            case 0x0A => 0x6E
+            case 0x0D => 0x72
+            case 0x09 => 0x74
+            case 0x22 => b
+            case 0x27 => b
+            case 0x5C => b
+            case _    => 0
+        }
+
+        if named != 0 {
+            built.append(0x5C)
+            built.append(named)
+        } else if b < 0x20 || b >= 0x7F {
+            built.append(0x5C)
+            built.append(0x30 + (b >> 6))
+            built.append(0x30 + (b >> 3 & 7))
+            built.append(0x30 + (b & 7))
+        } else {
+            built.append(b)
+        }
+    }
+
+    return built
 }

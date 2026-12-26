@@ -4,7 +4,8 @@ tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares; which answers of a language server
-tools/lsp-bench.py takes no times of; and how tools/spelling/ respells files and
+tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
+on; how tools/compiler-tests.py sends a console event; and how tools/spelling/ respells files and
 a branch's commits.
 
     python -I tools/tools_tests.py
@@ -41,6 +42,8 @@ library_tests = load("library-tests.py")
 affected_tests = load("affected-tests.py")
 baseline = load("selfhost/baseline.py")
 lsp_bench = load("lsp-bench.py")
+select = load("ci/select.py")
+compiler_tests = load("compiler-tests.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -225,6 +228,119 @@ class WhatAChangeRuns(unittest.TestCase):
         said, commands = self.selected([])
         self.assertNotIn("unit tests", said)
         self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
+
+
+class WhatACaseReadsRunsIt(unittest.TestCase):
+    index = affected_tests.Index()
+
+    def planned(self, file):
+        return affected_tests.plan_for([file], self.index, end_to_end=False, unit_tests={}).tests
+
+    def test_a_change_to_a_file_a_case_names_runs_it(self):
+        files = affected_tests.git("ls-files").splitlines()
+        missing = []
+        for test in self.index.tests:
+            text = (affected_tests.ROOT / affected_tests.TESTS / test).read_text(encoding="utf-8")
+            for path in affected_tests.paths_named(text):
+                names = affected_tests.matcher(path)
+                file = next((file for file in files if names.fullmatch(file)), None)
+                self.assertIsNotNone(file, f"{test} names {path}, which is not there")
+                plan = self.planned(file)
+                if test not in plan and test.split("/")[0] not in plan:
+                    missing.append(f"{test} reads {file}")
+        self.assertEqual(missing, [])
+
+    def test_a_change_to_the_library_runs_what_checks_and_lints_it(self):
+        self.assertLessEqual({"packages/check-lint-tests.sb", "cli/repository-lint-tests.sb", "cli/lint-corpus-tests.sb"},
+                             set(self.planned("lib/Sable.IO/File.sb")))
+        self.assertIn("cli/library-tiers.sb", self.planned("lib/package.sb"))
+
+    def test_the_paths_are_those_of_the_cases_a_pull_request_runs(self):
+        text = ("//=== one\n//@ files: examples/*.sb !examples/08-traceroute.sb\n$ sable check {root}/lib/Sable.Text/A+B.sb.\n"
+                "//=== two\n//@ nightly: long\n$ sable lint {root}/tests/lib/Sable.Text | grep x\n"
+                "//=== three\n//@ files: **/*.sb\n$ sable lint \"{root}/lib\"\n")
+        self.assertEqual(affected_tests.paths_named(text), ["examples/*.sb", "lib", "lib/Sable.Text/A+B.sb"])
+
+    def test_a_pattern_takes_in_what_the_runners_does(self):
+        one, any_depth = affected_tests.matcher("examples/*.sb"), affected_tests.matcher("examples/**/*.sb")
+        self.assertTrue(one.fullmatch("examples/a.sb"))
+        self.assertFalse(one.fullmatch("examples/ssg/a.sb"))
+        self.assertTrue(any_depth.fullmatch("examples/a.sb") and any_depth.fullmatch("examples/ssg/src/a.sb"))
+        self.assertTrue(affected_tests.matcher("lib").fullmatch("lib/Sable.IO/File.sb"))
+        self.assertFalse(affected_tests.matcher("lib").fullmatch("library/File.sb"))
+
+
+class WhichSystemsAChangeRunsOn(unittest.TestCase):
+    def systems(self, text, was="", file="lib/Sable.Text/Some.sb"):
+        """What a file that says `text` after the change, None where it is
+        gone, and said `was` before it, runs on beside Linux."""
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(select, "ROOT", pathlib.Path(root)):
+            path = pathlib.Path(root, file)
+            path.parent.mkdir(parents=True)
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            return sorted(select.platform_sensitive([file], [], lambda _: was))
+
+    def test_the_system_it_is_compiled_for(self):
+        self.assertEqual(self.systems("fn f() {}\n"), [])
+        self.assertEqual(self.systems("#if os(windows)\n#endif\n"), ["windows"])
+        self.assertEqual(self.systems("#if os(macos) || os(ios)\n#endif\n"), ["macos"])
+        self.assertEqual(self.systems("#if a\n  #elseif os(linux)\n#endif\n"), ["macos", "windows"])
+        self.assertEqual(self.systems("#if os(wasi)\n#endif\n"), [])
+
+    def test_the_processor_it_is_compiled_for(self):
+        self.assertEqual(self.systems("#if arch(arm64)\n#elseif arch(x86_64)\n#endif\n"), ["macos"])
+        self.assertEqual(self.systems("#if arch(wasm32)\n#endif\n"), [])
+
+    def test_the_system_it_asks_for_as_it_runs(self):
+        self.assertEqual(self.systems("if Platform.operatingSystem == .Windows {}\n"), ["windows"])
+        self.assertEqual(self.systems("@test(skip(if: Platform.operatingSystem != .MacOS, \"\"))\n"), ["macos"])
+        self.assertEqual(self.systems("if Platform.operatingSystem != .Linux {}\n"), ["macos", "windows"])
+        self.assertEqual(self.systems("let system = Platform.os\n"), ["macos", "windows"])
+        self.assertEqual(self.systems("if Platform.architecture == .Arm64 {}\n"), ["macos"])
+        self.assertEqual(self.systems("/// Not `Platform.operatingSystem`.\n"), [])
+
+    def test_what_the_change_takes_out(self):
+        self.assertEqual(self.systems("fn f() {}\n", was="#if os(windows)\n#endif\n"), ["windows"])
+        self.assertEqual(self.systems(None, was="#if arch(arm64)\n#endif\n"), ["macos"])
+
+    def test_the_system_it_is_named_for(self):
+        for name, systems in (("WindowsZoneTable", ["windows"]), ("TimeZone+Windows", ["windows"]), ("IdsOfWindowsTests", ["windows"]),
+                              ("PosixTests", ["macos"]), ("fibers_darwin", ["macos"]), ("TraceIdRatioSampler", []), ("Radiosity", [])):
+            self.assertEqual(self.systems("", file=f"lib/Sable.Time/{name}.sb"), systems, name)
+
+    def test_only_that_systems_jobs_start(self):
+        plan = select.Plan()
+        plan.compiler_tests = {"tests/compiler/cli/cli-tests.sb": "a change"}
+        plan.jobs = dict.fromkeys(select.JOBS, "a change")
+        for system, runners, ios, cross in (("windows", {"ubuntu-24.04", "windows-2025"}, "false", "true"), ("macos", {"ubuntu-24.04"}, "true", "false")):
+            plan.platforms = {system: "a change"}
+            outputs = select.matrices(plan, [])
+            self.assertEqual({entry["os"] for entry in json.loads(outputs["compiler-matrix"])["include"]}, runners)
+            self.assertEqual(outputs["compiler-matrix-macos"] != "", system == "macos")
+            self.assertEqual((outputs["macos"], outputs["ios"], outputs["cross"]), ("true" if system == "macos" else "false", ios, cross))
+
+
+class AConsoleEventsSender(unittest.TestCase):
+    def sent(self, program):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            return compiler_tests.send_console_event(1, 0, program), said.getvalue().count("crashed")
+
+    @unittest.skipUnless(os.name == "nt", "an exit status that is an NTSTATUS is Windows' own")
+    def test_one_that_crashes_is_started_again_a_few_times(self):
+        crash = "import os; os._exit(0xC0000005 - (1 << 32))"
+        self.assertEqual(self.sent(crash), (f"the sender crashed {compiler_tests.SENDERS} times", compiler_tests.SENDERS))
+        with tempfile.TemporaryDirectory() as directory:
+            once = os.path.join(directory, "once")
+            self.assertEqual(self.sent(f"import os\nif not os.path.exists({once!r}):\n    open({once!r}, 'w').close()\n    {crash[11:]}"), (None, 1))
+
+    @unittest.skipUnless(os.name == "nt", "an exit status that is an NTSTATUS is Windows' own")
+    def test_one_that_crashes_once_it_has_sent_has_done_its_work(self):
+        self.assertEqual(self.sent("import os; print('sent', flush=True); os._exit(0xC0000005 - (1 << 32))"), (None, 0))
+
+    def test_one_that_cannot_send_is_not_started_again(self):
+        self.assertEqual(self.sent("import sys; sys.exit('no console')"), ("no console", 0))
 
 
 class TheCompilerHeldToTheCSharp(unittest.TestCase):

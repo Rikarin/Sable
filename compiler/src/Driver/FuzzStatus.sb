@@ -281,6 +281,10 @@ struct FuzzPlace {
             inside += declared.identifier.name + "."
         } else if let declared = UnionDeclarationSyntax.cast(node) {
             inside += declared.identifier.name + "."
+        } else if let declared = EnumDeclarationSyntax.cast(node) {
+            inside += declared.identifier.name + "."
+        } else if let declared = ActorDeclarationSyntax.cast(node) {
+            inside += declared.identifier.name + "."
         } else if let declared = ExtensionDeclarationSyntax.cast(node) {
             inside += UnitFacts.name(declared.type.node) + "."
         }
@@ -291,16 +295,19 @@ struct FuzzPlace {
     }
 
     /// The targets that have anything kept or, with 'functions', a function,
-    /// whose name contains the word; every one, with none.
+    /// that the word chooses (FuzzChoice); every one, with none.
     fn targets(_ word: String?, functions asked: Bool = true) -> FuzzLayout[] {
-        var names = asked ? functions : Set<String>()
+        var kept = Set<String>()
         for name in FuzzLayout.directories(Path.join(targetDirectory, "fuzz")) {
             if name != "build" {
-                names.insert(name)
+                kept.insert(name)
             }
         }
 
-        var sorted = names.toArray().filter({ word == none || $0.contains(word!) })
+        // The whole name of a target nothing is kept for is one too.
+        let every = functions.union(kept)
+        let choice = FuzzChoice(word, among: every)
+        var sorted = (asked ? every : kept).toArray().filter({ choice.takes($0) })
         sorted.sort()
         return sorted.map { .of(targetDirectory, $0) }
     }
@@ -505,7 +512,8 @@ extension FuzzCommand {
             FuzzPlace.add(tree, &names)
         }
 
-        var chosen = names.toArray().filter({ options.target == none || $0.contains(options.target!) })
+        let choice = FuzzChoice(options.target, among: names)
+        var chosen = names.toArray().filter({ choice.takes($0) })
         chosen.sort()
         if chosen.isEmpty {
             return FuzzCommand.noTarget(FuzzPlace(targetDirectory: program.targetDirectory, functions: names), options)
@@ -530,7 +538,7 @@ extension FuzzCommand {
         test.lcov = options.lcov ?? layout.lcov
         test.cobertura = options.cobertura
         test.replayed = layout.target
-        return TestCommand.runHarness(test, program.trees, program.directory, program.targetDirectory, program.own, [])
+        return TestCommand.runHarness(test, program.trees, program.directory, program.targetDirectory, program.own, [], testFiles: Set(program.own.toArray().filter { TestCommand.isTestFile($0) }))
     }
 
     /// 'sable fuzz --clean': the corpus, the slow inputs and, for every
@@ -676,10 +684,17 @@ extension FuzzCommand {
         if all.isEmpty {
             Lines.error("sable fuzz: the program has no @fuzz functions")
         } else {
-            Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(all.map({ $0.target }).joined(separator: ", "))")
+            FuzzCommand.noTarget(all.map({ $0.target }), options)
         }
 
         return 1
+    }
+
+    /// Says that a word chooses none of these targets.
+    static fn noTarget(_ names: String[], _ options: FuzzOptions) {
+        let word = options.target ?? ""
+        let input = options.replay && options.inputs.isEmpty ? ", and no input either" : ""
+        Lines.error("sable fuzz: no fuzz target is called '\(word)'\(input); there are \(names.joined(separator: ", "))")
     }
 
     /// Removes a directory with all in it, saying so where it cannot.

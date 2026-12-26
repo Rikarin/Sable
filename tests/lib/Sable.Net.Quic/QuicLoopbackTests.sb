@@ -462,11 +462,47 @@ fn aClientItsServerClosesLetsItsSocketGoAtOnce() async throws {
     listener.close()
 }
 
+/// A socket on the loopback that a thread waits at, no task: a task would
+/// have others run meanwhile, the one that reads a connection's socket too.
+@immutable
+final class Marker {
+    let handle: Int
+    let address: SocketAddress
+
+    init() {
+        handle = Runtime.datagramSocket(4, 0, 0x7F000001, 0, 0, "", 0)
+        precondition(handle != 0 && Runtime.socketName(handle, peer: false), "no socket")
+        address = SocketAddress(.v4Loopback, port: Runtime.socketAddress(4))
+    }
+
+    deinit {
+        Runtime.closeSocket(handle)
+    }
+
+    /// Until a datagram has come.
+    fn wait() {
+        var bytes = U8[](repeating: 0, count: 16)
+        while true {
+            _ = Runtime.receiveDatagram(handle, into: &bytes[0...])
+            if Runtime.socketStatus() == 0 {
+                return
+            }
+        }
+    }
+}
+
 /// A TestClock that, once told to, holds whoever first asks for the time as
 /// the idle timeout is up until the test has let it go on: the connection's
 /// task, just woken, with what the test sends meanwhile not read yet.
 struct LateClock: Clock {
     let inner: TestClock<Instant> = TestClock()
+
+    /// Where a datagram on the loopback comes not as `send` returns but a
+    /// moment later, as on macOS, which has it on a thread of its own: sent
+    /// to after the one that is to be there, as they come in the order they
+    /// were sent. Elsewhere none, as the time it takes is enough for the
+    /// other to be read already.
+    let marker: Marker? = Platform.os == "macos" ? Marker() : none
 
     /// 1 once told to, 2 while one is held, and 3 once it may go on.
     let step: Atomic<Int> = Atomic(0)
@@ -478,6 +514,7 @@ struct LateClock: Clock {
         if step.load() == 1 && !(time < Instant.origin + Duration.seconds(30)) {
             step.store(2)
             while step.load() == 2 { }
+            marker?.wait()
         }
 
         return time
@@ -551,11 +588,12 @@ fn relayed() async throws -> Relayed {
 
 // A machine that was slow for a moment, or slept, finds the idle time up
 // before it has read what had come meanwhile: the peer is there, and the
-// connection goes on. The datagram is sent as the connection's task has woken
-// for the idle time: another may still read it first, seldom, so it is done
-// a few times over.
-@test(arguments: [true, false], timeout: .seconds(10))
-fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool) async throws {
+// connection goes on, also where a call of its own has woken it meanwhile
+// (#5937): its last read was left out for that. The datagram is sent as the
+// connection's task has woken for the idle time: another may still read it
+// first, seldom, so it is done a few times over.
+@test(arguments: [true, false], [false, true], timeout: .seconds(10))
+fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) async throws {
     try skip(if: Platform.processorCount < 2, "one processor runs one task at a time")
     for _ in 0..<5 {
         let pair = try await relayed()
@@ -581,6 +619,15 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool) async throws {
             }
 
             _ = try? await pair.between.send(datagram, to: to)
+            if let marker = clock.marker {
+                _ = try? await pair.between.send([1], to: marker.address)
+            }
+
+            if isWoken {
+                idle.beginUse()
+                idle.endUse()
+            }
+
             clock.step.store(3)
         }
 

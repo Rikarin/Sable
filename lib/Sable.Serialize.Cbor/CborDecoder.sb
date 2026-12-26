@@ -51,7 +51,7 @@ public final class CborDecoder: Decoder {
     /// refused, `requireEveryMemberRead()` says whether there was one.
     public static fn parse(
         _ bytes: U8[],
-        maximumDepth: Int = 128,
+        maximumDepth: Int = SerializeLimits.maximumDepth,
         conformance: CborConformance = .Lax,
         rejectUnknownMembers: Bool = false
     ) throws(SerializeError) -> CborDecoder {
@@ -223,9 +223,11 @@ public final class CborDecoder: Decoder {
                 return false
             }
 
-            let exponent = CborDecoder(document, node + 1, parent: self, key: none, index: 0)
-            let mantissa = CborDecoder(document, document.afters[node + 1], parent: self, key: none, index: 1)
-            return exponent.tag == none && exponent.isInteger && mantissa.isInteger
+            // The exponent, which has no tag, and the mantissa: by the
+            // document, not by a decoder of each, whose parent this one
+            // would be and so be allocated wherever it is made.
+            let mantissa = document.afters[node + 1]
+            return document.isInteger(node + 1, tagged: node + 1) && document.isInteger(document.untagged(mantissa), tagged: mantissa)
         }
     }
 
@@ -262,51 +264,34 @@ public final class CborDecoder: Decoder {
         return number.isHuge ? text : number.text()
     }
 
-    // The integer: whether it is negative, and its value or n of -1 - n.
-    fn integer(_ expected: String) throws(SerializeError) -> (negative: Bool, value: U64) {
-        if isBignum {
-            let data = document.data(node)
-            var value: U64 = 0
-            for byte in data {
-                if value >> 56 != 0 {
-                    throw invalid("the bignum does not fit 64 bits")
-                }
-
-                value = value << 8 | U64(byte)
-            }
-
-            return (negative: tag == 3, value: value)
-        }
-
-        if !holds(.Negative) {
-            try expect(.Unsigned, expected)
-        }
-
-        return (negative: holds(.Negative), value: document.head(node).argument)
-    }
-
     fn integerText(_ negative: Bool, _ value: U64) -> String {
         return negative ? negativeText(value) : "\(value)"
     }
 
     /// An integer, or a bignum, that fits.
     public fn decodeInt() throws(SerializeError) -> Int {
-        let (negative, value) = try integer("an integer")
-        guard let magnitude = Int.exactly(value) else {
-            throw invalid("\(integerText(negative, value)) does not fit an Int")
+        guard let found = document.integer(node, tagged: tagged) else {
+            throw mismatch("an integer")
         }
 
-        return negative ? -1 - magnitude : magnitude
+        guard let magnitude = Int.exactly(found.value), found.fits else {
+            throw invalid(found.fits ? "\(integerText(found.negative, found.value)) does not fit an Int" : "the bignum does not fit 64 bits")
+        }
+
+        return found.negative ? -1 - magnitude : magnitude
     }
 
     /// An integer, or a bignum, that is not negative and fits.
     public fn decodeUInt() throws(SerializeError) -> U64 {
-        let (negative, value) = try integer("an unsigned integer")
-        if negative {
-            throw invalid("\(integerText(negative, value)) does not fit a U64")
+        guard let found = document.integer(node, tagged: tagged) else {
+            throw mismatch("an unsigned integer")
         }
 
-        return value
+        if found.negative || !found.fits {
+            throw invalid(found.fits ? "\(integerText(found.negative, found.value)) does not fit a U64" : "the bignum does not fit 64 bits")
+        }
+
+        return found.value
     }
 
     /// A number with every digit: an integer or a bignum, a decimal fraction,
@@ -435,10 +420,26 @@ public final class CborDecoder: Decoder {
     public fn decodeSequence() throws(SerializeError) -> CborDecoder[] {
         try expect(.Array, "an array")
         var all: CborDecoder[] = []
+        all.reserveCapacity(document.count(node))
         let end = document.afters[node]
         var child = node + 1
         while child < end {
             all.append(CborDecoder(document, child, parent: self, key: none, index: all.count, scope: scope?.element(all.count)))
+            child = document.afters[child]
+        }
+
+        return all
+    }
+
+    /// The array's elements, each decoded where it lies.
+    public fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[] {
+        try expect(.Array, "an array")
+        var all: T[] = []
+        all.reserveCapacity(document.count(node))
+        let end = document.afters[node]
+        var child = node + 1
+        while child < end {
+            all.append(try T.decode(from: CborDecoder(document, child, parent: self, key: none, index: all.count, scope: scope?.element(all.count))))
             child = document.afters[child]
         }
 

@@ -42,6 +42,10 @@ and new files. Each changed file is mapped to what tests it:
   --list --json`'s selection, run in lib/ (docs/05 §5.2.17), when a
   compiler is built and the change is a branch's; else this script's own
   scan of the library's imports;
+- a file a case of tests/compiler names, `{root}/<path>` in it or in its
+  '//@ files:', itself, by a directory it is in or by a pattern, to that
+  case's file (#4196); but for the cases marked nightly and the one that
+  reads every file of the repository to test the parser;
 - docs, the spec, examples, benchmarks and the syntax's sources to the test
   files that check them.
 
@@ -133,6 +137,7 @@ RUNTIME_MODULES = {
 # Other paths, by prefix, to test files of tests/compiler.
 PATH_TESTS = [
     ("docs/diagnostics/", ["cli/explain-tests.sb"]),
+    ("lib/package.sb", ["cli/library-tiers.sb"]),
     ("compiler/src/Syntax/Syntax.xml", ["syntax"]),
     ("compiler/src/Syntax/SyntaxKinds.txt", ["syntax"]),
     ("compiler/src/Syntax/ErrorCodes.txt", ["cli/explain-tests.sb"]),
@@ -162,6 +167,30 @@ COMMON_WORDS = {"tests", "test", "lowering", "library", "more", "sable", "builde
                 "platform", "posix", "win32", "wasi", "runtime", "sable_runtime", "command"}
 
 IMPORT = re.compile(r"^import (Sable\.[A-Za-z0-9.]+)", re.M)
+
+
+# A path of the repository in a case: up to what cannot be in one.
+ROOTED = re.compile(r"\{root\}/([\w.+*/-]*[\w*])")
+
+
+def matcher(pattern: str) -> re.Pattern:
+    """A pattern of '//@ files:', or a path, which takes in what is under it."""
+    regex = "".join({"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}.get(part, re.escape(part))
+                    for part in re.split(r"(\*\*/|\*\*|\*)", pattern))
+    return re.compile(rf"{regex}(?:/.*)?")
+
+
+def paths_named(text: str) -> list[str]:
+    """The repository's paths and patterns the cases of a test file name,
+    but for the nightly ones, which no pull request runs."""
+    found: set[str] = set()
+    for case in re.split(r"^//=== ", text, flags=re.M):
+        if re.search(r"^//@ nightly\b", case, re.M):
+            continue
+        found.update(ROOTED.findall(case))
+        for line in re.findall(r"^//@ files: (.*)$", case, re.M):
+            found.update(pattern for pattern in line.split() if not pattern.startswith("!"))
+    return sorted(pattern for pattern in found if not pattern.startswith("**"))
 
 
 def words(name: str) -> set[str]:
@@ -202,6 +231,8 @@ class Index:
         # 'codegen/native-tests.sb', as tools/compiler-tests.py names them.
         self.tests: list[str] = sorted(path.relative_to(ROOT / TESTS).as_posix()
                                        for path in (ROOT / TESTS).rglob("*.sb"))
+        self.named = {test: [matcher(path) for path in paths_named((ROOT / TESTS / test).read_text(encoding="utf-8", errors="replace"))]
+                      for test in self.tests}
         self.imports: dict[str, set[str]] = defaultdict(set)
         self.modules = sorted(p.name for p in (ROOT / "lib").iterdir() if p.is_dir() and p.name.startswith("Sable."))
         for module in self.modules:
@@ -219,6 +250,10 @@ class Index:
             found |= nxt
             frontier = nxt
         return found
+
+    def naming(self, file: str) -> list[str]:
+        """The test files with a case that names the file."""
+        return [test for test, paths in self.named.items() if any(path.fullmatch(file) for path in paths)]
 
     def by_words(self, name: str, directories: list[str] | None = None) -> set[str]:
         """The test files (of the directories, or all) whose name shares a word with `name`."""
@@ -341,6 +376,9 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
                 for test in targets:
                     plan.add_test(test, f)
                 mapped = True
+        for test in index.naming(f):
+            plan.add_test(test, f)
+            mapped = True
         if f.startswith(SYNTAX_SOURCES):
             plan.generated = True
 

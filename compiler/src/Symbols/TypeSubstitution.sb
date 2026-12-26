@@ -125,7 +125,9 @@ public final class TypeSubstitution {
             if let parameter = capacityParameter, let count = map[parameter] {
                 capacity = none
                 if let value = count as? ValueTypeArgumentSymbol {
-                    capacity = .truncating(value.value)
+                    // One that is no size is reported where it is given
+                    // (TypeBinder.sizeRefusal), or as it is lowered.
+                    capacity = TypeBinder.isNoSize(value) ? -1 : I32(value.value)
                 }
 
                 capacityParameter = count as? TypeParameterSymbol
@@ -444,6 +446,15 @@ public struct HeldTypes {
         self.context = context
     }
 
+    /// The answers found for type arguments that hold wherever they are
+    /// asked for, shared by all the walks of one question: the fields of
+    /// what holds an argument lead to it again, and each construction around
+    /// it doubled the walks (#2768).
+    var answers: HeldAnswers? = none
+
+    /// The first of 'met' that the walk came to again since this was reset: what it found leans on that one.
+    var leaned: Int = .max
+
     /// Notes the construction; false where the walk has been to it, or to
     /// another that answers the same. 'ask' is the question, put to each
     /// argument with what has been walked so far: what it adds is its own,
@@ -452,15 +463,75 @@ public struct HeldTypes {
         let definition = type.originalDefinition
         var answers: Bool[] = []
         for argument in type.typeArguments {
-            var inner = self
-            answers.append(ask(argument, &inner))
+            answers.append(answer(argument, ask))
         }
 
-        if met.contains(where: { $0.definition === definition && $0.answers == answers }) {
+        if let at = met.firstIndex(where: { $0.definition === definition && $0.answers == answers }) {
+            leaned = leaned.min(other: at)
             return false
         }
 
         met.append((definition: definition, answers: answers))
         return true
+    }
+
+    mutating fn answer(_ argument: TypeSymbol, _ ask: (TypeSymbol, inout HeldTypes) -> Bool) -> Bool {
+        let kept = answers ?? HeldAnswers()
+        answers = kept
+        if let known = kept.find(argument) {
+            return known
+        }
+
+        var inner = self
+        inner.leaned = .max
+        let found = ask(argument, &inner)
+        kept.asked += 1
+        // One that leans on what was met before it may be another elsewhere.
+        if inner.leaned >= met.count {
+            kept.keep(argument, found)
+        } else {
+            leaned = leaned.min(other: inner.leaned)
+        }
+
+        return found
+    }
+}
+
+/// What a question of 'HeldTypes' was answered for type arguments, each known by its construction.
+final class HeldAnswers {
+    var known: Dictionary<Symbol, (type: TypeSymbol, answer: Bool)[]> = [:]
+
+    /// How many arguments were walked for an answer.
+    var asked: Int = 0
+
+    init() { }
+
+    fn find(_ type: TypeSymbol) -> Bool? {
+        guard let head = HeldAnswers.head(type), let candidates = known[head] else {
+            return none
+        }
+
+        return candidates.first(where: { $0.type.equals(type) })?.answer
+    }
+
+    fn keep(_ type: TypeSymbol, _ answer: Bool) {
+        if let head = HeldAnswers.head(type) {
+            known[head, default: []].append((type: type, answer: answer))
+        }
+    }
+
+    /// The first declared type in a type, which equal ones have alike; none where there is none, and it is not kept.
+    static fn head(_ type: TypeSymbol) -> Symbol? {
+        if let named = type as? NamedTypeSymbol {
+            return named.originalDefinition
+        }
+
+        for part in type.componentTypes {
+            if let found = HeldAnswers.head(part) {
+                return found
+            }
+        }
+
+        return none
     }
 }

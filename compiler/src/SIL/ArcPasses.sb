@@ -311,6 +311,19 @@ final class KeptUses {
     /// The instructions that use the value, in the order they appear.
     fn of(_ value: SilValue) -> SilInstruction[] => uses.of(value)
 
+    /// Whether an instruction that uses the value consumes it. A literal
+    /// takes all it is given: which of thousands the value is need not be
+    /// looked for (#5124).
+    fn consumes(_ user: SilInstruction, _ value: SilValue) -> Bool {
+        if let literal = user as? BuiltinInst, literal.name == "array_literal" || literal.name == "array_literal_stack" {
+            work += 1
+            return true
+        }
+
+        work += user.operandList.count
+        return Uses.consumes(user, value)
+    }
+
     /// The block is, or may be, about to be changed.
     fn touch(_ block: SilBlock?) {
         if let changed = block {
@@ -2186,10 +2199,30 @@ public final class ForwardCopies: SilFunctionPass {
     final class Flow {
         let dominators: DominatorsOnce
         let loops: LoopBlocks
+        let function: SilFunction
+        var before: Dictionary<SilBlock, SilBlock[]>? = none
 
         init(_ function: SilFunction) {
             dominators = DominatorsOnce(function)
             loops = LoopBlocks(function)
+            self.function = function
+        }
+
+        /// The blocks before each.
+        fn predecessors() -> Dictionary<SilBlock, SilBlock[]> {
+            if let known = before {
+                return known
+            }
+
+            var found: Dictionary<SilBlock, SilBlock[]> = [:]
+            for block in function.blocks {
+                for next in block.successors {
+                    found[next, default: []].append(block)
+                }
+            }
+
+            before = found
+            return found
         }
     }
 
@@ -2201,7 +2234,8 @@ public final class ForwardCopies: SilFunctionPass {
             uses.work += 1
             let instruction = block.instructions[i]
             if let load = instruction as? LoadInst, load.kind == .Copy, load.address is AllocStackInst,
-                ForwardCopies.tryTake(block, i, load, uses) || ForwardCopies.tryMoveToConsumer(function, block, i, load, uses) {
+                ForwardCopies.tryTake(block, i, load, uses) || ForwardCopies.tryMoveToConsumer(function, block, i, load, uses)
+                || ForwardCopies.tryMoveToStore(function, block, i, load, uses, flow) {
                 return i
             }
 
@@ -2263,7 +2297,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, read) {
+            if user.isTerminator || uses.consumes(user, read) {
                 return false
             }
         }
@@ -2452,10 +2486,11 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         // Lent in the block, then destroyed once, after every other use.
-        let madeAt = SilEdit.indexOf(block.instructions, made)
+        // Where they are is asked last: most are given away, and thousands
+        // in one block, as a literal's elements (#5124).
         var destroy: DestroyValueInst? = none
         for user in uses.of(made) {
-            if !SilEdit.same(user.block, block) || SilEdit.indexOf(block.instructions, user) < madeAt {
+            if !SilEdit.same(user.block, block) {
                 return false
             }
 
@@ -2464,7 +2499,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, made) {
+            if user.isTerminator || uses.consumes(user, made) {
                 return false
             }
         }
@@ -2473,8 +2508,8 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
-        let end = SilEdit.indexOf(block.instructions, ending)
-        if uses.of(made).contains(where: { u in SilEdit.indexOf(block.instructions, u) > end }) {
+        let end = uses.index(ending)
+        if uses.of(made).contains(where: { u in uses.isBefore(ending, u) }) {
             return false
         }
 
@@ -2497,7 +2532,7 @@ public final class ForwardCopies: SilFunctionPass {
                 return false
             }
 
-            var k = SilEdit.indexOf(block.instructions, copy) + 1
+            var k = uses.index(copy) + 1
             while k < end {
                 let instruction = block.instructions[k]
                 if let kept = root, Uses.consumes(instruction, kept) || ForwardCopies.endsBorrowOf(instruction, kept) {
@@ -2573,7 +2608,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, copy) {
+            if user.isTerminator || uses.consumes(user, copy) {
                 return false
             }
         }
@@ -2923,7 +2958,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if !(user.block! === block) || user.isTerminator || Uses.consumes(user, read) {
+            if !(user.block! === block) || user.isTerminator || uses.consumes(user, read) {
                 return false
             }
         }
@@ -3186,6 +3221,135 @@ public final class ForwardCopies: SilFunctionPass {
             uses.exchange(store, SilEdit.placed(initial, block, store.location))
         } else {
             uses.takeOut(end)
+        }
+
+        return true
+    }
+
+    /// The most blocks 'tryMoveToStore' looks through for a variable's end.
+    static var mostToEnd: Int => 256
+
+    /// A local's last use, an assignment of it to something else, 'buffer =
+    /// taken': moved there, not copied, so that a write to the field finds
+    /// its buffer its own, and does not copy it because the local, not read
+    /// again, still holds it until its scope ends (#3835). On every way from
+    /// the load the next to use the slot is its end, or a store over it, and
+    /// each of those is come to only by way of the load. As in
+    /// 'tryMoveToConsumer', the move must not be seen.
+    static fn tryMoveToStore(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ load: LoadInst, _ uses: KeptUses, _ flow: Flow) -> Bool {
+        let slot = load.address as! AllocStackInst
+        let users = uses.of(load)
+        guard !slot.unmanaged, users.count == 1, let into = users[0] as? StoreInst, into.value === load, uses.consumes(into, load) else {
+            return false
+        }
+
+        if !(ForwardCopies.holdsNoObject(load.type) || ForwardCopies.movesUnseen(function, load.type)) {
+            return false
+        }
+
+        // What uses the slot, by block.
+        var inBlock: Dictionary<SilBlock, SilInstruction[]> = [:]
+        for user in uses.given(slot) {
+            inBlock[user.block!, default: []].append(user)
+        }
+
+        let referred = ForwardCopies.isReferredTo(slot, uses)
+
+        // The first in a block to use the slot, after the instruction or from
+        // the block's start; 'refers' where one before it is given a value
+        // that may hold a reference to the slot.
+        fn first(_ at: SilBlock, _ after: SilInstruction?) -> (user: SilInstruction?, refers: Bool) {
+            let order = uses.order(at)
+            let from = after.map({ order.of($0) }) ?? 0
+            var found = order.nextGivenUnknown(after: from)
+            for user in inBlock[at] ?? [] {
+                uses.work += 1
+                if order.of(user) > from && (found.map({ order.of($0) > order.of(user) }) ?? true) {
+                    found = user
+                }
+            }
+
+            if referred {
+                var k = after.map({ uses.index($0) + 1 }) ?? 0
+                while k < at.instructions.count && at.instructions[k] !== found {
+                    uses.work += 1
+                    if at.instructions[k].operandList.contains(where: { !($0.type is AddressType) && RootChecker.holdsReference($0.type) }) {
+                        return (user: none, refers: true)
+                    }
+
+                    k += 1
+                }
+            }
+
+            return (user: found, refers: false)
+        }
+
+        var ends: SilInstruction[] = []
+        var entered: SilBlock[] = []
+        var seen = Set<SilBlock>()
+        // Those left with the slot holding what the load read.
+        var left = Set<SilBlock>()
+        var at = block
+        var after: SilInstruction? = load
+        while true {
+            let next = first(at, after)
+            if next.refers {
+                return false
+            }
+
+            if let end = next.user, !(end is DeallocStackInst) {
+                let ended = (end as? DestroyAddrInst).map({ !$0.uncounted && $0.address === slot }) ?? false
+                let overwritten = (end as? StoreInst).map({ $0.kind == .Assign && $0.address === slot && $0.value !== load }) ?? false
+                if !ended && !overwritten {
+                    return false
+                }
+
+                ends.append(end)
+            } else {
+                left.insert(at)
+                for successor in at.successors {
+                    if seen.insert(successor) {
+                        entered.append(successor)
+                    }
+                }
+            }
+
+            if entered.count > ForwardCopies.mostToEnd {
+                return false
+            }
+
+            if ends.count + left.count > entered.count {
+                break
+            }
+
+            at = entered[ends.count + left.count - 1]
+            after = none
+        }
+
+        if ends.isEmpty {
+            return false
+        }
+
+        let before = flow.predecessors()
+        for each in entered {
+            if !(before[each] ?? []).allSatisfy({ left.contains($0) }) {
+                return false
+            }
+        }
+
+        if ForwardCopies.borrowedAcross(block, index, slot, uses) {
+            return false
+        }
+
+        uses.exchange(load, SilEdit.placed(LoadInst(slot, .Take), block, load.location))
+        for end in ends {
+            if let store = end as? StoreInst {
+                let initial = StoreInst(store.value, store.address, .Init)
+                initial.intoFresh = store.intoFresh
+                uses.exchange(store, SilEdit.placed(initial, store.block!, store.location))
+            } else {
+                uses.takeOut(end)
+            }
         }
 
         return true
@@ -3555,7 +3719,7 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
-        let consumers = uses.of(source).filter({ u in Uses.consumes(u, source) })
+        let consumers = uses.of(source).filter({ u in uses.consumes(u, source) })
         if consumers.count != 1 {
             return false
         }
@@ -3630,7 +3794,7 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
-        let consumers = uses.of(owner).filter({ u in Uses.consumes(u, owner) })
+        let consumers = uses.of(owner).filter({ u in uses.consumes(u, owner) })
         if consumers.count != 1 {
             return false
         }
@@ -3656,7 +3820,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, copy) {
+            if user.isTerminator || uses.consumes(user, copy) {
                 return false
             }
         }
@@ -3723,7 +3887,7 @@ public final class ForwardCopies: SilFunctionPass {
         if let silModule = copyBlock.function.owningModule, silModule.mayRunDeinit(copy.type) {
             var ends: DestroyValueInst[] = []
             var outlives = false
-            for user in uses.of(copy) where Uses.consumes(user, copy) {
+            for user in uses.of(copy) where uses.consumes(user, copy) {
                 if !ForwardCopies.comesBefore(user, destroys) {
                     outlives = true
                 } else if let end = user as? DestroyValueInst {

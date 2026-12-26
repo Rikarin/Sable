@@ -794,6 +794,48 @@ final class AnalysisCache {
     /// it anew (the C#'s _failed).
     var failed: Dictionary<String, (snapshot: LspSnapshot, panic: PanicInfo)> = [:]
 
+    /// The analyses a newer one took the place of, until the loop hands
+    /// them to a thread to be freed (letGo): a compilation of a large
+    /// package has millions of objects, and freeing it held the loop, and
+    /// the request that came with it, for 50 to 100 ms (#5882).
+    let retired: Mutex<Analysis[]> = Mutex([])
+    var hasRetired: Bool = false
+
+    /// Keeps an analysis given up, if there is one, for letGo to free.
+    fn retire(_ analysis: Analysis?) {
+        if let old = analysis {
+            // The thread that takes it only lets go of it.
+            unsafe {
+                retired.withLock({ $0.append(old) })
+            }
+
+            hasRetired = true
+        }
+    }
+
+    /// Frees the analyses given up, on a thread of its own, which is given;
+    /// none where there are none. Called between two turns of the loop,
+    /// which then has none of them in hand: whoever lets go of one last
+    /// frees it.
+    @discardable
+    fn letGo() -> JoinHandle<Void, Never>? {
+        if !hasRetired {
+            return none
+        }
+
+        hasRetired = false
+        let held = retired
+        return Thread.spawn(name: "sable-lsp-release", stackSize: Compilation.stackSize, {
+            var old = held.withLock({ analyses in
+                let taken = analyses
+                analyses = []
+                return taken
+            })
+
+            old.removeAll()
+        })
+    }
+
     /// The newest analysis of a package built, of whatever snapshot.
     fn latestOf(_ key: String) -> Analysis? => latest[key]
 
@@ -809,6 +851,7 @@ final class AnalysisCache {
             return
         }
 
+        retire(warm[analysis.key])
         warm[analysis.key] = analysis
     }
 
@@ -816,6 +859,7 @@ final class AnalysisCache {
     /// workspace, so that it can be freed.
     fn cold(_ analysis: Analysis) {
         if let known = warm[analysis.key], known === analysis {
+            retire(known)
             warm[analysis.key] = none
         }
     }
@@ -881,11 +925,13 @@ final class AnalysisCache {
 
             failed[build.key] = none
             log("compiled \(name) in \((Runtime.monotonicNanoseconds() - build.started) / 1000000) ms")
+            retire(finished[build.key]?.analysis)
             finished[build.key] = (generation: build.generation, analysis: analysis)
             if let known = latest[build.key], known.snapshot.generation > build.generation {
                 continue
             }
 
+            retire(latest[build.key])
             latest[build.key] = analysis
         }
 

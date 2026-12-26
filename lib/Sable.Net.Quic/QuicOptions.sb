@@ -12,6 +12,11 @@ import Sable.Time
 /// end reads, how long the connection may be idle, and whether it takes
 /// unreliable datagrams (RFC 9221). The defaults need no changing.
 ///
+/// A limit over the most the protocol has is taken as that most: 2^60
+/// streams, 2^62 - 1 bytes. With a negative limit or timeout, or a stream's
+/// error code that is none, `QuicConnection.connect` and `QuicListener.bind`
+/// throw QuicError.Io with an InvalidInput that names the option.
+///
 /// ```sable
 /// var options = QuicConnectionOptions()
 /// options.idleTimeout = .seconds(10)
@@ -54,7 +59,7 @@ public struct QuicConnectionOptions: Sendable {
     public var congestionControl: QuicCongestionControl = .NewReno
 
     /// The application's error code a stream is aborted with when it is
-    /// let go before it ended.
+    /// let go before it ended: from 0 to `QuicVarint.max`.
     public var defaultStreamErrorCode: Int = 0
 
     /// Whether the peer is told not to move to another address of its own
@@ -97,6 +102,86 @@ public struct QuicConnectionOptions: Sendable {
 
             return .now()
         }
+    }
+
+    /// The name of an option that is negative and may not be, or is no
+    /// error code; none if there is none.
+    var fault: String? {
+        get {
+            if maxInboundBidirectionalStreams < 0 {
+                return "maxInboundBidirectionalStreams"
+            }
+
+            if maxInboundUnidirectionalStreams < 0 {
+                return "maxInboundUnidirectionalStreams"
+            }
+
+            if idleTimeout < .zero {
+                return "idleTimeout"
+            }
+
+            if streamReceiveWindow < 0 {
+                return "streamReceiveWindow"
+            }
+
+            if connectionReceiveWindow < 0 {
+                return "connectionReceiveWindow"
+            }
+
+            if streamSendBuffer < 0 {
+                return "streamSendBuffer"
+            }
+
+            if let size = maxDatagramFrameSize, size < 0 {
+                return "maxDatagramFrameSize"
+            }
+
+            if defaultStreamErrorCode < 0 || defaultStreamErrorCode > maximumVarint {
+                return "defaultStreamErrorCode"
+            }
+
+            return none
+        }
+    }
+
+    /// Throws where an option is one that cannot be.
+    fn check() throws(QuicError) {
+        if let name = fault {
+            throw .Io(.InvalidInput(path: "QuicConnectionOptions.\(name)"))
+        }
+    }
+
+    /// Whether no limit is over the most there is. Traps where an option
+    /// cannot be, which `check` finds first for a connection's.
+    var isWithinBounds: Bool {
+        get {
+            if let name = fault {
+                preconditionFailure("QuicConnectionOptions.\(name) is out of its range")
+            }
+
+            return maxInboundBidirectionalStreams <= maximumStreams && maxInboundUnidirectionalStreams <= maximumStreams && idleTimeout <= QuicConnectionOptions.longestIdle
+                && streamReceiveWindow <= maximumVarint && connectionReceiveWindow <= maximumVarint && (maxDatagramFrameSize ?? 0) <= 65535
+        }
+    }
+
+    /// The longest idle timeout: more than a century, and no more than the
+    /// clock can add.
+    static var longestIdle: Duration => .nanoseconds(maximumVarint)
+
+    /// The options, each limit no more than the most there is.
+    fn bounded() -> QuicConnectionOptions {
+        var options = self
+        options.maxInboundBidirectionalStreams = maxInboundBidirectionalStreams < maximumStreams ? maxInboundBidirectionalStreams : maximumStreams
+        options.maxInboundUnidirectionalStreams = maxInboundUnidirectionalStreams < maximumStreams ? maxInboundUnidirectionalStreams : maximumStreams
+        options.idleTimeout = idleTimeout < QuicConnectionOptions.longestIdle ? idleTimeout : QuicConnectionOptions.longestIdle
+        options.streamReceiveWindow = streamReceiveWindow < maximumVarint ? streamReceiveWindow : maximumVarint
+        options.connectionReceiveWindow = connectionReceiveWindow < maximumVarint ? connectionReceiveWindow : maximumVarint
+        if let size = maxDatagramFrameSize {
+            // As many bytes as any datagram has (RFC 9221 §3).
+            options.maxDatagramFrameSize = size < 65535 ? size : 65535
+        }
+
+        return options
     }
 
     public init() { }

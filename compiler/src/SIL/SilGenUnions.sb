@@ -175,7 +175,7 @@ extension FunctionLowering {
             }
 
             // 'square is Named' of a type known to conform: always so.
-            if let existential = target as? ExistentialTypeSymbol, held is NamedTypeSymbol, Conversions.satisfies(held, existential.constraint) {
+            if let existential = target as? ExistentialTypeSymbol, held is NamedTypeSymbol, generator.isCast(held, existential.constraint) {
                 return binding.whole
             }
 
@@ -214,7 +214,7 @@ extension FunctionLowering {
                 return false
             }
 
-            return !Conversions.satisfies(held, existential.constraint)
+            return !generator.isCast(held, existential.constraint)
         }
 
         guard let stored = lowerType(held), let asked = lowerType(target), stored != asked else {
@@ -752,21 +752,12 @@ extension FunctionLowering {
             return none
         }
 
-        guard let unionType = StructuralUnionTypeSymbol.of(sub(conversion.type)), let enumType = lowerType(conversion.type) as? EnumType else {
-            return missing(conversion, "a value of the union '\(conversion.type.toDisplayString())'")
-        }
-
+        let target = sub(conversion.type)
         var operandType = sub(conversion.operand.type)
-        // A literal takes the first member it can be: '1' for 'F64 | String' is an F64.
-        if !unionType.cases.contains(where: { $0.equals(operandType) }) && conversion.operand is BoundLiteral {
+        // A literal takes the first member written it can be: '1' for 'F64 | String' is an F64.
+        if let written = StructuralUnionTypeSymbol.of(conversion.type), conversion.operand is BoundLiteral, !written.cases.contains(where: { $0.equals(conversion.operand.type) }) {
             let literal = operandType
-            operandType = unionType.cases.first(where: { self.core.isNumeric(literal) && self.core.isNumeric($0) }) ?? operandType
-        }
-
-        let index = unionCase(sub(conversion.type), unionType, operandType)
-
-        if index < 0 {
-            return missing(conversion, "'\(operandType.toDisplayString())' as the union '\(conversion.type.toDisplayString())'")
+            operandType = written.cases.first(where: { self.core.isNumeric(literal) && self.core.isNumeric($0) }) ?? operandType
         }
 
         var value: SilValue? = none
@@ -780,7 +771,92 @@ extension FunctionLowering {
             return none
         }
 
-        return emit(EnumInst(enumType, index, owned(carried)))
+        return asJoined(owned(carried), operandType, target) ?? missing(conversion, "'\(operandType.toDisplayString())' as the union '\(conversion.type.toDisplayString())'")
+    }
+
+    /// An owned value as a union with its type in it, as the instance's type
+    /// arguments have made that (StructuralUnionTypeSymbol.create): the value
+    /// itself where 'T | Int' is one type, in an optional where one of its
+    /// members is, and each member of a union given for T as itself (#2766).
+    /// None where the type is none of those.
+    fn asJoined(_ value: SilValue, _ given: TypeSymbol, _ target: TypeSymbol) -> SilValue? {
+        if given.equals(target) {
+            return value
+        }
+
+        guard let into = lowerType(target) as? EnumType else {
+            return none
+        }
+
+        if let optional = target as? OptionalTypeSymbol {
+            guard let from = given as? OptionalTypeSymbol, let held = value.type as? EnumType else {
+                guard let whole = asJoined(value, given, optional.underlyingType) else {
+                    return none
+                }
+
+                let filled = into.caseIndex("Some")
+                return emit(EnumInst(into, filled, into.cases[filled].payload == none ? none : whole))
+            }
+
+            let after = function.addBlock()
+            let result = after.addArgument(into)
+            let present = function.addBlock()
+            let absent = function.addBlock()
+            let someFrom = held.caseIndex("Some")
+            let payload = FunctionLowering.payload(present, held.cases[someFrom].payload)
+            jump(SwitchEnumInst(value, [(caseIndex: someFrom, target: present)], absent))
+            _ = unhold(value)
+            current = present
+            guard let inner = asJoined(payloadTaken(payload, value), from.underlyingType, optional.underlyingType) else {
+                return none
+            }
+
+            let someInto = into.caseIndex("Some")
+            branch(after, emit(EnumInst(into, someInto, into.cases[someInto].payload == none ? none : inner)))
+            current = absent
+            destroy(value)
+            branch(after, emit(EnumInst(into, into.caseIndex("None"), none)))
+            current = after
+            return result
+        }
+
+        guard let unionType = StructuralUnionTypeSymbol.of(target) else {
+            return none
+        }
+
+        let index = unionCase(target, unionType, given)
+        if index >= 0 {
+            return emit(EnumInst(into, index, value))
+        }
+
+        guard let from = StructuralUnionTypeSymbol.of(given), let held = value.type as? EnumType else {
+            return none
+        }
+
+        let after = function.addBlock()
+        let result = after.addArgument(into)
+        var members: (type: TypeSymbol, block: SilBlock, payload: SilValue)[] = []
+        var targets: (caseIndex: Int, target: SilBlock)[] = []
+        for member in from.cases {
+            let heldAt = unionCase(given, from, member)
+            let block = function.addBlock()
+            members.append((type: member, block: block, payload: FunctionLowering.payload(block, held.cases[heldAt].payload!)))
+            targets.append((caseIndex: heldAt, target: block))
+        }
+
+        jump(SwitchEnumInst(value, targets, none))
+        _ = unhold(value)
+        for each in members {
+            current = each.block
+            guard let one = asJoined(payloadTaken(each.payload, value), each.type, target) else {
+                return none
+            }
+
+            branch(after, one)
+        }
+
+        current = after
+        return result
     }
 
     /// 'd is String' on a union: whether it holds that case.
@@ -881,7 +957,7 @@ extension FunctionLowering {
                 return (lowerType(held) ?? .unit) == .metadata
             }
 
-            return isObject || Conversions.satisfies(held, existential.constraint)
+            return isObject || generator.isCast(held, existential.constraint)
         }
 
         guard let from = lowerType(held) as? ClassType, let to = lowerType(asked) as? ClassType else {

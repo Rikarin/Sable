@@ -5,10 +5,12 @@ import Sable.Net.Grpc
 import Sable.Serialize.Protobuf
 
 /// What the health service knows: each service's status, and who
-/// watches.
+/// watches. A watcher is only woken: it reads the status itself, so that what
+/// it is told last is what was set last, whoever wakes it, and no more than
+/// that is held for one that is slow.
 struct GrpcHealthState {
     var statuses: Dictionary<String, GrpcServingStatus> = Dictionary()
-    var watchers: (String, StreamContinuation<GrpcServingStatus, Never>)[] = []
+    var watchers: (String, StreamContinuation<Bool, Never>)[] = []
 }
 
 /// gRPC's health service (grpc.health.v1.Health): `Check` answers a
@@ -35,7 +37,7 @@ public final class GrpcHealthService: GrpcService {
     public fn setStatus(_ service: String, _ status: GrpcServingStatus) {
         let watchers = state.withLock { (all: inout GrpcHealthState) in
             all.statuses[service] = status
-            var told: StreamContinuation<GrpcServingStatus, Never>[] = []
+            var told: StreamContinuation<Bool, Never>[] = []
             for (name, watcher) in all.watchers {
                 if name == service {
                     told.append(watcher)
@@ -46,7 +48,7 @@ public final class GrpcHealthService: GrpcService {
         }
 
         for watcher in watchers {
-            watcher.yield(status)
+            watcher.yield(true)
         }
     }
 
@@ -76,15 +78,15 @@ public final class GrpcHealthService: GrpcService {
     }
 
     fn watch(_ service: String, _ responses: GrpcResponseWriter<GrpcHealthCheckResponse>) async throws {
-        let (changes, feed) = AsyncStream<GrpcServingStatus>.make()
-        let now = state.withLock { (all: inout GrpcHealthState) in
-            all.watchers.append((service, feed))
-            return all.statuses[service] ?? .ServiceUnknown
-        }
+        let (changes, feed) = AsyncStream<Bool>.make(bufferingPolicy: .BufferingNewest(1))
+        // Asked to look once at first; known before it does, so that no
+        // change is missed.
+        feed.yield(true)
+        state.withLock { $0.watchers.append((service, feed)) }
 
         defer {
             state.withLock { (all: inout GrpcHealthState) in
-                var kept: (String, StreamContinuation<GrpcServingStatus, Never>)[] = []
+                var kept: (String, StreamContinuation<Bool, Never>)[] = []
                 for (name, watcher) in all.watchers {
                     if !(watcher === feed) {
                         kept.append((name, watcher))
@@ -95,12 +97,12 @@ public final class GrpcHealthService: GrpcService {
             }
         }
 
-        var last = now
-        try await responses.send(GrpcHealthCheckResponse(status: now))
-        for await status in changes {
-            if status != last {
-                last = status
-                try await responses.send(GrpcHealthCheckResponse(status: status))
+        var last: GrpcServingStatus? = none
+        for await _ in changes {
+            let now = status(service) ?? .ServiceUnknown
+            if now != last {
+                last = now
+                try await responses.send(GrpcHealthCheckResponse(status: now))
             }
         }
     }

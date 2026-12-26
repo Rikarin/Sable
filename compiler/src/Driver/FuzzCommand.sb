@@ -237,6 +237,20 @@ struct FuzzProgram {
     let mutates: Bool
 }
 
+/// The targets a word on the command line chooses: the one whose whole name
+/// it is, alone, else those whose names contain it; every one, with none.
+struct FuzzChoice {
+    let word: String?
+    let isWhole: Bool
+
+    init(_ word: String?, among names: Set<String>) {
+        self.word = word
+        isWhole = word != none && names.contains(word!)
+    }
+
+    fn takes(_ name: String) -> Bool => word == none || (isWhole ? name == word! : name.contains(word!))
+}
+
 struct FuzzCommand {
     static var usage: String => Commands.find("fuzz")!.help()
 
@@ -318,7 +332,9 @@ struct FuzzCommand {
         }
 
         for argument in parsed.values("inputs") {
-            let inside = Directory.exists(argument) ? TestCommand.filesUnder(argument) : []
+            // After its target, '--replay' takes inputs: a directory's files.
+            let isInput = options.replay && options.target != none && Directory.exists(argument)
+            let inside = Directory.exists(argument) && !isInput ? TestCommand.filesUnder(argument) : []
             if argument.hasSuffix(".sb") {
                 options.files.append(argument)
                 options.programArguments.append(argument)
@@ -422,6 +438,34 @@ struct FuzzCommand {
         return count * scale
     }
 
+    /// A path as libFuzzer's fork mode can be given it: it starts itself
+    /// again through a shell, with a command line of its arguments as they
+    /// are, which a space or another character of the shell's breaks. From
+    /// this directory where the whole path has one, as it then mostly has
+    /// none.
+    static fn forShell(_ path: String) -> String {
+        if FuzzCommand.isShellSafe(path) {
+            return path
+        }
+
+        return Path.relative(NativeBuild.fullPath(path), to: NativeBuild.fullPath(".")) ?? path
+    }
+
+    /// Whether a shell, POSIX's or Windows', reads the path as one word and
+    /// nothing in it as its own.
+    static fn isShellSafe(_ path: String) -> Bool {
+        for byte in path.utf8 {
+            let isWord = byte >= 48 && byte <= 58 || byte >= 64 && byte <= 90 || byte >= 97 && byte <= 122 || byte >= 128
+            // '_', '-', '.', '/', '\', '~', '+', ',' and '='.
+            let others: U8[] = [95, 45, 46, 47, 92, 126, 43, 44, 61]
+            if !isWord && !others.contains(byte) {
+                return false
+            }
+        }
+
+        return true
+    }
+
     /// What libFuzzer is run with to fuzz: the corpus first, where it
     /// writes what it keeps, then the seed directories; where failures go;
     /// fork mode with 'jobs' processes, which outlives a failure, unless it
@@ -431,9 +475,9 @@ struct FuzzCommand {
         var arguments = [layout.corpus]
         arguments.append(contentsOf: seeds)
         #if os(windows)
-        arguments.append("-artifact_prefix=\(layout.crashes)\\")
+        arguments.append("-artifact_prefix=\(FuzzCommand.forShell(layout.crashes))\\")
         #else
-        arguments.append("-artifact_prefix=\(layout.crashes)/")
+        arguments.append("-artifact_prefix=\(FuzzCommand.forShell(layout.crashes))/")
         #endif
         if let count = runs {
             arguments.append("-runs=\(count)")
@@ -448,7 +492,7 @@ struct FuzzCommand {
         arguments.append(FuzzCommand.noLeaks)
         arguments.append("-print_final_stats=1")
         if let file = dictionary {
-            arguments.append("-dict=\(file)")
+            arguments.append("-dict=\(FuzzCommand.forShell(file))")
         }
 
         if let time = milliseconds {
@@ -490,12 +534,48 @@ struct FuzzCommand {
         return options
     }
 
+    /// The inputs '--replay' was given, a directory's files for it, and none
+    /// where it was given none; or none, having said why, where one of them,
+    /// or '--minimize''s, is not there: libFuzzer takes a directory for a
+    /// corpus to fuzz, and what is not there as a failure of the target.
+    static fn askedInputs(_ options: FuzzOptions) -> String[]? {
+        var given = options.inputs
+        if let input = options.minimize {
+            given.append(input)
+        }
+
+        for input in given {
+            if !File.exists(input) && !Directory.exists(input) {
+                Lines.error("sable fuzz: there is no input '\(input)'")
+                return none
+            }
+        }
+
+        if let input = options.minimize, Directory.exists(input) {
+            Lines.error("sable fuzz: --minimize takes one input, and '\(input)' is a directory")
+            return none
+        }
+
+        let asked = options.inputs.flatMap({ Directory.exists($0) ? FuzzLayout.files($0) : [$0] })
+        if asked.isEmpty && !options.inputs.isEmpty {
+            Lines.error("sable fuzz: there is no input in '\(options.inputs.joined(separator: "', '"))'")
+            return none
+        }
+
+        return asked
+    }
+
     /// FuzzCommand.Run.
     static fn run(_ parsed: ParsedArguments) -> Int {
         let (read, error) = FuzzCommand.parseArguments(parsed)
-        guard let options = read else {
+        guard var options = read else {
             Lines.error("sable fuzz: \(error ?? "")")
             return FuzzCommand.badUsage()
+        }
+
+        // Before anything is compiled, or started.
+        if FuzzCommand.askedInputs(options) == none {
+            return 1
         }
 
         // What reads and deletes files alone needs no C compiler.
@@ -538,7 +618,7 @@ struct FuzzCommand {
             return 1
         }
 
-        guard var program = FuzzCommand.compiled(options, engine) else {
+        guard var program = FuzzCommand.compiled(&options, engine), let asked = FuzzCommand.askedInputs(options) else {
             return 1
         }
 
@@ -560,7 +640,7 @@ struct FuzzCommand {
             if program.targets.isEmpty {
                 Lines.error("sable fuzz: the program has no @fuzz functions")
             } else {
-                Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(program.targets.joined(separator: ", "))")
+                FuzzCommand.noTarget(program.targets, options)
             }
 
             return 1
@@ -596,7 +676,7 @@ struct FuzzCommand {
             var failed = false
             for (target, index) in chosen {
                 let (crashes, corpus) = FuzzCommand.savedInputs(program.directory, program.targetDirectory, target.name)
-                var inputs = options.inputs
+                var inputs = asked
                 if inputs.isEmpty {
                     inputs = crashes
                     inputs.append(contentsOf: corpus)
@@ -668,8 +748,31 @@ struct FuzzCommand {
     /// the compiler's own targets they are gigabytes, which would be held
     /// while LLVM compiles the harness and for as long as it is fuzzed
     /// (#1129).
-    static fn compiled(_ options: FuzzOptions, _ engine: FuzzEngine) -> FuzzProgram? {
+    static fn compiled(_ options: inout FuzzOptions, _ engine: FuzzEngine) -> FuzzProgram? {
         guard let program = HarnessPrograms.of(options.files, [], optimize: false) else {
+            return none
+        }
+
+        // The targets as the files say them, so that a word that names none
+        // is said before anything is compiled.
+        var names = Set<String>()
+        for tree in program.trees {
+            FuzzPlace.add(tree, &names)
+        }
+
+        var choice = FuzzChoice(options.target, among: names)
+        // A directory that is no target's name ('target' itself may be one)
+        // is '--replay''s first input.
+        if options.replay, let word = options.target, Directory.exists(word) && !names.toArray().contains(where: { choice.takes($0) }) {
+            options.inputs.insert(word, at: 0)
+            options.target = none
+            choice = FuzzChoice(none, among: names)
+        }
+
+        if !options.list && !names.isEmpty && !names.toArray().contains(where: { choice.takes($0) }) {
+            var sorted = names.toArray()
+            sorted.sort()
+            FuzzCommand.noTarget(sorted, options)
             return none
         }
 
@@ -679,7 +782,7 @@ struct FuzzCommand {
         // optimized, as an input of the compiler's then takes two thirds of
         // the time (#934); not for a debugger, which looks for each variable.
         let result = TestHarness.compile(program.trees, kind: .Fuzz, debugDirectory: options.debug ? program.directory : none, optLevel: options.debug ? none : "2", parts: parts, fuzzing: { target in
-            !options.list && (options.target == none || target.qualifiedName.contains(options.target!))
+            !options.list && choice.takes(target.qualifiedName)
         })
 
         for warning in result.warnings {
@@ -699,13 +802,13 @@ struct FuzzCommand {
 
         var chosen: (target: (name: String, location: String), index: Int)[] = []
         for target in result.tests {
-            if options.target == none || target.qualifiedName.contains(options.target!) {
+            if choice.takes(target.qualifiedName) {
                 chosen.append((target: (name: target.qualifiedName, location: target.location), index: chosen.count))
             }
         }
 
         return FuzzProgram(directory: program.directory, targetDirectory: program.targetDirectory, link: program.link, targets: result.tests.map({ $0.qualifiedName }), chosen: chosen, emitted: result.emitted, parts: result.parts, describers: result.describers, describes: result.describes, mutates: result.tests.contains(where: { target in
-            target.mutator != none && chosen.contains(where: { $0.target.name == target.qualifiedName })
+            target.mutates && chosen.contains(where: { $0.target.name == target.qualifiedName })
         }))
     }
 
@@ -766,6 +869,18 @@ struct FuzzCommand {
             dictionary = written
         }
 
+        // Fork mode's shell reads the fuzzer's path and these in its words.
+        if options.runs == none && !FuzzCommand.isShellSafe(FuzzCommand.forShell(layout.crashes)) {
+            Lines.error("sable fuzz: fuzzing for a time starts the fuzzer through a shell, which cannot be given '\(FuzzCommand.forShell(layout.crashes))'; run it from the program's own directory, or with --runs")
+            return 1
+        }
+
+        if let given = dictionary, !FuzzCommand.isShellSafe(FuzzCommand.forShell(given)), let text = try? File.readBytes(given) {
+            let copy = Path.join(layout.directory, "given.dict")
+            _ = try? File.writeBytes(copy, text)
+            dictionary = copy
+        }
+
         var before = Set<String>()
         for crash in layout.savedCrashes() {
             before.insert(crash)
@@ -781,8 +896,9 @@ struct FuzzCommand {
         var seeds = FuzzCommand.seeds(directory, layout.target)
         seeds.append(contentsOf: options.seeds)
         let watch = FuzzWatch(layout, options.duration, before: before, events: options.json)
-        let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target, fuzzing: true), watching: watch)
-        watch.end(Interrupts.isAsked ? .Stopped : .Whole)
+        let code = FuzzCommand.runEngine(FuzzCommand.forShell(binary), FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target, fuzzing: true), watching: watch)
+        let bounded = options.runs != none || options.engineArguments.contains(where: { $0.hasPrefix("-runs=") || $0.hasPrefix("-max_total_time=") })
+        watch.end(Interrupts.isAsked ? .Stopped : .of(code, after: watch.clock.elapsed.totalMilliseconds, of: options.duration, bounded: bounded))
         let summary = FuzzCommand.summarize(layout, binary, target, before, options.runs == none ? FuzzCommand.minimizeSeconds : FuzzCommand.quickMinimizeSeconds, options.engineArguments, quiet: options.json)
         if options.json {
             FuzzEvents.finished(layout, options)

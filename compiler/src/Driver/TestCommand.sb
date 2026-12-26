@@ -79,6 +79,15 @@ struct TestOptions {
     /// what 'sable test --affected' selected.
     var generatorCases: Set<String>? = none
     var harness: Bool = true
+
+    /// The package's generator snapshot cases, run with its harness's tests.
+    var cases: SnapshotCases? = none
+
+    /// Whether the harness was built, so that what fails is its tests.
+    var isBuilt: Mutex<Bool> = Mutex(false)
+
+    /// Whether a program or its code is written in place of a run.
+    var writes: Bool => output != none || emitsIr || emits.isAsked
 }
 
 struct TestCommand {
@@ -255,7 +264,7 @@ struct TestCommand {
         for argument in parsed.values("inputs") {
             if argument.hasSuffix(".sb") {
                 options.files.append(argument)
-            } else if Directory.exists(argument) {
+            } else if Directory.exists(argument) && !SnapshotCases.isName(argument) {
                 // A directory stands for every source file under it, as one program.
                 let under = TestCommand.filesUnder(argument)
                 if under.isEmpty {
@@ -366,15 +375,47 @@ struct TestCommand {
         let directory = Path.directory(NativeBuild.fullPath(options.files[0]))
         var trees: SourceFile[] = []
         var own = Set<String>()
+        var testFiles = Set<String>()
         for file in options.files {
             let name = BuildCommand.shown(file)
             let tree = SourceFile(name, .parse(Library.source(file), parseOptions), directory: BuildCommand.directoryOf(file))
             trees.append(tree)
             own.insert(name)
+            if TestCommand.isTestFile(name) || TestCommand.isTestFile(TestCommand.withinPackage(NativeBuild.fullPath(file))) {
+                testFiles.insert(name)
+            }
         }
 
-        return TestCommand.runHarness(options, trees, NativeBuild.fullPath("."), Path.join(directory, "target"), own, [])
+        Lines.keep()
+        let code = TestCommand.runHarness(options, trees, NativeBuild.fullPath("."), Path.join(directory, "target"), own, [], testFiles: testFiles)
+        return TestCommand.built(options, code, Lines.kept(), Path.fileName(options.files[0]), "\(BuildCommand.shown(options.files[0])):1")
     }
+
+    /// Whether a path is of a file under 'tests/' or 'benches/', which
+    /// '--coverage' does not measure.
+    static fn isTestFile(_ path: String) -> Bool {
+        let parts = path.replacing("\\", with: "/").split(separator: '/')
+        return parts.dropLast(1).contains(where: { $0 == "tests" || $0 == "benches" })
+    }
+
+    /// A file's path from its package's directory, the nearest above it
+    /// with a 'package.sb'; "" for a file of none.
+    static fn withinPackage(_ file: String) -> String {
+        var directory = Path.directory(file)
+        while !File.exists(Path.join(directory, "package.sb")) {
+            let above = Path.directory(directory)
+            if above.isEmpty || above == directory {
+                return ""
+            }
+
+            directory = above
+        }
+
+        return TestCommand.within(directory, file)
+    }
+
+    /// A file's path from a directory it is in.
+    static fn within(_ directory: String, _ file: String) -> String => Path.relative(file, to: directory) ?? file
 
     /// The package's library with its 'tests/' and 'benches/' files, its
     /// executables built first; with '--target', all of them for that
@@ -416,9 +457,13 @@ struct TestCommand {
         }
 
         var own = Set<String>()
+        var testFiles = Set<String>()
         for tree in trees {
             if tree.packageName == member.name {
                 own.insert(tree.path)
+                if TestCommand.isTestFile(TestCommand.within(member.directory, Path.join(workspace.root, tree.path))) {
+                    testFiles.insert(tree.path)
+                }
             }
         }
 
@@ -439,7 +484,7 @@ struct TestCommand {
 
         options.linkArguments = graph.linkArguments(member.name, dev: true)
         options.linkInputs = graph.linkInputs(member.name, dev: true)
-        return TestCommand.runHarness(options, program, workspace.root, workspace.targetDirectory, own, executables, cache: Path.join(Path.join(workspace.targetDirectory, "harness"), ResultCache.fileName(member.name)))
+        return TestCommand.runHarness(options, program, workspace.root, workspace.targetDirectory, own, executables, testFiles: testFiles, cache: Path.join(Path.join(workspace.targetDirectory, "harness"), ResultCache.fileName(member.name)))
     }
 
     /// Whether a harness built for the target is run by this command: the
@@ -471,12 +516,13 @@ struct TestCommand {
 
     /// Builds the harness and runs it, then says what the coverage was.
     /// HarnessCommand.Run, Build and TestCommand.Execute.
-    static fn runHarness(_ options: TestOptions, _ trees: SourceFile[], _ directory: String, _ targetDirectory: String, _ own: Set<String>, _ executables: BuiltBinary[], cache: String? = none) -> Int {
-        // What the compiler wrote ('<...>') is no one's to measure.
+    static fn runHarness(_ options: TestOptions, _ trees: SourceFile[], _ directory: String, _ targetDirectory: String, _ own: Set<String>, _ executables: BuiltBinary[], testFiles: Set<String>, cache: String? = none) -> Int {
+        // What the compiler wrote ('<...>') is no one's to measure, nor are
+        // the tests and the benchmarks.
         var coverage: CoverageRequest? = none
         if options.coverage {
             if options.covered.isEmpty {
-                coverage = CoverageRequest(measured: { file in !file.hasPrefix("<") && own.contains(file) }, library: none)
+                coverage = CoverageRequest(measured: { file in !file.hasPrefix("<") && own.contains(file) && !testFiles.contains(file) }, library: none)
             } else {
                 let covered = options.covered
                 coverage = CoverageRequest(measured: { _ in false }, library: { file in
@@ -507,6 +553,10 @@ struct TestCommand {
         // A package's harness built before from the same sources, with the
         // same options, is run again (TestCommandMembers.sb).
         let kept = options.emits.isAsked ? none : TestCommand.keptHarness(options, trees, cache)
+        // Else one built for the run's filter alone, without what it cannot
+        // select (#5896).
+        let selection = TestCommand.selection(options, testFiles)
+        let filtered = selection == none ? none : TestCommand.keptHarness(options, trees, cache, filter: selection!.filter)
         var measuring: CoverageMap? = none
         let steps = BuildSteps.current
         steps.start()
@@ -517,18 +567,24 @@ struct TestCommand {
             steps.finish()
         }
 
-        if options.emitsIr || !TestCommand.reuseHarness(kept, executable) {
+        if options.emitsIr || !TestCommand.reuseHarness(kept, executable) && !TestCommand.reuseHarness(filtered, executable) {
             var native = NativeOptions.of(options.optimize, options.debug)
             native.target = options.target
             native.linkArguments = options.linkArguments
             native.linkInputs = options.linkInputs
             // Built before, in parts, of which only those a change reached
-            // are compiled again (HarnessParts); the first time, whole.
+            // are compiled again (HarnessParts); the first time, whole, or
+            // a large one in a few groups. One for a filter is known by it:
+            // the package's whole one may never have been built.
             let partsContext = HarnessParts.context(options, targetDirectory, native)
             let harnessName = HarnessParts.name(directory, cache, own, options)
+            let filteredName = harnessName + " filter=" + (selection?.filter.text ?? "")
             plan.add(3)
-            let inParts = partsContext?.seen(harnessName) == true ? partsContext : none
-            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, parts: inParts)
+            let compiler = partsContext.map { context in
+                PartsCompiler(context, native, steps.packageName, "tests", CodegenPool(none, plan), isFirst: !context.seen(harnessName) && (selection == none || !context.seen(filteredName)))
+            }
+
+            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, compiling: compiler, selecting: selection)
 
             plan.step()
             plan.step()
@@ -537,6 +593,7 @@ struct TestCommand {
             }
 
             if !result.succeeded {
+                _ = compiler?.pool.finish()
                 for error in PackageBuilder.unsaid(result.errors) {
                     Lines.writeError("\(error)\(Platform.newline)\(Platform.newline)")
                 }
@@ -561,17 +618,19 @@ struct TestCommand {
             }
 
             if let problem = NativeBuild.missingRuntimeCompiler(native) {
+                _ = compiler?.pool.finish()
                 Lines.writeError("sable: \(problem)\(Platform.newline)")
                 return 1
             }
 
-            let build = inParts != none && result.emitted == none ? HarnessParts.build(result, inParts!, executable, native, steps.packageName, plan) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
+            let build = compiler != none && result.emitted == none ? HarnessParts.build(result, compiler!, executable, native) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
             if !options.emits.isAsked {
                 result.emitted = none
             }
 
             if build.succeeded, let context = partsContext {
-                _ = try? File.write(context.seenPath(harnessName), harnessName + "\n")
+                let name = result.testsLeft == 0 ? harnessName : filteredName
+                _ = try? File.write(context.seenPath(name), name + "\n")
             }
 
             if let said = LinkErrors.of(build, trees, native) {
@@ -598,7 +657,7 @@ struct TestCommand {
                 return TestCommand.emit(options, executable, result, native)
             }
 
-            TestCommand.keepHarness(kept, executable, result.warnings)
+            (result.testsLeft == 0 ? kept : filtered)?.keep(executable, result.warnings)
             measuring = result.coverage
         }
 
@@ -608,6 +667,10 @@ struct TestCommand {
         if WarningCounter.active && WarningCounter.count > 0 {
             Lines.error(WarningCounter.denied(WarningCounter.count))
             return 1
+        }
+
+        options.isBuilt.withLock { (built: inout Bool) in
+            built = true
         }
 
         WarningCounter.pause()
@@ -624,11 +687,13 @@ struct TestCommand {
         // not to have run.
         if !TestCommand.runsHere(target) {
             Lines.writeError("sable: the tests were built for \(target.given), which this machine (\(NativeTarget.host.os) on \(NativeTarget.host.arch)) does not run, so none ran: --harness-out <path> keeps the harness to run there\(Platform.newline)")
-            return 0
+            return TestCommand.runCases(options)
         }
 
         if target.runsOnDevice {
-            return TestCommand.executeOnDevice(target, executable, options.harnessArguments, imports: options.imports)
+            let apart = TestCommand.runCases(options)
+            let code = TestCommand.executeOnDevice(target, executable, options.harnessArguments, imports: options.imports)
+            return code > apart ? code : apart
         }
 
         // Where a snapshot's file is: beside the test's. Every test runs with
@@ -714,16 +779,20 @@ struct TestCommand {
         if TestRunner.handles(options.harnessArguments) {
             var settings = TestSettings(jobs: options.jobs, timeout: options.timeout, timeoutText: options.timeoutText, environment: environment)
             TestCommand.reporting(&settings, options)
-            return TestRunner.run(executable, options.harnessArguments, settings)
+            return TestRunner.run(executable, options.harnessArguments, settings, cases: options.cases)
         }
 
-        if options.events && options.harnessArguments.contains("--list") {
-            return TestRunner.list(executable, options.harnessArguments)
+        if options.harnessArguments.contains("--list") && (options.events || options.cases != none) {
+            return TestRunner.list(executable, options.harnessArguments, events: options.events, cases: options.cases)
         }
 
+        // In the harness's own process ('--in-process'), which the cases
+        // are not.
+        let apart = TestCommand.runCases(options)
+        let arguments = options.harnessArguments
         do {
             let status = try Thread.blockOn {
-                var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(options.harnessArguments)
+                var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(arguments)
                 for (name, value) in environment {
                     command = command.environment(name, value)
                 }
@@ -731,7 +800,7 @@ struct TestCommand {
                 return try await command.status()
             }
 
-            return status.shellStatus
+            return status.shellStatus > apart ? status.shellStatus : apart
         } catch {
             BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
             return 1

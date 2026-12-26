@@ -151,30 +151,65 @@ extension FunctionLowering {
     /// self, an object's field, a global — any code may reach, so only
     /// literals and plain reads of locals and parameters do.
     fn leavesAlone(_ place: BoundExpression, _ others: BoundExpression[]) -> Bool {
-        var root = FunctionLowering.rootOf(place)
-        if let local = root as? LocalSymbol {
-            var captured = false
-            if let info = closure, info.captures[.Of(local)] != none {
-                captured = true
-            }
-
-            if boxed.contains(local) || captured {
-                root = none
-            }
-        } else if let parameter = root as? ParameterSymbol {
-            // One an inout parameter's box is shared for, as a local's is.
-            if parameterBoxes[parameter] != none || (closure?.captures[.Of(parameter)]?.boxed ?? false) {
-                root = none
-            }
-        }
-
         // What is evaluated already, before the reference is made, is only read.
         let held = evaluated
-        guard let named = root else {
+        guard let named = rootAlone(place) else {
             return others.allSatisfy({ held[$0] != none || FunctionLowering.leavesAlone($0) })
         }
 
         return others.allSatisfy({ held[$0] != none || !FunctionLowering.names($0, named) })
+    }
+
+    /// The local or inout parameter a place is part of, where no closure
+    /// captured it, so that only its name reaches it; none for any other.
+    fn rootAlone(_ place: BoundExpression) -> Symbol? {
+        let root = FunctionLowering.rootOf(place)
+        if let local = root as? LocalSymbol {
+            return boxed.contains(local) || closure?.captures[.Of(local)] != none ? none : root
+        }
+
+        if let parameter = root as? ParameterSymbol {
+            // One an inout parameter's box is shared for, as a local's is.
+            return parameterBoxes[parameter] != none || (closure?.captures[.Of(parameter)]?.boxed ?? false) ? none : root
+        }
+
+        return root
+    }
+
+    /// What a call is given beside its 'inout' argument 'i', and what is
+    /// 'called': the closure, or the value a method is of, none for a
+    /// function that has neither or a method of self. None where that may
+    /// itself reach the place, though it does not name it: a closure may
+    /// have captured it, and an object's method be of the object it is in,
+    /// but for a local or an inout parameter no closure captured (#3206).
+    fn givenBeside(_ i: Int, _ arguments: BoundExpression[], called: BoundExpression?) -> BoundExpression[]? {
+        var others: BoundExpression[] = []
+        if let callee = called, !(callee is BoundSelfAccess) {
+            if rootAlone(arguments[i]) == none && mayHoldCode(sub(callee.type)) {
+                return none
+            }
+
+            others.append(callee)
+        }
+
+        for j in 0..<arguments.count where j != i {
+            others.append(arguments[j])
+        }
+
+        return others
+    }
+
+    /// A function, an object, or what may be either.
+    fn mayHoldCode(_ type: TypeSymbol) -> Bool {
+        if FunctionLowering.isObject(type) {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeKind != .Struct && named.typeKind != .Union && named.typeKind != .Enum && named.typeKind != .Builtin
+        }
+
+        return !(type is ArrayTypeSymbol || type is TupleTypeSymbol)
     }
 
     /// A mutating call on part of what a subscript's 'modify' gives, whose
@@ -912,7 +947,7 @@ extension FunctionLowering {
 
         var write: FunctionSymbol? = none
         for member in writer.members(named: "write") {
-            if let function = member as? FunctionSymbol, function.typeParameters.count == 1, function.parameters.count == 2, (function.parameters[1].label ?? function.parameters[1].name) == "spec" {
+            if let function = member as? FunctionSymbol, function.typeParameters.count == 1, function.parameters.count == 2, function.parameters[1].acceptedLabel == "spec" {
                 write = function
                 break
             }

@@ -87,20 +87,21 @@ extension TestCommand {
 
     /// Builds and runs one member's harness; the exit code, or none for a
     /// member with nothing to test when 'passOverEmpty'. Its generator
-    /// snapshots run first (those 'options' names); a package of generators
-    /// alone has nothing else to test, nor one whose harness 'options' does
-    /// not ask for. HarnessCommand.Run(Options, LocalPackage).
-    static fn runMember(_ options: TestOptions, _ workspace: Workspace, _ member: LocalPackage, passOverEmpty: Bool) -> Int? {
-        let snapshots = GeneratorSnapshots.run(member.name, member.directory, options.bless, only: options.generatorCases, library: {
-            TestCommand.libraryOf(workspace, member)
-        })
-        if !options.harness {
-            return (snapshots?.failed ?? 0) == 0 ? 0 : 1
+    /// snapshot cases are tests of the run too (those 'options' names); a
+    /// package of generators alone has nothing else to test, nor one whose
+    /// harness 'options' does not ask for. HarnessCommand.Run(Options, LocalPackage).
+    static fn runMember(_ given: TestOptions, _ workspace: Workspace, _ member: LocalPackage, passOverEmpty: Bool) -> Int? {
+        var options = given
+        options.isBuilt = Mutex(false)
+        if !options.writes {
+            options.cases = GeneratorSnapshots.cases(member.name, member.directory, root: workspace.root, options.bless, only: options.generatorCases, library: {
+                TestCommand.libraryOf(workspace, member)
+            })
         }
 
         let hasFiles = TestCommand.hasFilesToTest(member)
-        if let outcome = snapshots, !hasFiles {
-            return outcome.failed == 0 ? 0 : 1
+        if !options.harness || (options.cases != none && !hasFiles) {
+            return TestCommand.runCases(options)
         }
 
         // Nothing to test is not a failure (docs/05 §5.2.3), as with
@@ -116,16 +117,47 @@ extension TestCommand {
         }
 
         var code = 1
+        Lines.keep()
         do {
             code = try TestCommand.runPackage(options, workspace, member)
         } catch {
             code = PackageCommand.report(error)
         }
 
-        if let outcome = snapshots, outcome.failed > 0 {
-            return 1
+        let manifest = GeneratorSnapshots.relative(workspace.root, Path.join(member.directory, "package.sb"))
+        return TestCommand.built(options, code, Lines.kept(), member.name, "\(manifest):1")
+    }
+
+    /// Runs the generator snapshot cases by themselves: of a package whose
+    /// harness is not run, or not by this command's runner. Lists them, for
+    /// '--list'.
+    static fn runCases(_ options: TestOptions) -> Int {
+        guard let cases = options.cases else {
+            return 0
         }
 
+        if options.harnessArguments.contains("--list") {
+            return TestRunner.list(none, options.harnessArguments, events: options.events, cases: cases)
+        }
+
+        var settings = TestSettings(jobs: options.jobs, timeout: options.timeout, timeoutText: options.timeoutText, environment: [])
+        TestCommand.reporting(&settings, options)
+        return TestRunner.run(none, options.harnessArguments, settings, cases: cases)
+    }
+
+    /// The exit code of a harness's build and run, 'code'. Where it was not
+    /// built, having 'said' why, the generator snapshot cases are run still,
+    /// and the events and the reports say that the tests of 'name' were not
+    /// (#2913): a report of the run before is not left to pass for this one.
+    static fn built(_ options: TestOptions, _ code: Int, _ said: String, _ name: String, _ location: String) -> Int {
+        let isBuilt = options.isBuilt.withLock { (built: inout Bool) in built }
+        if code == 0 || isBuilt || options.writes || options.harnessArguments.contains("--list") || Interrupts.isAsked {
+            return code
+        }
+
+        var settings = TestSettings(jobs: options.jobs, timeout: options.timeout, timeoutText: options.timeoutText, environment: [])
+        TestCommand.reporting(&settings, options)
+        _ = TestRunner.run(none, options.harnessArguments, settings, cases: options.cases, notBuilt: .notBuilt(name, location, said))
         return code
     }
 
@@ -179,9 +211,9 @@ extension TestCommand {
             let counts = TestCounts(member.outcomes ?? [])
             var outcome = "nothing to test"
             if let code = member.code {
-                if member.outcomes != none {
+                if member.outcomes != none && member.outcomes!.count > counts.notBuilt {
                     let unfinished = counts.unfinished == 0 ? "" : "; \(counts.unfinished) not finished"
-                    outcome = "\(counts.failed + counts.unfinished == 0 ? "ok" : "FAILED"). \(counts.passed) passed; \(counts.failed) failed\(counts.skipped == 0 ? "" : "; \(counts.skipped) skipped")\(unfinished)"
+                    outcome = "\(counts.failed + counts.unfinished == 0 ? "ok" : "FAILED"). \(counts.passed) passed; \(counts.failed - counts.notBuilt) failed\(counts.skipped == 0 ? "" : "; \(counts.skipped) skipped")\(unfinished)\(counts.notBuilt == 0 ? "" : "; the other tests not built")"
                 } else if code == 0 && options.target != none && !TestCommand.runsHere(options.target!) {
                     outcome = "built for \(options.target!.given), not run"
                 } else {
@@ -237,7 +269,9 @@ extension TestCommand {
     /// from: none for files named, or a build not kept (with debug
     /// information, which names the executable's own path, a vectorization
     /// report, or coverage, whose counters are the build's). HarnessCommand.Build.
-    static fn keptHarness(_ options: TestOptions, _ trees: SourceFile[], _ cache: String?) -> (path: String, key: String)? {
+    /// 'filter': the one built for a filter, without what it cannot select,
+    /// which is kept beside the whole one and named by the filter too.
+    static fn keptHarness(_ options: TestOptions, _ trees: SourceFile[], _ cache: String?, filter: HarnessFilter? = none) -> KeptHarness? {
         guard let directory = cache, !options.debug, !options.coverage else {
             return none
         }
@@ -249,46 +283,40 @@ extension TestCommand {
         }
 
         let settings = "test|Test|doc=\(options.docExamples ? "True" : "False")|opt=\(options.optimize ? "True" : "False")|exclusivity=\(exclusivity)|link=\(options.linkArguments.joined(separator: " "))\(options.linkInputs)|\(target)"
-        return (path: Path.join(directory, "test"), key: ResultCache.key(trees, settings))
+        if let asked = filter {
+            return KeptHarness(base: Path.join(directory, "filtered"), key: ResultCache.key(trees, "\(settings)|filter=\(asked.text)"))
+        }
+
+        return KeptHarness(base: Path.join(directory, "test"), key: ResultCache.key(trees, settings))
+    }
+
+    /// Which tests the harness is built with: those the run's filter may
+    /// select, where it has one and the harness is for this run alone. One
+    /// written elsewhere, looked at or measured for coverage has every test.
+    static fn selection(_ options: TestOptions, _ testFiles: Set<String>) -> HarnessSelection? {
+        if options.writes || options.coverage || options.harnessArguments.contains(where: { $0 == "--run-test" || $0 == "--run-tests" }) {
+            return none
+        }
+
+        guard let filter = HarnessFilter.of(options.harnessArguments).filter, !filter.isEmpty else {
+            return none
+        }
+
+        return HarnessSelection(filter: filter, testFiles: testFiles)
     }
 
     /// Copies the harness kept to 'executable', having said the warnings
     /// its build had, when it was built from what it would be now.
-    static fn reuseHarness(_ kept: (path: String, key: String)?, _ executable: String) -> Bool {
-        guard let harness = kept, File.exists(harness.path), let hit = ResultCache.read(harness.path + ".json", harness.key) else {
+    static fn reuseHarness(_ kept: KeptHarness?, _ executable: String) -> Bool {
+        guard let warnings = kept?.take(executable) else {
             return false
         }
 
-        do {
-            try File.copy(from: harness.path, to: executable, overwrite: true)
-            HarnessPrograms.copyDebugInfo(harness.path, executable)
-        } catch {
-            return false
-        }
-
-        for warning in PackageBuilder.unsaid(hit.warnings) {
+        for warning in PackageBuilder.unsaid(warnings) {
             Lines.writeError("\(warning)\(Platform.newline)\(Platform.newline)")
         }
 
         return true
-    }
-
-    /// Keeps the harness just built, and its build's warnings; a cache that
-    /// cannot be written is only slower next time.
-    static fn keepHarness(_ kept: (path: String, key: String)?, _ executable: String, _ warnings: String[]) {
-        guard let harness = kept else {
-            return
-        }
-
-        do {
-            try Directory.create(Path.directory(harness.path), recursive: true)
-            try File.copy(from: executable, to: harness.path, overwrite: true)
-            HarnessPrograms.copyDebugInfo(executable, harness.path)
-        } catch {
-            return
-        }
-
-        ResultCache.write(harness.path + ".json", harness.key, [], warnings)
     }
 
     /// Runs the harness on the simulator or device found for the target,

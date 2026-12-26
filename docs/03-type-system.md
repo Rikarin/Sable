@@ -435,11 +435,12 @@ Three optimizations, all required for the standard library to be efficient:
 
    The declarations alone decide it (`UnionBoxes.sb`), never which type the
    compiler meets first, so every unit that sees the types agrees. Where
-   unions hold one another, one box on each way round is enough: they are
-   taken in the order of their qualified names, and a case is boxed where it
-   still leads back to its own union through none of the cases boxed so far.
-   Of `union A { End, B(B) }` and `union B { End, A(A) }`, `A.B` has the box
-   and `B.A` holds an `A` inline.
+   unions hold one another, each case on a way round is boxed: of
+   `union A { End, B(B) }` and `union B { End, A(A) }`, `A.B` and `B.A` both
+   are. One box on each way round would do to end it, but then the other
+   unions of the ring hold one another inline, and the size of a value
+   multiplies with their number (#2776). So a value is never larger than the
+   fields written in its own cases, and no size depends on a type's name.
 
    A cycle that no declared union is in has no case to box, and stays an
    error (S3052): a struct in itself, also through a tuple, an optional, an
@@ -550,12 +551,20 @@ parameter: it stands for a number rather than a type, is given one as
 that number in the body, and sizes an array as `T[N]`. Each instance is a
 type of its own. A type's `where` predicates over its value parameters — whole numbers,
 `true`, `false` and operators — are evaluated for the numbers each
-instance written with them is given, and a false one is S3421.
+instance written with them is given, and a false one is S3421. A number the
+parameter's type does not hold, `Small<256>` of a `Small<N: U8>`, is S3420,
+written, given by a constant or inferred, and so is a value parameter of a type
+that holds others passed on to it. A number that sizes an inline array through a
+parameter is S3422 where it is below zero or past an `I32`; zero is allowed
+there, and only there, so that `Buf<Int, 0>` is a type as any other, an array
+that holds nothing.
 
 A value parameter may also be given a constant by name, `SIMD<F32, lanes>`
 or `Buf<Int, Platform.vectorBytes>`, whose value the compiler works out as it
 reads the type: integer literals, other such constants, and the integer
-operators over them (`const lanes = Platform.vectorBytes / 4`). A constant
+operators over them (`const lanes = Platform.vectorBytes / 4`), as the
+constant's own type has them: a `U8` of `~0xF0` is 15. One that is not of an
+integer type, `const Half: F64 = 5`, has no value a type can be given. A constant
 computed by a call is worked out only later, when constants are evaluated,
 which is too late for a type (S3420). An expression is not written in the
 angle brackets themselves, where `>` would end them: a constant names it.
@@ -661,11 +670,10 @@ Int)`, nor for one with static members, an initializer, or `Self` in a
 parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
-by a type that conforms to `Producer<Dog>`. Nor do `Type.isSubtype(of:)`, `is`,
-`as?`, `as!` and a type pattern follow variance, which ask which conformances
-the program declares: an `any Producer<Dog>` is converted to an `any
-Producer<Animal>` with `as`, and `is any Producer<Animal>` is false of it
-unless its value's type conforms to that one too.
+by a type that conforms to `Producer<Dog>`. Nor does `Type.isSubtype(of:)`
+follow variance, which asks which conformances the program declares. `is`, `as?`,
+`as!` and a type pattern do, and find what the conversion would: a `Kennel` that
+conforms to `Producer<Dog>`, held as an `any Any`, `is any Producer<Animal>`.
 
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
 not appear in an input position (S3047). An `inout` parameter, a property or a

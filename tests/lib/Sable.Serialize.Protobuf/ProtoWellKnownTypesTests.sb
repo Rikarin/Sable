@@ -6,10 +6,22 @@ module ProtoWellKnownTypesTests
 
 import Sable.Serialize.Protobuf
 import Sable.Testing
+import Sable.Time
+
+/// Whether the size the message counts is that of what it writes.
+fn countsItsSize<M: ProtoCodable>(_ message: M) -> Bool {
+    var writer = ProtoWriter()
+    message.serialize(into: &writer)
+    return message.serializedSize() == writer.count
+}
 
 fn roundTrips<M: ProtoCodable & Equatable>(_ message: M) throws -> Bool {
     let bytes = message.serializedBytes()
     let dynamic = try ProtoMessage.parse(bytes, as: M.protoDescriptor, registry: M.protoRegistry)
+    if !countsItsSize(message) {
+        return false
+    }
+
     return try M.parse(bytes) == message && try M.parse(dynamic.serialize()) == message && dynamic.unknownFields.isEmpty
 }
 
@@ -20,7 +32,7 @@ fn keepsWhatItDoesNotKnow<M: ProtoCodable & Equatable>(_ type: M.Type, _ wrong: 
     unknown.append(contentsOf: wrong)
     let message = try M.parse(unknown)
     let empty = try M.parse([])
-    return message.unknownFields == unknown && message.serializedBytes() == unknown && empty == M()
+    return countsItsSize(message) && message.unknownFields == unknown && message.serializedBytes() == unknown && empty == M()
 }
 
 // Field 1, and field 2, as a varint (0) and as a fixed32 (0).
@@ -154,4 +166,86 @@ fn aStructOrAListReadTwiceIsMerged() throws {
     bytes.append(contentsOf: value(.StructValue(first)).serializedBytes())
     bytes.append(contentsOf: value(.ListValue(one)).serializedBytes())
     expect(try ProtoStructValue.parse(bytes) == value(.ListValue(one)))
+}
+
+@test
+fn aWellKnownTypeCountsItsSize() throws {
+    for seconds in [0, 1, 127, 128, -1, Int.min, Int.max] {
+        for whole in [0, 127, 128, 999999999, -1, -2147483648] {
+            let nanos = I32(whole)
+            var time = ProtoTimestamp(seconds: seconds, nanos: nanos)
+            time.unknownFields = [0x78, 0x01]
+            expect(countsItsSize(time) && countsItsSize(ProtoDuration(seconds: seconds, nanos: nanos)))
+            expect(countsItsSize(ProtoInt64Value(seconds)) && countsItsSize(ProtoUInt64Value(U64.truncating(seconds))))
+            expect(countsItsSize(ProtoInt32Value(nanos)) && countsItsSize(ProtoUInt32Value(U32.truncating(nanos))))
+        }
+    }
+
+    let long = (0..<100).map { _ in "é" }.joined("")
+    expect(countsItsSize(ProtoStringValue(long)) && countsItsSize(ProtoBytesValue(U8[](repeating: 1, count: 20000))))
+    expect(countsItsSize(ProtoDoubleValue(-0.0)) && countsItsSize(ProtoFloatValue(-0.0)) && countsItsSize(ProtoBoolValue(true)))
+    expect(countsItsSize(ProtoAny(packing: ProtoStringValue(long))))
+    var mask = ProtoFieldMask()
+    mask.paths = ["a", "", long]
+    expect(countsItsSize(mask))
+    let json = "{\"a\":[1,\"\(long)\",null,true,false,{\"\(long)\":{\"b\":[[],{}]}}],\"\":0}"
+    let object = try ProtoStruct.parse(json: json)
+    expect(countsItsSize(object) && object.serializedSize() > 400)
+    var null = ProtoStructValue()
+    null.kind = .NullValue(ProtoNullValue(rawValue: -5))
+    null.unknownFields = [0x78, 0x01]
+    expect(countsItsSize(null) && countsItsSize(ProtoStructValue()) && countsItsSize(ProtoEmpty()))
+}
+
+@test
+fn wellKnownMessagesAreWrittenIntoOneBuffer() {
+    var list = ProtoListValue()
+    for i in 0..<1000 {
+        var value = ProtoStructValue()
+        value.kind = .NumberValue(F64(i))
+        list.values.append(value)
+    }
+
+    expect(allocations(during: () => { _ = list.serializedBytes() }) <= 3)
+}
+
+@test
+fn aTimestampIsAMomentOfSableTime() {
+    let before = UtcDateTime.of(year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 58, nanosecond: 250_000_000)!
+    let time = ProtoTimestamp(before)
+    expect(time.seconds == -2 && time.nanos == 250_000_000 && time.utc == before)
+    let first = UtcDateTime.of(year: 1, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    let last = UtcDateTime.of(year: 9999, month: 12, day: 31, hour: 23, minute: 59, second: 59, nanosecond: 999_999_999)!
+    expect(ProtoTimestamp(first).utc == first && ProtoTimestamp(last).utc == last)
+    expect((try? ProtoTimestamp(first).jsonString()) == "\"0001-01-01T00:00:00Z\"")
+    expect((try? ProtoTimestamp(last).jsonString()) == "\"9999-12-31T23:59:59.999999999Z\"")
+}
+
+@test
+fn aTimestampOutOfRangeIsNoMoment() {
+    let seconds = [-62135596801, 253402300800, Int.min, Int.max, 0, 0, 0]
+    let nanos: I32[] = [999999999, 0, 0, 0, -1, 1000000000, .min]
+    for i in 0..<seconds.count {
+        expect(ProtoTimestamp(seconds: seconds[i], nanos: nanos[i]).utc == none)
+    }
+}
+
+@test
+fn aDurationIsOneOfSableTime() {
+    let spans: Duration[] = [.zero, .milliseconds(-500), .milliseconds(1500), .milliseconds(-1500), .nanoseconds(-1), .min, .max]
+    let seconds = [0, 0, 1, -1, 0, -9223372036, 9223372036]
+    let nanos: I32[] = [0, -500000000, 500000000, -500000000, -1, -854775808, 854775807]
+    for i in 0..<spans.count {
+        expect(ProtoDuration(spans[i]) == ProtoDuration(seconds: seconds[i], nanos: nanos[i]))
+        expect(ProtoDuration(spans[i]).duration == spans[i])
+    }
+}
+
+@test
+fn aDurationThatDoesNotFitIsNone() {
+    let seconds = [9223372036, -9223372036, 9223372037, -9223372037, Int.max, Int.min, 1, -1, 0, 0]
+    let nanos: I32[] = [854775808, -854775809, 0, 0, 0, 0, -1, 1, 1000000000, .min]
+    for i in 0..<seconds.count {
+        expect(ProtoDuration(seconds: seconds[i], nanos: nanos[i]).duration == none)
+    }
 }

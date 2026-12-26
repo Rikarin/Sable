@@ -13,12 +13,11 @@ module Main
 // runs them all at once. What it is doing it says as it goes (BuildSteps),
 // for the progress line, '-v' and an editor.
 //
-// The library units keep their symbols ('.symbols', LibrarySymbols) and
-// their interfaces ('.sbi', LibraryInterface) beside their archives. A build
-// that reuses the standard library's unit, and the dependencies' after it,
+// The library units keep their symbols ('.symbols', LibrarySymbols) beside
+// their archives. A build that reuses the standard library's unit, and the dependencies' after it,
 // declares them from their symbols, parsing only the files whose bodies it
-// binds (librariesOf); an optimized one copies in their inlinable generic
-// code to specialize (linkInlinable).
+// binds (librariesOf); an optimized one copies in their functions whose SIL
+// the symbols keep (LibraryInterface.linkCopies).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -763,13 +762,10 @@ struct LoweredUnit {
     /// (SilModule.readsFields).
     var readsFields: Bool = false
 
-    /// A library unit's SIL other units may copy, as lowering made it,
-    /// before the passes: what its interface keeps.
-    var sil: String? = none
-
     /// A library unit's functions other units copy (SilGen.isCopied), with
     /// their closures, as lowering made them: what its symbols keep.
-    var copies: String = ""
+    /// None for any other unit, and for one lowering said something of.
+    var copies: String? = none
 
     /// For a unit compiled in parts (UnitParts): each part, with its module
     /// where it was written, none where its object is kept.
@@ -1070,6 +1066,21 @@ struct IncrementalBuild {
             : IncrementalBuild.whole(sources.program, settings, executable, cache, timings, progress)
 
         if outcome.succeeded {
+            // Its local symbols stripped (#300), a frame is named by the
+            // debug information, which on macOS a backtrace reads from the
+            // .dSYM; on Linux the link keeps the symbols it made local
+            // itself. Before the program is recorded, as the next build
+            // compares it with what is on disk (#3063).
+            if settings.native.strip == .Local && settings.library == none && !settings.printsIr {
+                started = BuildTimings.start(timings)
+                if settings.debug {
+                    NativeBuild.gatherDebugInfo(executable, target)
+                }
+
+                NativeBuild.discardLocalSymbols(executable, target)
+                BuildTimings.end(timings, "strip", started)
+            }
+
             started = BuildTimings.start(timings)
             IncrementalBuild.record(record, buildKey, executable, outcome.warnings)
             IncrementalBuild.writeFields(programPath, buildKey, programFields())
@@ -2077,11 +2088,8 @@ struct IncrementalBuild {
                 }
             }
 
-            // The libraries first — the standard library, then each
-            // dependency after those it depends on, which come after it — so
-            // that an optimized unit after can copy in their inlinable
-            // generic code.
-            var compiled: (unit: BuildUnit, face: LibraryInterface)[] = []
+            // The libraries first: the standard library, then each
+            // dependency after those it depends on, which come after it.
             var promised: Dictionary<String, String> = [:]
 
             var ordered: BuildUnit[] = []
@@ -2147,13 +2155,6 @@ struct IncrementalBuild {
                 // A plugin's units start with the plugin; a patch's sets up
                 // no global: the program's are live (#243, #324).
                 let leads = settings.library != none && entry && !settings.hotPatch
-                var before: LibraryInterface[] = []
-                for kept in compiled {
-                    if kept.unit !== unit {
-                        before.append(kept.face)
-                    }
-                }
-
                 let settles = { (plan: KeptPlan, info: SilUnitInfo) in
                     fronts.add(unit.name, compilation, unit.trees, roots: info.roots, relied: info.relied, layouts: info.layouts, timings, keeping: plan)
                 }
@@ -2162,7 +2163,7 @@ struct IncrementalBuild {
                     compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                     named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
-                    leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
+                    leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
                     parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
                     split: settings.splitsOptimized && !unit.isLibrary && partsContext?.seen(unit.name) == true ? partsContext : none,
@@ -2206,7 +2207,7 @@ struct IncrementalBuild {
                         compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
                         sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                         named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
-                        leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
+                        leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
                         hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
                         parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
                         split: settings.splitsOptimized && !unit.isLibrary && partsContext?.seen(unit.name) == true ? partsContext : none,
@@ -2325,11 +2326,6 @@ struct IncrementalBuild {
                     _ = try? File.write(unit.readsPath, text.build())
                 }
 
-                let built = unit.library == none ? none : IncrementalBuild.interfaceOf(compilation, unit.libraryName, unit.trees, lowered, settings, program[0].options)
-                if let face = built, !face.generics.isEmpty {
-                    compiled.append((unit: unit, face: face))
-                }
-
                 unit.lines = lowered.asks
                 let roots = IncrementalBuild.rootLines(lowered.unit?.roots)
                 for (function, said) in lowered.unit?.roots ?? SortedDictionary() {
@@ -2346,17 +2342,17 @@ struct IncrementalBuild {
                     let native = settings.forLibrary.native
                     let abi = lowered.abi
                     let asks = lowered.asks
-                    let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
+                    let symbolBytes = IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
                     // What the passes after this one read of it.
                     let records = Path.join(made.staging, unit.entry!.hash)
                     _ = try? Directory.create(records, recursive: true)
                     let staged = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, target, records: records)
-                    if staged.writeRecords(abi, asks, roots, files, in: records) {
+                    if staged.writeRecords(abi, asks, roots, symbolBytes, in: records) {
                         made.records[name] = records
                         made.warnings[name] = IncrementalBuild.inOrder(unit.trees, fileWarnings[name] ?? [:])
                     }
 
-                    kept.compile(lowered.libraryParts.isEmpty ? [ir!] : lowered.libraryParts, native, abi, asks, roots, target, files, unit: name, records, pool)
+                    kept.compile(lowered.libraryParts.isEmpty ? [ir!] : lowered.libraryParts, native, abi, asks, roots, target, symbolBytes, unit: name, records, pool)
                 } else {
                     let (asks, relied) = (lowered.asks.map({ $0 + "\n" }).joined(), IncrementalBuild.rootLines(lowered.unit?.relied))
                     let unwritten = BuildUnit.writeRecords([(path: unit.abiPath, text: lowered.abi), (path: unit.asksPath, text: asks), (path: unit.rootsPath, text: roots), (path: unit.reliedPath, text: relied)])
@@ -2645,11 +2641,11 @@ struct IncrementalBuild {
             UnitParts.collect(context, partsUsed)
         }
 
-        // The standard library's entry, with its interface, for a program
+        // The standard library's entry, with its symbols, for a program
         // that conforms no type of the library's by extension: proof that the
         // library checks cleanly, which a fresh process then need not learn
         // again.
-        if libraryConformances == "none", let kept = standard.library, File.exists(kept.interfacePath) {
+        if libraryConformances == "none", let kept = standard.library, File.exists(kept.symbols) {
             LibraryCheck.markChecked(standard.trees, program[0].options, cache.root)
         }
 
@@ -3278,14 +3274,12 @@ struct IncrementalBuild {
     /// 'library': a library's unit, whose debug information is relative to
     /// no program's directory. 'written': for the unit that sets up the
     /// globals, the program's sources, which give the files parsed from
-    /// their interfaces as written. 'libraries': the library units lowered
-    /// before this one, whose inlinable generic code an optimized build
-    /// copies in. 'sees', 'asked' and 'named': SilUnit's.
+    /// their interfaces as written. 'sees', 'asked' and 'named': SilUnit's.
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[], _ library: Bool, _ settings: BuildSettings,
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[] = [], named: NamedInstances[] = [],
         written: ProgramSources? = none,
-        leads: Bool = false, libraries: LibraryInterface[] = [], pluginUnit: String? = none, libraryName: String = "std", hot: String? = none, patch: Bool = false, session: Bool = false,
+        leads: Bool = false, pluginUnit: String? = none, libraryName: String = "std", hot: String? = none, patch: Bool = false, session: Bool = false,
         promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: UnitPartsContext? = none, kept: KeptPlan? = none,
         settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none
     ) -> LoweredUnit {
@@ -3389,20 +3383,11 @@ struct IncrementalBuild {
             IncrementalBuild.record(silModule, none, &said)
         }
 
-        // A library's interface keeps the SIL other units may copy.
-        let sil = library && lowering.isEmpty ? LibraryInterface.inlinableSil(silModule, silModule.unit!) : none
-        let copies = library && lowering.isEmpty ? LibraryInterface.copiesSil(silModule, silModule.unit!) : ""
+        // A library's symbols keep the SIL of what other units copy.
+        let copies = library && lowering.isEmpty ? LibraryInterface.copiesSil(silModule, silModule.unit!) : none
 
-        // An optimized build copies in the libraries' inlinable generic code
-        // it calls, for the specialization pass to make its copies of.
-        if settings.silLevel != "0" && lowering.isEmpty && Specialize.enabled {
-            for face in libraries {
-                face.linkInlinable(silModule)
-            }
-        }
-
-        // And the functions it calls that a kept library's symbols keep the
-        // SIL of, to copy (SilGen.isCopied, #1108): its file is not read.
+        // An optimized build copies in the functions it calls that a kept
+        // library's symbols keep the SIL of (SilGen.isCopied, #1108): its file is not read.
         if settings.silLevel != "0" && lowering.isEmpty {
             for text in compilation.libraryCopies {
                 LibraryInterface.linkCopies(silModule, text)
@@ -3568,7 +3553,6 @@ struct IncrementalBuild {
         lowered.wholeKeys = wholeKeys
         lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder
-        lowered.sil = sil
         lowered.copies = copies
         lowered.unit = silModule.unit
         return lowered
@@ -3713,7 +3697,7 @@ struct IncrementalBuild {
         }
 
         let native = settings.forLibrary.native
-        let face = IncrementalBuild.interfaceFiles(IncrementalBuild.interfaceOf(compilation, "std", trees, lowered, settings, program.options), trees, program.options, lowered: compilation)
+        let declared = IncrementalBuild.symbolsOf(lowered.copies, trees, program.options, lowered: compilation)
         guard let staging = try? Scratch.directory(startingWith: "sable-warm-") else {
             return .failed(["cannot make a temporary directory in '\(Environment.temporaryDirectory)'"])
         }
@@ -3724,7 +3708,7 @@ struct IncrementalBuild {
         }
 
         let pool = CodegenPool(none)
-        unit.compile(lowered.libraryParts.isEmpty ? [lowered.ir!] : lowered.libraryParts, native, lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), target, face, unit: "std", "\(staging.path)", pool)
+        unit.compile(lowered.libraryParts.isEmpty ? [lowered.ir!] : lowered.libraryParts, native, lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), target, declared, unit: "std", "\(staging.path)", pool)
         if let failed = pool.finish() {
             return .failed(["internal error: compiling the standard library failed:\n\(failed.1)"])
         }
@@ -4024,16 +4008,17 @@ struct IncrementalBuild {
         return libraries
     }
 
-    /// What a library unit's entry keeps beside its archive: its interface,
-    /// and its symbols: the standard library's,
-    /// declared alone ('library', the modules that come with the core), or
-    /// a dependency's, of the compilation it is compiled in ('dependency':
-    /// the compilation and the unit's files). Worked out here, before the
-    /// unit's object is compiled.
-    /// 'lowered': the compilation the unit was lowered in, whose constants'
-    /// values the symbols carry.
-    static fn interfaceFiles(_ built: LibraryInterface?, _ library: SourceFile[]?, _ options: ParseOptions, lowered: Compilation, dependency: (Compilation, SourceFile[])? = none) -> LibraryUnitFiles? {
-        guard let made = built else {
+    /// A library unit's declarations ('.symbols', LibrarySymbols), as the
+    /// bytes its cache entry keeps beside the archive: the standard
+    /// library's files declared alone ('library'), or a dependency's, of the
+    /// compilation it is compiled in ('dependency': the compilation and the
+    /// unit's files); with the SIL of what other units copy ('copies',
+    /// LoweredUnit.copies), for a unit that does not read the library's
+    /// files. Worked out before the unit's object is compiled. 'lowered':
+    /// the compilation the unit was lowered in, whose constants' values the
+    /// symbols carry. None for a unit that was not lowered without a word.
+    static fn symbolsOf(_ copies: String?, _ library: SourceFile[]?, _ options: ParseOptions, lowered: Compilation, dependency: (Compilation, SourceFile[])? = none) -> U8[]? {
+        guard let copied = copies else {
             return none
         }
 
@@ -4045,33 +4030,12 @@ struct IncrementalBuild {
             kept = LibrarySymbols.of(compilation, trees, constants: constants)
         }
 
-        // With the SIL of what other units copy, for a unit that does not read the library's files.
-        var symbols: U8[]? = none
-        if let held = kept {
-            held.copies = made.copies
-            symbols = held.write()
-        }
-
-        return LibraryUnitFiles(face: made.write(), symbols: symbols)
-    }
-
-    /// A library unit's interface ('.sbi', #182), as the bytes its cache
-    /// entry keeps beside the archive: worked out here, before the unit's
-    /// object is compiled, since writing the symbols may bind what is not
-    /// bound yet. None when the unit kept no SIL for it.
-    static fn interfaceOf(_ compilation: Compilation, _ name: String, _ trees: SourceFile[], _ lowered: LoweredUnit, _ settings: BuildSettings, _ options: ParseOptions) -> LibraryInterface? {
-        guard let sil = lowered.sil else {
+        guard let held = kept else {
             return none
         }
 
-        var owned = Set<SourceFile>()
-        for tree in trees {
-            owned.insert(tree)
-        }
-
-        let face = LibraryInterface.of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
-        face.copies = lowered.copies
-        return face
+        held.copies = copied
+        return held.write()
     }
 
     /// The errors of the files being compiled, and of every file's

@@ -54,11 +54,17 @@ extension QuicEngine {
             return
         }
 
+        if !stream.isReleased && (stream.stoppedCode != none || stream.cutCode != none) {
+            cutStreams[id] = QuicStreamCut { stoppedCode: stream.stoppedCode, cutCode: stream.cutCode }
+        }
+
         if !isLocal(id) {
             if isBidirectional(id) {
-                localMaxBidi += 1
-                maxBidiPending = true
-            } else {
+                if localMaxBidi < maximumStreams {
+                    localMaxBidi += 1
+                    maxBidiPending = true
+                }
+            } else if localMaxUni < maximumStreams {
                 localMaxUni += 1
                 maxUniPending = true
             }
@@ -213,6 +219,10 @@ extension QuicEngine {
 
         stream.stoppedCode = code
         if stream.resetCode == none && !(stream.send!.finalSize != none && stream.send!.isAllAcked) {
+            if !stream.send!.isFlushed {
+                stream.cutCode = code
+            }
+
             stream.resetCode = code
             stream.resetPending = true
         }
@@ -328,6 +338,11 @@ extension QuicEngine {
         }
 
         guard let stream = streams[id] else {
+            // Stopped by the peer, and over since.
+            if let code = cutStreams[id]?.stoppedCode {
+                throw .StreamAborted(code)
+            }
+
             throw .Closed
         }
 
@@ -359,17 +374,16 @@ extension QuicEngine {
     fn unacknowledgedByteCount(_ id: Int) -> Int => streams[id]?.send?.unacknowledged ?? 0
 
     /// Whether everything written to the stream so far, and its end if it
-    /// was written, has been acknowledged, or the stream is gone or reset.
-    public fn isFlushed(_ id: Int) -> Bool {
-        guard let stream = streams[id], let buffer = stream.send else {
-            return true
+    /// was written, has been acknowledged. Where it never will be, it
+    /// throws: QuicError.StreamAborted if the peer asked the stream to stop
+    /// before, Closed if this end aborted it.
+    public fn isFlushed(_ id: Int) throws(QuicError) -> Bool {
+        let stream = streams[id]
+        if let code = stream != none ? stream!.cutCode : cutStreams[id]?.cutCode {
+            throw code < 0 ? .Closed : .StreamAborted(code)
         }
 
-        if buffer.finalSize == none {
-            return buffer.unacknowledged == 0 || stream.resetCode != none
-        }
-
-        return buffer.isAllAcked || stream.resetCode != none
+        return stream == none || stream!.send == none || stream!.send!.isFlushed
     }
 
     /// Up to so many bytes of what came on the stream, in order: none if
@@ -473,20 +487,22 @@ extension QuicEngine {
     /// Whether the peer reset the stream, or asked this end to stop.
     fn isAborted(_ id: Int) -> Bool {
         guard let stream = streams[id] else {
-            return false
+            return cutStreams[id]?.stoppedCode != none
         }
 
         return stream.peerResetCode != none || stream.stoppedCode != none
     }
 
     /// What is written to the stream is abandoned: RESET_STREAM tells the
-    /// peer, with the code.
+    /// peer, with the code, from 0 to `QuicVarint.max`.
     public mutating fn abortWrite(_ id: Int, errorCode: Int) {
+        checkErrorCode(errorCode)
         guard var stream = streams.remove(id) else {
             return
         }
 
         if stream.send != none && stream.resetCode == none && !stream.send!.isAllAcked {
+            stream.cutCode = -1
             stream.resetCode = errorCode
             stream.resetPending = true
         }
@@ -495,8 +511,10 @@ extension QuicEngine {
     }
 
     /// What comes on the stream is not wanted: STOP_SENDING asks the peer to
-    /// stop, with the code, and what came is let go.
+    /// stop, with the code, from 0 to `QuicVarint.max`, and what came is
+    /// let go.
     public mutating fn abortRead(_ id: Int, errorCode: Int) {
+        checkErrorCode(errorCode)
         guard var stream = streams.remove(id) else {
             return
         }
@@ -529,13 +547,19 @@ extension QuicEngine {
     }
 
     /// The stream let go by the application: what it was not done with is
-    /// aborted with the code, and it no longer counts against the peer.
+    /// aborted with the code, from 0 to `QuicVarint.max`, and it no longer
+    /// counts against the peer.
     public mutating fn release(_ id: Int, errorCode: Int) {
-        guard let stream = streams[id] else {
+        checkErrorCode(errorCode)
+        cutStreams.remove(id)
+        guard var stream = streams.remove(id) else {
             return
         }
 
-        if stream.receive != none && !stream.receiveObserved {
+        stream.isReleased = true
+        let isUnread = stream.receive != none && !stream.receiveObserved
+        streams[id] = stream
+        if isUnread {
             abortRead(id, errorCode: errorCode)
         }
 

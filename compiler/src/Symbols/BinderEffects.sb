@@ -307,11 +307,61 @@ extension Binder {
         }
     }
 
+    /// Whether this is the body of a subscript's 'get' or of an operator that
+    /// was written 'async': the parser said that it may not be (S1016), and
+    /// each wait in it would only say so again.
+    var wasRefusedAsync: Bool {
+        get {
+            guard let function = containingSymbol as? FunctionSymbol, let node = function.declaringSyntax.first else {
+                return false
+            }
+
+            if let written = OperatorDeclarationSyntax.cast(node) {
+                return Binder.skipsAsync(node, before: written.operatorKeyword)
+            }
+
+            if let accessor = AccessorSyntax.cast(node), Binder.skipsAsync(node, before: accessor.keyword) {
+                return true
+            }
+
+            var at: SyntaxNode? = node
+            while let around = at {
+                if let indexer = SubscriptDeclarationSyntax.cast(around) {
+                    return Binder.skipsAsync(around, before: indexer.subscriptKeyword)
+                }
+
+                at = around.parent
+            }
+
+            return false
+        }
+    }
+
+    /// Whether the parser passed over an 'async' before the keyword of a
+    /// declaration: it is trivia of the token after it.
+    static fn skipsAsync(_ declaration: SyntaxNode, before keyword: SyntaxToken) -> Bool {
+        for token in declaration.descendantTokens() {
+            if token.leadingTrivia.contains(where: { $0.kind == SableKind.SkippedTokensTrivia.raw && $0.text.trimmed() == "async" }) {
+                return true
+            }
+
+            if token.span.start >= keyword.span.start {
+                break
+            }
+        }
+
+        return false
+    }
+
     /// Records that the expression being bound suspends. 'hint' is how the
     /// 'await' is written, where that is not in front of it.
     fn markAsync(_ span: TextSpan, _ what: String, hint: String = "") {
         suspendedInAwait = true
         if !inAsyncContext {
+            if wasRefusedAsync {
+                return
+            }
+
             error(.ERR_AwaitOutsideAsync, span, "\(what) is async, and this is not an async context")
             return
         }

@@ -178,26 +178,19 @@ extension Binder {
     }
 
     fn isSpeculated(_ syntax: ExpressionSyntax) -> Bool {
-        return speculated.contains(where: { $0 == syntax.node })
+        return speculated.contains(syntax.node)
     }
 
     /// Forgets that an argument was bound as a question; whether it was.
     fn removeSpeculated(_ syntax: ExpressionSyntax) -> Bool {
-        for i in 0..<speculated.count {
-            if speculated[i] == syntax.node {
-                speculated.remove(at: i)
-                return true
-            }
-        }
-
-        return false
+        return speculated.remove(syntax.node)
     }
 
     /// An argument bound to see what it is, with nothing it would report
     /// kept: it is bound again where it belongs.
     fn speculate(_ syntax: ExpressionSyntax) -> BoundExpression {
         let result = speculate(syntax, none)
-        speculated.append(syntax.node)
+        speculated.insert(syntax.node)
         return result
     }
 
@@ -304,11 +297,12 @@ extension Binder {
     /// True when the function a call names may be one with an
     /// '@autoclosure' parameter, by the name it is called by.
     fn mayTakeAutoclosure(_ callee: ExpressionSyntax) -> Bool {
-        guard let name = Binder.calleeName(callee) else {
-            return false
+        if let name = Binder.calleeName(callee), compilation.mayTakeAutoclosure(name) {
+            return true
         }
 
-        return compilation.mayTakeAutoclosure(name)
+        // 't(x)' of a value whose type has an 'operator ()' that does.
+        return compilation.mayTakeAutoclosure("()") && Binder.takesAutoclosure(callOperators(speculate(callee, none).type, "()"))
     }
 
     static fn calleeName(_ callee: ExpressionSyntax) -> String? {
@@ -503,7 +497,7 @@ extension Binder {
 
     /// The first 'operator ()' a type has that counts here.
     fn callOperator(_ type: TypeSymbol) -> Symbol? {
-        return (type as? NamedTypeSymbol)?.originalDefinition.members.first { ($0 as? FunctionSymbol)?.functionKind == .Operator && $0.name == "()" && self.reaches($0) }
+        return callOperators(type, "()").first
     }
 
     /// 'Point(x: 1, y: 2)', 'U64(x)': a type called, which is a numeric
@@ -514,7 +508,7 @@ extension Binder {
 
         // 'U64(x)': a numeric conversion, as 'x as U64'; 'U64(1)': a literal of that type.
         if core.isNumeric(namedType) && arguments.count == 1 && (labels[0] == none || labels[0] == Binder.trailingClosureLabel) && core.isNumeric(arguments[0].type) {
-            let converted = arguments[0]
+            let converted = syntaxes.isEmpty ? arguments[0] : marked(arguments[0], syntaxes[0], .None, "the value converted")
 
             // 'U128(1 << 100)': literals alone are of the type made.
             if syntaxes.count == 1 && Binder.isLiteralOnly(syntaxes[0].node) && removeSpeculated(syntaxes[0]) {
@@ -703,6 +697,7 @@ extension Binder {
             return BoundError(node, [argument])
         }
 
+        argument = marked(argument, syntaxes[0], .None, "the value repeated")
         return BoundRepeatedArray(node, type, convert(argument, type.elementType, argument.syntax))
     }
 
@@ -710,6 +705,10 @@ extension Binder {
     /// between.
     fn bindCallToValue(_ syntax: InvocationExpressionSyntax, _ callee: BoundExpression, _ type: FunctionTypeSymbol, _ given: BoundExpression[], _ syntaxes: ExpressionSyntax[]) -> BoundExpression {
         let node = syntax.node
+        for argument in syntaxes {
+            checkUnlabeled(argument)
+        }
+
         if given.count != type.parameterTypes.count {
             error(.ERR_NoMatchingOverload, node.span, "this takes \(type.parameterTypes.count) argument(s), not \(given.count)")
             var children = [callee]
@@ -740,7 +739,7 @@ extension Binder {
                 arguments[i] = lentArgument(arguments[i], type.parameterTypes[i])
             }
 
-            checkArgumentMarker(syntaxes[i], type.isInOut(i) ? .InOut : .None, "argument \(i + 1)")
+            arguments[i] = marked(arguments[i], syntaxes[i], type.isInOut(i) ? .InOut : .None, "argument \(i + 1)")
             converted.append(convert(arguments[i], type.parameterTypes[i], arguments[i].syntax))
 
             // What the function does with a '@Sendable' closure is as unseen
@@ -770,6 +769,21 @@ extension Binder {
         }
 
         return BoundIndirectCall(node, type.returnType, callee, converted)
+    }
+
+    /// A closure that gives no value and never ends, as one whose result is
+    /// of this type.
+    static fn giving(_ result: TypeSymbol, _ closure: BoundClosure) -> BoundExpression {
+        guard let type = closure.type as? FunctionTypeSymbol, !result.isError, !type.returnType.equals(result) else {
+            return closure
+        }
+
+        let given = FunctionTypeSymbol(type.parameterTypes, result, isAsync: type.isAsync, thrownType: type.thrownType)
+        given.inOutParameters = type.inOutParameters
+        given.escapingParameters = type.escapingParameters
+        given.sendableParameters = type.sendableParameters
+        closure.symbol.returnTypeResolver = { result }
+        return BoundClosure(closure.syntax, given, closure.symbol, closure.captures, closure.body)
     }
 
     /// 'Pairs(4, 5)' for 'alias Pairs<T> = Pair<T, T>': what the alias's
@@ -1113,7 +1127,7 @@ extension Binder {
                 // What a closure gives, for a parameter of type 'F' or a
                 // '(T) -> R', says what F or R is for the closures after it.
                 if !pending.isEmpty && inferrable.contains(where: { strong.lookup($0) == none }) {
-                    substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType))
+                    substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, voids: false))
                     strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
                 }
             }
@@ -1160,15 +1174,13 @@ extension Binder {
             }
 
             if i < syntaxes.count {
-                checkArgumentMarker(syntaxes[i], taking.modifier, "'\(taking.name)'")
+                arguments[i] = marked(arguments[i], syntaxes[i], taking.modifier, "'\(taking.name)'")
             }
 
-            // 'f(move x)': the variable's value taken, not a copy of it.
-            if i < syntaxes.count, let parent = Compilation.syntaxParent(syntaxes[i].node), let argument = ArgumentSyntax.cast(parent),
-                argument.modifierToken?.kind == SableKind.MoveKeyword.raw,
-                arguments[i] is BoundLocalAccess || arguments[i] is BoundParameterAccess || arguments[i] is BoundTupleElementAccess
-                || arguments[i] is BoundFieldAccess && Copyability.isNoncopyable(arguments[i].type) {
-                arguments[i] = BoundUnaryOperator(arguments[i].syntax, arguments[i].type, .Move, arguments[i])
+            // One that gives nothing and never ends is of the result that
+            // the rest of the call says (#2495).
+            if let closure = arguments[i] as? BoundClosure, closure.givesNothing, let function = Binder.expand(wanted) as? FunctionTypeSymbol {
+                arguments[i] = Binder.giving(function.returnType, closure)
             }
 
             // A parameter type inference could not settle is reported below,
@@ -1357,6 +1369,16 @@ extension Binder {
             if let argument = substitution.lookup(typeParameter), let refusal = Copyability.refusal(typeParameter, argument, callee) {
                 error(.ERR_NoncopyableTypeArgument, syntax.span, refusal)
             }
+
+            // One the type made is written with was held to it there.
+            let isWritten = outer.lookup(typeParameter) != none && !resolved.typeParameters.contains(where: { $0 === typeParameter })
+            if !isWritten, let argument = substitution.lookup(typeParameter), let refusal = compilation.typeBinder.valueRefusal(typeParameter, argument, callee) {
+                error(.ERR_ValueGenericArgument, syntax.span, refusal)
+            }
+        }
+
+        if !resolved.typeParameters.isEmpty, let refusal = compilation.typeBinder.sizeRefusal(resolved, substitution) {
+            error(.ERR_ArrayCapacity, syntax.span, refusal)
         }
 
         if !uninferred {

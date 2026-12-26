@@ -908,3 +908,229 @@ fn theDominatorsOfABlockManyLeadToAreFoundInWorkThatGrowsWithThem() {
 
     expect(work[1] < 5 * work[0] && work[1] < 8 * 400, "\(work)")
 }
+
+// Every way from one to another was gone: six bases of sixteen took 32 s (#2330).
+@test
+fn whetherAnObjectsEndRunsADeinitIsAskedOnceOfEachTypeItLeadsTo() {
+    // Each class has an optional field of every other.
+    let n = 24
+    var text = ""
+    for i in 0..<n {
+        let fields = (0..<n).filter({ $0 != i }).map({ "f\($0): $Optional$C\($0)" })
+        text += "sil_enum Optional$C\(i) { Some($C\(i)), None }\n\nsil_class C\(i) { \(fields.joined(separator: ", ")) }\n\n"
+    }
+
+    let silModule = passInput(text + "sil @f : $(C0) -> () {\nbb0(%0 : $C0):\n  return\n}\n")
+    let type = require(silModule.find("f")).entry.arguments[0].type
+    var asking = DeinitQuestion()
+    expect(!silModule.mayRunDeinit(type, asking: &asking))
+    // The classes, and an optional of each.
+    expect(asking.seen.count == 2 * n, "\(asking.seen.count)")
+    var again = DeinitQuestion()
+    expect(!silModule.mayRunDeinit(type, asking: &again) && again.seen.isEmpty, "\(again.seen.count)")
+}
+
+/// A function, 'f', that makes an array of 'n' structs, each of a string of its own, as a table's literal is.
+fn records(_ n: Int) -> SilModule {
+    var text = "sil_struct R { id: $Int, name: $String }\n\nsil @f : $(Int) -> [R] {\nbb0(%0 : $Int):\n"
+    for i in 0..<n {
+        text += "  %\(2 * i + 1) = string_literal \"s\(i)\"\n  %\(2 * i + 2) = struct $R (%0, %\(2 * i + 1))\n"
+    }
+
+    let elements = (1...n).map({ "%\(2 * $0)" }).joined(separator: ", ")
+    return passInput(text + "  %\(2 * n + 1) = builtin \"array_literal\"(\(elements)) : $[R]\n  return %\(2 * n + 1)\n}\n")
+}
+
+// Where each is was looked for from the block's start: 20,000 took 31 s (#5124).
+@test
+fn structsGivenToALiteralAreLeftAloneInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [200, 800] {
+        let silModule = records(n)
+        work.append(ForwardCopies.forward(require(silModule.find("f"))).work)
+    }
+
+    expect(work[0] > 200 && work[1] < 5 * work[0], "\(work)")
+}
+
+/// A function, 'f', that passes an optional it makes to a block that switches on it, 'n' times over.
+fn switchedOn(_ n: Int) -> SilModule {
+    var text = "sil_class C { v: $Int }\n\nsil_enum Optional$C { Some($C), None }\n\nsil @f : $(@owned C, Bool) -> () {\nbb0(%0 : $C, %1 : $Bool):\n"
+    var next = 2
+    for i in 0..<n {
+        let b = 4 * i + 1
+        text += """
+              %\(next) = copy_value %0
+              %\(next + 1) = enum $Optional$C, #Some, %\(next)
+              br bb\(b)(%\(next + 1))
+            bb\(b)(%\(next + 2) : $Optional$C):
+              switch_enum [take] %\(next + 2), case #Some: bb\(b + 1), default bb\(b + 2)
+            bb\(b + 1)(%\(next + 3) : $C):
+              destroy_value %\(next + 3)
+              br bb\(b + 3)
+            bb\(b + 2):
+              br bb\(b + 3)
+            bb\(b + 3):
+
+            """
+        next += 4
+    }
+
+    return passInput(text + "  destroy_value %0\n  return\n}\n")
+}
+
+// The function was read whole for each: 2,000 took 15 s (#2324).
+@test
+fn optionalsPassedToASwitchAreFoldedInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = switchedOn(n)
+        let function = require(silModule.find("f"))
+        let uses = EnumUses(function)
+        expect(Simplify.foldBranches(function, uses))
+        expect(count(function, { $0 is EnumInst }) == 0)
+        function.removeUnreachableBlocks()
+        expect(count(function, { $0 is SwitchEnumInst }) == 0)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+        work.append(uses.work)
+    }
+
+    expect(work[0] > 50 && work[1] < 5 * work[0], "\(work)")
+}
+
+// One used by another too stays, and so does the switch it is passed to.
+@test
+fn anOptionalSomethingElseUsesIsNotFoldedAway() {
+    let silModule = passInput("""
+        sil_class C { v: $Int }
+
+        sil_enum Optional$C { Some($C), None }
+
+        sil @f : $(@owned C) -> Optional$C {
+        bb0(%0 : $C):
+          %1 = enum $Optional$C, #Some, %0
+          %2 = copy_value %1
+          br bb1(%1)
+        bb1(%3 : $Optional$C):
+          switch_enum [take] %3, case #Some: bb2, default bb3
+        bb2(%4 : $C):
+          destroy_value %4
+          br bb4
+        bb3:
+          br bb4
+        bb4:
+          return %2
+        }
+        """)
+    let function = require(silModule.find("f"))
+    expect(!Simplify.foldBranches(function))
+    expect(count(function, { $0 is EnumInst }) == 1 && count(function, { $0 is SwitchEnumInst }) == 1)
+}
+
+/// A function, 'f', of 'n' loops that each put the elements of an array it is
+/// given in another, or 'n' appends of one whole.
+fn handedOver(_ n: Int, loops: Bool) -> SilModule {
+    var text = "sil_class C { v: $Int }\n\nsil @f : $(*[C], (Int) -> [C]) -> () {\nbb0(%0 : $*[C], %1 : $(Int) -> [C]):\n  %2 = integer_literal $Int, 0\n  %3 = integer_literal $Int, 1\n"
+    var next = 4
+    if loops {
+        for i in 0..<n {
+            text += "  %\(next + 2 * i) = alloc_stack [unmanaged] $C\n  %\(next + 2 * i + 1) = alloc_stack $[C]\n"
+        }
+
+        next += 2 * n
+    }
+
+    for i in 0..<n {
+        if !loops {
+            text += """
+                  %\(next) = apply %1(%2) : $[C]
+                  %\(next + 1) = builtin "slice_of"(%\(next)) : $[C:]
+                  builtin "array_append_all"(%0, %\(next + 1)) : $()
+                  destroy_value %\(next + 1)
+                  destroy_value %\(next)
+                  br bb\(i + 1)
+                bb\(i + 1):
+
+                """
+            next += 2
+            continue
+        }
+
+        let (each, slot, b) = (2 * i + 4, 2 * i + 5, 3 * i + 1)
+        text += """
+              %\(next) = apply %1(%2) : $[C]
+              store %\(next) to [init] %\(slot)
+              br bb\(b)(%2)
+            bb\(b)(%\(next + 1) : $Int):
+              %\(next + 2) = load_borrow %\(slot)
+              %\(next + 3) = builtin "array_count"(%\(next + 2)) : $Int
+              end_borrow %\(next + 2)
+              %\(next + 4) = builtin "cmp_lt_Int"(%\(next + 1), %\(next + 3)) : $Bool
+              cond_br %\(next + 4), bb\(b + 1), bb\(b + 2)
+            bb\(b + 1):
+              %\(next + 5) = load_borrow %\(slot)
+              %\(next + 6) = builtin "array_get_borrowed"(%\(next + 5), %\(next + 1)) : $C
+              store %\(next + 6) to [assign] %\(each)
+              end_borrow %\(next + 5)
+              %\(next + 7) = load [copy] %\(each)
+              builtin "array_append"(%0, %\(next + 7)) : $()
+              %\(next + 8) = builtin "add_Int"(%\(next + 1), %3) : $Int
+              br bb\(b)(%\(next + 8))
+            bb\(b + 2):
+              destroy_addr %\(slot)
+
+            """
+        next += 9
+    }
+
+    if loops {
+        for i in 1...n {
+            text += "  dealloc_stack %\(2 * (n - i) + 5)\n  dealloc_stack %\(2 * (n - i) + 4)\n"
+        }
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// The uses were found again for each, and the way walked to the function's
+// end: 2,000 loops took 41 s, 4,000 appends 12 s (#2345).
+@test(arguments: [true, false])
+fn arraysHandedOverAreTakenApartInWorkThatGrowsWithThem(_ loops: Bool) {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = handedOver(n, loops: loops)
+        let function = require(silModule.find("f"))
+        let handed = require(loops ? TakeWalked.taken(function) : TakeAppended.taken(function))
+        let taken = loops ? "array_take_or_copy" : "array_append_taken"
+        expect(count(function, { ($0 as? BuiltinInst)?.name == taken }) == n)
+        expect(count(function, { ($0 as? BuiltinInst)?.name == "ref_is_unique" }) == (loops ? n : 0))
+        expect(count(function, { $0 is DestroyValueInst }) == 0)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+        work.append(handed.work)
+    }
+
+    expect(work[0] > 50 && work[1] < 5 * work[0], "\(work)")
+}
+
+// An array let go of on one way before the view, and on another after it.
+@test
+fn anArrayLetGoOfWhereItWasNotAppendedStaysWhole() {
+    let silModule = passInput("""
+        sil_class C { v: $Int }
+
+        sil @f : $(*[C], @owned [C], Bool) -> () {
+        bb0(%0 : $*[C], %1 : $[C], %2 : $Bool):
+          cond_br %2, bb1, bb2
+        bb1:
+          %3 = builtin "slice_of"(%1) : $[C:]
+          builtin "array_append_all"(%0, %3) : $()
+          destroy_value %3
+          br bb2
+        bb2:
+          destroy_value %1
+          return
+        }
+        """)
+    _ = TakeAppended.taken(require(silModule.find("f")))
+    expect(count(require(silModule.find("f")), { ($0 as? BuiltinInst)?.name == "array_append_taken" }) == 0)
+}

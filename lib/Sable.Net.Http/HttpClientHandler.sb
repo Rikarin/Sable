@@ -33,9 +33,15 @@ public final class HttpClientHandler: HttpHandler {
 
     let pool: ConnectionPool
 
+    /// How often no connection could be made, and why the last time, where a
+    /// request for which none could fails as `HttpUnconnected`, for one who
+    /// has another address to try; none where it does not.
+    let failures: Mutex<(Int, HttpError?)>?
+
     /// A handler of the options, its idle connections timed on the clock.
     public init<C: Clock>(options: HttpConnectionOptions = HttpConnectionOptions(), clock: C) {
         self.options = options
+        failures = none
         let start = clock.now()
         pool = ConnectionPool(
             idleTimeout: options.pooledConnectionIdleTimeout, lifetime: options.pooledConnectionLifetime, maxPerOrigin: options.maxConnectionsPerServer ?? Int.max,
@@ -45,6 +51,17 @@ public final class HttpClientHandler: HttpHandler {
     /// A handler of the options, on the monotonic clock.
     public convenience init(options: HttpConnectionOptions = HttpConnectionOptions()) {
         self.init(options: options, clock: MonotonicClock())
+    }
+
+    /// One of several that a balancer has, for the address of the options'
+    /// `connectTo`: a request it could make no connection for fails as
+    /// `Rejected(HttpUnconnected)`.
+    package init(balanced options: HttpConnectionOptions, now: @escaping @Sendable () -> Duration, sleep: @escaping @Sendable async (Duration) throws -> ()) {
+        self.options = options
+        failures = Mutex((0, none))
+        pool = ConnectionPool(
+            idleTimeout: options.pooledConnectionIdleTimeout, lifetime: options.pooledConnectionLifetime, maxPerOrigin: options.maxConnectionsPerServer ?? Int.max,
+            now: now, sleep: sleep)
     }
 
     deinit {
@@ -65,6 +82,29 @@ public final class HttpClientHandler: HttpHandler {
     /// requests they have, which fail: what closing a gRPC channel does.
     package fn endConnections() {
         pool.closeAll(ending: true)
+    }
+
+    /// The connections no request has closed: whether none is left.
+    package fn closeUnused() -> Bool {
+        return pool.closeUnused()
+    }
+
+    /// How often it connected with no connection open: each time after the
+    /// first, those before had ended.
+    package var timesConnected: Int => pool.state.withLock { $0.firsts }
+
+    /// The error of a request for which no connection could be made, as it
+    /// is told.
+    fn unconnected(_ error: HttpError) -> HttpError {
+        guard let failures else {
+            return error
+        }
+
+        if !Task.isCanceled {
+            failures.withLock { $0 = ($0.0 + 1, error) }
+        }
+
+        return .Rejected(HttpUnconnected(error))
     }
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
@@ -469,6 +509,7 @@ public final class HttpClientHandler: HttpHandler {
         let mayBeHttp2 = options.allowHttp2 && (request.isSecure && !pool.knowsNoHttp2(key) || request.version >= .Http2 && request.versionPolicy != .OrLower)
         var isOpening = false
         if mayBeHttp2 {
+            let failed = failures?.withLock { $0.0 } ?? 0
             do {
                 try await pool.enterOpening(key)
             } catch {
@@ -491,6 +532,18 @@ public final class HttpClientHandler: HttpHandler {
                 }
 
                 return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
+            }
+
+            // The one this waited for could not connect: nor does this, whose
+            // sender has another address to go to.
+            let (times, why) = failures?.withLock { $0 } ?? (0, none)
+            if times != failed {
+                pool.leaveOpening(key)
+                if reserved {
+                    pool.release(key)
+                }
+
+                throw .Rejected(HttpUnconnected(why!))
             }
 
             // Learned by the request this one waited for: there is nothing to
@@ -517,7 +570,7 @@ public final class HttpClientHandler: HttpHandler {
                 pool.release(key)
             }
 
-            throw error
+            throw unconnected(error)
         }
 
         if let http2 = opened.http2 {
@@ -547,7 +600,7 @@ public final class HttpClientHandler: HttpHandler {
 
         if request.version >= .Http2 && request.versionPolicy != .OrLower {
             opened.http1!.close()
-            throw .VersionUnavailable(.Http2)
+            throw unconnected(.VersionUnavailable(.Http2))
         }
 
         guard let response = try await sendHttp1(opened.http1!, request, key, proxy, repeats: false) else {
@@ -1137,6 +1190,20 @@ public final class HttpClientHandler: HttpHandler {
         var result = HttpResponse(response.status, headers: response.headers, body: body)
         result.version = response.version
         return result
+    }
+}
+
+/// Why no connection could be made for a request, none of which was sent
+/// then: another address may be tried.
+package struct HttpUnconnected: Error {
+    package let error: HttpError
+
+    init(_ error: HttpError) {
+        self.error = error
+    }
+
+    package fn description() -> String {
+        return error.description()
     }
 }
 

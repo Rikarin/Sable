@@ -204,7 +204,7 @@ public final class SemanticModel {
     /// no body: the function a witness table's entry for it stands for,
     /// which unspecialized generic code calls (#297). Made once, apart from
     /// the accessors that have bodies. An abstract class's abstract
-    /// property has one too: the slot its overrides fill.
+    /// property or subscript has one too: the slot its overrides fill.
     public fn getRequirementAccessor(_ accessor: AccessorSyntax) -> FunctionSymbol? {
         if let known = requirementAccessors[accessor.node] {
             return known
@@ -219,21 +219,16 @@ public final class SemanticModel {
             return none
         }
 
-        if let declaration = FieldDeclarationSyntax.cast(owner), let field = compilation.getDeclaredSymbol(declaration.node) as? FieldSymbol,
-            let type = field.containingSymbol as? NamedTypeSymbol {
-            if type.typeKind == .Protocol || field.isAbstract && !field.isStatic && type.typeKind == .Class {
-                return accessorFunction(accessor, field, field.type, requirement: true)
-            }
-
+        guard FieldDeclarationSyntax.cast(owner) != none || SubscriptDeclarationSyntax.cast(owner) != none, let member = compilation.getDeclaredSymbol(owner),
+            let type = member.containingSymbol as? NamedTypeSymbol, type.typeKind == .Protocol || type.typeKind == .Class && member.isAbstractMember else {
             return none
         }
 
-        if let declaration = SubscriptDeclarationSyntax.cast(owner), declaration.expressionBody == none,
-            let indexer = compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol, let type = indexer.containingSymbol as? NamedTypeSymbol, type.typeKind == .Protocol {
+        if let indexer = member as? FunctionSymbol {
             return accessorFunction(accessor, indexer, indexer.returnType, requirement: true)
         }
 
-        return none
+        return (member as? FieldSymbol).map({ accessorFunction(accessor, $0, $0.type, requirement: true) })
     }
 
     /// The symbol a declaration introduced, or the one a name or an
@@ -744,7 +739,7 @@ public final class SemanticModel {
         boundWrites += 1
         collect(binder, body)
         diagnostics.append(contentsOf: CompileTimeRules.checkBody(body, main))
-        recordComptime(body, main)
+        recordComptime(body, main.containingSymbol!)
     }
 
     /// A body of the file's begun and ended, to what shows the check as it
@@ -947,11 +942,20 @@ public final class SemanticModel {
 
         collect(binder, bound[declaration])
 
-        // What runs in the compiler: a const fn's body, a comptime block.
-        if let made = bound[declaration] {
-            diagnostics.append(contentsOf: CompileTimeRules.checkBody(made, function))
-            recordComptime(made, function)
+        checkComputed(bound[declaration], function)
+    }
+
+    /// What runs in the compiler of a function's body, or an accessor's: a
+    /// const one's, and a 'comptime' block.
+    fn checkComputed(_ body: BoundNode?, _ function: FunctionSymbol) {
+        guard let made = body else {
+            return
         }
+
+        diagnostics.append(contentsOf: CompileTimeRules.checkBody(made, function))
+        // An accessor's is a function of the type its property is of.
+        let owner = function.functionKind == .Accessor ? function.containingSymbol! : function
+        recordComptime(made, owner.containingSymbol!)
     }
 
     /// The body a member declaration carries, a block or an expression.
@@ -977,14 +981,14 @@ public final class SemanticModel {
 
     /// Each 'comptime' block in a body, as a function of its own: it runs as
     /// the program is compiled, apart from the function it is written in.
-    fn recordComptime(_ node: BoundNode, _ function: FunctionSymbol) {
+    fn recordComptime(_ node: BoundNode, _ owner: Symbol) {
         if let block = node as? BoundScopedBlock, block.scopeKind == .Comptime {
-            comptime[block.syntax] = (function: comptimeFunction(block.syntax, function.containingSymbol!), body: block.body)
+            comptime[block.syntax] = (function: comptimeFunction(block.syntax, owner), body: block.body)
             return
         }
 
         for child in node.children {
-            recordComptime(child, function)
+            recordComptime(child, owner)
         }
     }
 
@@ -1326,9 +1330,7 @@ public final class SemanticModel {
         }
 
         collect(binder, bound[accessor.node])
-        if function.isConst, let made = bound[accessor.node] {
-            diagnostics.append(contentsOf: CompileTimeRules.checkBody(made, function))
-        }
+        checkComputed(bound[accessor.node], function)
     }
 
     /// A bodiless 'get' or 'set' of a property kept in 'field'.

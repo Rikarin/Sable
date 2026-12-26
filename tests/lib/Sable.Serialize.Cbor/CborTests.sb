@@ -55,11 +55,11 @@ fn wroteAs(_ conformance: CborConformance, _ body: (CborEncoder) throws(Serializ
 }
 
 // The error the bytes do not parse by; "" when they parse.
-fn refusal(_ hex: String, depth: Int = 128, conformance: CborConformance = .Lax) -> String {
+fn refusal(_ hex: String, depth: Int = SerializeLimits.maximumDepth, conformance: CborConformance = .Lax) -> String {
     return refusal(of: bytes(hex), depth: depth, conformance: conformance)
 }
 
-fn refusal(of bytes: U8[], depth: Int = 128, conformance: CborConformance = .Lax) -> String {
+fn refusal(of bytes: U8[], depth: Int = SerializeLimits.maximumDepth, conformance: CborConformance = .Lax) -> String {
     do {
         _ = try CborValue.parse(bytes, maximumDepth: depth, conformance: conformance)
         return ""
@@ -69,7 +69,7 @@ fn refusal(of bytes: U8[], depth: Int = 128, conformance: CborConformance = .Lax
 }
 
 // Whether the reader comes to the same end as the parser.
-fn tokens(_ bytes: U8[], depth: Int = 128) throws(SerializeError) -> CborToken[] {
+fn tokens(_ bytes: U8[], depth: Int = SerializeLimits.maximumDepth) throws(SerializeError) -> CborToken[] {
     var reader = CborReader(bytes, maximumDepth: depth)
     var all: CborToken[] = []
     while let token = try reader.next() {
@@ -611,16 +611,16 @@ fn nestingIsBounded() {
     for byte in [0x81, 0x9F, 0xC1, 0xA1] as U8[] {
         var hostile: U8[] = []
         hostile.append(repeating: byte, count: 1000000)
-        assertEqual(refusal(of: hostile), "not CBOR: nested more than 128 deep at byte 128")
+        assertEqual(refusal(of: hostile), "not CBOR: nested more than 512 deep at byte 512")
         require((try? tokens(hostile)) == none)
     }
 
     var deep: U8[] = []
-    deep.append(repeating: 0x81, count: 128)
+    deep.append(repeating: 0x81, count: 512)
     deep.append(0xF6)
     assertEqual(refusal(of: deep), "")
-    expect(!refusal(of: deep, depth: 127).isEmpty)
-    expect((try? tokens(deep, depth: 127)) == none)
+    expect(!refusal(of: deep, depth: 511).isEmpty)
+    expect((try? tokens(deep, depth: 511)) == none)
     expect((try? tokens(deep)) != none)
 }
 
@@ -731,4 +731,51 @@ fn strictWritesNoMapAReaderWouldRefuse() throws {
     expectThrows { _ = try value.bytes(conformance: .Strict) }
     let once = try CborValue.parse(bytes("a2a20102030401a20304010302"))
     assertEqual(Hex.encode(try once.bytes(conformance: .Strict)), "a2a20102030401a20304010302")
+}
+
+@derive(Serializable)
+struct Unordered {
+    var y: Int
+    var x: Int
+}
+
+@test
+fn sortingAMapsKeysCostsNothingForWhatIsBeforeIt() throws {
+    // By the bytes allocated, which were the whole document's for each map.
+    let small = unordered(1000)
+    let large = unordered(4000)
+    let first = try! Cbor.encode(small, conformance: .Deterministic)
+    expect(Hex.encode(first[0..<11].toArray()) == "9903e8a2617800617900a2")
+    Runtime.countMemory(true)
+    let start = MemoryStatistics.current().bytesAllocated
+    _ = try! Cbor.encode(small, conformance: .Deterministic)
+    let middle = MemoryStatistics.current().bytesAllocated
+    _ = try! Cbor.encode(large, conformance: .Deterministic)
+    let few = middle - start
+    let many = MemoryStatistics.current().bytesAllocated - middle
+    Runtime.countMemory(false)
+    expect(many < few * 8, "\(few) bytes, then \(many)")
+}
+
+fn unordered(_ count: Int) -> Unordered[] {
+    return (0..<count).map { Unordered(y: $0, x: $0) }
+}
+
+@test
+fn anArrayIsReadWithoutADecoderForEachElement() throws {
+    let numbers = (0..<5000).toArray()
+    let bytes = try! Cbor.encode(numbers)
+    var read: Int[] = []
+    expect(allocations(during: () => { read = try! Cbor.decode(Int[].self, from: bytes) }) < 50)
+    expect(read == numbers)
+    let mixed = try! Cbor.encode([["a": 1], ["a": -2], ["b": 3]])
+    let maps = try! Cbor.decode([String: Int][].self, from: mixed)
+    expect(maps.count == 3 && maps[1]["a"] == -2 && maps[2]["b"] == 3)
+    // An error says which.
+    do {
+        _ = try Cbor.decode(Int[][].self, from: try! Cbor.encode([["x"]]))
+        expect(numbers.isEmpty)
+    } catch {
+        expect("\(error)".contains("$[0][0]"))
+    }
 }

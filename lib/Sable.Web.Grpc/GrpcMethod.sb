@@ -38,7 +38,7 @@ public final class GrpcMethod {
         return GrpcMethod(path, oneResponse: true, { (stream, context) throws in
             let request = try await GrpcMethod.single(stream, Request.self)
             let response = try await handle(request, context)
-            try await stream.send(message: response)
+            try await stream.sender.send(message: response)
         })
     }
 
@@ -46,7 +46,7 @@ public final class GrpcMethod {
     public static fn serverStreaming<Request: ProtoCodable, Response: ProtoCodable>(_ path: String, _ handle: @escaping @Sendable async (Request, GrpcResponseWriter<Response>, GrpcContext) throws -> ()) -> GrpcMethod {
         return GrpcMethod(path, { (stream, context) throws in
             let request = try await GrpcMethod.single(stream, Request.self)
-            try await handle(request, GrpcResponseWriter(stream), context)
+            try await handle(request, GrpcResponseWriter(stream.sender), context)
         })
     }
 
@@ -55,14 +55,14 @@ public final class GrpcMethod {
     public static fn clientStreaming<Request: ProtoCodable, Response: ProtoCodable>(_ path: String, _ handle: @escaping @Sendable async (GrpcRequests<Request>, GrpcContext) throws -> Response) -> GrpcMethod {
         return GrpcMethod(path, oneResponse: true, { (stream, context) throws in
             let response = try await handle(GrpcRequests(stream), context)
-            try await stream.send(message: response)
+            try await stream.sender.send(message: response)
         })
     }
 
     /// A method of streams both ways.
     public static fn duplex<Request: ProtoCodable, Response: ProtoCodable>(_ path: String, _ handle: @escaping @Sendable async (GrpcRequests<Request>, GrpcResponseWriter<Response>, GrpcContext) throws -> ()) -> GrpcMethod {
         return GrpcMethod(path, { (stream, context) throws in
-            try await handle(GrpcRequests(stream), GrpcResponseWriter(stream), context)
+            try await handle(GrpcRequests(stream), GrpcResponseWriter(stream.sender), context)
         })
     }
 
@@ -93,8 +93,11 @@ public final class GrpcMethod {
 
         let record = Instrumentation.isRecording ? GrpcServerRecord(request, path) : none
 
-        // A stream of the client's comes when it comes.
+        // A stream of the client's comes when it comes, and is as long as it
+        // is: what is held of it is one message, no longer than the options
+        // say. A call of one request reads no further than that either.
         request.minBodyDataRate = none
+        request.maxBodySize = none
         // gRPC-Web's calls are answered in their own mode, their trailers
         // the body's last frame.
         let web = GrpcWebMode.of(type)
@@ -121,6 +124,13 @@ public final class GrpcMethod {
             timeout = GrpcCallOptions.parseTimeout(text)
         }
 
+        var interceptors = options.interceptors
+        if var ofAll = context.item(GrpcApplicationInterceptors.itemKey, as: GrpcApplicationInterceptors.self)?.all {
+            ofAll.append(contentsOf: interceptors)
+            interceptors = ofAll
+        }
+
+        let around = interceptors
         let grpc = GrpcContext(context, path, timeout, compressResponses: options.compressResponses)
         let acceptsGzip = request.headers.hasToken("gzip", in: "grpc-accept-encoding")
         var source: any AsyncReader = request.body
@@ -138,16 +148,16 @@ public final class GrpcMethod {
             body = HttpBody(stream: pipe.reader, contentType: contentType)
         }
 
-        let stream = GrpcServerStream(GrpcFrameReader(source, maxMessageSize: options.maxReceiveMessageSize, encoding: encoding), writer, body, grpc, acceptsGzip: acceptsGzip, web: web)
+        let stream = GrpcServerStream(GrpcFrameReader(source, maxMessageSize: options.maxReceiveMessageSize, encoding: encoding), body, GrpcServerSender(writer, grpc, acceptsGzip: acceptsGzip, web: web))
         let outcome = Oneshot<GrpcStatus>()
         // The call's context may be shared. The stream may not: its reader is
         // the method's task's alone, and the rest of it is used in turns.
         let work = unsafe {
             Task.detached {
                 if let record = record {
-                    outcome.send(await record.within { await method.answer(stream, grpc, options, record) })
+                    outcome.send(await record.within { await method.answer(stream, grpc, options, around, record) })
                 } else {
-                    outcome.send(await method.answer(stream, grpc, options, none))
+                    outcome.send(await method.answer(stream, grpc, options, around, none))
                 }
             }
         }
@@ -197,7 +207,7 @@ public final class GrpcMethod {
             }
         }
 
-        let started = await stream.ready.receive() ?? false
+        let started = await stream.sender.ready.receive() ?? false
         if !grpc.isOver {
             context.keepServices(for: grpc)
         }
@@ -211,19 +221,33 @@ public final class GrpcMethod {
         return GrpcMethod.trailersOnly(status, headers, grpc)
     }
 
-    /// The status the method ends the call with, the interceptors asked
-    /// first.
-    fn answer(_ stream: GrpcServerStream, _ context: GrpcContext, _ options: GrpcServiceOptions, _ record: GrpcServerRecord?) async -> GrpcStatus {
+    /// The method run within the interceptors from the one at the index on.
+    fn call(_ stream: GrpcServerStream, _ context: GrpcContext, _ interceptors: (any GrpcServerInterceptor)[], _ at: Int) async throws {
+        if at == interceptors.count {
+            try await run(stream, context)
+            return
+        }
+
+        try await interceptors[at].intercept(context) { try await self.call(stream, context, interceptors, at + 1) }
+    }
+
+    /// The status the method, and the interceptors around it, end the call
+    /// with.
+    fn answer(
+        _ stream: GrpcServerStream, _ context: GrpcContext, _ options: GrpcServiceOptions, _ interceptors: (any GrpcServerInterceptor)[], _ record: GrpcServerRecord?
+    ) async -> GrpcStatus {
         defer {
             context.methodEnded()
         }
 
         do {
-            for interceptor in options.interceptors {
-                try await interceptor.intercept(context)
+            try await call(stream, context, interceptors, 0)
+            // An interceptor may have kept what went wrong to itself, or not
+            // run the method.
+            if oneResponse && !interceptors.isEmpty && !context.state.withLock({ $0.started }) {
+                return GrpcStatus(.internalError, "the call has no response")
             }
 
-            try await run(stream, context)
             return GrpcStatus(.ok)
         } catch {
             if let given = error as? GrpcStatus {
@@ -257,8 +281,8 @@ public final class GrpcMethod {
             trailers.set(field.name, field.value)
         }
 
-        if stream.web != none {
-            frames.append(contentsOf: stream.encoded(GrpcServerStream.webTrailers(trailers)))
+        if stream.sender.web != none {
+            frames.append(contentsOf: stream.sender.encoded(GrpcServerStream.webTrailers(trailers)))
             return HttpResponse(.ok, headers: headers, body: HttpBody(bytes: frames, contentType: contentType))
         }
 

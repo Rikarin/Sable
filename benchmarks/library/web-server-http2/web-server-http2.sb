@@ -1,0 +1,119 @@
+module WebServerHttp2Bench
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+import Sable.Web.Server
+
+// HttpServer over HTTP/2 of prior knowledge on loopback, a server and a
+// client in one process: the client opens a connection and sends so many
+// GETs, sixteen streams at a time, and reads every response. "small" is
+// answered "Hello, World!" as text/plain; "large" 64 KiB of bytes. What it
+// comes to is the bytes of the DATA the client read; it reads the frames'
+// heads and nothing in them, as the .NET port does, so that what is measured
+// is the server.
+
+/// The client's preface, its SETTINGS of the largest windows, and the
+/// connection's opened.
+fn opening() -> U8[] {
+    var bytes = Http2Frame.clientPreface
+    var settings = Http2Settings()
+    settings.initialWindowSize = 0x7FFFFFFF
+    bytes.append(contentsOf: settings.frame().encoded())
+    bytes.append(contentsOf: Http2Frame.windowUpdate(0, 0x7FFF0000).encoded())
+    return bytes
+}
+
+/// GET of the path, on the stream: HPACK's static fields, and the path and
+/// the authority written out.
+fn request(_ id: Int, _ path: String) -> U8[] {
+    var block: U8[] = [0x82, 0x86, 0x04, U8(path.utf8Count)]
+    block.append(contentsOf: path.utf8Bytes())
+    block.append(contentsOf: [0x01, 9])
+    block.append(contentsOf: "localhost".utf8Bytes())
+    return Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: id, payload: block).encoded()
+}
+
+fn run(_ port: Int, _ path: String, _ requests: Int) async -> String {
+    let stream = try! await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    var buffer = U8[](repeating: 0, count: 65536)
+    var head = U8[](repeating: 0, count: 9)
+    var headHeld = 0
+    var toSkip = 0
+    var total = 0
+    var sent = 0
+    var batch = opening()
+    while sent < requests {
+        let count = requests - sent < 16 ? requests - sent : 16
+        for i in 0..<count {
+            batch.append(contentsOf: request((sent + i) * 2 + 1, path))
+        }
+
+        try! await stream.write(batch)
+        batch = []
+        var ended = 0
+        while ended < count {
+            let got = try! await stream.read(into: &buffer[0...])
+            if got == 0 {
+                return "closed"
+            }
+
+            var at = 0
+            while at < got {
+                if toSkip > 0 {
+                    let skipped = got - at < toSkip ? got - at : toSkip
+                    at += skipped
+                    toSkip -= skipped
+                    continue
+                }
+
+                head[headHeld] = buffer[at]
+                headHeld += 1
+                at += 1
+                if headHeld == 9 {
+                    headHeld = 0
+                    toSkip = Int(head[0]) << 16 | Int(head[1]) << 8 | Int(head[2])
+                    if head[3] == 0 {
+                        total += toSkip
+                    }
+
+                    if head[3] <= 1 && (head[4] & 1) == 1 {
+                        ended += 1
+                    } else if head[3] == 4 && (head[4] & 1) == 0 {
+                        batch.append(contentsOf: Http2Frame(.settings, flags: Http2Frame.ack).encoded())
+                    }
+                }
+            }
+        }
+
+        sent += count
+    }
+
+    stream.close()
+    return "\(total)"
+}
+
+@bench(arguments: [("small", 4096), ("large", 256)])
+fn measure(_ b: Bencher, _ mode: String, _ requests: Int) async {
+    let large = U8[](repeating: 0x78, count: 65536)
+    let options = HttpServerOptions(endpoints: [.loopback(port: 0)])
+    let server = HttpServer(options: options) { request in
+        if request.path == "/large" {
+            return HttpResponse(.ok, body: HttpBody(bytes: large, contentType: "application/octet-stream"))
+        }
+
+        return HttpResponse(.ok, body: HttpBody(text: "Hello, World!"))
+    }
+
+    try! await server.start(cancellation: CancellationToken.never)
+    let stop = CancellationTokenSource()
+    let token = stop.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    let port = server.ports[0]
+    let path = "/" + mode
+    b.check(await b.iterateAsync { await run(port, path, requests) })
+    stop.cancel()
+    await serving.value
+}

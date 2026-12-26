@@ -230,6 +230,7 @@ public struct ConformanceChecker {
         ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core), program)
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
+        ConformanceChecker.checkLeftAbstract(type, diagnostics)
         ConformanceChecker.checkRequiredInitializers(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
     }
@@ -554,7 +555,7 @@ public struct ConformanceChecker {
                 made.parameters.count == required.parameters.count && (0..<made.parameters.count).allSatisfy { i in
                     let given = made.parameters[i]
                     let asked = required.parameters[i]
-                    return (given.label ?? given.name) == (asked.label ?? asked.name) && (seen.apply(asked.type).equals(given.type) || given.type.isError)
+                    return given.acceptedLabel == asked.acceptedLabel && (seen.apply(asked.type).equals(given.type) || given.type.isError)
                 }
             }
 
@@ -622,6 +623,44 @@ public struct ConformanceChecker {
     /// 'Drawable.render'; a subscript by its indices, 'subscript(row: Int)'.
     static fn memberName(_ function: FunctionSymbol) -> String {
         return function.functionKind == .Subscript ? Binder.signature(function) : function.writtenName
+    }
+
+    /// A class that is not 'abstract' gives every member its base classes
+    /// leave to it: a call would find no code (#2650).
+    static fn checkLeftAbstract(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        guard type.typeKind == .Class, !type.isAbstract else {
+            return
+        }
+
+        var given = Set<Symbol>()
+        var at: NamedTypeSymbol? = type.originalDefinition
+        while let current = at {
+            for member in current.members {
+                if member.isAbstractMember && current !== type.originalDefinition && !given.contains(member) {
+                    let name = (member as? FunctionSymbol).map({ ConformanceChecker.memberName($0) }) ?? member.name
+                    ConformanceChecker.report(
+                        diagnostics,
+                        .ERR_AbstractMemberLeftOut,
+                        type,
+                        "'\(type.name)' leaves out '\(current.name).\(name)', which is 'abstract': override it, or make '\(type.name)' 'abstract' too",
+                        member.declaredHere("declared 'abstract' here")
+                    )
+                }
+
+                guard (member as? FunctionSymbol)?.isOverride ?? (member as? FieldSymbol)?.isOverride ?? false else {
+                    continue
+                }
+
+                // One that overrides nothing was reported: it was meant for one of these.
+                guard let replaced = ConformanceChecker.overridden(current, member) else {
+                    return
+                }
+
+                given.insert(replaced)
+            }
+
+            at = current.baseTypes.compactMap({ $0 as? NamedTypeSymbol }).first(where: { $0.typeKind == .Class })?.originalDefinition
+        }
     }
 
     /// 'override' is required where a member replaces a base one, and
@@ -1271,13 +1310,28 @@ public struct ConformanceChecker {
     /// slot, or, not 'dispatched', one that takes none and so is replaced by
     /// nothing. One the class does not see it does not replace, whatever its
     /// name (#2149): with 'unseenBy', the class, that one alone is found.
-    static fn findOverridden(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ outer: TypeSubstitution? = none, dispatched: Bool = true, unseenBy subclass: NamedTypeSymbol? = none, seenBy viewer: NamedTypeSymbol? = none) -> Overridden? {
+    ///
+    /// A subscript's index may be called by its name, so one of the same
+    /// names is the one replaced. Where a class has none, it is the one that
+    /// is called alike with no name written, 'subscript(i: Int)' by
+    /// 'subscript(index: Int)', if there is one and the class does not
+    /// replace it by its names (#4278).
+    static fn findOverridden(
+        _ type: NamedTypeSymbol,
+        _ function: FunctionSymbol,
+        _ outer: TypeSubstitution? = none,
+        dispatched: Bool = true,
+        unseenBy subclass: NamedTypeSymbol? = none,
+        seenBy viewer: NamedTypeSymbol? = none,
+        byNames: Bool = true
+    ) -> Overridden? {
         for baseType in type.baseTypes {
             guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
                 continue
             }
 
             let seen = TypeSubstitution.forType(baseClass)
+            var alike: FunctionSymbol[] = []
 
             for candidate in baseClass.members(named: function.name) {
                 guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
@@ -1285,37 +1339,44 @@ public struct ConformanceChecker {
                     continue
                 }
 
-                if other.parameters.count != function.parameters.count {
+                // Its labels too: 'move(to:)' does not override 'move(by:)'
+                // (#812).
+                if !ConformanceChecker.takesSame(function, as: other, seen) || !(byNames ? function.acceptsLabels(of: other) : ConformanceChecker.sameLabels(function, other)) {
                     continue
                 }
 
-                var matches = true
-                for i in 0..<other.parameters.count {
-                    // In the base's terms as this class names it: 'GDer:
-                    // GBase<Int>' overrides 'take(_ x: T)' with 'take(_ x: Int)'.
-                    // Its labels too: 'move(to:)' does not override
-                    // 'move(by:)' (#812).
-                    let label = other.parameters[i].label ?? other.parameters[i].name
-                    if label == (function.parameters[i].label ?? function.parameters[i].name)
-                        && seen.apply(other.parameters[i].type).equals(function.parameters[i].type) {
-                        continue
-                    }
-
-                    matches = false
-                    break
-                }
-
-                if matches {
+                if byNames {
                     return Overridden(method: other, seen: seen)
                 }
+
+                alike.append(other)
             }
 
-            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type) {
+            if let only = alike.first {
+                let replacedByNames = (viewer ?? type).members(named: function.name).contains(where: { member in
+                    (member as? FunctionSymbol).map({ $0 !== function && $0.acceptsLabels(of: only) && ConformanceChecker.takesSame($0, as: only, seen) }) ?? false
+                })
+
+                return alike.count == 1 && !replacedByNames ? Overridden(method: only, seen: seen) : none
+            }
+
+            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type, byNames: byNames) {
                 return inherited
             }
         }
 
+        if byNames && viewer == none && function.functionKind == .Subscript {
+            return ConformanceChecker.findOverridden(type, function, outer, dispatched: dispatched, unseenBy: subclass, byNames: false)
+        }
+
         return none
+    }
+
+    /// Whether a function takes the types one of a base class does, in the
+    /// base's terms as this class names it: 'GDer: GBase<Int>' overrides
+    /// 'take(_ x: T)' with 'take(_ x: Int)'.
+    static fn takesSame(_ function: FunctionSymbol, as other: FunctionSymbol, _ seen: TypeSubstitution) -> Bool {
+        return function.parameters.count == other.parameters.count && zip(function.parameters, other.parameters).allSatisfy({ seen.apply($0.1.type).equals($0.0.type) })
     }
 
     /// What 'conformer' makes 'associated': a member of that name (an alias
@@ -2001,7 +2062,8 @@ public struct ConformanceChecker {
                 return
             }
 
-            if !ConformanceChecker.isSeen(type, proto, site, candidate, candidate.declaredAccessibility, diagnostics) {
+            if !ConformanceChecker.isSeen(type, proto, site, candidate, candidate.declaredAccessibility, diagnostics)
+                || requirement.hasSetter && !ConformanceChecker.isSeen(type, proto, site, candidate, candidate.setterAccessibility ?? candidate.declaredAccessibility, diagnostics, setter: true) {
                 return
             }
 

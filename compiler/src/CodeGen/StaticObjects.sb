@@ -324,7 +324,7 @@ final class Shapes {
     let function: SilFunction
 
     /// The blocks in a loop: an object made in one is made more than once.
-    var looping: Set<SilBlock> = Set()
+    let loops: LoopBlocks
 
     /// Each instruction's place: its block, and its index there.
     var places: Dictionary<SilValue, (block: SilBlock, index: Int)> = [:]
@@ -332,40 +332,29 @@ final class Shapes {
     /// The instructions that use each value.
     var users: Dictionary<SilValue, SilInstruction[]> = [:]
 
+    /// The addresses taken of each global, by its name.
+    var addresses: Dictionary<String, GlobalAddrInst[]> = [:]
+
+    /// How many instructions and addresses were looked at: what a test
+    /// bounds the work by.
+    var work: Int = 0
+
     init(_ function: SilFunction) {
         self.function = function
+        loops = LoopBlocks(function)
         for block in function.blocks {
+            work += block.instructions.count
             for (index, instruction) in block.instructions.enumerated() {
                 places[instruction] = (block: block, index: index)
+                if let address = instruction as? GlobalAddrInst {
+                    addresses[address.global, default: []].append(address)
+                }
+
                 for operand in instruction.operands {
                     users[operand, default: []].append(instruction)
                 }
             }
         }
-
-        for block in function.blocks {
-            if Shapes.reaches(block.successors, block) {
-                looping.insert(block)
-            }
-        }
-    }
-
-    /// Whether 'target' is reached from any of 'starts'.
-    static fn reaches(_ starts: SilBlock[], _ target: SilBlock) -> Bool {
-        var seen = Set<SilBlock>()
-        var work = starts
-        while !work.isEmpty {
-            let next = work.removeLast()
-            if next === target {
-                return true
-            }
-
-            if seen.insert(next) {
-                work.append(contentsOf: next.successors)
-            }
-        }
-
-        return false
     }
 
     fn usersOf(_ value: SilValue) -> SilInstruction[] {
@@ -381,39 +370,34 @@ final class Shapes {
             return false
         }
 
-        return !looping.contains(place.block)
+        return !loops.contains(place.block)
     }
 
     /// The one store of the global's value, made once, where every other use
     /// of the global only reads it or checks access to it.
     fn onlyStore(_ global: String) -> StoreInst? {
         var found: StoreInst? = none
-        for block in function.blocks {
-            for instruction in block.instructions {
-                guard let address = instruction as? GlobalAddrInst, address.global == global else {
+        for address in addresses[global] ?? [] {
+            work += 1
+            for user in usersOf(address) {
+                if let store = user as? StoreInst, store.address === address {
+                    if found != none || !once(store) {
+                        return none
+                    }
+
+                    found = store
                     continue
                 }
 
-                for user in usersOf(address) {
-                    if let store = user as? StoreInst, store.address === address {
-                        if found != none || !once(store) {
-                            return none
-                        }
-
-                        found = store
-                        continue
-                    }
-
-                    if user is LoadBorrowInst || (user is LoadInst && (user as LoadInst).kind != .Take) {
-                        continue
-                    }
-
-                    if let builtin = user as? BuiltinInst, builtin.name == "access_check_modify" || builtin.name == "access_check_read" {
-                        continue
-                    }
-
-                    return none
+                if user is LoadBorrowInst || (user is LoadInst && (user as LoadInst).kind != .Take) {
+                    continue
                 }
+
+                if let builtin = user as? BuiltinInst, builtin.name == "access_check_modify" || builtin.name == "access_check_read" {
+                    continue
+                }
+
+                return none
             }
         }
 

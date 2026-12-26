@@ -542,7 +542,7 @@ extension Binder {
     /// on another target, as 'CLong' is, whose answer is only this target's.
     fn checkCastOutcome(_ syntax: SyntaxNode, _ operand: BoundExpression, _ asked: TypeSyntax, _ target: TypeSymbol, _ written: String) {
         let source = operand.type
-        let succeeds = !(source is OptionalTypeSymbol) && !(target is OptionalTypeSymbol) && Binder.isAlwaysA(conversions.classify(source, target, false)) && !isOnlyVariantly(source, target)
+        let succeeds = !(source is OptionalTypeSymbol) && !(target is OptionalTypeSymbol) && Binder.isAlwaysA(conversions.classify(source, target, false))
         if (succeeds || !canBeOneAnother(source, target)) && dependsOnTarget(syntax, operand, asked) {
             return
         }
@@ -662,17 +662,6 @@ extension Binder {
     /// the same type, a base class, an existential, a union with it.
     static fn isAlwaysA(_ kind: ConversionKind?) -> Bool {
         return kind == .Identity || kind == .Upcast || kind == .Existential || kind == .UnionInjection
-    }
-
-    /// Whether a type converts to an existential by variance alone: a test
-    /// made as the program runs asks for a conformance the value's type
-    /// declares, and finds none (docs/03 §3.4).
-    fn isOnlyVariantly(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
-        guard let existential = target as? ExistentialTypeSymbol, existential.metatypeOf == none else {
-            return false
-        }
-
-        return !Conversions.satisfies(source, existential.constraint, conversions.equivalence) && conversions.conformsVariantly(source, existential.constraint, conversions.equivalence)
     }
 
     fn castAlwaysSucceeds(_ syntax: SyntaxNode, _ source: TypeSymbol, _ target: TypeSymbol, _ written: String) {
@@ -820,6 +809,48 @@ extension Binder {
                 [TextChange(TextSpan(start: token.span.start, length: argument.node.span.start - token.span.start), "")]
             ))
         }
+    }
+
+    /// An argument as its marker says it is given, checked: 'move x' is the
+    /// variable's value taken, not a copy of it. Asked by every kind of call:
+    /// of a function, of a value, of a union's case and of '.Some' (#2462).
+    fn marked(_ argument: BoundExpression, _ syntax: ExpressionSyntax, _ modifier: ParameterModifier, _ what: String) -> BoundExpression {
+        checkArgumentMarker(syntax, modifier, what)
+        guard let parent = Compilation.syntaxParent(syntax.node), let written = ArgumentSyntax.cast(parent), written.modifierToken?.kind == SableKind.MoveKeyword.raw else {
+            return argument
+        }
+
+        let isVariable = argument is BoundLocalAccess || argument is BoundParameterAccess || argument is BoundTupleElementAccess
+        if isVariable || argument is BoundFieldAccess && Copyability.isNoncopyable(argument.type) {
+            return BoundUnaryOperator(argument.syntax, argument.type, .Move, argument)
+        }
+
+        return argument
+    }
+
+    /// An argument of a call of a function value has no label: a function's
+    /// type does not say what its parameters are called, so a label would
+    /// choose nothing (#2461).
+    fn checkUnlabeled(_ argument: ExpressionSyntax) {
+        guard let parent = Compilation.syntaxParent(argument.node) else {
+            return
+        }
+
+        if let trailing = LabeledClosureSyntax.cast(parent) {
+            error(.ERR_NoMatchingOverload, trailing.nameToken.span, "a function value's parameters have no labels, so '\(trailing.nameToken.name):' names none of them: pass the closure in the parentheses, without a label")
+            return
+        }
+
+        guard let written = ArgumentSyntax.cast(parent), let label = written.nameToken else {
+            return
+        }
+
+        let end = written.modifierToken?.span.start ?? argument.node.span.start
+        diagnosticBag.add(QuickFixes.withFix(
+            .error(.ERR_NoMatchingOverload, label.span, "a function value's parameters have no labels, so '\(label.name):' names none of them: its arguments are given in order"),
+            "Remove '\(label.text):'",
+            [TextChange(TextSpan(start: label.span.start, length: end - label.span.start), "")]
+        ))
     }
 
     /// Whether a place may be lent to a call that takes an 'inout T', which

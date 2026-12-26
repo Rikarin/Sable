@@ -703,16 +703,13 @@ The interpreter runs the same SIL: an opaque value is held as a value of the
 type it is, and copied and destroyed as the metadata the running function
 was given says.
 
-**A library's generic code in its interface** (#297 stage 7). A library's
-unit records in its interface (`.sbi`) the generic functions of its files
-it compiled once — for its own opened calls — each with whether it writes
-out a value of a type it is given. The interface's SIL is the library's
-code other units may copy: its **inlinable** generic functions — marked
-`@inlinable` or `@inline(always)`, or of at most `SilGen.InlinableSize`
-(120) SIL instructions and not `@inline(never)` — with the closures, thunks
-and instances they refer to, and the code of the classes they name. An
-optimized build copies the ones it calls into its unit
-(`LibraryInterface.LinkInlinable`) before the specialization pass. Until
+**A library's generic code compiled once** (#297 stage 7). A library's
+unit records the generic functions of its files it compiled once — for its
+own opened calls — each with whether it writes out a value of a type it is
+given, and which of them are **inlinable**: marked `@inlinable` or
+`@inline(always)`, or of at most `SilGen.inlinableSize` (120) SIL
+instructions and not `@inline(never)`. `sable dump interface` prints the
+record; no build copies such code into another unit any more (#3072). Until
 #651 an unspecialized build compiled every generic function of the
 library's files into its archive for other units to call; with the switch
 gone, a unit lowers what it uses of a library's generic code, as it does
@@ -1060,8 +1057,9 @@ array makes the table of. No template serves an array in place, `T[N]` or
 program starts in makes their tables of the protocols any unit asks about
 (#1747), so that only a program with both reads the library's source for them.
 A cast to an instance of a generic protocol, below, tries each type a
-declaration names, and a library's has only the types its unit sees: a program
-with another is compiled whole. A unit of the program's own has every type
+declaration names, and a library's has only the types its unit sees: for the
+rest it asks the registry, where the unit the program starts in has put the
+tables of the program's own (#5711). A unit of the program's own has every type
 there, and is compiled again when any unit declares something else. The
 instances no declaration names have tables the registry finds, which each unit
 makes of those it names, for the casts in it, and the unit the program starts
@@ -1822,7 +1820,7 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     GrpcLoadBalancing (PickFirst, RoundRobin); the
                     reflection service's messages (GrpcReflection) and the
                     descriptors of gRPC's own files. Not yet: hedging,
-                    xDS, a client of reflection
+                    xDS, calls to a service known by reflection alone
 Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     QuicConnection with QuicStream (an AsyncReader and an
                     AsyncWriter; streams both ways or one, side by side,
@@ -1866,7 +1864,11 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     which only a format's own word is (TOML's and CSV's
                     `inf`, YAML's `.inf`, XML's `INF`; JSON has none); one
                     too small is 0. Each format is a module
-                    of its own, below. A type asks
+                    of its own, below. JSON, XML, YAML, TOML, CBOR and
+                    MessagePack nest up to 512 deep unless asked otherwise
+                    (SerializeLimits.maximumDepth), so what one of them
+                    reads another reads too; Protobuf up to 100, protoc's
+                    bound, and ASN.1 up to 128. A type asks
                     `encoder as? CborEncoder` for what one format alone has.
                     Not yet: the zero-copy @inline_layout path
 Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
@@ -1939,7 +1941,13 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     its ProtoMessageDescriptor and a ProtoRegistry, read as
                     protobuf's runtimes read (last value wins, messages
                     merged, packed or not, unknown fields kept) and written
-                    canonically; ProtoJson, the JSON mapping with the
+                    canonically; ProtoRegistry.add(descriptorSet:) and
+                    add(_:) of ProtoFileDescriptors, the types of a
+                    compiled schema (`protoc --descriptor_set_out`, a gRPC
+                    server's reflection) made as the program runs, with
+                    their defaults, presence and packing, ProtoError.Schema
+                    where a file is not one protoc would write; ProtoJson,
+                    the JSON mapping with the
                     well-known types (Any, Timestamp, Duration, FieldMask,
                     Struct, Value, ListValue, the wrappers, Empty; an Any's
                     type from the registry given, or the outermost
@@ -1956,16 +1964,24 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     first, and its JSON through ProtoJsonOut and ProtoJsonIn
                     (one with extensions through its descriptor), enums,
                     nested types, extensions as properties kept in the
-                    unknown fields, and a gRPC client of each service (a
+                    unknown fields, a constant for each default that proto2
+                    and editions give (`count ?? M.countDefault`: a field not
+                    set is none), and a gRPC client of each service (a
                     service protocol too with `server: true`). The
                     well-known types are the library's (ProtoTimestamp,
                     ProtoDuration, ProtoAny, ProtoStruct and
                     ProtoStructValue, the wrappers…), which an import of
-                    their file names; custom options are passed over, and
+                    their file names, a ProtoTimestamp and a ProtoDuration
+                    made from and read as Sable.Time's UtcDateTime and
+                    Duration; custom options are passed over, and
                     what protoc refuses is refused with the file's line.
+                    `using: ["Common"]` takes the types of the files
+                    that another `@protobuf` enum reads, `Common`, from
+                    there, of the module, another or a package this one
+                    depends on.
                     `protoFiles()` is the files' descriptors, for server
                     reflection, with protoc's bytes but for the options
-                    passed over (all but `packed`, `json_name`, features,
+                    passed over (all but `default`, `packed`, `json_name`, features,
                     `deprecated` and `allow_alias`). A
                     name that is taken in its scope, or is the generated
                     code's own, has a `_` after it (`name_` of an enum's
@@ -5782,7 +5798,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 - **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
   are not run here; the tests send their cases frame by frame and byte by
   byte. `benchmarks/library/web-server` is TechEmpower's plaintext and JSON
-  against Kestrel.
+  against Kestrel, `web-server-http2` small and larger responses of many
+  streams. What a connection of HTTP/2 sends while it writes goes in its next
+  write, and a small response, its trailer fields with it, in one.
 - **Applications.** A request is routed first, so that middleware sees its
   endpoint (`context.endpoint`), then goes through the middleware in the
   order they were added, each calling `next`; the last runs the endpoint —
@@ -5879,19 +5897,27 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 - **Server-sent events.** `TypedResults.serverSentEvents(events)` answers
   with a text/event-stream of an AsyncSequence of `ServerSentEvent`s, each
   written as it comes (`Cache-Control: no-cache`), a retry first if one is
-  given; a client that reconnects sends `Last-Event-ID`
+  given, and a comment each time no event came for `keepAliveInterval`,
+  which keeps a quiet stream open through proxies; a client that
+  reconnects sends `Last-Event-ID`
   (`context.lastEventId`) for the handler to go on after.
   `HttpBody.serverSentEvents()` is a client's reading of them.
 - **gRPC.** `app.mapGrpcService(Greeter())` serves a type of the protocol
   `@protobuf(file: "greeter.proto", server: true)` generates, each method at
   "/package.Service/Method", over HTTP/2: a unary method returns its
   response, a stream's reads `GrpcRequests` and writes to a
-  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status,
+  `GrpcResponseWriter`, from any task. The group its endpoints are in is
+  returned: `app.mapGrpcService(Admin()).requireAuthorization()`, and
+  `.method("Delete").requireAuthorization("owner")` for one of them.
+  A `GrpcStatus` thrown is the call's status,
   its message the client's to read; any other error is `unknown`, of which
   the client is told no more unless `GrpcServiceOptions.detailedErrors`, and
   is logged under "Sable.Web.Grpc" with the call's trace, and noted by its
-  span; the deadline the client sends, or the client
-  going away, cancels the method's task. A method that runs on after that
+  span. A `GrpcServerInterceptor` runs around a call of any kind, seeing how
+  it ended and what it threw, for which it may throw a status: of every
+  service by `app.use(interceptor)`, of one by its
+  `GrpcServiceOptions.interceptors`, within those.
+  The deadline the client sends, or the client going away, cancels the method's task. A method that runs on after that
   can still use its `GrpcContext`, which is its own: its `request`, the
   route and rates in it, the metadata and the services are there, but what
   it sets goes nowhere, a message it sends throws the call's status, and a
@@ -5899,7 +5925,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   way has seen its canceling, not once the method ends. The response's
   head is sent with the first message, or with the status alone if there is
   none (trailers-only). A request body of a stream has no minimum data rate
-  (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
+  (`HttpServerRequest.minBodyDataRate`), nor a longest length: each message
+  is held to `GrpcServiceOptions.maxReceiveMessageSize`, in the place of
+  the server's `maxRequestBodySize`. The client is Sable.Net.Grpc's,
   and the generated `<Service>Client` calls it. A call whose content type
   is `application/grpc-web` or `-web-text` is answered as gRPC-Web, its
   trailers the last frame of its body. `GrpcReflectionService([services])`
@@ -5933,7 +5961,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
 | `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a client's address is its /64 where it is IPv6; a lease held while the request is answered, to the end of a body that is a file or a stream, and of a WebSocket's handler |
 | `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; the handler's task and `context.cancellation` canceled as the time runs out, and 504 once it has stopped: one that watches neither is waited for |
-| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; a hit says its `Age`, and is a 304 to a request whose `If-None-Match` or `If-Modified-Since` it meets; tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
+| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; a hit says its `Age`, and is a 304 to a request whose `If-None-Match` or `If-Modified-Since` it meets; requests for a page being made wait for it and are answered with it, or each make their own if it is not kept (`allowsLocking`); tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
 | `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error, which is logged; `no-store`, without the `Cache-Control`, `ETag` and the like that the handler had set, but with its `Set-Cookie` and other fields; a request that is not valid is none, and stays 400, 413 or 415; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |

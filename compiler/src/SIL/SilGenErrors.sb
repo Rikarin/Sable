@@ -767,10 +767,17 @@ extension SilGen {
             return errorBoxed(block, error, given, anyError)
         }
 
-        // Out of 'any Error' as an existential: cast, as 'as?' casts it.
-        if from == anyError && isExistentialLayout(to), let target = types.firstType(loweredTo: to), let cast = errorExistentialCast(target, errorPlace),
+        // A type of error where a function 'throws(any Fault)': in a box of
+        // its own, with the existential's tables (#2758).
+        if let layout = to as? StructType, isExistentialLayout(to) && from != anyError && !isExistentialLayout(from) {
+            return errorAsExistential(block, error, given, layout)
+        }
+
+        // Out of 'any Error', or another existential, as an existential: cast, as 'as?' casts it.
+        if isExistentialLayout(to), let target = types.firstType(loweredTo: to), let cast = from == anyError ? errorExistentialCast(target, errorPlace) : existentialCast(target, errorPlace),
             let optional = cast.type.result as? EnumType {
-            let asked = block.append(ApplyInst(block.append(FunctionRefInst(cast.name, cast.type)), optional, [errorAsBox(block, error)]))
+            let box = from == anyError ? errorAsBox(block, error) : block.append(StructExtractInst(error, 0))
+            let asked = block.append(ApplyInst(block.append(FunctionRefInst(cast.name, cast.type)), optional, [box]))
             _ = block.append(DestroyValueInst(error))
             let present = function.addBlock()
             let unlike = function.addBlock()
@@ -831,6 +838,34 @@ extension SilGen {
         }
 
         return none
+    }
+
+    /// An owned error, 'described' as its metadata has it, as the existential
+    /// of a protocol it conforms to: the box, the type's metadata and its
+    /// tables. None where the type is not known, or has no such table.
+    fn errorAsExistential(_ block: SilBlock, _ error: SilValue, _ described: SilType, _ layout: StructType) -> SilValue? {
+        guard let concrete = errorSymbol(described) else {
+            return none
+        }
+
+        for protocolType in layoutProtocolsOf(layout) {
+            guard let table = witnessTable(concrete, error.type, protocolType, errorPlace), missingWitness(table, conformanceTo(concrete, protocolType) ?? protocolType) == none else {
+                return none
+            }
+        }
+
+        boxed(concrete, error.type, layout, errorPlace)
+        let boxedError = block.append(AllocRefInst(existentialBox(described)))
+        _ = block.append(StoreInst(error, block.append(RefElementAddrInst(boxedError, 0)), .Init))
+        let held = block.append(CopyValueInst(block.append(UpcastInst(boxedError, existentialBoxRoot()))))
+        _ = block.append(DestroyValueInst(boxedError))
+        let metadata = block.append(MetadataInst(described))
+        var fields: SilValue[] = [held, metadata]
+        for protocolType in layoutProtocolsOf(layout) {
+            fields.append(block.append(BuiltinInst("witness_table_known:\(tableName(concrete, protocolType))", .witnessTable, [metadata])))
+        }
+
+        return block.append(StructInst(layout, fields))
     }
 
     /// An owned error in the box of its type, 'described' as its metadata has

@@ -88,7 +88,9 @@ uses, or types generated from input files (§8.3). With `@generator("name",
 with: ["other"])`, it is also given the declarations that carry `@other`, and
 runs for them; and after its own package's, those of every package it depends
 on, directly or not, each with its `packageName`. That is how it reads what a
-dependency declares: the declarations, not a description made of them.
+dependency declares: the declarations, not a description made of them. The
+files those packages list for their generators (§8.3) are its
+`dependencyInputs`, and `pkg.input(path, in: packageName)` is one of them.
 
 The compiler rejects an attribute it does not know (S3092), so a generator
 also names the attributes it reads on members and parameters:
@@ -480,8 +482,12 @@ json/generators/tests/nested-types/
 whose files are the case's `.sb` files, and compares what they write and
 report with `expected/`. A difference fails the test and shows both
 versions. `sable test --bless` writes `expected/` from what the generators
-produce, to start a case or to accept a change after reading the diff. Then
-`sable test` runs the package's `@test` functions as usual.
+produce, to start a case or to accept a change after reading the diff.
+
+A case is a test of the run, named `generators/tests/<case>`, and runs before
+the package's `@test` functions: names, `--filter` and `--exact` select it,
+`--list` lists it, and it is counted, reported and printed as JSON as they
+are (docs/05 §5.1). `--bless` writes the cases selected.
 
 The case's files are compiled too, with what the generators wrote and with
 the package's own library and its dependencies, so a case may import the

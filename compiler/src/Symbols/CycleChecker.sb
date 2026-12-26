@@ -274,9 +274,9 @@ public final class CycleChecker {
                     continue
                 }
 
-                var held = HeldClasses()
-                var visiting = Set<Symbol>()
-                CycleChecker.held(field.type, &held, &visiting, false)
+                var held = ClassSet()
+                var walk = StructWalk()
+                CycleChecker.held(field.type, &held, &walk)
                 // Held itself, or in a generic class's object, which holds it
                 // as an array does.
                 var ofKind = false
@@ -285,7 +285,6 @@ public final class CycleChecker {
                 for i in 0..<held.items.count {
                     if held.items[i].originalDefinition === kind {
                         ofKind = true
-                        many = many || held.inArray[i]
                     }
 
                     for argument in held.items[i].typeArguments {
@@ -298,6 +297,7 @@ public final class CycleChecker {
                 }
 
                 if ofKind {
+                    many = many || CycleChecker.holdsInArray(field.type, kind)
                     fields.append(OwnKindField(from: holder, field: field, many: many, mutable: field.isMutable || inObject))
                 }
             }
@@ -638,9 +638,9 @@ public final class CycleChecker {
                     continue
                 }
 
-                var held = HeldClasses()
-                var visiting = Set<Symbol>()
-                CycleChecker.held(substitution.apply(field.type), &held, &visiting, false)
+                var held = ClassSet()
+                var walk = StructWalk()
+                CycleChecker.held(substitution.apply(field.type), &held, &walk)
                 var targets = ClassSet()
                 for target in held.items {
                     // A generic class's object holding the class's own kind, a
@@ -678,63 +678,125 @@ public final class CycleChecker {
     }
 
     /// The classes a value of a type holds strongly, without going through
-    /// another object, each with whether it is held in an array.
-    static fn held(_ type: TypeSymbol, _ classes: inout HeldClasses, _ visiting: inout Set<Symbol>, _ many: Bool) {
-        if let optional = type as? OptionalTypeSymbol {
-            CycleChecker.held(optional.underlyingType, &classes, &visiting, many)
+    /// another object.
+    static fn held(_ type: TypeSymbol, _ classes: inout ClassSet, _ walk: inout StructWalk) {
+        if let named = type as? NamedTypeSymbol {
+            if CycleChecker.isClass(named) {
+                _ = classes.add(named)
+                return
+            }
+
+            guard named.typeKind == .Struct || named.typeKind == .Union else {
+                return
+            }
+
+            let outer = walk.begin()
+            if walk.enter(named, outer) {
+                for part in CycleChecker.parts(named, strong: true) {
+                    CycleChecker.held(part, &classes, &walk)
+                }
+
+                walk.leave(outer)
+            }
+
             return
+        }
+
+        for part in CycleChecker.partsHeld(type) {
+            CycleChecker.held(part, &classes, &walk)
+        }
+    }
+
+    /// What a value of an optional, a tuple, an array or a structural union is made of; nothing for another type.
+    static fn partsHeld(_ type: TypeSymbol) -> TypeSymbol[] {
+        if let optional = type as? OptionalTypeSymbol {
+            return [optional.underlyingType]
         }
 
         if let tuple = type as? TupleTypeSymbol {
-            for element in tuple.elementTypes {
-                CycleChecker.held(element, &classes, &visiting, many)
-            }
-
-            return
+            return tuple.elementTypes
         }
 
         if let array = type as? ArrayTypeSymbol {
-            CycleChecker.held(array.elementType, &classes, &visiting, true)
-            return
+            return [array.elementType]
         }
 
         if let unionType = type as? StructuralUnionTypeSymbol {
-            for alternative in unionType.cases {
-                CycleChecker.held(alternative, &classes, &visiting, many)
-            }
-
-            return
+            return unionType.cases
         }
 
-        guard let named = type as? NamedTypeSymbol else {
-            return
+        return []
+    }
+
+    /// The types of a struct's stored fields and a union's cases, those of 'weak' and 'unowned' fields left out where only 'strong' ones count.
+    static fn parts(_ type: NamedTypeSymbol, strong: Bool) -> TypeSymbol[] {
+        let substitution = TypeSubstitution.forType(type)
+        var parts: TypeSymbol[] = []
+        for field in CycleChecker.storedFields(type.originalDefinition) where !strong || field.referenceKind == .Strong {
+            parts.append(substitution.apply(field.type))
         }
 
-        if CycleChecker.isClass(named) {
-            classes.add(named, many)
-            return
-        }
-
-        guard named.typeKind == .Struct || named.typeKind == .Union, visiting.insert(named.originalDefinition) else {
-            return
-        }
-
-        let substitution = TypeSubstitution.forType(named)
-        for field in CycleChecker.storedFields(named.originalDefinition) {
-            if field.referenceKind == .Strong {
-                CycleChecker.held(substitution.apply(field.type), &classes, &visiting, many)
-            }
-        }
-
-        for member in named.originalDefinition.members {
+        for member in type.originalDefinition.members {
             if let unionCase = member as? UnionCaseSymbol {
                 for payload in unionCase.payload {
-                    CycleChecker.held(substitution.apply(payload.type), &classes, &visiting, many)
+                    parts.append(substitution.apply(payload.type))
                 }
             }
         }
 
-        visiting.remove(named.originalDefinition)
+        return parts
+    }
+
+    /// Whether a value of a type that holds the class 'kind' holds it in an
+    /// array, by a way that goes into no struct twice.
+    ///
+    /// Such a way is looked for by going each, but for what 'StructWalk' may
+    /// leave out. Structs that hold arrays of one another have more ways
+    /// than can be gone, so after 'mostWays' steps the class is taken to be
+    /// in one of the arrays.
+    static fn holdsInArray(_ type: TypeSymbol, _ kind: NamedTypeSymbol) -> Bool {
+        var walk = StructWalk()
+        return CycleChecker.holdsInArray(type, kind, false, &walk)
+    }
+
+    static let mostWays: Int = 10_000
+
+    static fn holdsInArray(_ type: TypeSymbol, _ kind: NamedTypeSymbol, _ inArray: Bool, _ walk: inout StructWalk) -> Bool {
+        if walk.work >= CycleChecker.mostWays {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            let inside = inArray || type is ArrayTypeSymbol
+            for part in CycleChecker.partsHeld(type) {
+                if CycleChecker.holdsInArray(part, kind, inside, &walk) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if CycleChecker.isClass(named) {
+            return inArray && named.originalDefinition === kind
+        }
+
+        guard named.typeKind == .Struct || named.typeKind == .Union else {
+            return false
+        }
+
+        let outer = walk.begin()
+        if walk.enter(named, outer, inArray: inArray) {
+            for part in CycleChecker.parts(named, strong: true) {
+                if CycleChecker.holdsInArray(part, kind, inArray, &walk) {
+                    return true
+                }
+            }
+
+            walk.leave(outer)
+        }
+
+        return false
     }
 
     // -----------------------------------------------------------------------
@@ -820,9 +882,9 @@ public final class CycleChecker {
                     return none
                 }
 
-                var visiting = Set<Symbol>()
+                var walk = StructWalk()
                 if CycleChecker.isClass(owner) && !field.isStatic && !field.isComputed && field.referenceKind == .Strong && !CycleChecker.isLetGoOf(field)
-                    && CycleChecker.holdsClosure(field.type, &visiting) {
+                    && CycleChecker.holdsClosure(field.type, &walk) {
                     return ClosureField(owner: owner, field: field)
                 }
 
@@ -839,73 +901,48 @@ public final class CycleChecker {
 
     /// Whether a value of a type can hold a closure: is one, or holds one in
     /// an optional, a tuple, an array, a struct, a union or a type argument.
-    static fn holdsClosure(_ type: TypeSymbol, _ visiting: inout Set<Symbol>) -> Bool {
+    static fn holdsClosure(_ type: TypeSymbol, _ walk: inout StructWalk) -> Bool {
         if type is FunctionTypeSymbol {
             return true
         }
 
-        if let optional = type as? OptionalTypeSymbol {
-            return CycleChecker.holdsClosure(optional.underlyingType, &visiting)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            for element in tuple.elementTypes {
-                if CycleChecker.holdsClosure(element, &visiting) {
-                    return true
-                }
-            }
-
-            return false
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            return CycleChecker.holdsClosure(array.elementType, &visiting)
-        }
-
-        if let unionType = type as? StructuralUnionTypeSymbol {
-            for alternative in unionType.cases {
-                if CycleChecker.holdsClosure(alternative, &visiting) {
-                    return true
-                }
-            }
-
-            return false
-        }
-
         guard let named = type as? NamedTypeSymbol else {
+            for part in CycleChecker.partsHeld(type) {
+                if CycleChecker.holdsClosure(part, &walk) {
+                    return true
+                }
+            }
+
             return false
         }
 
+        if walk.done.contains(named) {
+            return false
+        }
+
+        let outer = walk.begin()
         for argument in named.typeArguments {
-            if CycleChecker.holdsClosure(argument, &visiting) {
+            if CycleChecker.holdsClosure(argument, &walk) {
                 return true
             }
         }
 
-        guard named.typeKind == .Struct || named.typeKind == .Union, visiting.insert(named.originalDefinition) else {
+        guard named.typeKind == .Struct || named.typeKind == .Union else {
+            walk.cut = walk.cut.min(other: outer)
             return false
         }
 
-        let substitution = TypeSubstitution.forType(named)
-        var holds = false
-        for field in CycleChecker.storedFields(named.originalDefinition) {
-            if !holds && CycleChecker.holdsClosure(substitution.apply(field.type), &visiting) {
-                holds = true
-            }
-        }
-
-        for member in named.originalDefinition.members {
-            if let unionCase = member as? UnionCaseSymbol {
-                for payload in unionCase.payload {
-                    if !holds && CycleChecker.holdsClosure(substitution.apply(payload.type), &visiting) {
-                        holds = true
-                    }
+        if walk.enter(named, outer) {
+            for part in CycleChecker.parts(named, strong: false) {
+                if CycleChecker.holdsClosure(part, &walk) {
+                    return true
                 }
             }
+
+            walk.leave(outer)
         }
 
-        visiting.remove(named.originalDefinition)
-        return holds
+        return false
     }
 
     /// Whether a closure holds 'self' strongly: uses it, and not by a 'weak'
@@ -982,27 +1019,5 @@ struct ClassSet {
         byDefinition[type.originalDefinition, default: []].append(items.count)
         items.append(type)
         return true
-    }
-}
-
-/// Classes a value holds, by construction, in the order they were found,
-/// each with whether it is held in an array (the C#'s Dictionary of
-/// NamedTypeSymbol to Bool).
-struct HeldClasses {
-    var known: ClassSet = ClassSet()
-    var inArray: Bool[] = []
-
-    init() { }
-
-    var items: NamedTypeSymbol[] => known.items
-
-    mutating fn add(_ type: NamedTypeSymbol, _ many: Bool) {
-        if let at = known.index(type) {
-            inArray[at] = inArray[at] || many
-            return
-        }
-
-        _ = known.add(type)
-        inArray.append(many)
     }
 }

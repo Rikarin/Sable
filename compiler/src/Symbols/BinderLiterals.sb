@@ -304,7 +304,9 @@ extension Binder {
         var expectedKey: TypeSymbol? = none
         var expectedValue: TypeSymbol? = none
 
-        let wantedType = Binder.theCaseOf(expectedType, { core.isDictionary($0) })
+        // An optional's is the dictionary it holds, as an array literal's is
+        // the array (#2474).
+        let wantedType = Binder.theCaseOf(Binder.expand(expectedType), { core.isDictionary($0) })
         if let wanted = wantedType as? NamedTypeSymbol, core.isDictionary(wanted), wanted.typeArguments.count == 2 {
             expectedKey = wanted.typeArguments[0]
             expectedValue = wanted.typeArguments[1]
@@ -364,13 +366,33 @@ extension Binder {
 
         for initializer in syntax.fields {
             let name = initializer.nameToken.name
-            var field: FieldSymbol? = none
-            for member in reached(named.members(named: name)) {
-                if let found = member as? FieldSymbol {
-                    field = found
-                    break
+            let declared = recordField(named, name)
+
+            // A type's own code alone sets what only it sees, here as in an
+            // assignment (#2470).
+            if let hidden = declared, !isAccessible(hidden) {
+                error(.ERR_NotAccessible, initializer.nameToken.span, "'\(name)' is \(Visibility.describe(hidden, hidden.declaredAccessibility))")
+                initialized.append(name)
+                if let unused = initializer.expression {
+                    _ = bindExpression(unused)
                 }
+
+                continue
             }
+
+            // 'private(set) var count': read here, and no more to be given a
+            // value here than it is assigned one (#6129).
+            if let member = declared, let setter = unseenSetter(of: member) {
+                error(.ERR_NotAssignable, initializer.nameToken.span, "'\(name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
+                initialized.append(name)
+                if let unused = initializer.expression {
+                    _ = bindExpression(unused)
+                }
+
+                continue
+            }
+
+            var field = declared
 
             // An observed property is initialized in its storage: a value
             // being made has no old value to observe.
@@ -418,10 +440,25 @@ extension Binder {
         }
 
         var missing: String[] = []
+        var hidden: FieldSymbol[] = []
         for member in named.members {
             if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, !field.hasInitializer, !initialized.contains(field.displayName) {
-                missing.append(field.displayName)
+                if isAccessible(field) && unseenSetter(of: field) == none {
+                    missing.append(field.displayName)
+                } else {
+                    hidden.append(field)
+                }
             }
+        }
+
+        if let first = hidden.first {
+            let unseen = isAccessible(first) ? "its setter" : "it"
+            let access = isAccessible(first) ? first.setterAccessibility ?? .Private : first.declaredAccessibility
+            error(
+                .ERR_MissingFieldInitializer,
+                syntax.node.span,
+                "'\(first.displayName)' is not initialized, and \(unseen) is \(Visibility.describe(first, access)), so a value of '\(named.toDisplayString())' is not made here field by field: call one of its initializers"
+            )
         }
 
         if !missing.isEmpty {
@@ -431,7 +468,7 @@ extension Binder {
 
         // What a generic type's record leaves out, read with the type
         // arguments it has here.
-        if missing.isEmpty && !substitution.isEmpty {
+        if missing.isEmpty && hidden.isEmpty && !substitution.isEmpty {
             for member in named.members {
                 if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, !initialized.contains(field.displayName),
                     let value = fieldDefault(syntax.node, field, substitution.apply(field.type), substitution) {
@@ -468,15 +505,7 @@ extension Binder {
                 continue
             }
 
-            var field: FieldSymbol? = none
-            for member in reached(definition.members(named: initializer.nameToken.name)) {
-                if let found = member as? FieldSymbol {
-                    field = found
-                    break
-                }
-            }
-
-            guard let target = field else {
+            guard let target = recordField(definition, initializer.nameToken.name) else {
                 continue
             }
 
@@ -490,6 +519,35 @@ extension Binder {
         }
 
         let substitution = TypeSubstitution(map)
-        return definition.construct(definition.typeParameters.map { substitution.apply($0) })
+        let made = definition.construct(definition.typeParameters.map { substitution.apply($0) })
+
+        // What the type asks of its arguments, as where they are written.
+        // The type checker reports apart from this binder, so a literal bound
+        // as a question is checked once it is bound for real (#2472).
+        if !diagnosticBag.isSuppressed {
+            compilation.typeBinder.checkTypeArguments(definition, made.typeArguments, syntax.node.span, containingSymbol, syntax.node)
+        }
+
+        return made
+    }
+
+    /// How a field's setter is declared, where the code here does not see it.
+    fn unseenSetter(of field: FieldSymbol) -> Accessibility? {
+        guard let setter = field.setterAccessibility, !isAccessible(field, setter) else {
+            return none
+        }
+
+        return setter
+    }
+
+    /// The field a record literal's name means.
+    fn recordField(_ type: NamedTypeSymbol, _ name: String) -> FieldSymbol? {
+        for member in reached(type.members(named: name)) {
+            if let field = member as? FieldSymbol {
+                return field
+            }
+        }
+
+        return none
     }
 }

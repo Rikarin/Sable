@@ -116,7 +116,7 @@ extension FunctionLowering {
         }
 
         // 'value as? any Named': whether the type conforms is known now too.
-        if let wanted = castTarget(targetSymbol) as? ExistentialTypeSymbol, Conversions.satisfies(sub(conversion.operand.type), wanted.constraint) {
+        if let wanted = castTarget(targetSymbol) as? ExistentialTypeSymbol, generator.isCast(sub(conversion.operand.type), wanted.constraint) {
             guard let held = expression(BoundConversion(conversion.syntax, wanted, conversion.operand, .Existential)) else {
                 return none
             }
@@ -274,7 +274,7 @@ extension FunctionLowering {
         let operandHere = sub(test.operand.type)
         if let wanted = castTarget(test.testedType) as? ExistentialTypeSymbol, !(operandHere is ExistentialTypeSymbol), !(operandHere is TypeParameterSymbol),
             !ClassBound.isClass(operandHere) {
-            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, Conversions.satisfies(operandHere, wanted.constraint) ? 1 : 0)) : none
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, generator.isCast(operandHere, wanted.constraint) ? 1 : 0)) : none
         }
 
         // 'animal is Named': asked of the conformance registry, which the
@@ -892,6 +892,10 @@ extension FunctionLowering {
             return emit(BuiltinInst("array_empty", arrayType))
         }
 
+        if array.elements.count >= FunctionLowering.mostAtOnce && !SilBuiltins.isConstantElement(arrayType.element) {
+            return longLiteral(arrayType, array.elements)
+        }
+
         // The elements, then the array of them: of numbers, Bools and Chars
         // every one a literal, a constant, which native code keeps in
         // read-only memory, made once and never counted (#265); of anything
@@ -907,6 +911,30 @@ extension FunctionLowering {
         }
 
         return emit(BuiltinInst("array_literal", arrayType, elements))
+    }
+
+    /// The most elements a literal of what is never a constant holds at once
+    /// before the array is made of them.
+    static var mostAtOnce: Int => 64
+
+    /// A literal of many elements that make no constant, objects say: each
+    /// put in the array as it is made, in room made for them all. Held until
+    /// the last is, a thousand are values live across all the calls that
+    /// make them, over which LLVM takes far longer than twice the time for
+    /// twice as many (#5126).
+    fn longLiteral(_ arrayType: ArrayType, _ elements: BoundExpression[]) -> SilValue? {
+        let slot = newSlot(arrayType)
+        _ = emit(StoreInst(emit(BuiltinInst("array_empty", arrayType)), slot, .Assign))
+        _ = emit(BuiltinInst("array_reserve", .unit, [slot, emit(IntegerLiteralInst(.int, elements.count))]))
+        for element in elements {
+            guard let value = expression(element) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("array_append", .unit, [slot, owned(value)]))
+        }
+
+        return emit(LoadInst(slot, .Take))
     }
 
     /// A protocol's subscript, used on a T that stands for a known type now:

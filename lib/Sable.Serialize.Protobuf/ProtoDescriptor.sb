@@ -56,7 +56,8 @@ public enum ProtoFieldType {
 
 /// A field of a message, as a `.proto` declares it: its number, name and
 /// type; for a message or an enum, the type's full name; whether it is
-/// repeated, packed, `optional` (with presence), or in a oneof.
+/// repeated, packed, `optional` (with presence), or in a oneof; and the
+/// default that proto2 and editions may give it.
 ///
 /// ```sable
 /// let field = ProtoField(number: 3, name: "display_name", type: .String)
@@ -68,23 +69,68 @@ public struct ProtoField {
     public var type: ProtoFieldType
 
     /// The full name of the message or the enum the field holds: `pkg.Type`.
-    public var typeName: String = ""
+    public var typeName: String
 
     /// Whether the field holds any number of values.
-    public var isRepeated: Bool = false
+    public var isRepeated: Bool
 
     /// Whether a repeated number is written packed: proto3's default.
-    public var isPacked: Bool = true
+    public var isPacked: Bool
 
     /// Whether the field is proto3's `optional`: it has presence, and a
     /// value equal to the default is still there.
-    public var isOptional: Bool = false
+    public var isOptional: Bool
 
     /// The oneof the field is in.
-    public var oneof: String? = none
+    public var oneof: String?
 
     /// The name JSON gives it; lowerCamelCase of the name when empty.
-    public var json: String = ""
+    public var json: String
+
+    // The default given, which few have: a reference, as a field is copied
+    // for each value read and written.
+    var fallback: ProtoFallback?
+
+    public init(
+        number: Int,
+        name: String,
+        type: ProtoFieldType,
+        typeName: String = "",
+        isRepeated: Bool = false,
+        isPacked: Bool = true,
+        isOptional: Bool = false,
+        oneof: String? = none,
+        json: String = "",
+        defaultValue: ProtoValue? = none
+    ) {
+        self.number = number
+        self.name = name
+        self.type = type
+        self.typeName = typeName
+        self.isRepeated = isRepeated
+        self.isPacked = isPacked
+        self.isOptional = isOptional
+        self.oneof = oneof
+        self.json = json
+        self.fallback = defaultValue.map { ProtoFallback($0) }
+    }
+
+    /// The value the field has where it is not set, `[default = 50]`, if the
+    /// `.proto` gives one: a scalar of the field's type, an enum's number as
+    /// `.Signed`. A field with one has presence. A message, a list or a map
+    /// is a precondition failure.
+    ///
+    /// ```sable
+    /// let limit = ProtoField(number: 1, name: "limit", type: .Int32, defaultValue: .Signed(value: 50))
+    /// let message = ProtoMessage(ProtoMessageDescriptor("demo.Page", fields: [limit]))
+    /// assert(message.value("limit").int == 50 && !message.has("limit"))
+    /// ```
+    public var defaultValue: ProtoValue? {
+        get => fallback?.scalar.value
+        set {
+            fallback = newValue.map { ProtoFallback($0) }
+        }
+    }
 
     /// The name JSON gives the field: protoc's lowerCamelCase of its name
     /// unless the `.proto` gave one.
@@ -92,7 +138,51 @@ public struct ProtoField {
 
     /// Whether the field tells a value that is not there from a default one:
     /// a message, `optional`, or in a oneof.
-    public var hasPresence: Bool => !isRepeated && (isOptional || oneof != none || type == .Message || type == .Group)
+    public var hasPresence: Bool => !isRepeated && (isOptional || oneof != none || fallback != none || type == .Message || type == .Group)
+}
+
+@immutable
+final class ProtoFallback {
+    let scalar: ProtoScalar
+
+    init(_ value: ProtoValue) {
+        scalar = ProtoScalar(value)
+    }
+}
+
+// A default, which every task may read: a ProtoValue may hold a message.
+union ProtoScalar: Sendable {
+    Bool(value: Bool)
+    Signed(value: Int)
+    Unsigned(value: U64)
+    Float(value: F64)
+    Text(value: String)
+    Bytes(value: U8[])
+
+    init(_ value: ProtoValue) {
+        self = match value {
+            case .Bool(let value)     => .Bool(value: value)
+            case .Signed(let value)   => .Signed(value: value)
+            case .Unsigned(let value) => .Unsigned(value: value)
+            case .Float(let value)    => .Float(value: value)
+            case .Text(let value)     => .Text(value: value)
+            case .Bytes(let value)    => .Bytes(value: value)
+            case _                    => preconditionFailure("a field's default is a scalar")
+        }
+    }
+
+    var value: ProtoValue {
+        get {
+            return match self {
+                case .Bool(let value)     => .Bool(value: value)
+                case .Signed(let value)   => .Signed(value: value)
+                case .Unsigned(let value) => .Unsigned(value: value)
+                case .Float(let value)    => .Float(value: value)
+                case .Text(let value)     => .Text(value: value)
+                case .Bytes(let value)    => .Bytes(value: value)
+            }
+        }
+    }
 }
 
 /// protoc's JSON name for a field: an underscore dropped and the letter
@@ -279,31 +369,64 @@ public final class ProtoEnumDescriptor {
     public let fullName: String
     public let values: ProtoEnumValue[]
 
-    public init(_ fullName: String, values: ProtoEnumValue[]) {
+    /// Whether the enum is closed, as proto2's are: the numbers it names are
+    /// all there should be. A message keeps another one read all the same.
+    public let isClosed: Bool
+
+    // Where a value is among them, by its number and by its name; empty for
+    // a few, which are gone through.
+    let byNumber: [Int: Int]
+    let byName: [String: Int]
+
+    public init(_ fullName: String, values: ProtoEnumValue[], isClosed: Bool = false) {
         self.fullName = fullName
         self.values = values
+        self.isClosed = isClosed
+        var numbers: [Int: Int] = [:]
+        var names: [String: Int] = [:]
+        if values.count > 8 {
+            numbers.reserveCapacity(values.count)
+            names.reserveCapacity(values.count)
+            for i in 0..<values.count {
+                // The first value of a number or a name is the one found.
+                if numbers[values[i].number] == none {
+                    numbers[values[i].number] = i
+                }
+
+                if names[values[i].name] == none {
+                    names[values[i].name] = i
+                }
+            }
+        }
+
+        byNumber = numbers
+        byName = names
     }
 
     /// The first value's name of the number.
     public fn name(of number: Int) -> String? {
-        for value in values {
-            if value.number == number {
-                return value.name
-            }
+        if byNumber.isEmpty {
+            return values.first(where: { $0.number == number })?.name
         }
 
-        return none
+        guard let index = byNumber[number] else {
+            return none
+        }
+
+        return values[index].name
     }
 
     /// The number of the value of the name.
     public fn number(of name: String) -> Int? {
-        for value in values {
-            if value.name == name {
-                return value.number
-            }
+        if byName.isEmpty {
+            return values.first(where: { $0.name == name })?.number
         }
 
-        return none
+        guard let index = byName[name] else {
+            return none
+        }
+
+        return values[index].number
     }
 }
 
@@ -313,37 +436,104 @@ public final class ProtoEnumDescriptor {
 /// once in a program; one added under the name of one of them is found in its
 /// place.
 ///
+/// A value: a message keeps the registry it was made with, whatever is added
+/// to another copy, and one kept in a `let` is shared by any number of tasks.
+/// Each `add` copies what is there; many types are given together.
+///
 /// ```sable
-/// let registry = ProtoRegistry()
+/// var registry = ProtoRegistry()
 /// assert(registry.message("google.protobuf.Timestamp")!.fields.count == 2)
 /// registry.add(ProtoEnumDescriptor("demo.Color", values: [ProtoEnumValue(name: "RED", number: 0)]))
 /// assert(registry.enumeration("demo.Color")!.name(of: 0) == "RED")
 /// ```
-public final class ProtoRegistry {
-    var messages: [String: ProtoMessageDescriptor] = [:]
-    var enums: [String: ProtoEnumDescriptor] = [:]
+public struct ProtoRegistry: Sendable {
+    var types: ProtoRegistryTypes
 
     /// A registry of the well-known types alone.
-    public init() { }
-
-    public fn add(_ message: ProtoMessageDescriptor) {
-        messages[message.fullName] = message
+    public init() {
+        types = protoNoTypes
     }
 
-    public fn add(_ enumeration: ProtoEnumDescriptor) {
-        enums[enumeration.fullName] = enumeration
+    /// A registry of the types, the last of those of one name.
+    public init(messages: ProtoMessageDescriptor[], enums: ProtoEnumDescriptor[] = []) {
+        types = protoNoTypes.adding(messages, enums)
+    }
+
+    public mutating fn add(_ message: ProtoMessageDescriptor) {
+        types = types.adding([message], [])
+    }
+
+    public mutating fn add(_ enumeration: ProtoEnumDescriptor) {
+        types = types.adding([], [enumeration])
+    }
+
+    /// Adds the types of another registry, each in the place of one here of
+    /// its name.
+    public mutating fn add(_ other: ProtoRegistry) {
+        types = types.adding(other.types)
     }
 
     /// The message type of the full name; a leading dot, as descriptors
     /// write it, is let go.
     public fn message(_ fullName: String) -> ProtoMessageDescriptor? {
         let name = protoBareName(fullName)
-        return messages[name] ?? protoWellKnownMessages[name]
+        return types.messages[name] ?? protoWellKnownMessages[name]
     }
 
     public fn enumeration(_ fullName: String) -> ProtoEnumDescriptor? {
         let name = protoBareName(fullName)
-        return enums[name] ?? (name == "google.protobuf.NullValue" ? ProtoNullValue.protoDescriptor : none)
+        return types.enums[name] ?? (name == "google.protobuf.NullValue" ? ProtoNullValue.protoDescriptor : none)
+    }
+}
+
+let protoNoTypes: ProtoRegistryTypes = ProtoRegistryTypes([:], [:], [:])
+
+// The types of a registry, one object for each message made with it to keep.
+@immutable
+final class ProtoRegistryTypes {
+    let messages: [String: ProtoMessageDescriptor]
+    let enums: [String: ProtoEnumDescriptor]
+
+    // The files whose types were added, by their names.
+    let files: [String: U8[]]
+
+    init(_ messages: [String: ProtoMessageDescriptor], _ enums: [String: ProtoEnumDescriptor], _ files: [String: U8[]]) {
+        self.messages = messages
+        self.enums = enums
+        self.files = files
+    }
+
+    fn adding(_ other: ProtoRegistryTypes) -> ProtoRegistryTypes {
+        var allMessages = messages
+        var allEnums = enums
+        var allFiles = files
+        for (name, message) in other.messages {
+            allMessages[name] = message
+        }
+
+        for (name, enumeration) in other.enums {
+            allEnums[name] = enumeration
+        }
+
+        for (name, bytes) in other.files {
+            allFiles[name] = bytes
+        }
+
+        return ProtoRegistryTypes(allMessages, allEnums, allFiles)
+    }
+
+    fn adding(_ more: ProtoMessageDescriptor[], _ moreEnums: ProtoEnumDescriptor[]) -> ProtoRegistryTypes {
+        var allMessages = messages
+        for message in more {
+            allMessages[message.fullName] = message
+        }
+
+        var allEnums = enums
+        for enumeration in moreEnums {
+            allEnums[enumeration.fullName] = enumeration
+        }
+
+        return ProtoRegistryTypes(allMessages, allEnums, files)
     }
 }
 
@@ -376,6 +566,9 @@ public struct ProtoFileDescriptor: Sendable {
     /// The names of the files it imports.
     public var dependencies: String[] = []
 
+    // Those it may do without, `import weak`.
+    var weakDependencies: String[] = []
+
     /// The full names of its messages, enums, services, methods and
     /// extensions, nested ones too.
     public var symbols: String[] = []
@@ -388,6 +581,7 @@ public struct ProtoFileDescriptor: Sendable {
     /// read.
     public init(_ bytes: U8[]) {
         self.bytes = bytes
+        var weak: Int[] = []
         var reader = ProtoReader(bytes)
         do {
             while let tag = try reader.next() {
@@ -397,6 +591,8 @@ public struct ProtoFileDescriptor: Sendable {
                     packageName = try reader.readString()
                 } else if tag.field == 3 && tag.wire == .LengthDelimited {
                     dependencies.append(try reader.readString())
+                } else if tag.field == 11 && tag.wire == .Varint {
+                    weak.append(Int(try reader.readInt32()))
                 } else if tag.wire == .LengthDelimited && tag.field >= 4 && tag.field <= 7 {
                     var inner = try reader.readMessage()
                     try readDeclaration(tag.field, &inner, packageName)
@@ -406,6 +602,12 @@ public struct ProtoFileDescriptor: Sendable {
             }
         } catch {
             // What was read before.
+        }
+
+        for index in weak {
+            if index >= 0 && index < dependencies.count {
+                weakDependencies.append(dependencies[index])
+            }
         }
     }
 

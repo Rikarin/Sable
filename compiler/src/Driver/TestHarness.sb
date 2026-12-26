@@ -29,7 +29,10 @@ struct HarnessResult {
 
     /// What the harness lists, in its order: the tests, benchmarks or fuzz
     /// targets of the kind built.
-    var tests: TestFunction[] = []
+    var tests: HarnessTest[] = []
+
+    /// How many of the program's tests a filter left out of the harness.
+    var testsLeft: Int = 0
 
     /// How many times the program's bodies were checked: once, with the
     /// harness, unless something is wrong with them or the harness could
@@ -66,6 +69,32 @@ struct CoverageRequest {
     let library: ((String) -> Bool)?
 }
 
+/// One of what a harness lists.
+struct HarnessTest {
+    let qualifiedName: String
+    let location: String
+
+    /// Whether a fuzz target has a mutator of its own.
+    let mutates: Bool
+}
+
+/// Which of the program's tests a harness is built with: those 'filter' may
+/// select, 'testFiles' being the files only tests need.
+struct HarnessSelection {
+    let filter: HarnessFilter
+    let testFiles: Set<String>
+}
+
+/// What a harness's emission needs of its files (TestHarness.lower).
+struct HarnessFront {
+    var result: HarnessResult = HarnessResult()
+    var fileHashes: Dictionary<String, String> = [:]
+    var sources: Dictionary<String, String>? = none
+
+    /// Whether the library was checked with it, and it is to be made again.
+    var again: Bool = false
+}
+
 struct TestHarness {
     /// The module the entry point is written in.
     static let harnessModule: String = "SableHarness"
@@ -87,8 +116,97 @@ struct TestHarness {
     /// 'fuzzing' picks the fuzz targets the harness runs, numbered in their
     /// order (every one of them when none): a program that is checked alone
     /// where it picks none. TestHarness.Compile.
-    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, only: String? = none, target: NativeTarget? = none, profile: (any SilPass)? = none, madeAgain: Bool = false, parts: UnitPartsContext? = none, fuzzing: ((TestFunction) -> Bool)? = none) -> HarnessResult {
+    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, only: String? = none, target: NativeTarget? = none, profile: (any SilPass)? = none, parts: UnitPartsContext? = none, compiling: PartsCompiler? = none, selecting: HarnessSelection? = none, fuzzing: ((TestFunction) -> Bool)? = none) -> HarnessResult {
+        // What is made of its files is let go of before a line of LLVM's is
+        // written, which needs as much memory again (#5896).
+        var front = HarnessFront()
+        TestHarness.lower(trees, &front, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugged: debugDirectory != none, optLevel: optLevel, apart: apart, only: only, selecting: selecting, fuzzing: fuzzing)
+        // Checked and lowered with the whole library, which checks cleanly:
+        // made again with it lowered on demand, as every later one is
+        // (Pipeline.compileOnce, #750).
+        if front.again {
+            front = HarnessFront()
+            TestHarness.lower(trees, &front, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugged: debugDirectory != none, optLevel: optLevel, apart: apart, only: only, madeAgain: true, selecting: selecting, fuzzing: fuzzing)
+        }
+
+        var result = front.result
+        guard let silModule = result.silModule, result.errors.isEmpty else {
+            return result
+        }
+
+        let verification = SilPassManager.verification(optimized: TestHarness.isPlainBuild(kind, optLevel))
+
+        // Unoptimized with '-g', as a debug build is: every variable where
+        // the debugger looks.
+        let optimized = optLevel != none && optLevel != "0"
+        if debugDirectory == none || optimized {
+            do {
+                // Over what the harness can reach, as a build's.
+                SilPassManager.removeUnreachable(silModule)
+                try SilPassManager.run(silModule, optLevel == none ? SilPassManager.defaultPasses : SilPassManager.forLevel(optLevel!, profile), verification: verification)
+            } catch {
+                result.errors = ["internal error: \(error)"]
+                return result
+            }
+        }
+
+        // In parts, with no debug information and no counters (HarnessParts):
+        // only the parts a change reached are written. A test's, unoptimized;
+        // a fuzz harness's, optimized by LLVM too (FuzzBuild.harnessOptions),
+        // each saying what another needs of it, which LLVM keeps. The first
+        // time a test's is written, none of its parts is kept, and it is
+        // written in groups of files instead, or whole where it is small.
+        if let context = compiling?.context ?? parts, !optimized || kind == .Fuzz, debugDirectory == none, coverage == none, silModule.profileSites == none {
+            context.fileHashes = front.fileHashes
+            result.describes = SilPassManager.describesValues(silModule)
+            var groups: UnitGroup[] = []
+            if compiling?.isFirst == true {
+                LlvmEmitter.prepareParts(silModule)
+                groups = UnitParts.groups(silModule, size: UnitParts.harnessSize, most: .max)
+            }
+
+            if compiling?.isFirst != true || !groups.isEmpty {
+                let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target ?? NativeTarget.host, optimized: kind == .Fuzz, sources: none, jobs: GlobalOptions.current.jobs ?? 0, timings: none, prepared: HarnessParts.asUnit, groups: groups, compiling: compiling)
+                if let wrong = problem {
+                    result.errors = ["internal error: \(wrong)"]
+                    return result
+                }
+
+                result.parts = emitted
+                result.describers = silModule.unit?.describers
+                if compiling != none {
+                    result.silModule = none
+                }
+
+                return result
+            }
+        }
+
+        // With '-g', debug information for lldb, the files found from the
+        // directory the program's are in.
+        let emitting = BuildSteps.current.begin(.Emit)
+        defer {
+            emitting.end()
+        }
+
+        let sources = debugDirectory != none ? front.sources : none
+        result.emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target ?? NativeTarget.host, optimized: optimized, sources: sources)
+        result.again = { LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target ?? NativeTarget.host, optimized: optimized, sources: sources) }
+
+        return result
+    }
+
+    /// The program checked with its harness and lowered, into 'front': what
+    /// is wrong with it, or its SIL, counted for coverage where that is asked
+    /// for. Its trees, declarations and bodies are let go of with this.
+    static fn lower(_ trees: SourceFile[], _ front: inout HarnessFront, kind: TestKind, docExamples: Bool, coverage: CoverageRequest?, documented: ((String) -> Bool)?, checkExclusivity: Bool, debugged: Bool, optLevel: String?, apart: Bool, only: String?, madeAgain: Bool = false, selecting: HarnessSelection?, fuzzing: ((TestFunction) -> Bool)?) {
         var result = HarnessResult()
+        defer {
+            front.result = result
+        }
+
+        // The files of the tests alone, which nothing else needs.
+        var ofTests = selecting?.testFiles ?? Set()
         var program = trees
         if docExamples {
             var shown: SourceFile[] = []
@@ -98,14 +216,19 @@ struct TestHarness {
                 }
             }
 
-            program.append(contentsOf: DocExamples.extract(shown))
+            let examples = DocExamples.extract(shown)
+            for example in examples {
+                ofTests.insert(example.path)
+            }
+
+            program.append(contentsOf: examples)
         }
 
         let (expanded, reported, warned) = LibraryGenerators.expand(program)
         result.warnings.append(contentsOf: warned)
         if !reported.isEmpty {
             result.errors = reported
-            return result
+            return
         }
 
         program = expanded
@@ -128,8 +251,31 @@ struct TestHarness {
         let checkedAlone = Compilation(alone, primary.options)
         let tests = checkedAlone.getTestFunctions(kind).filter { only == none || $0.qualifiedName == only! }
         // A test build replays the fuzz targets' saved inputs too.
-        let run = fuzzing.map({ tests.filter($0) }) ?? tests
-        let harness = TestHarness.write(run, kind, options, kind == .Test ? checkedAlone.getTestFunctions(.Fuzz) : [])
+        var run = fuzzing.map({ tests.filter($0) }) ?? tests
+        var replayed = kind == .Test ? checkedAlone.getTestFunctions(.Fuzz) : []
+        // Only those a filter can select are in the harness, and only their
+        // files are checked and lowered: of the other files of tests, what
+        // those reach (#5896).
+        var left = Set<SourceFile>()
+        var notBuilt = 0
+        if let selection = selecting {
+            let (chosenTests, chosenTargets) = (selection.filter.chosen(run), selection.filter.chosen(replayed))
+            let asked = Set([chosenTests, chosenTargets].joined().map { $0.tree })
+            for test in [run, replayed].joined() where ofTests.contains(test.tree.path) && !asked.contains(test.tree) {
+                left.insert(test.tree)
+            }
+
+            // Where no file is, the harness is the program's whole one.
+            if !left.isEmpty {
+                notBuilt = run.count + replayed.count - chosenTests.count - chosenTargets.count
+                run = chosenTests
+                replayed = chosenTargets
+            }
+        }
+
+        result.testsLeft = notBuilt
+        let chosen = program.filter { !left.contains($0) }
+        let harness = TestHarness.write(run, kind, options, replayed, notBuilt: notBuilt)
         var withHarness = program
         withHarness.append(contentsOf: harness)
         var files = withHarness
@@ -140,8 +286,8 @@ struct TestHarness {
         // says it.
         fn checkAlone() -> Bool {
             result.programChecks += 1
-            result.warnings.append(contentsOf: Pipeline.warningsOf(checkedAlone, program))
-            result.errors = TestHarness.errors(checkedAlone, primary, wholeLibrary ? none : Pipeline.libraryChecked(checkedAlone, program))
+            result.warnings.append(contentsOf: Pipeline.warningsOf(checkedAlone, chosen))
+            result.errors = TestHarness.errors(checkedAlone, primary, TestHarness.leaving(left, wholeLibrary ? none : Pipeline.libraryChecked(checkedAlone, program)))
             return result.errors.isEmpty
         }
 
@@ -150,34 +296,58 @@ struct TestHarness {
         // wrong with it (#1257).
         let once = compilation.leavesAsTheyAre(program, library: libraryFiles)
         if !once && !checkAlone() {
-            return result
+            return
         }
 
-        result.tests = tests
+        result.tests = tests.map { HarnessTest(qualifiedName: $0.qualifiedName, location: $0.location, mutates: $0.mutator != none) }
         // Until the library is known to check cleanly, it is checked and
         // lowered whole, and a build that succeeds says so (LibraryCheck).
         // A fuzz harness is made once: checked whole then, but lowered as
         // below, which does not say that the library lowers cleanly.
         let check = wholeLibrary ? none : LibraryCheck.checkFor(compilation, withHarness)
         let standard = madeAgain ? check?.files : check?.skipped
+        let skipped = TestHarness.leaving(left, standard)
         result.programChecks += 1
-        let harnessErrors = TestHarness.errors(compilation, primary, standard)
+        let harnessErrors = TestHarness.errors(compilation, primary, skipped)
         if !harnessErrors.isEmpty {
             if once && !checkAlone() {
                 result.tests = []
-                return result
+                return
             }
 
             result.errors = harnessErrors.map { "internal error: the \(TestHarness.harnessModule) harness did not compile:\n\($0)" }
-            return result
+            return
         }
 
         if once {
-            result.warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+            result.warnings.append(contentsOf: Pipeline.warningsOf(compilation, chosen))
         }
 
         if fuzzing != none && run.isEmpty {
-            return result
+            return
+        }
+
+        // A file left that what is lowered reaches is checked then, as one
+        // of the chosen is: whether it has no error.
+        var reached: Dictionary<SourceFile, Bool> = [:]
+        fn isClean(_ tree: SourceFile) -> Bool {
+            if !left.contains(tree) {
+                return true
+            }
+
+            if let known = reached[tree] {
+                return known
+            }
+
+            reached[tree] = true
+            var clean = true
+            for diagnostic in compilation.getSemanticModel(tree).getDiagnostics() where diagnostic.severity == .Error {
+                result.errors.append(LibraryGenerators.format(diagnostic, tree, among: compilation.syntaxTrees))
+                clean = false
+            }
+
+            reached[tree] = clean
+            return clean
         }
 
         let lowers = BuildSteps.current.begin(.Sil, counts: "functions")
@@ -194,7 +364,7 @@ struct TestHarness {
             // all its tests, and lowering what no target calls took gigabytes
             // (#1129). What lowering alone finds wrong with the rest is
             // 'sable check''s to say.
-            lowered = SilGen.lowerLibraryByFile(compilation, onDemand: { _ in true }, debugged: debugDirectory != none)
+            lowered = SilGen.lowerLibraryByFile(compilation, onDemand: { _ in true }, debugged: debugged)
         } else {
             var entry: FunctionSymbol? = none
             for node in harness[harness.count - 1].root.descendantNodes() {
@@ -206,7 +376,7 @@ struct TestHarness {
 
             // Measured, the decisions are marked as they are lowered, for
             // branch coverage.
-            lowered = SilGen.lowerByFile(compilation, entryPoint: entry!, markDecisions: coverage != none, onDemand: standard, debugged: debugDirectory != none)
+            lowered = SilGen.lowerByFile(compilation, entryPoint: entry!, markDecisions: coverage != none, onDemand: skipped, reaches: left.isEmpty ? none : { isClean($0) }, debugged: debugged)
         }
 
         let (silModule, lowering) = lowered!
@@ -214,6 +384,19 @@ struct TestHarness {
         lowers.end()
         result.silModule = silModule
         silModule.checkExclusivity = checkExclusivity
+        if !left.isEmpty {
+            // What was reached but as a function: a global's initial value.
+            let filesLowered = Set(silModule.functions.compactMap { $0.sourceFile })
+            for tree in left where filesLowered.contains(tree.path) {
+                _ = isClean(tree)
+            }
+
+            result.warnings.append(contentsOf: Pipeline.warningsOf(compilation, left.filter({ reached[$0] != none }).sorted(by: { $0.path < $1.path })))
+            if !result.errors.isEmpty {
+                return
+            }
+        }
+
         if !lowering.isEmpty {
             for (diagnostic, tree) in lowering {
                 if let file = tree {
@@ -223,7 +406,7 @@ struct TestHarness {
                 }
             }
 
-            return result
+            return
         }
 
         let verification = SilPassManager.verification(optimized: TestHarness.isPlainBuild(kind, optLevel))
@@ -231,21 +414,20 @@ struct TestHarness {
             let problems = SilVerifier.verify(silModule)
             if !problems.isEmpty {
                 result.errors = problems.map { "internal error: SIL verification failed: \($0)" }
-                return result
+                return
             }
         }
 
-        // Checked and lowered whole, and all well: the library checks
-        // cleanly, and the harness is made again with it lowered on demand,
-        // as every later one is (Pipeline.compileOnce, #750).
+        // Checked and lowered whole, and all well.
         if kind != .Fuzz && check != none && standard == none {
             check?.passed()
-            return TestHarness.compile(trees, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugDirectory: debugDirectory, optLevel: optLevel, apart: apart, target: target, profile: profile, madeAgain: true, parts: parts)
+            front.again = true
+            return
         }
 
         if apart {
             var names = Set<String>()
-            for test in tests {
+            for test in result.tests {
                 names.insert(test.qualifiedName)
             }
 
@@ -267,7 +449,7 @@ struct TestHarness {
 
             var measuredFiles = Set<String>()
             for file in own {
-                if wanted.measured(file) && !TestHarness.isTestFile(file) {
+                if wanted.measured(file) {
                     measuredFiles.insert(file)
                 }
             }
@@ -283,50 +465,18 @@ struct TestHarness {
             result.coverage = CoverageMap(counters, map.decisions)
         }
 
-        // Unoptimized with '-g', as a debug build is: every variable where
-        // the debugger looks.
-        let optimized = optLevel != none && optLevel != "0"
-        if debugDirectory == none || optimized {
-            do {
-                // Over what the harness can reach, as a build's.
-                SilPassManager.removeUnreachable(silModule)
-                try SilPassManager.run(silModule, optLevel == none ? SilPassManager.defaultPasses : SilPassManager.forLevel(optLevel!, profile), verification: verification)
-            } catch {
-                result.errors = ["internal error: \(error)"]
-                return result
-            }
+        front.fileHashes = HarnessParts.hashes(compilation.syntaxTrees)
+        front.sources = debugged ? Pipeline.embeddedSources(compilation.syntaxTrees, program) : none
+    }
+
+    /// The files whose bodies are not checked with the program: the
+    /// library's ('standard'), and those left out of the harness.
+    static fn leaving(_ left: Set<SourceFile>, _ standard: ((SourceFile) -> Bool)?) -> ((SourceFile) -> Bool)? {
+        if left.isEmpty {
+            return standard
         }
 
-        // In parts, with no debug information and no counters (HarnessParts):
-        // only the parts a change reached are written. A test's, unoptimized;
-        // a fuzz harness's, optimized by LLVM too (FuzzBuild.harnessOptions),
-        // each saying what another needs of it, which LLVM keeps.
-        if let context = parts, !optimized || kind == .Fuzz, debugDirectory == none, coverage == none, silModule.profileSites == none {
-            context.fileHashes = HarnessParts.hashes(compilation.syntaxTrees)
-            result.describes = SilPassManager.describesValues(silModule)
-            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target ?? NativeTarget.host, optimized: kind == .Fuzz, sources: none, jobs: GlobalOptions.current.jobs ?? 0, timings: none, prepared: HarnessParts.asUnit)
-            if let wrong = problem {
-                result.errors = ["internal error: \(wrong)"]
-                return result
-            }
-
-            result.parts = emitted
-            result.describers = silModule.unit?.describers
-            return result
-        }
-
-        // With '-g', debug information for lldb, the files found from the
-        // directory the program's are in.
-        let emitting = BuildSteps.current.begin(.Emit)
-        defer {
-            emitting.end()
-        }
-
-        let sources = debugDirectory != none ? Pipeline.embeddedSources(compilation.syntaxTrees, program) : none
-        result.emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target ?? NativeTarget.host, optimized: optimized, sources: sources)
-        result.again = { LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target ?? NativeTarget.host, optimized: optimized, sources: sources) }
-
-        return result
+        return { tree in left.contains(tree) || standard?(tree) == true }
     }
 
     /// Whether the harness is, to the SIL verifier, an optimized program like
@@ -522,25 +672,13 @@ struct TestHarness {
         return false
     }
 
-    /// A file of a package's tests/ directory.
-    static fn isTestFile(_ path: String) -> Bool {
-        let parts = path.replacing("\\", with: "/").split(separator: '/')
-        for i in 0..<(parts.count - 1) {
-            if String(parts[i]) == "tests" {
-                return true
-            }
-        }
-
-        return false
-    }
-
     static fn parse(_ text: String, _ name: String, _ options: ParseOptions) -> SourceFile {
         return SourceFile(name, .parse(text, options))
     }
 
     /// The harness's files: one per module with tests, then the entry
     /// point's. TestHarness.Write.
-    static fn write(_ tests: TestFunction[], _ kind: TestKind, _ options: ParseOptions, _ replayed: TestFunction[] = []) -> SourceFile[] {
+    static fn write(_ tests: TestFunction[], _ kind: TestKind, _ options: ParseOptions, _ replayed: TestFunction[] = [], notBuilt: Int = 0) -> SourceFile[] {
         if kind == .Fuzz {
             return TestHarness.writeFuzz(tests, options)
         }
@@ -549,16 +687,33 @@ struct TestHarness {
         let main = TextBuilder()
         main.append("module \(TestHarness.harnessModule)\n\nimport Sable.Testing\n")
 
-        // The tests by module, in the order each module first comes.
-        var modules: (name: String, tests: TestFunction[])[] = []
+        // The tests by module, in the order each module first comes, those
+        // of a large one in several lists, each with a file of its own: what
+        // is written for a test is never in one file with thousands of
+        // others', which LLVM would be given at once (#5896).
+        var order: String[] = []
+        var byModule: Dictionary<String, TestFunction[]> = [:]
         for test in tests {
-            if let at = modules.firstIndex(where: { $0.name == test.moduleName }) {
-                modules[at].tests.append(test)
-            } else {
-                modules.append((name: test.moduleName, tests: [test]))
+            if byModule[test.moduleName] == none {
+                order.append(test.moduleName)
+            }
+
+            byModule[test.moduleName, default: []].append(test)
+        }
+
+        var modules: (name: String, tests: TestFunction[], path: String)[] = []
+        for name in order {
+            let all = byModule[name] ?? []
+            var from = 0
+            while from < all.count {
+                let end = all.count.min(other: from + TestHarness.testsPerFile)
+                modules.append((name: name, tests: all[from..<end].toArray(), path: from == 0 ? "<harness:\(name)>" : "<harness:\(name) \(from / TestHarness.testsPerFile + 1)>"))
+                from = end
             }
         }
 
+        // What the cases of each list are written with.
+        var needs: String[] = []
         for m in 0..<modules.count {
             let named = modules[m]
             let list = "sableHarnessList\(m)"
@@ -581,7 +736,8 @@ struct TestHarness {
             }
 
             thunks.append("    ]\n}\n")
-            files.append(TestHarness.parse(thunks.build(), "<harness:\(named.name)>", options))
+            files.append(TestHarness.parse(thunks.build(), named.path, options))
+            let imports = TextBuilder()
             main.append("import \(named.name).{ \(list) }\n")
 
             // What is written with a test's own names is in a file with its
@@ -595,27 +751,30 @@ struct TestHarness {
                 let suffix = TestHarness.suffix(m, i)
                 files.append(TestHarness.parse(TestHarness.writeTest(test, suffix), "<harness:\(test.qualifiedName)>", options))
                 if !test.arguments.isEmpty {
-                    main.append("import \(named.name).{ \(TestHarness.casesName)\(suffix) }\n")
+                    imports.append("import \(named.name).{ \(TestHarness.casesName)\(suffix) }\n")
                 }
 
                 if !test.fixtures.isEmpty && test.arguments.isEmpty {
-                    main.append("import \(named.name).{ \(TestHarness.runName)\(suffix) }\n")
+                    imports.append("import \(named.name).{ \(TestHarness.runName)\(suffix) }\n")
                 }
 
                 if !test.fixtures.isEmpty || (test.suite?.parameters.count ?? 0) > 0 {
-                    main.append("import \(named.name).{ \(TestHarness.lifetimesName)\(suffix) }\n")
+                    imports.append("import \(named.name).{ \(TestHarness.lifetimesName)\(suffix) }\n")
                 }
 
                 if TestHarness.hasCondition(test) {
-                    main.append("import \(named.name).{ \(TestHarness.skipsName)\(suffix) }\n")
+                    imports.append("import \(named.name).{ \(TestHarness.skipsName)\(suffix) }\n")
                 }
             }
+
+            needs.append(imports.build())
         }
 
         // How each suite is made, and each fixture that is made from others.
         var written = Set<String>()
         if kind == .Test {
             var makings: TestMaking[] = []
+            var suites = Set<TypeSymbol>()
             for test in tests {
                 for fixture in test.fixtures {
                     makings.append(fixture.making)
@@ -623,12 +782,12 @@ struct TestHarness {
 
                 if let suite = test.suite {
                     makings.append(suite)
+                    suites.insert(suite.type)
                 }
             }
 
             for making in makings {
-                let isSuite = tests.contains(where: { $0.suite != none && $0.suite!.type === making.type })
-                TestHarness.writeMaking(making, isSuite, &written, &files, options)
+                TestHarness.writeMaking(making, suites.contains(making.type), &written, &files, options)
             }
         }
 
@@ -643,10 +802,29 @@ struct TestHarness {
         // and an async function's resumption holds every value it makes,
         // which for a case each would grow with the tests past what
         // WebAssembly lets a function have (50,000 locals).
-        let batches = TextBuilder()
+        // They are in the entry point's file, or, of more tests than one
+        // file has, in files of their own.
+        var batches = TextBuilder()
+        var batched = 0
+        var filed = 0
+        var batchImports = TextBuilder()
+        fn closeBatches() {
+            filed += 1
+            files.append(TestHarness.parse("module \(TestHarness.harnessModule)\n\nimport Sable.Testing\n\(batchImports.build())\(batches.build())", "<harness:cases \(filed)>", options))
+            batches = TextBuilder()
+            batchImports = TextBuilder()
+            batched = 0
+        }
+
         let calls = TextBuilder()
         var batch = 0
         for m in 0..<modules.count {
+            if batched > 0 && batched + modules[m].tests.count > TestHarness.testsPerFile {
+                closeBatches()
+            }
+
+            batched += modules[m].tests.count
+            batchImports.append(needs[m])
             calls.append("    let list\(m) = sableHarnessList\(m)()\n")
             for i in 0..<modules[m].tests.count {
                 if i % TestHarness.casesPerFunction == 0 {
@@ -676,16 +854,22 @@ struct TestHarness {
             }
         }
 
+        if filed > 0 {
+            closeBatches()
+        } else {
+            main.append(batchImports.build())
+            main.append(batches.build())
+        }
+
         // The fuzz targets' replays, likewise.
         if !replays.isEmpty {
-            batches.append("\nfn sableHarnessReplays(_ all: inout \(caseType)[]) {\n\(replays)}\n")
+            main.append("\nfn sableHarnessReplays(_ all: inout \(caseType)[]) {\n\(replays)}\n")
             calls.append("    sableHarnessReplays(&all)\n")
         }
 
-        main.append(batches.build())
         main.append("\n@main\nasync fn \(TestHarness.entryName)() -> Int {\n    var all: \(caseType)[] = []\n")
         main.append(calls.build())
-        main.append("    return await \(run)(all)\n}\n")
+        main.append("    return await \(run)(all\(notBuilt == 0 ? "" : ", notBuilt: \(notBuilt)"))\n}\n")
         files.append(TestHarness.parse(main.build(), "<harness>", options))
         return files
     }
@@ -694,6 +878,10 @@ struct TestHarness {
     /// that its locals are far from WebAssembly's limit however many tests
     /// there are, many enough that a module's tests take few calls.
     static let casesPerFunction = 64
+
+    /// And how many tests one file of the harness has the closures, or the
+    /// cases, of.
+    static let testsPerFile = 512
 
     static fn suffix(_ named: Int, _ test: Int) -> String => "\(named)_\(test)"
 
@@ -760,10 +948,10 @@ struct TestHarness {
     /// The expression that gives a fixture. TestHarness.Give.
     static fn give(_ fixture: TestFixture) -> String {
         if !fixture.making.parameters.isEmpty {
-            return "try await \(fixture.written).\(TestHarness.makeName)(scope)"
+            return "try await \(fixture.written).\(TestHarness.makeName)(sableScope)"
         }
 
-        return "try await scope.fixture(\(fixture.written).self, named: \(TestHarness.quote(fixture.making.qualifiedName)), { (scope: FixtureScope) in \(TestHarness.make(fixture.making, fixture.written)) })"
+        return "try await sableScope.fixture(\(fixture.written).self, named: \(TestHarness.quote(fixture.making.qualifiedName)), { (sableScope: FixtureScope) in \(TestHarness.make(fixture.making, fixture.written)) })"
     }
 
     /// A call of the initializer, with its fixtures given. TestHarness.Make.
@@ -820,9 +1008,9 @@ struct TestHarness {
 
         written.insert(making.qualifiedName)
         let access = making.isPublic ? "public " : ""
-        let made = isSuite ? TestHarness.make(making, making.path) : "try await scope.fixture(\(making.path).self, named: \(TestHarness.quote(making.qualifiedName)), { (scope: FixtureScope) in \(TestHarness.make(making, making.path)) })"
+        let made = isSuite ? TestHarness.make(making, making.path) : "try await sableScope.fixture(\(making.path).self, named: \(TestHarness.quote(making.qualifiedName)), { (sableScope: FixtureScope) in \(TestHarness.make(making, making.path)) })"
         let lifetimes = TestHarness.lifetimes(isSuite ? none : "[\(making.path).lifetime]", making.parameters)
-        let members = "    \(access)static async fn \(TestHarness.makeName)(_ scope: FixtureScope) throws -> \(making.path) {\n        return \(made)\n    }\n\n    \(access)static fn \(TestHarness.lifetimesName)() -> FixtureLifetime[] {\n    \(lifetimes)\n    }\n"
+        let members = "    \(access)static async fn \(TestHarness.makeName)(_ sableScope: FixtureScope) throws -> \(making.path) {\n        return \(made)\n    }\n\n    \(access)static fn \(TestHarness.lifetimesName)() -> FixtureLifetime[] {\n    \(lifetimes)\n    }\n"
         let through = making.parameters.compactMap({ $0.through }).map({ "import \($0)\n" }).joined()
         let text = "\(TestHarness.header(making.moduleName, tree))\(through)import Sable.Testing.{ FixtureScope, FixtureLifetime, Fixture }\n\nextension \(making.path) {\n\(members)}\n"
         files.append(TestHarness.parse(text, "<harness:\(making.qualifiedName)>", options))
@@ -851,7 +1039,7 @@ struct TestHarness {
         }
 
         if !test.fixtures.isEmpty && test.arguments.isEmpty {
-            functions.append((signature: "async fn {0}(_ scope: FixtureScope) throws", name: TestHarness.runName, pass: "(scope)", body: "    \(TestHarness.call(test, TestHarness.passed(test.fixtures)))\n"))
+            functions.append((signature: "async fn {0}(_ sableScope: FixtureScope) throws", name: TestHarness.runName, pass: "(sableScope)", body: "    \(TestHarness.call(test, TestHarness.passed(test.fixtures)))\n"))
         }
 
         if !test.fixtures.isEmpty || (test.suite?.parameters.count ?? 0) > 0 {
@@ -940,7 +1128,7 @@ struct TestHarness {
             if parameter.label == "_" {
                 passing.append(values[i])
             } else {
-                passing.append("\(parameter.label ?? parameter.name): \(values[i])")
+                passing.append("\(parameter.acceptedLabel): \(values[i])")
             }
         }
 
@@ -951,7 +1139,7 @@ struct TestHarness {
 
         let call = passing.joined(separator: ", ")
         let described = values.map { "\\(describeArgument(\($0)))" }.joined(separator: ", ")
-        let made = test.kind == .Bench ? TestHarness.benchThunk(test, call) : "(scope: FixtureScope) => { \(TestHarness.call(test, call)) }"
+        let made = test.kind == .Bench ? TestHarness.benchThunk(test, call) : "(sableScope: FixtureScope) => { \(TestHarness.call(test, call)) }"
         body.append("        sableCases.append(\(type)(\"\(described)\", \(made)))\n")
         for _ in 0..<arrays.count {
             body.append("    }\n")
@@ -969,21 +1157,21 @@ struct TestHarness {
             return "\(call)\(test.writtenPath)(\(arguments))"
         }
 
-        return "var sableSuite = try await scope.suite(try await \(suite.path).\(TestHarness.makeName)(scope)); \(call)sableSuite.\(SyntaxFacts.written(test.symbol.name))(\(arguments))"
+        return "var sableSuite = try await sableScope.suite(try await \(suite.path).\(TestHarness.makeName)(sableScope)); \(call)sableSuite.\(SyntaxFacts.written(test.symbol.name))(\(arguments))"
     }
 
     /// The closure that runs one test from inside its module. TestHarness.Thunk.
     static fn thunk(_ test: TestFunction) -> String {
         if test.kind == .Test {
             if !test.arguments.isEmpty || !test.fixtures.isEmpty {
-                return "(scope: FixtureScope) => { }"
+                return "(sableScope: FixtureScope) => { }"
             }
 
-            return "(scope: FixtureScope) => { \(TestHarness.call(test, "")) }"
+            return "(sableScope: FixtureScope) => { \(TestHarness.call(test, "")) }"
         }
 
         if !test.arguments.isEmpty {
-            return "(b: Bencher) => { }"
+            return "(sableBencher: Bencher) => { }"
         }
 
         return TestHarness.benchThunk(test, "")
@@ -996,10 +1184,10 @@ struct TestHarness {
         }
 
         if test.isAsync {
-            return "(b: Bencher) => { await b.iterateAsync(() => { await \(test.writtenPath)(\(arguments)) }) }"
+            return "(sableBencher: Bencher) => { await sableBencher.iterateAsync(() => { await \(test.writtenPath)(\(arguments)) }) }"
         }
 
-        return "(b: Bencher) => { b.iterate(() => \(test.writtenPath)(\(arguments))) }"
+        return "(sableBencher: Bencher) => { sableBencher.iterate(() => \(test.writtenPath)(\(arguments))) }"
     }
 
     static fn bencherArgument(_ test: TestFunction) -> String {
@@ -1008,7 +1196,7 @@ struct TestHarness {
             return "sableBencher"
         }
 
-        return "\(first.label ?? first.name): sableBencher"
+        return "\(first.acceptedLabel): sableBencher"
     }
 
     static fn awaits(_ test: TestFunction) -> String => test.isAsync ? "await " : ""
@@ -1145,7 +1333,7 @@ struct TestHarness {
             if !mutators.isEmpty {
                 thunks.append("\npublic fn \(list)Mutators() -> ((U8[:], U64) -> U8[])[] {\n    return [\n")
                 for mutator in mutators {
-                    thunks.append("        (input: U8[:], seed: U64) => \(mutator)(input, seed),\n")
+                    thunks.append("        (sableInput: U8[:], sableSeed: U64) => \(mutator)(sableInput, sableSeed),\n")
                 }
 
                 thunks.append("    ]\n}\n")
@@ -1163,14 +1351,14 @@ struct TestHarness {
         let name = TestHarness.quote(target.qualifiedName)
         let parameters = target.symbol.parameters
         if !target.takesBytes {
-            return "(data: U8[:]) => { fuzzCall(\(name), data, \(target.writtenPath)) }"
+            return "(sableData: U8[:]) => { fuzzCall(\(name), sableData, \(target.writtenPath)) }"
         }
 
-        let data = parameters[0].label == "_" ? "data" : "\(parameters[0].label ?? parameters[0].name): data"
+        let data = parameters[0].label == "_" ? "sableData" : "\(parameters[0].acceptedLabel): sableData"
         if target.isThrowing {
-            return "(data: U8[:]) => {\n            do { try \(target.writtenPath)(\(data)) } catch { fatalError(\(name) + \" threw: \\(error)\") }\n        }"
+            return "(sableData: U8[:]) => {\n            do { try \(target.writtenPath)(\(data)) } catch { fatalError(\(name) + \" threw: \\(error)\") }\n        }"
         }
 
-        return "(data: U8[:]) => { \(target.writtenPath)(\(data)) }"
+        return "(sableData: U8[:]) => { \(target.writtenPath)(\(data)) }"
     }
 }

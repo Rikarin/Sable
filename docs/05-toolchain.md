@@ -544,6 +544,30 @@ selects, as `|` between them would (`--filter tag:fast --filter parse` is
 `--filter '(tag:fast) | (parse)'`), as several names do; a test the
 expressions select must still have one of the names given, if any.
 
+*Only what a filter can select is built* (#5896). A run with names or
+`--filter` writes a harness of the tests they can select, and of the other
+test files checks the bodies of, and compiles, only what those tests reach: a
+helper, a fixture or an extension comes along from whichever file it is in.
+The result says so: `test result: ok. 164 passed; 0 failed; 52636 filtered
+out, 52636 of them not built` (`notBuilt` in the JSON `ended` event and the
+last line of `--list --json -`). What a filter selects is what it would of the
+whole harness:
+
+- A test whose name, tags or file rule it out is left. One that a filter may
+  select by an argument of its cases is built, unless its arguments are
+  written as numbers, strings and truth values that rule it out too; whoever
+  computes them (`@test(arguments: cases())`) has it built for any name.
+- A test not built counts once among those filtered out, however many cases
+  it has: they are not worked out, as `--exact` does not work them out.
+- Every file is still parsed and its declarations checked, so an error there
+  fails a filtered run. An error in a body of a test file is said where the
+  file has a test the filter can select or something in it is reached; else
+  the run passes, saying how many tests it did not build. A run with no
+  filter, and `sable check`, check them all.
+- The package's `src/` and the files no test is in are built as before.
+- With `--coverage`, `--harness-out` or `--emit`, everything is built. Where
+  the whole harness is up to date already, it is run, and nothing is built.
+
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
 Visual Studio's TRX, for a CI to show; `--json <path>` as JSON, an object a line
 (`event` is `run`, `started`, `finished` or `ended`; a `finished` has `name`,
@@ -558,6 +582,10 @@ the same time as) where it has them. That is what an editor runs tests by; a
 reader passes over what it does not know. What a test attaches
 (`TestContext.attach`) is kept in `target/test-attachments`, or in
 `--attachments <dir>`, and named in every report.
+
+A harness that was not built has run no test, and each report and the events
+say so in place of its tests: one named `<package>.(build)` (or for files,
+`<file>.(build)`) that failed, an `error` in JUnit's, with what the build said.
 
 A run that is stopped, by Ctrl+C or a signal to end, says so and how far it
 came: `test result: STOPPED. 12 passed; 0 failed; 2 not finished; 40 not run`,
@@ -584,7 +612,7 @@ function, with their tags and why one is skipped. What a test is
 written with is Sable.Testing's (docs/06 §6.4).
 
 `sable test --coverage` counts what of the package's own code (not
-`tests/`, dependencies or the library) the tests run: each line, and each
+`tests/`, `benches/`, dependencies or the library) the tests run: each line, and each
 outcome of every decision — both ways of an `if`, `guard`, `while` (but a
 literal `while true`, which decides nothing) and `?:`; each arm of a `match` and case of a `switch` (and none, without a
 `default`); the right side of `&&` and `||` run or skipped; an `if let`
@@ -645,7 +673,9 @@ them. `--compare <git ref>` builds the benchmarks as they were at a commit
 (`git archive`, so nothing of the working tree is touched) with this compiler,
 and `--job <name>=<words>` builds or runs them another way: a level,
 `--exclusivity=...`, `--profile-use=<file>` (the guesses a profile makes,
-below), `SABLE_WORKERS=1`, `ref=...`, or `sable=<path>` for another compiler;
+below), `SABLE_WORKERS=1`, `ref=...`, or `sable=<path>` for another compiler.
+`-p` is each build's; `--emit` and `--vectorize-report` show one build, so
+they are refused with either (#2891);
 `--profile-use <file>` alone builds them all so. Jobs are run in turn, launch by launch
 (three of each), so that what the machine does is done to all of them, and
 each is compared with the first. The test is **Mann-Whitney's**, on all the
@@ -757,14 +787,20 @@ out without hanging. libFuzzer's `slow-unit-*` (an input slower than its
 and where, and neither `--replay` of the saved inputs nor `sable test`
 runs them. Several targets are fuzzed one after another, each for the
 whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
-`--replay [input...]` runs the saved inputs (or those given) once each, and
-`--minimize <input>` shrinks one; `--list` lists the targets; what follows
+`--replay [input...]` runs the saved inputs (or those given, a directory for
+the files in it) once each, and
+`--minimize <input>` shrinks one; `--list` lists the targets. A word that is
+a target's whole name chooses it alone, for each form of the command, and
+any other those whose names contain it (#2919). What follows
 `--` goes to libFuzzer, and what of it holds for running one input
 (`-rss_limit_mb`, `-malloc_limit_mb`, `-timeout`, `-max_len`, `-detect_leaks`,
 `-handle_*`) to each replay and minimizing too. A shell starts the fuzzer each
 time, not `sable`: libFuzzer holds `-rss_limit_mb` to the peak `getrusage`
 gives, which on Linux a program inherits from the process that started it,
-here `sable` after compiling the harness (#853). Unless `ASAN_OPTIONS` is
+here `sable` after compiling the harness (#853). libFuzzer starts itself
+through a shell too where it fuzzes for a time, with nothing quoted, so it is
+given its paths from the current directory: a program whose own path has a
+space is fuzzed from its directory, and refused from elsewhere (#2921). Unless `ASAN_OPTIONS` is
 set, the target runs with `detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8`:
 the runtime checks leaks itself (so libFuzzer is told `-detect_leaks=0` too:
 it runs an input again to look for one, each input of a target that keeps
@@ -814,8 +850,9 @@ process, and so far its seconds, inputs, edges, inputs a second and new
 failing inputs. `--status` in another terminal, or another day, shows it as
 `running, 3 h of 8 h` with those numbers (#1189). As the fuzzer ends, and
 before anything is replayed, the run becomes a line of `runs.tsv` and the file
-goes. Where the process is gone and the file is not (it was killed, or the
-machine went down), the run was `cut short`: `--status` says so with the
+goes. A fuzzer killed before its time leaves a run that was `cut short`. Where
+the process is gone and the file is not (it was killed, or the
+machine went down), it was too: `--status` says so with the
 numbers it had last, and the next run of the target makes it a line of
 `runs.tsv` and replays, minimizes and groups its failures with its own. A
 process that is another's now, by the time it started, is not the run's.
@@ -1722,11 +1759,16 @@ from taking a time that grows with the square of their size, or worse:
   and joins the rest, so that no pass sees the square either.
 - A function whose values are live across more than 6,000,000 of its blocks,
   added up (`LlvmCompile.mostWork`), is compiled as at `-O0` whatever the
-  level: LLVM's time grows with that sum. A thousand lines that each make a
+  level: LLVM's time grows with that sum. A call counts as two blocks, for
+  what LLVM inlines there: 2,000 objects made one after another and all held
+  to the end are such a function too (#5413). A thousand lines that each make a
   node and a closure and add one to the other took LLVM more than 80
   seconds; they take 5. The build says which function it is (`note: 'M.f'
   is too large to optimize, …`; not with `-q`). No function of the compiler
   or the standard library is one.
+- An array literal of 64 elements or more that make no constant, objects say,
+  puts each in the array as it is made, in room made for them all, and does
+  not hold them until the last is (#5126).
 - A struct, a tuple or an enum of more than 128 words (`SilType.mostWords`),
   as a C library's table of a thousand optional functions is, is held in
   memory natively, as an inline array is: passed, returned and borrowed by
@@ -2255,8 +2297,8 @@ and inlining and specialization carry bodies from one unit into another.
 *What runs.* The test modules, programs and generator snapshot cases
 affected, and the library modules affected that declare `@test`s; with
 `--doc`, the doc examples of the library modules affected too. A package's
-snapshot cases run first, as `sable test` runs them, those selected alone,
-and without its harness when nothing else of it is selected. A package's are run in its harness, under a
+snapshot cases run first, as `sable test` runs them, those selected alone
+whatever the filters, and without its harness when nothing else of it is selected. A package's are run in its harness, under a
 `--filter` of their files' names (put together with those given); a program,
 or a module of a package of many, by its directory. Nothing else is built.
 A harness all of whose tests are selected runs with no filter of files;
@@ -2382,22 +2424,28 @@ makes both selections against the pull request's base (the checkout has the
 whole history, for the merge base) and writes the jobs' matrices: with the
 end-to-end set, every file of `tests/compiler`, every module's tests and doc
 examples, and every platform's job; otherwise the files of `tests/compiler`
-`tools/affected-tests.py` maps the change to, the modules the selection in
+`tools/affected-tests.py` maps the change to (among them each with a case
+that names a changed file, `{root}/<path>` or `//@ files:`, or a directory it
+is in: a change to `lib/` runs the cases that check and lint `lib/`), the modules the selection in
 `lib/` reaches, the compiler's unit tests when the selection in `compiler/`
 has one (or the change reaches a module the compiler imports), and each
 platform's job (WASI, iOS, Android, the cross-builds, ThreadSanitizer,
 NumPy, the editors) when what it runs is reached. The shards are the full
 run's, cut in proportion to the weight of what is selected; a job with
 nothing to run is skipped, not started. The compiler's build, the syntax's
-generated files and the bootstrap always run. macOS and Windows run only for
-a change that reaches platform-sensitive code (#773): a file of
+generated files and the bootstrap always run. macOS and Windows each run only
+for a change that reaches code that can differ there (#773): a file of
 `select.py`'s `PLATFORM_PATHS`, the one list of them (the runtime, the
 compiler's native build and link and its discovery of toolchains and
-sysroots, the debuggers' scripts, the bootstrap, CI), a source file with an
-`#if os(...)` or named for a system (`TimeZone+Windows.sb`, `_posix`), or a
-test the selection says is for some systems alone; any other change runs
-Linux's jobs alone, and the build, the bootstrap, the tests, iOS and the
-cross-build run on Windows are not started on the others. A push
+sysroots, the debuggers' scripts, the bootstrap, CI), for both; a source file
+named for the system (`TimeZone+Windows.sb`, `_posix`), or one that asks for
+it, before the change or after, with `#if os(...)` or
+`Platform.operatingSystem`, for the systems it names (one that names Linux,
+or none, for both); one that asks for the processor (`#if arch(...)`,
+`Platform.architecture`), for macOS, the only one of them on arm64; or a test
+the selection says is for some systems alone, for those. Any other change
+runs Linux's jobs alone, and the build, the bootstrap, the tests, iOS (with
+macOS) and the cross-build run on Windows are not started on the others. A push
 to master, the nightly workflows, a dispatch, and a pull request labeled
 `ci:full` run everything on every platform, and so does a change to CI's own workings
 (`.github/`, the test scripts, the bootstrap), a missing merge base, or a
@@ -2913,8 +2961,9 @@ whole. Each part emitted also saves its functions' SIL beside its object
 declarations it is read with (`<hash>.head`).
 
 The next build of the unit with the same settings reaches: each body that
-is new, whose text or column changed, that was warned of, or that uses a
-name whose fingerprint (above) changed; each instance of a generic function whose code names
+is new, whose text or column changed, that was warned of, that takes a
+`#line` (written in it, or the default of what it calls: `precondition`'s) and
+moved (#3065), or that uses a name whose fingerprint (above) changed; each instance of a generic function whose code names
 a type of the program declared otherwise now, whose layout it has though the
 generic's body names no such type, with its part and what asks for it, and
 the shared part where its functions, or what it registers, name one
@@ -2946,7 +2995,8 @@ declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
 of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
 what was kept, with what it says now over it; but nothing of the layout of a
 type declared otherwise since, which no code kept has. Only the parts reached are
-emitted, each keyed by the hash of its IR; the others' objects are linked
+emitted, each keyed by its SIL as a part of the whole unit is (`UnitParts.plan`,
+apart from those) and so written once (#3067); the others' objects are linked
 as they were. In a dev build the functions of a part are emitted by
 name, so that a part's IR is the same whichever of its bodies were kept.
 
@@ -3179,7 +3229,8 @@ registers their describers and the runtime. The key's salt is the
 compiler's executable and the options (`--doc`, `--exclusivity`, the
 target), not a library read from a checkout, whose code the keys already
 have. As with a unit, a harness is built whole the first time, and in parts
-from its next build on: each package's harness for itself, as a workspace's
+from its next build on (a large one in a few groups of files the first time,
+below): each package's harness for itself, as a workspace's
 packages share one cache (from nothing, in parts costs two to three times
 the whole, #1421). The tests run as before: the program is the same,
 in other objects. `unit-parts-tests.sb`'s
@@ -3198,6 +3249,42 @@ with nothing changed):
 | a body of a test changed | 13.5 s, 2 parts | 8.9 s, 1 part |
 | a body of `Sable.Text/Base64.sb` changed (`SABLE_LIBRARY_SOURCE`) | 22.1 s, 2 parts | 16.5 s, 1 part |
 | the first build in parts, once | 18.8 s, every part | 13.0 s, every part |
+
+**The memory of a large harness** (#5896). The first build of a harness of
+more than some 40,000 SIL instructions (`UnitParts.harnessSize`; a test's
+`SABLE_HARNESS_PART_SIZE` sets another) is written in groups of files of about
+that size, one after another, each compiled as soon as it is written
+(`PartsCompiler`) and let go of then: as one module, its IR and what LLVM
+makes of it were most of what a build of thousands of tests held. No more
+wait than `-j` compiles at once. The parts of a later build go the same way.
+What the compiler writes for the tests themselves, their closures and cases,
+is in files of 512 tests each (`TestHarness.testsPerFile`), so that it is
+split too.
+The trees, the declarations and the bound bodies are let go of before the
+first is written (`TestHarness.lower` gives the SIL alone). On a package
+of N tests of the usual shapes, 20 a file, one in five with three cases
+(Windows, `-j 2`, peak of memory committed by a clean `sable test`):
+
+| tests | before | the whole harness | one class of 20 tests |
+|---|---|---|---|
+| 1,000 | 1.4 GB | 0.9 GB | 0.7 GB |
+| 2,000 | 2.2 GB | 1.0 GB | 0.7 GB |
+| 4,000 | 3.7 GB | 1.4 GB | 0.8 GB |
+| 8,000 | | 2.3 GB | 1.0 GB |
+
+before being the same with a filter and without; at 4,000 the class took 7 s
+from nothing rather than 63 s. What is left of the whole is the front end's and
+the SIL's, about 0.2 MB a test; of a class, the syntax and the declarations
+of every file, about 0.05 MB a test.
+
+**The harness of a filter** (§5.1) is kept beside the package's whole one
+(`target/harness/<package>/filtered-<key>`), its key the sources, the options
+and the filter as it was written; a run looks for the whole one first, and one
+without a filter never takes a filter's. Its parts are in the same
+`target/test-parts/objects`, keyed by what they hold, as the whole one's are.
+`HarnessFilter` says which tests a filter may select, as `runTests` would; the
+files of the others are lowered on demand, as the standard library's are, and
+checked when the first of their functions is reached (`SilGen.reaches`).
 
 What is left is the front end, once: the program checked and lowered with
 its harness and its passes run, and the tests' own 2.7 s. A change to the
@@ -3304,91 +3391,33 @@ trees only where each such file can still be had when one of them is asked
 for — which the standard library's always can, since it comes with the
 compiler.
 
-**Library interfaces (`.sbi`), as built** (#182, stage 4). A library unit's
-interface — `LibraryInterface` in Sable.SIL, written for Sable.Core by
-`Pipeline.CoreInterface` — holds its bound symbols and its SIL. The symbols
-(`SymbolInterface`) are a table of declarations in preorder, each with its
-kind, name, container, accessibility, flags, attributes and the facts above,
-followed by the types each refers to, written as trees: a declaration of the
-table by its index, one of another unit by module and dotted path, which
-reading resolves against the units read before it. They read back as symbols
-with no syntax that write back to the same bytes, and describe every
+**What a library's unit gives, as built** (#182, stage 4; #3072). A library
+unit's entry in the build cache keeps, beside its archive, the unit's declarations
+(`<unit>.symbols`, `LibrarySymbols`): its symbols, a table of declarations in
+preorder, each with its kind, name, container, accessibility, flags, attributes
+and the facts above, followed by the types each refers to, written as trees: a
+declaration of the table by its index, one of another unit by module and dotted
+path, which reading resolves against the units read before it. They read back as
+symbols with no syntax that write back to the same bytes, and describe every
 declaration of Sable.Core as the bound ones do (`LibraryInterfaceTests`).
 Default arguments, initial values and accessors are not in the symbols:
-they are expressions and functions, in the SIL or the source. The symbols say which
+they are expressions and functions, in the source. The symbols say which
 declarations' bodies may lead to a union of a type parameter (`UnionArguments.asking`,
 #1000): those alone are parsed and bound where a program gives one an existential
-(S3150), and the standard library has none. The SIL is
-`SilPrinter`'s text, Brotli-compressed: `Pipeline.CoreInterface`'s holds
-every function of the unit's files lowered as a unit of a program compiled
-separately, what `CompileAgainst` links in; a build's (`std.sbi`, a
-dependency's) only the code other units may copy (#297 stage 7, below).
-After it comes the table of the unit's generic functions compiled once
-into its archive, each with whether it writes out a value of a type it is
-given and whether it is inlinable. The file is binary: `SBIL`, the
-format's version (2), then the compiler's identity, the settings (target os
-and arch, profile, `--deny-reflection`), the unit's
-name, each of its files' name and SHA-256, its modules, what other units'
-extensions add to its types in the compilation it was lowered in, the
-sections, and the payload's SHA-256. One of another version, another compiler, cut short or corrupt is
-not read (`LibraryInterface.Read` gives null); the `interface` fuzz target
-holds the symbol reader to refusing what it cannot read and to writing what
-it reads back the same. The compiler's identity
-(`LibraryInterface.IdentityOf`) is the SHA-256 of its assemblies' module
-version ids, which a deterministic build derives from their content — the
-embedded library and runtime among it — so another build of the compiler
-never reads an interface this one wrote, whatever their version numbers.
+(S3150), and the standard library has none. With them goes the SIL of the functions
+other units copy rather than call (`LibraryInterface.copiesSil`, #1108). The
+`interface` fuzz target holds the symbol reader to refusing what it cannot read
+and to writing what it reads back the same.
 
-`Pipeline.CompileAgainst(program, interfaces)` compiles a program against
-them: every file no interface covers is checked and lowered as the unit
-holding the entry point (which sets up every global), and each interface's
-SIL is linked into the module, the program's copy kept of what both make (an
-instance, a thunk), and what the program does not reach dropped. The libraries' bodies are not bound or checked
-(`Compilation.GetAllDiagnosticsByFile(checkBodies)`) and their code is not
-lowered; their declarations are still declared from their source, which
-ships with the compiler and holds the generic bodies the program
-instantiates. An interface built from other files than the program's, for
-other settings, or before another unit's extension conformed its types (which
-their metadata lists) is refused, and a build answers by
-building it again. What the program says and builds is what compiling it
-whole does: `InterfaceCompileTests` compares the errors, the warnings, the
-SIL and the interpreter's output. The interface keeps each function's own
-order of its blocks (`blocks(...)` in the SIL text, which the printer
-otherwise orders by dominance), so that the passes see the library's code as
-lowering made it. An optimized build does the same, but its SIL may differ
-where lowering the whole program used what only the whole program shows —
-an existential's call made directly when nothing the program declares
-answers it otherwise — which the library, lowered as a unit, leaves to
-dispatch.
-
-Measured on the three-line program of #182 (`print("hi \(1 + 2)")`), in one
-process, on an M1 Max under a load average of about 15 from other builds —
-rough times; the shape is what counts. Before #182's stage 1, compiled
-whole, each compilation bound and checked every body of Sable.Core: 3.4 s
-the first time in the process, 1.6–1.7 s after, of which binding was
-1.28 s. Since stage 1 (`Library.CheckFor`), a process checks the core once
-and then neither checks nor lowers more of it than the program reaches: the
-first compilation still takes 2.0 s, the next ones 0.14–0.18 s. Against the
-core's interface, read once, the first compilation takes 0.18 s and the
-next ones 0.13–0.17 s (binding 0.05 s, lowering 0.08 s — the program's own
-code, the core's instances it uses, and parsing the interface's SIL, 60 ms
-of it — the interface's code the program does not reach dropped before it
-is verified). So the interface saves what a fresh process — a
-`sable build` of one file, a test harness's first program, the language
-server's first file — pays to check the core: 1.8 s of the first
-compilation's 2.0 s; a long-lived process that has checked the core already
-gains nothing more from it. Building the core's interface takes 5 s once per
-target and profile; reading the file back takes 5 ms, its symbols 10 ms,
-and it is 330 KB (the symbols 183 KB, the SIL 820 KB of text compressed to
-150 KB). A package build writes the standard library unit's interface
-(`std.sbi`) into its build cache entry, beside the archive (stage 5's
-`LibraryUnit.Write` hook). `CompileAgainst` still declares the core from its
-source (`Compilation.Create`, about 60 ms warm); a build against the cache
-takes the declarations too (below).
+A library unit had a file of its own for this once, `<unit>.sbi`, with its symbols,
+its files' hashes and the SIL of its inlinable generic code, for a program to
+be compiled against; since the libraries are made in passes before the program's
+(#1707) no build read it, and it is no longer written: 1.6 MB of an entry for a
+program that imports ten of the library's modules.
 
 **Declarations from the interface** (#182). A build whose standard library
 unit is in the build cache takes the library's declarations from there
-rather than declaring them: its entry keeps, beside `std.sbi`, `std.symbols`
+rather than declaring them: its entry keeps `std.symbols`
 (`LibrarySymbols` in Sable.Symbols) — the symbols in `SymbolInterface`'s form,
 and for each, what taking them in place of the files needs: the place of its
 declaration (file, offset, length, kind), whether a constant's value is a
@@ -3675,13 +3704,13 @@ unit's bodies 0.22 s), clang 0.30 s, link 0.05 s.
 generics, which no `.sbi` can carry: of the 70 `examples/ssg` uses, the
 library's own unit had made none. Built unspecialized (`-generics=unspecialized`),
 the library's unit compiles every generic function of its files that can be
-compiled once into its archive and records them in its `.sbi`
-(`LibraryInterface.Generics`, docs/06 §6.2); the build lowers the library
+compiled once into its archive and records them
+(docs/06 §6.2); the build lowers the library
 units first, and every unit after calls that code in the archive, neither
 binding nor lowering its bodies. Only the generic functions the library
-left specialized are still instantiated from its source. The `.sbi`'s SIL
-is the inlinable part of that code, which an optimized unit copies in for
-the specialization pass (`LibraryInterface.LinkInlinable`). The library's
+left specialized are still instantiated from its source. (That build is
+gone since #651, and with it the inlinable part of that code an optimized
+unit copied in.) The library's
 archive is one object, which a linker otherwise takes whole: on macOS a
 program is linked with `-dead_strip`; on Linux and Windows every unit and
 the runtime are compiled with a section per function and datum
@@ -4063,15 +4092,13 @@ lazily the first time a target and profile need it. `target/` keeps only the
 project's own units. An entry is a directory: the archive, the object it
 archives (a static library C links takes that whole), the library's `.abi`
 record of the types it laid out, its `.asks` of a program's types (above),
-the library's interface `<unit>.sbi`
-(its symbols and SIL, `LibraryInterface`), for the standard library the
-declarations a program takes from it, `std.symbols`, and `entry.txt`, the key it was
+the declarations a program takes from it, `<unit>.symbols`, and `entry.txt`, the key it was
 made for, the profile of the build that made it, and the name and size of
 each of those files.
 
 A **dependency** from a registry or git — one whose own dependencies are too
 — is a library unit like the standard library (`UnitPlan.Package`): its
-archive and interface go in an entry of the shared cache, so a dependency
+archive and symbols go in an entry of the shared cache, so a dependency
 that two projects use, at the same version, for the same target and
 profile, is compiled once (`BuildCacheTests`). Beside it is a second,
 smaller entry (`interface` in `sable cache list`) holding the unit's
@@ -4162,7 +4189,7 @@ on a fresh machine with the same clang compiles only the program. Another target
 made in the user's cache on first use.
 
 **The library, known to check cleanly.** A standard library unit in the
-cache with its `.sbi`, made for a program that extends nothing, is proof
+cache with its symbols, made for a program that extends nothing, is proof
 that the library's files — Sable.Core and the modules imported, for that
 target and profile — bind and lower without a word: the build that finds or
 writes it (and `sable cache warm`) records them in

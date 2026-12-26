@@ -1,0 +1,122 @@
+module Compiler.Symbols
+
+// The questions asked by walking through what a type holds: a type held in
+// many places is gone into once. The types gone into are counted, nothing is
+// timed. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Testing
+
+/// A compilation of a module M of the text, without the library.
+fn walked(_ text: String) -> Compilation {
+    let options = ParseOptions.host
+    return Compilation([SourceFile("m.sb", .parse("module M\n\(text)", options))], options)
+}
+
+/// The type of the name the module M declares.
+fn type(_ compilation: Compilation, _ name: String) -> NamedTypeSymbol {
+    let unit = require(compilation.getModule("M"))
+    return require(unit.members(named: name).first as? NamedTypeSymbol)
+}
+
+/// 'n' generic structs, each held by the next: 'D1<D0<Int>>', and so on.
+fn nested(_ n: Int) -> (declarations: String, type: String) {
+    var declarations = ""
+    var type = "Int"
+    for i in 0..<n {
+        declarations += "struct D\(i)<T> { var v: T }\n"
+        type = "D\(i)<\(type)>"
+    }
+
+    return (declarations: declarations, type: type)
+}
+
+// Each level asked the one below twice: 24 took 38 s (#2768).
+@test
+fn aTypeNestedInOthersIsAskedAfterOnceForItsCopyingAndForSendable() {
+    let (declarations, text) = nested(40)
+    let compilation = walked("\(declarations)struct Holder { var f: \(text) }\n")
+    let field = require(type(compilation, "Holder").members(named: "f").first as? FieldSymbol)
+    var copied = HeldTypes()
+    expect(!Copyability.isNoncopyable(field.type, &copied))
+    expect(require(copied.answers).asked <= 40, "\(require(copied.answers).asked)")
+
+    var sent = HeldTypes()
+    expect(Sendability.why(field.type, &sent) == none)
+    expect(require(sent.answers).asked <= 40, "\(require(sent.answers).asked)")
+}
+
+/// 'n' structs that each hold the next by two fields, its type made by 'held'; the last holds 'end'.
+fn twice(_ n: Int, _ held: (String) -> String, _ end: String) -> String {
+    var text = "struct S\(n) { var a: \(end) }\n"
+    for i in 0..<n {
+        text += "struct S\(i) {\n    var a: \(held("S\(i + 1)"))\n    var b: \(held("S\(i + 1)"))\n}\n"
+    }
+
+    return text
+}
+
+// Each level doubled the walks: 22 took 30 s (#2614).
+@test
+fn aStructHeldByManyFieldsIsGoneThroughOnceForOneThatContainsItself() {
+    let compilation = walked("struct Other { }\n" + twice(40, { "\($0)?" }, "Int"))
+    let first = type(compilation, "S0")
+    var path: String[] = []
+    var walk = StructWalk()
+    var aliases: RecursiveUnionTypeSymbol[] = []
+    expect(!LayoutChecker.reaches(first, type(compilation, "Other"), &path, &walk, &aliases))
+    expect(walk.work == 41 && path.isEmpty, "\(walk.work)")
+    var again = StructWalk()
+    expect(LayoutChecker.reaches(first, type(compilation, "S40"), &path, &again, &aliases))
+    expect(path.count == 40, "\(path)")
+}
+
+// Each level doubled the walks: 20 took 2 s (#2621).
+@test
+fn aStructHeldByManyArraysIsGoneThroughOnceForTheClassesAndClosuresInIt() {
+    let compilation = walked("final class K { }\n" + twice(40, { "\($0)[]" }, "K"))
+    let first = type(compilation, "S0")
+    var classes = ClassSet()
+    var walk = StructWalk()
+    CycleChecker.held(first, &classes, &walk)
+    expect(classes.items.map({ $0.name }) == ["K"] && walk.work == 41, "\(walk.work)")
+
+    var closures = StructWalk()
+    expect(!CycleChecker.holdsClosure(first, &closures))
+    expect(closures.work == 41, "\(closures.work)")
+
+    let kind = classes.items[0]
+    expect(CycleChecker.holdsInArray(first, kind))
+    let plain = walked("final class K { }\n" + twice(40, { "\($0)?" }, "K"))
+    var arrays = StructWalk()
+    expect(!CycleChecker.holdsInArray(type(plain, "S0"), type(plain, "K"), false, &arrays))
+    expect(arrays.work == 41, "\(arrays.work)")
+}
+
+// A struct met again within itself is left out there, and what holds it is
+// not done with until it is: the class behind the second way is found.
+@test
+fn aStructLeftOutWithinItselfIsStillFoundByAnotherWay() {
+    let compilation = walked("""
+        final class K { }
+        struct A<T> {
+            var b: B[]
+            var t: T[]
+        }
+        struct B {
+            var a: A<K>[]
+        }
+        struct S {
+            var a: A<Int>
+            var b: B
+        }
+
+        """)
+    var classes = ClassSet()
+    var walk = StructWalk()
+    CycleChecker.held(type(compilation, "S"), &classes, &walk)
+    expect(classes.items.map({ $0.name }) == ["K"], "\(classes.items.count)")
+}

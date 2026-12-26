@@ -1007,6 +1007,12 @@ public final class TypeBinder {
 
         field.typeResolver = {
             if let annotation = declaration.typeAnnotation {
+                // Its value is not known to the type itself.
+                self.typingConstants.insert(field)
+                defer {
+                    self.typingConstants.remove(field)
+                }
+
                 return self.bindValueType(annotation.type, field, scope)
             }
 
@@ -1041,6 +1047,9 @@ public final class TypeBinder {
     }
 
     var inferringConstants: Set<Symbol> = Set()
+
+    /// The constants whose written type is being read ('integerRangeOf').
+    var typingConstants: Set<Symbol> = Set()
 
     /// A constant's type, from the form of its value: what 'inferFromSyntax'
     /// reads, and calls, names and operators over them.
@@ -1384,6 +1393,11 @@ public final class TypeBinder {
             if TypeBinder.isValueParameter(parameter) != (type is ValueTypeArgumentSymbol || (type as? TypeParameterSymbol)?.isValue == true) {
                 let what = TypeBinder.isValueParameter(parameter) ? "a value" : "a type"
                 self.diagnosticBag.error(.ERR_ValueGenericArgument, argument.node.span, "'\(parameter.name)' of '\(ext.name)' is \(what), and '\(argument.node.text.trimmed())' is not")
+                return
+            }
+
+            if let refusal = self.valueRefusal(parameter, type, ext.name) {
+                self.diagnosticBag.error(.ERR_ValueGenericArgument, argument.node.span, refusal)
                 return
             }
 
@@ -1933,6 +1947,11 @@ public final class TypeBinder {
             }
 
             if isValue {
+                if let refusal = valueRefusal(parameter, arguments[i], definition.name) {
+                    diagnosticBag.error(.ERR_ValueGenericArgument, span, refusal)
+                    return
+                }
+
                 i += 1
                 continue
             }
@@ -1957,6 +1976,11 @@ public final class TypeBinder {
             }
 
             i += 1
+        }
+
+        if let refusal = sizeRefusal(definition, substitution) {
+            diagnosticBag.error(.ERR_ArrayCapacity, span, refusal)
+            return
         }
 
         // 'Buf<Int, 0>' where 'N > 0': each predicate, with the numbers given.
@@ -3421,11 +3445,13 @@ public final class TypeBinder {
 
     /// A constant's value as the compiler reads types, before anything runs:
     /// integer literals, other such constants, and the integer operators over
-    /// them. None for anything else — a call, a constant that needs itself —
-    /// which compile-time evaluation works out later, too late for a type.
+    /// them, as the constant's own type has them: '~0xF0' of a U8 is 15. None
+    /// for anything else — a constant that is no integer, a call, a constant
+    /// that needs itself — which compile-time evaluation works out later, too
+    /// late for a type.
     ///
-    /// The C# works in BigInteger; this in I128, an overflow none, which a
-    /// value outside I64 is to every caller anyway.
+    /// Worked out in I128, an overflow none, which a value outside I64 is to
+    /// every caller anyway.
     fn evaluateConstant(_ constant: FieldSymbol, _ visiting: inout Set<Symbol>) -> I128? {
         // One read from a unit's interface, which has no syntax, says its value.
         if let known = constant.knownValue {
@@ -3444,14 +3470,72 @@ public final class TypeBinder {
             return none
         }
 
-        let value = evaluateConstantExpression(declaration.initializer.value, constant, compilation.fileScopeOf(declaration.node), &visiting)
+        var value: I128? = none
+        if let range = integerRangeOf(constant) {
+            value = evaluateConstantExpression(declaration.initializer.value, range, constant, compilation.fileScopeOf(declaration.node), &visiting)
+        }
+
         visiting.remove(constant)
         return value
     }
 
-    /// An expression's value as 'evaluateConstant' works it out: none where
-    /// it is not one.
-    fn evaluateConstantExpression(_ expression: ExpressionSyntax, _ context: Symbol, _ scope: FileScope?, _ visiting: inout Set<Symbol>) -> I128? {
+    /// The values a constant's type holds, none where that is no integer, or
+    /// is being read now: 'const n: Int[n]' has no value a type can be given.
+    fn integerRangeOf(_ constant: FieldSymbol) -> (low: I128, high: I128)? {
+        if typingConstants.contains(constant) {
+            return none
+        }
+
+        return compilation.core.integerBounds(constant.type)
+    }
+
+    /// The type a constant expression written in a type is of, its own
+    /// constants' ('U8[~mask]' is counted as the U8 'mask'), or Int where it
+    /// names none.
+    fn rangeWritten(_ expression: ExpressionSyntax, _ context: Symbol, _ scope: FileScope?) -> (low: I128, high: I128) {
+        for node in expression.node.descendantNodesAndSelf() {
+            if IdentifierNameSyntax.cast(node) == none && MemberAccessExpressionSyntax.cast(node) == none {
+                continue
+            }
+
+            if let named = ExpressionSyntax.cast(node), let constant = constantOf(named, context, scope, reportAt: none), let range = integerRangeOf(constant) {
+                return range
+            }
+        }
+
+        return (low: I128(I64.min), high: I128(I64.max))
+    }
+
+    /// The constant an expression names, 'lanes' or 'Platform.vectorBytes'.
+    fn constantOf(_ expression: ExpressionSyntax, _ context: Symbol, _ scope: FileScope?, reportAt: TextSpan?) -> FieldSymbol? {
+        if let name = IdentifierNameSyntax.cast(expression.node) {
+            guard let found = lookupValue(name.identifier.name, context, scope, reportAt: reportAt) as? FieldSymbol, TypeBinder.isConstant(found) else {
+                return none
+            }
+
+            return found
+        }
+
+        // 'Platform.vectorBytes / 4': a type's constant.
+        if let access = MemberAccessExpressionSyntax.cast(expression.node), let owner = IdentifierNameSyntax.cast(access.expression.node), let memberName = IdentifierNameSyntax.cast(access.name.node) {
+            guard let ownerType = lookup(owner.identifier.name, context, scope, owner.node.span, report: false) as? NamedTypeSymbol else {
+                return none
+            }
+
+            for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.name), scope) {
+                if let member = candidate as? FieldSymbol, TypeBinder.isConstant(member) {
+                    return member
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// An expression's value as 'evaluateConstant' works it out, in a type
+    /// that holds the values of 'range', as every part of it is of that type:
+    /// none where it is not one.
+    fn evaluateConstantExpression(_ expression: ExpressionSyntax, _ range: (low: I128, high: I128), _ context: Symbol, _ scope: FileScope?, _ visiting: inout Set<Symbol>) -> I128? {
         let node = expression.node
         if let literal = LiteralExpressionSyntax.cast(node) {
             if literal.token.kind != SableKind.IntegerLiteralToken.raw {
@@ -3462,11 +3546,11 @@ public final class TypeBinder {
         }
 
         if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
-            return evaluateConstantExpression(parenthesized.expression, context, scope, &visiting)
+            return evaluateConstantExpression(parenthesized.expression, range, context, scope, &visiting)
         }
 
         if let unary = PrefixUnaryExpressionSyntax.cast(node) {
-            guard let operand = evaluateConstantExpression(unary.operand, context, scope, &visiting) else {
+            guard let operand = evaluateConstantExpression(unary.operand, range, context, scope, &visiting) else {
                 return none
             }
 
@@ -3479,15 +3563,17 @@ public final class TypeBinder {
                 return operand
             }
 
+            // Each bit the type has: an unsigned one's from its greatest.
             if kind == SableKind.TildeToken.raw {
-                return operand.checkedNeg().flatMap { $0.checkedSub(1) }
+                return range.low == 0 ? range.high.checkedSub(operand) : operand.checkedNeg().flatMap { $0.checkedSub(1) }
             }
 
             return none
         }
 
         if let binary = BinaryExpressionSyntax.cast(node) {
-            guard let left = evaluateConstantExpression(binary.left, context, scope, &visiting), let right = evaluateConstantExpression(binary.right, context, scope, &visiting) else {
+            guard let left = evaluateConstantExpression(binary.left, range, context, scope, &visiting),
+                let right = evaluateConstantExpression(binary.right, range, context, scope, &visiting) else {
                 return none
             }
 
@@ -3512,8 +3598,9 @@ public final class TypeBinder {
                 return left.checkedRem(right)
             }
 
+            // A bit shifted past the type's own is gone.
             if kind == SableKind.LessLessToken.raw && right >= 0 && right < 64 {
-                return left.checkedShl(Int(right))
+                return left.checkedShl(Int(right)).map { TypeBinder.wrapped($0, range) }
             }
 
             if kind == SableKind.GreaterGreaterToken.raw && right >= 0 && right < 64 {
@@ -3535,30 +3622,27 @@ public final class TypeBinder {
             return none
         }
 
-        if let name = IdentifierNameSyntax.cast(node) {
-            // In the size itself; a constant's own value is bound where it is written, and said there.
-            let written = visiting.isEmpty ? name.node.span as TextSpan? : none
-            guard let other = lookupValue(name.identifier.name, context, scope, reportAt: written) as? FieldSymbol, TypeBinder.isConstant(other) else {
-                return none
-            }
-
-            return evaluateConstant(other, &visiting)
+        // In the size itself; a constant's own value is bound where it is written, and said there.
+        guard let other = constantOf(expression, context, scope, reportAt: visiting.isEmpty ? node.span as TextSpan? : none) else {
+            return none
         }
 
-        // 'Platform.vectorBytes / 4': a type's constant.
-        if let access = MemberAccessExpressionSyntax.cast(node), let owner = IdentifierNameSyntax.cast(access.expression.node), let memberName = IdentifierNameSyntax.cast(access.name.node) {
-            guard let ownerType = lookup(owner.identifier.name, context, scope, owner.node.span, report: false) as? NamedTypeSymbol else {
-                return none
-            }
+        return evaluateConstant(other, &visiting)
+    }
 
-            for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.name), scope) {
-                if let member = candidate as? FieldSymbol, TypeBinder.isConstant(member) {
-                    return evaluateConstant(member, &visiting)
-                }
-            }
+    /// A number as an integer type that holds the values of 'range' keeps
+    /// its lowest bits.
+    static fn wrapped(_ value: I128, _ range: (low: I128, high: I128)) -> I128 {
+        if value >= range.low && value <= range.high {
+            return value
         }
 
-        return none
+        guard let span = range.high.checkedSub(range.low).flatMap({ $0.checkedAdd(1) }) else {
+            return value
+        }
+
+        let past = (value - range.low) % span
+        return (past < 0 ? past + span : past) + range.low
     }
 
     /// An integer literal's value, as the lexer read it (the C#'s
@@ -3658,7 +3742,7 @@ public final class TypeBinder {
         }
 
         var visiting = Set<Symbol>()
-        let value = evaluateConstantExpression(written, context, scope, &visiting)
+        let value = evaluateConstantExpression(written, rangeWritten(written, context, scope), context, scope, &visiting)
         if let count = value, count > 0 && count <= I128(I32.max) {
             return I32(count)
         }

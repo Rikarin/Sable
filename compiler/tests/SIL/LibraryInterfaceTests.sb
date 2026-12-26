@@ -1,13 +1,14 @@
 module Main
 
-// A library unit's interface ('.sbi', #182, Driver/Build/LibraryInterface.sb):
-// its bound symbols and its SIL, written and read back the same, and
-// refused when another compiler wrote it or it is not whole. The items of
-// v0.9.3's tests/Sable.SIL.Tests/LibraryInterfaceTests.cs (#690). The
-// port's interface has no ReadSymbols, ReadSil, Mismatch or IdentityOf
-// (LibraryInterface.sb says so: no build uses them): its symbols are read
-// with SymbolReader, its SIL with SilParser, and the compiler's identity is
-// CompilerIdentity's. Struck, for what they test is not in the port:
+// What a library's unit gives the units linked with it: its bound symbols
+// (SymbolWriter, SymbolReader) and the SIL of what they copy
+// (Driver/Build/LibraryInterface.sb), written and read back the same. The
+// items of v0.9.3's tests/Sable.SIL.Tests/LibraryInterfaceTests.cs (#690);
+// the compiler's identity is CompilerIdentity's. Struck, for what they test
+// is not in the port:
+// - TheFileReadsBackWhole, AnotherCompilersInterfaceIsNotRead,
+//   AnotherVersionIsNotRead and AFileCutShortOrChangedIsNotRead (the '.sbi'
+//   file of a library's unit, which no build read, #3072).
 // - AProgramWithOtherLibraryFilesIsRefused and
 //   AProgramExtendingTheLibraryOtherwiseIsRefused (LibraryInterface.Mismatch:
 //   a program is not compiled against a unit's interface, so nothing refuses
@@ -27,21 +28,19 @@ import Sable.Syntax
 import Sable.Testing
 import Sable.Text
 
-let interfaceCompiler = "test-compiler"
-
 fn interfaceOptions() -> ParseOptions {
     let host = NativeTarget.host
     return ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]))
 }
 
-/// The core's files compiled, its unit lowered, and its interface, as a
-/// library unit's is made: once for every test, the first time one asks.
+/// The core's files compiled and its unit lowered, with the bytes of its
+/// symbols and the SIL of what other units copy: once for every test, the first time one asks.
 /// Not made as the program starts, as a global's value is: then every
 /// program built of compiler/tests would compile the core first, whatever
 /// it runs, and each process of 'sable fuzz' of compiler/fuzz would be
 /// past libFuzzer's memory limit before its first input (#853).
 /// The tests only read it.
-let coreBuilt: Lazy<Shared<(compilation: Compilation, face: LibraryInterface)>> = Lazy {
+let coreBuilt: Lazy<Shared<(compilation: Compilation, symbols: U8[], copies: String)>> = Lazy {
     let options = interfaceOptions()
     let compilation = Compilation(Library.module(CoreLibrary.moduleName, options), options)
     let owns: (SourceFile) -> Bool = { tree in CoreLibrary.moduleOf(tree) == CoreLibrary.moduleName }
@@ -52,9 +51,10 @@ let coreBuilt: Lazy<Shared<(compilation: Compilation, face: LibraryInterface)>> 
         fail("error[\(diagnostic.id)]: \(diagnostic.message)")
     }
 
-    let info = silModule.unit ?? SilUnitInfo()
-    let face = LibraryInterface.of(compilation, CoreLibrary.moduleName, owns, interfaceCompiler, LibraryInterface.settingsOf(options, false), LibraryInterface.inlinableSil(silModule, info), info)
-    return unsafe { Shared((compilation: compilation, face: face)) }
+    let modules = compilation.modules.filter({ $0.name == CoreLibrary.moduleName })
+    let symbols = SymbolWriter.writeBytes(modules, context: compilation.modules)
+    let copies = LibraryInterface.copiesSil(silModule, silModule.unit ?? SilUnitInfo())
+    return unsafe { Shared((compilation: compilation, symbols: symbols, copies: copies)) }
 }
 
 /// Each table of symbols read, kept for the rest of the run: a symbol
@@ -74,8 +74,8 @@ fn readSymbols(_ bytes: U8[], _ dependencies: ModuleSymbol[]) throws(SymbolsUnre
     return read.modules
 }
 
-/// The core's symbols, read fresh from its interface.
-fn coreRead() throws(SymbolsUnreadable) -> ModuleSymbol[] => try readSymbols(coreBuilt.value.value.face.symbolBytes, [])
+/// The core's symbols, read fresh from their bytes.
+fn coreRead() throws(SymbolsUnreadable) -> ModuleSymbol[] => try readSymbols(coreBuilt.value.value.symbols, [])
 
 /// Every declaration of the modules, one line each, with what binding
 /// reads of it: how two symbol graphs are compared.
@@ -121,7 +121,7 @@ fn theCoresSymbolsReadBackAsTheyWereWritten() throws {
     let modules = try coreRead()
     require(modules.count == 1)
     expect(modules[0].name == CoreLibrary.moduleName, modules[0].name)
-    expect(SymbolWriter.writeBytes(modules) == coreBuilt.value.value.face.symbolBytes)
+    expect(SymbolWriter.writeBytes(modules) == coreBuilt.value.value.symbols)
 }
 
 @test
@@ -177,7 +177,7 @@ fn aProgramsSymbolsNamingTheCoresReadBackAgainstIt() throws {
     let app = require(compilation.getModule("App"))
     let bytes = SymbolWriter.writeBytes([app], context: compilation.modules)
 
-    // The core it names is the one read back from the core's interface.
+    // The core it names is the one read back.
     let core = try coreRead()
     let read = try readSymbols(bytes, core)
     expect(SymbolWriter.writeBytes(read, context: core) == bytes)
@@ -214,56 +214,14 @@ fn readingWithoutTheModulesItNamesSaysSo() throws {
 }
 
 @test
-fn theFileReadsBackWhole() {
-    let core = coreBuilt.value.value.face
-    let read = require(LibraryInterface.read(core.write(), interfaceCompiler))
-    expect(read.unit == core.unit)
-    expect(read.settings == core.settings)
-    expect(read.sources.count == core.sources.count)
-    for i in 0..<(read.sources.count < core.sources.count ? read.sources.count : core.sources.count) {
-        expect(read.sources[i].file == core.sources[i].file && read.sources[i].hash == core.sources[i].hash, core.sources[i].file)
-    }
-
-    expect(read.modules == core.modules)
-    expect(read.extensions == core.extensions)
-    expect(read.symbolBytes == core.symbolBytes)
-    expect(read.silText == core.silText)
-    expect(read.write() == core.write())
-}
-
-@test
 fn theSilReadsBackAsItWasLowered() throws {
-    let core = coreBuilt.value.value.face
-    let silModule = try SilParser.parse(core.silText)
-    expect(SilPrinter.print(silModule, keepBlockOrder: true) == core.silText)
-    let problems = SilVerifier.verify(silModule)
+    let copies = coreBuilt.value.value.copies
+    expect(!copies.isEmpty)
+    let silModule = try SilParser.parse(copies)
+    expect(SilPrinter.print(silModule, keepBlockOrder: true) == copies)
+    // What it calls and does not copy is the archive's.
+    let problems = SilVerifier.verify(silModule).filter({ !$0.contains("which the module does not define") && !$0.contains("is not a function the module defines") })
     expect(problems.isEmpty, problems.joined(separator: "\n"))
-}
-
-@test
-fn anotherCompilersInterfaceIsNotRead() {
-    expect(LibraryInterface.read(coreBuilt.value.value.face.write(), "another-compiler") == none)
-}
-
-@test
-fn anotherVersionIsNotRead() {
-    var bytes = coreBuilt.value.value.face.write()
-    let version = LibraryInterface.version + 1
-    for i in 0..<4 {
-        bytes[4 + i] = U8((version >> (8 * i)) & 0xFF)
-    }
-
-    expect(LibraryInterface.read(bytes, interfaceCompiler) == none)
-}
-
-@test
-fn aFileCutShortOrChangedIsNotRead() {
-    let bytes = coreBuilt.value.value.face.write()
-    expect(LibraryInterface.read(U8[](bytes[0..<(bytes.count / 2)]), interfaceCompiler) == none)
-    expect(LibraryInterface.read([], interfaceCompiler) == none)
-    var changed = bytes
-    changed[bytes.count / 2] = changed[bytes.count / 2] ^ 0xFF
-    expect(LibraryInterface.read(changed, interfaceCompiler) == none)
 }
 
 /// A bounded run of what the fuzz target does: any bytes are refused or
@@ -271,7 +229,7 @@ fn aFileCutShortOrChangedIsNotRead() {
 /// Random(182).
 @test
 fn damagedSymbolsAreRefusedNotThrownOn() {
-    let bytes = coreBuilt.value.value.face.symbolBytes
+    let bytes = coreBuilt.value.value.symbols
     var random = SplitMix64(seed: 182)
     for i in 0..<200 {
         var damaged = bytes

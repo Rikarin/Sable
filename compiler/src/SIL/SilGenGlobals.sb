@@ -267,13 +267,8 @@ extension SilGen {
                     requester = ""
                 }
 
-                var isAbstract = symbol.isAbstract && symbol.functionKind == .Ordinary
-                if symbol.functionKind == .Accessor, let property = symbol.containingSymbol as? FieldSymbol, property.isAbstract {
-                    isAbstract = true
-                }
-
                 let generic = unspecialized[name]
-                if isAbstract {
+                if symbol.isAbstract && symbol.functionKind == .Ordinary || symbol.isAbstractAccessor {
                     abstractStub(symbol, name, next.type)
                 } else if let scope = localGenericScopes[name], let local = scope[symbol] {
                     // The local generic functions are those of the instance
@@ -895,6 +890,12 @@ extension SilGen {
             return
         }
 
+        // Its file is wrong, which is said of it.
+        if let checks = reaches, onDemand?(model.tree) == true, !checks(model.tree) {
+            declareChecked(symbol, name, type, substitution, none)
+            return
+        }
+
         if evaluation == none && unspecialized[name] == none, let before = checkedBefore, before.files.contains(model.tree), let shown = before.took(name) {
             declareChecked(symbol, name, type, substitution, shown.isEmpty ? none : shown)
             return
@@ -1366,7 +1367,7 @@ extension SilGen {
 
         // '@polymorphic': the one instance, whatever the types, for a call
         // that passes its arguments as that instance takes them.
-        if polymorphic && SilGen.servesInBoxes(symbol), let single = polymorphicInstance(symbol, at) {
+        if polymorphic && servesInBoxes(symbol), let single = polymorphicInstance(symbol, at) {
             return single
         }
 
@@ -1543,6 +1544,10 @@ extension SilGen {
     /// that grows once or twice may be of a call that ends there (#2147).
     static var maxInstanceGrowth: Int => 3
 
+    /// How many instances of a type, each larger than the one before, may have
+    /// a witness table of their own where no template serves them.
+    static var maxTableGrowth: Int => 40
+
     /// Why a new instance would be one of an endless series, or none: a
     /// generic function that calls itself, directly or through others, with
     /// a type argument built from its own, again and again, as
@@ -1595,7 +1600,7 @@ extension SilGen {
     /// instead (#650). Not for a '@polymorphic' function whose one instance
     /// serves every type already.
     public fn growsWithoutEnd(_ symbol: FunctionSymbol, _ given: TypeSubstitution) -> Bool {
-        if SilGen.servesInBoxes(symbol) || loweringInstance == none {
+        if servesInBoxes(symbol) || loweringInstance == none {
             return false
         }
 
@@ -1607,12 +1612,73 @@ extension SilGen {
     /// itself a type that conforms to P. A static member or an initializer
     /// that P requires is of the type and not of a value of it, which a box
     /// may not even be there for: such a function is compiled once as code
-    /// that opens a Type is, given the type's metadata and tables (#1701).
-    static fn servesInBoxes(_ symbol: FunctionSymbol) -> Bool {
-        return symbol.isPolymorphic && symbol.typeParameters.allSatisfy({ parameter in
+    /// that opens a Type is, given the type's metadata and tables (#1701). So
+    /// is one whose body asks which type it was given, 'T.self' (#3450).
+    fn servesInBoxes(_ symbol: FunctionSymbol) -> Bool {
+        if !symbol.isPolymorphic {
+            return false
+        }
+
+        if let known = servedInBoxes[symbol] {
+            return known
+        }
+
+        var serves = symbol.typeParameters.allSatisfy({ parameter in
             let constraint = parameter.constraints.count == 1 ? parameter.constraints[0] : CompositionTypeSymbol(parameter.constraints)
             return Conversions.whyNotItself(ExistentialTypeSymbol(constraint), constraint) == none
         })
+
+        if serves, let declared = declarationsBySymbol[symbol], let body = bodyOf(symbol, declared.syntax, declared.model) {
+            serves = !SilGen.asksItsTypes(body, symbol)
+        }
+
+        servedInBoxes[symbol] = serves
+        return serves
+    }
+
+    /// Whether a function's body needs to know what its type parameters are,
+    /// where a box says so only of the value in it: it names one as a type, or
+    /// makes, asks for or calls with a type made of one, whose instance would
+    /// be that of 'any P'. A call of itself is given what it was, and a
+    /// requirement of P, whose 'Self' is the parameter, is the box's own.
+    static fn asksItsTypes(_ node: BoundNode, _ symbol: FunctionSymbol) -> Bool {
+        let own = symbol.typeParameters
+        let isMade = { (type: TypeSymbol) in !(type is TypeParameterSymbol) && SilGen.mentions(type, own) }
+        let isGiven = { (member: Symbol, given: TypeSubstitution) in
+            let isRequired = (member.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol
+            let asked = isRequired ? (member as? FunctionSymbol)?.typeParameters ?? [] : given.parameters
+            return asked.contains(where: { SilGen.mentions(given.apply($0), own) })
+        }
+
+        if let named = node as? BoundTypeExpression, SilGen.mentions(named.referencedType, own) {
+            return true
+        }
+
+        if let test = node as? BoundTypeTest, SilGen.mentions(test.testedType, own) {
+            return true
+        }
+
+        if let conversion = node as? BoundConversion, conversion.conversionKind == .Explicit, SilGen.mentions(conversion.type, own) {
+            return true
+        }
+
+        if let call = node as? BoundCall, call.function !== symbol, isGiven(call.function, call.substitution) {
+            return true
+        }
+
+        if let reference = node as? BoundFunctionReference, reference.function === symbol || isGiven(reference.function, reference.substitution) {
+            return true
+        }
+
+        if let access = node as? BoundFieldAccess, isGiven(access.field, access.substitution) {
+            return true
+        }
+
+        if let expression = node as? BoundExpression, isMade(expression.type), !(node is BoundConversion), !(node is BoundFunctionReference) {
+            return true
+        }
+
+        return node.children.contains(where: { SilGen.asksItsTypes($0, symbol) })
     }
 
     /// The function and the existentials of an instance that serves every
@@ -1812,11 +1878,11 @@ extension SilGen {
     /// label ('_' for none), joined by '$'. 'find(a: String)' is
     /// 'find$String$$a'.
     static fn labelsKey(_ function: FunctionSymbol) -> String {
-        guard function.parameters.contains(where: { ($0.label ?? $0.name) != "_" }) else {
+        guard function.parameters.contains(where: { $0.acceptedLabel != "_" }) else {
             return ""
         }
 
-        return "$$" + function.parameters.map({ SilGen.sanitize($0.label ?? $0.name) }).joined(separator: "$")
+        return "$$" + function.parameters.map({ SilGen.sanitize($0.acceptedLabel) }).joined(separator: "$")
     }
 
     /// The slot a method or a property's getter or setter takes in a
@@ -1970,12 +2036,8 @@ extension SilGen {
         let arguments = SilGen.withSelf(.forType(symbol), symbol, symbol)
         var filled = Set<String>()
         for method in vTableMethods(symbol) {
-            var abstractMethod = method.functionKind == .Ordinary && !method.isStatic && method.isAbstract && SilGen.holdsSlots(method.containingSymbol)
-            if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol, property.isAbstract {
-                abstractMethod = true
-            }
-
-            if abstractMethod && !SilGen.isGeneric(method) {
+            let isAbstract = method.functionKind == .Ordinary && !method.isStatic && method.isAbstract && SilGen.holdsSlots(method.containingSymbol) || method.isAbstractAccessor
+            if isAbstract && !SilGen.isGeneric(method) {
                 abstractStub(method)
             }
 

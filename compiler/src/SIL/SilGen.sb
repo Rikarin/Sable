@@ -185,6 +185,11 @@ public final class SilGen {
     /// ('lowerByFile'); none for none.
     var onDemand: ((SourceFile) -> Bool)? = none
 
+    /// Told of the file of each function reached before it is lowered: a
+    /// file of 'onDemand''s nothing has checked is checked then, and one with
+    /// errors is not lowered. None where every file is known to be clean.
+    var reaches: ((SourceFile) -> Bool)? = none
+
     /// The functions of 'onDemand''s files not reached yet, by name; and
     /// in a unit, those of other units it copies where reached ('copied').
     var deferred: Dictionary<String, FunctionSource> = [:]
@@ -330,6 +335,10 @@ public final class SilGen {
     /// existentials its type parameters stand for.
     var polymorphic: Dictionary<String, (symbol: FunctionSymbol, substitution: TypeSubstitution)> = [:]
 
+    /// Whether each '@polymorphic' function asked about takes its values in
+    /// boxes ('servesInBoxes').
+    var servedInBoxes: Dictionary<FunctionSymbol, Bool> = [:]
+
     /// The classes some class this lowering can see inherits from: every
     /// class declared outside a body, and those in the bodies it lowers.
     var inherited: Set<NamedTypeSymbol> = Set()
@@ -431,6 +440,11 @@ public final class SilGen {
     /// The inline arrays of a type being lowered, asked whether they are too
     /// large once it is.
     var inlineArraysBegun: (array: ArrayTypeSymbol, element: SilType)[] = []
+
+    /// The instances of each generic type with type arguments made of others
+    /// that have tables of their own, and how many each grew through
+    /// ('endsNever').
+    var grownTables: Dictionary<NamedTypeSymbol, (type: NamedTypeSymbol, depth: Int)[]> = [:]
 
     /// The subclasses laid out while another type was, each with how many
     /// of its fields it took from its superclass: one may be a superclass
@@ -1166,12 +1180,16 @@ public final class SilGen {
     ///
     /// 'markDecisions': marks the source's decisions and their outcomes,
     /// for branch coverage (SilDecision).
-    public static fn lowerByFile(_ compilation: Compilation, entryPoint: FunctionSymbol, markDecisions: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
+    ///
+    /// 'reaches': asked of the file of each function 'onDemand' left for
+    /// later, once it is reached, whether it checks cleanly (#5896).
+    public static fn lowerByFile(_ compilation: Compilation, entryPoint: FunctionSymbol, markDecisions: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, reaches: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
         -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
         let generator = SilGen(compilation)
         generator.entryOverride = entryPoint
         generator.markDecisions = markDecisions
         generator.onDemand = onDemand
+        generator.reaches = reaches
         generator.silModule.debugged = debugged
         generator.lowerAll()
         return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
@@ -1782,18 +1800,20 @@ public final class SilGen {
 
                 for accessor in list.accessors {
                     // A protocol's subscript's setter, as a property's.
-                    if accessor.keyword.kind == SableKind.SetKeyword.raw, let requiredSetter = model.getRequirementAccessor(accessor) {
+                    let isModify = SyntaxFacts.isModifyAccessor(accessor.keyword)
+                    let isGet = accessor.keyword.kind == SableKind.GetKeyword.raw
+                    let isAbstract = indexer.isAbstractMember
+                    if !isAbstract && accessor.keyword.kind == SableKind.SetKeyword.raw, let requiredSetter = model.getRequirementAccessor(accessor) {
                         subscriptSetters[indexer] = requiredSetter
                         continue
                     }
 
-                    let isModify = SyntaxFacts.isModifyAccessor(accessor.keyword)
-                    let isGet = accessor.keyword.kind == SableKind.GetKeyword.raw
                     if !isGet && accessor.keyword.kind != SableKind.SetKeyword.raw && !isModify {
                         continue
                     }
 
-                    guard let function = declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
+                    // An abstract one's have no body: its overrides fill their slots.
+                    guard let function = isAbstract ? model.getRequirementAccessor(accessor) : declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
                         continue
                     }
 
@@ -1854,7 +1874,7 @@ public final class SilGen {
             for symbol in clash {
                 var labels: String[] = []
                 for parameter in symbol.parameters {
-                    labels.append(SilGen.sanitize(parameter.label ?? parameter.name))
+                    labels.append(SilGen.sanitize(parameter.acceptedLabel))
                 }
 
                 names[symbol] = names[symbol]! + "$by$" + labels.joined(separator: "$")
@@ -2258,7 +2278,7 @@ public final class SilGen {
 
     /// For a library's unit, the generic functions of its files it compiled
     /// once: each defined here for every unit linked with it, and recorded
-    /// for its interface (SilUnitInfo.generics).
+    /// (SilUnitInfo.generics).
     fn recordGenerics(_ info: SilUnitInfo) {
         guard let owner = unit, owner.compilesGenerics else {
             return
@@ -2366,7 +2386,7 @@ public final class SilGen {
             let written = compilation.isFromInterface(source.model.tree)
                 ? compilation.getDerivation(symbol) != none || compilation.inheritedInitializers[symbol] != none
                 : compilation.getDerivedBody(symbol) != none || compilation.getWrittenBody(symbol) != none
-                || compilation.getInheritedInitializerBody(symbol) != none
+                || compilation.getInheritedInitializerBody(symbol) != none || compilation.getGenerator(symbol) != none
             if !written {
                 return
             }
@@ -2439,6 +2459,9 @@ public final class SilGen {
 
         for type in silModule.types {
             if let structType = type as? StructType, let deinitName = structType.deinitFunction, seen.insert(deinitName) {
+                referenced.append(deinitName)
+            } else if let classType = type as? ClassType, let deinitName = classType.deinitFunction, seen.insert(deinitName) {
+                // A generator's frame, which is no class of the source (#3040).
                 referenced.append(deinitName)
             }
         }

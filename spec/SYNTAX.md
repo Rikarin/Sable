@@ -650,7 +650,10 @@ value is wrapped as an argument is (`= ""` above). What the expression
 throws is the closure's, so the parameter says it may: `() throws -> T`
 lets it, and `try` is written inside the argument. The parameter is a
 `() -> T` taking nothing, neither `async`, variadic, `inout`, `out` nor
-`consuming` (S3515). Inside the callee it is an ordinary closure, called
+`consuming` (S3515). A subscript's index may be one, `ages["Ada", default:
+ask()]`, for its `get`, its `set` and its `modify`, and so may what an
+`operator []` or an `operator ()` is used with; an operand of any other
+operator may not. Inside the callee it is an ordinary closure, called
 with `c()`; passed on to another `@autoclosure` parameter it is called there,
 `assert(c())`, which makes a new closure that calls it only when asked
 (writing `assert(c)` is S3516).
@@ -980,7 +983,9 @@ public open class Document: Serializable, Equatable {
   superclass's own `f()`, in a closure and a local function too, and so are
   `super.name` and `super[i]`. In a static member, a static property's initial
   value too, there is no `self` (S3019), and `super` reaches the superclass's
-  static members alone: an instance member through it is an error (S3019). A
+  static members alone: an instance member through it is an error (S3019).
+  It reaches no more than `self` does: a superclass's `private` member is S3040
+  through either. A
   static member that gives `Self` gives this class through `super`, and the
   superclass through the superclass's name. In an instance member a static one
   is not reached through `super`, nor through `self` (S3039): it is `A.f()`, or
@@ -1005,6 +1010,11 @@ public open class Document: Serializable, Equatable {
   is not its own.
 - `override` is mandatory when overriding, of a method, a property and a
   subscript alike (S3042), and a call through a base class runs the override.
+  A subscript's index may have another name than in the base class,
+  `subscript(index: Int)` for `subscript(i: Int)`, unless the base class has
+  several that only the names tell apart. An `abstract` class may leave any of the three without a body, `abstract
+  subscript(i: Int) -> Int { get }`, which each class under it that is not
+  `abstract` has overridden (S3676).
   A class in another module overrides only what is `open` (S3044). A member the
   class does not see, `private` or internal to another module, is not there to
   override: one of its name is another member, which the base class's code does
@@ -1255,8 +1265,8 @@ struct Typed {
 ```
 
 Nothing is written for it; `@indirect` on a case asks for a box where none is
-needed. Where unions hold one another, the first by qualified name has the box
-(docs/03 §3.3). A struct that holds itself with no union on the way is an error
+needed. Where unions hold one another, each case that leads back to its own
+union is boxed (docs/03 §3.3). A struct that holds itself with no union on the way is an error
 (S3052).
 
 A closure a payload carries may be `@Sendable`, as a parameter's may (§19):
@@ -1588,8 +1598,9 @@ extension<Element, N: Int> Element[N] {
   Comparable (in lexicographic order) when its element is, as in Swift:
   `assertEqual(words, ["a", "b"])`, `xs < ys`, an array as a dictionary's key.
   An operator such a conformance declares on `T[:]` takes arrays of any kind.
-- A subscript it gives arrays is reached by its label, `xs[at: 1]`, or by an
-  index of its own type that is no integer; `xs[1]` is always the array's own.
+- A subscript it gives arrays is reached by its label, `xs[at: 1]`, by another
+  number of indices, `xs[1, 2]`, or by one that is no integer: of its own type,
+  a closure or an implicit member. `xs[1]` is always the array's own.
 
 An optional is extended the same way: `extension<T: Debug> T?: P { }` is
 `extension Optional: P where Wrapped: Debug { }`, with `T` for `Wrapped`, and
@@ -1761,8 +1772,10 @@ only they can name. The property is then stored — laid out with the type's
 other fields, starting from its initializer, which it must have — but read and
 written through its accessors. `get` or `set` written alone is the plain one,
 `get => field` or `set => field = newValue`; an accessor it does not declare,
-it does not have, as for any computed property. Descriptions and reflection
-show the storage under the property's name. An extension cannot add one,
+it does not have, as for any computed property; but one with a `set` has a
+`get` too (S3677), as every computed property and subscript does, and none has
+two of a kind (S2000). Descriptions and reflection show the storage under the
+property's name. An extension cannot add one,
 since `field` is storage.
 
 ```sable
@@ -1830,6 +1843,7 @@ let boiling = Celsius[fahrenheit: 212.0]
 
 A parameter of a subscript may have a default, as a function's may: an index
 left out takes it, for the getter, the setter and a compound assignment alike.
+A subscript stores nothing, so it has no `willSet` or `didSet` (S3140).
 
 A subscript with a `get` and a `set` may have a `modify` too: a mutating
 accessor that takes the indices and gives a `T&` into its receiver, the
@@ -1871,7 +1885,12 @@ object and the indices are those found first. Only an argument passed by
 reference, or a closure, which runs inside the call, is not evaluated
 ahead: where one could reach the receiver — it names it, or it is `self`,
 an object's or a global's and the argument does more than read a local —
-the value is read out by `get` and stored back by `set` instead. `modify`
+the value is read out by `get` and stored back by `set` instead. A method's
+receiver counts as an argument. What is called may reach the place too,
+without naming it: a closure or a local function that captures, or a method
+of an object, a protocol's value or a type parameter's, is lent the place
+through `modify` only where that is part of a local or an `inout` parameter
+no closure captured; of any other it is `get` and `set`. `modify`
 is a word only in a subscript's accessors; a property, a protocol's
 subscript and a static one have none (S3669).
 
@@ -1938,6 +1957,12 @@ An operator takes an access level, `static`, which it is without it too, and
 `nonisolated`. A subscript takes those, `private(set)`, `open`, `final`,
 `override` and `abstract`. Any other modifier on one is an error (S1016):
 neither may be `mutating` or `async`, nor may a subscript's `get` be `async`.
+`nonisolated` is an error (S1016) on what no actor would isolate without it,
+such as a struct's member, and on a type, an `init` or a `deinit`.
+A subscript is seen where a method of its access level is: indexing through
+one the code does not see is S3040, and one hidden there hides no other. So
+is an operator, and with it what follows from it: `a != b` where the type's
+`==` is `private`, `a += b` where its `+` is.
 
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol
@@ -2805,7 +2830,17 @@ out, they are `F64` if any is a float, in whatever order: `[1, 2.5]` is an
 `[F64: String]`. It is so, too, of numbers inside an element that is itself a
 literal, a tuple or a conditional: `[[1], [2.5]]` is an `F64[][]` and
 `[c ? 1 : 2, 2.5]` an `F64[]`. A `Set` is made from an array literal, whose
-elements are the set's: `Set<F64>([1, 2.5])`.
+elements are the set's: `Set<F64>([1, 2.5])`. A generic function's argument
+written so, `pick(1 + 1, x)` or `pick(c ? 1 : 2, x)`, says what `T` is only
+where nothing else in the call does.
+
+A record literal sets the fields the code around it sees, and is an error
+where a field it must set is not one of them: outside `Ticket`, one with a
+`private` field and no value for it is made by an initializer (S3040, S3028).
+A field it may read but not write there, `private(set)`, is not set by it
+either (S3010).
+Where it infers its type's arguments, they meet what the type asks of them, as
+a call's do (S3023).
 
 ### Interpolation and format specs
 
@@ -2998,6 +3033,17 @@ elements may be none, is passed over by the same two rules: `total(1, 2)
 { … }` for `total(_ xs: Int..., by f: …)`. A parameter named by the label of
 a closure after it ends the search. In the parentheses an argument still needs
 its parameter's label.
+
+A call of a function value, a closure's or a function-typed field's, has no
+labels: the type `(Int, Int) -> Int` does not say what its parameters are
+called, so `subtract(b: 1, a: 5)` is S3007, and so is a labeled trailing
+closure.
+
+A closure whose result is not written gives what its first `return`, or its
+one expression, gives, and one without either gives `Void`. One that gives no
+value and never reaches its end, `{ throw Bad.A }`, says nothing of its result
+in a generic call: another argument or the type wanted does, and it is `Void`
+where nothing does.
 
 An argument whose type its parameter decides, a closure or an implicit member,
 fits only a parameter of its shape when overloads are chosen: `pick(.Fast)`

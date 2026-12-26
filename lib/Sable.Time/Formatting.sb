@@ -6,18 +6,10 @@ module Sable.Time
 // offset: none for a local one, which has no offset; 'utc' for a
 // UtcDateTime, whose 'K' is "Z".
 
-/// One piece of a pattern: a specifier letter repeated 'count' times, or
-/// (letter ' ') text written as it is.
-struct PatternToken {
-    let letter: Char
-    let count: Int
-    let text: String
-}
-
 /// The custom pattern a one-letter standard pattern stands for, and
 /// whether it writes the moment in UTC; a longer pattern as it is.
 fn expandStandardPattern(_ pattern: String) -> (String, Bool) {
-    if pattern.count != 1 {
+    if pattern.utf8.count != 1 {
         return (pattern, false)
     }
 
@@ -41,70 +33,100 @@ fn expandStandardPattern(_ pattern: String) -> (String, Bool) {
     }
 }
 
-/// The pattern's pieces, as .NET's DateTimeFormat reads them.
-fn tokenizePattern(_ pattern: String) -> PatternToken[] {
-    let chars = pattern.toArray()
-    var tokens: PatternToken[] = []
-    var i = 0
-    while i < chars.count {
-        let c = chars[i]
-        if c == '\'' || c == '"' {
-            // Quoted text, a backslash in it escaping the next character.
-            var text = ""
-            i += 1
-            while i < chars.count && chars[i] != c {
-                if chars[i] == '\\' && i + 1 < chars.count {
-                    i += 1
-                }
-
-                text += String.fromChar(chars[i])
-                i += 1
-            }
-
-            i += 1
-            tokens.append(PatternToken { letter: ' ', count: 0, text: text })
-        } else if c == '\\' {
-            if i + 1 < chars.count {
-                tokens.append(PatternToken { letter: ' ', count: 0, text: .fromChar(chars[i + 1]) })
-            }
-
-            i += 2
-        } else if c == '%' {
-            // The one specifier after it, on its own.
-            if i + 1 < chars.count && chars[i + 1] != '%' {
-                let letter = chars[i + 1]
-                if isSpecifierLetter(letter) {
-                    tokens.append(PatternToken { letter: letter, count: 1, text: "" })
-                } else {
-                    tokens.append(PatternToken { letter: ' ', count: 0, text: .fromChar(letter) })
-                }
-            }
-
-            i += 2
-        } else if isSpecifierLetter(c) {
-            var count = 1
-            while i + count < chars.count && chars[i + count] == c {
-                count += 1
-            }
-
-            if c == 'K' {
-                count = 1
-            }
-
-            tokens.append(PatternToken { letter: c, count: count, text: "" })
-            i += count
-        } else {
-            tokens.append(PatternToken { letter: ' ', count: 0, text: .fromChar(c) })
-            i += 1
-        }
-    }
-
-    return tokens
+/// One piece of a pattern: a specifier letter repeated 'count' times, or
+/// (letter ' ') one character written as it is, from 'start' up to 'end' in
+/// the pattern's bytes.
+struct PatternPiece {
+    let letter: Char
+    let count: Int
+    let start: Int
+    let end: Int
 }
 
-fn isSpecifierLetter(_ c: Char) -> Bool {
-    return c == 'd' || c == 'M' || c == 'y' || c == 'h' || c == 'H' || c == 'm' || c == 's' || c == 'f' || c == 'F'
-        || c == 't' || c == 'z' || c == 'K' || c == 'g'
+/// The pattern's pieces one after another, as .NET's DateTimeFormat reads
+/// them. All it looks for is ASCII, so it goes by bytes.
+struct PatternScanner {
+    let bytes: Utf8View
+    let count: Int
+    var at: Int = 0
+
+    /// The quote it is in the text of, or 0.
+    var quote: U8 = 0
+
+    init(_ pattern: String) {
+        self.bytes = pattern.utf8
+        self.count = pattern.utf8.count
+    }
+
+    mutating fn next() -> PatternPiece? {
+        while at < count {
+            let c = bytes[at]
+            if quote != 0 {
+                if c == quote {
+                    quote = 0
+                    at += 1
+                    continue
+                }
+
+                // A backslash in quoted text escapes the next character too.
+                if c == 92 && at + 1 < count {
+                    at += 1
+                }
+
+                return literal()
+            }
+
+            if c == 39 || c == 34 {
+                quote = c
+                at += 1
+            } else if c == 92 {
+                at += 1
+                return at < count ? literal() : none
+            } else if c == 37 {
+                // The one specifier after it, on its own.
+                at += 1
+                if at < count && bytes[at] == 37 {
+                    at += 1
+                } else if at < count {
+                    return isSpecifier(bytes[at]) ? specifier(atMost: 1) : literal()
+                }
+            } else {
+                return isSpecifier(c) ? specifier(atMost: c == 75 ? 1 : .max) : literal()
+            }
+        }
+
+        return none
+    }
+
+    /// The letter there, as many times as it is.
+    mutating fn specifier(atMost most: Int) -> PatternPiece {
+        let start = at
+        let c = bytes[at]
+        while at < count && bytes[at] == c && at - start < most {
+            at += 1
+        }
+
+        return PatternPiece { letter: Char.fromCodePoint(value: Int(c))!, count: at - start, start: start, end: at }
+    }
+
+    /// The character there, whole.
+    mutating fn literal() -> PatternPiece {
+        let start = at
+        at += 1
+        while at < count && (bytes[at] & 0xC0) == 0x80 {
+            at += 1
+        }
+
+        return PatternPiece { letter: ' ', count: 0, start: start, end: at }
+    }
+
+    /// One of "dMyhHmsfFtzKg".
+    fn isSpecifier(_ c: U8) -> Bool {
+        return match c {
+            case 100, 77, 121, 104, 72, 109, 115, 102, 70, 116, 122, 75, 103 => true
+            case _                                                           => false
+        }
+    }
 }
 
 /// The date and time as the pattern writes them. 'offset' is none for a
@@ -125,82 +147,98 @@ fn formatPattern(_ pattern: String, _ date: Date, _ time: TimeOfDay, _ offset: U
         }
     }
 
-    var text = ""
-    for token in tokenizePattern(custom) {
-        let n = token.count
-        text += match token.letter {
-            case 'd' => n == 1 ? date.day.toString() : n == 2 ? two(date.day) : n == 3 ? date.weekday.shortName : date.weekday.name
-            case 'M' => n == 1 ? date.month.toString() : n == 2 ? two(date.month) : n == 3 ? date.monthOfYear.shortName : date.monthOfYear.name
-            case 'y' => n <= 2 ? padded(floorModulo(date.year, 100), n) : padded(date.year, n)
-            case 'h' => padded(time.hour % 12 == 0 ? 12 : time.hour % 12, n >= 2 ? 2 : 1)
-            case 'H' => padded(time.hour, n >= 2 ? 2 : 1)
-            case 'm' => padded(time.minute, n >= 2 ? 2 : 1)
-            case 's' => padded(time.second, n >= 2 ? 2 : 1)
-            case 'f' => fraction(time.nanosecond, n)
-            case 'F' => trimmedFraction(time.nanosecond, n)
-            case 't' => n == 1 ? (time.hour < 12 ? "A" : "P") : (time.hour < 12 ? "AM" : "PM")
-            case 'g' => "A.D."
-            case 'K' => utc ? "Z" : offset != none ? offset!.toString() : ""
-            case 'z' => offset != none ? offsetInHours(offset!, n) : utc ? offsetInHours(.utc, n) : ""
-            case _   => token.text
+    var text = DateTimeText(room: custom.utf8.count + 16)
+    var pieces = PatternScanner(custom)
+    while let piece = pieces.next() {
+        let n = piece.count
+        let width = n >= 2 ? 2 : 1
+        match piece.letter {
+            case 'd' => {
+                if n <= 2 {
+                    text.addPadded(date.day, n)
+                } else {
+                    text.addName(date.weekday.name, short: n == 3)
+                }
+            }
+            case 'M' => {
+                if n <= 2 {
+                    text.addPadded(date.month, n)
+                } else {
+                    text.addName(date.monthOfYear.name, short: n == 3)
+                }
+            }
+            case 'y' => text.addPadded(n <= 2 ? floorModulo(date.year, 100) : date.year, n)
+            case 'h' => text.addPadded(time.hour % 12 == 0 ? 12 : time.hour % 12, width)
+            case 'H' => text.addPadded(time.hour, width)
+            case 'm' => text.addPadded(time.minute, width)
+            case 's' => text.addPadded(time.second, width)
+            case 'f' => {
+                let places = n > 9 ? 9 : n
+                text.addPadded(cut(time.nanosecond, places), places)
+            }
+            case 'F' => {
+                let places = n > 9 ? 9 : n
+                var digits = cut(time.nanosecond, places)
+                if digits == 0 {
+                    // .NET's: no fraction, and no point before it either.
+                    if text.bytes.last == 46 {
+                        text.bytes.removeLast()
+                    }
+                } else {
+                    var wide = places
+                    while digits % 10 == 0 {
+                        digits = digits / 10
+                        wide -= 1
+                    }
+
+                    text.addPadded(digits, wide)
+                }
+            }
+            case 't' => {
+                text.add(time.hour < 12 ? 'A' : 'P')
+                if n > 1 {
+                    text.add('M')
+                }
+            }
+            case 'g' => text.add("A.D.")
+            case 'K' => {
+                if utc {
+                    text.add('Z')
+                } else if let offset = offset {
+                    text.addOffset(offset)
+                }
+            }
+            case 'z' => {
+                if let offset = offset ?? (utc ? .utc : none) {
+                    text.addHours(offset, n)
+                }
+            }
+            case _ => {
+                for i in piece.start..<piece.end {
+                    text.bytes.append(pieces.bytes[i])
+                }
+            }
         }
-
-        if token.letter == 'F' && text.hasSuffix(".") && trimmedFraction(time.nanosecond, n).isEmpty {
-            // .NET's: no fraction, and no point before it either.
-            text = text.slice(from: 0, to: text.count - 1)
-        }
     }
 
-    return text
+    return text.toString()
 }
 
-/// The first 'digits' digits of the nanoseconds' nine, up to nine.
-fn fraction(_ nanosecond: Int, _ digits: Int) -> String {
-    let n = digits > 9 ? 9 : digits
-    var scale = 1
-    var i = n
-    while i < 9 {
-        scale *= 10
-        i += 1
+/// The first so many digits of the nanoseconds' nine, as a number.
+fn cut(_ nanosecond: Int, _ places: Int) -> Int {
+    var digits = nanosecond
+    for _ in places..<9 {
+        digits = digits / 10
     }
 
-    return padded(nanosecond / scale, n)
-}
-
-/// Those digits without the zeros at their end.
-fn trimmedFraction(_ nanosecond: Int, _ digits: Int) -> String {
-    let text = fraction(nanosecond, digits)
-    var end = text.count
-    while end > 0 && text.at(end - 1) == '0' {
-        end -= 1
-    }
-
-    return text.slice(from: 0, to: end)
-}
-
-/// .NET's 'z' (the hours, "+1"), 'zz' ("+01") and 'zzz' ("+01:00").
-fn offsetInHours(_ offset: UtcOffset, _ count: Int) -> String {
-    let magnitude = offset.totalSeconds < 0 ? 0 - offset.totalSeconds : offset.totalSeconds
-    let sign = offset.totalSeconds < 0 ? "-" : "+"
-    if count == 1 {
-        return sign + (magnitude / 3600).toString()
-    }
-
-    if count == 2 {
-        return sign + two(magnitude / 3600)
-    }
-
-    return sign + two(magnitude / 3600) + ":" + two(magnitude / 60 % 60)
+    return digits
 }
 
 /// RFC 3339's form: "2026-11-17T09:05:03+01:00", the fraction of the
 /// second where there is one, "Z" for UTC.
 fn formatRfc3339(_ local: LocalDateTime, _ offset: UtcOffset, _ utc: Bool) -> String {
     var text = DateTimeText()
-    text.addDate(local.date)
-    text.add('T')
-    text.addTime(local.time.secondOfDay)
-    text.addFraction(local.nanosecond)
+    text.addLocal(local)
     if utc {
         text.add('Z')
     } else {
@@ -217,7 +255,19 @@ fn formatRfc3339(_ local: LocalDateTime, _ offset: UtcOffset, _ utc: Bool) -> St
 fn formatRfc2822(_ local: LocalDateTime, _ offset: UtcOffset) -> String {
     let minutes = floorDivide(offset.totalSeconds + 30, 60)
     let magnitude = minutes < 0 ? 0 - minutes : minutes
-    return local.weekday.shortName + ", " + local.day.toString() + " " + local.date.monthOfYear.shortName + " " + padded(local.year, 4)
-        + " " + two(local.hour) + ":" + two(local.minute) + ":" + two(local.second) + " " + (minutes < 0 ? "-" : "+")
-        + two(magnitude / 60) + two(magnitude % 60)
+    var text = DateTimeText()
+    text.addName(local.weekday.name, short: true)
+    text.add(", ")
+    text.addPadded(local.day, 1)
+    text.add(' ')
+    text.addName(local.date.monthOfYear.name, short: true)
+    text.add(' ')
+    text.addPadded(local.year, 4)
+    text.add(' ')
+    text.addTime(local.time.secondOfDay)
+    text.add(' ')
+    text.add(minutes < 0 ? '-' : '+')
+    text.addTwo(magnitude / 60)
+    text.addTwo(magnitude % 60)
+    return text.toString()
 }

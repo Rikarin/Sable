@@ -278,27 +278,38 @@ final class HttpRegistry: PackageRegistry {
 
     /// One request, sent and its whole response read, of at most 'limit' bytes.
     static fn exchange(_ method: String, _ url: String, _ bearer: String?, _ content: String?, limit: Int) -> RegistryResponse {
-        let agent = "sable/\(CompilerIdentity.version)"
+        return Thread.blockOn {
+            await HttpRegistry.answer(method, url, bearer, content, limit: limit, through: HttpClientHandler(), clock: MonotonicClock())
+        }
+    }
+
+    /// How long a request with a body of 'bytes' may take until its answer
+    /// begins: the client's time is for the body's sending too, so a
+    /// minute, and what the body takes at 32 KiB a second.
+    static fn patience(_ bytes: Int) -> Duration => .seconds(60 + bytes / 32768)
+
+    /// The exchange, sent through 'pipeline' and timed on 'clock'.
+    static fn answer<C: Clock>(
+        _ method: String, _ url: String, _ bearer: String?, _ content: String?, limit: Int, through pipeline: any HttpHandler, clock: C
+    ) async -> RegistryResponse {
         do {
-            return try Thread.blockOn {
-                let client = HttpClient(timeout: .seconds(60))
-                var headers = HttpHeaders()
-                headers.add("User-Agent", agent)
-                if let token = bearer {
-                    headers.add("Authorization", "Bearer \(token)")
-                }
+            let client = HttpClient(pipeline, timeout: HttpRegistry.patience(content?.utf8Count ?? 0), clock: clock)
+            var headers = HttpHeaders()
+            headers.add("User-Agent", "sable/\(CompilerIdentity.version)")
+            if let token = bearer {
+                headers.add("Authorization", "Bearer \(token)")
+            }
 
-                var request = HttpRequest(HttpMethod(method), try client.url(url), headers: headers)
-                if let text = content {
-                    request.body = HttpBody(text: text, contentType: "application/json; charset=utf-8")
-                }
+            var request = HttpRequest(HttpMethod(method), try client.url(url), headers: headers)
+            if let text = content {
+                request.body = HttpBody(text: text, contentType: "application/json; charset=utf-8")
+            }
 
-                let response = try await client.send(request)
-                return match await AnswerBody.read(response.body, limit: limit, clock: MonotonicClock()) {
-                    case .Ok(let bytes)    => RegistryResponse(status: response.status.code, reason: response.status.reasonPhrase, body: bytes, failure: none)
-                    case .Err(let problem) => RegistryResponse(status: 0, reason: "", body: [], failure: problem)
-                    default                => RegistryResponse(status: 0, reason: "", body: [], failure: "it gave no answer")
-                }
+            let response = try await client.send(request)
+            return match await AnswerBody.read(response.body, limit: limit, clock: clock) {
+                case .Ok(let bytes)    => RegistryResponse(status: response.status.code, reason: response.status.reasonPhrase, body: bytes, failure: none)
+                case .Err(let problem) => RegistryResponse(status: 0, reason: "", body: [], failure: problem)
+                default                => RegistryResponse(status: 0, reason: "", body: [], failure: "it gave no answer")
             }
         } catch {
             return RegistryResponse(status: 0, reason: "", body: [], failure: error.description())

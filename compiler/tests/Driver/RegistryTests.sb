@@ -558,3 +558,38 @@ fn tokensSavedAtOnceAreAllKept() throws {
         expect(try Directory.list(home).sorted() == [".lock", "credentials.json"])
     })
 }
+
+/// The answer to a PUT of a body of `bytes` that takes `seconds` to send.
+fn answerAfter(_ seconds: Int, bytes: Int) async throws -> RegistryResponse {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.respond { _ in
+        do {
+            try await clock.sleep(for: .seconds(seconds))
+        } catch {
+            throw .Canceled
+        }
+
+        return HttpResponse(.ok, body: HttpBody(text: "{}"))
+    }
+
+    let answer = Task.spawn {
+        await HttpRegistry.answer("PUT", "http://127.0.0.1:1/x", none, " ".repeated(bytes), limit: 1000, through: fake, clock: clock)
+    }
+
+    // The sending and the client's limit.
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(seconds))
+    return await answer.value
+}
+
+/// The time a request has is for its body's sending too: a large package
+/// has longer than a small one, and neither has forever.
+@test(timeout: .seconds(120))
+fn aLargePackageHasTimeToBeSent() async throws {
+    let sent = try await answerAfter(300, bytes: 10_000_000)
+    expect(sent.failure == none && sent.status == 200, "\(sent.failure:?)")
+    expect(try await answerAfter(400, bytes: 10_000_000).failure != none)
+    expect(try await answerAfter(59, bytes: 100).failure == none)
+    expect(try await answerAfter(61, bytes: 100).failure != none)
+}

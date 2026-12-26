@@ -1,26 +1,35 @@
 module MemoryCacheBench
 
 import Sable.Caching
-import Sable.Concurrency
 import Sable.Testing
 
-// MemoryCache<Int, Int> against .NET 11's Microsoft.Extensions.Caching.Memory:
-// four tasks on the pool, each reading a quarter of a million keys of 8192
-// from a cache of 4096, and setting what it misses. The line printed is
-// the sum of the values read or set, which no order of the tasks changes.
-// The .NET port does the same with four threads.
+// MemoryCache against .NET 11's Microsoft.Extensions.Caching.Memory. "ints"
+// and "objects": tasks on the pool, each reading keys of 8192 from a cache of
+// 4096, and setting what it misses, four of them numbers and sixteen of them
+// objects, which the cache lets go of as they leave. "replace": one task sets
+// a thousand keys again and again, each time to another object. "large":
+// entries of 400 set one after another in a full LRU cache of 1,600,000,
+// which held as many of 1 before: what it once held is to cost a set nothing
+// (#3852). The line printed is the sum of the values read or set, which no
+// order of the tasks changes. The .NET port does the same with threads.
 
-fn run() async -> String {
+@immutable
+final class Item: Sendable {
+    let number: Int
+
+    init(_ number: Int) {
+        self.number = number
+    }
+}
+
+fn ints() async -> String {
     let cache = MemoryCache<Int, Int>(capacity: 4096)
     let sums = await withTaskGroup(of: Int.self) { group in
-        var task = 0
-        while task < 4 {
-            let seed = task
+        for task in 0..<4 {
             group.spawn {
-                var x = seed * 7919 + 1
+                var x = task * 7919 + 1
                 var sum = 0
-                var i = 0
-                while i < 250000 {
+                for _ in 0..<250_000 {
                     x = (x * 1103515245 + 12345) % 2147483648
                     let key = x % 8192
                     if let found = cache.get(key) {
@@ -29,14 +38,10 @@ fn run() async -> String {
                         cache.set(key, key)
                         sum += key
                     }
-
-                    i = i + 1
                 }
 
                 return sum
             }
-
-            task = task + 1
         }
 
         var total = 0
@@ -50,31 +55,83 @@ fn run() async -> String {
     return "\(sums)"
 }
 
-@bench
-fn measure(_ b: Bencher) async {
-    b.check(await b.iterateAsync { await run() })
+fn objects(_ items: Item[]) async -> String {
+    let cache = MemoryCache<Int, Item>(capacity: 4096)
+    let sums = await withTaskGroup(of: Int.self) { group in
+        for task in 0..<16 {
+            group.spawn {
+                var x = task * 7919 + 1
+                var sum = 0
+                for _ in 0..<50_000 {
+                    x = (x * 1103515245 + 12345) % 2147483648
+                    let key = x % 8192
+                    if let found = cache.get(key) {
+                        sum += found.number
+                    } else {
+                        cache.set(key, items[key])
+                        sum += key
+                    }
+                }
+
+                return sum
+            }
+        }
+
+        var total = 0
+        for await sum in group {
+            total += sum
+        }
+
+        return total
+    }
+
+    return "\(sums)"
 }
 
-// Entries of 400 set one after another in a full LRU cache of 1,600,000,
-// which held as many of 1 before: what it once held is to cost a set
-// nothing (#3852).
-@bench
-fn fewAfterMany(_ b: Bencher) {
-    let cache = MemoryCache<Int, Int>(capacity: 1_600_000, eviction: .Lru)
-    for i in 0..<1_600_000 {
-        cache.set(i, i)
+fn replace(_ cache: MemoryCache<Int, Item>, _ items: Item[]) -> String {
+    for i in 0..<200_000 {
+        cache.set(i % 1000, items[i & 8191])
     }
 
-    let large = CacheEntryOptions(size: 400)
-    var next = 2_000_000
-    let set = {
-        for _ in 0..<20_000 {
-            cache.set(next, next, options: large)
-            next += 1
+    var sum = 0
+    for key in 0..<1000 {
+        sum += cache.get(key)!.number
+    }
+
+    return "\(sum)"
+}
+
+@bench(arguments: ["ints", "objects", "replace", "large"])
+fn measure(_ b: Bencher, _ what: String) async {
+    match what {
+        case "ints" => b.check(await b.iterateAsync { await ints() })
+        case "objects" => {
+            let items = (0..<8192).map { Item($0) }.toArray()
+            b.check(await b.iterateAsync { await objects(items) })
+        }
+        case "replace" => {
+            let items = (0..<8192).map { Item($0) }.toArray()
+            let cache = MemoryCache<Int, Item>(capacity: 4096)
+            b.check(b.iterate { replace(cache, items) })
+        }
+        case _ => {
+            let cache = MemoryCache<Int, Int>(capacity: 1_600_000, eviction: .Lru)
+            for i in 0..<1_600_000 {
+                cache.set(i, i)
+            }
+
+            let large = CacheEntryOptions(size: 400)
+            var next = 2_000_000
+            let set = {
+                for _ in 0..<20_000 {
+                    cache.set(next, next, options: large)
+                    next += 1
+                }
+            }
+
+            set()
+            b.iterate { set() }
+            expect(cache.count <= 4000 && cache.contains(next - 1))
         }
     }
-
-    set()
-    b.iterate { set() }
-    expect(cache.count <= 4000 && cache.contains(next - 1))
 }

@@ -13,18 +13,28 @@ import Sable.Time
 // open-addressed one of their addresses (0 for a slot never used, 1 for one
 // whose node was taken out), which a writer replaces with a bigger one as
 // it fills; a reader loads it from where the part's readers find it
-// (`head`), with its thread pinned (Runtime.epochPin), so that the old table
-// is retired, and freed only once no reader can still be reading it.
+// (`head`).
+//
+// A reader says that it is there: it counts itself begun on a line of its
+// thread's own in the part (`enter`) before it looks for the table, and as a
+// hit, a miss or neither once it has what it wants (`leave`), which are the
+// cache's statistics too. So a writer knows that nobody can still be reading
+// what it took out before if on each such line as many ended as began
+// (`isQuiet`), and looks at none but those of its own part, which few others
+// have written since the last writer looked.
 //
 // A node taken out is not emptied by the store either: a reader may have
 // found it a moment before and be copying its value, and the `deinit` of
 // what is in it is a program's code, which may take long, or use the cache.
-// It waits in a chain, which whoever took it out has once the lock is let go
-// of (`leaving`), and empties as soon as no thread is seen pinned since
-// (`letGo`); its nodes are then kept for entries to come, so that a full
-// cache, which lets one entry go for each it takes, allocates nothing. Where
-// a reader stays pinned, one put to sleep in the middle of a read, the chain
-// is given back, for the next who has the lock.
+// It waits in a chain, and is let go of as the lock is (`leaving`): where the
+// part is quiet, what is in a single node, as most writes take out, is moved
+// out of it under the lock, and destroyed after it (`Leaving.dead`); a chain
+// of more is emptied after it (`letGo`). The nodes are kept for entries to
+// come, so that a full cache, which lets one entry go for each it takes,
+// allocates nothing. Where a reader stays, one put to sleep in the middle of
+// a read, the chain is given back, for the next who has the lock. An old
+// table or sketch waits in the chain too, in a node that is none of an
+// entry's (`retire(block:)`).
 //
 // Which entry goes for room is a CLOCK cache's choice: each list — the
 // window, of W-TinyLFU's new entries, and the main one, of the rest and of
@@ -48,7 +58,11 @@ import Sable.Time
 // The part's own words — the table, the counts, the rings, the nodes kept —
 // are on the writers' lines of its head (`words`); times are how long
 // after the cache was made, in nanoseconds.
-struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
+//
+// It is an object, which the room before the part's lock holds, so that what
+// has the lock changes it where it is: a value would be moved out of there and
+// back at each write.
+final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // Where the part's readers find the table, and the writers' words.
     let head: Int
     let words: Int
@@ -181,8 +195,25 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    // A node of the entry: a kept one, if there is one.
+    // A node of the entry.
     fn makeNode(_ key: Key, _ value: Value, _ hash: Int, _ size: Int, _ deadline: Int, _ sliding: Int, _ now: Int) -> Int {
+        let node = newNode()
+        unsafe {
+            let all = RawPtr<Int>(address: node)
+            all.initialize(repeating: 0, count: nodeWords)
+            all.store(hash, at: nodeHash)
+            all.store(size, at: nodeSize)
+            all.store(deadline, at: nodeDeadline)
+            all.store(sliding, at: nodeSliding)
+            all.store(now, at: nodeTouched)
+            RawPtr<Key>(address: node + CacheStore.keyOffset()).initialize(to: key)
+            RawPtr<Value>(address: node + CacheStore.valueOffset()).initialize(to: value)
+            return node
+        }
+    }
+
+    // A node of nothing yet: a kept one, if there is one.
+    fn newNode() -> Int {
         if at(wordSpare) == 0 && .atomicLoad(words + wordEmptied * 8, relaxed) != 0 {
             keep()
         }
@@ -198,22 +229,16 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             add(wordSpares, -1)
         }
 
-        unsafe {
-            let all = RawPtr<Int>(address: node)
-            all.initialize(repeating: 0, count: nodeWords)
-            all.store(hash, at: nodeHash)
-            all.store(size, at: nodeSize)
-            all.store(deadline, at: nodeDeadline)
-            all.store(sliding, at: nodeSliding)
-            all.store(now, at: nodeTouched)
-            RawPtr<Key>(address: node + CacheStore.keyOffset()).initialize(to: key)
-            RawPtr<Value>(address: node + CacheStore.valueOffset()).initialize(to: value)
-            return node
-        }
+        return node
     }
 
     // What is in a node no thread can reach anymore let go of.
     static fn empty(_ node: Int) {
+        if CacheStore.word(node, nodeList) == ofBlock {
+            CacheStore.free(CacheStore.word(node, nodeHash))
+            return
+        }
+
         unsafe {
             RawPtr<Key>(address: node + CacheStore.keyOffset()).deinitialize()
             RawPtr<Value>(address: node + CacheStore.valueOffset()).deinitialize()
@@ -252,7 +277,85 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    // The key's node in a table, or 0: what a reader, pinned, looks for.
+    // ---- Its readers --------------------------------------------------------
+
+    // A reader of the part of the head is there from now on: its thread's
+    // line, for `leave`, and how many began on it before. What it reads from
+    // now on is not let go of until it leaves.
+    @inline(always)
+    static fn enter(_ head: Int) -> (Int, Int) {
+        let stripe = Runtime.threadIndex() & (stripes - 1)
+        // The line looked at from now on, once for all.
+        if (.atomicLoad(head + headReaders * 8, relaxed) & (1 << stripe)) == 0 {
+            CacheStore.mark(head, stripe)
+        }
+
+        let line = head + headBytes + stripe * lineBytes
+        // Ordered with a writer's own fence: either this sees what it took
+        // out gone, or it sees this one there.
+        #if arch(x86_64)
+        let begun = Int.atomicAdd(line + lineBegun * 8, 1, sequential)
+        #else
+        let begun = Int.atomicAdd(line + lineBegun * 8, 1, relaxed)
+        atomicFence()
+        #endif
+        return (line, begun)
+    }
+
+    static fn mark(_ head: Int, _ stripe: Int) {
+        var marked = Int.atomicLoad(head + headReaders * 8, relaxed)
+        while true {
+            let (found, done) = Int.atomicCompareExchange(head + headReaders * 8, marked, marked | (1 << stripe), sequential)
+            if done {
+                return
+            }
+
+            marked = found
+        }
+    }
+
+    // It reads no more: what it found, `lineHits`, `lineMisses` or, where that
+    // is not to be counted, `lineOthers`.
+    @inline(always)
+    static fn leave(_ line: Int, _ found: Int) {
+        _ = Int.atomicAdd(line + found * 8, 1, releasing)
+    }
+
+    // Whether no reader can still be reading what was taken out before the
+    // caller's last sequentially consistent change. A line's ends are read
+    // before its begins: where they are as many, none was there in between.
+    static fn isQuiet(_ head: Int) -> Bool {
+        var marked = Int.atomicLoad(head + headReaders * 8, relaxed)
+        while marked != 0 {
+            let line = head + headBytes + marked.trailingZeroCount * lineBytes
+            marked &= marked - 1
+            if !CacheStore.isQuiet(line: line) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn isQuiet(line: Int) -> Bool {
+        let ended = Int.atomicLoad(line + lineHits * 8, acquiring) &+ .atomicLoad(line + lineMisses * 8, acquiring) &+ .atomicLoad(line + lineOthers * 8, acquiring)
+        return .atomicLoad(line + lineBegun * 8, acquiring) == ended
+    }
+
+    // The same, the readers there waited for a while: a read is short, but a
+    // thread put to sleep in one is not waited out.
+    static fn becomesQuiet(_ head: Int) -> Bool {
+        for _ in 0..<quietTries {
+            if CacheStore.isQuiet(head) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The key's node in a table, or 0: what a reader, once it has entered,
+    // looks for.
     static fn lookup(_ table: Int, _ key: Key, _ hash: Int) -> Int {
         let mask = CacheStore.word(table, 0)
         var at = hash & mask
@@ -369,9 +472,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         put(wordTable, made)
         put(wordTombstones, 0)
         Int.atomicStore(head + headTable * 8, made, releasing)
-        Runtime.epochPin()
-        Runtime.epochRetire(old)
-        Runtime.epochUnpin()
+        retire(block: old)
     }
 
     // ---- The rings, under the lock ------------------------------------------
@@ -462,16 +563,25 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             add(wordLarge, -size)
         }
 
+        if ring(list, ringHoles) > 64 {
+            shrink(list)
+        }
+    }
+
+    // The ring made smaller, if the holes are most of it by far.
+    fn shrink(_ list: Int) {
         let holes = ring(list, ringHoles)
         let kept = ring(list, ringLength) - holes
-        if holes > kept * 3 + 64 {
-            var room = 16
-            while room < kept * 2 {
-                room *= 2
-            }
-
-            compact(list, room)
+        if holes <= kept * 3 + 64 {
+            return
         }
+
+        var room = 16
+        while room < kept * 2 {
+            room *= 2
+        }
+
+        compact(list, room)
     }
 
     fn grow(_ list: Int) {
@@ -553,8 +663,8 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // ---- Entries, under the lock --------------------------------------------
 
     // The key's node, unless it has expired, when it goes; 0 for none.
-    mutating fn find(_ key: Key, _ now: Duration) -> Int {
-        let node = probe(key, key.hashValue).1
+    fn find(_ key: Key, _ hash: Int, _ now: Duration) -> Int {
+        let node = probe(key, hash).1
         if node == 0 {
             return 0
         }
@@ -568,8 +678,8 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     // The key's value, as a read under the lock finds it.
-    mutating fn read(_ key: Key, _ now: Duration) -> Value? {
-        let node = find(key, now)
+    fn read(_ key: Key, _ hash: Int, _ now: Duration) -> Value? {
+        let node = find(key, hash, now)
         if node == 0 {
             return none
         }
@@ -578,8 +688,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         return CacheStore.valueOf(node)
     }
 
-    mutating fn set(_ key: Key, _ value: Value, _ options: CacheEntryOptions, _ now: Duration) {
-        let hash = key.hashValue
+    fn set(_ key: Key, _ hash: Int, _ value: Value, _ options: CacheEntryOptions, _ now: Duration) {
         let size = options.size
         // What would not fit were it alone crowds nothing out.
         if size > capacity() {
@@ -624,7 +733,9 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
                 note(key, CacheStore.valueOf(old), CacheStore.isExpired(old, now) ? .Expired : .Replaced)
             }
 
-            untrigger(key)
+            if triggers != none {
+                untrigger(key)
+            }
 
             // In the old one's place, and as lately used as a read makes it.
             let list = CacheStore.word(old, nodeList)
@@ -672,7 +783,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // The sketch made twice as wide where there are more entries than it is
     // wide for, as long as the capacity could hold more. It counts what they
     // take, not the capacity's units, which may be bytes.
-    mutating fn widen() {
+    fn widen() {
         guard let sketch = sketch else {
             return
         }
@@ -685,16 +796,14 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let made = sketch.doubled()
         self.sketch = made
         Int.atomicStore(head + headSketch * 8, made.words, releasing)
-        Runtime.epochPin()
-        Runtime.epochRetire(sketch.words)
-        Runtime.epochUnpin()
+        retire(block: sketch.words)
     }
 
     // Some places of the main list's ring looked at, further on each time,
     // and what has expired there let go of: what a full cache does as it is
     // written, so that those it need not keep go before one it is asked for,
     // though the hand comes to them later.
-    mutating fn sweep(_ now: Duration) {
+    fn sweep(_ now: Duration) {
         for _ in 0..<sweptAtOnce {
             var i = at(wordSwept)
             if i >= ring(1, ringLength) {
@@ -713,7 +822,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // full, and what the main list's hand would let go of for it, passing
     // what was read since, is asked for as often as it is, or more. What
     // has expired goes instead.
-    mutating fn refused(_ hash: Int, _ size: Int, _ sketch: FrequencySketch, _ now: Duration) -> Bool {
+    fn refused(_ hash: Int, _ size: Int, _ sketch: FrequencySketch, _ now: Duration) -> Bool {
         if size <= free() {
             return false
         }
@@ -745,7 +854,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // Whether the entry at the hand has expired: if so, it goes, whatever
     // its mark.
-    mutating fn expired(_ node: Int, _ now: Duration) -> Bool {
+    fn expired(_ node: Int, _ now: Duration) -> Bool {
         if !CacheStore.isExpired(node, now) {
             return false
         }
@@ -756,7 +865,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     // Under an LRU cache's capacity, with room for so much more.
-    mutating fn makeRoom(_ room: Int, _ chances: inout Int, _ now: Duration) {
+    fn makeRoom(_ room: Int, _ chances: inout Int, _ now: Duration) {
         while used(1) > 0 && used(1) + room > capacity() {
             let victim = atHand(1)
             if !expired(victim, now) && !spared(victim, &chances) {
@@ -767,13 +876,13 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     // Takes the entry out, and says why.
-    mutating fn drop(_ node: Int, _ reason: EvictionReason) {
+    fn drop(_ node: Int, _ reason: EvictionReason) {
         unplace(node)
         forget(node, reason)
     }
 
     // What is out of its list already, let go of.
-    mutating fn forget(_ node: Int, _ reason: EvictionReason) {
+    fn forget(_ node: Int, _ reason: EvictionReason) {
         if records {
             note(CacheStore.keyOf(node), CacheStore.valueOf(node), reason)
         }
@@ -803,33 +912,79 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         add(wordFreshCount, 1)
     }
 
-    // The nodes taken out, for the holder of the lock to let go of once it
-    // has let go of that; 0 for none, or, unless `all`, where nothing is
-    // lost by waiting for more of them.
-    fn leaving(_ all: Bool) -> Int {
+    // A block that readers may still be reading, to be freed as a node is
+    // emptied; it is not small, so it waits for no more nodes.
+    fn retire(block: Int) {
+        let node = newNode()
+        CacheStore.setWord(node, nodeHash, block)
+        CacheStore.setWord(node, nodeList, ofBlock)
+        retire(node)
+        add(wordFreshCount, reclaimEvery)
+    }
+
+    // A node of nothing kept for an entry to come, if there are not enough.
+    fn spare(_ node: Int) {
+        if at(wordSpares) < at(wordCount) + reclaimEvery {
+            CacheStore.setWord(node, nodeNext, at(wordSpare))
+            put(wordSpare, node)
+            add(wordSpares, 1)
+        } else {
+            CacheStore.free(node)
+        }
+    }
+
+    // Whether something was taken out that the holder of the lock is to let go
+    // of; not, unless `all`, where nothing is lost by waiting for more.
+    @inline(always)
+    fn hasLeaving(_ all: Bool) -> Bool {
+        let least = plain && !all ? reclaimEvery : 1
+        return at(wordFreshCount) >= least || !plain && .atomicLoad(words + wordReturned * 8, relaxed) != 0
+    }
+
+    // What was taken out, for the holder of the lock to let go of once it has
+    // let go of that.
+    fn leaving() -> Leaving<Key, Value> {
+        var leaving = Leaving<Key, Value>()
         let fresh = at(wordFresh)
-        let returned = Int.atomicLoad(words + wordReturned * 8, relaxed)
-        if fresh == 0 && returned == 0 || plain && !all && at(wordFreshCount) < reclaimEvery {
-            return 0
-        }
-
-        if .atomicLoad(words + wordEmptied * 8, relaxed) != 0 {
-            keep()
-        }
-
         put(wordFresh, 0)
         put(wordFreshCount, 0)
-        if returned == 0 {
-            return fresh
-        }
-
-        let back = Int.atomicExchange(words + wordReturned * 8, 0, acquiring)
+        // After what was taken out was, so that `isQuiet` is of it: a full
+        // fence on x86, and cheaper than one.
+        let back = Int.atomicExchange(words + wordReturned * 8, 0, sequential)
+        #if !arch(x86_64)
+        atomicFence()
+        #endif
+        var chain = fresh
         if fresh == 0 {
-            return back
+            chain = back
+        } else if back != 0 {
+            CacheStore.setWord(CacheStore.last(fresh), nodeNext, back)
         }
 
-        CacheStore.setWord(CacheStore.last(fresh), nodeNext, back)
-        return fresh
+        if !CacheStore.isQuiet(head) {
+            leaving.chain = chain
+            return leaving
+        }
+
+        if plain {
+            while chain != 0 {
+                let next = CacheStore.word(chain, nodeNext)
+                CacheStore.empty(chain)
+                spare(chain)
+                chain = next
+            }
+        } else if CacheStore.word(chain, nodeNext) == 0 && CacheStore.word(chain, nodeList) != ofBlock {
+            unsafe {
+                leaving.dead = (RawPtr<Key>(address: chain + CacheStore.keyOffset()).move(), RawPtr<Value>(address: chain + CacheStore.valueOffset()).move())
+            }
+
+            spare(chain)
+        } else {
+            leaving.chain = chain
+            leaving.isQuiet = true
+        }
+
+        return leaving
     }
 
     static fn last(_ chain: Int) -> Int {
@@ -860,8 +1015,9 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // A chain `leaving` gave emptied, with no lock held, if no reader can be
     // reading it; its nodes given back, but for more than a few, which are
     // freed.
-    static fn letGo(_ chain: Int, _ words: Int) {
-        if !epochQuiet() {
+    static fn letGo(_ chain: Int, _ head: Int, isQuiet: Bool) {
+        let words = head + headWriters * 8
+        if !isQuiet && !CacheStore.becomesQuiet(head) {
             push(chain, words + wordReturned * 8)
             return
         }
@@ -892,21 +1048,14 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         var node = Int.atomicExchange(words + wordEmptied * 8, 0, acquiring)
         while node != 0 {
             let next = CacheStore.word(node, nodeNext)
-            if at(wordSpares) < at(wordCount) + reclaimEvery {
-                CacheStore.setWord(node, nodeNext, at(wordSpare))
-                put(wordSpare, node)
-                add(wordSpares, 1)
-            } else {
-                CacheStore.free(node)
-            }
-
+            spare(node)
             node = next
         }
     }
 
     // The entry of the key goes, as expired, if it is still the setting
     // of it the stamp is: what its tokens' cancellation does.
-    mutating fn expire(_ key: Key, stamp: Int) {
+    fn expire(_ key: Key, stamp: Int) {
         guard let triggers = triggers else {
             return
         }
@@ -936,7 +1085,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // The setting of the key by tokens, numbered: its stamp; 0 where the
     // key was not let in, or was let go of at once, as there is no entry
     // for them to take out.
-    mutating fn trigger(_ key: Key) -> Int {
+    fn trigger(_ key: Key) -> Int {
         if probe(key, key.hashValue).1 == 0 {
             return 0
         }
@@ -954,7 +1103,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // The handlers of the tokens of the setting of the key kept, if it is
     // still the key's: whether it was.
-    mutating fn keep(_ registrations: CancellationRegistration[], of key: Key, stamp: Int) -> Bool {
+    fn keep(_ registrations: CancellationRegistration[], of key: Key, stamp: Int) -> Bool {
         guard let triggers = triggers else {
             return false
         }
@@ -969,8 +1118,8 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     // The key's entry taken out: its value, unless it had expired.
-    mutating fn remove(_ key: Key, _ now: Duration) -> Value? {
-        let node = find(key, now)
+    fn remove(_ key: Key, _ hash: Int, _ now: Duration) -> Value? {
+        let node = find(key, hash, now)
         if node == 0 {
             return none
         }
@@ -983,7 +1132,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // Lets go of what does not fit; of what was read, at most as many as
     // it holds are given a second chance, however often readers mark them
     // meanwhile.
-    mutating fn enforce(_ now: Duration) {
+    fn enforce(_ now: Duration) {
         if capacity() == .max {
             return
         }
@@ -1015,7 +1164,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // and what is coming into it do not use, as in Caffeine: if it is
     // full, only if the entry is asked for more often than each it would
     // crowd out. It is out of its list already.
-    mutating fn admit(_ candidate: Int, _ coming: Int, _ chances: inout Int, _ now: Duration) {
+    fn admit(_ candidate: Int, _ coming: Int, _ chances: inout Int, _ now: Duration) {
         if CacheStore.isExpired(candidate, now) {
             forget(candidate, .Expired)
             return
@@ -1080,7 +1229,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // As much room given away, for an entry asked for so often, letting go
     // of entries until it has so much free, as it does for one of its own.
-    mutating fn yield(_ least: Int, _ most: Int, _ wanted: Int, _ now: Duration) -> Int {
+    fn yield(_ least: Int, _ most: Int, _ wanted: Int, _ now: Duration) -> Int {
         var chances = at(wordCount)
         while at(wordSize) > 0 && free() < least {
             let list = used(1) > 0 ? 1 : 0
@@ -1149,7 +1298,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         return all
     }
 
-    mutating fn removeExpired(_ now: Duration) -> Int {
+    fn removeExpired(_ now: Duration) -> Int {
         var removed = 0
         for node in nodes() {
             if CacheStore.isExpired(node, now) {
@@ -1161,7 +1310,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         return removed
     }
 
-    mutating fn clear() {
+    fn clear() {
         for node in nodes() {
             drop(node, .Removed)
         }
@@ -1173,7 +1322,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // What is being made for the key is not what it is to have any more:
     // it is not kept, and who asks from now on does not wait for it.
-    mutating fn supersede(_ key: Key) {
+    fn supersede(_ key: Key) {
         if !flights.isEmpty {
             flights.remove(key)
         }
@@ -1181,7 +1330,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // Whether what the flight makes is still what the key is to have; the
     // flight has landed.
-    mutating fn land(_ key: Key, _ flight: SharedFlight<Value>) -> Bool {
+    fn land(_ key: Key, _ flight: SharedFlight<Value>) -> Bool {
         if flights[key] === flight {
             flights.remove(key)
             changed = true
@@ -1230,6 +1379,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 const relaxed = 0
 const acquiring = 1
 const releasing = 2
+const sequential = 4
 
 // A node's words: its key's hash; which list it is in, and its place in
 // the list's ring; the next in a chain of nodes taken out; its size; when
@@ -1246,19 +1396,41 @@ const nodeTouched = 7
 const nodeAccessed = 8
 const nodeWords = 9
 
+// The list of a node that is none of an entry's, but holds a block, where the
+// key's hash is otherwise, to be freed with it.
+const ofBlock = 2
+
 // A table's slot whose node was taken out, which a search goes past.
 const tombstone = 1
 
-// A part's head: where its readers find its table and its sketch, on a
-// cache line (128 bytes, as Apple's cores' are) that only a new table
-// writes; then the writers' words, on two lines of their own.
+// A part's head: where its readers find its table and its sketch, and which
+// of their lines were ever used, a bit each, on a cache line (128 bytes, as
+// Apple's cores' are) that only a new table, or a new reader's line, writes;
+// then the writers' words, on two lines of their own; then its readers'
+// lines.
 const headTable = 0
 const headSketch = 1
+const headReaders = 2
 const headWriters = 16
 const headBytes = 384
 
-// How many cache lines a MemoryCache's hits and misses are counted on.
+// How many lines a part's readers have, each thread's at its index, and a
+// line's size, the processor's cache line's; and a line's words: how many
+// reads began on it, and how many ended, by what they found.
 const stripes = 16
+#if arch(x86_64)
+const lineBytes = 64
+#else
+const lineBytes = 128
+#endif
+const lineBegun = 0
+const lineHits = 1
+const lineMisses = 2
+const lineOthers = 3
+const partBytes = headBytes + stripes * lineBytes
+
+// How often a writer looks for the readers there to have left.
+const quietTries = 4
 
 // The writers' words. On the first line, what a write uses: the table and
 // its tombstones; how many entries, their sizes, and how many were evicted;
@@ -1307,11 +1479,6 @@ const sweptAtOnce = 4
 // out wait where letting go of them does nothing.
 const reclaimEvery = 32
 
-// Whether no thread is reading what was taken out before this
-// (runtime/epochs.c).
-@extern("c", "sable_epoch_quiet")
-fn epochQuiet() -> Bool
-
 fn aligned(_ offset: Int, _ alignment: Int) -> Int {
     let to = alignment < 1 ? 1 : alignment
     return (offset + to - 1) / to * to
@@ -1335,6 +1502,17 @@ struct CacheTrigger {
     var registrations: CancellationRegistration[]
 }
 
+// What a part's lock's holder is to let go of once it has let go of that: a
+// single node's key and value, out of it already, or a chain of nodes, which
+// no reader can be reading if it `isQuiet`.
+struct Leaving<Key, Value> {
+    var dead: (Key, Value)? = none
+    var chain: Int = 0
+    var isQuiet: Bool = false
+
+    init() { }
+}
+
 // An entry that left, and why.
 struct Evicted<Key, Value> {
     let key: Key
@@ -1352,15 +1530,23 @@ struct CacheLeft<Key, Value> {
 }
 
 extension CacheStore {
-    mutating fn note(_ key: Key, _ value: Value, _ reason: EvictionReason) {
+    fn note(_ key: Key, _ value: Value, _ reason: EvictionReason) {
         if records {
             gone.append(Evicted { key: key, value: value, reason: reason })
             changed = true
         }
     }
 
+    // What it may hold that is not shared yet, shared.
+    fn shareChanged() {
+        changed = false
+        Runtime.share(flights)
+        Runtime.share(gone)
+        Runtime.share(triggers)
+    }
+
     // What has left since it was last asked.
-    mutating fn taken() -> CacheLeft<Key, Value> {
+    fn taken() -> CacheLeft<Key, Value> {
         var left = CacheLeft<Key, Value>()
         if !gone.isEmpty {
             left.gone = gone
@@ -1375,15 +1561,5 @@ extension CacheStore {
         }
 
         return left
-    }
-}
-
-// A MemoryCache's part: its store, in an object of its own, which the
-// lock's room holds, so that the store is changed where it is.
-final class CacheShard<Key: Hashable & Sendable, Value: Sendable> {
-    var store: CacheStore<Key, Value>
-
-    init(_ store: CacheStore<Key, Value>) {
-        self.store = store
     }
 }

@@ -171,46 +171,6 @@ int64_t sable_epoch_advance(void) {
     return epoch_try_advance();
 }
 
-// How many pauses epoch_quiet waits, for all the threads together, for those
-// pinned to unpin: a pin lasts for one operation, so for most this is long
-// enough, and one that was put to sleep while pinned is not waited out.
-enum { QUIET_PAUSES = 64 };
-
-// Whether no thread can still be reading what was unlinked before this: each
-// was seen unpinned, or pinned anew, since. For a collection that is to
-// destroy what it unlinked at once, where sable_epoch_advance's is destroyed
-// two epochs later. It writes nothing that other threads read, so that the
-// ones that pin go on undisturbed. False too where the calling thread itself
-// is pinned.
-bool sable_epoch_quiet(void) {
-    SableThread *self = this_thread_get();
-    if (self != NULL && self->epoch_depth != 0) {
-        return false;
-    }
-
-    // Ordered with each pinning thread's own fence: either this sees its pin,
-    // or it sees what was unlinked.
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    spin_lock(&threads_lock);
-    SableThread *thread = all_threads;
-    spin_unlock(&threads_lock);
-    int pauses = QUIET_PAUSES;
-    for (; thread != NULL; thread = thread->next) {
-        int64_t first = __atomic_load_n(&thread->epoch_local, __ATOMIC_ACQUIRE);
-        int64_t local = first;
-        while ((local & 1) != 0 && local == first) {
-            if (pauses-- == 0) {
-                return false;
-            }
-
-            spin_pause();
-            local = __atomic_load_n(&thread->epoch_local, __ATOMIC_ACQUIRE);
-        }
-    }
-
-    return true;
-}
-
 static void report_epochs(void) {
     int64_t retired = __atomic_load_n(&blocks_retired, __ATOMIC_RELAXED);
     if (retired != 0) {

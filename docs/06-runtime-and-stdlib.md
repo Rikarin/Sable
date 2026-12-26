@@ -5373,24 +5373,25 @@ known only as `any Request`.
   `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
   A read takes no lock, as .NET's does: an entry is a node of raw memory
   whose key and value do not change once it is in its part's table, an
-  open-addressed one of the nodes' addresses. A reader pins its thread
-  (`Runtime.epochPin`), finds the node, copies the value out and marks the
-  node as read; LRU is CLOCK's, the entry set least lately going unless it
-  was read since. Writers set, remove and evict under the part's lock (a
+  open-addressed one of the nodes' addresses. A reader counts itself begun on
+  its thread's line of the part (`Runtime.threadIndex`), finds the node,
+  copies the value out, marks the node as read, and counts itself ended, as a
+  hit or a miss, which are the statistics; LRU is CLOCK's, the entry set
+  least lately going unless it was read since. Writers set, remove and evict under the part's lock (a
   large cache is in parts, each of a share of the keys and the capacity),
   put a new node in the old one's place, and let go of what they took out
   once they have let go of the lock, so that a value's `deinit` may use the
-  cache: at once, as soon as no other thread is seen pinned since
-  (`sable_epoch_quiet`), when no reader can still be copying from it. Where
-  one stays pinned, the next writer of the part does it. The node is reused
-  for a new entry.
+  cache: at once, if on each line of the part as many reads ended as began,
+  when no reader can still be copying from it. Where one stays, the next
+  writer of the part does it. So a write looks at the lines of its part's
+  readers alone, and not at each thread there is, as an epoch's end would.
+  The node is reused for a new entry.
   An entry larger than its part's share has room of the other parts, one
   lock held at a time: what they do not use, then what they let entries go
   for; so an entry no larger than the capacity fits, however many cores and
   so parts there are.
   A write touches the entries it sets and evicts, a slot of the table and
-  of the ring, and its part's words on one cache line; reads count their
-  hits and misses on their thread's line (`Runtime.threadIndex`).
+  of the ring, and its part's words on one cache line.
 - **`DistributedCache`** is bytes by string keys, with the same options:
   `MemoryDistributedCache` in the process, a network backend a package of
   its own.

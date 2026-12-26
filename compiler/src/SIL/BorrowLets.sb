@@ -1773,6 +1773,18 @@ public final class BorrowLets: SilFunctionPass {
             return true
         }
 
+        // A copy of what a borrow holds, a case's payload or a field, where
+        // the borrow ends only once the slot holds it no more: a 'match' on a
+        // union that is lent, inlined with the borrow it is lent for (#6287).
+        // Nothing may write what is borrowed until then.
+        if let copy = copied as? CopyValueInst, emptied.isEmpty, SilVerifier.ownershipOf(copy.value) == .Guaranteed, BorrowLets.borrowOf(copy.value, switches) != none,
+            BorrowLets.outlivedBy(copy, slot, function, switches, uses, untilDestroyed: true) {
+            BorrowLets.unmanage(slot, uses)
+            user.setOperand(operand, copy.value)
+            SilEdit.remove(copy.block!, copy)
+            return true
+        }
+
         // A copy of a string the function owns, which it lets go of only
         // once the slot holds it no more: 'made().isBlank', whose Substring
         // is of the string made.
@@ -1811,23 +1823,24 @@ public final class BorrowLets: SilFunctionPass {
     }
 
     /// True when what is copied lives, along every path from the copy, until
-    /// the slot's end (BorrowHeld). Not across a suspension, over which an
-    /// async function's frame keeps what it holds.
-    static fn outlivedBy(_ copy: CopyValueInst, _ slot: AllocStackInst, _ function: SilFunction, _ switches: BlockSwitches, _ uses: Uses) -> Bool {
+    /// the slot's end (BorrowHeld), or, 'untilDestroyed', until the slot is
+    /// destroyed, after which it holds nothing. Not across a suspension, over
+    /// which an async function's frame keeps what it holds.
+    static fn outlivedBy(_ copy: CopyValueInst, _ slot: AllocStackInst, _ function: SilFunction, _ switches: BlockSwitches, _ uses: Uses, untilDestroyed: Bool = false) -> Bool {
         guard let keepers = BorrowHeld.keepers(copy.value, function, switches) else {
             return false
         }
 
         var ends = Set<SilInstruction>()
         for user in uses.of(slot) {
-            if user is DeallocStackInst {
+            if user is DeallocStackInst || untilDestroyed && user is DestroyAddrInst {
                 ends.insert(user)
             }
         }
 
         let block = copy.block!
         return BorrowHeld.lives(copy, SilEdit.indexOf(block.instructions, copy), ends, ends: { instruction in
-            AsyncLowering.isSuspension(instruction) || keepers.contains(where: { k in SilEdit.holds(instruction.operands, k) && Uses.consumes(instruction, k) })
+            AsyncLowering.isSuspension(instruction) || keepers.contains(where: { k in SilEdit.holds(instruction.operands, k) && (instruction is EndBorrowInst || Uses.consumes(instruction, k)) })
         })
     }
 
@@ -1894,15 +1907,27 @@ public final class BorrowLets: SilFunctionPass {
 
     /// Whether a borrow is made where a copy stored in the block is: in the
     /// block, or in the one before it, which switches on the borrow — what it
-    /// holds goes on into the case — after nothing but the borrow.
+    /// holds goes on into the case — after nothing but the borrow. Between
+    /// the two may be blocks that only switch on it again, for the next of a
+    /// 'match''s cases (#6287).
     static fn lentInto(_ lent: SilInstruction, _ block: SilBlock) -> Bool {
         let lentBlock = lent.block!
         if lentBlock === block {
             return true
         }
 
-        guard let switchEnum = lentBlock.terminator as? SwitchEnumInst, switchEnum.value === lent, lentBlock.successors.contains(where: { $0 === block }) else {
+        guard let switchEnum = lentBlock.terminator as? SwitchEnumInst, switchEnum.value === lent else {
             return false
+        }
+
+        var from = lentBlock
+        var asked = Set<SilBlock>()
+        while !from.successors.contains(where: { $0 === block }) {
+            guard let next = from.successors.first(where: { BorrowLoads.asksOnly($0, lent) }), asked.insert(next) else {
+                return false
+            }
+
+            from = next
         }
 
         return lentBlock.instructions.last! === switchEnum && SilEdit.indexOf(lentBlock.instructions, lent) == lentBlock.instructions.count - 2

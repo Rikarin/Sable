@@ -1246,7 +1246,9 @@ public final class BorrowLoads: SilFunctionPass {
     /// let', '??' and '!', whose none case only traps and need not destroy
     /// it, and of a call that can throw. Everything borrowed from the value,
     /// a payload included, must be used before its destroy, and nothing on
-    /// the way may write the storage.
+    /// the way may write the storage. A 'match' of several cases that hold
+    /// something asks for each in a block of its own, which does nothing
+    /// else: where those lead is where it is destroyed (#6287).
     static fn destroyersAcrossBranch(_ load: LoadInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> DestroyValueInst[]? {
         guard let terminator = block.terminator, terminator is SwitchEnumInst || terminator is CondBranchInst || terminator is TryApplyInst else {
             return none
@@ -1263,7 +1265,18 @@ public final class BorrowLoads: SilFunctionPass {
             }
         }
 
-        let successors = SilEdit.distinct(block.successors)
+        var successors: SilBlock[] = []
+        var asking = Set<SilBlock>()
+        var following = SilEdit.distinct(block.successors)
+        while let next = following.popLast() {
+            if BorrowLoads.asksOnly(next, load), (predecessors[next] ?? []).count == 1 {
+                asking.insert(next)
+                following.append(contentsOf: SilEdit.distinct(next.successors))
+            } else {
+                successors.append(next)
+            }
+        }
+
         var ends: Dictionary<SilBlock, DestroyValueInst> = [:]
         var endBlocks: SilBlock[] = []
         for user in uses.of(load) {
@@ -1326,7 +1339,7 @@ public final class BorrowLoads: SilFunctionPass {
                     if SilEdit.indexOf(block.instructions, user) <= index {
                         return none
                     }
-                } else {
+                } else if !asking.contains(userBlock) {
                     guard let end = ends[userBlock] else {
                         return none
                     }
@@ -1360,6 +1373,15 @@ public final class BorrowLoads: SilFunctionPass {
         }
 
         return found
+    }
+
+    /// Whether a block does nothing but ask which case a value is.
+    static fn asksOnly(_ block: SilBlock, _ value: SilValue) -> Bool {
+        guard block.instructions.count == 1, block.arguments.isEmpty, let asks = block.terminator as? SwitchEnumInst else {
+            return false
+        }
+
+        return !asks.takes && asks.value === value
     }
 
     /// The destroy of a load used in one later block, which every way on

@@ -5328,6 +5328,11 @@ same rules.
   grammar (the default), RFC 5321's with RFC 6531, and FluentValidation's.
 - **Messages.** A `MessageCatalog` is asked first, by code and locale; the
   English ones are last. No translations come with the library.
+- **What a failure says of values.** A comparison with another field names it
+  (`'Repeated' must be equal to 'Password'.`), and never says what it holds,
+  where FluentValidation's `{ComparisonValue}` is its value. The field's own
+  value is in `attemptedValue` and `{PropertyValue}`, unless the field is
+  `sensitive()` (`@sensitive` of a `Validatable`), or has a field that is.
 - **What is not here**: binding to a web framework's requests (there is
   none; `problemDetails()` is what one answers with) and registration in a
   container (#81), which holds an `any Validator<T>` and asks
@@ -7281,6 +7286,7 @@ entry.
 attribute of a field that is none of the language's, nor a source
 generator's, nor the program's own, is a rule, a method of `FieldRules` by
 its name called with its arguments, in order, on the rules of that field.
+`@sensitive`, the language's, is one too: `sensitive()`.
 
 ```sable
 @derive(Validatable)

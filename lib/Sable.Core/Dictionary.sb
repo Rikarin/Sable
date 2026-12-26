@@ -60,7 +60,10 @@ struct DictionaryEntry<Key, Value> {
 /// leaves of 31; then, for as many entries as half the slots, each entry's
 /// hash with the top bit set, or for a hole the top bit clear and which
 /// hole is to be filled after it, so that the holes are a list with nothing
-/// of its own. A lookup starts at the slot the hash's bottom bits pick and
+/// of its own. The hole of the first entry says instead where the first
+/// entry left is, so that a dictionary emptied by its first entry, again and
+/// again, does not pass every hole for it each time; the holes before it in
+/// the list say with a bit of theirs that it comes next. A lookup starts at the slot the hash's bottom bits pick and
 /// goes forward one slot at a time (linear probing), comparing the hash
 /// bits a slot holds before it compares keys — SwissTable's idea, without
 /// its SIMD groups — so that a miss rarely looks at the entries at all. A
@@ -74,8 +77,11 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     // The slots, then the entries' hashes: 3 × 2ⁿ⁻¹ words for 2ⁿ slots.
     var table: I32[] = []
 
-    // How many keys there are, in the bottom 32 bits, and above them the
-    // hole to fill first, plus one: 0 when there is none.
+    // How many keys there are, in the bottom 32 bits, and above them which
+    // holes there are to fill, as a hole's own word in the table says which
+    // are left after it: 0 when there are none. That is the position of the
+    // first, or 0 for none but the one at position 0; and with
+    // 'zeroIsNext' set, position 0's is filled before it.
     var tally: Int = 0
 
     /// An empty dictionary.
@@ -384,9 +390,44 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let index = found >> 32
         let size = slotCount
         closeGap(found & 4294967295)
-        table[size &+ index] = (free &+ 1) unchecked as I32
-        tally = ((index &+ 1) << 32) | (live &- 1)
+        let holes = tally >> 32
+        if index == 0 {
+            tally = ((holes | Dictionary.zeroIsNext) << 32) | (live &- 1)
+            table[size] = liveFrom(1) unchecked as I32
+        } else {
+            table[size &+ index] = holes unchecked as I32
+            tally = (index << 32) | (live &- 1)
+            // The first entry of all, those before it holes.
+            if table[size] == index unchecked as I32 {
+                table[size] = liveFrom(index &+ 1) unchecked as I32
+            }
+        }
+
         return entries.take(at: index)
+    }
+
+    /// The first position from this one on that holds an entry, or the count.
+    fn liveFrom(_ offset: Int) -> Int {
+        let base = slotCount
+        var at = offset
+        while at < entries.count && !Dictionary.holds(table[base + at]) {
+            at += 1
+        }
+
+        return at
+    }
+
+    /// The position of the first entry, or the count: where the first one's
+    /// is a hole, which its word says.
+    var front: Int {
+        get {
+            if entries.isEmpty {
+                return 0
+            }
+
+            let word = table[slotCount]
+            return Dictionary.holds(word) ? 0 : Int(word)
+        }
     }
 
     /// The slot emptied, the slots after it that it kept from their own
@@ -608,7 +649,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// An iterator over each key with its value, in the order the keys were
     /// first added: what `for (key, value) in dictionary` goes through.
     public fn makeIterator() -> DictionaryIterator<Key, Value> {
-        return DictionaryIterator { entries: entries, table: table, base: slotCount, position: 0 }
+        return DictionaryIterator { entries: entries, table: table, base: slotCount, position: front }
     }
 
     // ---- Sets ------------------------------------------------------------------
@@ -679,8 +720,9 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// How many keys there are.
     var live: Int => tally & 4294967295
 
-    /// The hole to fill first, or -1 when there is none.
-    var free: Int => (tally >> 32) &- 1
+    /// The bit of which holes there are to fill that says position 0's is the
+    /// next: above any position's, which are fewer than 2³⁰.
+    static var zeroIsNext: Int => 1073741824
 
     /// How many slots the table has: 2ⁿ of its 3 × 2ⁿ⁻¹ words, the bit of
     /// the count below its top one (0 for the empty table).
@@ -873,9 +915,17 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// A new entry put in the hole to fill first, the next one then first.
     mutating fn fill(_ at: Int, _ entry: consuming DictionaryEntry<Key, Value>, _ hash: Int) -> Int {
         let size = slotCount
-        let index = free
+        let holes = tally >> 32
+        // Position 0's, whose own word says something else, leaves the others.
+        let isZero = holes >= Dictionary.zeroIsNext
+        let index = isZero ? 0 : holes
         table[at] = ((Dictionary.tagOf(hash) & (-1 ^ ((size &- 1) >> 1))) | index) unchecked as I32
-        let next = Int(table[size &+ index])
+        let next = isZero ? holes &- Dictionary.zeroIsNext : Int(table[size &+ index])
+        if index unchecked as I32 < table[size] {
+            // Before the first entry, which it now is.
+            table[size] = index unchecked as I32
+        }
+
         table[size &+ index] = hash unchecked as I32
         entries[index] = entry
         tally = (next << 32) | (live &+ 1)

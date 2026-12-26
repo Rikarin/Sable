@@ -1,10 +1,11 @@
 module HashAlgorithmTests
 
 // A hash chosen as the program runs (Sable.Crypto's HashAlgorithm), held to
-// the type of each: HMAC, HKDF and PBKDF2.
+// the type of each: HMAC, HKDF, PBKDF2, in parts and of a stream.
 
 import CryptoSupport
 import Sable.Crypto
+import Sable.IO
 import Sable.Testing
 
 let every: HashAlgorithm[] = [.Sha1, .Sha256, .Sha384, .Sha512, .Sha3_256, .Sha3_384, .Sha3_512]
@@ -71,4 +72,65 @@ fn eachMakesANonce(_ algorithm: HashAlgorithm) throws {
     let signature = key.sign([1, 2], hash: algorithm, deterministic: true)
     expect(signature == key.sign([1, 2], hash: algorithm, deterministic: true))
     expect(key.publicKey.isValid(signature, for: [1, 2], hash: algorithm))
+}
+
+// However the bytes are cut; and a copy goes its own way.
+@test(arguments: every)
+fn eachHashesInParts(_ algorithm: HashAlgorithm) {
+    let bytes = someBytes(1000)
+    for size in [1, 63, 64, 65, 128, 999] {
+        var hash = algorithm.begin()
+        assertEqual(hash.algorithm, algorithm)
+        expect(hash.finalize() == algorithm.digest(of: []))
+        var at = 0
+        while at < bytes.count {
+            hash.update(bytes[at..<(at + size < bytes.count ? at + size : bytes.count)])
+            at += size
+        }
+
+        expect(hash.finalize() == algorithm.digest(of: bytes), "\(size)")
+        var other = hash
+        other.update(utf8: "é")
+        expect(other.finalize() == algorithm.digest(of: joined(bytes, [0xC3, 0xA9])))
+        expect(hash.finalize() == algorithm.digest(of: bytes))
+    }
+}
+
+/// Bytes read asynchronously, 77 at a time.
+final class Slowly: AsyncReader {
+    var rest: U8[]
+
+    init(_ bytes: U8[:]) {
+        rest = bytes.toArray()
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let read = rest.prefix(count < 77 ? count : 77).toArray()
+        rest = rest[read.count...].toArray()
+        return read
+    }
+}
+
+fn joined(_ parts: U8[:]...) -> U8[] {
+    var all: U8[] = []
+    for part in parts {
+        all.append(contentsOf: part)
+    }
+
+    return all
+}
+
+@test(arguments: every)
+fn eachHashesAStream(_ algorithm: HashAlgorithm) async throws {
+    let bytes = someBytes(100_000)
+    var stream = MemoryStream(bytes)
+    expect(try algorithm.digest(reading: &stream) == algorithm.digest(of: bytes))
+    expect(try await algorithm.digest(reading: Slowly(bytes[..<1000])) == algorithm.digest(of: bytes[..<1000]))
+    // After what was given before.
+    var hash = algorithm.begin()
+    hash.update([9])
+    var again = MemoryStream(bytes)
+    try hash.update(reading: &again)
+    try await hash.update(reading: Slowly([1, 2]))
+    expect(hash.finalize() == algorithm.digest(of: joined([9], bytes, [1, 2])))
 }

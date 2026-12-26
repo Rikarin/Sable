@@ -6727,7 +6727,8 @@ table is indexed by a secret anywhere.
   `deterministic: true` is the RFC's.
 - **A hash chosen as the program runs**, by a file, a certificate or a token
   that names it, is a `HashAlgorithm`, which does what the types do: `digest`
-  of bytes, HMAC (`authenticationCode`, `isValid`), `hkdf` and `pbkdf2`. The library's own
+  of bytes and of a stream, `begin` for bytes in parts (`AnyHash`), HMAC
+  (`authenticationCode`, `isValid`), `hkdf` and `pbkdf2`. The library's own
   code of such a hash calls these, and has no default that is another hash.
 - **Key formats.** `PublicKey` and `PrivateKey` are keys of any algorithm, and
   `AsymmetricPublicKey`'s and `AsymmetricPrivateKey`'s conformers those of

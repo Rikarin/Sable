@@ -1,6 +1,7 @@
 module Sable.Caching
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.Serialize
 import Sable.Serialize.Cbor
 import Sable.Time
@@ -37,6 +38,13 @@ import Sable.Time
 /// the error. `set`, `remove` and `removeByTag` throw it, once memory is
 /// changed: the other processes were not told.
 ///
+/// With a `logger`, a warning is written as the distributed cache begins to
+/// fail, with the operation (`get`, `set` or `remove`) and the error but not
+/// the key, and a line as that operation works again: once it does and has
+/// not failed for ten seconds, not one for each call. Without one nothing is
+/// written, and a program whose distributed cache is gone is only slower.
+/// `addHybridCache` gives it the services' logger, if they have one.
+///
 /// ```sable
 /// let cache = HybridCache(distributed: MemoryDistributedCache())
 /// let made = Atomic(0)
@@ -68,20 +76,25 @@ public final class HybridCache {
     let moment: @Sendable () -> Int
     let onFailure: @Sendable ((any Error) -> Void)?
 
+    // The distributed cache as it is asked here: where there is a logger,
+    // through what tells it of failures.
+    let shared: (any DistributedCache)?
+
     /// An empty one, on the clock, which is the date's: `TestClock(at:)` of a
     /// `UtcDateTime` in a test. In memory, an entry stays for `localOptions`,
     /// or as long as in the distributed cache where they say nothing.
     /// `onFailure` is told of each error of the distributed cache that
-    /// `getOrCreate` went on without.
+    /// `getOrCreate` went on without, the logger of when it began to fail.
     public convenience init<C: Clock>(
         distributed: (any DistributedCache)? = none,
         entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
         localOptions: CacheEntryOptions? = none,
         capacity: Int? = none,
         clock: C,
-        onFailure: @Sendable ((any Error) -> Void)? = none
+        onFailure: @Sendable ((any Error) -> Void)? = none,
+        logger: Logger? = none
     ) where C.Instant == UtcDateTime {
-        self.init(distributed, entryOptions, localOptions, capacity, clock, { clock.now().unixMilliseconds }, onFailure)
+        self.init(distributed, entryOptions, localOptions, capacity, clock, { clock.now().unixMilliseconds }, onFailure, logger)
     }
 
     /// An empty one, on the system's clocks: memory's on the monotonic one,
@@ -91,9 +104,10 @@ public final class HybridCache {
         entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
         localOptions: CacheEntryOptions? = none,
         capacity: Int? = none,
-        onFailure: @Sendable ((any Error) -> Void)? = none
+        onFailure: @Sendable ((any Error) -> Void)? = none,
+        logger: Logger? = none
     ) {
-        self.init(distributed, entryOptions, localOptions, capacity, MonotonicClock(), { UtcDateTime.now().unixMilliseconds }, onFailure)
+        self.init(distributed, entryOptions, localOptions, capacity, MonotonicClock(), { UtcDateTime.now().unixMilliseconds }, onFailure, logger)
     }
 
     init<C: Clock>(
@@ -103,7 +117,8 @@ public final class HybridCache {
         _ capacity: Int?,
         _ clock: C,
         _ moment: @escaping @Sendable () -> Int,
-        _ onFailure: @Sendable ((any Error) -> Void)?
+        _ onFailure: @Sendable ((any Error) -> Void)?,
+        _ logger: Logger?
     ) {
         self.distributed = distributed
         self.entryOptions = entryOptions
@@ -112,6 +127,11 @@ public final class HybridCache {
         state = Mutex(HybridState())
         self.moment = moment
         self.onFailure = onFailure
+        if let distributed = distributed, let logger = logger {
+            shared = ReportingCache(distributed, logger, moment)
+        } else {
+            shared = distributed
+        }
     }
 
     /// The key's value: from memory, else from the distributed cache, else
@@ -225,7 +245,7 @@ public final class HybridCache {
         _ make: async () throws -> Made,
         _ said: (Made) -> (T, CacheEntryOptions?)
     ) throws -> HybridEntry {
-        var shared = distributed
+        var shared = self.shared
         if let distributed = shared {
             do {
                 if let bytes = try await distributed.get(key), let (entry, expires) = try await decoded(bytes, T.self, distributed) {
@@ -327,7 +347,7 @@ public final class HybridCache {
     /// Sets the key's value in both, with the tags. One that cannot be
     /// encoded for the distributed cache changes neither, and throws.
     public async fn set<T: Serializable & Sendable>(_ key: String, _ value: T, tags: String[] = [], options: CacheEntryOptions? = none) throws {
-        let entry = HybridEntry(value: value, stamps: try await stamps(of: tags, distributed))
+        let entry = HybridEntry(value: value, stamps: try await stamps(of: tags, shared))
         let bytes = distributed == none ? none : try HybridCache.payload(entry, value, expires: expiry(options))
         // Until it is in both, whoever asks is given it, and does not read
         // the old one from the distributed cache.
@@ -339,8 +359,8 @@ public final class HybridCache {
         }
 
         local.set(key, entry, options: inMemory(options))
-        if let distributed = distributed, let bytes = bytes {
-            try await distributed.set(key, bytes, options: options ?? entryOptions)
+        if let shared = shared, let bytes = bytes {
+            try await shared.set(key, bytes, options: options ?? entryOptions)
         }
     }
 
@@ -355,7 +375,7 @@ public final class HybridCache {
             local.remove(key)
         }
 
-        try await distributed?.remove(key)
+        try await shared?.remove(key)
     }
 
     /// Makes every entry that had the tag, as it was set, gone.
@@ -369,10 +389,10 @@ public final class HybridCache {
         // At once in memory; and again once what others made of the stamp is
         // known, so that this is a later one.
         tag.renew(moment())
-        if let distributed = distributed {
-            let theirs = CacheStamp.of(try await distributed.get(tag.key))
+        if let shared = shared {
+            let theirs = CacheStamp.of(try await shared.get(tag.key))
             let stamp = tag.renew(theirs == none || theirs!.moment < moment() ? moment() : theirs!.moment + 1)
-            try await distributed.set(tag.key, stamp.bytes, options: CacheEntryOptions())
+            try await shared.set(tag.key, stamp.bytes, options: CacheEntryOptions())
         }
     }
 

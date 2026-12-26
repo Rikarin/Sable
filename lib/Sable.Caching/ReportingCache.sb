@@ -1,0 +1,125 @@
+module Sable.Caching
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+// What a HybridCache asks its distributed cache through where it has a
+// logger: a line as that begins to fail, and one as it works again, however
+// many calls there are in between.
+@immutable
+final class ReportingCache: DistributedCache {
+    let inner: any DistributedCache
+    let logger: Logger
+    let moment: @Sendable () -> Int
+
+    // The failure told of last, until its operation works again; and whether
+    // there is one, for the calls of a cache that works to look at no more.
+    let failure: Mutex<CacheFailure?>
+    let isFailing: Atomic<Bool>
+
+    init(_ inner: any DistributedCache, _ logger: Logger, _ moment: @escaping @Sendable () -> Int) {
+        self.inner = inner
+        self.logger = logger
+        self.moment = moment
+        failure = Mutex(none)
+        isFailing = Atomic(false)
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        do {
+            let found = try await inner.get(key)
+            worked("get")
+            return found
+        } catch {
+            failed("get", error)
+            throw error
+        }
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        do {
+            try await inner.set(key, value, options: options)
+            worked("set")
+        } catch {
+            failed("set", error)
+            throw error
+        }
+    }
+
+    async fn refresh(_ key: String) throws {
+        try await inner.refresh(key)
+    }
+
+    async fn remove(_ key: String) throws {
+        do {
+            try await inner.remove(key)
+            worked("remove")
+        } catch {
+            failed("remove", error)
+            throw error
+        }
+    }
+
+    // One warning until the operation told of works again. The key is left
+    // out, as it may name a person. A call that was canceled says nothing of
+    // the cache.
+    fn failed(_ operation: String, _ error: any Error) {
+        if Task.isCanceled {
+            return
+        }
+
+        let now = moment()
+        let isNew = failure.withLock { (held: inout CacheFailure?) in
+            if let last = held {
+                if last.operation == operation {
+                    held = CacheFailure { operation: operation, moment: now }
+                }
+
+                return false
+            }
+
+            held = CacheFailure { operation: operation, moment: now }
+            isFailing.store(true)
+            return true
+        }
+
+        if isNew {
+            logger.warning("the distributed cache fails", [field("operation", operation), field("error", error.description())])
+        }
+    }
+
+    // It works again once the operation has not failed for ten seconds: one
+    // that fails every other time is not told of each time.
+    fn worked(_ operation: String) {
+        if !isFailing.load() {
+            return
+        }
+
+        let now = moment()
+        let isOver = failure.withLock { (held: inout CacheFailure?) in
+            guard let last = held, last.operation == operation else {
+                return false
+            }
+
+            // A date set back is no reason to wait for it to come again.
+            let since = now.saturatingSub(last.moment)
+            if since >= 0 && since < 10_000 {
+                return false
+            }
+
+            held = none
+            isFailing.store(false)
+            return true
+        }
+
+        if isOver {
+            logger.info("the distributed cache works again", [field("operation", operation)])
+        }
+    }
+}
+
+// The operation that failed, and when it last did, in milliseconds.
+struct CacheFailure {
+    let operation: String
+    let moment: Int
+}

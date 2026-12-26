@@ -5421,7 +5421,10 @@ known only as `any Request`.
     `sliding` the distributed entry may go before memory's does.
   - `getOrCreate` goes on without a distributed cache that fails, and keeps
     the value in memory; `onFailure` is told. `set`, `remove` and
-    `removeByTag` throw, memory changed.
+    `removeByTag` throw, memory changed. Its `logger`, which
+    `addHybridCache` takes from the services' LoggerFactory, is told once as
+    the distributed cache begins to fail, with the operation and the error
+    and never the key, and once as that has worked again for ten seconds.
 - **`getOrCreateWithOptions`**, of both, takes the options from the closure,
   with the value: a token that says when it expires. It has a name of its
   own, as a closure's result does not choose between two overloads.

@@ -2,6 +2,8 @@ module HybridCacheTests
 
 import Sable.Caching
 import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.Serialize
 import Sable.Testing
 import Sable.Time
@@ -773,6 +775,98 @@ async fn aValueIsMadeThoughTheDistributedCacheFails(fails: Touched[], tags: Stri
     assertEqual(try await cache.getOrCreate("k", tags: tags) { 6 }, 6)
     assertEqual(try await HybridCache(distributed: shared).getOrCreate("k", tags: tags) { 7 }, 6)
     assertEqual(told.load(), 1)
+}
+
+fn lines(_ log: FakeLogger) -> String[] {
+    return log.records.map { "\($0.level) \($0.message): \($0.field("operation") ?? "") \($0.field("error") ?? "")" }
+}
+
+// A logger is told once that the distributed cache fails, and once that it
+// works again, and of no key.
+@test
+async fn aLoggerIsToldOnceThatTheDistributedCacheFails() throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let shared = Failing([.Read])
+    let log = FakeLogger()
+    let cache = HybridCache(distributed: shared, clock: clock, logger: log)
+    let down = "Warning the distributed cache fails: get connection refused"
+    for i in 0..<20 {
+        assertEqual(try await cache.getOrCreate("user \(i)", tags: ["t"]) { i }, i)
+    }
+
+    assertEqual(lines(log), [down])
+    // Another operation that fails meanwhile is the same story.
+    shared.fails.withLock { $0 = [.Read, .Removal] }
+    await expectThrows(Down.self) { try await cache.remove("user 1") }
+    // One that fails now and then has not begun to work again, nor failed anew.
+    for i in 0..<20 {
+        shared.fails.withLock { $0 = i % 2 == 0 ? [] : [.Read] }
+        await clock.advance(by: .seconds(6))
+        _ = try await cache.getOrCreate("a \(i)") { i }
+    }
+
+    assertEqual(lines(log), [down])
+    shared.fails.withLock { $0 = [] }
+    await clock.advance(by: .seconds(10))
+    for i in 0..<20 {
+        _ = try await cache.getOrCreate("b \(i)") { i }
+    }
+
+    let up = "Info the distributed cache works again: get "
+    assertEqual(lines(log), [down, up])
+    // What works tells nothing of what fails, and that is told once too.
+    shared.fails.withLock { $0 = [.Write] }
+    for i in 0..<20 {
+        await clock.advance(by: .seconds(11))
+        _ = try await cache.getOrCreate("c \(i)") { i }
+    }
+
+    assertEqual(lines(log), [down, up, "Warning the distributed cache fails: set connection refused"])
+    expect(log.records.allSatisfy { !"\($0)".contains("user") })
+}
+
+@test
+async fn aLoggerIsToldOfAChangeThatFails() throws {
+    let shared = Failing([.Removal])
+    let log = FakeLogger()
+    let cache = HybridCache(distributed: shared, logger: log)
+    await expectThrows(Down.self) { try await cache.remove("k") }
+    await expectThrows(Down.self) { try await cache.remove("k") }
+    assertEqual(lines(log), ["Warning the distributed cache fails: remove connection refused"])
+}
+
+@test
+async fn aLoggerIsNotToldOfACancellation() throws {
+    let shared = Holding(.Read)
+    shared.isHeld.store(true)
+    let log = FakeLogger()
+    let cache = HybridCache(distributed: Canceling(shared), logger: log)
+    let asking = Task.spawn { (try? await cache.getOrCreate("k") { 1 }) ?? -1 }
+    _ = await shared.reached.value()
+    asking.cancel()
+    assertEqual(await asking.value, -1)
+    shared.gate.succeed(true)
+    await Task.settle()
+    assertEqual(lines(log), [])
+}
+
+// The services' logger is told by itself; without one the cache is silent.
+@test
+async fn servicesWithALoggerAreToldThatTheDistributedCacheFails() throws {
+    for hasLogger in [true, false] {
+        let sink = InMemoryLogSink()
+        var services = ServiceCollection()
+        if hasLogger {
+            services.addSingleton(LoggerFactory.self) { _services in LoggerFactory(sinks: [sink]) }
+        }
+
+        services.addSingleton((any DistributedCache).self) { _services in Failing([.Read, .Write]) }
+        services.addHybridCache()
+        let cache = try (try services.build()).resolve(HybridCache.self)
+        assertEqual(try await cache.getOrCreate("k") { 1 }, 1)
+        assertEqual(try await cache.getOrCreate("l") { 1 }, 1)
+        assertEqual(sink.records.map { "\($0.name) \($0.level)" }, hasLogger ? ["Sable.Caching.HybridCache Warning"] : [])
+    }
 }
 
 // The others were not told, which whoever changes something is to know; here

@@ -885,7 +885,8 @@ enum cases.
   call to one is written with `try`, and a protocol's `init` requirement may
   throw, met by a conformer's initializer that throws that or nothing. One
   that throws part way through made nothing: the fields it had set are
-  destroyed, those it had not are left alone, and no `deinit` runs.
+  destroyed, those it had not are left alone, and no `deinit` runs. After a
+  `self.init(…)` it is made, and a throw then ends it as any value is ended.
 - Structs may conform to protocols, be generic, and nest other types.
 - `@noncopy struct` makes the type move-only and may declare `deinit`, which no
   other value type, nor an extension, may (S3674): it has no one end. The
@@ -947,11 +948,14 @@ public open class Document: Serializable, Equatable {
 - `convenience init` must delegate to a designated `init`, `self.init(…)`
   (S3141); a struct's initializer may delegate the same way. One that
   delegates leaves the fields' initial values to the one it calls.
-- An initializer may throw (§6). An object whose initializer throws — its
-  own, a superclass's it calls, or the one it delegates to, before or after
-  that call — is let go of unmade: the fields set so far are destroyed, its
-  memory is freed when nothing else holds it, and no `deinit` of its runs,
-  its class's or a superclass's.
+- An initializer may throw (§6). Once the `super.init(…)` or `self.init(…)`
+  it calls has returned, the object is made: one that throws after that is let
+  go of as any object is, and its `deinit`s run, its class's and each
+  superclass's. One whose initializer throws before that call or in its
+  superclass's, or calls neither, is let go of unmade: the fields set so far
+  are destroyed, its memory is freed when nothing else holds it, and no
+  `deinit` of its runs. So for a struct: a throw after `self.init(…)` runs its
+  `deinit`.
 - A class that declares no `init`, whose own stored fields all have initial
   values, is made with `init()` — or, a subclass, inherits its superclass's
   initializers, each of which sets the subclass's fields and then calls the

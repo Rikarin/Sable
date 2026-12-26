@@ -222,12 +222,15 @@ variables and `static` ones — are destroyed, the last made first, but for what
 So a `deinit` may write to a log, a counter or a registry in a global, whichever
 is declared first.
 
-An object whose initializer throws was never made. Its allocator marks it
-unmade (a flag bit, `sable_object_unmade`) before letting go of it, and its
+An object whose initializer throws was never made, unless the `super.init(…)`
+or `self.init(…)` it calls had returned by then: every field is set, and the
+object goes as any other does. The initializer marks one that was not as
+unmade (a flag bit, `sable_object_unmade`) as it throws, and its
 class's destroy function then runs no `deinit` and only destroys its fields:
 those set before the throw, as the rest are still empty (zero). A struct
 built in its initializer's slot is the same: the fields set are destroyed
-with the slot, and the empty ones are nothing to destroy.
+with the slot, and the empty ones are nothing to destroy; where `self.init(…)`
+built it, the slot holds a value, whose `deinit` runs.
 
 ### Cycles
 

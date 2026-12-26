@@ -988,7 +988,7 @@ void sable_destroy_uncounted(void *pointer) {
     object_gone(object);
 }
 
-// An object whose initializer threw, before its allocator lets go of it:
+// An object whose initializer threw, before the object was made (docs/02):
 // never made, so when it goes its class's destroy function runs no deinit
 // and only destroys the fields — those set before the throw; the rest are
 // still empty.

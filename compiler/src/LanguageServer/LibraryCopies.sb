@@ -1,0 +1,93 @@
+module Main
+
+// The standard library's files as the editor is shown them: they live in
+// the compiler, so a copy of each is written where the editor can open it
+// (#4567).
+
+import Compiler.CodeGen
+import Sable.IO
+
+/// The directory the copies are in: 'sable-lsp' of the temporary directory,
+/// the same one from run to run, as an editor opens a file again that it had
+/// open. The temporary directory may be everyone's (Linux's /tmp), so it is
+/// used only where this user made it and no one else may write to it, and by
+/// itself, not through a link. Where another user has the name, it is
+/// 'sable-lsp-<this user's number>', and where they have that too, one of
+/// letters no one guesses.
+struct LibraryCopies {
+    let directory: FilePath
+
+    /// What the system says of a directory this user made; none where it
+    /// could make none, and then nothing is written.
+    let own: FileMetadata?
+
+    /// The server's, chosen as it is first asked for: a 'static let' of it
+    /// would be made as any command starts.
+    static let chosen: OnceCell<LibraryCopies> = OnceCell()
+    static var shared: LibraryCopies => LibraryCopies.chosen.getOrInit { LibraryCopies(in: Environment.temporaryDirectory) }
+
+    init(in temporary: FilePath) {
+        let usual = temporary.appending("sable-lsp")
+        _ = try? Directory.create(temporary, recursive: true)
+        guard let made = try? Temp.directory(startingWith: "sable-lsp-", in: temporary), let own = try? File.metadata(made.path, followLinks: false) else {
+            directory = usual
+            self.own = none
+            return
+        }
+
+        self.own = own
+        var names = [usual]
+        if let user = own.uid {
+            names.append(temporary.appending("sable-lsp-\(user)"))
+        }
+
+        for name in names {
+            if (try? LibraryCopies.claim(name, own)) != none {
+                _ = try? made.remove()
+                directory = name
+                return
+            }
+        }
+
+        directory = made.keep()
+    }
+
+    /// Makes the directory where it is not there, and throws where it is
+    /// not this user's alone to write to.
+    static fn claim(_ directory: FilePath, _ own: FileMetadata) throws(IoError) {
+        let mode = FilePermissions(mode: 0o700)
+        do {
+            try Directory.create(directory, permissions: mode)
+        } catch IoError.AlreadyExists(_) { }
+
+        let found = try File.metadata(directory, followLinks: false)
+        if !Scratch.isOurs(found, own) {
+            throw .PermissionDenied(path: "\(directory)")
+        }
+
+        // One an older server made could be read by all.
+        if found.uid != none && (found.permissions.mode & 0o777) != 0o700 {
+            try File.setPermissions(directory, mode)
+        }
+    }
+
+    /// Writes a copy at 'path', in the directory, unless it is there as it
+    /// is to be. The directory is looked at again each time: the system may
+    /// have cleared the temporary directory since, and the name be another's.
+    fn write(_ path: String, _ content: String) throws(IoError) {
+        guard let own = own else {
+            throw .PermissionDenied(path: "\(directory)")
+        }
+
+        try LibraryCopies.claim(directory, own)
+        if (try? File.read(path)) == content {
+            return
+        }
+
+        if let parent = LspWorkspace.directoryOf(path) {
+            try Directory.create(parent, recursive: true)
+        }
+
+        try File.replaceContents(path, content, sync: false)
+    }
+}

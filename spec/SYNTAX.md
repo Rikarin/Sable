@@ -819,6 +819,12 @@ says them for itself, as each of a generic function's overloads does: beside
 `init(item: T)` and `init(_ all: T[])` in `Cell<T>`, `Cell([true])` is the
 second and a `Cell<Bool>`, and `Cell(item: [true])` a `Cell<Bool[]>`.
 
+An overloaded function taken as a value is chosen by the same rules, among
+those of the type wanted, as a call with arguments of that type and no labels:
+`let v: (Int) -> String = g` is `g(_ x: Int)` before `g<T>(_ x: T)`. Where
+they prefer none, as of `h(from x: Int)` and `h(to x: Int)`, it is ambiguous
+(S3008), and the labels say which: `h(from:)`.
+
 Of two that take the same arguments, one with no variadic parameter comes
 before one with, and then the one that leaves fewer parameters to their
 defaults: `p(1)` is `p(_ x: Int)` rather than `p(_ xs: Int...)`, and `m(1)` is

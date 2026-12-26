@@ -65,6 +65,56 @@ extension Binder {
         return left == 0 ? none : left < 0 ? first : second
     }
 
+    /// Of two functions that are of the type wanted alike, taken as a value,
+    /// 'let f: (Int) -> String = g', the one a call with arguments of that
+    /// type and no labels would choose; none where the call is ambiguous.
+    static fn preferredAsValue(_ first: FunctionSymbol, _ second: FunctionSymbol, _ outer: TypeSubstitution) -> FunctionSymbol? {
+        let count = first.parameters.count
+        if second.parameters.count != count {
+            return none
+        }
+
+        let labels = String?[](repeating: none, count: count)
+        let slots = (0..<count).toArray()
+        let own = first.ownTypeParameters.count
+        let other = second.ownTypeParameters.count
+        if own != other {
+            return (own > 0 && other > 0 ? Binder.asksMore(first, slots, second, slots, count) : none) ?? (own < other ? first : second)
+        }
+
+        if let chosen = Binder.requirementAndDefault(first, second) ?? Binder.moreSpecific(first, second, outer) {
+            return chosen
+        }
+
+        let fewer = Binder.labelsLeftOut(first, labels) - Binder.labelsLeftOut(second, labels)
+        if fewer != 0 {
+            return fewer < 0 ? first : second
+        }
+
+        if first.isStatic != second.isStatic && first.functionKind == .Ordinary && second.functionKind == .Ordinary {
+            return first.isStatic ? second : first
+        }
+
+        return Binder.asksMore(first, slots, second, slots, count)
+    }
+
+    /// The error of a function taken as a value that two could be alike.
+    static fn ambiguousValue(_ first: FunctionSymbol, _ second: FunctionSymbol, _ span: TextSpan) -> SableDiagnostic {
+        let named = { (function: FunctionSymbol) in
+            "\(function.writtenName)(\(function.parameters.map({ $0.acceptedLabel + ":" }).joined(separator: "")))"
+        }
+
+        let hint = named(first) == named(second) ? "call the one meant in a closure" : "name its labels: '\(named(first))' or '\(named(second))'"
+        var diagnostic = SableDiagnostic.error(.ERR_AmbiguousOverload, span, "'\(first.name)' taken as a value is ambiguous between '\(Binder.genericSignature(first))' and '\(Binder.genericSignature(second))'; \(hint)")
+        for contender in [first, second] {
+            if let there = contender.declaredHere("declared here") {
+                diagnostic.related.append(there)
+            }
+        }
+
+        return diagnostic
+    }
+
     /// Of two functions or operators whose arguments match alike, the one
     /// that asks more of them: the one whose parameters the other could take
     /// too, whatever they are given. None where each could take the other's,

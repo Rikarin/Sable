@@ -5,6 +5,7 @@ module RowTests
 //     tools/stdlib-coverage.sh Sable.Data
 
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Data
 import Sable.Math
 import Sable.Serialize
@@ -260,4 +261,35 @@ fn aNameTwoColumnsHaveIsTheLastHoweverItIsRead() throws {
     // One written as asked for is before others.
     let cases = Row([Column("user_id"), Column("USERID"), Column("userId"), Column("UserId")], [.Int(1), .Int(2), .Int(3), .Int(4)])
     expect(try cases.get(Int.self, "userId") == 3 && cases.get(Int.self, "userid") == 4 && cases.get(Int.self, "user__id") == 4)
+}
+
+// #3863: read by one task, and worked on by others.
+@test
+fn rowsAreSentToOtherTasks() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT part_id", columns: ["part_id"], rows: (1...100).map { [DataValue.Int($0)] }.toArray())
+    let rows = Channel<Row>(capacity: 4)
+    let sums = (0..<4).map { _ in
+        Task.spawn { () -> Int in
+            var sum = 0
+            while let row = await rows.receive() {
+                sum += try! row.get(Int.self, "partId")
+            }
+
+            return sum
+        }
+    }.toArray()
+
+    let connection = try await Connection.open(driver, ConnectionString())
+    for try await row in try await connection.query("SELECT part_id") {
+        _ = await rows.send(row)
+    }
+
+    rows.close()
+    var sum = 0
+    for each in sums {
+        sum += await each.value
+    }
+
+    expect(sum == 5050)
 }

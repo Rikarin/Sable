@@ -5077,7 +5077,9 @@ provider.withScope { scope in
   has a container build them, their graph checked with its own; an error there
   is at the container. A type the package keeps to itself is made by a
   function of the fragment, when it is registered as what is public, of what
-  is.
+  is. What a module of a package keeps to itself, neither `package` nor
+  `public`, only a container of that module has, and `Services` of that
+  module; an error at what needs it elsewhere names the module.
 - **`ServiceCollection`** is a value. `add` takes a container, a fragment or
   any `ServiceModule`; `addSingleton`, `addScoped` and `addTransient` a type,
   a closure or a value, `open:` a generic; `tryAdd`, `replace…` and `remove`

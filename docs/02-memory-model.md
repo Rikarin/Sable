@@ -106,6 +106,15 @@ Header layout (64-bit):
 16 bytes. Swift's is 16. .NET's is 16 (sync block + MT pointer). This is the
 price of identity and it is not negotiable if you want reflection and weak refs.
 
+An object has at most 2 147 483 647 strong references. A retain does not look
+whether it goes past that: one more instruction for each is 1 to 3 % of what a
+program that walks a tree of objects runs, and so many references are 16 GiB of
+memory on a 64-bit system. What holds an object without a reference in memory,
+`Unmanaged.passRetained` and `retain`, does look, and a `weak` or `unowned`
+reference read past the limit traps too: "an object has too many references". A
+program that comes to 32 GiB of references to one object, none of those among
+them, wraps the count, and the object may be destroyed in use.
+
 **`Self` in a static function** of a class that is not `final` is the class
 the function is called through. There is no object to ask, so a static
 function, or a static property only read, whose result or body says `Self` is

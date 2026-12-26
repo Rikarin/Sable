@@ -92,41 +92,70 @@ public final class ProgressGroup {
     /// A line printed above the bars, which are drawn again below it;
     /// nothing where the group is not drawn.
     public fn println(_ line: String) {
-        suspend { target.write(line + "\n") }
+        state.withLock { lines in
+            erase(&lines)
+            target.write(line + "\n")
+            draw(&lines, force: true)
+        }
     }
 
     /// The bars erased while the body writes (to the same terminal, or
     /// standard output), then drawn again below what it wrote: the body is
     /// run though nothing is drawn, so that what it writes is written
-    /// either way.
+    /// either way. The bars may be moved, read and printed above meanwhile,
+    /// by the body and by other tasks, and are drawn once the last of the
+    /// bodies that run at once ends; bodies of several tasks do not wait for
+    /// each other.
+    ///
+    /// ```sable
+    /// let written = Mutex("")
+    /// let group = ProgressGroup(target: ProgressTarget(unicode: false, write: { text in written.withLock { $0 += text } }), clock: TestClock())
+    /// let files = group.add(total: 2)
+    /// let done = group.suspend {
+    ///     files.advance()
+    ///     group.println("one file done")
+    ///     return files.position
+    /// }
+    /// assert(done == 1 && written.withLock { $0.hasPrefix("one file done\n") && $0.contains("1/2") })
+    /// ```
     public fn suspend<R>(_ body: () -> R) -> R {
-        return state.withLock { lines in
-            if lines.drawn > 0 {
-                target.write(ProgressGroup.erasing(lines.drawn))
-                note(&lines, 0)
+        state.withLock { lines in
+            erase(&lines)
+            lines.suspended += 1
+        }
+
+        // Without the lock, which every use of a bar takes.
+        let result = body()
+        state.withLock { lines in
+            lines.suspended -= 1
+            if lines.suspended > 0 {
+                return
             }
 
-            let result = body()
-            draw(&lines, force: true)
-            return result
+            if lines.isFinishing && !lines.finished {
+                end(&lines)
+            } else {
+                draw(&lines, force: true)
+            }
         }
+
+        return result
     }
 
     /// The bars drawn as they stand and left there, the cursor on the line
-    /// below them; nothing is drawn after.
+    /// below them; nothing is drawn after. Inside `suspend`, that is done as
+    /// it ends.
     public fn finish() {
         state.withLock { lines in
             if lines.finished {
                 return
             }
 
-            draw(&lines, force: true)
-            if lines.drawn > 0 {
-                target.write("\n")
+            if lines.suspended > 0 {
+                lines.isFinishing = true
+            } else {
+                end(&lines)
             }
-
-            note(&lines, 0)
-            lines.finished = true
         }
     }
 
@@ -134,12 +163,27 @@ public final class ProgressGroup {
     /// after.
     public fn clear() {
         state.withLock { lines in
-            if lines.drawn > 0 {
-                target.write(ProgressGroup.erasing(lines.drawn))
-            }
-
-            note(&lines, 0)
+            erase(&lines)
             lines.finished = true
+        }
+    }
+
+    // The bars drawn a last time and left there.
+    fn end(_ lines: inout ProgressLines) {
+        draw(&lines, force: true)
+        if lines.drawn > 0 {
+            target.write("\n")
+        }
+
+        note(&lines, 0)
+        lines.finished = true
+    }
+
+    // What is drawn erased, the cursor where the first line was.
+    fn erase(_ lines: inout ProgressLines) {
+        if lines.drawn > 0 {
+            target.write(ProgressGroup.erasing(lines.drawn))
+            note(&lines, 0)
         }
     }
 
@@ -162,7 +206,7 @@ public final class ProgressGroup {
     }
 
     fn draw(_ lines: inout ProgressLines, force: Bool) {
-        if !target.isDrawn || lines.finished {
+        if !target.isDrawn || lines.finished || lines.suspended > 0 {
             return
         }
 
@@ -224,6 +268,11 @@ struct ProgressLines {
     var drawn: Int = 0
     var lastDrawn: Duration? = none
     var finished: Bool = false
+
+    // How many bodies given to 'suspend' run, and whether the group is to
+    // be finished once none does.
+    var suspended: Int = 0
+    var isFinishing: Bool = false
 }
 
 // A bar: where it is, and what it says.

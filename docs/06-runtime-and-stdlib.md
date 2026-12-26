@@ -6230,7 +6230,8 @@ the usage and a pointer to `--help` to the standard error with 2.
   (else ASCII), the steps, a message cut to the terminal's width (never the
   counts), the time and, once enough is done, how long is left; a spinner
   for a total not known. `ProgressGroup` draws several, one a line;
-  `println` and `suspend` write above them. They draw on a
+  `println` and `suspend` write above them, and what `suspend` runs may
+  move, read and print above them itself. They draw on a
   `ProgressTarget`: `standardError()` is the terminal's (a Windows
   console's escape sequences turned on), or `hidden`, which writes
   nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped

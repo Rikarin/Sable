@@ -537,3 +537,99 @@ fn aRuleAfterAChangeIsTheRule(_ change: Int) throws {
         assertEqual(zone.offset(at: utc(year, 7, 15, 0)), .hours(2))
     }
 }
+
+// #3351: a zone is read once, and again after clearCache().
+@test
+fn aZoneFoundIsKeptUntilTheCacheIsCleared() throws {
+    let temp = try Temp.directory()
+    let file = temp.path.appending("Kept")
+    try File.writeBytes(file, tzif(version: 0x32, at: 0, footer: "BBB-2"))
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", temp.path.string!)
+        _ = Runtime.setEnvironment("TZ", "Kept")
+    }
+
+    let late = UtcDateTime.fromUnix(1)
+    let first = try TimeZone.find("Kept")
+    assertEqual(TimeZone.system().offset(at: late), .hours(2))
+    // The file is another zone's now, or none at all.
+    try File.writeBytes(file, offsetBy(3 * 3600))
+    assertEqual(try TimeZone.find("Kept").offset(at: .fromUnix(-1)), .hours(1))
+    try File.remove(file)
+    assertEqual(try TimeZone.find("Kept").offset(at: late), .hours(2))
+    assertEqual(TimeZone.system().id, "Kept")
+    TimeZone.clearCache()
+    expect((try? TimeZone.find("Kept")) == none)
+    expect(TimeZone.system() == TimeZone.utc)
+    // What was not found is looked for again.
+    try File.writeBytes(file, offsetBy(3 * 3600))
+    assertEqual(try TimeZone.find("Kept").offset(at: .fromUnix(-1)), .hours(3))
+    // One that was had stays what it was.
+    assertEqual(first.offset(at: .fromUnix(-1)), .hours(1))
+
+    // A directory the program itself names is looked in at once.
+    let other = try Temp.directory()
+    try File.writeBytes(other.path.appending("Kept"), offsetBy(4 * 3600))
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", other.path.string!)
+    }
+
+    assertEqual(try TimeZone.find("Kept").offset(at: .fromUnix(-1)), .hours(4))
+    assertEqual(TimeZone.system().offset(at: .fromUnix(-1)), .hours(4))
+    unsafe {
+        _ = Runtime.removeEnvironment("TZ")
+        _ = Runtime.removeEnvironment("TZDIR")
+    }
+}
+
+@test
+fn aKeptZoneIsNotReadAgain() throws {
+    let temp = try Temp.directory()
+    try File.writeBytes(temp.path.appending("Kept"), tzif(version: 0x32, at: 0, footer: "BBB-2"))
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", temp.path.string!)
+        _ = Runtime.setEnvironment("TZ", "Kept")
+    }
+
+    _ = try TimeZone.find("Kept")
+    _ = TimeZone.system()
+    assertEqual(objectsAllocated {
+        _ = LocalDateTime.now()
+        _ = Date.today()
+    }, 0)
+
+    // Its own reference to what is kept.
+    assertEqual(objectsAllocated { _ = try? TimeZone.find("Kept") }, 1)
+
+    unsafe {
+        _ = Runtime.removeEnvironment("TZ")
+        _ = Runtime.removeEnvironment("TZDIR")
+    }
+}
+
+// However many ids name a zone, no more than so many are kept.
+@test
+fn theZonesKeptAreBounded() throws {
+    let temp = try Temp.directory()
+    let zone = tzif(version: 0x32, at: 0, footer: "BBB-2")
+    for i in 0...1024 {
+        try File.writeBytes(temp.path.appending("Z\(i)"), zone)
+    }
+
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", temp.path.string!)
+    }
+
+    for i in 0..<1024 {
+        _ = try TimeZone.find("Z\(i)")
+    }
+
+    try File.remove(temp.path.appending("Z0"))
+    expect((try? TimeZone.find("Z0")) != none)
+    // One more than there is room for: the others are let go of.
+    _ = try TimeZone.find("Z1024")
+    expect((try? TimeZone.find("Z0")) == none)
+    unsafe {
+        _ = Runtime.removeEnvironment("TZDIR")
+    }
+}

@@ -1,0 +1,152 @@
+module Sable.Time
+
+// The zones found, and the system's, kept for the process: to read one is
+// some hundred microseconds, and `LocalDateTime.now()` and
+// `ZonedDateTime.parse` need one each time (#3351). They are kept until
+// `clearCache()`, or until the program sets or removes an environment
+// variable, as TZ, TZDIR and ICU_TIMEZONE_FILES_DIR say where they are.
+
+extension TimeZone {
+    /// Lets go of the zones the process keeps, so that the next `find` and
+    /// `system()` ask the system again: what a program that runs for long
+    /// calls to see that the system was set to another zone, or its time
+    /// zone database updated, once a day or as it reads its configuration
+    /// again. A `TimeZone` it has already stays what it is. .NET's
+    /// `TimeZoneInfo.ClearCachedData`.
+    ///
+    /// ```sable
+    /// let before = TimeZone.system()
+    /// TimeZone.clearCache()
+    /// assert(TimeZone.system().id == before.id)
+    /// ```
+    public static fn clearCache() {
+        ZoneCache.shared.clear()
+    }
+}
+
+/// What is kept, and what it was read under.
+final class KeptZones {
+    /// `Runtime.environmentVersion` as they were read.
+    var environment: Int = 0
+
+    /// How many times they were let go of by `clearCache()`.
+    var clears: Int = 0
+    var system: TimeZone? = none
+
+    /// By the id asked for, which may be Windows' of a zone.
+    var found: Dictionary<String, TimeZone> = Dictionary()
+
+    init() { }
+
+    /// More than the database and Windows have ids. A file system may have
+    /// one zone's file by many names, by its case and more, and an id may be
+    /// anyone's.
+    static var most: Int => 1024
+
+    /// Lets go of what was read under another environment.
+    fn refresh(_ environment: Int) {
+        if self.environment != environment {
+            self.environment = environment
+            drop()
+        }
+    }
+
+    fn drop() {
+        system = none
+        found = Dictionary()
+    }
+}
+
+/// The zones kept, and the lock they are reached under, which is not held
+/// while one is read. Sable.Concurrency's `Mutex` is over this module.
+@immutable
+final class ZoneCache {
+    let lock: Int
+    let kept: RawPtr<KeptZones>
+
+    static let shared: ZoneCache = ZoneCache()
+
+    init() {
+        let zones = KeptZones()
+        Runtime.share(zones)
+        lock = Runtime.lockNew()
+        unsafe {
+            kept = .allocate(count: 1)
+            kept.initialize(to: zones)
+        }
+    }
+
+    deinit {
+        // The program ends. A thread that still has the lock goes on with
+        // what is kept.
+        if !Runtime.lockTryAcquire(lock) {
+            return
+        }
+
+        Runtime.lockRelease(lock)
+        unsafe {
+            kept.deinitialize()
+            kept.deallocate()
+        }
+
+        Runtime.lockFree(lock)
+    }
+
+    /// The zone kept for the id, or for the system where it is none; else
+    /// the one read, which is kept from then on.
+    fn zone<E: Error>(_ id: String?, _ read: () throws(E) -> TimeZone) throws(E) -> TimeZone {
+        let environment = Runtime.environmentVersion
+        var known: TimeZone? = none
+        var clears = 0
+        Runtime.lockAcquire(lock)
+        unsafe {
+            let kept = self.kept.load()
+            kept.refresh(environment)
+            clears = kept.clears
+            if let id = id {
+                known = kept.found[id]
+            } else {
+                known = kept.system
+            }
+        }
+
+        Runtime.lockRelease(lock)
+        if let zone = known {
+            return zone
+        }
+
+        let zone = try read()
+        Runtime.share(zone)
+        Runtime.lockAcquire(lock)
+        unsafe {
+            let kept = self.kept.load()
+            // Not where they were let go of while it was read.
+            if kept.environment == environment && kept.clears == clears {
+                if let id = id {
+                    if kept.found.count >= KeptZones.most {
+                        kept.found = Dictionary()
+                    }
+
+                    Runtime.share(id)
+                    kept.found[id] = zone
+                } else {
+                    kept.system = zone
+                }
+            }
+        }
+
+        Runtime.lockRelease(lock)
+        return zone
+    }
+
+    fn clear() {
+        Runtime.lockAcquire(lock)
+        unsafe {
+            let kept = self.kept.load()
+            kept.clears += 1
+            kept.drop()
+        }
+
+        Runtime.lockRelease(lock)
+    }
+}

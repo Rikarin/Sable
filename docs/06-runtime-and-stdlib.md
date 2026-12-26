@@ -4091,6 +4091,13 @@ the user's "Country or region"), else, where there is no data or its
 clocks keep standard time all year, the rule they keep this year, as a
 POSIX rule that is also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`.
 
+A zone found, by the id asked for, and the system's are read once and kept
+for the process (`TimeZone+Cache.sb`), as .NET keeps them. A program that
+runs on sees a system set to another zone, or a database updated, after
+`TimeZone.clearCache()`; one that sets or removes an environment variable
+itself (`TZ`, `TZDIR`) sees it at once. An id that is not found is not
+kept, and of those found, which may be a text's from anywhere, 1,024 at most.
+
 **Windows' zone ids.** Windows names a zone by an id of its own ("Central
 Europe Standard Time"), one for each rule its registry keeps, which several
 IANA zones share. `TimeZone.ianaId(ofWindows:territory:)` and

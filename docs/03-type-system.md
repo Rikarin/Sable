@@ -739,7 +739,7 @@ subtyping family but deliberately more limited to keep it fast and predictable.
 | Inferred | Not inferred |
 |---|---|
 | Local `let`/`var` types from the initializer | Function parameter types |
-| Generic arguments at call sites | Function return types (except `=>` bodies) |
+| Generic arguments at call sites | Function return types, of a `=>` body too |
 | Closure parameter and return types from context | Stored property types |
 | Literal types from context | Public API signatures |
 | Union case from leading-dot syntax | |

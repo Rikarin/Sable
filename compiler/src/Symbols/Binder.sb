@@ -346,7 +346,7 @@ public final class Binder {
     /// error where the union is an 'any Error' (checkErased, #2744).
     var unsentErrors: UnsentError[] = []
 
-    /// True when the innermost 'do' body throws something that did not come
+    /// Of what the innermost 'do' body throws, the errors that did not come
     /// from a closure parameter, which a 'rethrows' function may not let out
     /// should its catches not take them; none where all did.
     var ownThrown: TypeSymbol? = none
@@ -733,6 +733,55 @@ public final class Binder {
         }
     }
 
+    /// The type of the value a '=>' body gives where nothing takes it; none
+    /// for one that is only done: an assignment, a call that gives nothing or
+    /// whose function is '@discardable', or a choice of those.
+    fn droppedValue(_ value: BoundExpression) -> TypeSymbol? {
+        if let attempt = value as? BoundTry {
+            return droppedValue(attempt.expression)
+        }
+
+        if let choice = value as? BoundConditional {
+            return droppedValue(choice.whenTrue) ?? droppedValue(choice.whenFalse)
+        }
+
+        if let call = value as? BoundCall, UnusedResultLint.isDiscardable(call.function) {
+            return none
+        }
+
+        var type = value.type
+        while let optional = type as? OptionalTypeSymbol {
+            type = optional.underlyingType
+        }
+
+        if value is BoundAssignment || value.hasError || TypeSubstitution.containsError(value.type) || type.equals(core.void) || type.equals(core.never) || (type as? TupleTypeSymbol)?.elementTypes.isEmpty == true {
+            return none
+        }
+
+        return value.type
+    }
+
+    /// Reports the value of a '=>' body whose function returns nothing, as
+    /// one given to its 'return' is (#2501).
+    fn reportDropped(_ function: FunctionSymbol, _ dropped: TypeSymbol, _ expression: ExpressionSyntax) {
+        guard let declared = function.declarations.first, let written = FunctionDeclarationSyntax.cast(declared) else {
+            return
+        }
+
+        let type = dropped.toDisplayString()
+        if written.returnClause != none {
+            error(.ERR_ReturnValueNotAllowed, expression.node.span, "this function returns nothing, so its '=>' body cannot give a value, and this is a '\(type)'")
+            return
+        }
+
+        var diagnostic = SableDiagnostic.error(
+            .ERR_ReturnValueNotAllowed, expression.node.span, "a function with no '->' returns nothing, and this '\(type)' would be lost; write '-> \(type)' to return it, or a body in braces to drop it"
+        )
+        let after = written.throwsSpec?.node.span.end ?? written.asyncKeyword?.span.end ?? written.parameters.node.span.end
+        diagnostic.fixes = [DiagnosticFix("Return the '\(type)'", [TextChange(TextSpan(start: after, length: 0), " -> \(type)")])]
+        diagnosticBag.add(diagnostic)
+    }
+
     /// Binds an expression-bodied function, as if it returned its value.
     public fn bindExpressionBody(_ function: FunctionSymbol, _ expression: ExpressionSyntax) -> BoundBlock {
         steps = 0
@@ -761,6 +810,8 @@ public final class Binder {
         if !returnType.equals(core.void) {
             checkOpaqueReturn(value, expression.node)
             value = convertResult(value, expression.node)
+        } else if let dropped = droppedValue(value) {
+            reportDropped(function, dropped, expression)
         }
 
         popScope()

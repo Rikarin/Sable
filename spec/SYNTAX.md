@@ -403,6 +403,11 @@ fn divmod(a: Int, b: Int) -> (q: Int, r: Int) {        // labeled tuple return
 }
 ```
 
+A function with no `->` returns nothing, a `=>` body or not: its type is never
+read off the body. `fn name() => "A"`, whose value would be lost, is an error
+(S3017) as `return "A"` in it is; `fn log(_ s: String) => print(s)`, an
+assignment and a call of a `@discardable` function are not.
+
 ### Parameter labels
 
 A parameter may declare an **external label** before its internal name:

@@ -656,3 +656,77 @@ fn whenEachLeavesNothingOnTheTasksStillRunning() async {
 
     assertEqual(values, [5, 5])
 }
+
+// ---- Waits a cancellation ends (#3277) -----------------------------------------
+
+/// How a wait ended: a value, or a cancellation.
+fn ended(_ wait: async () throws -> Int) async -> String {
+    do {
+        return "\(try await wait())"
+    } catch {
+        return "\(error)"
+    }
+}
+
+@test(arguments: [false, true])
+fn aCanceledWaitForAPromiseLeavesTheOthers(canceledBefore: Bool) async {
+    let promise = Promise<Int, Broken>()
+    let go = Promise<Bool, Never>()
+    let stays = Task.spawn { await ended { try await promise.valueOrCanceled().get() } }
+    let deaf = Task.spawn { await ended { try await promise.value() } }
+    let leaves = Task.spawn {
+        if canceledBefore {
+            _ = await go.value()
+        }
+
+        return await ended { try await promise.valueOrCanceled().get() }
+    }
+
+    await Task.settle()
+    leaves.cancel()
+    deaf.cancel()
+    go.succeed(true)
+    assertEqual(await leaves.value, "\(CancellationError())")
+    promise.succeed(7)
+    assertEqual(await stays.value, "7")
+    assertEqual(await deaf.value, "7")
+}
+
+@test
+fn whatAPromiseWasCompletedWithIsGivenToACanceledTask() async {
+    let given = Promise<Int, Broken>()
+    given.fail(Broken())
+    let task = Task.spawn {
+        while !Task.isCanceled {
+            await Task.yield()
+        }
+
+        return await ended { try await given.valueOrCanceled().get() }
+    }
+
+    task.cancel()
+    assertEqual(await task.value, "\(Broken())")
+}
+
+@test(timeout: .seconds(60))
+fn aTimeLimitEndsTheWaitForAPromiseAndAThread() async throws {
+    let promise = Promise<Int, Never>()
+    let gate = Semaphore(0)
+    let thread = Thread.spawn { () -> Int in
+        gate.acquire()
+        return 5
+    }
+
+    let clock = TestClock()
+    let limited = Task.spawn {
+        await ended { try await withTimeout(.seconds(1), clock: clock) { try await promise.valueOrCanceled().get() } }
+    }
+    let limitedThread = Task.spawn {
+        await ended { try await withTimeout(.seconds(1), clock: clock) { try await thread.valueOrCanceled().get() } }
+    }
+    await clock.advance(by: .seconds(1))
+    assertEqual(await limited.value, "\(TimeoutError(.seconds(1)))")
+    assertEqual(await limitedThread.value, "\(TimeoutError(.seconds(1)))")
+    gate.release()
+    assertEqual(try await thread.valueOrCanceled().get(), 5)
+}

@@ -1327,3 +1327,38 @@ fn feed<Block: DataflowTarget>(_ block: Block, _ left: Atomic<Int>) async where 
 
     await Task.settle()
 }
+
+// ---- A wait for a block that is canceled (#3277) --------------------------------
+
+@test(timeout: .seconds(60))
+fn aCanceledWaitForABlocksCompletionLeavesTheBlock() async throws {
+    let doubled = TransformBlock<Int, Int> { $0 * 2 }
+    let log = ActionBlock<Int> { _ in }
+    let waiting = Task.spawn { try? await log.completion() }
+    // Its work done and an item not yet taken.
+    await doubled.send(1)
+    doubled.complete()
+    let untaken = Task.spawn { try? await doubled.completion() }
+    await Task.settle()
+    waiting.cancel()
+    untaken.cancel()
+    expect(await waiting.value == none)
+    expect(await untaken.value == none)
+    let clock = TestClock()
+    let limited = Task.spawn {
+        do {
+            try await withTimeout(.seconds(1), clock: clock) { try await log.completion() }
+            return "completed"
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    await clock.advance(by: .seconds(1))
+    assertEqual(await limited.value, "\(TimeoutError(.seconds(1)))")
+    assertEqual(await log.send(1), .Sent)
+    log.complete()
+    try await log.completion()
+    assertEqual(try await doubled.receive(), 2)
+    try await doubled.completion()
+}

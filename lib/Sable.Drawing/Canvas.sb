@@ -24,8 +24,13 @@ import Sable.Math.Geometry
 /// assert(img[6, 7].r > 0x33 && img[6, 7].r < 255)
 /// ```
 public struct Canvas {
-    /// The pixels, premultiplied: the innermost layer's while one is open.
+    /// The pixels, premultiplied: the innermost layer's while one is open,
+    /// which has only those within the clip the layer began with.
     var surface: Image<Rgba8>
+
+    /// Where on the canvas the first pixel of `surface` is.
+    var left: Int = 0
+    var top: Int = 0
 
     /// The accumulation buffer, kept from one fill to the next.
     var raster: Rasterizer
@@ -89,30 +94,52 @@ public struct Canvas {
     /// given).
     public init(width: Int, height: Int, background: Color = Color(r: 0, g: 0, b: 0, a: 0)) {
         precondition(width >= 0 && height >= 0, "a canvas of \(width) by \(height)")
+        self.width = width
+        self.height = height
         surface = Image(width: width, height: height, fill: background.rgba8.premultiplied(), alphaMode: .Premultiplied)
         raster = Rasterizer()
     }
 
     /// How many pixels across.
-    public var width: Int => surface.width
+    public let width: Int
 
     /// How many pixels down.
-    public var height: Int => surface.height
+    public let height: Int
 
     /// What is drawn, with straight alpha: of the innermost layer while one
-    /// is open.
-    public var image: Image<Rgba8> => surface.unpremultiplied()
+    /// is open, transparent outside the clip the layer began with.
+    public var image: Image<Rgba8> => premultipliedImage.unpremultiplied()
 
     /// What is drawn, premultiplied, as the canvas keeps it.
-    public var premultipliedImage: Image<Rgba8> => surface
+    public var premultipliedImage: Image<Rgba8> {
+        get {
+            if surface.width == width && surface.height == height {
+                return surface
+            }
+
+            var whole = Image(width: width, height: height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+            for y in 0..<surface.height {
+                let from = y * surface.width
+                let to = (top + y) * width + left
+                for x in 0..<surface.width {
+                    whole.pixels[to + x] = surface.pixels[from + x]
+                }
+            }
+
+            return whole
+        }
+    }
+
+    /// The pixels that may be drawn on: the clip's bounds, or all.
+    var drawable: Rect => clipBounds ?? Rect(x: 0, y: 0, width: width, height: height)
 
     /// The clip's coverage of each pixel: none while nothing is clipped.
     public var clip: Mask? {
         get {
             guard let bounds = clipBounds else { return none }
-            var whole = Mask(width: surface.width, height: surface.height)
+            var whole = Mask(width: width, height: height)
             for y in 0..<bounds.height {
-                let start = (bounds.y + y) * surface.width + bounds.x
+                let start = (bounds.y + y) * width + bounds.x
                 for x in 0..<bounds.width {
                     whole.values[start + x] = 255
                 }
@@ -129,7 +156,8 @@ public struct Canvas {
     }
 
     /// Every pixel the color, whatever was drawn; the clip and the blend
-    /// mode do not apply.
+    /// mode do not apply. A layer has no pixels outside the clip it began
+    /// with.
     public mutating fn clear(_ color: Color) {
         let p = color.rgba8.premultiplied()
         for i in 0..<surface.pixels.count {
@@ -152,7 +180,7 @@ public struct Canvas {
 
     /// The fill, its paint's alpha scaled by the opacity.
     mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule, opacity: F32) {
-        guard var window = deviceWindow(path, transform, surface.width, surface.height) else { return }
+        guard var window = deviceWindow(path, transform, width, height) else { return }
         if let bounds = clipBounds {
             guard let inside = window.intersection(bounds) else { return }
             window = inside
@@ -196,12 +224,13 @@ public struct Canvas {
             }
         }
 
-        paintRow(&surface.pixels, rowCoverage, deviceY * surface.stride + window.x, window.width, F32(window.x) + 0.5, F32(deviceY) + 0.5, shader, blendMode)
+        paintRow(&surface.pixels, rowCoverage, (deviceY - top) * surface.stride + window.x - left, window.width, F32(window.x) + 0.5, F32(deviceY) + 0.5, shader, blendMode)
     }
 
     /// Composites the color, premultiplied, through each row's coverage.
     mutating fn fillSolid(_ window: Rect, _ rule: FillRule, _ src: Rgba8) {
-        blend(&raster.cells, &surface.pixels, surface.stride, window, rule == .EvenOdd, src)
+        let place = Rect(x: window.x - left, y: window.y - top, width: window.width, height: window.height)
+        blend(&raster.cells, &surface.pixels, surface.stride, place, rule == .EvenOdd, src)
     }
 
     /// Limits what is drawn from now on to the inside of the path, moved by
@@ -218,7 +247,7 @@ public struct Canvas {
     /// assert(canvas.premultipliedImage.pixels.map { $0.a } == [0, 255, 128, 0])
     /// ```
     public mutating fn clip(_ path: Path2D, rule: FillRule = .NonZero) {
-        guard var window = deviceWindow(path, transform, surface.width, surface.height) else {
+        guard var window = deviceWindow(path, transform, width, height) else {
             clipNothing()
             return
         }
@@ -318,6 +347,8 @@ public struct Canvas {
     /// Draws from now on onto a layer, transparent, until `endLayer`, which
     /// composites it onto what is under it, its alpha scaled by `opacity`,
     /// by `blend`, through the clip there is now. It saves as `save` does.
+    /// It costs what the clip's bounds do, not the canvas's: clip to what is
+    /// to be drawn, where that is small.
     ///
     /// ```sable
     /// var canvas = Canvas(width: 2, height: 1, background: .white)
@@ -329,47 +360,55 @@ public struct Canvas {
     /// ```
     public mutating fn beginLayer(opacity: F32 = 1, blend: BlendMode = .SourceOver) {
         save()
-        let under = surface
-        surface = Image(width: under.width, height: under.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
-        layers.append(CanvasLayer(under: under, opacity: opacity, blend: blend, depth: saved.count, mask: none, maskKind: none))
+        let bounds = drawable
+        var under = Image(width: bounds.width, height: bounds.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+        Memory.swap(&surface, &under)
+        layers.append(CanvasLayer(under: under, left: left, top: top, opacity: opacity, blend: blend, depth: saved.count, mask: none, maskKind: none))
+        left = bounds.x
+        top = bounds.y
     }
 
     /// Composites the innermost layer onto what is under it, as
     /// `beginLayer` was told, and brings back what it saved.
     public mutating fn endLayer() {
         precondition(!layers.isEmpty, "endLayer with no layer begun")
-        let layer = layers.removeLast()
+        var layer = layers.removeLast()
         while saved.count >= layer.depth {
             bringBack(saved.removeLast())
         }
 
-        let top = surface
-        surface = layer.under
+        // The one under it is moved back, not shared: the first pixel
+        // written would copy it.
+        Memory.swap(&surface, &layer.under)
+        left = layer.left
+        top = layer.top
         let scale = layer.opacity < 0 ? 0 : (layer.opacity > 1 ? 1 : layer.opacity)
         let alpha = Int(scale * 255 + 0.5)
         let separate = layer.blend != .SourceOver
-        // Only the clip's pixels: none outside it may be drawn on.
-        let bounds = clipBounds ?? Rect(x: 0, y: 0, width: top.width, height: top.height)
+        // The clip is the one the layer began with, whose bounds are all of
+        // the layer's pixels.
+        let bounds = drawable
         for y in 0..<bounds.height {
-            let row = (bounds.y + y) * top.width + bounds.x
+            let row = y * bounds.width
+            let below = (bounds.y + y - top) * surface.stride + bounds.x - left
             for x in 0..<bounds.width {
-                let i = row + x
+                let i = below + x
                 var c = 255
                 if let mask = clipMask {
-                    c = Int(mask.values[y * bounds.width + x])
+                    c = Int(mask.values[row + x])
                     if c == 0 {
                         continue
                     }
                 }
 
                 if let mask = layer.mask {
-                    c = div255(c * Int(mask.values[i]))
+                    c = div255(c * Int(mask.values[row + x]))
                     if c == 0 {
                         continue
                     }
                 }
 
-                var src = top.pixels[i]
+                var src = layer.under.pixels[row + x]
                 if alpha < 255 {
                     src = Rgba8(r: U8(div255(Int(src.r) * alpha)), g: U8(div255(Int(src.g) * alpha)), b: U8(div255(Int(src.b) * alpha)), a: U8(div255(Int(src.a) * alpha)))
                 }
@@ -409,10 +448,12 @@ struct CanvasState {
     var clipBounds: Rect?
 }
 
-/// A layer open: what is under it, how it is to be composited, and how
-/// many states were saved when it began.
+/// A layer open: what is under it and where on the canvas that is, how it
+/// is to be composited, and how many states were saved when it began.
 struct CanvasLayer {
     var under: Image<Rgba8>
+    var left: Int
+    var top: Int
     var opacity: F32
     var blend: BlendMode
     var depth: Int

@@ -544,6 +544,10 @@ final class LanguageServer {
     ]
 
     fn dispatch(_ method: String, _ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        if let input = LanguageServer.inputOf(snapshot, method, parameters) {
+            return try answer(input, method, snapshot, parameters)
+        }
+
         if method == "textDocument/completion" {
             return try completion(snapshot, parameters)
         }
@@ -768,6 +772,12 @@ final class LanguageServer {
                 }
 
                 if uri.hasSuffix(".sb") && workspace.reload(uri, folders) {
+                    reloaded = true
+                }
+
+                // One a generator reads, unless the editor has it open.
+                if let path = LspWorkspace.pathOf(uri), workspace.current.layout.isInput(path) && workspace.current.inputs[LspWorkspace.keyOf(uri)] == none {
+                    workspace.update({ _ in })
                     reloaded = true
                 }
 
@@ -1057,13 +1067,13 @@ final class LanguageServer {
             }
         }
 
-        var generate: ((SourceFile[], SourceFile[]) -> GeneratedTrees)? = none
+        var generate: RunsGenerators? = none
         if let known = project {
             if let run = known.generate {
-                generate = { trees, others in LanguageServer.generated(run, trees, others) }
+                generate = { trees, others, inputs in LanguageServer.generated(run, trees, others, inputs) }
             }
         } else {
-            generate = { trees, _ in
+            generate = { trees, _, _ in
                 // A panic is caught under the lock, which it would
                 // otherwise keep, and raised again past it.
                 let (made, panic) = LanguageServer.generating.withLock({ _ -> (GeneratedTrees?, PanicInfo?) in
@@ -1115,13 +1125,13 @@ final class LanguageServer {
 
     /// The generators' output; a generator program that fails outright is
     /// logged, and leaves the package without it.
-    static fn generated(_ run: (SourceFile[], SourceFile[]) -> GeneratedTrees, _ trees: SourceFile[], _ others: SourceFile[]) -> GeneratedTrees {
+    static fn generated(_ run: RunsGenerators, _ trees: SourceFile[], _ others: SourceFile[], _ inputs: Dictionary<String, String>) -> GeneratedTrees {
         // A panic is caught under the lock, which it would otherwise keep.
         return LanguageServer.generating.withLock({ _ in
             var result = GeneratedTrees.nothing
             do {
                 try Task.catchingPanic({
-                    result = run(trees, others)
+                    result = run(trees, others, inputs)
                 })
             } catch {
                 LanguageServer.logLine("the source generators failed: \(error.message)")

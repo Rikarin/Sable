@@ -1,0 +1,350 @@
+module Main
+
+// The documents a package's generators read, a markup file say (its
+// manifest's 'generatorInputs'), open in the editor or not (#6498). None is
+// Sable, and none is compiled: what a generator copied from one into the
+// file it wrote is, and says so (a copied SourceMapping, docs/08 §8.4). So a
+// request at a place in one is the same request at that place in what was
+// written, its answer given in the document's places; what is wrong there is
+// the document's to show; and of the rest of it nothing is said, which is
+// another server's.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A file a generator wrote, with where its spans came from in order.
+final class MappedTree {
+    let tree: SourceFile
+    let text: SourceText
+
+    init(_ tree: SourceFile) {
+        self.tree = tree
+        var mappings = tree.mappings
+        mappings.sort(by: { $0.start < $1.start })
+        text = SourceText(tree.text, mappings: mappings)
+    }
+
+    /// Where a span copied whole came from, as the protocol has it.
+    fn origin(of span: TextSpan) -> (path: String, range: LspRange)? {
+        guard let mapping = text.mapping(of: span), mapping.copied, span.end <= mapping.end, let place = text.mappedLineSpan(of: span) else {
+            return none
+        }
+
+        return (path: place.path, range: MappedTree.range(place.span))
+    }
+
+    static fn range(_ span: LinePositionSpan) -> LspRange => LspRange(LspPosition(span.start.line, span.start.character), LspPosition(span.end.line, span.end.character))
+}
+
+/// A use, or a declaration, in what a generator wrote, as the place in the
+/// input it was copied from.
+struct MappedUse {
+    let document: LspDocument
+    let span: TextSpan
+    let around: RenameAround?
+    let isDeclaration: Bool
+}
+
+extension ProjectLayout {
+    /// Whether a file is one its package's generators read, and no source.
+    fn isInput(_ path: String?) -> Bool {
+        guard let given = path, !given.hasSuffix(".sb"), let project = projectOf(given), !project.generatorInputs.isEmpty else {
+            return false
+        }
+
+        let full = LspWorkspace.fullPath(given)
+        return project.generatorInputs.contains(where: { LspWorkspace.fullPath($0) == full || LspWorkspace.isUnder(full, $0) })
+    }
+}
+
+extension LspSnapshot {
+    /// An input as it is open, or else on disk; none for a file that is none.
+    fn input(_ uri: String) -> LspDocument? {
+        if let open = inputs[LspWorkspace.keyOf(uri)] {
+            return open
+        }
+
+        guard let path = LspWorkspace.pathOf(uri), layout.isInput(path), let text = try? File.read(path) else {
+            return none
+        }
+
+        return LspDocument(input: uri, LspWorkspace.fullPath(path), text, none, isOpen: false)
+    }
+
+    /// The text of each input that is open, by its full path, which its
+    /// generators are given in place of the file's.
+    var inputTexts: Dictionary<String, String> => Dictionary(inputs.map({ ($0.0, $0.1.text) }))
+}
+
+extension Analysis {
+    /// The generated files with spans copied from an input.
+    fn written(from input: LspDocument) -> MappedTree[] {
+        let path = input.file.path
+        return generatedTrees.filter({ $0.mappings.contains(where: { $0.copied && $0.path == path }) }).map { mapped($0) }
+    }
+
+    fn mapped(_ tree: SourceFile) -> MappedTree {
+        if let known = mappedTrees[tree] {
+            return known
+        }
+
+        let made = MappedTree(tree)
+        mappedTrees[tree] = made
+        return made
+    }
+
+    /// Where a place of an input was copied to: into the first file that has
+    /// it, one it is inside of before one it is at the end of. None for a
+    /// place of the rest of it, and where the text there is no longer what
+    /// was copied.
+    fn copied(_ offset: Int, of input: LspDocument) -> (written: MappedTree, offset: Int)? {
+        var atEnd: (written: MappedTree, offset: Int)? = none
+        for written in self.written(from: input) {
+            for mapping in written.text.mappings where mapping.copied && mapping.path == input.file.path {
+                let start = input.lines.offsetOf(LspPosition(mapping.line, mapping.character))
+                let end = input.lines.offsetOf(LspPosition(mapping.endLine, mapping.endCharacter))
+                if offset < start || offset > end || end - start != mapping.length || TextSpan(start: start, length: mapping.length).of(input.text) != mapping.span.of(written.tree.text) {
+                    continue
+                }
+
+                let place = (written: written, offset: mapping.start + offset - start)
+                if offset < end {
+                    return place
+                }
+
+                atEnd = atEnd ?? place
+            }
+        }
+
+        return atEnd
+    }
+
+    /// Where a place of a generated file is in the input it was copied from:
+    /// the location to show for what is declared there.
+    fn location(_ span: TextSpan, in tree: SourceFile) -> JsonValue? {
+        guard !tree.mappings.isEmpty, let (path, range) = mapped(tree).origin(of: span) else {
+            return none
+        }
+
+        let uri = snapshot.inputs[LspWorkspace.fullPath(path)]?.uri ?? LspWorkspace.uriOf(path)
+        return .Object(members: [Member("uri", .Text(value: uri)), Member("range", Lsp.range(range))])
+    }
+
+    /// Whether what a symbol is declared by was copied from an input, name
+    /// and all: a rename of it edits the input.
+    fn isFromInput(_ symbol: Symbol) -> Bool {
+        guard let declaration = symbol.declarations.first, let tree = treeOf(declaration), !tree.mappings.isEmpty, let name = Symbol.nameTokenOf(symbol, declaration) else {
+            return false
+        }
+
+        return mapped(tree).origin(of: name.span) != none
+    }
+
+    /// What is wrong in a document: of an input, in the files written from
+    /// it, where they have what was copied from it. None when it gave way.
+    fn diagnosticsOf(_ document: LspDocument, givingWayTo stop: (() -> Bool)? = none) -> SableDiagnostic[]? {
+        if !document.isInput {
+            return diagnosticsOf(document.file, givingWayTo: stop)
+        }
+
+        var found: SableDiagnostic[] = []
+        for written in self.written(from: document) {
+            guard let all = diagnosticsOf(written.tree, givingWayTo: stop) else {
+                return none
+            }
+
+            found.append(contentsOf: Analysis.inInput(all, written, document))
+        }
+
+        return byStart(distinctDiagnostics(found))
+    }
+
+    /// Of a generated file's diagnostics, those that begin in what was
+    /// copied from an input, at their places there.
+    static fn inInput(_ diagnostics: SableDiagnostic[], _ written: MappedTree, _ input: LspDocument) -> SableDiagnostic[] {
+        var found: SableDiagnostic[] = []
+        for diagnostic in diagnostics {
+            guard let mapping = written.text.mapping(of: diagnostic.span), mapping.copied && mapping.path == input.file.path, let place = written.text.mappedLineSpan(of: diagnostic.span) else {
+                continue
+            }
+
+            let range = MappedTree.range(place.span)
+            let start = input.lines.offsetOf(range.start)
+            var moved = diagnostic
+            moved.span = TextSpan(start: start, length: input.lines.offsetOf(range.end).max(other: start) - start)
+            found.append(moved)
+        }
+
+        return found
+    }
+}
+
+/// An answer given of a generated file, as one of the input it was asked of:
+/// each range of the file at its place there, and what has none left out.
+struct InputAnswer {
+    let written: MappedTree
+    let uri: String
+    let input: LspDocument
+
+    fn range(_ value: JsonValue) -> JsonValue? {
+        let range = Lsp.readRange(value)
+        let lines = LineIndex(written.tree.text)
+        let start = lines.offsetOf(range.start)
+        guard let (path, found) = written.origin(of: TextSpan(start: start, length: lines.offsetOf(range.end) - start)), path == input.file.path else {
+            return none
+        }
+
+        return Lsp.range(found)
+    }
+
+    /// The value in the input's places; none for a range that has none, and
+    /// for what is nothing without it.
+    fn translated(_ value: JsonValue) -> JsonValue? {
+        if let items = value.items {
+            return .Array(items: items.compactMap { translated($0) })
+        }
+
+        guard let members = value.members else {
+            return value
+        }
+
+        // A range is of the file the object names, or of the one asked about.
+        let named = Lsp.string(value, "uri") ?? Lsp.string(value, "targetUri")
+        let isOwn = named == none || named == uri
+        var made: Member[] = []
+        for member in members {
+            if member.key == "uri" || member.key == "targetUri" {
+                made.append(isOwn ? Member(member.key, .Text(value: input.uri)) : member)
+            } else if ["range", "selectionRange", "fromRanges", "targetRange", "targetSelectionRange"].contains(member.key) {
+                if !isOwn {
+                    made.append(member)
+                } else if let found = member.key == "fromRanges" ? JsonValue.Array(items: Lsp.items(member.value).compactMap { range($0) }) : range(member.value) {
+                    made.append(Member(member.key, found))
+                } else if member.key == "range" && members.contains(where: { $0.key == "contents" }) {
+                    // What a hover says holds, wherever its name begins.
+                    continue
+                } else {
+                    return none
+                }
+            } else if member.key == "additionalTextEdits" {
+                // An import to add: the input has no place for it, and the
+                // name would not be found without.
+                let edits = Lsp.items(member.value)
+                let moved = edits.compactMap { translated($0) }
+                if moved.count < edits.count {
+                    return none
+                }
+
+                made.append(Member(member.key, .Array(items: moved)))
+            } else if member.key == "data" {
+                made.append(member)
+            } else if let inner = translated(member.value) {
+                made.append(Member(member.key, inner))
+            } else {
+                return none
+            }
+        }
+
+        return .Object(members: made)
+    }
+}
+
+extension LanguageServer {
+    /// The requests at a place that a place in an input is answered for.
+    static var inputRequests: String[] => [
+        "textDocument/completion", "textDocument/hover", "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation",
+        "textDocument/references", "textDocument/documentHighlight", "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "sable/placeKind",
+    ]
+
+    /// The input a request is about; none for a request about a source, or
+    /// about none.
+    static fn inputOf(_ snapshot: LspSnapshot, _ method: String, _ parameters: JsonValue?) -> LspDocument? {
+        guard method.hasPrefix("textDocument/") || method == "sable/placeKind" || method == "sable/onAutoInsert", let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") else {
+            return none
+        }
+
+        return uri.hasSuffix(".sb") ? none : snapshot.input(uri)
+    }
+
+    /// Answers a request about an input: at a place of it, by what was made
+    /// of that place.
+    fn answer(_ input: LspDocument, _ method: String, _ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        if method == "textDocument/diagnostic" {
+            return try documentDiagnostics(snapshot, parameters, input)
+        }
+
+        if method == "textDocument/semanticTokens/full" || method == "textDocument/semanticTokens/range" {
+            return try semanticTokens(of: input, snapshot, Lsp.get(parameters, "range").map { Lsp.readRange($0) })
+        }
+
+        guard LanguageServer.inputRequests.contains(method), let given = parameters?.members else {
+            return .Null
+        }
+
+        let analysis = try analysisOf(snapshot, input)
+        let at = input.lines.offsetOf(Lsp.readPosition(Lsp.get(parameters, "position")))
+        guard let (written, offset) = analysis.copied(at, of: input) else {
+            return .Null
+        }
+
+        // The same request of the generated file, a document for the while.
+        let document = LspDocument(LspWorkspace.uriOf(written.tree.path), written.tree, none, false, compiledIn: analysis.key)
+        var asked = snapshot
+        asked.documents[LspWorkspace.keyOf(document.uri)] = document
+        var members: Member[] = []
+        for member in given {
+            if member.key == "textDocument" {
+                members.append(Member("textDocument", .Object(members: [Member("uri", .Text(value: document.uri))])))
+            } else if member.key == "position" {
+                members.append(Member("position", Lsp.position(document.lines.positionOf(offset))))
+            } else {
+                members.append(member)
+            }
+        }
+
+        let found = try dispatch(method, asked, .Object(members: members))
+        if method == "textDocument/rename" {
+            // Of the inputs' own places, and the sources', already.
+            return found
+        }
+
+        return InputAnswer(written: written, uri: document.uri, input: input).translated(found) ?? JsonValue.Null
+    }
+
+    /// The names of what was copied from an input, classified as the names
+    /// of a source are, in the order they are in it.
+    fn semanticTokens(of input: LspDocument, _ snapshot: LspSnapshot, _ range: LspRange?) throws(LspError) -> JsonValue {
+        let analysis = try analysisOf(snapshot, input)
+        let start = range.map { input.lines.offsetOf($0.start) } ?? 0
+        let end = range.map { input.lines.offsetOf($0.end) } ?? input.text.utf8Count
+        var found: Dictionary<Int, (length: Int, type: Int, modifiers: Int)> = [:]
+        for written in analysis.written(from: input) {
+            let model = analysis.model(written.tree)
+            for token in written.tree.root.descendantTokens() where token.span.length > 0 {
+                guard let (path, place) = written.origin(of: token.span), path == input.file.path, let (type, modifiers) = LanguageServer.classify(analysis, model, token) else {
+                    continue
+                }
+
+                let at = input.lines.offsetOf(place.start)
+                if at >= start && at < end && found[at] == none {
+                    found[at] = (length: place.end.character - place.start.character, type: type, modifiers: modifiers)
+                }
+            }
+        }
+
+        var places = found.keys.toArray()
+        places.sort()
+        var tokens = SemanticTokenData()
+        for at in places {
+            let (length, type, modifiers) = found[at]!
+            tokens.add(input.lines.positionOf(at), length, type, modifiers)
+        }
+
+        return .Object(members: [Member("data", .Array(items: tokens.data))])
+    }
+}

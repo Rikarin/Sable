@@ -28,19 +28,39 @@ final class LspDocument {
     /// The editor's version, for an open document.
     let version: Int?
     let isOpen: Bool
+
+    /// Whether it is a file its package's generators read, and no source:
+    /// its text is not parsed (GeneratorInputs.sb).
+    let isInput: Bool
+
+    /// The package whose analysis has it, of a file a generator wrote,
+    /// which no directory says.
+    let compiledIn: String?
     let linesKnown: OnceCell<LineIndex> = OnceCell()
     let isScriptKnown: OnceCell<Bool> = OnceCell()
 
-    init(_ uri: String, _ file: SourceFile, _ version: Int?, _ isOpen: Bool) {
+    init(_ uri: String, _ file: SourceFile, _ version: Int?, _ isOpen: Bool, compiledIn: String? = none) {
         self.uri = uri
         self.file = file
         self.version = version
         self.isOpen = isOpen
+        self.isInput = false
+        self.compiledIn = compiledIn
     }
 
-    var text: String => file.parsed.text
+    /// A file a generator reads, at its full path.
+    init(input uri: String, _ path: String, _ text: String, _ version: Int?, isOpen: Bool) {
+        self.uri = uri
+        self.file = SourceFile(deferred: path, text, LspWorkspace.options)
+        self.version = version
+        self.isOpen = isOpen
+        self.isInput = true
+        self.compiledIn = none
+    }
 
-    var lines: LineIndex => linesKnown.getOrInit { LineIndex(file.parsed.text) }
+    var text: String => file.text
+
+    var lines: LineIndex => linesKnown.getOrInit { LineIndex(file.text) }
 
     /// Whether a file of no package read is a program of its own, as 'sable
     /// run' compiles one: it has top-level statements (#3140). A file with a
@@ -82,6 +102,10 @@ final class LspDocument {
 struct LspSnapshot {
     var documents: Dictionary<String, LspDocument> = [:]
 
+    /// The files generators read that are open, by their keys: no
+    /// compilation has one (GeneratorInputs.sb).
+    var inputs: Dictionary<String, LspDocument> = [:]
+
     /// Counts changes: a later snapshot has a larger one.
     var generation: Int = 0
 
@@ -90,8 +114,9 @@ struct LspSnapshot {
 
     init() { }
 
-    init(documents: Dictionary<String, LspDocument>, generation: Int, layout: ProjectLayout) {
+    init(documents: Dictionary<String, LspDocument>, inputs: Dictionary<String, LspDocument>, generation: Int, layout: ProjectLayout) {
         self.documents = documents
+        self.inputs = inputs
         self.generation = generation
         self.layout = layout
     }
@@ -102,6 +127,10 @@ struct LspSnapshot {
     /// package, a script's own key, and 'loose' for the files with no
     /// top-level statements, which are compiled together.
     fn keyOf(_ document: LspDocument) -> String {
+        if let package = document.compiledIn {
+            return package
+        }
+
         if let project = layout.projectOf(LspWorkspace.pathOf(document.uri)) {
             return project.directory
         }
@@ -216,7 +245,14 @@ final class LspWorkspace {
     fn update(_ change: (inout Dictionary<String, LspDocument>) -> Void, _ layout: ProjectLayout? = none) {
         var documents = current.documents
         change(&documents)
-        current = LspSnapshot(documents: documents, generation: current.generation + 1, layout: layout ?? current.layout)
+        current = LspSnapshot(documents: documents, inputs: current.inputs, generation: current.generation + 1, layout: layout ?? current.layout)
+    }
+
+    /// An input is open with this text, or, with none, no longer.
+    fn updateInput(_ uri: String, _ document: LspDocument?) {
+        var inputs = current.inputs
+        inputs[LspWorkspace.keyOf(uri)] = document
+        current = LspSnapshot(documents: current.documents, inputs: inputs, generation: current.generation + 1, layout: current.layout)
     }
 
     /// The packages are now these, analyzed for the targets the editor
@@ -238,6 +274,16 @@ final class LspWorkspace {
                 documents[key] = document
             }
         }, layout)
+
+        // What a package read again now says its generators read, or no
+        // longer does, among what is open.
+        for (_, document) in current.documents where document.isOpen && layout.isInput(LspWorkspace.pathOf(document.uri)) {
+            open(document.uri, document.text, document.version)
+        }
+
+        for (_, document) in current.inputs where !layout.isInput(document.file.path) {
+            open(document.uri, document.text, document.version)
+        }
     }
 
     /// What the editor has each package analyzed for is now this (#698):
@@ -274,6 +320,17 @@ final class LspWorkspace {
     }
 
     fn open(_ uri: String, _ text: String, _ version: Int?) {
+        let path = LspWorkspace.pathOf(uri)
+        if let given = path, current.layout.isInput(given) {
+            updateInput(uri, LspDocument(input: uri, LspWorkspace.fullPath(given), text, version, isOpen: true))
+            update({ $0[LspWorkspace.keyOf(uri)] = none })
+            return
+        }
+
+        if current.inputs[LspWorkspace.keyOf(uri)] != none {
+            updateInput(uri, none)
+        }
+
         let file = LspWorkspace.parse(LspWorkspace.pathOf(uri) ?? uri, text, current.layout.optionsFor(LspWorkspace.pathOf(uri)))
         update({ documents in
             documents[LspWorkspace.keyOf(uri)] = LspDocument(uri, file, version, true)
@@ -285,6 +342,20 @@ final class LspWorkspace {
     /// outside the lines that changed are reused.
     fn change(_ uri: String, _ version: Int?, _ changes: (range: LspRange?, text: String)[]) throws(LspError) {
         let key = LspWorkspace.keyOf(uri)
+        if let input = current.inputs[key] {
+            var lines = EditedLines(input.lines.bytes)
+            for (range, text) in changes {
+                if let r = range {
+                    lines.replace(r, with: text)
+                } else {
+                    lines = EditedLines(text.utf8Bytes())
+                }
+            }
+
+            updateInput(uri, LspDocument(input: uri, input.file.path, lines.text, version ?? input.version, isOpen: true))
+            return
+        }
+
         // A file read from disk and never opened is refused too, as LSP has
         // it: kept closed, its edit would be lost on the next reload.
         guard let document = current.documents[key], document.isOpen else {
@@ -325,6 +396,11 @@ final class LspWorkspace {
     /// of the workspace, and away otherwise.
     fn close(_ uri: String, _ folders: String[]) {
         let key = LspWorkspace.keyOf(uri)
+        if current.inputs[key] != none {
+            updateInput(uri, none)
+            return
+        }
+
         if let path = LspWorkspace.pathOf(uri), File.exists(path), isSource(path, folders) {
             let file = parseFor(path, LspWorkspace.sourceOf(path))
             update({ documents in

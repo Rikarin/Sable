@@ -2102,9 +2102,12 @@ struct Money {
 }
 ```
 
-Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
-`- ! ~`. Not overloadable: `&& || ?? ?. = . as is` and compound assignment
-(derived from the binary operator automatically).
+A type may declare the infix operators `+ - * / % &+ &- &* & | ^ << >> == !=
+< <= > >= [] ()`, the prefix ones `- + ! ~` and the postfix `!`. Any other is
+an error where it is declared (S3683): a compound assignment, `+=`, is made
+from the binary operator; `&&`, `||` and `??` do not always work out their
+right side, as a declared operator would; and `=`, `?.`, `.`, `as`, `is`,
+`===`, `!==`, `..<` and `...` mean the same of every type.
 
 An operator takes an access level, `static`, which it is without it too, and
 `nonisolated`. A subscript takes those, `private(set)`, `open`, `final`,

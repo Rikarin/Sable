@@ -1,0 +1,117 @@
+module IntegerMetricTests
+
+// The values of instruments of integers, from the instrument to each
+// exporter: exact however great, where an F64 has 53 bits (#3374). Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+
+// What the body records with instruments of the meter, collected.
+fn collected(_ name: String, _ body: (Meter) -> Void) -> MetricData[] {
+    let reader = MetricReader()
+    let meter = Meter(name)
+    body(meter)
+    let all = reader.collect().filter { $0.meter == name }
+    meter.close()
+    reader.shutdown()
+    return all
+}
+
+fn written(_ metrics: MetricData[]) -> String {
+    return metrics.map { ConsoleExporter.lines($0).joined(separator: "\n") }.joined(separator: "\n")
+}
+
+@test(arguments: [9_007_199_254_740_993, Int.max, Int.min, -9_007_199_254_740_993, 0])
+fn anIntegerIsExactInEveryExporter(_ n: Int) {
+    let metrics = collected("exact") { meter in
+        meter.gauge("a", of: Int.self).record(n)
+        meter.upDownCounter("b").add(n)
+        meter.observableGauge("c") { [Measurement(n)] }
+        meter.observableUpDownCounter("d") { [Measurement(n)] }
+        meter.observableCounter("e") { [Measurement(n)] }
+    }
+
+    let console = written(metrics)
+    let json = OtlpJson.metrics(metrics, resource: Resource([]), start: 1)
+    let prometheus = PrometheusText.format(metrics)
+    // A sum of nothing but 0 was never recorded.
+    let sums = n == 0 ? 2 : 3
+    assertEqual(console.split("sum=\(n)").count - 1, sums)
+    assertEqual(console.split("value=\(n)").count - 1, 2)
+    assertEqual(json.split("\"asInt\":\"\(n)\"").count - 1, sums + 2)
+    assertEqual(prometheus.split("{otel_scope_name=\"exact\"} \(n)\n").count - 1, sums + 2)
+}
+
+@test
+fn aCounterPastWhatANumberHoldsIsExact() {
+    let metrics = collected("counted") { meter in
+        let counter = meter.counter("c")
+        counter.add(9_007_199_254_740_992)
+        counter.add(1)
+    }
+
+    expect(written(metrics).contains(" sum=9007199254740993"))
+    expect(metrics[0].point()!.integer == 9_007_199_254_740_993)
+}
+
+@test
+fn anExemplarOfAnIntegerIsExact() {
+    Metrics.setExemplarFilter(.AlwaysOn)
+    let metrics = collected("exemplars") { meter in
+        meter.counter("c").add(9_007_199_254_740_993, [KeyValue("user", "7")])
+    }
+
+    Metrics.setExemplarFilter(.AlwaysOff)
+    // A view that drops an attribute makes the exemplar anew.
+    let viewed = MetricView.apply([MetricView("c", attributeKeys: [])], to: metrics)
+    for all in [metrics, viewed] {
+        let json = OtlpJson.metrics(all, resource: Resource([]), start: 1)
+        assertEqual(json.split("\"asInt\":\"9007199254740993\"").count - 1, 2)
+        let text = PrometheusText.format(all, openMetrics: true)
+        assertEqual(text.split("} 9007199254740993").count - 1, 2)
+    }
+}
+
+// Two points a view makes one are added, and a delta taken, as integers; past
+// what an Int holds, the greatest there is.
+@test
+fn integersAreAddedAndTakenApartExactly() async throws {
+    fn metric(_ values: Int[]) -> MetricData {
+        var points: MetricPoint[] = []
+        for (i, n) in values.enumerated() {
+            points.append(MetricPoint { attributes: [KeyValue("i", i)], value: .IntegerSum(n) })
+        }
+
+        return MetricData { meter: "m", meterVersion: "", name: "c", unit: "", description: "", kind: .Counter, isInteger: true, points: points, time: 5 }
+    }
+
+    let views = [MetricView("c", attributeKeys: [])]
+    expect(MetricView.apply(views, to: [metric([9_007_199_254_740_993, 2])])[0].point()!.integer == 9_007_199_254_740_995)
+    expect(MetricView.apply(views, to: [metric([Int.max, 2])])[0].point()!.integer == Int.max)
+    let gauges = MetricData {
+        meter: "m", meterVersion: "", name: "c", unit: "", description: "", kind: .Gauge, isInteger: true,
+        points: [MetricPoint { attributes: [KeyValue("i", 1)], value: .IntegerGauge(3) }, MetricPoint { attributes: [], value: .IntegerGauge(4) }], time: 5,
+    }
+    expect(MetricView.apply(views, to: [gauges])[0].point()!.integer == 3)
+
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: Resource([]), temporality: .Delta, pipeline: fake)
+    for n in [9_007_199_254_740_993, 9_007_199_254_740_994, 3] {
+        exporter.export([metric([n])])
+    }
+
+    await exporter.shutdown()
+    var sent: String[] = []
+    for request in fake.requests {
+        sent.append(try await request.body!.text())
+    }
+
+    // The last is less than the one before: it was begun anew.
+    expect(sent[0].contains("\"asInt\":\"9007199254740993\"") && sent[1].contains("\"asInt\":\"1\"") && sent[2].contains("\"asInt\":\"3\""), "\(sent)")
+}

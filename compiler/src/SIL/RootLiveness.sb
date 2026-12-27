@@ -50,6 +50,75 @@ struct Holding: Hashable {
     fn after(_ end: SilInstruction) -> Holding => Holding(root, isRegion: isRegion, ended: end)
 }
 
+/// The holdings of a function, each with a number, so that what a value may
+/// hold is a set of bits: along a chain of n references each may hold n, and
+/// is gone over n times (#6430).
+struct Holdings {
+    var all: Holding[] = []
+    var numbers: Dictionary<Holding, Int> = [:]
+
+    /// Those of a closure's context, those that are a region itself, and
+    /// those that ended.
+    var contexts = BitSet()
+    var regions = BitSet()
+    var gone = BitSet()
+
+    /// Those with each root.
+    var rooted: Dictionary<Anchor, BitSet> = [:]
+
+    subscript(number: Int) -> Holding => all[number]
+
+    /// Its number, new where it was not asked for before.
+    mutating fn number(_ holding: Holding) -> Int {
+        if let known = numbers[holding] {
+            return known
+        }
+
+        let made = all.count
+        all.append(holding)
+        numbers[holding] = made
+        rooted[holding.root, default: BitSet()].insert(made)
+        if holding.context != none {
+            contexts.insert(made)
+        }
+
+        if holding.isRegion {
+            regions.insert(made)
+        }
+
+        if holding.ended != none {
+            gone.insert(made)
+        }
+
+        return made
+    }
+}
+
+/// The roots a value, or what is in a variable, may have, and which of the
+/// holdings numbered so far are of them, or are a context's.
+final class RootsHeld {
+    let roots: Set<Anchor>
+    var known = BitSet()
+    var asked = 0
+
+    init(_ roots: Set<Anchor>) {
+        self.roots = roots
+    }
+
+    fn holdings(_ of: Holdings) -> BitSet {
+        while asked < of.all.count {
+            let holding = of.all[asked]
+            if holding.context != none || roots.contains(holding.root) {
+                known.insert(asked)
+            }
+
+            asked += 1
+        }
+
+        return known
+    }
+}
+
 /// Where a use of something gone was reported: once for each line.
 struct GoneUse: Hashable {
     let root: Anchor
@@ -82,24 +151,30 @@ union ValueEvent {
 /// What is so at a point of the function, on some path to it.
 struct LivenessState {
     /// What each variable's value, and each closure's context and shared box, may hold.
-    var held: Dictionary<SilValue, Set<Holding>> = [:]
+    var held: Dictionary<SilValue, BitSet> = [:]
 
     /// What each value held that a reset, or a change of an inline block, took since it was made.
-    var lost: Dictionary<SilValue, Set<Holding>> = [:]
+    var lost: Dictionary<SilValue, BitSet> = [:]
 
     mutating fn join(_ other: LivenessState) {
+        // What the first block before one says is all there is so far.
+        if held.isEmpty && lost.isEmpty {
+            self = other
+            return
+        }
+
         for (holder, holdings) in other.held {
-            held[holder, default: Set<Holding>()].formUnion(holdings)
+            held[holder, default: BitSet()].formUnion(holdings)
         }
 
         for (value, holdings) in other.lost {
-            lost[value, default: Set<Holding>()].formUnion(holdings)
+            lost[value, default: BitSet()].formUnion(holdings)
         }
     }
 
-    mutating fn add(_ holder: SilValue, _ holdings: Set<Holding>) {
+    mutating fn add(_ holder: SilValue, _ holdings: BitSet) {
         if !holdings.isEmpty {
-            held[holder, default: Set<Holding>()].formUnion(holdings)
+            held[holder, default: BitSet()].formUnion(holdings)
         }
     }
 
@@ -179,7 +254,23 @@ final class RootLiveness {
     var work = 0
 
     /// What each value may hold, as it is made.
-    var values: Dictionary<SilValue, Set<Holding>> = [:]
+    var values: Dictionary<SilValue, BitSet> = [:]
+
+    /// The holdings those sets are of, by number.
+    var known = Holdings()
+
+    /// The roots of what each value, and what is in each variable, may refer to, once asked for.
+    var rootsOf: Dictionary<SilValue, RootsHeld> = [:]
+    var rootsWithin: Dictionary<SilValue, RootsHeld> = [:]
+
+    /// The blocks to go over: what comes to them, or a value they use, says
+    /// more than when they were last (#6430).
+    var changed = Set<SilBlock>()
+
+    /// The blocks that use each value something may be known of, and those
+    /// that ask it of every value ('end').
+    var usedIn: Dictionary<SilValue, SilBlock[]> = [:]
+    var askingAll = Set<SilBlock>()
     var reported = Set<SilValue>()
     var reportedAt = Set<GoneUse>()
 
@@ -369,7 +460,7 @@ final class RootLiveness {
         for (i, argument) in function.entry.arguments.enumerated() where resets && RootChecker.holdsReference(argument.type) {
             // The place an 'inout' parameter is, is there whatever becomes of
             // the inline block in it, as a region is once it was reset.
-            values[argument] = Set([Holding(.Parameter(i), isRegion: argument.type is AddressType || RootChecker.holdsOnlyRegions(argument.type))])
+            values[argument] = BitSet([known.number(Holding(.Parameter(i), isRegion: argument.type is AddressType || RootChecker.holdsOnlyRegions(argument.type)))])
         }
 
         var exits: Dictionary<SilBlock, LivenessState> = [:]
@@ -386,11 +477,22 @@ final class RootLiveness {
             return state
         }
 
+        for block in blocks {
+            for instruction in block.instructions {
+                for operand in instruction.operands where anchors[operand] != none {
+                    if !(usedIn[operand]?.last === block) {
+                        usedIn[operand, default: []].append(block)
+                    }
+                }
+            }
+        }
+
         // To a fixed point: what a turn of a loop leaves, the next one finds.
-        var before = -1
-        while true {
-            var said = 0
-            for block in blocks {
+        // What is known only grows, so a block that would find what it found
+        // before is not gone over again.
+        changed = Set(blocks)
+        while !changed.isEmpty {
+            for block in blocks where changed.remove(block) {
                 var state = entering(block)
                 for instruction in block.instructions {
                     step(instruction, &state)
@@ -403,20 +505,16 @@ final class RootLiveness {
                     }
                 }
 
-                said += state.count
-                work += state.count + block.instructions.count
+                let says = state.count
+                work += says + block.instructions.count
+                if exits[block]?.count != says {
+                    for successor in block.successors {
+                        changed.insert(successor)
+                    }
+                }
+
                 exits[block] = state
             }
-
-            for (_, holdings) in values {
-                said += holdings.count
-            }
-
-            if said == before {
-                break
-            }
-
-            before = said
         }
 
         for block in blocks {
@@ -497,16 +595,16 @@ final class RootLiveness {
     }
 
     /// What a value itself may refer to: for an address, where it is.
-    fn holdings(_ value: SilValue, _ state: LivenessState) -> Set<Holding> {
+    fn holdings(_ value: SilValue, _ state: LivenessState) -> BitSet {
         if let slot = RootChecker.rootSlot(value) {
-            return Set([Holding(.Local(slot), isRegion: RootChecker.holdsOnlyRegions(slot.elementType))])
+            return BitSet([known.number(Holding(.Local(slot), isRegion: RootChecker.holdsOnlyRegions(slot.elementType)))])
         }
 
         if let context = contexts.of(value) {
-            return Set([Holding(in: context)])
+            return BitSet([known.number(Holding(in: context))])
         }
 
-        var all = values[value] ?? Set<Holding>()
+        var all = values[value] ?? BitSet()
         if let lost = state.lost[value] {
             all.formUnion(lost)
         }
@@ -515,40 +613,61 @@ final class RootLiveness {
     }
 
     /// What is held, with what the contexts of closures hold now in place of them.
-    fn expanded(_ holdings: Set<Holding>, _ state: LivenessState) -> Set<Holding> {
-        if !holdings.contains(where: { $0.context != none }) {
-            return holdings
-        }
-
-        var all = Set<Holding>()
-        var seen = Set<AllocRefInst>()
-        var pending = holdings.toArray()
-        while !pending.isEmpty {
-            let holding = pending.removeLast()
-            guard let context = holding.context else {
-                all.insert(holding)
-                continue
+    fn expanded(_ holdings: BitSet, _ state: LivenessState) -> BitSet {
+        var all = holdings
+        var seen = BitSet()
+        while true {
+            let contexts = all.intersection(known.contexts)
+            if contexts.isEmpty {
+                return all
             }
 
-            if seen.insert(context) {
-                pending.append(contentsOf: (state.held[context] ?? Set<Holding>()).toArray())
+            all.subtract(contexts)
+            seen.formUnion(contexts)
+            for number in contexts {
+                if let context = known[number].context, let inside = state.held[context] {
+                    all.formUnion(inside.subtracting(seen))
+                }
             }
         }
-
-        return all
     }
 
-    /// The holdings a value of the type, which may be rooted in these, may
-    /// have of those it is made of.
-    fn kept(_ from: Set<Holding>, _ roots: Set<Anchor>, _ type: SilType, made: Bool) -> Set<Holding> {
+    /// The roots a value may have, as 'kept' asks for them.
+    fn roots(of value: SilValue) -> RootsHeld {
+        if let found = rootsOf[value] {
+            return found
+        }
+
+        let made = RootsHeld(Set((anchors[value] ?? Set<Anchor>()).map({ $0.root })))
+        rootsOf[value] = made
+        return made
+    }
+
+    /// Those what is in a variable, a context or a box may have.
+    fn roots(within place: SilValue) -> RootsHeld {
+        if let found = rootsWithin[place] {
+            return found
+        }
+
+        let made = RootsHeld(Set(rootsIn(place).map({ $0.root })))
+        rootsWithin[place] = made
+        return made
+    }
+
+    /// The holdings a value of the type, whose roots may be these, may have
+    /// of those it is made of.
+    fn kept(_ from: BitSet, _ roots: RootsHeld, _ type: SilType, made: Bool) -> BitSet {
+        work += from.count
+        var all = from.intersection(roots.holdings(known))
+
+        // What a call or a region gives of a region is into it, but for a region.
         let onlyRegions = RootChecker.holdsOnlyRegions(type)
-        var all = Set<Holding>()
-        for holding in from {
-            if holding.context != none {
-                all.insert(holding)
-            } else if roots.contains(where: { $0.root == holding.root }) {
-                // What a call or a region gives of a region is into it, but for a region.
-                all.insert(Holding(holding.root, isRegion: onlyRegions || holding.isRegion && !made, ended: holding.ended))
+        if onlyRegions || made {
+            let others = onlyRegions ? all.subtracting(known.regions).subtracting(known.contexts) : all.intersection(known.regions)
+            for number in others {
+                let holding = known[number]
+                all.remove(number)
+                all.insert(known.number(Holding(holding.root, isRegion: onlyRegions, ended: holding.ended)))
             }
         }
 
@@ -557,15 +676,15 @@ final class RootLiveness {
 
     /// A value is made of what 'from' holds. A root it may have that none of
     /// what it is made of may have had is one taken here ('made').
-    fn define(_ value: SilValue, _ from: Set<Holding>, _ state: inout LivenessState, of operands: SilValue[] = [], made: Bool = false) {
+    fn define(_ value: SilValue, _ from: BitSet, _ state: inout LivenessState, of operands: SilValue[] = [], made: Bool = false) {
         guard let roots = anchors[value], RootChecker.rootSlot(value) == none, roots.contains(where: { mayGo($0) }) else {
             return
         }
 
-        var all = kept(from, roots, value.type, made: made)
+        var all = kept(from, self.roots(of: value), value.type, made: made)
         if made {
-            for anchor in roots where mayGo(anchor) && !from.contains(where: { $0.root == anchor.root }) {
-                let known = operands.contains(where: { operand in
+            for anchor in roots where mayGo(anchor) && (known.rooted[anchor.root]?.isDisjoint(with: from) ?? true) {
+                let had = operands.contains(where: { operand in
                     if let place = self.place(operand) {
                         return rootsIn(place).contains(where: { $0.root == anchor.root })
                     }
@@ -573,21 +692,30 @@ final class RootLiveness {
                     return anchors[operand]?.contains(where: { $0.root == anchor.root }) ?? false
                 })
 
-                if !known {
+                if !had {
                     var ended: SilInstruction? = none
                     if case .Local(let slot) = anchor {
                         ended = gone(slot)
                     }
 
-                    all.insert(Holding(anchor.root, ended: ended))
+                    all.insert(known.number(Holding(anchor.root, ended: ended)))
                 }
             }
         }
 
         state.lost.remove(value)
         if !all.isEmpty {
-            if let known = values[value] {
-                all.formUnion(known)
+            let before = values[value]
+            if let found = before {
+                all.formUnion(found)
+            }
+
+            if before?.count != all.count {
+                for user in usedIn[value] ?? [] {
+                    changed.insert(user)
+                }
+
+                changed.formUnion(askingAll)
             }
 
             values[value] = all
@@ -596,11 +724,28 @@ final class RootLiveness {
 
     /// What is rooted there is gone, for all that was taken from it before.
     fn end(_ root: Anchor, _ at: SilInstruction, _ state: inout LivenessState, regions: Bool) {
-        fn isEnded(_ holding: Holding) -> Bool => holding.context == none && holding.ended == none && (regions || !holding.isRegion) && holding.root == root
+        // Of all a holder may hold, those are two at most, each one bit: a
+        // scope's end is that of many variables, each looked for in what
+        // every other holds (#6430). One without a number nothing holds.
+        var ended: (now: Int, after: Int)[] = []
+        for holding in regions ? [Holding(root), Holding(root, isRegion: true)] : [Holding(root)] {
+            if let number = known.numbers[holding] {
+                ended.append((now: number, after: known.number(holding.after(at))))
+            }
+        }
+
+        if !regions {
+            askingAll.insert(block)
+        }
+
+        if ended.isEmpty {
+            return
+        }
 
         for (holder, holdings) in state.held {
-            if holdings.contains(where: { isEnded($0) }) {
-                state.held[holder] = Set(holdings.map({ isEnded($0) ? $0.after(at) : $0 }))
+            for each in ended where holdings.contains(each.now) {
+                state.held[holder]?.remove(each.now)
+                state.held[holder]?.insert(each.after)
             }
         }
 
@@ -608,15 +753,15 @@ final class RootLiveness {
         // the variable is dead; one made before a reset may be.
         if !regions {
             for (value, holdings) in values {
-                for holding in holdings where isEnded(holding) {
-                    state.lost[value, default: Set<Holding>()].insert(holding.after(at))
+                for each in ended where holdings.contains(each.now) {
+                    state.lost[value, default: BitSet()].insert(each.after)
                 }
             }
         }
     }
 
     /// What is held that was not gone: a use of what was is said where it is used.
-    static fn present(_ holdings: Set<Holding>) -> Set<Holding> => holdings.filter({ $0.ended == none })
+    fn present(_ holdings: BitSet) -> BitSet => holdings.subtracting(known.gone)
 
     // --------------------------------------------------------------- the steps
 
@@ -737,15 +882,15 @@ final class RootLiveness {
             }
 
             state.held.remove(slot)
-            if let roots = contents[slot] {
-                state.add(slot, kept(given, roots, slot.elementType, made: false))
+            if contents[slot] != none {
+                state.add(slot, kept(given, roots(within: slot), slot.elementType, made: false))
             }
 
             return
         }
 
         if let place = self.place(store.address) {
-            state.add(place, kept(given, rootsIn(place), store.value.type, made: false))
+            state.add(place, kept(given, roots(within: place), store.value.type, made: false))
         }
     }
 
@@ -755,17 +900,17 @@ final class RootLiveness {
         }
 
         if let slot = address as? AllocStackInst, slot.elementType == .regionType {
-            define(value, holdings(slot, state).union(state.held[slot] ?? Set<Holding>()), &state)
+            define(value, holdings(slot, state).union(state.held[slot] ?? BitSet()), &state)
             return
         }
 
         if let place = self.place(address) {
-            define(value, state.held[place] ?? Set<Holding>(), &state)
+            define(value, state.held[place] ?? BitSet(), &state)
             return
         }
 
         // What a region's or an object's memory holds is rooted where it is.
-        define(value, RootLiveness.present(holdings(address, state)), &state)
+        define(value, present(holdings(address, state)), &state)
     }
 
     /// What a call is given, and what is in the variables it is lent, it may
@@ -789,7 +934,7 @@ final class RootLiveness {
             return
         }
 
-        var from = Set<Holding>()
+        var from = BitSet()
         for operand in call.operands {
             from.formUnion(holdings(operand, state))
             if let place = self.place(operand), let inside = state.held[place] {
@@ -798,9 +943,9 @@ final class RootLiveness {
         }
 
         // One that was gone is said here.
-        from = RootLiveness.present(from)
+        from = present(from)
         for (place, type) in into {
-            state.add(place, kept(from, rootsIn(place), type, made: true))
+            state.add(place, kept(from, roots(within: place), type, made: true))
         }
 
         define(result, from, &state, of: call.operands.toArray(), made: true)
@@ -827,25 +972,25 @@ final class RootLiveness {
         }
 
         // A view the change itself gives is of what is there now.
-        define(instruction, Set(), &state, made: true)
+        define(instruction, BitSet(), &state, made: true)
     }
 
     fn built(_ instruction: SilInstruction, _ state: inout LivenessState) {
         let builtin = instruction as? BuiltinInst
         // Into the region it is given now, not another its variable may have had.
         if let allocated = builtin, allocated.name == "region_alloc" {
-            define(instruction, RootLiveness.present(holdings(allocated.operands[0], state)), &state, of: allocated.operands.toArray(), made: true)
+            define(instruction, present(holdings(allocated.operands[0], state)), &state, of: allocated.operands.toArray(), made: true)
             return
         }
 
         if builtin?.name == "inline_base" {
-            define(instruction, Set(), &state, made: true)
+            define(instruction, BitSet(), &state, made: true)
             return
         }
 
         // Where a variable closures share is, in its box.
         if let element = instruction as? RefElementAddrInst {
-            define(element, Set(), &state, made: RootChecker.boxedVariable(element) != none)
+            define(element, BitSet(), &state, made: RootChecker.boxedVariable(element) != none)
             return
         }
 
@@ -863,7 +1008,7 @@ final class RootLiveness {
             return
         }
 
-        var from = Set<Holding>()
+        var from = BitSet()
         for operand in instruction.operands {
             from.formUnion(holdings(operand, state))
         }
@@ -875,7 +1020,7 @@ final class RootLiveness {
         }
 
         for place in into {
-            state.add(place, kept(from, rootsIn(place), place.type, made: false))
+            state.add(place, kept(from, roots(within: place), place.type, made: false))
         }
 
         define(instruction, from, &state, of: instruction.operands.toArray(), made: builtin != none)
@@ -915,8 +1060,9 @@ final class RootLiveness {
         }
     }
 
-    fn used(_ operand: SilValue, _ holdings: Set<Holding>, _ instruction: SilInstruction, _ state: LivenessState) {
-        for holding in expanded(holdings, state) {
+    fn used(_ operand: SilValue, _ holdings: BitSet, _ instruction: SilInstruction, _ state: LivenessState) {
+        for number in expanded(holdings, state) {
+            let holding = known[number]
             var found = holding.ended
             if found == none, case .Local(let slot) = holding.root {
                 found = gone(slot)

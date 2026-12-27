@@ -3278,7 +3278,11 @@ let c = [weak self, count = localCount] (x: Int) => {
 The list goes before the closure, before its parameters or its `{`:
 `[n = n] { n + 1 }`. A trailing closure has nowhere to write one, so a
 closure that needs it is passed in the parentheses:
-`Task.spawn([n = n] { n })`. Swift's place for it, after the `{`
+`Task.spawn([n = n] { n })`. What follows the list begins on the line of its
+`]`: `[a]` or `[a, b]` at the end of a line is an array, and a `(`, a `{` or a
+name on the next line begins a statement. A list with a `weak`, an `unowned`
+or a value given, `[weak self]` or `[n = n]`, is no array, and its closure may
+begin on the next line. Swift's place for it, after the `{`
 (`{ [n = n] in n }`), is an error (S1015).
 
 `[weak x]` and `[unowned x]` capture a class instance, or an `any P` of a

@@ -47,6 +47,10 @@ extension SyntaxRewriter {
     /// them changed.
     public mutating fn rewriteChildren(_ node: SyntaxNode) -> GreenNode {
         let green = node.green
+        if green.hasOwnDiagnostics {
+            return rewriteMarked(node)
+        }
+
         let count = green.slotCount
         let separated = green.isList && SyntaxRewriting.isSeparated(green)
         var slots: GreenNode?[] = []
@@ -109,7 +113,35 @@ extension SyntaxRewriter {
             return green
         }
 
-        return green.withSlots(slots)
+        return green.withSlots(slots, diagnostics: [])
+    }
+
+    // The same for a node with diagnostics of its own, which move with what
+    // becomes of the text.
+    mutating fn rewriteMarked(_ node: SyntaxNode) -> GreenNode {
+        var edits = TreeEdits(isOn: true)
+        var frame = RebuildFrame { node: node, slots: RewrittenSlots(node.green), at: node.position }
+        for i in 0..<node.green.slotCount {
+            guard let child = node.green.slot(i) else {
+                frame.slots.put(none, none)
+                continue
+            }
+
+            let at = frame.at
+            if frame.skips(child, &edits) {
+                continue
+            }
+
+            let result = child.isToken ? rewrite(token: SyntaxToken(child, position: at, parent: node, index: i)) : rewrite(node.nodeIn(i, at: at))
+            let first = edits.count
+            if !SyntaxRewriting.same(child, result) {
+                edits.change(child, at: at, to: result)
+            }
+
+            frame.put(child, result, at: at, first, &edits)
+        }
+
+        return frame.made(edits)
     }
 
     /// The token, its trivia rewritten: the same green token when none of
@@ -239,8 +271,10 @@ struct RewrittenSlots {
         return true
     }
 
-    // What the next slot's child becomes.
-    mutating fn put(_ child: GreenNode?, _ result: GreenNode?) {
+    // What the next slot's child becomes: whether the separator before it is
+    // taken out with it.
+    @discardable
+    mutating fn put(_ child: GreenNode?, _ result: GreenNode?) -> Bool {
         let i = index
         index += 1
         if let made = result {
@@ -249,7 +283,7 @@ struct RewrittenSlots {
 
         if !changed {
             if SyntaxRewriting.same(child, result) {
-                return
+                return false
             }
 
             changed = true
@@ -266,25 +300,31 @@ struct RewrittenSlots {
                 } else if !slots.isEmpty {
                     // The last item: the separator before it goes.
                     slots.removeLast()
+                    return true
                 }
             }
 
-            return
+            return false
         }
 
         slots.append(result)
+        return false
     }
+}
 
-    // The node of them: the same one when none is another.
-    fn made() -> GreenNode {
-        return changed ? green.withSlots(slots) : green
-    }
+// Where the last child that stays started, and how many edits came before it.
+struct SlotKept {
+    var at: Int = 0
+    var edits: Int = 0
 }
 
 // A rewriter of the library's own, which says before and after a node's
 // children what becomes of it, so that they are gone through with a stack
 // here and not by calls as deep as the tree.
 protocol TreeRebuilder: SyntaxRewriter {
+    // What was done to the tree so far, if that is asked for.
+    var edits: TreeEdits { get set }
+
     // Whether something in the node may change: it is kept whole if not.
     fn reaches(_ node: SyntaxNode) -> Bool
 
@@ -296,26 +336,96 @@ struct RebuildFrame {
     let node: SyntaxNode
     var slots: RewrittenSlots
     var at: Int
+
+    // How many edits there were before the node.
+    var first: Int = 0
+    var kept: SlotKept = SlotKept()
+
+    // Goes on past the next child: whether it goes with the one before.
+    mutating fn skips(_ child: GreenNode, _ edits: inout TreeEdits) -> Bool {
+        let start = at
+        at += child.width
+        if !slots.skips() {
+            return false
+        }
+
+        if edits.isOn {
+            edits.add(start, child.width, 0)
+        }
+
+        return true
+    }
+
+    // What the next child, which was at that place, becomes: `first` edits
+    // came before it.
+    mutating fn put(_ child: GreenNode, _ result: GreenNode?, at start: Int, _ first: Int, _ edits: inout TreeEdits) {
+        let separatorGoes = slots.put(child, result)
+        if !edits.isOn {
+            return
+        }
+
+        if separatorGoes {
+            edits.drop(from: kept.edits)
+            edits.add(kept.at, start + child.width - kept.at, 0)
+        } else if result != none {
+            kept = SlotKept { at: start, edits: first }
+        }
+    }
+
+    // The node of its slots: the same one when none is another.
+    fn made(_ edits: TreeEdits) -> GreenNode {
+        let green = node.green
+        if !slots.changed {
+            return green
+        }
+
+        if !green.hasOwnDiagnostics {
+            return green.withSlots(slots.slots, diagnostics: [])
+        }
+
+        return green.withSlots(slots.slots, diagnostics: edits.moved(green.ownDiagnostics, at: node.position, width: green.width, from: first))
+    }
 }
 
 extension TreeRebuilder {
+    // The node made again, in its tree made again.
+    mutating fn rebuild(_ node: SyntaxNode) -> SyntaxNode {
+        edits = TreeEdits(isOn: node.root.green.containsDiagnostics)
+        guard let made = rewrite(node) else {
+            fatalError("a node rewritten is a node, not none")
+        }
+
+        return made === node.green ? node : node.replacing(with: made, edits)
+    }
+
     mutating fn rewrite(_ root: SyntaxNode) -> GreenNode? {
         if !reaches(root) {
             return root.green
         }
 
-        var stack = [RebuildFrame { node: root, slots: RewrittenSlots(root.green), at: root.position }]
+        var stack = [RebuildFrame { node: root, slots: RewrittenSlots(root.green), at: root.position, first: edits.count }]
         while true {
             let top = stack.count - 1
             let i = stack[top].slots.index
             let node = stack[top].node
             if i == node.green.slotCount {
-                let result = rebuilt(node, as: stack.removeLast().slots.made())
+                let first = stack[top].first
+                let made = stack.removeLast().made(edits)
+                let result = rebuilt(node, as: made)
+                if edits.isOn {
+                    if let result = result {
+                        edits.replaced(node.green, at: node.position, made: made, by: result, from: first)
+                    } else {
+                        edits.drop(from: first)
+                        edits.add(node.position, node.green.width, 0)
+                    }
+                }
+
                 if stack.isEmpty {
                     return result
                 }
 
-                stack[top - 1].slots.put(node.green, result)
+                stack[top - 1].put(node.green, result, at: node.position, first, &edits)
                 continue
             }
 
@@ -325,22 +435,31 @@ extension TreeRebuilder {
             }
 
             let at = stack[top].at
-            stack[top].at = at + child.width
-            if stack[top].slots.skips() {
+            if stack[top].skips(child, &edits) {
                 continue
             }
 
             if child.isToken {
+                // What is done to the trees in its trivia is not counted: the
+                // token is compared as a whole.
+                let first = edits.count
                 let result = rewrite(token: SyntaxToken(child, position: at, parent: node, index: i))
-                stack[top].slots.put(child, result)
+                if edits.isOn {
+                    edits.drop(from: first)
+                    if !SyntaxRewriting.same(child, result) {
+                        edits.change(child, at: at, to: result)
+                    }
+                }
+
+                stack[top].put(child, result, at: at, first, &edits)
                 continue
             }
 
             let down = node.nodeIn(i, at: at)
             if reaches(down) {
-                stack.append(RebuildFrame { node: down, slots: RewrittenSlots(child), at: at })
+                stack.append(RebuildFrame { node: down, slots: RewrittenSlots(child), at: at, first: edits.count })
             } else {
-                stack[top].slots.put(child, child)
+                stack[top].put(child, child, at: at, edits.count, &edits)
             }
         }
     }

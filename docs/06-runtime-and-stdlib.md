@@ -3699,7 +3699,13 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
 - **Errors are in the tree.** A parser puts a missing token (no text, no
   width) where it expected one, and a `SyntaxDiagnostic` on the token or node
   it is about, relative to it. A node knows whether anything in it has
-  either.
+  either. A node's own stays on the text it is on when what is in the node is
+  edited, rewritten or laid out: it moves with that text, is empty at the
+  place where the text was once that is gone, and is on what is in its place
+  where that was replaced; one of no text stays after what is before it. The
+  edits of `SyntaxNode` know what became of each token; a program's own
+  rewriter, `withSlots` and `with<Slot>` go by which tokens the old children
+  and the new have in common.
 - **Diagnostics.** A language declares each kind of diagnostic once, a
   `DiagnosticDescriptor`: a code, a title, a message with holes (`{0}`), a
   category and a default `Severity` (Sable.Diagnostics', which validation

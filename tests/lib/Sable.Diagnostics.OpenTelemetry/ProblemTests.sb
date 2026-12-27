@@ -7,11 +7,14 @@ module ProblemTests
 import OtelSupport
 import OtlpGrpcSupport
 import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.IO
 import Sable.Net.Grpc
 import Sable.Net.Http
+import Sable.Net.Tls
 import Sable.Serialize.Protobuf
 import Sable.Testing
 import Sable.Time
@@ -102,7 +105,74 @@ fn eachFileThatIsNoCertificateIsTold() throws {
         return ""
     }
 
-    expect(names == ["OTEL_EXPORTER_OTLP_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_KEY"] && options.tls == none, "\(settings(options.problems))")
+    expect(names == ["OTEL_EXPORTER_OTLP_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_KEY"], "\(settings(options.problems))")
+}
+
+// What was to be checked by a file, or shown from one, that cannot be read
+// is not sent, though the system trusts the collector (SSL_CERT_FILE names
+// its authority); a file that can be read is what the rest is told by.
+@test(arguments: [
+    ("ca", "", ""), ("", "", ""), ("/no/such/ca.pem", "", "'/no/such/ca.pem' cannot be read"),
+    ("ca", "/no/such/client.pem", "'/no/such/client.pem' is a client's certificate without its key"),
+    ("", "/no/such/client.pem", "'/no/such/client.pem' is a client's certificate without its key"),
+])
+fn nothingIsSentOverTlsThatIsNotAsItWasSet(_ certificate: String, _ client: String, _ reason: String) async throws {
+    let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var authority = CertificateBuilder(subject: DistinguishedName(commonName: "Collector CA"), isAuthority: true)
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "localhost"), host: "localhost")
+    builder.purposes = [.serverAuth]
+    // Whatever the time is.
+    let start = UtcDateTime.of(year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    let end = UtcDateTime.of(year: 2200, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    (authority.notBefore, authority.notAfter) = (start, end)
+    (builder.notBefore, builder.notAfter) = (start, end)
+    let root = try authority.selfSigned(with: rootKey)
+    let leaf = try builder.issued(to: key.publicKey, by: root, signingKey: rootKey)
+    let file = "\(Environment.temporaryDirectory)/sable-otlp-tls-\(Runtime.processId()).pem"
+    try File.write(file, root.pem)
+    defer {
+        try? File.remove(file)
+    }
+
+    unsafe {
+        Environment.set("SSL_CERT_FILE", file)
+    }
+
+    var variables: [String: String] = [:]
+    if !certificate.isEmpty {
+        variables["OTEL_EXPORTER_OTLP_CERTIFICATE"] = certificate == "ca" ? file : certificate
+    }
+
+    if !client.isEmpty {
+        variables["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"] = client
+    }
+
+    let options = OpenTelemetryOptions.fromEnvironment(variables)
+    expect(options.problems.count == (reason.isEmpty ? 0 : 1), "\(settings(options.problems))")
+    var connection = HttpConnectionOptions()
+    connection.useEnvironmentProxy = false
+    if let tls = options.tls {
+        connection.tls = tls
+    }
+
+    let collector = TestCollector(tls: TlsServerOptions(certificateChain: [leaf], privateKey: key))
+    let serving = collector.serve()
+    let told = Told()
+    let exporter = OtlpExporter(
+        endpoint: collector.endpoint, resource: Resource([]), onProblem: { problem in told.tell(problem) }, pipeline: HttpClientHandler(options: connection),
+        retry: { _, _, _ in .Stop },
+    )
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    await serving.value
+    if reason.isEmpty {
+        expect(collector.requests.count == 1 && told.all.isEmpty, "\(told.all)")
+    } else {
+        expect(collector.requests.isEmpty && exporter.failed == 1)
+        require(told.all.count == 1, "\(told.all)")
+        expect(told.all[0].description().contains(reason), "\(told.all)")
+    }
 }
 
 @test

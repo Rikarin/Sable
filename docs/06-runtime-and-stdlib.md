@@ -4497,7 +4497,9 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   headers its metadata, gzip its messages'. Each signal may have its own
   endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...), and the connections
   their own authority and client certificate
-  (`OTEL_EXPORTER_OTLP_CERTIFICATE`, `_CLIENT_CERTIFICATE`, `_CLIENT_KEY`).
+  (`OTEL_EXPORTER_OTLP_CERTIFICATE`, `_CLIENT_CERTIFICATE`, `_CLIENT_KEY`);
+  where one of those files cannot be used, nothing is sent over TLS and
+  each export that fails says which.
   Log records carry their span's `trace_id` and `span_id` as the record's
   trace context, an `event.name` field as the event's name, and as many
   attributes as `LogRecordLimits` keep.

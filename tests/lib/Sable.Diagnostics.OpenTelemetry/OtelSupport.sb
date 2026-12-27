@@ -10,6 +10,7 @@ import Sable.IO
 import Sable.IO.Compression
 import Sable.Net
 import Sable.Net.Http
+import Sable.Net.Tls
 import Sable.Serialize.Json
 import Sable.Serialize.Protobuf
 import Sable.Text
@@ -30,16 +31,19 @@ public final class TestCollector {
     let kept: Mutex<Collected[]> = Mutex([])
     let statuses: Mutex<Int[]>
     let location: String?
+    let tls: TlsServerOptions?
 
-    /// With the location, where each answer that is a redirect leads.
-    public init(statuses: Int[] = [], location: String? = none) {
+    /// With the location, where each answer that is a redirect leads; over
+    /// TLS where its options are given.
+    public init(statuses: Int[] = [], location: String? = none, tls: TlsServerOptions? = none) {
         self.location = location
+        self.tls = tls
         listener = try! .bind(SocketAddress(.v4Loopback, port: 0))
         self.statuses = Mutex(statuses)
     }
 
     /// Where an exporter sends to it.
-    public var endpoint: String => "http://127.0.0.1:\(listener.port)"
+    public var endpoint: String => tls == none ? "http://127.0.0.1:\(listener.port)" : "https://localhost:\(listener.port)"
 
     public var requests: Collected[] => kept.withLock { $0 }
 
@@ -65,7 +69,21 @@ public final class TestCollector {
     }
 
     fn answer(_ tcp: TcpStream) async {
-        let reader = Http1Reader(tcp)
+        guard let options = tls else {
+            await answer(tcp, tcp)
+            tcp.close()
+            return
+        }
+
+        if let secured = try? await TlsStream.accept(tcp, options: options) {
+            await answer(secured, secured)
+        }
+
+        tcp.close()
+    }
+
+    fn answer(_ input: any AsyncReader, _ output: any AsyncWriter) async {
+        let reader = Http1Reader(input)
         while true {
             do {
                 guard let head = try await reader.readRequestHead() else {
@@ -85,13 +103,11 @@ public final class TestCollector {
                     headers.set("Location", to)
                 }
 
-                try await tcp.write(try! Http1.responseHead(Http1ResponseHead(HttpStatus(code: status), headers: headers)))
+                try await output.write(try! Http1.responseHead(Http1ResponseHead(HttpStatus(code: status), headers: headers)))
             } catch {
                 break
             }
         }
-
-        tcp.close()
     }
 }
 

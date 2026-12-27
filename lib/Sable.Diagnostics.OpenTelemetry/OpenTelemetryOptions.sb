@@ -87,9 +87,9 @@ public struct OpenTelemetryOptions: Sendable {
     /// system's: the certificates of the collector's authority
     /// (OTEL_EXPORTER_OTLP_CERTIFICATE) and the client's own certificate
     /// and key (OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE, _CLIENT_KEY), PEM
-    /// files (`tls(certificate:clientCertificate:clientKey:)`). None where
-    /// one of those files could not be read, which is among the `problems`:
-    /// the system's authorities are trusted then.
+    /// files (`tls(certificate:clientCertificate:clientKey:)`). Where one of
+    /// those files could not be read, which is among the `problems`, no
+    /// collector is trusted: nothing is sent over TLS.
     public var tls: TlsClientOptions? = none
 
     /// Protobuf, JSON or gRPC (OTEL_EXPORTER_OTLP_PROTOCOL).
@@ -385,20 +385,23 @@ public struct OpenTelemetryOptions: Sendable {
 
     /// The TLS options the PEM files at the paths make: the certificates of
     /// the first trusted (in place of the system's), the second and its key
-    /// the client's (mutual TLS). None where no path is given, or a file
+    /// the client's (mutual TLS). None where no path is given. Where a file
     /// cannot be read or is not PEM of its kind, or a client's certificate
-    /// comes without its key: the system's trust is used then.
+    /// comes without its key, options that trust no server, whose
+    /// connections fail with the reason: what was to be checked is not sent
+    /// unchecked.
     ///
     /// ```sable
     /// assert(OpenTelemetryOptions.tls(certificate: none, clientCertificate: none, clientKey: none) == none)
-    /// assert(OpenTelemetryOptions.tls(certificate: "/no/such/ca.pem", clientCertificate: none, clientKey: none) == none)
+    /// let refusing = OpenTelemetryOptions.tls(certificate: "/no/such/ca.pem", clientCertificate: none, clientKey: none)!
+    /// assert(refusing.trust.verifier!.roots.certificates.isEmpty)
     /// ```
     public static fn tls(certificate: String?, clientCertificate: String?, clientKey: String?) -> TlsClientOptions? {
         return OpenTelemetryOptions.readTls(certificate: certificate, clientCertificate: clientCertificate, clientKey: clientKey).0
     }
 
     // The options, and what was wrong with each of the three files (0 to 2);
-    // none of the options where anything was.
+    // where anything was, the options trust no server.
     static fn readTls(certificate: String?, clientCertificate: String?, clientKey: String?) -> (TlsClientOptions?, (which: Int, reason: String)[]) {
         if certificate == none && clientCertificate == none && clientKey == none {
             return (none, [])
@@ -406,7 +409,7 @@ public struct OpenTelemetryOptions: Sendable {
 
         var tls = TlsClientOptions()
         var wrong: (which: Int, reason: String)[] = []
-        let instead = ": the system's certificates are trusted, and no client's is shown"
+        let instead = ": nothing is sent over TLS"
         if let path = certificate {
             do {
                 let roots = try Certificate.parseAll(pem: try File.read(path))
@@ -441,7 +444,19 @@ public struct OpenTelemetryOptions: Sendable {
             }
         }
 
-        return (wrong.isEmpty ? tls : none, wrong)
+        if wrong.isEmpty {
+            return (tls, [])
+        }
+
+        let paths = [certificate, clientCertificate, clientKey]
+        return (refusing(wrong.map { "'\(paths[$0.which] ?? "")' \($0.reason)" }.joined(separator: "; ")), wrong)
+    }
+
+    // The options of a client that trusts no server, for the reason.
+    static fn refusing(_ reason: String) -> TlsClientOptions {
+        return TlsClientOptions(trust: .Validated(verifier: CertificateVerifier(roots: TrustStore([])), check: { _ throws(CertificateError) in
+            throw .NoRoots(reason: reason)
+        }))
     }
 
     static fn number(_ text: String?) -> Int? {

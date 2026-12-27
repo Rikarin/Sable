@@ -902,7 +902,18 @@ enum cases.
 - `mutating` is required on methods that modify `self`.
 - Structs get a memberwise initializer unless they declare their own `init`.
   One whose fields all have initial values, or that has none, is made with
-  `S()`, and so meets a protocol's `init()`.
+  `S()`, and so meets a protocol's `init()`. It takes each stored field by its
+  name, and one with an initial value may be left out. So may a property with
+  observers, one kept in `field` and a `lazy` one, each by the property's name;
+  a `lazy` one given a value holds it, and does not compute its own.
+- The memberwise initializer is seen where each field it must be given is: a
+  struct with a `private` field that has no initial value is made that way in
+  the struct and its extensions alone, and one with an `internal` field in its
+  module alone, however `public` the struct (S3040). To let others make it,
+  declare a `public init`. A field with an initial value does not limit it:
+  where that field is not seen, it is left out, and giving it is an error.
+- An initializer gives a value or throws; there is no failable `init?`
+  (S1023). What may give none is a function: `static fn from(…) -> Self?`.
 - An initializer may be generic, `async`, and throw as a function does:
   `init(_ text: String) throws(ParseError)`, bare `throws`, or `rethrows`. A
   call to one is written with `try`, and a protocol's `init` requirement may

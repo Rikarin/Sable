@@ -45,6 +45,9 @@ final class MovePlanner {
     /// The declarations seen to, by where they are.
     var opened = Set<String>()
 
+    /// The memberwise initializers another module is to call.
+    var memberwise: (analysis: Analysis, made: FunctionSymbol)[] = []
+
     init(_ server: LanguageServer, _ snapshot: LspSnapshot, _ plan: EditPlan, _ moved: MovedCode[]) {
         self.server = server
         self.snapshot = snapshot
@@ -123,6 +126,39 @@ final class MovePlanner {
                 try server.goOn()
                 try look(analysis, document, names)
             }
+        }
+
+        for (analysis, made) in memberwise {
+            try writeInitializer(analysis, made)
+        }
+    }
+
+    /// Writes a struct's memberwise initializer as a public one, where it
+    /// takes a property that is not public after: it is seen no further.
+    fn writeInitializer(_ analysis: Analysis, _ made: FunctionSymbol) throws(LspError) {
+        guard let type = made.containingSymbol as? NamedTypeSymbol, let declaration = type.declarations.first, let owner = analysis.documentOf(declaration) else {
+            return
+        }
+
+        let isSeen = type.members.allSatisfy { member in
+            guard let field = member as? FieldSymbol, !field.isStatic && !field.isComputed && !field.isConstant else {
+                return true
+            }
+
+            return field.declaredAccessibility == .Public || opened.contains(LanguageServer.placeOf(analysis, field).text)
+        }
+
+        let tag = "initializer \(plan.standsFor.count)"
+        guard !isSeen, let written = LanguageServer.initializer(analysis, owner, declaration, access: "public ", tag: tag) else {
+            return
+        }
+
+        let index = plan.source(owner)
+        LanguageServer.standForInitializers(plan, analysis, of: type, tag)
+        plan.change(owner, written.span, written.text)
+        plan.toConfirm.append((source: index, span: written.span))
+        for parameter in made.parameters {
+            try openTypes(analysis, parameter.type)
         }
     }
 
@@ -286,7 +322,7 @@ final class MovePlanner {
             return
         }
 
-        guard let declaration = symbol.declarations.first, let owner = analysis.documentOf(declaration) else {
+        guard let declaration = MovePlanner.declaration(of: symbol), let owner = analysis.documentOf(declaration) else {
             // Another package's or the library's, whose import a file that
             // is made needs too.
             if here.isMoved, let home = symbol.containingModule?.name, home != CoreLibrary.moduleName {
@@ -321,7 +357,7 @@ final class MovePlanner {
     /// Makes a declaration public, with what holds it and what its
     /// signature names.
     fn open(_ analysis: Analysis, _ symbol: Symbol) throws(LspError) {
-        guard let declaration = symbol.declarations.first, let owner = analysis.documentOf(declaration) else {
+        guard let declaration = MovePlanner.declaration(of: symbol), let owner = analysis.documentOf(declaration) else {
             return
         }
 
@@ -343,12 +379,9 @@ final class MovePlanner {
         }
 
         // A struct's own initializer, that nothing declares.
-        if isInit, InitDeclarationSyntax.cast(declaration) == none {
-            if symbol.declaredAccessibility != .Public, let type = symbol.containingSymbol as? NamedTypeSymbol, let written = LanguageServer.initializer(analysis, owner, declaration, access: "public ", tag: "initializer \(plan.standsFor.count)") {
-                let index = plan.source(owner)
-                LanguageServer.standForInitializers(plan, analysis, of: type, "initializer \(plan.standsFor.count)")
-                plan.change(owner, written.span, written.text)
-                plan.toConfirm.append((source: index, span: written.span))
+        if let made = symbol as? FunctionSymbol, isInit, InitDeclarationSyntax.cast(declaration) == none {
+            if (made.containingSymbol as? NamedTypeSymbol)?.typeKind == .Struct {
+                memberwise.append((analysis: analysis, made: made))
             }
 
             return
@@ -394,6 +427,16 @@ final class MovePlanner {
         for type in types {
             try openTypes(analysis, type)
         }
+    }
+
+    /// Where a symbol is declared: of an initializer that nothing declares,
+    /// its type.
+    static fn declaration(of symbol: Symbol) -> SyntaxNode? {
+        if let function = symbol as? FunctionSymbol, function.functionKind == .Initializer, function.isSynthesized {
+            return function.containingSymbol?.declarations.first
+        }
+
+        return symbol.declarations.first
     }
 
     fn openTypes(_ analysis: Analysis, _ type: TypeSymbol) throws(LspError) {

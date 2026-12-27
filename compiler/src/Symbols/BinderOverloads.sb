@@ -579,13 +579,62 @@ extension Binder {
             return none
         }
 
-        for member in type.members(named: parameter.name) {
-            if let field = member as? FieldSymbol, field.hasInitializer {
-                return field
+        return Binder.storedField(type, parameter.name).flatMap { $0.hasInitializer ? $0 : none }
+    }
+
+    /// The field of a struct that its memberwise initializer takes by a
+    /// name: a property's storage by the property's.
+    static fn storedField(_ type: NamedTypeSymbol, _ name: String) -> FieldSymbol? {
+        for member in type.members(named: name) {
+            if let field = member as? FieldSymbol, !field.isStatic {
+                return field.backingField ?? field
             }
         }
 
         return none
+    }
+
+    /// Whether a function is a struct's memberwise initializer, which the
+    /// compiler wrote.
+    static fn isMemberwise(_ function: FunctionSymbol) -> Bool {
+        return function.isSynthesized && function.functionKind == .Initializer && (function.containingSymbol as? NamedTypeSymbol)?.typeKind == .Struct
+    }
+
+    /// The first field of those a memberwise initializer takes that is not
+    /// seen here, of the ones it must be given, or of all: it is the
+    /// struct's own, so another gives it no value (#2658).
+    fn unseenField(_ memberwise: FunctionSymbol, required: Bool) -> FieldSymbol? {
+        guard let type = memberwise.containingSymbol as? NamedTypeSymbol else {
+            return none
+        }
+
+        for parameter in memberwise.parameters where !required || !parameter.hasDefaultValue {
+            if let stored = Binder.storedField(type, parameter.name) {
+                let field = stored.backedProperty ?? stored
+                if !isAccessible(field) {
+                    return field
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Reports an argument given for a field that is not seen here: the
+    /// initializer leaves such a one to its initial value.
+    fn checkSeesFields(_ memberwise: FunctionSymbol, _ slots: Int[], _ arguments: BoundExpression[]) {
+        guard Binder.isMemberwise(memberwise), let type = memberwise.containingSymbol as? NamedTypeSymbol else {
+            return
+        }
+
+        for i in 0..<arguments.count where slots[i] < memberwise.parameters.count {
+            if let stored = Binder.storedField(type, memberwise.parameters[slots[i]].name) {
+                let field = stored.backedProperty ?? stored
+                if !isAccessible(field) {
+                    error(.ERR_NotAccessible, arguments[i].syntax.span, "'\(field.name)' is \(Visibility.describe(field, field.declaredAccessibility)), so it is given no value here: '\(type.name)' is made with its initial value, or by an 'init' that '\(type.name)' declares")
+                }
+            }
+        }
     }
 
     /// An argument not bound yet that does not fit a parameter of the

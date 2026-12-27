@@ -238,13 +238,13 @@ final class EmptyCountLint: Lint {
                 continue
             }
 
-            WastedWork.each(body.body, { node in EmptyCountLint.visit(context, node) })
+            WastedWork.each(body.body, { node in EmptyCountLint.visit(context, body, node) })
         }
     }
 
-    static fn visit(_ context: LintContext, _ node: BoundNode) {
+    static fn visit(_ context: LintContext, _ body: LintBody, _ node: BoundNode) {
         guard let binary = node as? BoundBinaryOperator, binary.method == none, BinaryExpressionSyntax.cast(binary.syntax) != none,
-            let found = EmptyCountLint.comparison(binary, "count"), EmptyCountLint.hasIsEmpty(context, found.access) else {
+            let found = EmptyCountLint.comparison(binary, "count"), EmptyCountLint.hasIsEmpty(context, body, found.access) else {
             return
         }
 
@@ -279,7 +279,9 @@ final class EmptyCountLint: Lint {
 
     /// A property of that name compared with zero: the property, and whether
     /// the comparison is true when it is zero. '== 0', '!= 0', '> 0',
-    /// '< 1', '>= 1', '<= 0' and the same the other way round.
+    /// '< 1', '>= 1', '<= 0' and the same the other way round. Not one read
+    /// through an optional chain, 'h?.xs.count', which may be 'none': 'none ==
+    /// 0' is false, and what would take its place is no 'Bool' (#2708).
     static fn comparison(_ binary: BoundBinaryOperator, _ name: String) -> (access: BoundFieldAccess, empty: Bool)? {
         var kind = binary.operatorKind
         var left = WastedWork.stripped(binary.left)
@@ -297,7 +299,7 @@ final class EmptyCountLint: Lint {
             }
         }
 
-        guard let access = WastedWork.property(left, name), let literal = right as? BoundLiteral, literal.value != none else {
+        guard let access = WastedWork.property(left, name), !(access.type is OptionalTypeSymbol), let literal = right as? BoundLiteral, literal.value != none else {
             return none
         }
 
@@ -313,9 +315,9 @@ final class EmptyCountLint: Lint {
         return none
     }
 
-    /// Whether the count's type has an 'isEmpty' beside it: declared with
-    /// the 'count', or the type's a Collection.
-    static fn hasIsEmpty(_ context: LintContext, _ access: BoundFieldAccess) -> Bool {
+    /// Whether the count's type has an 'isEmpty' beside it that the body may
+    /// read: declared with the 'count', or the type's a Collection.
+    static fn hasIsEmpty(_ context: LintContext, _ body: LintBody, _ access: BoundFieldAccess) -> Bool {
         let core = context.compilation.core
         guard access.field.type.equals(core.int), let receiver = access.receiver else {
             return false
@@ -329,7 +331,8 @@ final class EmptyCountLint: Lint {
         if let type = owner as? NamedTypeSymbol {
             for member in type.members(named: "isEmpty") {
                 if let field = member as? FieldSymbol, !field.isStatic, field.type.equals(core.bool) {
-                    return true
+                    let reader = body.function != none ? body.function : context.compilation.getDeclaredSymbol(body.declaration)
+                    return Visibility.isAccessible(field, field.declaredAccessibility, from: reader, context.compilation.getFileScope(context.tree), context.compilation)
                 }
             }
         }
@@ -423,7 +426,7 @@ final class FilterCountLint: Lint {
         }
 
         // 'filter { … }.isEmpty', and '!' of it.
-        guard let access = WastedWork.property(node, "isEmpty"), let receiver = access.receiver,
+        guard let access = WastedWork.property(node, "isEmpty"), !(access.type is OptionalTypeSymbol), let receiver = access.receiver,
             let filter = WastedWork.sequenceCall(receiver, "filter", arguments: 1) else {
             return
         }

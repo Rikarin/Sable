@@ -2713,7 +2713,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   test, with its report, and so does an assertion or a `require`, but where the
   text wanted of `expectPanic` is of its report.
 - `assertSnapshot(value, named:)` compares with
-  `__snapshots__/<file>.<test>.<name>.snap` beside the test's file.
+  `__snapshots__/<file>.<test>.<name>.snap` beside the test's file, the
+  test's suite and function in it whichever function asks; a name is given
+  once in a test.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not
   there is a failure.
 - `forAll { (xs: Int[]) in … }` tries a body with a hundred arbitrary values,

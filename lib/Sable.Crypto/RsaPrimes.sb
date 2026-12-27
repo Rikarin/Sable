@@ -9,6 +9,10 @@ struct RsaPrimes {
     /// 1024 bits, and fewer of longer ones.
     static var rounds: Int => 8
 
+    /// How many times one that was given is tested, which whoever gave it may
+    /// have looked for among those that pass: they find one in 2^32.
+    static var givenRounds: Int => 16
+
     /// The odd primes to 751.
     static fn makeSmallPrimes() -> U64[] {
         var primes: U64[] = []
@@ -82,36 +86,44 @@ struct RsaPrimes {
                 }
 
                 let modulus = MontgomeryModulus(at: a, count: n)
-                if isProbablePrime(modulus) {
+                if isProbablePrime(modulus, rounds: rounds) {
                     return modulus
                 }
             }
         }
     }
 
-    /// Miller and Rabin's test. The number is 3 modulo 4, so that a base to
-    /// the power half of it less one must be 1 or -1.
-    unsafe static fn isProbablePrime(_ modulus: MontgomeryModulus) -> Bool {
-        let n = modulus.count
-        let work = SecretMemory(count: 8 * n * 4 + modulus.powerScratchBytes)
-        let exponent = work.address
-        let base = exponent + 8 * n
-        let minusOne = base + 8 * n
-        let power = minusOne + 8 * n
-        let scratch = power + 8 * n
-        Wide.halve(exponent, modulus.address, top: 0, n)
-        modulus.negate(minusOne, modulus.one)
+    /// Whether the number passes Miller and Rabin's test so many times.
+    unsafe static fn isProbablePrime(_ modulus: MontgomeryModulus, rounds: Int) -> Bool {
+        let test = PrimeTest(modulus)
+        let scratch = SecretMemory(count: modulus.powerScratchBytes)
         var round = 0
         while round < rounds {
-            // Any number, as a Montgomery number, is a random base.
-            Native.random(base, 8 * n)
-            modulus.enter(base, base, scratch: scratch)
-            if Wide.zeroMask(base, n) != 0 {
-                continue
+            test.draw(scratch: scratch.address)
+            modulus.power(test.power, test.base, test.exponent, bits: modulus.bitCount - 1, scratch: scratch.address)
+            if !test.isPassed(scratch: scratch.address) {
+                return false
             }
 
-            modulus.power(power, base, exponent, bits: modulus.bitCount - 1, scratch: scratch)
-            if (Wide.equalMask(power, modulus.one, n) | Wide.equalMask(power, minusOne, n)) == 0 {
+            round += 1
+        }
+
+        return true
+    }
+
+    /// Whether two numbers of as many limbs both do: side by side, where the
+    /// processor can.
+    unsafe static fn areProbablePrimes(_ p: MontgomeryModulus, _ q: MontgomeryModulus, rounds: Int) -> Bool {
+        let first = PrimeTest(p)
+        let second = PrimeTest(q)
+        let powers = MontgomeryModulus.powersScratchBytes(count: p.count)
+        let scratch = SecretMemory(count: p.powerScratchBytes > powers ? p.powerScratchBytes : powers)
+        var round = 0
+        while round < rounds {
+            first.draw(scratch: scratch.address)
+            second.draw(scratch: scratch.address)
+            MontgomeryModulus.powers(first.power, first.base, first.exponent, p, second.power, second.base, second.exponent, q, scratch: scratch.address)
+            if !first.isPassed(scratch: scratch.address) || !second.isPassed(scratch: scratch.address) {
                 return false
             }
 
@@ -196,6 +208,70 @@ struct RsaPrimes {
             let key = RsaPrivateKey(publicKey: try! RsaPublicKey(modulus: modulus, exponent: 65537), p: p, q: q, memory: memory)
             return key.works() ? key : none
         }
+    }
+}
+
+/// Miller and Rabin's test of an odd number: what is not prime passes for one
+/// base in four at most, whoever chose the number. A base to the power of the
+/// odd part of the number less one must be 1 or -1, or become -1 by squaring
+/// it before the whole power is reached. How long it takes tells how many
+/// times 2 divides the number less one, which is once in every prime made
+/// here.
+struct PrimeTest {
+    let modulus: MontgomeryModulus
+    let memory: SecretMemory
+
+    // How many times 2 divides the number less one.
+    let twos: Int
+
+    init(_ modulus: MontgomeryModulus) {
+        self.modulus = modulus
+        let n = modulus.count
+        let memory = SecretMemory(count: 32 * n)
+        self.memory = memory
+        unsafe {
+            Wide.halve(memory.address, modulus.address, top: 0, n)
+            var twos = 1
+            while (Wide.limb(memory.address, 0) & 1) == 0 {
+                Wide.halve(memory.address, memory.address, top: 0, n)
+                twos += 1
+            }
+
+            self.twos = twos
+            modulus.negate(memory.address &+ 24 * n, modulus.one)
+        }
+    }
+
+    /// The number less one's odd part, of as many limbs as the number.
+    var exponent: Int => memory.address
+
+    /// The base drawn, and that to the exponent, once it is worked out.
+    var base: Int => memory.address &+ 8 &* modulus.count
+    var power: Int => memory.address &+ 16 &* modulus.count
+
+    /// Another random base, not zero.
+    unsafe fn draw(scratch: Int) {
+        repeat {
+            // Any number, as a Montgomery number, is a random one.
+            Native.random(base, 8 * modulus.count)
+            modulus.enter(base, base, scratch: scratch)
+        } while Wide.zeroMask(base, modulus.count) != 0
+    }
+
+    /// Whether the base to the exponent, which is in 'power', says that the
+    /// number may be prime.
+    unsafe fn isPassed(scratch: Int) -> Bool {
+        let n = modulus.count
+        let minusOne = memory.address &+ 24 * n
+        var passed = Wide.equalMask(power, modulus.one, n) | Wide.equalMask(power, minusOne, n)
+        var i = 1
+        while i < twos {
+            modulus.multiply(power, power, power, scratch: scratch)
+            passed = passed | Wide.equalMask(power, minusOne, n)
+            i += 1
+        }
+
+        return passed != 0
     }
 }
 

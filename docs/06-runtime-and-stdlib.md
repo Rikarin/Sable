@@ -6761,7 +6761,9 @@ table is indexed by a secret anywhere.
   (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
   PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
   on the iterations a file may ask for. Curves by their parameters are not
-  read, nor RSA keys without their primes. An RSA key of three to five primes
+  read, nor RSA keys without their primes, with ones that are none (Miller and
+  Rabin's test of sixteen bases as a key is read, a few milliseconds of 2048
+  bits), or with a private exponent not under the modulus. An RSA key of three to five primes
   is read, written and worked with, in PKCS #1, JWK (`oth`) and COSE; keys are
   made of two. ML-KEM's, ML-DSA's and SLH-DSA's keys are among them, a case
   for each parameter set (`.MlDsa65`), encrypted PKCS #8 with them. As a JWK

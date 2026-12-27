@@ -3139,9 +3139,9 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   Archives are deterministic ustar; a version is immutable once published;
   yanking hides a version from new resolutions but not from a lock that has
   it. Each entry is signed with ECDSA P-256 (key at `~/.sable/key`, made on
-  first publish, mode 0600); the first publisher's key owns the package, and
-  fetching verifies the owner, the signature and the checksum. `publish`
-  type-checks first, refuses path-only dependencies and a dirty git tree,
+  first publish, mode 0600 from the start, one key where two are made at
+  once); the first publisher's key owns the package, and fetching verifies
+  the owner, the signature and the checksum. `publish` type-checks first, refuses path-only dependencies and a dirty git tree,
   and `--dry-run` lists every file, its size and the checksum. Fetched
   packages are unpacked into `~/.sable/cache`; `vendor` copies them into
   `vendor/`, which builds read first; with the cache or `vendor/` holding

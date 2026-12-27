@@ -31,7 +31,8 @@ in a suffix saying what kind of thing it is:
     a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
-                                              cases, values the payload never has); a union or an optional of an enum may be too
+                                              cases, values the payload never has); a union or an optional of an enum may be too,
+                                              and a union of an empty case, the null, and one that holds a String or an object
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
     M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialized code's: its fields
@@ -1012,23 +1013,32 @@ def _active_case(valobj):
         view = DynamicView(valobj)
         return view.case, view.payload
     raw = _raw(valobj)
+    members = [f.GetName() for f in raw.GetType().GetCanonicalType().get_fields_array()]
+    if members != [raw.GetChildAtIndex(i).GetName() for i in range(raw.GetNumChildren())] and raw.GetLoadAddress() != lldb.LLDB_INVALID_ADDRESS:
+        # Of what a recognizer gave (ThrowRecognizer) lldb keeps the children it shows alone, not these: the value that is there, read again.
+        raw = _raw(raw.CreateValueFromAddress(raw.GetName() or "", raw.GetLoadAddress(), raw.GetType()))
     tag = raw.GetChildMemberWithName("$tag")
     if _canonical_name(valobj).endswith("$niche"):
-        # The others' values are all past the payload's own.
+        # The others' values are all past the payload's own; or the other's is the null, of a payload that is a pointer.
         number, empty = tag.GetValueAsUnsigned(0), {m.GetValueAsUnsigned(): m.GetName() for m in tag.GetType().GetEnumMembers()}
-        if not empty or number >= min(empty):
+        if number in empty or not empty or 0 < min(empty) <= number:
             return empty.get(number), None
         payload = raw.GetChildAtIndex(0)
-        return payload.GetName(), _provided(payload)
+        return _held_by_case(payload.GetName(), payload)
     case = tag.GetValue()
     if case is None or not any(m.GetName() == case for m in tag.GetType().GetEnumMembers()):
         return None, None
     payload = raw.GetChildMemberWithName("$payload").GetChildMemberWithName(case)
     if not payload.IsValid():
         return case, None
+    return _held_by_case(case, payload)
+
+
+def _held_by_case(case, payload):
+    """A case and its payload, out of the box that one which holds its own union is in; no case, where that is no object."""
     if _canonical_name(payload).endswith("$boxed"):
         box = _raw(payload).GetChildMemberWithName("$box")
-        if _metadata_name(valobj.GetProcess(), box.GetValueAsUnsigned(0)) is None:
+        if _metadata_name(payload.GetProcess(), box.GetValueAsUnsigned(0)) is None:
             return None, None
         payload = box.Dereference().GetChildMemberWithName("value")
     return case, _provided(payload)

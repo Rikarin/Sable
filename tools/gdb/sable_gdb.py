@@ -25,7 +25,8 @@ it is:
     a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
-                                              cases, values the payload never has); a union or an optional of an enum may be too
+                                              cases, values the payload never has); a union or an optional of an enum may be too,
+                                              and a union of an empty case, the null, and one that holds a String or an object
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
@@ -760,13 +761,13 @@ def _active_case(value):
     tag = value["$tag"]
     number = _signed(tag)
     if _canonical_name(value).endswith("$niche"):
-        # The others' values are all past the payload's own.
+        # The others' values are all past the payload's own; or the other's is the null, of a payload that is a pointer.
         empty = {f.enumval: f.name for f in tag.type.strip_typedefs().fields()}
         number &= (1 << 8 * tag.type.sizeof) - 1
-        if not empty or number >= min(empty):
+        if number in empty or not empty or 0 < min(empty) <= number:
             return empty.get(number), None
         held = _fields(value.type)[0]
-        return held.name, value[held]
+        return _held_by_case(held.name, value[held])
     case = next((f.name for f in tag.type.strip_typedefs().fields() if f.enumval == number), None)
     if case is None:
         return None, None
@@ -774,7 +775,11 @@ def _active_case(value):
     names = [f.name for f in payload.type.strip_typedefs().fields()]
     if case not in names:
         return case, None
-    payload = payload[case]
+    return _held_by_case(case, payload[case])
+
+
+def _held_by_case(case, payload):
+    """A case and its payload, out of the box that one which holds its own union is in; no case, where that is no object."""
     if _canonical_name(payload).endswith("$boxed"):
         if _metadata_name(_unsigned(payload["$box"])) is None:
             return None, None

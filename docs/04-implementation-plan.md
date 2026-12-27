@@ -3694,7 +3694,9 @@ a `$payload` C union, where a case that holds the union itself is
 `T?$optional` (an optional class is the nullable reference); a union or an
 optional whose other cases are values its payload never has (`Bool?`,
 `Char?`, #4238) → `U$niche`, a C union of the payload, named for its case,
-and `$tag`, an enumeration of the others' values; a closure → `$closure` (`$function`, `$context`); `any P` →
+and `$tag`, an enumeration of the others' values; so is a union of one empty
+case and one that holds a `String` or an object, whose empty case is the null
+(#6469); a closure → `$closure` (`$function`, `$context`); `any P` →
 `any P$existential`. An enum without payloads is a DWARF enumeration; a tuple
 a struct with members `0`, `1`, …; `Char` is `char32_t`. Every class's type,
 and every type the program has metadata of, is also a member of an unread

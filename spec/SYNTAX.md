@@ -2427,8 +2427,12 @@ switch exitCode {                  // an Int?
 ```
 
 A cast and an `is` take a type and stop at an operator: `y as Int & mask` is
-`(y as Int) & mask`, and so with `|`, and with `<` and a conditional's `?` that
-have a space before them. A union is in parentheses there, `u as? (Dog | Int)`,
+`(y as Int) & mask`, and so with `|`, and with a conditional's `?` that has a
+space before it. A `<` after the type opens its type arguments where it would
+after a name (lexical.md §7), or where it touches the type and a `>` closes it
+with no operand after:
+`x as? Box<Int> ?? b` casts, and `x as Int<4`, `x as Int < y` and
+`x as Int<y && z>w` compare. A union is in parentheses there, `u as? (Dog | Int)`,
 and so is a composition, `x is (A & B)`, unless it follows its `any`,
 `x as any A & B`; a reference's `&` touches its type, `x as Int&`.
 

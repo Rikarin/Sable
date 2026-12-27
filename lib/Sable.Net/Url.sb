@@ -19,12 +19,13 @@ import Sable.Text
 ///
 /// `href`, and the text of a URL, are the whole address, with its password.
 /// Its debug text, which a log or a failed test may show, and that of what it
-/// is in, has `***` for the password, as `redacted` has.
+/// is in, is what `redacted` gives: `***` for the user and the password, and
+/// for the values in the query.
 ///
 /// ```sable
 /// let ours = try! Url.parse("https://user:s3cret@example.com/")
 /// assert("\(ours)" == "https://user:s3cret@example.com/" && ours.href == "\(ours)")
-/// assert("\(ours:?)" == "Url(\"https://user:***@example.com/\")")
+/// assert("\(ours:?)" == "Url(\"https://***@example.com/\")")
 /// ```
 public struct Url {
     /// The scheme, lower-cased, without its ':'.
@@ -130,72 +131,132 @@ public struct Url {
     /// The whole URL, written as the standard serializes it.
     public var href: String => serialize(excludingFragment: false)
 
-    /// The whole URL with `***` for its password, if it has one: for a log
-    /// or an error, and not to be requested.
+    /// The URL for a log or an error, and not to be requested: `***` for all
+    /// that says who asks, before the host's '@' (a password, or a user, which
+    /// is where some services take a token), and for the value of each
+    /// parameter in its query and its fragment, as any may be a key, a code or
+    /// a signature. An opaque path has `***` up to its last '@' too, but for a
+    /// `mailto`'s. The scheme, host, port and path, the parameters' names,
+    /// and a fragment with no parameters are as they are; so a secret in a
+    /// path, or a parameter that is nothing but its name, is shown.
     ///
     /// ```sable
-    /// assert(try! Url.parse("https://user:s3cret@example.com/a").redacted == "https://user:***@example.com/a")
-    /// assert(try! Url.parse("https://example.com/a").redacted == "https://example.com/a")
+    /// assert(try! Url.parse("https://user:s3cret@example.com/a").redacted == "https://***@example.com/a")
+    /// assert(try! Url.parse("https://t0ken@example.com/a").redacted == "https://***@example.com/a")
+    /// assert(try! Url.parse("https://example.com:8080/a?page=2&sig=x#top").redacted == "https://example.com:8080/a?page=***&sig=***#top")
     /// ```
     public var redacted: String {
         get {
-            if password.isEmpty {
-                return href
+            var shown = self
+            if !username.isEmpty || !password.isEmpty {
+                shown.username = "***"
+                shown.password = ""
             }
 
-            var shown = self
-            shown.password = "***"
+            // Not of a scheme that is known, as "user:password@host" is not,
+            // nor "jdbc:postgresql://user:password@host/db": an address of
+            // mail has an '@' of its own.
+            if let opaque = opaquePath, scheme != "mailto", let at = opaque.lastIndex(of: '@') {
+                shown.opaquePath = "***" + opaque[at...].toString()
+            }
+
+            shown.query = query.map { Url.hidingValues($0) }
+            shown.fragment = fragment.map { Url.hidingValues($0) }
             return shown.href
         }
     }
 
-    /// The text with `***` for the password a URL would have there, be it one
-    /// or not: for an error about a text that may be none. A URL with a
-    /// password is as `redacted` has it, and one without is the text as it is.
-    /// Where it is none, all up to the last '@' is taken for the password, as
-    /// an unencoded '/' in one is what makes it none.
+    /// The text as `redacted` has a URL, be it one or not: for an error about
+    /// a text that may be none, or the target of a request. One with nothing
+    /// to hide is as it is. Where it is no URL, all up to the last '@' is
+    /// taken for who asks, as an unencoded '/' in a password is what makes it
+    /// none; but for a path, which begins with one '/'. Where a '?' or a '#'
+    /// is before that '@', either may be in a secret, and no more than the
+    /// scheme is shown.
     ///
     /// ```sable
-    /// assert(Url.redact("https://user:s3/cret@example.com") == "https://user:***@example.com")
+    /// assert(Url.redact("https://user:s3/cret@example.com") == "https://***@example.com")
+    /// assert(Url.redact("/orders/@me?key=s3cret") == "/orders/@me?key=***")
     /// assert(Url.redact("not a URL") == "not a URL")
     /// ```
     public static fn redact(_ text: String) -> String {
-        if !text.contains("@") {
+        if !text.contains("@") && !text.contains("=") {
             return text
         }
 
         if let url = try? Url.parse(text) {
-            return url.password.isEmpty ? text : url.redacted
+            let shown = url.redacted
+            return shown == url.href ? text : shown
         }
 
         // After the scheme, if there is one, and the slashes.
         let bytes = text.utf8
+        let isSlash = { (byte: U8) in byte == 0x2F || byte == 0x5C }
         var start = 0
-        while start < bytes.count && bytes[start] != 0x3A && bytes[start] != 0x2F && bytes[start] != 0x5C && bytes[start] != 0x40 {
+        while start < bytes.count && bytes[start] != 0x3A && !isSlash(bytes[start]) && bytes[start] != 0x3F && bytes[start] != 0x23 && bytes[start] != 0x40 {
             start += 1
         }
 
-        if start < bytes.count && bytes[start] == 0x3A && start + 1 < bytes.count && (bytes[start + 1] == 0x2F || bytes[start + 1] == 0x5C) {
+        if start + 1 < bytes.count && bytes[start] == 0x3A && isSlash(bytes[start + 1]) {
             start += 1
-        } else if start == bytes.count || bytes[start] == 0x3A || bytes[start] == 0x40 {
+        } else if start > 0 {
             start = 0
         }
 
-        while start < bytes.count && (bytes[start] == 0x2F || bytes[start] == 0x5C) {
+        let slashes = start
+        while start < bytes.count && isSlash(bytes[start]) {
             start += 1
         }
 
-        var end = bytes.count - 1
-        while end > start && bytes[end] != 0x40 {
-            end -= 1
+        var parameters = start
+        while parameters < bytes.count && bytes[parameters] != 0x3F && bytes[parameters] != 0x23 {
+            parameters += 1
         }
 
-        var colon = start
-        while colon < end && bytes[colon] != 0x3A {
-            colon += 1
+        var at = bytes.count - 1
+        while at > start && bytes[at] != 0x40 {
+            at -= 1
         }
 
-        return colon >= end ? text : textOf(text, 0, colon + 1) + "***" + textOf(text, end, bytes.count)
+        var shown = ""
+        let isPath = slashes == 0 && start == 1
+        if at > start && !isPath {
+            shown = textOf(text, 0, start) + "***"
+            if parameters < at {
+                return shown
+            }
+
+            start = at
+        } else {
+            start = 0
+        }
+
+        return shown + textOf(text, start, parameters) + hidingValues(textOf(text, parameters, bytes.count))
+    }
+
+    // The parameters with `***` for the value of each that has one.
+    static fn hidingValues(_ parameters: String) -> String {
+        if !parameters.contains("=") {
+            return parameters
+        }
+
+        let shown = TextBuilder()
+        var isValue = false
+        for letter in parameters {
+            if letter == '&' || letter == '#' {
+                isValue = false
+            }
+
+            if !isValue {
+                shown.append(letter)
+                if letter == '=' {
+                    isValue = true
+                    shown.append("***")
+                }
+            }
+        }
+
+        return shown.build()
     }
 
     /// The scheme and ':', as a browser's `protocol`.
@@ -551,7 +612,7 @@ extension Url: Formattable {
 }
 
 extension Url: Debug {
-    /// `Url("…")`, with `***` for the password.
+    /// `Url("…")`, as `redacted` has it.
     public fn debugDescription() -> String {
         return "Url(\"" + redacted + "\")"
     }

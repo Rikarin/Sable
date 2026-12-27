@@ -5967,12 +5967,36 @@ So are the fields that `secretHeaders` names, whatever their case, in the
 debug text of what names them: an `HttpRequest`, a `WebSocketOptions`, an
 `HttpClientOptions` or an `HttpClient` (#6479).
 
-The password of a `Url` is `***` too (#6478): in its debug text (`"\(url:?)"`,
-and that of what it is in, as a request, a proxy or a list of URLs), in a
-`UrlError`'s text and in the messages of the library that name a URL.
-`url.href`, and `"\(url)"`, are the whole address, with the password, and what
-is sent has not changed. `url.redacted` is the address for a log, and
-`Url.redact(text)` that of a text which may be no URL.
+A URL has one rule (#6478, #6516): `***` stands for all before the host's
+`@`, a user with no password too, as that is where some services take a
+token, and for the value of every parameter of its query and of its fragment.
+It is every parameter's, and not those of names that say a secret, as no list
+has them all (`sig`, `code`, `X-Amz-Signature`). The scheme, the host, the
+port, the path and the parameters' names stay, which is what an error is read
+for. So `https://t0ken@example.com:8443/a?page=2&key=x` is
+`https://***@example.com:8443/a?page=***&key=***`. `url.redacted` is that
+text, and `Url.redact(text)` that of a text which may be no URL, or of a
+request's target.
+
+It is a `Url`'s debug text (`"\(url:?)"`, and that of what it is in, as a
+request, a proxy or a list of URLs), a `UrlError`'s text, and what the
+messages of the library that name a URL have; and that of the target of an
+`HttpServerRequest`, an `Http1RequestHead` or an `OpenApiRequest`, of the
+query of a `RequestResource`, of the `Location`, `Content-Location` and
+`Referer` of an `HttpHeaders`, and of where a `CreatedResult`, an
+`ActionResult` or `AuthenticationProperties` leads. `url.href`, and
+`"\(url)"`, are the whole address, and what is sent has not changed.
+
+Shown on purpose: a path, whatever is in it (a webhook's address is a secret,
+and has no more to tell it by), a parameter that is only a name, a fragment
+with no parameters, the address of a `mailto`, and a `QueryItem`, which a
+program has taken out of its URL. The logs of requests
+(`HttpLoggingHandler`, `HttpLoggingMiddleware`, `RequestLoggingMiddleware`)
+have no query, not its names either, and the spans of requests `*` for it;
+`logQuery` and `recordsUrlQuery`, which are off, put it there whole.
+`DeveloperExceptionPageMiddleware` answers with the query to who sent it. A
+program that is started, and what `Process.open` opens, are named whole in a
+`ProcessError`.
 
 What holds credentials of its own hides them by the same rule (#6487):
 `BearerTokenHandler`, `BasicAuthHandler`, `DigestAuthHandler` and an

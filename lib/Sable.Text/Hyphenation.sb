@@ -73,11 +73,15 @@ public struct Hyphenator {
     }
 
     /// Where the word may be broken with a hyphen, in order: the index of
-    /// the scalar each break comes before. None that leaves fewer letters
-    /// (scalars) before it than 'leastBefore' or the language's, whichever
+    /// the scalar each break comes before. As TeX has it, a word ends at what
+    /// is no letter (nor a mark on one): an apostrophe (' or U+2019), a '-',
+    /// a full stop, a digit. "project's" is so "project", which has no
+    /// break, and "well-known" two words, with no break beside the '-',
+    /// where a line may end without a hyphen. None that leaves fewer letters
+    /// (scalars) of its word before it than 'leastBefore' or the language's, whichever
     /// is more, or fewer after it than 'leastAfter' or the language's (CSS's
     /// `hyphenate-limit-chars`). A word of more than 62 scalars, as TeX
-    /// has it, is not broken. Nothing is allocated but the answer, a word of
+    /// has it, is not broken. For one word, nothing is allocated but the answer, a word of
     /// a larger text given as a slice of it among them.
     ///
     /// ```sable
@@ -88,41 +92,62 @@ public struct Hyphenator {
     /// assert(text[place...] == "ble")
     /// assert(english.breaks(in: "table", leastAfter: 4).isEmpty)
     /// assert(english.breaks(in: "project").isEmpty)
+    /// assert(english.breaks(in: "project's").isEmpty && english.breaks(in: "well-known").isEmpty)
     /// ```
     public fn breaks(in word: some StringProtocol, leastBefore: Int = 0, leastAfter: Int = 0) -> String.Index[] {
         return self.places(word.asSubstring, leastBefore, leastAfter)
     }
 
     /// The places of `breaks(in:)`, in the string the word is a slice of.
-    fn places(_ word: Substring, _ leastBefore: Int, _ leastAfter: Int) -> String.Index[] {
+    fn places(_ text: Substring, _ leastBefore: Int, _ leastAfter: Int) -> String.Index[] {
         let before = leastBefore > self.leastBefore ? leastBefore : self.leastBefore
         let after = leastAfter > self.leastAfter ? leastAfter : self.leastAfter
-        // The word between two '.', in lower case, each scalar's place in
-        // the alphabet (255 where it is not one), and where each begins
-        // from the word's start: vectors, as registers, so that nothing is allocated.
+        var breaks: String.Index[] = []
+        // The word being read, between two '.', in lower case, each scalar's
+        // place in the alphabet (255 where it is not one), and where each
+        // begins from the word's start: vectors, as registers, so that
+        // nothing is allocated.
         var letters = SIMD<U32, 64>()
         var places = SIMD<U8, 64>()
         var starts = SIMD<U8, 64>()
         letters[0] = 0x2E
         places[0] = 0
         var count = 0
-        let origin = word.startIndex.utf8Offset
-        var index = word.startIndex
-        while index < word.endIndex {
-            if count == 62 {
-                return []
+        var origin = 0
+        var index = text.startIndex
+        while index < text.endIndex {
+            let scalar = text[index]
+            let letter = scalar.simpleLowercase.codePoint
+            let place = placeIn(alphabet, letter)
+            if place == 0 || (place == 255 && endsWord(scalar)) {
+                breakWord(origin, &letters, &places, starts, count, before, after, &breaks)
+                count = 0
+            } else {
+                if count == 0 {
+                    origin = index.utf8Offset
+                }
+
+                if count < 62 {
+                    letters[count + 1] = U32(letter)
+                    places[count + 1] = place
+                    starts[count] = U8(index.utf8Offset - origin)
+                }
+
+                count += 1
             }
 
-            let letter = word[index].simpleLowercase.codePoint
-            letters[count + 1] = U32(letter)
-            places[count + 1] = placeIn(alphabet, letter)
-            starts[count] = U8(index.utf8Offset - origin)
-            count += 1
-            index = word.index(after: index)
+            index = text.index(after: index)
         }
 
-        if count < before + after {
-            return []
+        breakWord(origin, &letters, &places, starts, count, before, after, &breaks)
+        return breaks
+    }
+
+    /// Adds the places of one word of 'count' letters, which begins at byte
+    /// 'origin'.
+    fn breakWord(_ origin: Int, _ letters: inout SIMD<U32, 64>, _ places: inout SIMD<U8, 64>, _ starts: SIMD<U8, 64>, _ count: Int, _ before: Int, _ after: Int, _ breaks: inout String.Index[]) {
+        if count > 62 || count < before + after {
+            return
         }
 
         letters[count + 1] = 0x2E
@@ -132,25 +157,26 @@ public struct Hyphenator {
             patternLevels(letters, places, count, &levels)
         }
 
-        // The answer, allocated once: as many as there are odd levels.
+        // The answer, allocated once for one word: as many as there are odd
+        // levels.
         var odd = 0
         for j in before...(count - after) {
             odd += Int(levels[j + 1] % 2)
         }
 
         if odd == 0 {
-            return []
+            return
         }
 
-        var breaks: String.Index[] = []
-        breaks.reserveCapacity(odd)
+        if breaks.isEmpty {
+            breaks.reserveCapacity(odd)
+        }
+
         for j in before...(count - after) {
             if levels[j + 1] % 2 == 1 {
                 breaks.append(String.Index(utf8Offset: origin + Int(starts[j])))
             }
         }
-
-        return breaks
     }
 
     /// The word cut where it may be broken (`breaks(in:)`): its parts.
@@ -308,6 +334,13 @@ fn scalarAt(_ bytes: Utf8View, _ at: Int) -> (Int, Int) {
     }
 
     return (((lead & 0x07) << 18) | ((Int(bytes[at + 1]) & 0x3F) << 12) | ((Int(bytes[at + 2]) & 0x3F) << 6) | (Int(bytes[at + 3]) & 0x3F), 4)
+}
+
+/// Whether the scalar, which the alphabet does not have, ends a word: all
+/// but a letter ('é') and a mark on one.
+fn endsWord(_ scalar: Char) -> Bool {
+    let category = scalar.generalCategory
+    return !category.isLetter && !category.isMark
 }
 
 /// The scalar's place in the alphabet, or 255 where it is not in it.

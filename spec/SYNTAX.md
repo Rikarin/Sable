@@ -3925,9 +3925,11 @@ let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: 
 each path relative to the directory and written with `/`. With `bytes: true`
 last, a file is its bytes as they are, a `U8[]` of literals (a constant,
 in read-only memory), and a directory's files are `(path: String, bytes:
-U8[])`: what is not text, images and fonts, is embedded so. In the glob, `*` is
-any run of characters but `/`, `?` one of them, and `**/` any number of
-directories. Paths are relative to the directory of the file that embeds them,
+U8[])`: what is not text, images and fonts, is embedded so. The glob is
+`Sable.IO`'s `Glob`, and matches what it matches: `*` is any run of characters
+in a name, `?` any one, `[a-z]` one of those, `{md,txt}` either, and `**` any
+number of directories, or, at the end, everything inside. One that `Glob`
+refuses is S3690, and one that matches no file a warning (S3691). Paths are relative to the directory of the file that embeds them,
 and named by string literals. A file that is not there or is not UTF-8 (where
 its text is embedded), and a
 file that is not on disk itself (one made in memory, or the standard library's,

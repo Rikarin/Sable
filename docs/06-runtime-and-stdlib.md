@@ -2629,8 +2629,10 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   generator (docs/08) as Sable has no run-time proxies. Its `on` names the
   calls of a member that `Matcher`s match — `.any` (the default), `.equal(x)`,
   `.matching { … }`, `.equivalent(to:)`, `.not(m)`; or values alone, where
-  every parameter is Equatable — to stub them, `.returns(v)`, `.throwing(e)`,
-  `.does { arguments in … }` (which may wait), answered in turn, the last
+  every parameter is Equatable, an optional or an array of such included (a
+  tuple is not Equatable, and takes a matcher) — to stub them,
+  `.returns(v)`, `.throwing(e)`, `.does { arguments in … }` (which may wait),
+  answered in turn, the last
   again. Of a method overloaded by its parameter's type, a value says which,
   or a matcher with its type, `on.get(Matcher<Int>.any)`: `on.get()` and
   `on.get(.any)` are ambiguous. And to verify them, `.verify(.once)` with `Times`, `.arguments`,

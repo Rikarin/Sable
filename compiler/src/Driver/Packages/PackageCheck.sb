@@ -14,6 +14,17 @@ import Sable.Collections
 import Sable.IO
 import Sable.Time
 
+/// What checking a member said (PackageBuilder.checkMember).
+struct MemberCheck {
+    let errors: String[]
+    let warnings: String[]
+
+    /// Those of both that the lints said; none ran on what does not compile.
+    var lints: String[] = []
+
+    var said: (errors: String[], warnings: String[]) => (errors: errors, warnings: warnings)
+}
+
 extension PackageBuilder {
     /// The directories of a package's own files 'sable test' builds with
     /// its library; 'sable bench' builds 'benches/' alone (#1213).
@@ -161,7 +172,7 @@ extension PackageBuilder {
             // wrong with the code.
             var errors = try PackageBuilder.denied(graph, member, bins, request, runtime, optimize: false)
             let (found, warnings) = request.bin == none
-                ? try PackageBuilder.checkMember(workspace, graph, member, generated, timings)
+                ? (try PackageBuilder.checkMember(workspace, graph, member, generated, timings)).said
                 : try PackageBuilder.checkBinaries(graph, member, bins, generated, timings)
             errors.append(contentsOf: found)
             if found.isEmpty {
@@ -242,12 +253,24 @@ extension PackageBuilder {
     /// itself is answered by that. One that may is checked by itself, as is
     /// each where the whole has an error: a library that uses a name only a
     /// test declares does not compile.
-    static fn checkMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ timings: BuildTimings?) throws(PackageError) -> (errors: String[], warnings: String[]) {
+    ///
+    /// 'sable lint' goes by it too, and says the lints: 'given' is then what
+    /// the generators wrote for the tests, run already, and 'levels' the
+    /// command line's, over the member's; what is said at those is not kept.
+    static fn checkMember(
+        _ workspace: Workspace,
+        _ graph: PackageGraph,
+        _ member: LocalPackage,
+        _ generated: GeneratedSources,
+        _ timings: BuildTimings?,
+        tests given: GeneratedSources? = none,
+        levels: (name: String, level: LintLevel)[] = []
+    ) throws(PackageError) -> MemberCheck {
         // With the dev-dependencies' generators, which may say that the
         // tests are wrong: the rest is checked without them.
-        var tests: GeneratedSources? = none
+        var tests = given
         var found: String[] = []
-        if !PackageBuilder.testFiles(member).isEmpty {
+        if tests == none && !PackageBuilder.testFiles(member).isEmpty {
             let made = PackageGenerators.run(graph, member.name, dev: true, optimize: false, timings: timings)
             found = made.errors
             tests = found.isEmpty ? made : none
@@ -255,7 +278,7 @@ extension PackageBuilder {
 
         // Unchanged sources, the same lints: the same answer, read rather
         // than worked out again.
-        let lints = member.manifest.lints.configuration
+        let lints = member.manifest.lints.configuration.with(levels)
         var started = BuildTimings.start(timings)
         graph.reads?.forgetNodes()
         let plan = try PackageLints.of(graph, member, generated, tests: tests)
@@ -264,7 +287,7 @@ extension PackageBuilder {
             // Such as lib/, whose files are the toolchain's and no
             // package's: a check that looked at nothing says so (#1709).
             GlobalOptions.status("    Nothing to check: package '\(member.name)' has no src/, tests/ or benches/ files (\(member.directory)); 'sable check .' checks the files of a folder")
-            return (errors: found, warnings: [])
+            return MemberCheck(errors: found, warnings: [])
         }
 
         started = BuildTimings.start(timings)
@@ -278,7 +301,7 @@ extension PackageBuilder {
         let alone = plan.apart.map { "\($0.files[0].path):\($0.linted.map { $0.path }.joined(separator: ","))" }.joined(separator: ";")
         let key = ResultCache.key(all, "check|\(graph.builds?.triple ?? "host")|\(lints.fingerprint)|\(plan.together.linted.map { $0.path }.joined(separator: ","))|\(alone)")
         let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName(member.name) + ".json")
-        let hit = found.isEmpty ? ResultCache.read(cached, key) : none
+        let hit = found.isEmpty && levels.isEmpty ? ResultCache.read(cached, key) : none
         BuildTimings.end(timings, "result cache", started)
         let fieldsPath = cached + ".key"
         let fields = ResultCache.fields(all, "\(graph.builds?.triple ?? "host")", lints.fingerprint)
@@ -290,7 +313,7 @@ extension PackageBuilder {
         }
 
         if let known = hit {
-            return known
+            return MemberCheck(errors: known.errors, warnings: known.warnings, lints: known.lints)
         }
 
         // Those not parsed for the generators, several at a time.
@@ -364,6 +387,15 @@ extension PackageBuilder {
             checks[i] = checked
         }
 
+        // The whole's lints first, as 'sable lint' says them.
+        var linted: String[] = []
+        for check in [[whole], checks.compactMap({ $0 })].joined() {
+            if let lints = check.lints {
+                linted.append(contentsOf: lints.errors)
+                linted.append(contentsOf: lints.warnings)
+            }
+        }
+
         for check in checks {
             if let said = check {
                 say(said.errors, said.warnings)
@@ -372,14 +404,14 @@ extension PackageBuilder {
         }
 
         say(whole.lints?.errors ?? [], whole.lints?.warnings ?? [])
-        if tests != none || PackageBuilder.testFiles(member).isEmpty {
+        if levels.isEmpty && (tests != none || PackageBuilder.testFiles(member).isEmpty) {
             started = BuildTimings.start(timings)
-            ResultCache.write(cached, key, found, warnings)
+            ResultCache.write(cached, key, found, warnings, lints: linted)
             IncrementalBuild.writeFields(fieldsPath, key, fields)
             BuildTimings.end(timings, "result cache", started)
         }
 
-        return (errors: found, warnings: warnings)
+        return MemberCheck(errors: found, warnings: warnings, lints: linted)
     }
 
     /// The files of 'program' that are 'files', read the same; none where

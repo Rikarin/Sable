@@ -5197,10 +5197,14 @@ the declarations but cannot read, write or run anything.
   writes the comment for the line, the declaration or the file.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
-- `sable lint` runs the lints without the rest of the check, and
-  `sable lint <paths>` over some files: inside a package its own files are
-  compiled with it and have its manifest's levels (`sable lint tests`), and
-  files outside one, or run from outside it, are a program of their own.
+- `sable lint` in a package is `sable check` with only the lints said: it
+  shares the work between the package's programs and keeps its answer in
+  `target/check/` as the check does, each for the other (#3099). So a package
+  with an error of any kind is not linted. Levels given on the command line
+  are worked out anew. `sable lint <paths>` runs the lints over some files:
+  inside a package its own files are compiled with it and have its manifest's
+  levels (`sable lint tests`), and files outside one, or run from outside it,
+  are a program of their own.
 - The library, the binaries and the tests are linted as one program, so what
   only the tests or one binary uses is not unused. A binary that declares a
   name another binary or a test of its module declares (two with a `main`),

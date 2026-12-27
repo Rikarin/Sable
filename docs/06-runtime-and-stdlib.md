@@ -4645,7 +4645,12 @@ $row
   and sends what it left from another). It holds 1 GiB unless told
   (`sizeLimit`), its oldest batches dropped and counted past that, and lets
   go of a batch the sink refuses for good, as the HTTP sinks say of one
-  answered 400, 413, 415 or 422. `flush()` and `close()` wait for the sinks.
+  answered 400, 413, 415 or 422. `flush()` and `close()` wait for the sinks,
+  all at once, for 30 seconds unless told (`timeout`): what a sink has not
+  taken as a close's time is over is given up, counted as failed and said to
+  `SelfLog`, so that no server that stopped reading keeps a program. Those
+  that send have a limit of their own for a batch as well: `SyslogSink` 10
+  seconds, an `HttpClient` 100.
 - **An event cannot look like two.** A text formatter or sink (an output
   template's, syslog's, and `Sable.Diagnostics`' `SimpleLogFormatter` and
   `SystemdLogFormatter`) escapes each control character of a message as it

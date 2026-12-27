@@ -364,6 +364,52 @@ fn syslogToNobodyFails() async {
     expect(failed)
 }
 
+// A server that takes the connection and reads nothing holds a batch up no
+// longer than the timeout, and the next goes to a connection of its own
+// (#4134).
+@test
+fn aSyslogServerThatStopsReadingFailsTheBatch() async throws {
+    let clock = TestClock()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let sink = SyslogSink(listener.localAddress, transport: .Tcp, timeout: .seconds(3), clock: clock)
+    // Batches until the system keeps no more for a reader: some takes one of
+    // any length as it comes, and holds up the next.
+    let long = event("{Body:l}", at: 0, [LogProperty("Body", .Text("x".repeated(2_000_000)))])
+    let sending = Task.spawn { () -> String in
+        while true {
+            do {
+                try await sink.emit([long])
+            } catch {
+                return error.description()
+            }
+        }
+    }
+
+    let silent = try await listener.accept()
+    let timing = Task.spawn {
+        while true {
+            do {
+                try await clock.waitForSleepers()
+            } catch {
+                return
+            }
+
+            await clock.advance(by: .seconds(3))
+        }
+    }
+
+    let said = await sending.value
+    timing.cancel()
+    await timing.value
+    expect(said.hasSuffix(" the server did not take them within 3s"), said)
+    try await sink.emit([event("after", at: 0)])
+    let stream = try await listener.accept()
+    expect(String.fromUtf8Lossy(try await stream.read(upTo: 4096)).hasSuffix("after"))
+    silent.close()
+    stream.close()
+    listener.close()
+}
+
 // Each event is a line of its own, to a file as to the console, whether or
 // not its formatter ends one.
 @test

@@ -170,6 +170,7 @@ public final class LogDelivery: Sendable {
     let counts: LogDeliveryCounts
     let worker: Task<Void>
     let ticker: Task<Void>?
+    let sleep: any LogSleeper
 
     init(_ sink: any LogEventSink, _ batching: LogBatching, _ minimumLevel: LevelSwitch?, _ durable: DurableLogBuffer?, _ sleep: any LogSleeper) {
         self.sink = sink
@@ -185,12 +186,15 @@ public final class LogDelivery: Sendable {
         self.staged = staged
         self.queue = queue
         self.counts = counts
+        self.sleep = sleep
         let size = batching.size < 1 ? 1 : batching.size
         let waits = batching.period != none
         worker = Task.detached {
             // A sink's own requests are not traced or measured.
             await Instrumentation.suppressed {
                 var batch: LogEvent[] = []
+                // Whether the sink did not take the batch before.
+                var fails = false
                 if let buffer = durable {
                     _ = await LogDelivery.resend(buffer, sink, batching, counts, sleep)
                 }
@@ -205,7 +209,7 @@ public final class LogDelivery: Sendable {
                         for event in taken {
                             batch.append(event)
                             if batch.count >= size {
-                                await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
+                                fails = await LogDelivery.ship(batch, sink, batching, durable, counts, sleep, after: fails)
                                 batch = []
                             }
                         }
@@ -214,13 +218,13 @@ public final class LogDelivery: Sendable {
                     match item {
                         case .Wake => {
                             if !waits && !batch.isEmpty {
-                                await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
+                                fails = await LogDelivery.ship(batch, sink, batching, durable, counts, sleep, after: fails)
                                 batch = []
                             }
                         }
                         case .Tick => {
                             if !batch.isEmpty {
-                                await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
+                                fails = await LogDelivery.ship(batch, sink, batching, durable, counts, sleep, after: fails)
                                 batch = []
                             } else if let buffer = durable {
                                 _ = await LogDelivery.resend(buffer, sink, batching, counts, sleep)
@@ -228,7 +232,7 @@ public final class LogDelivery: Sendable {
                         }
                         case .Flush(let done) => {
                             if !batch.isEmpty {
-                                await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
+                                fails = await LogDelivery.ship(batch, sink, batching, durable, counts, sleep, after: fails)
                                 batch = []
                             }
 
@@ -239,7 +243,7 @@ public final class LogDelivery: Sendable {
 
                 batch.append(contentsOf: LogDelivery.take(staged))
                 if !batch.isEmpty {
-                    await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
+                    _ = await LogDelivery.ship(batch, sink, batching, durable, counts, sleep, after: fails)
                 }
             }
         }
@@ -323,35 +327,73 @@ public final class LogDelivery: Sendable {
         }
     }
 
-    // Whether what was queued before has been given to the sink.
-    fn flush() async -> Bool {
-        let done = Oneshot<Bool>()
-        if await queue.send(.Flush(done)) != .Sent {
-            return false
+    // Whether what was queued before has been given to the sink, within the
+    // limit.
+    fn flush(within limit: Duration?) async -> Bool {
+        let queue = self.queue
+        let (taken, isOver) = await limited(limit, sleep) {
+            let done = Oneshot<Bool>()
+            if await queue.send(.Flush(done)) != .Sent {
+                return false
+            }
+
+            return (await done.receive()) ?? false
         }
 
-        return (await done.receive()) ?? false
+        if isOver && !taken, let most = limit {
+            SelfLog.write("a sink had not taken what was logged \(most) after a flush")
+        }
+
+        return taken
     }
 
-    fn close() async {
+    // What was queued given to the sink within the limit, and the task ended.
+    // What the sink has not taken by then is given up, and counted; a sink
+    // that goes on all the same is not waited for.
+    fn close(within limit: Duration?) async {
         queue.close()
+        if let most = limit, !(await ended(within: most)) {
+            SelfLog.write("a sink had not taken what was logged \(most) after its pipeline was closed: the rest is given up")
+            worker.cancel()
+            if !(await ended(within: LogDelivery.lastWait)) {
+                let left = LogDelivery.take(staged).count
+                counts.dropped.add(left)
+                SelfLog.write("a sink goes on though it is canceled: it is waited for no longer, and \(left) events behind what it has are dropped")
+                ticker?.cancel()
+                return
+            }
+        }
+
         await worker.value
         ticker?.cancel()
     }
 
+    // How long a canceled sink may take to notice.
+    static var lastWait: Duration => .seconds(1)
+
+    // Whether the task ended within the time, which is as long where the
+    // caller is canceled.
+    fn ended(within limit: Duration) async -> Bool {
+        let sleep = self.sleep
+        let timer = Task.detached { _ = try? await sleep.sleep(limit) }
+        let first = await whenAny([worker, timer])
+        timer.cancel()
+        return first.index == 0
+    }
+
     // The batch given to the sink — kept in the buffer first, where there
     // is one, and taken out once the sink has it — the batches the buffer
-    // kept before it sent first.
+    // kept before it sent first: whether the sink did not take it. One is not
+    // tried where the close's time is over; nor where main has returned and
+    // the sink did not take the one before ('after'), as a program is not kept
+    // for each of those queued to fail in turn.
     static fn ship(
         _ batch: LogEvent[], _ sink: any LogEventSink, _ batching: LogBatching, _ durable: DurableLogBuffer?, _ counts: LogDeliveryCounts,
-        _ sleep: any LogSleeper
-    ) async {
+        _ sleep: any LogSleeper, after fails: Bool
+    ) async -> Bool {
+        let isGivenUp = Task.isCanceled || fails && ProgramEnd.hasBegun
         guard let buffer = durable else {
-            if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
-                counts.failed.add(left.count)
-            }
-
-            return
+            return await LogDelivery.sendOrCount(batch, sink, batching, counts, sleep, isGivenUp)
         }
 
         var dropped = 0
@@ -360,14 +402,33 @@ public final class LogDelivery: Sendable {
         if !isKept {
             // Where the buffer cannot keep it, it is sent as it would be
             // with none.
-            if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
-                counts.failed.add(left.count)
-            }
-
-            return
+            return await LogDelivery.sendOrCount(batch, sink, batching, counts, sleep, isGivenUp)
         }
 
-        _ = await LogDelivery.resend(buffer, sink, batching, counts, sleep)
+        if isGivenUp {
+            return true
+        }
+
+        return !(await LogDelivery.resend(buffer, sink, batching, counts, sleep))
+    }
+
+    // The batch sent, or given up, what is left of it counted as failed:
+    // whether any was.
+    static fn sendOrCount(
+        _ batch: LogEvent[], _ sink: any LogEventSink, _ batching: LogBatching, _ counts: LogDeliveryCounts, _ sleep: any LogSleeper, _ isGivenUp: Bool
+    ) async -> Bool {
+        if isGivenUp {
+            SelfLog.write("\(batch.count) events are given up: the sink did not take those before them")
+            counts.failed.add(batch.count)
+            return true
+        }
+
+        if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
+            counts.failed.add(left.count)
+            return true
+        }
+
+        return false
     }
 
     // The buffer's batches sent, oldest first, until one fails: whether

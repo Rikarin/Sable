@@ -320,36 +320,41 @@ final class LogPipelineCore: Sendable {
         }
     }
 
-    fn flush() async -> Bool {
-        var all = true
-        for destination in destinations {
-            match destination {
-                case .Delivery(let delivery) => {
-                    if !(await delivery.flush()) {
-                        all = false
-                    }
-                }
-                case .Sub(let inner) => {
-                    if !(await inner.flush()) {
-                        all = false
-                    }
-                }
-            }
+    // The sinks at once: one that takes nothing keeps none of the others
+    // waiting.
+    fn flush(within limit: Duration?) async -> Bool {
+        let deliveries = self.deliveries
+        if deliveries.count == 1 {
+            return await deliveries[0].flush(within: limit)
         }
 
-        return all
+        return await withTaskGroup(of: Bool.self) { group in
+            for delivery in deliveries {
+                group.spawn { await delivery.flush(within: limit) }
+            }
+
+            var all = true
+            while let taken = await group.next() {
+                all = all && taken
+            }
+
+            return all
+        }
     }
 
-    fn close() async {
-        for destination in destinations {
-            match destination {
-                case .Delivery(let delivery) => {
-                    await delivery.close()
-                }
-                case .Sub(let inner) => {
-                    await inner.close()
-                }
+    fn close(within limit: Duration?) async {
+        await withTaskGroup(of: Void.self) { group in
+            for delivery in deliveries {
+                group.spawn { await delivery.close(within: limit) }
             }
+        }
+    }
+
+    var deliveries: LogDelivery[] {
+        get {
+            var all: LogDelivery[] = []
+            deliveries(into: &all)
+            return all
         }
     }
 
@@ -372,7 +377,9 @@ final class LogPipelineCore: Sendable {
 /// minimum costs a load and a comparison; above it, the template is found
 /// in the cache, its values captured, and the event queued for each sink,
 /// none of them waited for. `flush()` waits until the sinks have what was
-/// logged before it; `close()` does, and stops their tasks.
+/// logged before it; `close()` does, and stops their tasks. Neither waits
+/// for ever: a sink that takes nothing is given up on after 30 seconds, or
+/// the `timeout` given.
 ///
 /// `forContext(_:)` is the pipeline of a source ("SourceContext"), its
 /// minimum level that source's; `sink` is the pipeline as a
@@ -513,34 +520,37 @@ public final class LogPipeline: Sendable {
         }
     }
 
-    /// Waits until every sink has been given what was logged before:
-    /// whether each was.
+    /// Waits until every sink has been given what was logged before, or the
+    /// timeout is over, on the pipeline's clock: whether each was. What a sink
+    /// has not taken by then stays queued for it. With no timeout it waits for
+    /// as long as it takes.
     @discardable
-    public fn flush() async -> Bool {
-        return await core.flush()
+    public fn flush(timeout: Duration? = Duration.seconds(30)) async -> Bool {
+        return await core.flush(within: timeout)
     }
 
     /// `flush()`, from code that is not async: the calling thread blocks
     /// until it is done, as `Thread.blockOn` blocks it — so not on a thread
     /// that runs tasks, where async code awaits `flush()` instead.
-    public fn flushNow() {
+    public fn flushNow(timeout: Duration? = Duration.seconds(30)) {
         let pipeline = self
-        _ = Thread.blockOn { await pipeline.flush() }
+        _ = Thread.blockOn { await pipeline.flush(timeout: timeout) }
     }
 
     /// Flushes, and stops the sinks' tasks: what is logged after is
-    /// dropped.
-    public fn close() async {
-        await core.close()
+    /// dropped. What a sink has not taken once the timeout is over is given
+    /// up: its `emit` is canceled, what is left is counted as failed (it stays
+    /// in a `DurableLogBuffer`), and `SelfLog` says so. With no timeout it
+    /// waits for as long as it takes.
+    public fn close(timeout: Duration? = Duration.seconds(30)) async {
+        await core.close(within: timeout)
     }
 
     /// The sinks' deliveries, this pipeline's and its sub-loggers': their
     /// counts of events emitted, dropped and failed.
     public var deliveries: LogDelivery[] {
         get {
-            var all: LogDelivery[] = []
-            core.deliveries(into: &all)
-            return all
+            return core.deliveries
         }
     }
 
@@ -954,6 +964,33 @@ protocol LogSleeper: Sendable {
     // The wait before another try: from half of this to all of it, drawn, so
     // that programs that met one outage do not all come back at once.
     fn backOff(_ most: Duration) async throws
+}
+
+// What the body gives, and whether the time was over first: it is canceled
+// then, and waited for, as a child is.
+fn limited<T: Sendable>(_ limit: Duration?, _ sleep: any LogSleeper, _ body: @Sendable async () -> T) async -> (value: T, isOver: Bool) {
+    guard let most = limit else {
+        return (value: await body(), isOver: false)
+    }
+
+    return await withTaskGroup(of: T?.self) { group in
+        group.spawn { await body() }
+        group.spawn {
+            _ = try? await sleep.sleep(most)
+            return none
+        }
+
+        let first = await group.next()!
+        group.cancelAll()
+        if let value = first {
+            return (value: value, isOver: false)
+        }
+
+        // The timer of a canceled task ends early.
+        let isOver = !Task.isCanceled
+        let last = await group.next()!
+        return (value: last!, isOver: isOver)
+    }
 }
 
 struct ClockSleeper<C: Clock>: LogSleeper {

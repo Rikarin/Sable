@@ -467,6 +467,11 @@ public enum SyslogTransport: Sendable {
     Tcp
 }
 
+// Why a batch was not sent; none where it was.
+struct SyslogFailure: Sendable {
+    let error: LogSinkError?
+}
+
 /// A sink that sends each event to a syslog server as an RFC 5424
 /// message: its priority of the facility and the level, the time, the
 /// host, the application, the process, the template's event id as the
@@ -474,6 +479,10 @@ public enum SyslogTransport: Sendable {
 /// error after it. A control character of any of them is escaped as
 /// Sable.Diagnostics' `LogText` escapes it, a line break as "\n", so that a
 /// server that writes messages to a file writes each on one line.
+///
+/// A batch is sent within the timeout, a connection made for it among that,
+/// or it fails, as with a server that takes a connection and reads nothing.
+/// The connection is then dropped, and the batch tried again on another.
 ///
 /// ```sable
 /// let event = LogEvent(level: .Warning, template: "Disk {Name} low", properties: [LogProperty("Name", .Text("sda"))],
@@ -487,17 +496,54 @@ public final class SyslogSink: LogEventSink {
     public let transport: SyslogTransport
     public let facility: Int
     public let application: String
+
+    /// How long a batch may take; none for as long as it does.
+    public let timeout: Duration?
+
+    // The connection kept for the next batch, away while one is sent.
     let connection: Mutex<TcpStream?> = Mutex(none)
+    let sleep: any LogSleeper
 
     /// To the server; facility 16 is local0, the default of most daemons.
-    public init(_ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable") {
+    public init(
+        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable", timeout: Duration? = Duration.seconds(10)
+    ) {
+        self.init(server, transport: transport, facility: facility, application: application, timeout: timeout, clock: MonotonicClock())
+    }
+
+    /// To the server, the timeout measured on the clock.
+    public init<C: Clock>(
+        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable",
+        timeout: Duration? = Duration.seconds(10), clock: C
+    ) {
         self.server = server
         self.transport = transport
         self.facility = facility
         self.application = application
+        self.timeout = timeout
+        sleep = ClockSleeper(clock, { 1 })
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
+        let (failure, isOver) = await limited(timeout, sleep) {
+            do {
+                try await self.send(batch)
+                return SyslogFailure { error: none }
+            } catch {
+                return SyslogFailure { error: error }
+            }
+        }
+
+        if let error = failure.error {
+            if isOver, let most = timeout {
+                throw LogSinkError("syslog \(server): the server did not take them within \(most)")
+            }
+
+            throw error
+        }
+    }
+
+    fn send(_ batch: LogEvent[]) async throws(LogSinkError) {
         let host = Platform.hostName
         let process = Runtime.processId()
         do {
@@ -521,27 +567,45 @@ public final class SyslogSink: LogEventSink {
                 framed.append(contentsOf: bytes)
             }
 
-            let stream = try await stream()
-            do {
-                try await stream.write(framed)
-            } catch {
-                // A connection the server closed is made again, once.
-                connection.withLock { $0 = none }
-                try await self.stream().write(framed)
-            }
+            try await write(framed)
         } catch {
             throw LogSinkError("syslog \(server): \(error.description())")
         }
     }
 
-    fn stream() async throws(IoError) -> TcpStream {
-        if let existing = connection.withLock({ $0 }) {
-            return existing
+    // The bytes written to the connection kept, or to one made. One whose
+    // write fails or is canceled holds a part of them, and is not kept.
+    fn write(_ framed: U8[]) async throws(IoError) {
+        if let kept = kept() {
+            do {
+                try await kept.write(framed)
+                keep(kept)
+                return
+            } catch {
+                kept.close()
+                if Task.isCanceled {
+                    throw error
+                }
+
+                // A connection the server closed is made again, once.
+            }
         }
 
         let made = try await TcpStream.connect(server)
-        connection.withLock { $0 = made }
-        return made
+        try await made.write(framed)
+        keep(made)
+    }
+
+    fn kept() -> TcpStream? {
+        return connection.withLock { held in
+            let was = held
+            held = none
+            return was
+        }
+    }
+
+    fn keep(_ stream: TcpStream) {
+        connection.withLock { $0 = stream }
     }
 
     /// The RFC 5424 message of the event.

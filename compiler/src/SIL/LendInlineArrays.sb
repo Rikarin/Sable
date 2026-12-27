@@ -5,7 +5,7 @@ module Compiler.SIL
 // The C#'s ConditionalWeakTable keyed by module, which keeps the escape
 // summaries per module for the pass, is a list of modules and their
 // summaries. Its HashSet of (block, ended) pairs is two sets of blocks, one
-// for each. Its own InLoop is PromoteToStack.inLoop, which is the same.
+// for each. Its own InLoop is LoopBlocks.
 
 import Sable.Collections
 
@@ -65,16 +65,22 @@ public final class LendInlineArrays: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
-        guard let silModule = function.owningModule, LendInlineArrays.lends(function) else {
+        guard LendInlineArrays.lends(function) else {
+            return
+        }
+
+        run(FunctionEdits(function))
+    }
+
+    fn run(_ edits: FunctionEdits) {
+        let function = edits.function
+        guard let silModule = function.owningModule else {
             return
         }
 
         let summaries = summariesOf(silModule)
         let switches = BlockSwitches(function)
-        let changes = function.blocks.contains(where: { b in
-            b.instructions.contains(where: { ($0 as? BuiltinInst)?.name.hasPrefix("fixed_lend_mut") ?? false })
-        })
-
+        let places = LentPlaces(edits)
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
@@ -83,32 +89,32 @@ public final class LendInlineArrays: SilFunctionPass {
                     continue
                 }
 
-                let uses = Uses(function)
+                let uses = edits.uses
                 let change = view.name == "fixed_lend_mut_copy"
-                guard let used = LendInlineArrays.holders(view, uses, summaries, change) else {
+                guard let used = LendInlineArrays.holders(view, uses, summaries, change, places.loops) else {
                     i += 1
                     continue
                 }
 
                 if change {
                     view.rename("fixed_lend_mut")
-                    LendInlineArrays.uniqueWrites(view, used, uses)
+                    LendInlineArrays.uniqueWrites(view, used, uses, places)
                     i += 1
                     continue
                 }
 
-                if changes && LendInlineArrays.changedMeanwhile(view, used, function) {
+                if LendInlineArrays.changedMeanwhile(view, used, places) {
                     i += 1
                     continue
                 }
 
-                if let keepers = LendInlineArrays.keepers(view.operands[0], function, switches), LendInlineArrays.alive(view, used, keepers) {
+                if let keepers = LendInlineArrays.keepers(view.operands[0], function, switches), LendInlineArrays.alive(view, used, keepers, places) {
                     // Lent from what keeps it.
-                } else if view.name != "string_utf8_bytes", let slot = LendInlineArrays.lentSlot(view, uses), LendInlineArrays.unwritten(view, used, slot, uses) {
+                } else if view.name != "string_utf8_bytes", let slot = places.lentSlot(view, uses), LendInlineArrays.unwritten(view, used, slot, places) {
                     // Lent from the slot itself, past the borrow it was read through.
                     let borrow = view.operands[0]
-                    view.setOperand(0, slot)
-                    LendInlineArrays.dropUnused(borrow, view, uses)
+                    edits.setOperand(view, 0, slot)
+                    LendInlineArrays.dropUnused(borrow, view, uses, edits)
                 } else {
                     i += 1
                     continue
@@ -116,12 +122,13 @@ public final class LendInlineArrays: SilFunctionPass {
 
                 // A guaranteed value now: never destroyed, and copied where it was consumed.
                 view.rename(LendInlineArrays.lent(view.name))
-                LendInlineArrays.borrowUses(view, uses, view.name == "string_utf8_lend")
+                LendInlineArrays.borrowUses(view, uses, view.name == "string_utf8_lend", edits)
+                edits.commit()
                 if view.name == "string_utf8_lend" {
-                    LendInlineArrays.borrowRanges(view, used)
+                    LendInlineArrays.borrowRanges(view, used, edits)
                 }
 
-                i = SilEdit.indexOf(block.instructions, view) + 1
+                i = edits.index(view) + 1
             }
         }
     }
@@ -129,22 +136,20 @@ public final class LendInlineArrays: SilFunctionPass {
     /// Whether what holds a view to read is used while the array it is of,
     /// or a part of it, may be lent to change: after the lend, before what
     /// was lent is given back.
-    static fn changedMeanwhile(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ function: SilFunction) -> Bool {
+    static fn changedMeanwhile(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ places: LentPlaces) -> Bool {
         if view.name == "string_utf8_bytes" {
             return false
         }
 
-        for block in function.blocks {
-            for (index, instruction) in block.instructions.enumerated() {
-                if let lend = instruction as? BuiltinInst, lend.name.hasPrefix("fixed_lend_mut"), !LendInlineArrays.apart(lend, view), LentRanges.overlaps(lend.operands[0], view.operands[0]),
-                    LendInlineArrays.usedBeforeRestore(lend, block, index + 1, used) {
-                    return true
-                }
-            }
-        }
-
-        return false
+        return used.contains(where: { user in
+            !LendInlineArrays.letsGo(user) && places.lent(at: user).contains(where: { lend in
+                !LendInlineArrays.apart(lend, view) && LentRanges.overlaps(lend.operands[0], view.operands[0])
+            })
+        })
     }
+
+    /// Whether an instruction only lets go of what holds a view.
+    static fn letsGo(_ user: SilInstruction) -> Bool => user is DestroyValueInst || user is DestroyAddrInst || user is DeallocStackInst || user is EndBorrowInst
 
     /// Whether two ranges of one array, each from one literal to another, have
     /// no element in common: those lent to change, and those read.
@@ -168,59 +173,25 @@ public final class LendInlineArrays: SilFunctionPass {
     /// where one is the other, or a part of it, they are one array.
     static fn sameArray(_ lend: BuiltinInst, _ view: BuiltinInst) -> Bool => (lend.operands[0].type as? AddressType)?.pointee == view.operands[0].type
 
-    /// Whether one of the uses comes after the lend and before its place is
-    /// given back.
-    static fn usedBeforeRestore(_ lend: BuiltinInst, _ block: SilBlock, _ start: Int, _ used: Set<SilInstruction>) -> Bool {
-        var seen = Set<SilBlock>()
-        var pending = [(block: block, start: start)]
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            var restored = false
-            var i = next.start
-            while i < next.block.instructions.count && !restored {
-                let instruction = next.block.instructions[i]
-                if let restore = instruction as? BuiltinInst, restore.name == "fixed_restore", restore.operands[0] === lend.operands[0] {
-                    restored = true
-                } else if used.contains(instruction) && !(instruction is DestroyValueInst || instruction is DestroyAddrInst || instruction is DeallocStackInst || instruction is EndBorrowInst) {
-                    return true
-                }
-
-                i += 1
-            }
-
-            if restored {
-                continue
-            }
-
-            for successor in next.block.successors {
-                if seen.insert(successor) {
-                    pending.append((block: successor, start: 0))
-                }
-            }
-        }
-
-        return false
-    }
-
     /// The uses of a value borrowed from what is lent: its destroys gone,
     /// a copy where it is consumed — or, with 'bind', none where a local
     /// slot holds it unretained.
-    static fn borrowUses(_ value: SilValue, _ uses: Uses, _ bind: Bool) {
+    static fn borrowUses(_ value: SilValue, _ uses: Uses, _ bind: Bool, _ edits: FunctionEdits) {
         for user in uses.of(value) {
             if let destroy = user as? DestroyValueInst {
-                SilEdit.remove(destroy.block!, destroy)
+                edits.remove(destroy)
             } else if let end = user as? BuiltinInst, end.name == "fixed_lend_end" {
-                SilEdit.remove(end.block!, end)
-            } else if bind, let store = user as? StoreInst, LendInlineArrays.holdsUnretained(store, value, uses) {
+                edits.remove(end)
+            } else if bind, let store = user as? StoreInst, LendInlineArrays.holdsUnretained(store, value, uses, edits) {
                 // 'let bytes = text.utf8Slice()': the binding holds the view as it is.
             } else if Uses.consumes(user, value) {
                 let userBlock = user.block!
                 let copy = SilEdit.placed(CopyValueInst(value), userBlock, user.location)
-                userBlock.instructions.insert(copy, at: SilEdit.indexOf(userBlock.instructions, user))
+                edits.insert(copy, before: user)
                 var k = 0
                 while k < user.operands.count {
                     if user.operands[k] === value {
-                        user.setOperand(k, copy)
+                        edits.setOperand(user, k, copy)
                     }
 
                     k += 1
@@ -234,19 +205,15 @@ public final class LendInlineArrays: SilFunctionPass {
     /// turn ('array_slice_borrowed'): it is one of the view's holders, every
     /// use of which the string outlives, so it need not hold the frame's
     /// header; and a binding of it holds it unretained too.
-    static fn borrowRanges(_ view: BuiltinInst, _ used: Set<SilInstruction>) {
-        guard let function = view.block?.function else {
-            return
-        }
-
-        var uses = Uses(function)
+    static fn borrowRanges(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ edits: FunctionEdits) {
+        var uses = edits.uses
         var lent = Set<SilValue>()
         lent.insert(view)
         var changed = true
         while changed {
             changed = false
             for range in used {
-                guard let slice = range as? BuiltinInst, slice.name == "array_slice", !slice.operands.isEmpty, slice.block != none else {
+                guard let slice = range as? BuiltinInst, slice.name == "array_slice", !slice.operands.isEmpty, edits.index(slice) >= 0 else {
                     continue
                 }
 
@@ -269,14 +236,15 @@ public final class LendInlineArrays: SilFunctionPass {
                         continue
                     }
 
-                    slice.setOperand(0, value)
-                    LendInlineArrays.dropUnused(read, slice, uses)
+                    edits.setOperand(slice, 0, value)
+                    LendInlineArrays.dropUnused(read, slice, uses, edits)
                 }
 
                 slice.rename("array_slice_borrowed")
-                LendInlineArrays.borrowUses(slice, uses, true)
+                LendInlineArrays.borrowUses(slice, uses, true, edits)
                 lent.insert(slice)
-                uses = Uses(function)
+                edits.commit()
+                uses = edits.uses
                 changed = true
             }
         }
@@ -288,7 +256,7 @@ public final class LendInlineArrays: SilFunctionPass {
     /// and destroyed. It is then 'alloc_stack [unmanaged]', its destroys
     /// gone, so that neither a retain of the frame's header nor its
     /// release is left.
-    static fn holdsUnretained(_ store: StoreInst, _ view: SilValue, _ uses: Uses) -> Bool {
+    static fn holdsUnretained(_ store: StoreInst, _ view: SilValue, _ uses: Uses, _ edits: FunctionEdits) -> Bool {
         guard store.value === view, let slot = store.address as? AllocStackInst, !slot.unmanaged else {
             return false
         }
@@ -313,7 +281,7 @@ public final class LendInlineArrays: SilFunctionPass {
 
         slot.unmanaged = true
         for destroy in destroys {
-            SilEdit.remove(destroy.block!, destroy)
+            edits.remove(destroy)
         }
 
         return true
@@ -356,7 +324,7 @@ public final class LendInlineArrays: SilFunctionPass {
     /// inline array's 'rotate' takes it). A write made while anything else
     /// refers to the header — a range of the view, 'let old = self[0..<2]',
     /// or a copy — looks at the count, and copies the run first (#2077).
-    static fn uniqueWrites(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ uses: Uses) {
+    static fn uniqueWrites(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ uses: Uses, _ places: LentPlaces) {
         let viewUses = uses.of(view)
         guard viewUses.count == 1, let store = viewUses[0] as? StoreInst, let slot = store.address as? AllocStackInst else {
             return
@@ -375,7 +343,7 @@ public final class LendInlineArrays: SilFunctionPass {
         let sharers = used.filter({ LendInlineArrays.sharesHeader($0) })
         for user in uses.of(slot) {
             if let write = user as? BuiltinInst, write.name == "array_set" || write.name == "array_element_addr" || write.name == "array_address", write.operands[0] === slot,
-                !sharers.contains(where: { LendInlineArrays.isHeld($0, at: write, uses) }) {
+                !sharers.contains(where: { LendInlineArrays.isHeld($0, at: write, uses, places) }) {
                 write.rename(write.name + "_unique")
             }
         }
@@ -398,7 +366,7 @@ public final class LendInlineArrays: SilFunctionPass {
     /// Whether a value made may still be held where 'write' is: some path
     /// from where it is made reaches that without letting go of the value,
     /// or of the slot it is moved into.
-    static fn isHeld(_ made: SilInstruction, at write: SilInstruction, _ uses: Uses) -> Bool {
+    static fn isHeld(_ made: SilInstruction, at write: SilInstruction, _ uses: Uses, _ places: LentPlaces) -> Bool {
         var slot: SilValue? = none
         for user in uses.of(made) {
             if let store = user as? StoreInst, store.value === made {
@@ -406,13 +374,16 @@ public final class LendInlineArrays: SilFunctionPass {
             }
         }
 
+        let ahead = places.ahead(of: made, to: [write])
         var seen = Set<SilBlock>()
-        var pending = [(block: made.block!, start: SilEdit.indexOf(made.block!.instructions, made) + 1)]
+        var pending = [(block: made.block!, start: places.edits.index(made) + 1)]
         while !pending.isEmpty {
             let next = pending.removeLast()
             var gone = false
             var i = next.start
-            while i < next.block.instructions.count && !gone {
+            let end = ahead.end(next.block)
+            places.edits.work += (end - i).max(other: 0)
+            while i < end && !gone {
                 let instruction = next.block.instructions[i]
                 if instruction === write {
                     return true
@@ -432,7 +403,7 @@ public final class LendInlineArrays: SilFunctionPass {
             }
 
             for successor in next.block.successors {
-                if seen.insert(successor) {
+                if ahead.contains(successor) && seen.insert(successor) {
                     pending.append((block: successor, start: 0))
                 }
             }
@@ -538,7 +509,7 @@ public final class LendInlineArrays: SilFunctionPass {
     /// them lets it outlive the function; none when one may. With 'change',
     /// the view is a place's, which the builtins of a slice's place may
     /// change where it is.
-    static fn holders(_ view: BuiltinInst, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ change: Bool) -> Set<SilInstruction>? {
+    static fn holders(_ view: BuiltinInst, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ change: Bool, _ loops: LoopBlocks) -> Set<SilInstruction>? {
         var used = Set<SilInstruction>()
         var seen = Set<SilValue>()
         seen.insert(view)
@@ -660,7 +631,7 @@ public final class LendInlineArrays: SilFunctionPass {
 
         // In a loop, a header made each time round is the same storage: no
         // holder may carry one round to the next.
-        if !change && PromoteToStack.inLoop(view.block!) && held.contains(where: { h in h is SilArgument || h is AllocStackInst }) {
+        if !change && held.contains(where: { h in h is SilArgument || h is AllocStackInst }) && loops.contains(view.block!) {
             return none
         }
 
@@ -686,11 +657,7 @@ public final class LendInlineArrays: SilFunctionPass {
     /// — when its address goes only where this pass sees what it does:
     /// loaded, stored to, destroyed, given to a call for the call, to an
     /// array builtin, or projected to an address that goes only there too.
-    static fn lentSlot(_ view: BuiltinInst, _ uses: Uses) -> AllocStackInst? {
-        guard let borrow = view.operands[0] as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst, !slot.unmanaged else {
-            return none
-        }
-
+    static fn isLendable(_ slot: AllocStackInst, _ uses: Uses) -> Bool {
         var pending: SilValue[] = [slot]
         var seen = Set<SilValue>()
         seen.insert(slot)
@@ -703,7 +670,7 @@ public final class LendInlineArrays: SilFunctionPass {
 
                 if let store = user as? StoreInst {
                     if store.value === address {
-                        return none
+                        return false
                     }
 
                     continue
@@ -711,7 +678,7 @@ public final class LendInlineArrays: SilFunctionPass {
 
                 if let apply = user as? ApplyInst {
                     if apply.callee === address {
-                        return none
+                        return false
                     }
 
                     continue
@@ -719,7 +686,7 @@ public final class LendInlineArrays: SilFunctionPass {
 
                 if let apply = user as? TryApplyInst {
                     if apply.callee === address {
-                        return none
+                        return false
                     }
 
                     continue
@@ -727,7 +694,7 @@ public final class LendInlineArrays: SilFunctionPass {
 
                 // A view lent to change it, which a call may write through while this one is read: never.
                 if let builtin = user as? BuiltinInst, !SilBuiltins.arrayOperations.contains(builtin.name) || builtin.name.hasPrefix("fixed_lend_mut") {
-                    return none
+                    return false
                 }
 
                 if user.hasResult && user.type is AddressType {
@@ -739,30 +706,20 @@ public final class LendInlineArrays: SilFunctionPass {
                 }
 
                 if !(user is BuiltinInst) {
-                    return none
+                    return false
                 }
             }
         }
 
-        return slot
+        return true
     }
 
     /// Whether nothing writes the slot — or so much as gives its address to
     /// anything but a load — on any path from the view to a use of what
     /// holds it, a destroy aside: until then the view reads the slot's
     /// elements as they were.
-    static fn unwritten(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ slot: AllocStackInst, _ uses: Uses) -> Bool {
-        var addresses = Set<SilValue>()
-        var pending: SilValue[] = [slot]
-        addresses.insert(slot)
-        while !pending.isEmpty {
-            let address = pending.removeLast()
-            for user in uses.of(address) {
-                if user.hasResult && user.type is AddressType && addresses.insert(user) {
-                    pending.append(user)
-                }
-            }
-        }
+    static fn unwritten(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ slot: AllocStackInst, _ places: LentPlaces) -> Bool {
+        let addresses = places.addresses(slot)
 
         fn writes(_ instruction: SilInstruction) -> Bool {
             if instruction is LoadBorrowInst {
@@ -777,23 +734,22 @@ public final class LendInlineArrays: SilFunctionPass {
         }
 
         fn reads(_ instruction: SilInstruction) -> Bool {
-            if instruction is DestroyValueInst || instruction is DestroyAddrInst || instruction is DeallocStackInst || instruction is EndBorrowInst {
-                return false
-            }
-
-            return used.contains(instruction)
+            return !LendInlineArrays.letsGo(instruction) && used.contains(instruction)
         }
 
         var seenLive = Set<SilBlock>()
         var seenWritten = Set<SilBlock>()
         let viewBlock = view.block!
-        var pendingBlocks = [(block: viewBlock, start: SilEdit.indexOf(viewBlock.instructions, view) + 1, written: false)]
+        let ahead = places.ahead(of: view, to: used.filter({ reads($0) }).toArray())
+        var pendingBlocks = [(block: viewBlock, start: places.edits.index(view) + 1, written: false)]
         while !pendingBlocks.isEmpty {
             let next = pendingBlocks.removeLast()
             var written = next.written
             var through = true
             var i = next.start
-            while i < next.block.instructions.count {
+            let end = ahead.end(next.block)
+            places.edits.work += (end - i).max(other: 0)
+            while i < end {
                 let instruction = next.block.instructions[i]
                 if instruction === view {
                     through = false
@@ -821,7 +777,7 @@ public final class LendInlineArrays: SilFunctionPass {
                 continue
             }
 
-            for successor in next.block.successors {
+            for successor in next.block.successors where ahead.contains(successor) {
                 let added = written ? seenWritten.insert(successor) : seenLive.insert(successor)
                 if added {
                     pendingBlocks.append((block: successor, start: 0, written: written))
@@ -833,7 +789,7 @@ public final class LendInlineArrays: SilFunctionPass {
     }
 
     /// A borrow nothing reads now that the view does not but its ends, gone with them.
-    static fn dropUnused(_ borrow: SilValue, _ view: BuiltinInst, _ uses: Uses) {
+    static fn dropUnused(_ borrow: SilValue, _ view: BuiltinInst, _ uses: Uses, _ edits: FunctionEdits) {
         guard let read = borrow as? LoadBorrowInst else {
             return
         }
@@ -848,16 +804,20 @@ public final class LendInlineArrays: SilFunctionPass {
         }
 
         for end in ends {
-            SilEdit.remove(end.block!, end)
+            edits.remove(end)
         }
 
-        SilEdit.remove(read.block!, read)
+        edits.remove(read)
     }
 
     /// Whether what the view is of lives through every use of what holds
     /// it: along every path from the view, none of those uses comes after
     /// one of its keepers ends — a borrow's end, a consuming use.
-    static fn alive(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ keepers: SilValue[]) -> Bool {
+    static fn alive(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ keepers: SilValue[], _ places: LentPlaces) -> Bool {
+        if keepers.isEmpty {
+            return true
+        }
+
         fn ends(_ instruction: SilInstruction) -> Bool {
             return keepers.contains(where: { keeper in
                 if let end = instruction as? EndBorrowInst {
@@ -872,13 +832,16 @@ public final class LendInlineArrays: SilFunctionPass {
         var seenLive = Set<SilBlock>()
         var seenEnded = Set<SilBlock>()
         let viewBlock = view.block!
-        var pending = [(block: viewBlock, start: SilEdit.indexOf(viewBlock.instructions, view) + 1, ended: false)]
+        let ahead = places.ahead(of: view, to: used.toArray())
+        var pending = [(block: viewBlock, start: places.edits.index(view) + 1, ended: false)]
         while !pending.isEmpty {
             let next = pending.removeLast()
             var ended = next.ended
             var through = true
             var i = next.start
-            while i < next.block.instructions.count {
+            let end = ahead.end(next.block)
+            places.edits.work += (end - i).max(other: 0)
+            while i < end {
                 let instruction = next.block.instructions[i]
                 // Back round to the view: a new one, which is checked as this is.
                 if instruction === view {
@@ -901,7 +864,7 @@ public final class LendInlineArrays: SilFunctionPass {
                 continue
             }
 
-            for successor in next.block.successors {
+            for successor in next.block.successors where ahead.contains(successor) {
                 let added = ended ? seenEnded.insert(successor) : seenLive.insert(successor)
                 if added {
                     pending.append((block: successor, start: 0, ended: ended))
@@ -911,4 +874,167 @@ public final class LendInlineArrays: SilFunctionPass {
 
         return true
     }
+}
+
+/// What the pass asks of a function for each view in it, found once: where
+/// its places are lent to change, which of its slots may lend theirs, and
+/// the way from a view to what is read of it. Lending a view changes none
+/// of the first two, and no block.
+final class LentPlaces {
+    let edits: FunctionEdits
+    let loops: LoopBlocks
+
+    /// The lends to change under way at each instruction.
+    var lends: Dictionary<SilInstruction, BuiltinInst[]>? = none
+    var slots: Dictionary<SilValue, Bool> = [:]
+    var parts: Dictionary<SilValue, Set<SilValue>> = [:]
+
+    init(_ edits: FunctionEdits) {
+        self.edits = edits
+        loops = LoopBlocks(edits.function)
+    }
+
+    /// The lends to change whose place may not be given back yet at the
+    /// instruction, one of those there were as this was first asked.
+    fn lent(at user: SilInstruction) -> BuiltinInst[] {
+        if let known = lends {
+            return known[user] ?? []
+        }
+
+        var found: Dictionary<SilInstruction, BuiltinInst[]> = [:]
+        for block in edits.function.blocks {
+            edits.work += block.instructions.count
+            for (i, instruction) in block.instructions.enumerated() {
+                if let lend = instruction as? BuiltinInst, lend.name.hasPrefix("fixed_lend_mut") {
+                    follow(lend, block, i + 1, &found)
+                }
+            }
+        }
+
+        lends = found
+        return found[user] ?? []
+    }
+
+    /// Adds the lend to each instruction after it, up to where its place is given back.
+    fn follow(_ lend: BuiltinInst, _ block: SilBlock, _ start: Int, _ found: inout Dictionary<SilInstruction, BuiltinInst[]>) {
+        var seen = Set<SilBlock>()
+        var pending = [(block: block, start: start)]
+        while let next = pending.popLast() {
+            var restored = false
+            var i = next.start
+            while i < next.block.instructions.count && !restored {
+                let instruction = next.block.instructions[i]
+                if let restore = instruction as? BuiltinInst, restore.name == "fixed_restore", restore.operands[0] === lend.operands[0] {
+                    restored = true
+                } else {
+                    found[instruction, default: []].append(lend)
+                }
+
+                i += 1
+            }
+
+            edits.work += i - next.start
+            if restored {
+                continue
+            }
+
+            for successor in next.block.successors {
+                if seen.insert(successor) {
+                    pending.append((block: successor, start: 0))
+                }
+            }
+        }
+    }
+
+    /// The function's own slot a read views through a borrow of it, where
+    /// it may lend its place itself (LendInlineArrays.isLendable).
+    fn lentSlot(_ view: BuiltinInst, _ uses: Uses) -> AllocStackInst? {
+        guard let borrow = view.operands[0] as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst, !slot.unmanaged else {
+            return none
+        }
+
+        if let known = slots[slot] {
+            return known ? slot : none
+        }
+
+        edits.work += uses.of(slot).count
+        let isLendable = LendInlineArrays.isLendable(slot, uses)
+        slots[slot] = isLendable
+        return isLendable ? slot : none
+    }
+
+    /// The slot's address, and those of its parts.
+    fn addresses(_ slot: AllocStackInst) -> Set<SilValue> {
+        if let known = parts[slot] {
+            return known
+        }
+
+        let uses = edits.uses
+        var addresses = Set<SilValue>()
+        var pending: SilValue[] = [slot]
+        addresses.insert(slot)
+        while let address = pending.popLast() {
+            edits.work += uses.of(address).count
+            for user in uses.of(address) {
+                if user.hasResult && user.type is AddressType && addresses.insert(user) {
+                    pending.append(user)
+                }
+            }
+        }
+
+        parts[slot] = addresses
+        return addresses
+    }
+
+    /// The way from an instruction to any of the others: what is past the
+    /// last of them on every path need not be looked at.
+    fn ahead(of from: SilInstruction, to users: SilInstruction[]) -> WayAhead {
+        let start = from.block!
+        let rank = loops.rank(start)
+        var last: Dictionary<SilBlock, Int> = [:]
+        var leading = Set<SilBlock>()
+        var pending: SilBlock[] = []
+        for user in users {
+            let block = user.block!
+            let at = edits.index(user)
+            if at < 0 || loops.rank(block) > rank {
+                continue
+            }
+
+            if last[block] == none {
+                pending.append(block)
+            }
+
+            last[block] = (last[block] ?? 0).max(other: at + 1)
+        }
+
+        // Back from each, through no block 'from''s cannot reach.
+        var seen = Set(pending)
+        let predecessors = edits.predecessors
+        while let block = pending.popLast() {
+            edits.work += 1
+            for before in predecessors[block] ?? [] where loops.rank(before) <= rank {
+                leading.insert(before)
+                // Past the start's own block is only the way round to it.
+                if seen.insert(before) {
+                    pending.append(before)
+                }
+            }
+        }
+
+        return WayAhead(last: last, leading: leading)
+    }
+}
+
+/// The blocks from which one of some instructions may still be come to.
+struct WayAhead {
+    /// Just past the last of them in each block that has one, and the
+    /// blocks from whose end one is.
+    let last: Dictionary<SilBlock, Int>
+    let leading: Set<SilBlock>
+
+    fn contains(_ block: SilBlock) -> Bool => leading.contains(block) || last[block] != none
+
+    /// How far into the block one may be, or lead on to one.
+    fn end(_ block: SilBlock) -> Int => leading.contains(block) ? block.instructions.count : last[block] ?? 0
 }

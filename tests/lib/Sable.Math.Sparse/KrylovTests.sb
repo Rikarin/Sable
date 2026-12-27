@@ -288,3 +288,64 @@ fn everyKrylovSolverIsTheSameBitsAtAnyDegreeAndGrain() {
         assertSameBits(other.3, serial.3)
     }
 }
+
+// ‖Aᵀ(b − Ax)‖ of a symmetric A.
+fn trueGradient(_ a: SparseMatrix<F64>, _ b: F64[:], _ x: F64[:]) -> F64 {
+    var left = product(a, x)
+    for i in 0..<left.count {
+        left[i] = b[i] - left[i]
+    }
+
+    return norm2(product(a, left))
+}
+
+// A start so far from the answer that its rounding is all there is left
+// (#4095): what a recurrence keeps goes on falling where the residual does not.
+@test(arguments: [0, 1e12])
+fn aReportIsOfTheTrueResidualHoweverFarTheStart(_ start: F64) {
+    let n = 50
+    var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
+    for i in 0..<n {
+        builder.add(i, i, 2)
+        if i > 0 {
+            builder.add(i, i - 1, -1)
+        }
+
+        if i < n - 1 {
+            builder.add(i, i + 1, -1)
+        }
+    }
+
+    let a = builder.build()
+    let b = F64[](repeating: 1, count: n)
+    let tolerance = SolveTolerance(relative: 1e-10)
+    let bound = 2e-10 * norm2(b)
+
+    fn check(_ name: String, _ solve: (inout F64[]) -> SolveReport, isFit: Bool = false) {
+        var x = F64[](repeating: start, count: n)
+        let report = solve(&x)
+        let (residual, gradient) = (trueResidual(a, b, x), trueGradient(a, b, x))
+        expect((report.residual - residual).abs() <= 1e-15 * residual, "\(name): \(report.residual), not \(residual)")
+        if start == 0 {
+            expect(report.converged, "\(name) from 0: \(report)")
+        }
+
+        if report.converged && !isFit {
+            expect(residual <= bound, "\(name) says it converged, at \(residual)")
+        } else if report.converged {
+            // CGLS's tolerance is of b's gradient, the others' of the start's.
+            let first = F64[](repeating: name == "CGLS" ? 0 : start, count: n)
+            let least = trueGradient(a, b, first)
+            expect(residual <= bound || gradient <= 2e-10 * least, "\(name) says it converged, at \(residual) and \(gradient)")
+        }
+    }
+
+    check("CG", { (x) in ConjugateGradient(a).solve(b, &x, iterations: 500, tolerance: tolerance) })
+    check("CG of an operator", { (x) in ConjugateGradient(a as any LinearOperator).solve(b, &x, iterations: 500, tolerance: tolerance) })
+    check("CGLS", { (x) in LeastSquaresSolver(a).solve(b, &x, iterations: 5000, tolerance: tolerance) }, isFit: true)
+    check("BiCGSTAB", { (x) in BiCgStab(a).solve(b, &x, iterations: 500, tolerance: tolerance) })
+    check("GMRES", { (x) in Gmres(a, restart: 50).solve(b, &x, iterations: 500, tolerance: tolerance) })
+    check("MINRES", { (x) in Minres(a).solve(b, &x, iterations: 500, tolerance: tolerance) })
+    check("LSQR", { (x) in Lsqr(a).solve(b, &x, iterations: 5000, tolerance: tolerance) }, isFit: true)
+    check("LSMR", { (x) in Lsmr(a).solve(b, &x, iterations: 5000, tolerance: tolerance) }, isFit: true)
+}

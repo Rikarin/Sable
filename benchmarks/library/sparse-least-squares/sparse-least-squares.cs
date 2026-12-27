@@ -10,6 +10,6 @@ static class LibrarySparseLeastSquares {
     static string Run(VixenSolving.SparseMatrix a, double[] right) {
         var x = new double[a.ColumnCount];
         var report = new VixenSolving.LeastSquaresSolver(a).Solve(right, x, 200);
-        return $"{report.Iterations} {SparseBench.Bits(report.Residual)} {SparseBench.Hash(x)}";
+        return $"{report.Iterations} {SparseBench.Hash(x)}";
     }
 }

@@ -1,0 +1,133 @@
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// An assignment to an actor's state in a task's closure ('unsafe') runs on
+// the actor, and leaves it whichever way it ends (#2104). The task that made
+// it waits for one that only a free actor lets go on: where it held the
+// actor, it would wait to the end of its turns, and say so.
+
+//=== a-right-side-that-throws-leaves-the-actor-before-the-handler
+module Test
+import Sable.Concurrency
+struct Oops: Error { let why: String }
+fn boom(_ f: Bool) throws -> Int { if f { throw Oops("no \(f)") }; return 3 }
+actor Desk {
+    var x = 0
+    fn go(_ fail: Bool, _ log: Atomic<Int>) -> Task<String> {
+        unsafe {
+            return Task.spawn {
+                var said = "stored"
+                do { self.x = try boom(fail) } catch let e as Oops { said = e.why } catch { }
+                log.store(1)
+                var turns = 0
+                while log.load() == 1 && turns < 2_000_000_000 { turns += 1 }
+                return "\(said), the actor was free: \(turns < 2_000_000_000)"
+            }
+        }
+    }
+    fn get() -> Int => x
+}
+async fn main() {
+    for fail in [false, true] {
+        let d = Desk()
+        let log = Atomic(0)
+        let t = await d.go(fail, log)
+        while log.load() == 0 { }
+        let x = await d.get()
+        log.store(2)
+        print("\(x): \(await t.value)")
+    }
+}
+//=== a-right-side-that-throws-leaves-the-main-actor-before-the-handler
+module Test
+import Sable.Concurrency
+struct Oops: Error {}
+fn boom(_ f: Bool) throws -> Int { if f { throw Oops() }; return 3 }
+@MainActor final class Screen {
+    var x = 0
+    init() {}
+    fn go(_ fail: Bool, _ log: Atomic<Int>) -> Task<Bool> {
+        unsafe {
+            return Task.spawn {
+                do { self.x = try boom(fail) } catch { }
+                log.store(1)
+                var turns = 0
+                while log.load() == 1 && turns < 2_000_000_000 { turns += 1 }
+                return turns < 2_000_000_000
+            }
+        }
+    }
+}
+async fn main() {
+    let screen = Screen()
+    for fail in [false, true] {
+        screen.x = 0
+        let log = Atomic(0)
+        let t = screen.go(fail, log)
+        while log.load() == 0 { await Task.yield() }
+        let was = screen.x
+        log.store(2)
+        print("\(was): the main actor was free: \(await t.value)")
+    }
+}
+//=== one-left-by-a-return-or-a-continue-leaves-the-actor-too
+module Test
+import Sable.Concurrency
+actor Desk {
+    var x = 0
+    var text = ""
+    fn returns(_ n: Int?, _ log: Atomic<Int>) -> Task<String> {
+        unsafe {
+            return Task.spawn {
+                defer {
+                    log.store(1)
+                    var turns = 0
+                    while log.load() == 1 && turns < 2_000_000_000 { turns += 1 }
+                    print("the actor was free: \(turns < 2_000_000_000)")
+                }
+                self.x = match n {
+                    case .Some(let v) => v
+                    case .None => return "none of \(n)"
+                }
+                return "stored"
+            }
+        }
+    }
+    fn continues(_ all: Int?[], _ log: Atomic<Int>) -> Task<String> {
+        unsafe {
+            return Task.spawn {
+                var skipped = "skipped"
+                for n in all {
+                    self.text = match n {
+                        case .Some(let v) => "\(v) of \(all.count)"
+                        case .None => {
+                            skipped += " one"
+                            continue
+                        }
+                    }
+                }
+                log.store(1)
+                var turns = 0
+                while log.load() == 1 && turns < 2_000_000_000 { turns += 1 }
+                return "\(skipped), the actor was free: \(turns < 2_000_000_000)"
+            }
+        }
+    }
+    fn get() -> String => "\(x) '\(text)'"
+}
+async fn main() {
+    let d = Desk()
+    for n in [4, none] {
+        let log = Atomic(0)
+        let t = await d.returns(n, log)
+        while log.load() == 0 { }
+        let was = await d.get()
+        log.store(2)
+        print("\(was): \(await t.value)")
+    }
+    let log = Atomic(0)
+    let t = await d.continues([1, none, 3, none], log)
+    while log.load() == 0 { }
+    let was = await d.get()
+    log.store(2)
+    print("\(was): \(await t.value)")
+}

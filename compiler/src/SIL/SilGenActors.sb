@@ -136,13 +136,7 @@ extension FunctionLowering {
             return lower()
         }
 
-        let back = hopInto(none, [], for: call)
-        let made = lower()
-        if current != none {
-            hopBack(back, made)
-        }
-
-        return made
+        return until(hopInto(none, [], for: call), sharing: true, lower)
     }
 
     /// An actor's 'var' read from outside it, in an async function: on the
@@ -206,13 +200,7 @@ extension FunctionLowering {
         }
 
         if written.main {
-            let back = hopInto(none, [], for: assignment.target)
-            let result = lower()
-            if current != none {
-                hopBack(back, none)
-            }
-
-            return result
+            return until(hopInto(none, [], for: assignment.target), lower)
         }
 
         guard let receiver = written.actorValue, let actorValue = borrow(receiver), actorValue.type is ClassType else {
@@ -221,9 +209,29 @@ extension FunctionLowering {
 
         let back = hopInto(actorValue, [], for: assignment.target)
         end(actorValue)
+        return until(back, lower)
+    }
+
+    /// Lowers what runs where the task has hopped to, and hops back: at its
+    /// end, and on each way out of it, an error's or a 'return''s among them,
+    /// before anything outside runs (#2104).
+    fn until(_ back: SilValue, sharing: Bool = false, _ lower: () -> SilValue?) -> SilValue? {
+        scopes.append([.HopBack(back)])
         let result = lower()
+        // A local that lives on is the scope's around it to end, and no way
+        // out from here on joins one that hops back.
+        for cleanup in scopes.removeLast().dropFirst(1) {
+            if case .Slot(let slot) = cleanup {
+                sharedExits.remove(slot)
+            }
+
+            if !scopes.isEmpty {
+                scopes[scopes.count - 1].append(cleanup)
+            }
+        }
+
         if current != none {
-            hopBack(back, none)
+            hopBack(back, sharing ? result : none)
         }
 
         return result

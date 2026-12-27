@@ -472,7 +472,10 @@ fn backtrackingAddsBackReferencesAndLookaround(_ pattern: String, _ text: String
     ("a{3,2}", .InvalidRepetition, 1),
     ("a{2", .InvalidRepetition, 1),
     ("a{100001}", .InvalidRepetition, 1),
-    ("\\p{Greek}", .UnknownProperty, 0),
+    ("\\p{Klingon}", .UnknownProperty, 0),
+    ("\\p{Script=Klingon}", .UnknownProperty, 0),
+    ("\\p{scx=Lu}", .UnknownProperty, 0),
+    ("\\p{sc=}", .UnknownProperty, 0),
     ("\\p{L", .UnknownProperty, 2),
     ("\\p", .UnknownProperty, 0),
     ("[[:nope:]]", .UnknownProperty, 1),
@@ -1304,4 +1307,74 @@ fn aPatternAsLargeAsMayBeIsSearchedBackwards() throws {
     let text = "a".repeated(499_988) + "b"
     expect(regex.firstMatch(in: "xx" + text)?.range.lowerBound.utf8Offset == 2)
     expect(regex.wholeMatch(text) != none)
+}
+
+// #3326: a script and the properties of Char, by each spelling, alone, in a
+// class, negated, and with a class of its own: what each pattern finds in all
+// the scalars, in order, is what 'holds' says of them.
+fn findsWhat(_ property: String, _ holds: (Char) -> Bool, step: Int = 1) {
+    let patterns = ["\\p{\(property)}", "\\P{\(property)}", "\\p{^\(property)}", "[0\\p{\(property)}]", "[^0\\p{\(property)}]", "[0\\P{\(property)}]"]
+    let regexes = patterns.map { try! Regex("\($0)+") }.toArray()
+    var start = 0
+    while start < 0x110000 {
+        var characters: Char[] = []
+        for code in start..<start + 0x1000 {
+            if let character = Char.fromCodePoint(code) {
+                characters.append(character)
+            }
+        }
+
+        let text = String(characters)
+        // The first in every block, the others in one of sixteen.
+        for i in 0..<(start % 0x10000 == 0 ? regexes.count : 1) {
+            let wanted = characters.filter { character in
+                let held = holds(character)
+                return match i {
+                    case 0    => held
+                    case 1, 2 => !held
+                    case 3    => held || character == '0'
+                    case 4    => !held && character != '0'
+                    case _    => !held || character == '0'
+                }
+            }
+
+            let found = regexes[i].matches(in: text).map({ $0.text.toString() }).joined()
+            expect(found == String(wanted.toArray()), "\(patterns[i]) from \(start)")
+        }
+
+        start += 0x1000 * step
+    }
+}
+
+@test(arguments: ["Greek", "Grek", "greek", "Script=Greek", "sc=Grek", "script = GREEK"])
+fn aScriptIsItsCharactersScript(_ name: String) {
+    findsWhat(name, { $0.script == .Greek }, step: 7)
+}
+
+@test(arguments: [("Han", Script.Han), ("Old_Italic", .OldItalic), ("Common", .Common), ("Zinh", .Inherited), ("Script=Latin", .Latin)])
+fn everyScalarIsOfItsScriptAlone(_ name: String, _ script: Script) {
+    findsWhat(name, { $0.script == script })
+}
+
+@test(arguments: ["Script_Extensions=Arabic", "scx=Arab", "SCX=arabic"])
+fn aScriptsExtensionsAreWhatIsUsedWithIt(_ name: String) {
+    findsWhat(name, { $0.hasScript(.Arabic) }, step: name == "scx=Arab" ? 1 : 7)
+}
+
+@test
+fn theOtherPropertiesOfCharHaveNames() {
+    findsWhat("XID_Start", { $0.isXidStart }, step: 11)
+    findsWhat("XID_Continue", { $0.isXidContinue }, step: 11)
+    findsWhat("Cased", { $0.isCased }, step: 11)
+    findsWhat("Case_Ignorable", { $0.isCaseIgnorable }, step: 11)
+}
+
+@test
+fn scriptsAreCombinedAsOtherClasses() {
+    let greek = try! Regex(#"[\p{Greek}\p{Cyrillic}&&\p{Lu}]+"#)
+    assertEqual(greek.firstMatch(in: "abcΑΒЖγ")!.text.toString(), "ΑΒЖ")
+    // Two scripts of a class, one by its extensions.
+    let two = try! Regex(#"^[\p{Latin}\p{scx=Arab}]+$"#)
+    expect(two.isMatch("aب،") && !two.isMatch("aя"))
+    expect((try! Regex(#"(?i)^\p{Greek}$"#)).isMatch("Ω"))
 }

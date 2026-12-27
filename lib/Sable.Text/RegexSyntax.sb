@@ -5,7 +5,7 @@ module Sable.Text
 // (RegexProgram.sb) turns into instructions.
 //
 //   a  \.  \n  \x41  \x{1F600}  é      a character
-//   .  [a-z]  [^\d\s]  [\w&&[^_]]  [[:alpha:]]  \d \w \s  \p{Lu} \PL      classes
+//   .  [a-z]  [^\d\s]  [\w&&[^_]]  [[:alpha:]]  \d \w \s  \p{Lu} \PL \p{Greek}      classes
 //   ^  $  \A  \z  \b  \B                                    assertions
 //   (a)  (?<name>a)  (?P<name>a)  (?:a)  (?i)  (?i-s:a)     groups and flags
 //   a*  a+  a?  a{2}  a{2,}  a{2,5}  a{,5}, each lazy with ?   repetition
@@ -636,12 +636,15 @@ final class RegexParser {
             }
 
             at += 1
-            guard let property = unicodeProperty(name) else {
+            if let property = unicodeProperty(name) {
+                chars.categories = property.0
+                chars.properties = property.1
+            } else if let script = scriptProperty(name) {
+                chars.scripts.append(script)
+            } else {
                 throw error(.UnknownProperty, start, "unknown Unicode property '\(name)'")
             }
 
-            chars.categories = property.0
-            chars.properties = property.1
             chars.negated = negated
             chars.finish()
             return chars
@@ -879,6 +882,7 @@ final class RegexParser {
                     } else {
                         chars.categories = chars.categories | escaped.categories
                         chars.properties = chars.properties | escaped.properties
+                        chars.scripts.append(contentsOf: escaped.scripts)
                     }
 
                     continue
@@ -1024,12 +1028,9 @@ fn addPosixRanges(_ chars: RegexCharClass, _ name: String) -> Bool {
     return true
 }
 
-/// The general categories and properties a \p{…} names — a category by
-/// its abbreviation or its long name ("Lu", "Uppercase_Letter"), a group
-/// of them ("L", "Letter"), or a binary property ("Alphabetic",
-/// "White_Space") — matched loosely, as UAX #44 allows: case, spaces,
-/// '_' and '-' ignored. None when it names nothing known.
-fn unicodeProperty(_ raw: String) -> (Int, Int)? {
+/// The name of a property without its case, spaces, '_' and '-', which
+/// UAX #44 leaves out of account.
+fn looseName(_ raw: String) -> String {
     var name = ""
     for c in raw {
         let code = c.codePoint
@@ -1040,6 +1041,48 @@ fn unicodeProperty(_ raw: String) -> (Int, Int)? {
         name = name + String.fromChar(c.asciiLowercased())
     }
 
+    return name
+}
+
+/// The script a \p{…} names, by its name or its ISO 15924 code, for the
+/// characters of it ("Greek", "Script=Greek", "sc=Grek") or, 'scriptExtended'
+/// more, those used with it ("Script_Extensions=Greek", "scx=Grek"). None
+/// when it names none.
+fn scriptProperty(_ raw: String) -> Int? {
+    var name = looseName(raw)
+    var extended = 0
+    if name.hasPrefix("sc=") {
+        name = name.trimmingPrefix("sc=")
+    } else if name.hasPrefix("script=") {
+        name = name.trimmingPrefix("script=")
+    } else if name.hasPrefix("scx=") {
+        name = name.trimmingPrefix("scx=")
+        extended = scriptExtended
+    } else if name.hasPrefix("scriptextensions=") {
+        name = name.trimmingPrefix("scriptextensions=")
+        extended = scriptExtended
+    }
+
+    if let script = Script.fromAbbreviation(name) {
+        return Int(script as U8) + extended
+    }
+
+    for value in 0..<(scriptAbbreviations.utf8Count / 4) {
+        if looseName("\(U8(value) as Script)") == name {
+            return value + extended
+        }
+    }
+
+    return none
+}
+
+/// The general categories and properties a \p{…} names — a category by
+/// its abbreviation or its long name ("Lu", "Uppercase_Letter"), a group
+/// of them ("L", "Letter"), or a binary property ("Alphabetic",
+/// "White_Space") — matched loosely, as UAX #44 allows: case, spaces,
+/// '_' and '-' ignored. None when it names nothing known.
+fn unicodeProperty(_ raw: String) -> (Int, Int)? {
+    var name = looseName(raw)
     if name.hasPrefix("gc=") {
         name = name.trimmingPrefix("gc=")
     } else if name.hasPrefix("generalcategory=") {
@@ -1135,6 +1178,22 @@ fn unicodeProperty(_ raw: String) -> (Int, Int)? {
 
     if name == "lowercase" || name == "lower" {
         return (0, propertyLowercase)
+    }
+
+    if name == "xidstart" || name == "xids" {
+        return (0, propertyXidStart)
+    }
+
+    if name == "xidcontinue" || name == "xidc" {
+        return (0, propertyXidContinue)
+    }
+
+    if name == "cased" {
+        return (0, propertyCased)
+    }
+
+    if name == "caseignorable" || name == "ci" {
+        return (0, propertyCaseIgnorable)
     }
 
     return none

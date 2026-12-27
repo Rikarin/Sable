@@ -3588,6 +3588,12 @@ awaited as the scope ends.
   which must be Sendable; a local function brings what it uses, and what the
   local functions it calls do, by the rules of a closure's captures. In an
   `unsafe` block the programmer vouches for what is shared.
+- In an `unsafe` block of an async closure, an assignment to an actor's state,
+  plain or compound, still runs on the actor, its read and its write
+  together, however the place is reached: `self.s.x += 1`, `self.o!.x += 1`,
+  `self.t.0.x += 1`, `self.xs[0] += 1`. A call of a `mutating` member
+  (`self.s.bump()`) does not: it runs where the task is, and is what the
+  programmer vouches for. Call a method of the actor's instead.
 - `@Sendable` is part of the function type, as `@escaping` is: `let g = start`
   has the type `(@escaping @Sendable () -> Void) -> Task<Void>`, a call of `g`
   checks its closure as a call of `start` does, and neither is a value of the

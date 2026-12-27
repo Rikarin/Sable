@@ -130,7 +130,9 @@ as a space, which the tests allow for. The UCA's own conformance files
   Thailand): the Gregorian, Buddhist, Japanese, Republic of China, Chinese,
   Korean, Hebrew (with its numerals), Islamic (by the moon, civil, tabular,
   Umm al-Qura), Persian, Coptic, Ethiopic and Indian calendars
-  (`Calendar`), counted as ICU counts them. A time style writes the hour
+  (`Calendar`), counted as ICU counts them; a `CalendarDate` has its
+  month's and year's first days and lengths, and adds months (leap months
+  counted) and years. A time style writes the hour
   the `hc` keyword asks for, by the locale's own pattern of the same fields
   with that hour. An offset is read as the locale writes it or as ISO 8601
   does, or may be left off; `r` is the Gregorian year in which the

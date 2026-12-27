@@ -217,6 +217,10 @@ fn vectorTotal<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T
     return sum.value
 }
 
+/// Whether x is before the best so far: greater, or less, by '<'.
+@inline(always)
+fn isBetter<T: Comparable>(_ x: T, _ best: T, _ greatest: Bool) -> Bool => greatest ? best < x : x < best
+
 /// The first least or greatest element of F32s or F64s by '<', a run at a
 /// time: what 'extreme' gives, so a NaN where the first element is one, and
 /// else no other NaN.
@@ -236,36 +240,259 @@ fn vectorExtreme<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView
     var best = first
     var runs = Runs(view.shape, view.strides, view.offset)
     while runs.next() {
-        var i = 0
-        if runs.aStep == 1 {
-            while i + N <= runs.length {
-                let next = SIMD<T, N>.load(from: view.storage, at: runs.a + i)
-                lanes = .select(greatest ? lanes.lanesLess(than: next) : next.lanesLess(than: lanes), next, lanes)
-                i += N
-            }
-        }
-
-        var at = runs.a + i * runs.aStep
-        while i < runs.length {
-            let x = view.storage[at]
-            if greatest ? best < x : x < best {
-                best = x
-            }
-
-            at += runs.aStep
-            i += 1
-        }
+        extremeRun(view.storage, runs.a, runs.aStep, runs.length, greatest, &lanes, &best)
     }
 
-    for i in 0..<N {
-        let x = lanes[i]
-        if greatest ? best < x : x < best {
-            best = x
-        }
-    }
-
+    best = bestLane(lanes, best, greatest)
     // 0 and -0 are equal: the first of them, which the lanes do not tell.
     return best == T.zero ? view.first(equalTo: best) : best
+}
+
+/// A run's elements put to the best so far: that of each lane, and that of
+/// what is left over.
+@inline(always)
+fn extremeRun<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ start: Int, _ step: Int, _ count: Int, _ greatest: Bool, _ lanes: inout SIMD<T, N>, _ best: inout T) {
+    var i = 0
+    if step == 1 {
+        while i + N <= count {
+            let next = SIMD<T, N>.load(from: x, at: start + i)
+            lanes = .select(greatest ? lanes.lanesLess(than: next) : next.lanesLess(than: lanes), next, lanes)
+            i += N
+        }
+    }
+
+    while i < count {
+        let value = x[start + i * step]
+        if isBetter(value, best, greatest) {
+            best = value
+        }
+
+        i += 1
+    }
+}
+
+@inline(always)
+fn bestLane<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ lanes: SIMD<T, N>, _ rest: T, _ greatest: Bool) -> T {
+    var best = rest
+    for i in 0..<N {
+        if isBetter(lanes[i], best, greatest) {
+            best = lanes[i]
+        }
+    }
+
+    return best
+}
+
+/// The place in a run of its first element that is equal to a value, or its
+/// count where none is.
+@inline(always)
+fn placeInRun<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ start: Int, _ step: Int, _ count: Int, of value: T, _ _zero: SIMD<T, N>) -> Int {
+    var i = 0
+    if step == 1 {
+        let wanted = SIMD<T, N>(repeating: value)
+        while i + N <= count {
+            let found = SIMD<T, N>.load(from: x, at: start + i).lanesEqual(wanted)
+            if found.anyTrue {
+                return i + found.firstTrue
+            }
+
+            i += N
+        }
+    }
+
+    while i < count && x[start + i * step] != value {
+        i += 1
+    }
+
+    return i
+}
+
+/// The place, row-major, of the first least or greatest element of F32s or
+/// F64s: the element found a vector at a time, and then where it is.
+@inline(always)
+fn vectorPlace<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>, _ zero: SIMD<T, N>, greatest: Bool) -> Int {
+    let best = vectorExtreme(view, zero, greatest: greatest)
+    if best.isNaN {
+        return 0
+    }
+
+    var passed = 0
+    var runs = Runs(view.shape, view.strides, view.offset)
+    while runs.next() {
+        let place = placeInRun(view.storage, runs.a, runs.aStep, runs.length, of: best, zero)
+        if place < runs.length {
+            return passed + place
+        }
+
+        passed += runs.length
+    }
+
+    return passed
+}
+
+/// The place in a run of F32s or F64s of its first least or greatest
+/// element: what 'runExtreme' gives.
+@inline(always)
+fn vectorRunExtreme<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ start: Int, _ step: Int, _ count: Int, _ zero: SIMD<T, N>, greatest: Bool) -> Int {
+    if step != 1 || count < 2 * N {
+        return runExtreme(x, start, step, count, greatest: greatest)
+    }
+
+    let first = x[start]
+    if first.isNaN {
+        return 0
+    }
+
+    var lanes = SIMD<T, N>(repeating: first)
+    var best = first
+    extremeRun(x, start, step, count, greatest, &lanes, &best)
+    return placeInRun(x, start, step, count, of: bestLane(lanes, best, greatest), zero)
+}
+
+/// How many places the rest of a shape has at least, for the axis to be
+/// gone along a slice at a time: fewer are gone along a run at a time.
+const slicedRest = 8
+
+/// The runs along an axis that is reduced a slice at a time: none where the
+/// axis is the contiguous one, or the rest is short, or a run has not two
+/// elements.
+fn slicedRuns<T>(_ view: TensorView<T>, axis at: Int) -> AxisRuns? {
+    let along = AxisRuns(view.shape, view.strides, axis: at)
+    return along.step == 1 || along.length <= 1 || elementCount(along.rest) < slicedRest ? none : along
+}
+
+/// The first slice across an axis, row-major: the best of each run so far.
+fn firstSlice<T>(_ view: TensorView<T>, _ along: AxisRuns) -> T[] {
+    return mapped(TensorView(storage: view.storage, offset: view.offset, shape: along.rest, strides: along.restStrides), layout: .RowMajor) { $0 }.storage
+}
+
+/// The least or greatest elements along an axis: the best of each run kept
+/// in the result, and a slice at a time compared with it, so that memory is
+/// gone through as it lies.
+fn extremes<T: Comparable>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, greatest: Bool) -> Tensor<T> {
+    let at = normalizedAxis(axis, rank: view.rank)
+    guard let along = slicedRuns(view, axis: at) else {
+        return view.reduced(axis: at, keepingDimension: keepingDimension) { $0[$1 + $2 * runExtreme($0, $1, $2, $3, greatest: greatest)] }
+    }
+
+    var made = firstSlice(view, along)
+    let x = view.storage
+    var runs = Runs(along.rest, along.restStrides, view.offset)
+    for k in 1..<along.length {
+        runs.restart(at: view.offset + k * along.step)
+        var o = 0
+        while runs.next() {
+            extremesRun(x, runs.a, runs.aStep, &made, o, runs.length, greatest)
+            o += runs.length
+        }
+    }
+
+    return Tensor(storage: made, shape: along.shape(keeping: keepingDimension, at: at), layout: .RowMajor)
+}
+
+/// Each element of a run put to the best at its place.
+@inline(always)
+fn extremesRun<T: Comparable>(_ x: T[:], _ start: Int, _ step: Int, _ made: inout T[], _ to: Int, _ count: Int, _ greatest: Bool) {
+    var p = start
+    var o = to
+    let end = to + count
+    while o < end {
+        if isBetter(x[p], made[o], greatest) {
+            made[o] = x[p]
+        }
+
+        p += step
+        o += 1
+    }
+}
+
+/// What 'extremesRun' does, a vector at a time where the run is contiguous.
+@inline(always)
+fn vectorExtremesRun<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ start: Int, _ step: Int, _ made: inout T[], _ to: Int, _ count: Int, _ _zero: SIMD<T, N>, _ greatest: Bool) {
+    var i = 0
+    if step == 1 {
+        while i + N <= count {
+            let best = SIMD<T, N>.load(from: made, at: to + i)
+            let next = SIMD<T, N>.load(from: x, at: start + i)
+            made.store(SIMD.select(greatest ? best.lanesLess(than: next) : next.lanesLess(than: best), next, best), at: to + i)
+            i += N
+        }
+    }
+
+    extremesRun(x, start + i * step, step, &made, to + i, count - i, greatest)
+}
+
+/// The least or greatest elements along an axis of F32s or F64s: what
+/// 'extremes' gives, a vector at a time.
+@inline(always)
+fn vectorExtremes<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, _ zero: SIMD<T, N>, greatest: Bool) -> Tensor<T> {
+    let at = normalizedAxis(axis, rank: view.rank)
+    guard let along = slicedRuns(view, axis: at) else {
+        return view.reduced(axis: at, keepingDimension: keepingDimension) { $0[$1 + $2 * vectorRunExtreme($0, $1, $2, $3, zero, greatest: greatest)] }
+    }
+
+    var made = firstSlice(view, along)
+    let x = view.storage
+    var runs = Runs(along.rest, along.restStrides, view.offset)
+    for k in 1..<along.length {
+        runs.restart(at: view.offset + k * along.step)
+        var o = 0
+        while runs.next() {
+            vectorExtremesRun(x, runs.a, runs.aStep, &made, o, runs.length, zero, greatest)
+            o += runs.length
+        }
+    }
+
+    return Tensor(storage: made, shape: along.shape(keeping: keepingDimension, at: at), layout: .RowMajor)
+}
+
+/// The places along an axis of the first least or greatest elements, the
+/// best of each run kept beside its place, and a slice at a time compared.
+fn places<T: Comparable>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, greatest: Bool) -> Tensor<Int> {
+    let at = normalizedAxis(axis, rank: view.rank)
+    guard let along = slicedRuns(view, axis: at) else {
+        return view.reduced(axis: at, keepingDimension: keepingDimension) { runExtreme($0, $1, $2, $3, greatest: greatest) }
+    }
+
+    return Tensor(storage: slicedPlaces(view, along, greatest), shape: along.shape(keeping: keepingDimension, at: at), layout: .RowMajor)
+}
+
+fn slicedPlaces<T: Comparable>(_ view: TensorView<T>, _ along: AxisRuns, _ greatest: Bool) -> Int[] {
+    var best = firstSlice(view, along)
+    var made = Int[](repeating: 0, count: best.count)
+    let x = view.storage
+    var runs = Runs(along.rest, along.restStrides, view.offset)
+    for k in 1..<along.length {
+        runs.restart(at: view.offset + k * along.step)
+        var o = 0
+        while runs.next() {
+            var p = runs.a
+            let end = o + runs.length
+            while o < end {
+                if isBetter(x[p], best[o], greatest) {
+                    best[o] = x[p]
+                    made[o] = k
+                }
+
+                p += runs.aStep
+                o += 1
+            }
+        }
+    }
+
+    return made
+}
+
+/// The places along an axis of the first least or greatest F32s or F64s:
+/// what 'places' gives, a vector at a time where the axis is contiguous.
+@inline(always)
+fn vectorPlaces<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, _ zero: SIMD<T, N>, greatest: Bool) -> Tensor<Int> {
+    let at = normalizedAxis(axis, rank: view.rank)
+    guard let along = slicedRuns(view, axis: at) else {
+        return view.reduced(axis: at, keepingDimension: keepingDimension) { vectorRunExtreme($0, $1, $2, $3, zero, greatest: greatest) }
+    }
+
+    return Tensor(storage: slicedPlaces(view, along, greatest), shape: along.shape(keeping: keepingDimension, at: at), layout: .RowMajor)
 }
 
 /// The sum of a run, from zero.
@@ -371,12 +598,12 @@ extension TensorView where T: Comparable {
 
     /// The least elements along the axis.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<T> {
-        return self.reduced(axis: axis, keepingDimension: keepingDimension) { $0[$1 + $2 * runExtreme($0, $1, $2, $3, greatest: false)] }
+        return extremes(self, axis: axis, keepingDimension: keepingDimension, greatest: false)
     }
 
     /// The greatest elements along the axis.
     public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<T> {
-        return self.reduced(axis: axis, keepingDimension: keepingDimension) { $0[$1 + $2 * runExtreme($0, $1, $2, $3, greatest: true)] }
+        return extremes(self, axis: axis, keepingDimension: keepingDimension, greatest: true)
     }
 
     /// The place along the axis of the first greatest element of each run.
@@ -387,12 +614,12 @@ extension TensorView where T: Comparable {
     /// assert(t.view.argmax(axis: 0).toArray() == [1, 0, 1])
     /// ```
     public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> {
-        return self.reduced(axis: axis, keepingDimension: keepingDimension) { runExtreme($0, $1, $2, $3, greatest: true) }
+        return places(self, axis: axis, keepingDimension: keepingDimension, greatest: true)
     }
 
     /// The place along the axis of the first least element of each run.
     public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> {
-        return self.reduced(axis: axis, keepingDimension: keepingDimension) { runExtreme($0, $1, $2, $3, greatest: false) }
+        return places(self, axis: axis, keepingDimension: keepingDimension, greatest: false)
     }
 
     // The first least or greatest element, and its place in row-major order.
@@ -556,6 +783,26 @@ extension TensorView where T == F32 {
     /// The greatest element, by '<' and by vectors: traps for none.
     public fn max() -> F32 => vectorExtreme(self, SIMD<F32, f32Step>(), greatest: true)
 
+    /// The least elements along the axis, by vectors.
+    public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
+
+    /// The greatest elements along the axis, by vectors.
+    public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
+
+    /// The place, row-major, of the first greatest element, by vectors.
+    public fn argmax() -> Int => vectorPlace(self, SIMD<F32, f32Step>(), greatest: true)
+
+    /// The place along the axis of the first greatest element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
+
+    /// The place, row-major, of the first least element, by vectors.
+    public fn argmin() -> Int => vectorPlace(self, SIMD<F32, f32Step>(), greatest: false)
+
+    /// The place along the axis of the first least element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
+
     /// The sum of every element, by vectors: added in lanes, a block at a
     /// time, so not always the left-to-right sum, and with an error that does
     /// not grow with the number of elements.
@@ -582,6 +829,26 @@ extension TensorView where T == F64 {
     /// The greatest element, by '<' and by vectors: traps for none.
     public fn max() -> F64 => vectorExtreme(self, SIMD<F64, f64Step>(), greatest: true)
 
+    /// The least elements along the axis, by vectors.
+    public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
+
+    /// The greatest elements along the axis, by vectors.
+    public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
+
+    /// The place, row-major, of the first greatest element, by vectors.
+    public fn argmax() -> Int => vectorPlace(self, SIMD<F64, f64Step>(), greatest: true)
+
+    /// The place along the axis of the first greatest element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
+
+    /// The place, row-major, of the first least element, by vectors.
+    public fn argmin() -> Int => vectorPlace(self, SIMD<F64, f64Step>(), greatest: false)
+
+    /// The place along the axis of the first least element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
+
     /// The sum of every element, by vectors.
     public fn sum() -> F64 => vectorTotal(self, SIMD<F64, f64Step>())
 
@@ -605,6 +872,26 @@ extension Tensor where T == F32 {
 
     /// The greatest element, by '<' and by vectors: traps for none.
     public fn max() -> F32 => vectorExtreme(self.view, SIMD<F32, f32Step>(), greatest: true)
+
+    /// The least elements along the axis, by vectors.
+    public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
+
+    /// The greatest elements along the axis, by vectors.
+    public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
+
+    /// The place, row-major, of the first greatest element, by vectors.
+    public fn argmax() -> Int => vectorPlace(self.view, SIMD<F32, f32Step>(), greatest: true)
+
+    /// The place along the axis of the first greatest element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
+
+    /// The place, row-major, of the first least element, by vectors.
+    public fn argmin() -> Int => vectorPlace(self.view, SIMD<F32, f32Step>(), greatest: false)
+
+    /// The place along the axis of the first least element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
 
     /// The sum of every element, by vectors.
     ///
@@ -631,6 +918,26 @@ extension Tensor where T == F64 {
 
     /// The greatest element, by '<' and by vectors: traps for none.
     public fn max() -> F64 => vectorExtreme(self.view, SIMD<F64, f64Step>(), greatest: true)
+
+    /// The least elements along the axis, by vectors.
+    public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
+
+    /// The greatest elements along the axis, by vectors.
+    public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
+
+    /// The place, row-major, of the first greatest element, by vectors.
+    public fn argmax() -> Int => vectorPlace(self.view, SIMD<F64, f64Step>(), greatest: true)
+
+    /// The place along the axis of the first greatest element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
+
+    /// The place, row-major, of the first least element, by vectors.
+    public fn argmin() -> Int => vectorPlace(self.view, SIMD<F64, f64Step>(), greatest: false)
+
+    /// The place along the axis of the first least element of each run, by
+    /// vectors where the axis is the contiguous one.
+    public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
 
     /// The sum of every element, by vectors.
     public fn sum() -> F64 => vectorTotal(self.view, SIMD<F64, f64Step>())

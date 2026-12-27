@@ -158,6 +158,10 @@ static let MaxUsers = 10_000      // module-level, set once, as the program star
 const Pi: F64 = 3.14159265358979  // compile-time constant, inlined
 ```
 
+A pattern takes a value apart in a body, or in a script's code. A property and
+a global are declared by one name each: `private let (lo, hi) = …` and a
+member `let _ = …` are errors (S1004).
+
 A name a binding, a declaration, a parameter, a pattern or a label writes is
 an identifier or a soft keyword: `let open = 1`, `var lazy: Int`, `case let
 any`. A soft keyword is a keyword only where it means something (`open class`,

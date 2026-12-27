@@ -3528,7 +3528,8 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   sixteen and what is short of sixty-four instead; tables eight bytes a step
   do what is short of sixteen of the others.
   Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
-  interpreter folds as the processor it runs on can.
+  interpreter folds as the processor it runs on can, and code run while
+  compiling as one that has none of these instructions (#2272).
   `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalog's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).

@@ -5871,6 +5871,13 @@ an `AuthenticationHeader`'s, for its token68 and each parameter but those a
 challenge says of itself (`realm`, `algorithm`, `error`). The values, and an
 `AuthenticationHeader`'s own text, are what is sent.
 
+The password of a `Url` is `***` too (#6478): in its debug text (`"\(url:?)"`,
+and that of what it is in, as a request, a proxy or a list of URLs), in a
+`UrlError`'s text and in the messages of the library that name a URL.
+`url.href`, and `"\(url)"`, are the whole address, with the password, and what
+is sent has not changed. `url.redacted` is the address for a log, and
+`Url.redact(text)` that of a text which may be no URL.
+
 ### Typed fields, and what networking leaves out
 
 `Sable.Net.Http` reads and writes the fields whose values have a grammar

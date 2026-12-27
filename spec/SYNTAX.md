@@ -3194,7 +3194,9 @@ Three constructs open with `{`, and the rule between them is:
    A closure after a call there is written in parentheses, the call's or ones
    around it: `if (items.contains { $0 > 1 }) { }`. One written without them is
    an error that says so (S1020), where what follows its `}` on the line shows
-   that it was meant for a closure.
+   that it was meant for a closure. The arms of a `match` are in its own
+   braces, so in one a brace is as it is anywhere else:
+   `if match a { case 1 => xs.contains { $0 > 1 } default => false } { }`.
 2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
    `{ ident: ...` is a **record literal**, anything else is a **trailing
    closure**. An `ident:` that labels a loop, `run { outer: for x in xs { } }`,

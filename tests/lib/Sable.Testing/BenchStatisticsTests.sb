@@ -104,8 +104,10 @@ fn aSampleThatIsNoNumberMakesTheTestNone() {
     for (first, second) in [([F64.nan, 1.0], [2.0, 3.0]), ([1.0, 2.0], [3.0, F64.nan]), ([F64.nan], [F64.nan])] {
         let test = MannWhitney(first, second)
         expect(test.u.isNaN && test.probability.isNaN)
-        expect(BenchComparison(first, second).verdict == .WithinNoise)
     }
+
+    let many = spread(100.0, 5.0, 10)
+    expect(BenchComparison(many, many.map { $0 > 104.0 ? F64.nan : $0 * 2.0 }).verdict == .WithinNoise)
 
     expect(MannWhitney([F64.infinity, 1.0], [F64.infinity, -F64.infinity]).u == 2.5)
     expect(MannWhitney([], [F64.nan]).probability == 1.0)
@@ -140,10 +142,38 @@ fn aSmallOrUncertainDifferenceIsWithinNoise() {
     let small = BenchComparison(before, spread(105.0, 0.5, 20))
     assertEqual(small.verdict, .WithinNoise)
     assertEqual(BenchComparison(before, spread(105.0, 0.5, 20), threshold: 0.001).verdict, .Regressed)
-    // Large, and not certain: three samples cannot be.
-    assertEqual(BenchComparison([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).verdict, .WithinNoise)
-    assertEqual(BenchComparison([0.0], [1.0]).verdict, .WithinNoise)
-    assertEqual(BenchComparison([0.0], [1.0]).description(of: "x"), "+0.00% vs x (within noise, p = 1.0000)")
+    // Large, and not certain: some of the slower are among the others.
+    assertEqual(BenchComparison(spread(100.0, 40.0, 8), spread(120.0, 40.0, 8)).verdict, .WithinNoise)
+}
+
+// #4174: that nothing could have been told is not that nothing changed.
+@test
+fn tooFewSamplesAreNoVerdict() {
+    assertEqual(BenchComparison([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).verdict, .TooFewSamples)
+    assertEqual(BenchComparison([0.0], [1.0]).description(of: "x"), "+0.00% vs x (too few samples, p = 1.0000)")
+    assertEqual(BenchComparison([], []).verdict, .TooFewSamples)
+    assertEqual(BenchComparison(spread(100.0, 1.0, 6), spread(200.0, 1.0, 6)).verdict, .TooFewSamples)
+    assertEqual(BenchComparison(spread(100.0, 1.0, 7), spread(200.0, 1.0, 7)).verdict, .Regressed)
+    assertEqual(BenchComparison(spread(100.0, 1.0, 4), spread(200.0, 1.0, 20)).verdict, .Regressed)
+}
+
+// The default settings', whose budget is over after three iterations.
+@test
+fn aSlowBenchmarkTwiceAsSlowHasRegressed() {
+    fn samples(_ second: F64) -> F64[] {
+        var round = 0
+        return run(BenchSettings(), { phase, count in
+            round += 1
+            return F64(count) * (second + 1e6 * F64(round * 7 % 10))
+        }).0.nanoseconds(processor: false)
+    }
+
+    let before = samples(1e9)
+    assertEqual(before.count, 8)
+    let slower = BenchComparison(before, samples(2e9))
+    assertEqual(slower.verdict, .Regressed)
+    expect(near(slower.ratio, 2.0, 0.01))
+    assertEqual(BenchComparison(before, before).verdict, .WithinNoise)
 }
 
 fn run(_ settings: BenchSettings, _ cost: (BenchPhase, Int) -> F64) -> (BenchSchedule, String) {
@@ -172,13 +202,13 @@ fn run(_ settings: BenchSettings, _ cost: (BenchPhase, Int) -> F64) -> (BenchSch
 
 @test
 fn theScheduleOfALongBody() {
-    // A second each: one pilot run is warm-up enough, and five the budget's.
+    // A second each: one pilot run is warm-up enough, and eight the fewest.
     var settings = BenchSettings()
     settings.countsInstructions = true
     let (schedule, phases) = run(settings) { phase, count in F64(count) * 1e9 }
-    assertEqual(phases, "pmmmmmac")
+    assertEqual(phases, "pmmmmmmmmac")
     assertEqual(schedule.iterations, 1)
-    assertEqual(schedule.nanoseconds(processor: false), [1e9, 1e9, 1e9, 1e9, 1e9])
+    assertEqual(schedule.nanoseconds(processor: false), F64[](repeating: 1e9, count: 8))
     assertEqual(schedule.nanoseconds(processor: true)[0], 5e8)
 }
 

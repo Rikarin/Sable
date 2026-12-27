@@ -708,8 +708,8 @@ has the API):
 3. *Overhead.* An empty body is run as often, five times, when an iteration
    takes under a microsecond; the median is taken from every sample.
 4. *Samples.* 15 at least and 100 at most, until half the mean's 99.9 %
-   confidence interval is within 2 % of it, or `--budget-ms` (3 s) is up;
-   `--samples n` asks for a number.
+   confidence interval is within 2 % of it, or `--budget-ms` (3 s) is up,
+   which it may be from the eighth on; `--samples n` asks for a number.
 5. *Memory.* A run with allocations, bytes, retains and releases counted.
 6. *Counters* (`--counters`): a run with the processor's instructions and
    cycles read either side. macOS gives them to any process, of itself; Linux
@@ -742,8 +742,11 @@ hardly a rank. A benchmark *regressed* when p < 0.001 — exactly for up to 20
 samples each without ties, else by the normal approximation — and its median
 is slower by more than `--threshold` (5 %): where the linker puts code moves a
 time by a few percent, and samples of one process share that, so a small
-difference may be certain and mean nothing. Only `--fail-on-regression` makes
-the command exit 1 for one. What a benchmark computed (`Bencher.check`) must be
+difference may be certain and mean nothing. Of fewer than seven samples each no
+difference has so small a p, so what is said of them, `--quick`'s or
+`--samples 3`'s, is *too few samples*, never *within noise* (#4174). Only
+`--fail-on-regression` makes the command exit 1 for a regression, or where
+there were too few samples to tell of one. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--apart` builds each benchmark chosen as a program that has no other

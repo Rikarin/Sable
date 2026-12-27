@@ -460,7 +460,7 @@ public struct NativeBuild {
         }, inProcessFor: target)
 
         guard let (exitCode, output) = linked else {
-            return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+            return NativeBuild.noClangToLink(options)
         }
 
         // With link-time optimization the program is compiled by the
@@ -902,11 +902,66 @@ public struct NativeBuild {
         return at >= 0 && RuntimeProfiles.lastFind(word, ".o") > at
     }
 
-    /// A failed build for another machine, or with a sysroot given, said as
-    /// what this machine lacks when clang's output shows that is why: the
-    /// target's C library ('noSysroot'), or its linker; and one for Windows,
-    /// this machine too, as the compiler-rt builtins it lacks. Any other
-    /// failure is left as it is.
+    /// The libraries of Microsoft's C runtime and of the Windows SDK that
+    /// every program is linked with, and the C library's on Linux.
+    static let windowsLibraries: String[] = ["msvcrt.lib", "msvcrtd.lib", "libcmt.lib", "ucrt.lib", "vcruntime.lib", "oldnames.lib", "kernel32.lib"]
+    static let linuxLibraries: String[] = ["c", "m", "dl", "rt", "pthread", "gcc", "gcc_s"]
+
+    /// Why a build for this machine found no C library, from what the linker
+    /// or clang said: what to install. None where that is not why; a library
+    /// that only the program names is not the system's (LinkErrors).
+    public static fn noHostLibrary(_ target: NativeTarget, _ output: String) -> String? {
+        let headers = ["stdio.h", "stdlib.h", "string.h", "stdint.h", "errno.h", "windows.h"].contains(where: { output.contains("fatal error: '\($0)' file not found") })
+        if target.platform == .Windows {
+            guard headers || NativeBuild.windowsLibraries.contains(where: { output.contains("could not open '\($0)'") }) else {
+                return none
+            }
+
+            let part = target.arch == "arm64" ? "Microsoft.VisualStudio.Component.VC.Tools.ARM64" : "Microsoft.VisualStudio.Workload.VCTools"
+            return "Visual Studio's C++ build tools are not on this machine, or lack the Windows SDK: a program is linked with their C runtime. "
+                + "Install them with 'winget install Microsoft.VisualStudio.2022.BuildTools --override \"--wait --passive --add \(part) --includeRecommended\"', "
+                + "or add 'Desktop development with C++' in Visual Studio's installer (https://visualstudio.microsoft.com/visual-cpp-build-tools/)"
+        }
+
+        guard target.platform == .Linux else {
+            return none
+        }
+
+        var missing = headers
+        for line in output.split(separator: '\n') where !missing {
+            for start in ["unable to find library -l", "cannot find -l", "cannot open ", "cannot find "] {
+                let at = RuntimeProfiles.find(line, start, 0)
+                if at >= 0 {
+                    let word = NativeBuild.wordAt(line, at + start.utf8Count, false)
+                    missing = missing || (start.hasSuffix("-l") ? NativeBuild.linuxLibraries.contains(word) : NativeBuild.crtObject(word))
+                }
+            }
+        }
+
+        return missing ? NativeBuild.noLinuxLibrary : none
+    }
+
+    static let noLinuxLibrary: String = "the C library's development files are not on this machine: a program is linked with them. "
+        + "Install them: 'apt-get install libc6-dev gcc' on Debian and Ubuntu, 'dnf install glibc-devel gcc' on Fedora, 'pacman -S glibc gcc' on Arch, 'apk add musl-dev gcc' on Alpine"
+
+    /// A link that lld does not do in this process, where there is no clang
+    /// to do it: on a Linux machine because the C library's files are not
+    /// where they are looked for (LinuxLinkFiles), which is said first.
+    static fn noClangToLink(_ options: NativeOptions) -> NativeBuildResult {
+        let target = options.targetOrHost
+        if target.isHost && target.platform == .Linux && options.sysroot == none && LinuxLinkFiles.find("/", target) == none {
+            return NativeBuildResult(false, "\(NativeBuild.noLinuxLibrary). Where they are laid out otherwise, clang links instead: \(NativeBuild.missingCompilerMessage)", setup: true)
+        }
+
+        return NativeBuildResult(false, NativeBuild.missingCompilerMessage, setup: true)
+    }
+
+    /// A failed build said as what this machine lacks when the output of
+    /// clang, or of the linker, shows that is why: for this machine, its C
+    /// library's development files ('noHostLibrary'); for another, or with a
+    /// sysroot given, the target's C library ('noSysroot'), or its linker;
+    /// and one for Windows, this machine too, as the compiler-rt builtins it
+    /// lacks. Any other failure is left as it is.
     public static fn explained(_ result: NativeBuildResult, _ options: NativeOptions) -> NativeBuildResult {
         let target = options.targetOrHost
         if result.succeeded || result.setup {
@@ -919,7 +974,11 @@ public struct NativeBuild {
         }
 
         if target.isHost && options.sysroot == none {
-            return result
+            guard let said = NativeBuild.noHostLibrary(target, result.output) else {
+                return result
+            }
+
+            return NativeBuildResult(false, "\(said)\n\nthe linker said:\n\(result.output)", setup: true)
         }
 
         var why: String? = none

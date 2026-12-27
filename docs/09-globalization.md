@@ -142,7 +142,12 @@ as a space, which the tests allow for. The UCA's own conformance files
   does, or may be left off; `r` is the Gregorian year in which the
   calendar's year begins, and finds that year when read.
 - **Weeks**: `Locale.firstDayOfWeek` is the `fw` keyword's day, else the
-  region's (the CLDR's weekData), named or likely.
+  region's (the CLDR's weekData), named or likely; `weekend` and
+  `minimumDaysInFirstWeek` are the region's as well.
+- **What a page needs**: `Locale.isRightToLeft` (by the script the tag names,
+  else the language's in its region, for every language of the CLDR's),
+  `monthNames(_:)` and `weekdayNames(_:)`, as they stand alone in the locale's
+  calendar and in three widths, `decimalSeparator` and `groupingSeparator`.
 - **`PluralRules`** (cardinal and ordinal), interpreted from the CLDR's rule
   text; **`ListFormatter`** (and, or, unit; three widths; Spanish *e*/*u* and
   Hebrew's hyphen).

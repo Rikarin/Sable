@@ -81,7 +81,12 @@ run. It holds, for LocaleTables.sb's locales (its localeTags):
 - calendarPreferences (a region's calendar where it is not the
   Gregorian), regionHours (the hours a region writes first, where they are
   not 'H'), regionWeeks (the day a region's weeks begin on, weekData.json's
-  firstDay, where it is not Monday), japaneseEraStarts and calendarCldrVersion.
+  firstDay, where it is not Monday), regionWeekends and regionMinimumDays
+  (the same file's, where they are not Saturday and Sunday, and 1),
+  rightToLeftScripts (scriptMetadata.json's rtl), rightToLeftLanguages (those
+  whose likely script is one of them, and '<language>-<region>' where that
+  is so there alone, or everywhere but there), japaneseEraStarts and
+  calendarCldrVersion.
 
 LunarCalendarTables.sb is tools/calendar-tables.mjs's.
 
@@ -449,6 +454,25 @@ def write_calendars(base):
     weeks = read_json(supplemental, "weekData.json")["supplemental"]["weekData"]["firstDay"]
     assert weeks["001"] == "mon"
     first_days = [f"{r}={d}" for r, d in sorted(weeks.items()) if d != "mon" and "-" not in r]
+    week = read_json(supplemental, "weekData.json")["supplemental"]["weekData"]
+    world = (week["weekendStart"]["001"], week["weekendEnd"]["001"])
+    assert world == ("sat", "sun") and week["minDays"]["001"] == "1"
+    weekends = {r: (week["weekendStart"].get(r, world[0]), week["weekendEnd"].get(r, world[1]))
+                for r in week["weekendStart"].keys() | week["weekendEnd"].keys()}
+    weekends = [f"{r}={a}-{b}" for r, (a, b) in sorted(weekends.items()) if (a, b) != world]
+    minimum_days = [f"{r}={n}" for r, n in sorted(week["minDays"].items()) if n != "1"]
+    scripts = read_json(base, "cldr-core", "scriptMetadata.json")["scriptMetadata"]
+    right_to_left = sorted(s for s, about in scripts.items() if about.get("rtl") == "YES")
+    likely = {k: v.split("-")[1] for k, v in
+              read_json(supplemental, "likelySubtags.json")["supplemental"]["likelySubtags"].items()}
+    languages = []
+    for tag, script in sorted(likely.items()):
+        parts = tag.split("-")
+        is_ours = script in right_to_left
+        if len(parts) == 1 and is_ours and tag != "und":
+            languages.append(tag)
+        elif len(parts) == 2 and len(parts[1]) != 4 and is_ours != (likely.get(parts[0]) in right_to_left):
+            languages.append(tag)
     version = read_json(base, "cldr-core", "package.json")["version"]
 
     notice = open(os.path.join(base, "LICENSE"), encoding="utf-8").read()
@@ -460,6 +484,14 @@ def write_calendars(base):
     out.append("// A region's calendar, where it is not the Gregorian.\n" + block("calendarPreferences", preferred) + "\n")
     out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}'.\n" + block("regionHours", allowed) + "\n")
     out.append("// The day a region's weeks begin on, where it is not Monday.\n" + block("regionWeeks", first_days) + "\n")
+    words = lambda items: [" ".join(items[i:i + 16]) for i in range(0, len(items), 16)]
+    out.append("// The first and last day of a region's weekend, where they are not Saturday and Sunday.\n"
+               + block("regionWeekends", weekends) + "\n")
+    out.append("// The fewest days of a year its first week has in a region, where they are more than one.\n"
+               + block("regionMinimumDays", minimum_days) + "\n")
+    out.append("// The scripts written from right to left.\n" + block("rightToLeftScripts", words(right_to_left)) + "\n")
+    out.append("// The languages written in one of them, and, after a language with a region, those that\n"
+               "// are written the other way there than elsewhere.\n" + block("rightToLeftLanguages", words(languages)) + "\n")
     out.append(f"// The days the Japanese eras from Meiji (232) begin on, since 1970-01-01.\n"
                f"const japaneseEraStarts: Int[{len(starts)}] = [{', '.join(map(str, starts))}]\n\n")
     var = lambda tag: "calendars" + "".join(p.capitalize() for p in tag.split("-"))

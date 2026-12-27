@@ -8,20 +8,6 @@ import Sable.Collections
 // function of n calls that may throw, each result kept, would be written
 // n²/2 releases (#1682).
 
-/// Where a way out joins the ways written before it: at the end of a slot,
-/// on the way to a block.
-struct SharedExit: Hashable {
-    let target: SilBlock
-    let slot: AllocStackInst
-
-    operator == (lhs: SharedExit, rhs: SharedExit) -> Bool => lhs.target === rhs.target && lhs.slot === rhs.slot
-
-    fn hash(into hasher: inout Hasher) {
-        hasher.combine(target)
-        hasher.combine(slot)
-    }
-}
-
 extension FunctionLowering {
     /// Leaves every scope deeper than 'depth' for 'target', which is given
     /// 'value' where it takes one: the scopes' cleanups run (runDefers), and
@@ -44,13 +30,6 @@ extension FunctionLowering {
             return
         }
 
-        // A reference taken since has a slot ended that was not: a trivial
-        // one's end is written, for root checking, only then.
-        if referred.count != sharedReferred {
-            sharedExits.removeAll()
-            sharedReferred = referred.count
-        }
-
         // From the innermost, those no way to the target has yet. What is
         // outside a slot's own is the same for as long as it is there, so
         // the block that ends it goes on to all of them.
@@ -62,7 +41,7 @@ extension FunctionLowering {
             var k = saved[i].count - 1
             while k >= 0 {
                 if case .Slot(let slot) = saved[i][k] {
-                    if let written = sharedExits[SharedExit(target: target, slot: slot)] {
+                    if let written = sharedExits[slot]?[target] {
                         next = written
                         break
                     }
@@ -101,7 +80,7 @@ extension FunctionLowering {
             }
 
             if case .Slot(let slot) = cleanup {
-                sharedExits[SharedExit(target: target, slot: slot)] = block
+                sharedExits.modify(slot, default: [:]) { $0[target] = block }
             }
 
             next = block
@@ -109,5 +88,29 @@ extension FunctionLowering {
 
         current = from
         branch(next, sent)
+    }
+
+    /// A reference has been taken to a slot of trivial values: its end is
+    /// written, for root checking, from here on. The ways out written before
+    /// went past it, so none after may join them inside it; those outside it
+    /// are what they were (#6364).
+    fn refer(to slot: AllocStackInst) {
+        if !referred.insert(slot) || sharedExits.isEmpty {
+            return
+        }
+
+        for scope in scopes.reversed() {
+            for cleanup in scope.reversed() {
+                guard case .Slot(let inside) = cleanup else {
+                    continue
+                }
+
+                if inside === slot {
+                    return
+                }
+
+                sharedExits.remove(inside)
+            }
+        }
     }
 }

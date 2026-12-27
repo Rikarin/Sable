@@ -45,6 +45,10 @@ struct BenchOptions {
     var markdown: String? = none
     var csv: String? = none
     var json: String? = none
+
+    /// The run told as JSON, an object a line as each thing happens, in
+    /// place of its text: 'sable bench --message-format json'.
+    var events: Bool = false
     var history: String? = none
 
     /// The date and the commit of a history's row, a tab between.
@@ -59,7 +63,7 @@ struct BenchOptions {
                          [--warm-up-ms <n>] [--budget-ms <n>] [--metric wall|processor] [--outliers remove-upper|remove-all|keep]
                          [--launches <n>] [--counters] [--in-process] [--save-baseline <name>] [--baseline <name or file>]
                          [--baseline-dir <path>] [--threshold <percent>] [--fail-on-regression] [--markdown <path>] [--csv <path>]
-                         [--json <path>] [--history <path>]
+                         [--json <path>] [--history <path>] [--events]
 
         """
 
@@ -118,6 +122,7 @@ struct BenchOptions {
             case "--markdown"                      => { markdown = value }
             case "--csv"                           => { csv = value }
             case "--json"                          => { json = value }
+            case "--events"                        => { events = true }
             case "--history"                       => { history = value }
             case "--stamp"                         => { stamp = value }
             case "--launches" where number >= 1.0  => { launches = Int(number) }
@@ -257,6 +262,15 @@ public async fn runBenchmarks(_ benches: BenchCase[]) -> Int {
         }
     }
 
+    if options.list && options.events {
+        for bench in chosen {
+            print("{\"type\":\"benchmark\",\"name\":\(jsonText(bench.name)),\(jsonPlace(bench.location)),\"tags\":[\(bench.tags.map({ jsonText($0) }).joined(separator: ","))]}")
+        }
+
+        print("{\"type\":\"benchmarkList\",\"benchmarks\":\(chosen.count),\"filteredOut\":\(filteredOut)}")
+        return 0
+    }
+
     if options.list {
         for bench in chosen {
             print("\(bench.name): bench (\(bench.location))")
@@ -307,12 +321,13 @@ class BenchRun {
         }
 
         let compared = againstName.isEmpty ? "" : " against baseline '\(againstName)'"
-        print("running \(chosen.count) benchmark\(plural(chosen.count))\(compared)")
+        say("running \(chosen.count) benchmark\(plural(chosen.count))\(compared)")
+        tell("benchmarkRun", "\"count\":\(chosen.count),\"baseline\":\(againstName.isEmpty ? "null" : jsonText(againstName))")
         for bench in chosen {
             await measure(bench)
         }
 
-        print("")
+        say("")
         var summary = "bench result: \(results.count) measured"
         if failures > 0 {
             summary += "; \(failures) failed"
@@ -326,8 +341,10 @@ class BenchRun {
             summary += "; \(untold) with too few samples to tell"
         }
 
-        print(summary)
-        if !write() {
+        say(summary)
+        let isWritten = write()
+        tell("benchmarkRunEnded", "\"measured\":\(results.count),\"failed\":\(failures),\"regressed\":\(regressions),\"tooFewSamples\":\(untold)")
+        if !isWritten {
             return 2
         }
 
@@ -336,6 +353,27 @@ class BenchRun {
         }
 
         return failures > 0 || (options.failOnRegression && regressions + untold > 0) ? 1 : 0
+    }
+
+    // A line of the run's text, which its events stand in place of.
+    fn say(_ text: String) {
+        if !options.events {
+            print(text)
+        }
+    }
+
+    // One of the run's events: a line of JSON, its members written already.
+    fn tell(_ type: String, _ members: String) {
+        if options.events {
+            print("{\"type\":\"\(type)\",\(members)}")
+        }
+    }
+
+    // How a benchmark that has no measurement ended: 'failed', or
+    // 'notMeasured' where it is no failure.
+    fn ended(_ bench: BenchCase, _ job: String, _ outcome: String, _ text: String, _ message: String) {
+        say("bench \(bench.name)\(job.isEmpty ? "" : " [\(job)]") ... \(text)")
+        tell("benchmarkFinished", "\"name\":\(jsonText(bench.name)),\"job\":\(jsonText(job)),\(jsonPlace(bench.location)),\"outcome\":\"\(outcome)\",\"message\":\(jsonText(message))")
     }
 
     // The baseline named, else the default one if there is one.
@@ -433,12 +471,14 @@ class BenchRun {
         }
 
         results.append(result)
-        print(line)
+        say(line)
+        tell("benchmarkFinished", benchJsonLines(result).joined(separator: ",") + ",\"outcome\":\"measured\"")
     }
 
     fn differs(_ bench: BenchCase, _ one: String, _ another: String) {
         failures += 1
-        print("bench \(bench.name) ... computed '\(one)', and then '\(another)'")
+        let said = "computed '\(one)', and then '\(another)'"
+        ended(bench, "", "failed", said, said)
     }
 
     // The benchmark once, in a process of its own, or here: none when it
@@ -451,7 +491,7 @@ class BenchRun {
                 return measurement
             }
 
-            print("bench \(bench.name) ... did not call 'iterate'")
+            ended(bench, "", "notMeasured", "did not call 'iterate'", "did not call 'iterate'")
             return none
         }
 
@@ -481,15 +521,14 @@ class BenchRun {
             }
         }
 
-        let name = "bench \(bench.name)\(job.name.isEmpty ? "" : " [\(job.name)]")"
         if status == 3 {
-            print("\(name) ... not there")
+            ended(bench, job.name, "notMeasured", "not there", "not there")
             return none
         }
 
         if status != 0 {
             failures += 1
-            print("\(name) ... FAILED (exit status \(status))\n\(indented(errors))")
+            ended(bench, job.name, "failed", "FAILED (exit status \(status))\n\(indented(errors))", "exit status \(status)\n\(errors)")
             return none
         }
 
@@ -497,7 +536,7 @@ class BenchRun {
             return measurement
         }
 
-        print("\(name) ... did not call 'iterate'")
+        ended(bench, job.name, "notMeasured", "did not call 'iterate'", "did not call 'iterate'")
         return none
     }
 
@@ -507,7 +546,8 @@ class BenchRun {
         if let name = options.saveBaseline {
             let path = pathInside(options.directory, name + ".txt")
             if (options.directory.isEmpty || makeDirectories(options.directory)) && Runtime.writeFile(path, formatBaseline(results), false) {
-                print("saved baseline '\(name)' to \(path)")
+                say("saved baseline '\(name)' to \(path)")
+                tell("message", "\"text\":\(jsonText("saved baseline '\(name)' to \(path)"))")
             } else {
                 Runtime.writeError("cannot write the baseline to \(path)\n")
                 ok = false

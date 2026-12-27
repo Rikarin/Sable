@@ -253,7 +253,7 @@ given `--json` whose answer is one document, that document on one line:
 given), and every line it would write to standard error is one too, on
 standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
-events, as `--json` does (below); `dump`, `interpret`, `lsp` and
+events, as `--json` does (below), and so do `sable bench` (#4267) and `fuzz`; `dump`, `interpret`, `lsp` and
 `debug` write what is theirs, as their help says, and `repl` as "A session for
 an editor" below. Each line is there for its reader as it is written, on a pipe
 too. The tool of a package run by its name (`sable <name>`) is built as any
@@ -287,6 +287,11 @@ given another meaning is, and is said in the release's notes. The types:
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
 | `unformatted` | `fmt --check` | `file` |
+| `benchmarkRun` | `bench` | `count` (of benchmarks), `baseline` (its name, or null): the run starts |
+| `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio` and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
+| `benchmarkRunEnded` | `bench` | `measured`, `failed`, `regressed` (slower than what they are compared with), `tooFewSamples` (to tell) |
+| `benchmark` | `bench --list` | `name`, `file`, `line`, `tags` |
+| `benchmarkList` | `bench --list` | the last line: `benchmarks`, `filteredOut` |
 | `fuzzTarget` | `fuzz --status` | above, "For a program to read" |
 | `dependency` | `outdated` | §5.2.7 |
 | `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |

@@ -3705,10 +3705,11 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   `withChanges`, the edits that made it: `changes(since:)` is what a reparse
   passes `SyntaxReuse`.
 - **A parser's tokens.** `TokenStream` reads a lexer's `LexedToken`s, trivia
-  among them: lookahead past trivia, marks to go back to, a high-water mark
-  of how far the parse looked (`reach`), splitting a token (`>>` into `>`
-  `>`), tokens skipped in recovery, and the tree's tokens made with the
-  trivia before them.
+  among them: lookahead past trivia, splitting a token (`>>` into `>` `>`),
+  tokens skipped in recovery, marks to go back to (`mark()`, `reset(to:)`),
+  which takes back the splits and skips made since, a high-water mark of how
+  far the parse looked (`reach`), which stays, and the tree's tokens made
+  with the trivia before them.
 - **Incremental reparse.** `SyntaxReuse` maps the new text's positions to the
   old one's across the edits, and gives the parser, where it asks, the largest
   old node that starts there, that no edit came within a margin of, and that

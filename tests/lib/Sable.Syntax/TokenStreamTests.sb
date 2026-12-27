@@ -68,7 +68,8 @@ fn takingMakesTheTreesTokensWithTheirLeadingTrivia() {
 @test
 fn aMarkIsGoneBackTo() {
     let s = stream("a b c d")
-    let mark = s.index
+    let mark = s.mark()
+    assertEqual(mark.index, 0)
     _ = s.advance()
     _ = s.advance()
     assertEqual(s.current.text, "c")
@@ -81,9 +82,6 @@ fn aMarkIsGoneBackTo() {
     assertEqual(s.current.text, "c")
     s.resume(at: 4)
     assertEqual(s.current.text, "c")
-    expectPanic("a mark of the stream") {
-        s.reset(to: 99)
-    }
     expectPanic("an index of the stream") {
         s.resume(at: -1)
     }
@@ -108,7 +106,7 @@ fn skippedTokensAreTriviaOfTheNextOneTaken() {
 fn aTokenIsSplitInTwo() {
     let tokens = [LexedToken(QuipToken.name, "a", 0), LexedToken(shift, ">>", 1), LexedToken(QuipToken.space, " ", 3, isTrivia: true), LexedToken(QuipToken.name, "b", 4), LexedToken(QuipToken.end, "", 5)]
     let s = TokenStream(tokens, triviaKind: { token, _ in token.isTrivia ? QuipKind.space : none })
-    let mark = s.index
+    let mark = s.mark()
     _ = s.take(QuipKind.name)
     _ = s.peek(1)
     assertEqual(s.reachIndex, 3)
@@ -124,9 +122,126 @@ fn aTokenIsSplitInTwo() {
     assertEqual(s.current.text, "b")
     s.reset(to: mark)
     assertEqual(s.current.text, "a")
-    s.resume(at: 2)
+    // The guess that split it is taken back, but not how far it looked.
+    assertEqual(s.tokens, tokens)
+    assertEqual(s.reach, 5)
+    s.resume(at: 3)
     expectPanic("both halves") {
         s.split(first: gt, width: 1, second: gt)
+    }
+}
+
+// The whole text of the tokens left, each taken as a token of the tree.
+fn rest(_ s: TokenStream<U8>) -> String {
+    var text = ""
+    while !s.isAtEnd {
+        text += s.take(QuipKind.name).fullText
+    }
+
+    return text + s.take(QuipKind.end).fullText
+}
+
+// Where it is, and which of its tokens are skipped.
+fn place(_ s: TokenStream<U8>) -> String {
+    var text = "\(s.index):"
+    for i in 0..<s.tokens.count {
+        text += s.isSkipped(i) ? " \(i)" : ""
+    }
+
+    return text
+}
+
+@test
+fn goingBackTakesBackASkip() {
+    let s = stream("a $ b;")
+    let mark = s.mark()
+    s.skip()
+    s.skip()
+    assertEqual(s.take(QuipKind.name).fullText, "a $ b")
+    s.reset(to: mark)
+    expect(!s.isSkipped(0) && !s.isSkipped(2))
+    assertEqual(s.reach, 6)
+    assertEqual(rest(s), "a $ b;")
+    // What was skipped before the mark stays skipped.
+    let again = stream("a $ b;")
+    again.skip()
+    let after = again.mark()
+    again.markSkipped(0..<4)
+    again.reset(to: after)
+    expect(again.isSkipped(0) && !again.isSkipped(2))
+    assertEqual(rest(again), "a $ b;")
+}
+
+@test
+fn goingBackTakesBackASplit() {
+    let s = TokenStream([LexedToken(shift, ">>", 0), LexedToken(QuipToken.name, "b", 2), LexedToken(QuipToken.end, "", 3)], triviaKind: { _, _ in none })
+    let mark = s.mark()
+    s.split(first: gt, width: 1, second: gt)
+    // A mark at the first half is one of the split token.
+    let halves = s.mark()
+    _ = s.advance()
+    s.reset(to: halves)
+    assertEqual(s.current, LexedToken(gt, ">", 0))
+    s.reset(to: mark)
+    assertEqual(s.current, LexedToken(shift, ">>", 0))
+    assertEqual(s.tokens.count, 3)
+    assertEqual(s.reach, 2)
+    // The halves are gone, and so is a mark at them, whatever was split since.
+    expectPanic("a mark of the stream") {
+        s.reset(to: halves)
+    }
+    s.split(first: gt, width: 1, second: gt)
+    expectPanic("a mark of the stream") {
+        s.reset(to: halves)
+    }
+}
+
+@test
+fn anyGuessIsTakenBack() {
+    // Guesses in guesses, of tokens taken, skipped and split, each gone back
+    // from: the stream is as it was, but for its reach.
+    let steps = Gen.number(in: 0...4).array(count: 0...30)
+    forAll(steps, cases: 300) { steps in
+        let text = "a !! b !! $ !! c !!"
+        var tokens: LexedToken<U8>[] = []
+        for token in lexQuip(text) {
+            if token.text == "!" && tokens.last?.text == "!" {
+                tokens[tokens.count - 1] = LexedToken(shift, "!!", tokens[tokens.count - 1].position)
+            } else {
+                tokens.append(token)
+            }
+        }
+
+        let s = TokenStream(tokens, triviaKind: { token, skipped in token.isTrivia ? QuipKind.space : skipped ? QuipKind.skipped : none })
+        var marks: (TokenMark, LexedToken<U8>[], String)[] = []
+        for step in steps {
+            let reach = s.reach
+            match step {
+                case 0 => s.skip()
+                case 1 => {
+                    if s.kind == shift {
+                        s.split(first: gt, width: 1, second: gt)
+                    }
+                }
+                case 2 => {
+                    marks.append((s.mark(), s.tokens, place(s)))
+                }
+                case 3 => {
+                    if let back = marks.popLast() {
+                        s.reset(to: back.0)
+                        assertEqual(s.tokens, back.1)
+                        assertEqual(place(s), back.2)
+                    }
+                }
+                default => {
+                    _ = s.advance()
+                }
+            }
+
+            expect(s.reach >= reach || step == 1, "the reach stays")
+        }
+
+        assertEqual(s.tokens.map({ $0.text }).joined(separator: ""), text)
     }
 }
 

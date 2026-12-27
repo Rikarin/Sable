@@ -49,8 +49,9 @@ public struct LexedToken<Kind: Equatable & Sendable>: Sendable {
 /// - The parser stands on a token it sees (not trivia): `current`, `peek(n)`
 ///   the n-th it sees after it. The last token is the end of the text, which
 ///   is not trivia and which the stream never passes.
-/// - `index` is a mark: `reset(to:)` goes back to one, to parse again what a
-///   guess did not fit.
+/// - `mark()` says where it is: `reset(to:)` goes back there, to parse again
+///   what a guess did not fit, and takes back the skips and splits the guess
+///   made.
 /// - It keeps the furthest token any parse looked at (consumed, peeked or
 ///   went back from), the high-water mark `reach`: how far the text a node's
 ///   parse depended on goes, which may be past the node's end (a scan that
@@ -69,22 +70,23 @@ public struct LexedToken<Kind: Equatable & Sendable>: Sendable {
 /// let tokens: LexedToken<Int>[] = [LexedToken(1, "a", 0), LexedToken(2, " ", 1, isTrivia: true), LexedToken(4, ">>", 2), LexedToken(5, "", 4)]
 /// let stream = TokenStream(tokens, triviaKind: { token, skipped in skipped ? 8 : token.isTrivia ? 9 : none })
 /// assert(stream.kind == 1 && stream.peek(1).kind == 4)
-/// let mark = stream.index
+/// let mark = stream.mark()
 /// let a = stream.take(20)
 /// assert(a.text == "a" && stream.kind == 4)
 /// stream.split(first: 3, width: 1, second: 3)
 /// let close = stream.take(21)
 /// assert(close.fullText == " >" && stream.current.text == ">")
 /// stream.reset(to: mark)
-/// assert(stream.kind == 1 && stream.reach == 4)
+/// // One token again, which was looked at.
+/// assert(stream.kind == 1 && stream.peek(1).text == ">>" && stream.reach == 4)
 /// ```
 public final class TokenStream<Kind: Equatable & Sendable> {
     /// The tokens, trivia included, the end of the text last: the lexer's,
     /// but for the splits made.
     public private(set) var tokens: LexedToken<Kind>[]
 
-    /// The index of the token the parser stands on: one it sees. A mark to
-    /// go back to.
+    /// The index of the token the parser stands on: one it sees. A split
+    /// before it moves it, so what goes back takes a `mark()`.
     public private(set) var index: Int = 0
 
     /// The index of the furthest token looked at so far.
@@ -92,6 +94,11 @@ public final class TokenStream<Kind: Equatable & Sendable> {
 
     // Which tokens were skipped in recovery: trivia of the next one taken.
     var skipped: Bool[]
+
+    // The skips and splits made, for a reset to take back, and how many were
+    // ever made: each has a number of its own.
+    var changes: TokenChange<Kind>[] = []
+    var changesMade: Int = 0
     let triviaKind: (LexedToken<Kind>, Bool) -> U16?
 
     /// A stream of a lexer's tokens, which end with the end of the text (a
@@ -171,11 +178,47 @@ public final class TokenStream<Kind: Equatable & Sendable> {
         return consumed
     }
 
-    /// Goes back (or on) to a mark read from `index`.
-    public fn reset(to mark: Int) {
-        precondition(mark >= 0 && mark < tokens.count, "a mark of the stream")
-        index = mark
-        reachIndex = reachIndex.max(other: mark)
+    /// Where it is, to go back to with `reset(to:)`.
+    public fn mark() -> TokenMark {
+        return TokenMark(index: index, changes: changes.count, last: changes.last?.number ?? 0)
+    }
+
+    /// Goes back to a mark, as if nothing had been parsed since: what was
+    /// skipped since is not, and a token split since is one again. Only
+    /// `reach` stays, which is how far what is parsed from there may depend
+    /// on. A mark taken since is no longer one, and going to it traps.
+    ///
+    /// ```sable
+    /// // 1 a name, 5 the end; 8 the tree's skipped tokens.
+    /// let tokens: LexedToken<Int>[] = [LexedToken(1, "a", 0), LexedToken(1, "b", 1), LexedToken(5, "", 2)]
+    /// let stream = TokenStream(tokens, triviaKind: { _, skipped in skipped ? 8 : none })
+    /// let mark = stream.mark()
+    /// stream.skip()
+    /// assert(stream.take(20).fullText == "ab")
+    /// stream.reset(to: mark)
+    /// assert(stream.take(20).fullText == "a" && stream.take(20).fullText == "b")
+    /// ```
+    public fn reset(to mark: TokenMark) {
+        let kept = mark.changes == 0 ? 0 : mark.changes <= changes.count ? changes[mark.changes - 1].number : -1
+        precondition(mark.index < tokens.count && kept == mark.last, "a mark of the stream, taken before what it goes back over")
+        while changes.count > mark.changes {
+            let change = changes.removeLast()
+            let at = change.index
+            guard let whole = change.whole else {
+                skipped[at] = false
+                continue
+            }
+
+            tokens[at] = LexedToken(whole, tokens[at].text + tokens[at + 1].text, tokens[at].position, isTrivia: tokens[at].isTrivia)
+            tokens.remove(at: at + 1)
+            skipped.remove(at: at + 1)
+            if reachIndex > at {
+                reachIndex -= 1
+            }
+        }
+
+        index = mark.index
+        reachIndex = reachIndex.max(other: index)
     }
 
     /// Goes on from the first token the parser sees at that index or after
@@ -189,15 +232,27 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     /// Consumes the current token as one skipped in recovery: it is trivia
     /// of the next token taken.
     public fn skip() {
-        skipped[advance()] = true
+        markSkipped(advance())
     }
 
     /// Makes the tokens of those indices skipped ones, as a parse that took
     /// them and then gave up has them.
     public fn markSkipped(_ indices: Range<Int>) {
         for i in indices {
-            skipped[i] = true
+            markSkipped(i)
         }
+    }
+
+    fn markSkipped(_ at: Int) {
+        if !skipped[at] {
+            skipped[at] = true
+            note(at, whole: none)
+        }
+    }
+
+    fn note(_ at: Int, whole: Kind?) {
+        changesMade += 1
+        changes.append(TokenChange(index: at, whole: whole, number: changesMade))
     }
 
     /// Whether the token of that index was skipped.
@@ -207,8 +262,8 @@ public final class TokenStream<Kind: Equatable & Sendable> {
 
     /// Splits the current token in two, the first that many bytes wide, and
     /// stays on the first: `>>` is one token where it closes two lists. Every
-    /// index past it moves up by one, so a mark taken further on is no longer
-    /// right; one taken here or before is.
+    /// index past it moves up by one. Going back to a mark taken before makes
+    /// it one token again.
     public fn split(first: Kind, width: Int, second: Kind) {
         let token = current
         precondition(width > 0 && width < token.width, "a split leaves both halves of the token")
@@ -219,6 +274,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
             reachIndex += 1
         }
 
+        note(index, whole: token.kind)
         let next = index + 1
         // An empty range replaced: an insertion.
         tokens.replaceSubrange(next..<next, with: [LexedToken(second, tail, token.position + width, isTrivia: token.isTrivia)])
@@ -275,4 +331,22 @@ public final class TokenStream<Kind: Equatable & Sendable> {
 
         return at.min(other: last)
     }
+}
+
+/// Where a TokenStream was, to go back to (`TokenStream.reset(to:)`).
+public struct TokenMark: Sendable {
+    /// The index of the token it stood on.
+    public let index: Int
+
+    // How many skips and splits there were, and the number of the last one.
+    let changes: Int
+    let last: Int
+}
+
+// A skip or a split a TokenStream made: of which token, and, for a split,
+// the kind it had whole.
+struct TokenChange<Kind: Equatable & Sendable> {
+    let index: Int
+    let whole: Kind?
+    let number: Int
 }

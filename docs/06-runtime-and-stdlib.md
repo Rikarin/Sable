@@ -6726,7 +6726,8 @@ table is indexed by a secret anywhere.
   curve's are complete, so no point is a special case; inverses are Pornin's
   binary algorithm, of a fixed number of steps; RSA is by the Chinese
   remainder theorem on a number blinded by a random one, checked before it is
-  given out. `sharedSecret` refuses X25519 points of small order, and a short
+  given out. `sharedSecret` refuses X25519 points of small order,
+  `Ed25519PublicKey` the eight of Edwards's curve, and a short
   curve's key is checked to be on its curve when it is made. What ends in
   `Public` — the sums that check signatures — takes a time that depends on
   its numbers, which are not secret. Making an RSA key tells which candidates

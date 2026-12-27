@@ -38,7 +38,8 @@ import Sable.Text
 /// and `init`, each to the letters joining gives that form, then `mset`),
 /// then GPOS's (`kern`, `mark`, `mkmk`, `curs`, `dist`, `abvm`, `blwm`), in
 /// the stages and order HarfBuzz applies them; `features` turns others on
-/// (`smcp`) or these off. A font without GPOS kerning is kerned by its
+/// (`smcp`) or these off, or says which alternate one picks (`salt`), and
+/// `ranges` does for parts of the text. A font without GPOS kerning is kerned by its
 /// `kern` table. Marks take no advance (but the Indic and Khmer shapers'
 /// keep the font's), and default ignorables (ZWJ, variation selectors) are
 /// drawn as nothing.
@@ -75,7 +76,7 @@ import Sable.Text
 /// // No GPOS: the kern table's pair, split between the two as HarfBuzz does.
 /// let kern = font.kerning(glyphs[0].glyph, glyphs[1].glyph)
 /// assert(glyphs[0].xAdvance + glyphs[1].xOffset == font.advance(of: glyphs[0].glyph) + kern)
-/// let plain = OpenTypeShaper(features: [Feature("kern"): false]).shape("AV", font: font)
+/// let plain = OpenTypeShaper(features: [Feature("kern"): 0]).shape("AV", font: font)
 /// assert(plain[0].xAdvance == font.advance(of: plain[0].glyph))
 /// // Right to left: drawn from the left, the brackets mirrored.
 /// let rtl = OpenTypeShaper().shape("(a)", font: font, direction: .RightToLeft)
@@ -89,8 +90,27 @@ import Sable.Text
 /// assert(down[0].xOffset == -font.advance(of: down[0].glyph) / 2)
 /// ```
 public struct OpenTypeShaper: Shaper, Sendable {
-    /// Features turned on (true) or off (false), over the defaults.
-    public var features: [Feature: Bool]
+    /// The features' values, over the defaults: 0 for one turned off, 1 for
+    /// one turned on, and for one that picks among alternates (`salt`,
+    /// `aalt`, `cv01`) which it picks, from 1. A glyph that has not so many
+    /// is left as it is. A lookup of several features is applied with the
+    /// largest of their values.
+    public var features: [Feature: Int]
+
+    /// The features' values over parts of the text, by its UTF-8 offsets,
+    /// over `features`, a later one over an earlier: a feature is applied to
+    /// the glyphs whose cluster is in the part. `rvrn` is applied to the
+    /// whole of the text or to none of it, and so is Arabic's `stch`.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// var shaper = OpenTypeShaper()
+    /// shaper.ranges = [(Feature("kern"), 0, 0..<2)]
+    /// let glyphs = shaper.shape("AVAV", font: font)
+    /// assert(glyphs[0].xAdvance == font.advance(of: glyphs[0].glyph))
+    /// assert(glyphs[2].xAdvance != glyphs[0].xAdvance)
+    /// ```
+    public var ranges: (feature: Feature, value: Int, range: Range<Int>)[]
 
     /// The script's OpenType tag ("latn"), or none to find each run's.
     public var script: String?
@@ -109,10 +129,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// (HarfBuzz's directions top to bottom and bottom to top).
     public var vertical: Bool
 
-    /// The shaper, with the features turned on or off, across the page or
-    /// down it.
-    public init(features: [Feature: Bool] = [:], script: String? = none, language: String? = none, size: Int? = none, vertical: Bool = false) {
+    /// The shaper, with the features' values given, across the page or down
+    /// it.
+    public init(features: [Feature: Int] = [:], ranges: (feature: Feature, value: Int, range: Range<Int>)[] = [], script: String? = none, language: String? = none, size: Int? = none, vertical: Bool = false) {
         self.features = features
+        self.ranges = ranges
         self.script = script
         self.language = language
         self.size = size
@@ -135,7 +156,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     }
 
     public fn shape(_ text: String, font: Font, direction: TextDirection?) -> ShapedGlyph[] {
-        if size == none && !vertical && !font.hasLayoutTables && (direction ?? textDirection(text)) == .LeftToRight {
+        if size == none && !vertical && ranges.isEmpty && !font.hasLayoutTables && (direction ?? textDirection(text)) == .LeftToRight {
             if let plain = shapePlain(text, font) {
                 return plain
             }
@@ -296,7 +317,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// mark that normalization may move or compose.
     fn shapePlain(_ text: String, _ font: Font) -> ShapedGlyph[]? {
         let gdef = GlyphDefinitions(LayoutBytes([], none))
-        let kerning = font.hasKerning && (features.isEmpty || (features[Feature("kern")] ?? true))
+        let kerning = font.hasKerning && (features.isEmpty || isOn(layoutTag("kern")))
         let space = font.glyph(for: ' ')
         var result: ShapedGlyph[] = []
         result.reserveCapacity(text.utf8Count)
@@ -437,20 +458,106 @@ public struct OpenTypeShaper: Shaper, Sendable {
         return result
     }
 
+    /// Whether the feature is turned on, for all of the text or a part, or is
+    /// one of the defaults not turned off.
+    fn isOn(_ tag: U32) -> Bool {
+        if (features[Feature(tag: tag)] ?? 1) > 0 {
+            return true
+        }
+
+        return ranges.contains { $0.feature.tag == tag && $0.value > 0 }
+    }
+
+    /// The features turned on, for all of the text or a part.
+    fn turnedOn() -> U32[] {
+        var tags: U32[] = []
+        for (feature, value) in features {
+            if value > 0 {
+                tags.append(feature.tag)
+            }
+        }
+
+        for part in ranges {
+            if part.value > 0 && !tags.contains(element: part.feature.tag) {
+                tags.append(part.feature.tag)
+            }
+        }
+
+        return tags
+    }
+
+    /// Whether a feature picks another alternate than the first, or is for a
+    /// part of the text: the lookups' settings are then found (`settings`).
+    fn isNumbered() -> Bool {
+        if !ranges.isEmpty {
+            return true
+        }
+
+        for (_, value) in features {
+            if value > 1 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What is asked of the feature, which is on where it is not said if it
+    /// is one of the defaults.
+    fn setting(_ tag: U32, isDefault: Bool = true) -> FeatureSetting {
+        let own = features[Feature(tag: tag)]
+        var parts: (Int, Range<Int>)[] = []
+        for part in ranges {
+            if part.feature.tag == tag {
+                parts.append((part.value, part.range))
+            }
+        }
+
+        return FeatureSetting(value: own ?? (isDefault ? 1 : 0), parts: parts)
+    }
+
+    /// What each lookup's features ask, for the features of the tags.
+    fn settings(_ table: LayoutTable, _ system: Int, _ tags: U32[:], _ defaults: U32[:], _ lookups: Int[:], _ work: inout Int) -> FeatureSetting[][] {
+        var result = FeatureSetting[][](repeating: [], count: lookups.count)
+        for tag in tags {
+            let asked = setting(tag, isDefault: defaults.contains(element: tag))
+            var found = table.lookups(system, [tag], includingRequired: false, &work)
+            if vertical && tag == verticalFeature {
+                searchVertical(table, system, &found)
+            }
+
+            // Both are in order.
+            var k = 0
+            for index in found {
+                while k < lookups.count && lookups[k] < index {
+                    k += 1
+                }
+
+                if k < lookups.count && lookups[k] == index {
+                    result[k].append(asked)
+                }
+            }
+        }
+
+        return result
+    }
+
     /// The tags of the table's default features and (`others`) those
     /// turned on, less those turned off.
     fn wanted(_ defaults: String[:], others: Bool = true) -> U32[] {
         var tags: U32[] = []
         for name in defaults {
             let tag = layoutTag(name)
-            if features[Feature(tag: tag)] ?? true {
+            if isOn(tag) {
                 tags.append(tag)
             }
         }
 
-        for (feature, on) in features {
-            if others && on && !tags.contains(element: feature.tag) {
-                tags.append(feature.tag)
+        if others && !(features.isEmpty && ranges.isEmpty) {
+            for tag in turnedOn() {
+                if !tags.contains(element: tag) {
+                    tags.append(tag)
+                }
             }
         }
 
@@ -465,23 +572,26 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// the glyphs its mask says (`featureMask`), and of the
     /// features turned on that are none of `defaults` where the stage names
     /// "*": sorted, each once, with the mask of all its features (0 where
-    /// one of them applies to every glyph). Put in `lookups` and `masks`.
-    fn stageLookups(_ table: LayoutTable, _ system: Int, _ stage: String[:], _ defaults: U32[:], _ shaper: Int, _ lookups: inout Int[], _ masks: inout U16[], _ work: inout Int) {
+    /// one of them applies to every glyph). Put in `lookups` and `masks`, and
+    /// where a feature is numbered what they ask in `asked`.
+    fn stageLookups(_ table: LayoutTable, _ system: Int, _ stage: String[:], _ defaults: U32[:], _ shaper: Int, _ lookups: inout Int[], _ masks: inout U16[], _ asked: inout FeatureSetting[][], _ numbered: Bool, _ work: inout Int) {
         lookups.removeAll(keepingCapacity: true)
         masks.removeAll(keepingCapacity: true)
         var tags: U32[] = []
         var flags: U16[] = []
         for name in stage {
             if name == "*" {
-                for (feature, on) in features {
-                    if on && !defaults.contains(element: feature.tag) && !tags.contains(element: feature.tag) {
-                        tags.append(feature.tag)
-                        flags.append(0)
+                if !(features.isEmpty && ranges.isEmpty) {
+                    for tag in turnedOn() {
+                        if !defaults.contains(element: tag) && !tags.contains(element: tag) {
+                            tags.append(tag)
+                            flags.append(0)
+                        }
                     }
                 }
             } else if !name.hasPrefix("@") {
                 let tag = stageTag(name)
-                if features[Feature(tag: tag)] ?? true {
+                if isOn(tag) {
                     tags.append(tag)
                     let joiners = name.hasPrefix("!!") ? featureManualJoiners | featureManualNonJoiners : (name.hasPrefix("!") ? featureManualJoiners : 0)
                     flags.append(joiners | (name.contains("~") ? featurePerSyllable : 0) | (name == "rand" && features[Feature(tag: tag)] == none ? featureRandom : 0))
@@ -540,6 +650,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     at -= 1
                 }
             }
+        }
+
+        if numbered {
+            asked = settings(table, system, tags, defaults, lookups, &work)
         }
     }
 
@@ -662,7 +776,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// under any script, as HarfBuzz finds it.
     fn hasVertical(_ layout: OpenTypeLayout?) -> Bool {
         guard let l = layout else { return false }
-        return (features[Feature(tag: verticalFeature)] ?? true) && (l.gsub.hasFeature(verticalFeature) || l.gpos.hasFeature(verticalFeature))
+        return isOn(verticalFeature) && (l.gsub.hasFeature(verticalFeature) || l.gpos.hasFeature(verticalFeature))
     }
 
     /// `vert`'s lookups added to `lookups` (sorted, each once) where it is
@@ -670,7 +784,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// first feature of the tag, under any script, as HarfBuzz searches
     /// for it.
     fn searchVertical(_ table: LayoutTable, _ system: Int, _ lookups: inout Int[]) {
-        if !(features[Feature(tag: verticalFeature)] ?? true) || table.hasFeature(verticalFeature, in: system) {
+        if !isOn(verticalFeature) || table.hasFeature(verticalFeature, in: system) {
             return
         }
 
@@ -766,7 +880,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
             engine.variation = LayoutVariation(font: font, scalars: font.instance?.gdef ?? [], store: gdef.data.start + gdef.variationStore, end: gdef.data.start + gdef.data.length)
         }
 
-        let kernOn = features[Feature("kern")] ?? true
+        // What the lookups' features ask, where one is given a number or a
+        // part of the text.
+        let numbered = !(features.isEmpty && ranges.isEmpty) && isNumbered()
+        var asked: FeatureSetting[][] = []
+        let kernOn = isOn(layoutTag("kern"))
         var gposKern = false
         var positioning = false
         if let l = layout {
@@ -784,7 +902,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             // the font's GSUB has no Thai.
             let thaiFallback = shaper == thaiShaper && scriptTag == 0x74686169 && !(l.hasSubstitutions && l.gsub.hasScript(scriptTag))
             let fractions = prepare(&engine.glyphs, shaper, gposMarks, needs, backward, thaiFallback, gdef, font)
-            let staged = rightToLeft || shaper == arabicShaper || fractions || isSyllabic(shaper)
+            let staged = numbered || rightToLeft || shaper == arabicShaper || fractions || isSyllabic(shaper)
             if l.hasSubstitutions {
                 let system = l.gsub.languageSystem(l.gsub.script(layoutScript(l.gsub, scriptTag)), languageTags)
                 engine.applyLookups(l.gsub.lookups(system, wanted(["rvrn"], others: false), &engine.work))
@@ -813,7 +931,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     // where the font has it; Arabic's forms fall back on
                     // the presentation forms after `rlig`, where it has
                     // none of their features.
-                    var stretching = shaper == arabicShaper && !joinsAsUniversal(scriptTag) && l.gsub.hasFeature(0x73746368, in: system) && (features[Feature("stch")] ?? true)
+                    var stretching = shaper == arabicShaper && !joinsAsUniversal(scriptTag) && l.gsub.hasFeature(0x73746368, in: system) && isOn(layoutTag("stch"))
                     let fallback = shaper == arabicShaper && scriptTag == 0x61726162 && !hasJoiningForms(l.gsub, system) ? arabicFallback(l, scriptTag, languageTags, font) : none
                     var broken = false
                     // Whether the font has the engine's topographical forms.
@@ -825,8 +943,8 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     }
 
                     for stage in stages {
-                        stageLookups(l.gsub, system, stage, defaults, shaper, &lookups, &masks, &engine.work)
-                        engine.applyLookups(lookups, masks: masks)
+                        stageLookups(l.gsub, system, stage, defaults, shaper, &lookups, &masks, &asked, numbered, &engine.work)
+                        engine.applyLookups(lookups, masks: masks, asked: asked)
                         for name in stage {
                             if name.hasPrefix("@") {
                                 syllabicPause(&engine.glyphs, name, shaper, &broken, forms, indic, font, &engine.work)
@@ -887,10 +1005,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     stage.append("*")
                     var lookups: Int[] = []
                     var masks: U16[] = []
-                    stageLookups(l.gpos, system, stage, defaults, shaper, &lookups, &masks, &engine.work)
+                    stageLookups(l.gpos, system, stage, defaults, shaper, &lookups, &masks, &asked, numbered, &engine.work)
                     // The required feature's first, as HarfBuzz's stage 0.
                     engine.applyLookups(l.gpos.lookups(system, [], &engine.work))
-                    engine.applyLookups(lookups, masks: masks)
+                    engine.applyLookups(lookups, masks: masks, asked: asked)
                 } else if vertical {
                     var lookups = l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "vert"]), &engine.work)
                     searchVertical(l.gpos, system, &lookups)
@@ -915,7 +1033,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         work = engine.work
         // The `kern` table's pairs are across the page.
         if kernOn && !gposKern && !vertical && font.hasKerning {
-            engine.kernPairs(font)
+            engine.kernPairs(font, numbered ? setting(layoutTag("kern")) : none)
         }
 
         if !isSyllabic(shaper) {
@@ -986,20 +1104,25 @@ public struct OpenTypeShaper: Shaper, Sendable {
         engine.data = table.data
         var lookups: Int[] = []
         var masks: U16[] = []
+        var asked: FeatureSetting[][] = []
         let forms = [("init", featureInitial), ("medi", featureMedial), ("fina", featureFinal), ("isol", featureIsolated)]
         for (k, form) in forms.enumerated() {
-            if features[Feature(form.0)] ?? true {
+            if isOn(layoutTag(form.0)) {
                 lookups.append(k)
                 masks.append(form.1)
+                asked.append([setting(layoutTag(form.0))])
             }
         }
 
-        if features[Feature("rlig")] ?? true {
+        if isOn(layoutTag("rlig")) {
             lookups.append(contentsOf: [4, 5, 6])
             masks.append(contentsOf: [0, 0, 0])
+            for _ in 0..<3 {
+                asked.append([setting(layoutTag("rlig"))])
+            }
         }
 
-        engine.applyLookups(lookups, masks: masks)
+        engine.applyLookups(lookups, masks: masks, asked: asked)
         engine.table = kept
         engine.data = kept.data
     }
@@ -1124,14 +1247,14 @@ public struct OpenTypeShaper: Shaper, Sendable {
         plan.blwf = indicLookups(table, system, "blwf", &work)
         plan.pstf = indicLookups(table, system, "pstf", &work)
         plan.vatu = indicLookups(table, system, "vatu", &work)
-        plan.hasRepha = (features[Feature("rphf")] ?? true) && table.hasFeature(layoutTag("rphf"), in: system)
-        plan.hasPref = (features[Feature("pref")] ?? true) && table.hasFeature(layoutTag("pref"), in: system)
+        plan.hasRepha = isOn(layoutTag("rphf")) && table.hasFeature(layoutTag("rphf"), in: system)
+        plan.hasPref = isOn(layoutTag("pref")) && table.hasFeature(layoutTag("pref"), in: system)
         return plan
     }
 
     fn indicLookups(_ table: LayoutTable, _ system: Int, _ name: String, _ work: inout Int) -> LayoutLookup[] {
         let tag = layoutTag(name)
-        if !(features[Feature(tag: tag)] ?? true) {
+        if !isOn(tag) {
             return []
         }
 

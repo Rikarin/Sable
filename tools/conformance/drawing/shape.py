@@ -303,8 +303,8 @@ def tier_one(code):
 
 
 def features_of(text):
-    """hb-shape's --features as tag=0/1 words; Skip for ranges and values
-    other than on and off."""
+    """hb-shape's --features as tag=value words; Skip for ranges, which are
+    of clusters it counts as it is told."""
     words = []
     for item in text.split(","):
         item = item.strip()
@@ -318,9 +318,11 @@ def features_of(text):
             item = item[1:]
         if "=" in item:
             item, v = item.split("=", 1)
-            if v not in ("0", "1", "on", "off", "true", "false"):
-                raise Skip("a feature value other than on or off")
-            value = 1 if v in ("1", "on", "true") else 0
+            value = {"on": 1, "true": 1, "off": 0, "false": 0}.get(v)
+            if value is None:
+                if not v.isdigit():
+                    raise Skip("a feature value that is no number")
+                value = int(v)
         words.append(f"{item[:4]}={value}")
     return ",".join(words)
 

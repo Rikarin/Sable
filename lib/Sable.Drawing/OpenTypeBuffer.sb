@@ -157,6 +157,25 @@ struct LayoutGlyph {
     var markScalar: Bool => (flags & 0x2000) != 0
 }
 
+/// What is asked of a feature: its value, and those it has in parts of the
+/// text, a later one over an earlier.
+struct FeatureSetting {
+    let value: Int
+    let parts: (Int, Range<Int>)[]
+
+    /// The value where the cluster is.
+    fn at(_ cluster: Int) -> Int {
+        var found = value
+        for (own, range) in parts {
+            if cluster >= range.lowerBound && cluster < range.upperBound {
+                found = own
+            }
+        }
+
+        return found
+    }
+}
+
 // The features that apply to some glyphs only, as LayoutGlyph.mask's bits:
 // the forms of Arabic joining, `rtlm` for the glyphs of a right-to-left run
 // whose scalars were not mirrored, and the automatic fractions' `frac`,
@@ -399,6 +418,13 @@ struct LayoutEngine {
     var random: Bool
     var randomState: Int
 
+    /// What the features of the lookup being applied ask of parts of the
+    /// text (`partial`), empty where it is the same for all of it; and which
+    /// alternate it picks where it is applied, from 1.
+    var partial: Bool
+    var asked: FeatureSetting[]
+    var alternate: Int
+
     /// The size the positions are made at.
     var scale: LayoutScale
 
@@ -429,6 +455,9 @@ struct LayoutEngine {
         vertical = false
         random = false
         randomState = 1
+        partial = false
+        asked = []
+        alternate = 1
         scale = LayoutScale(size: 0, units: 1)
         variation = none
         perSyllable = false
@@ -529,7 +558,18 @@ struct LayoutEngine {
 
     /// Whether the glyph has the mask of the lookup being applied.
     @inline(always)
-    fn masked(_ i: Int) -> Bool => lookupMask == 0 || (glyphs[i].mask & lookupMask) != 0
+    fn masked(_ i: Int) -> Bool => (lookupMask == 0 || (glyphs[i].mask & lookupMask) != 0) && (!partial || valueAt(i) > 0)
+
+    /// The largest value of the lookup's features for the glyph's part of
+    /// the text.
+    fn valueAt(_ i: Int) -> Int {
+        var value = 0
+        for one in asked {
+            value = value.max(one.at(glyphs[i].cluster))
+        }
+
+        return value
+    }
 
     /// Whether the glyph is in the syllable the lookup is applied in, where
     /// it is applied in one.
@@ -739,19 +779,25 @@ struct LayoutEngine {
 
     /// Applies every lookup of the indices in turn to the whole run: each
     /// to the glyphs that have its mask in `masks` (where it is given and
-    /// not 0), passing over joiners as `featureManualJoiners` there says.
-    mutating fn applyLookups(_ lookups: Int[:], masks: U16[:] = []) {
+    /// not 0), passing over joiners as `featureManualJoiners` there says, and
+    /// with the values its features have in `asked` (1 where it is not
+    /// given).
+    mutating fn applyLookups(_ lookups: Int[:], masks: U16[:] = [], asked given: FeatureSetting[][:] = []) {
         for (n, index) in lookups.enumerated() {
             if work <= 0 {
                 break
             }
 
-            let given = n < masks.count ? masks[n] : 0
-            lookupMask = given & ~(featureManualJoiners | featurePerSyllable | featureManualNonJoiners | featureRandom)
-            random = (given & featureRandom) != 0
-            manualJoiners = (given & featureManualJoiners) != 0
-            manualNonJoiners = (given & featureManualNonJoiners) != 0
-            perSyllable = (given & featurePerSyllable) != 0
+            let flags = n < masks.count ? masks[n] : 0
+            lookupMask = flags & ~(featureManualJoiners | featurePerSyllable | featureManualNonJoiners | featureRandom)
+            random = (flags & featureRandom) != 0
+            manualJoiners = (flags & featureManualJoiners) != 0
+            manualNonJoiners = (flags & featureManualNonJoiners) != 0
+            perSyllable = (flags & featurePerSyllable) != 0
+            if n < given.count {
+                ask(given[n])
+            }
+
             lookupSyllable = 0
             let lookup = table.lookup(index)
             work -= 1 + lookup.subtables.count
@@ -787,27 +833,56 @@ struct LayoutEngine {
 
             let digest = digestOf(lookup)
             let mask = lookupMask
+            let limited = mask != 0 || partial
             var i = 0
-            while i < glyphs.count && budget > 0 {
-                if !digest.mayHave(glyphs[i].glyph) || (mask != 0 && (glyphs[i].mask & mask) == 0) || skips(i, lookup.flag, lookup.markSet) {
-                    i = i == gapStart && gapStart != gapEnd ? gapEnd : i + 1
+            // The glyphs up to the gap, and then those after it, once the
+            // lookup has made one; and how many the run then had.
+            var stop = glyphs.count
+            var gapped = false
+            var whole = stop
+            while budget > 0 {
+                if i >= stop {
+                    if stop == glyphs.count {
+                        break
+                    }
+
+                    i = gapEnd
+                    stop = glyphs.count
                     continue
                 }
 
-                let count = glyphCount
-                let at = ordinal(i)
+                if !digest.mayHave(glyphs[i].glyph) || (limited && !masked(i)) || skips(i, lookup.flag, lookup.markSet) {
+                    i += 1
+                    continue
+                }
+
+                let at = gapped ? ordinal(i) : i
                 if perSyllable {
                     lookupSyllable = glyphs[i].syllable
                 }
 
+                if partial {
+                    alternate = valueAt(i)
+                }
+
                 let next = applySubtables(lookup, i, 0)
+                if !gapped && gapStart == gapEnd && gapGrown == 0 {
+                    i = next > i ? next : i + 1
+                    continue
+                }
+
                 if next < 0 {
                     i += 1
-                } else if ordinal(next) <= at && glyphCount >= count {
+                } else if ordinal(next) <= at && glyphCount >= whole {
+                    // It did not go on, nor took a glyph out.
                     i = indexOf(at + 1)
                 } else {
                     i = next
                 }
+
+                gapped = true
+                whole = glyphCount
+                stop = gapStart != gapEnd && i <= gapStart ? gapStart : glyphs.count
             }
 
             compact()
@@ -819,6 +894,18 @@ struct LayoutEngine {
         manualNonJoiners = false
         perSyllable = false
         lookupSyllable = 0
+        ask([])
+    }
+
+    /// The lookup to apply has features of the settings: kept to be looked
+    /// at for each glyph where one is for a part of the text.
+    mutating fn ask(_ settings: FeatureSetting[]) {
+        asked = settings.contains { !$0.parts.isEmpty } ? settings : []
+        partial = !asked.isEmpty
+        alternate = settings.isEmpty ? 1 : 0
+        for one in settings {
+            alternate = alternate.max(one.value)
+        }
     }
 
     /// Applies the lookup's first subtable that applies at the glyph; the
@@ -905,16 +992,16 @@ struct LayoutEngine {
 
             // The input's glyphs after this one are moved, and those added
             // are of the input, or those taken not.
-            let count = at.count
-            work -= count
+            let inputs = at.count
+            work -= inputs
             var next = nth + 1
             if delta < 0 {
-                if delta < next - count {
-                    delta = next - count
+                if delta < next - inputs {
+                    delta = next - inputs
                 }
 
                 next -= delta
-                for j in next..<count {
+                for j in next..<inputs {
                     at[j + delta] = at[j]
                 }
 
@@ -924,7 +1011,7 @@ struct LayoutEngine {
                     at.append(0)
                 }
 
-                var j = count - 1
+                var j = inputs - 1
                 while j >= next {
                     at[j + delta] = at[j]
                     j -= 1

@@ -2,9 +2,12 @@ module Sable.Diagnostics
 
 /// How much of a span is kept: so many attributes, events and attributes of
 /// each event, links and attributes of each link, and so many characters of
-/// a text attribute; the rest is
-/// dropped as the span is exported. OpenTelemetry's SpanLimits, with its
-/// defaults (`OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT` and the others).
+/// a text attribute. A span drops the rest as it is given it, and counts it
+/// (`SpanRecord.droppedAttributes` and the like), so that one that lives long
+/// does not grow without end. They are its listener's
+/// (`SpanListener.limits`); one with several keeps what the loosest of them
+/// asks, and gives each no more than its own. OpenTelemetry's SpanLimits,
+/// with its defaults (`OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT` and the others).
 ///
 /// ```sable
 /// let limits = SpanLimits(attributeCount: 1, attributeValueLength: 3)
@@ -14,6 +17,7 @@ module Sable.Diagnostics
 ///     events: [], status: .Unset, duration: 1,
 /// }
 /// assert(limits.apply(span).attributes == [KeyValue("k", "val")])
+/// assert(limits.apply(span).droppedAttributes == 1)
 /// ```
 public struct SpanLimits: Sendable {
     /// The most attributes a span keeps: the first so many.
@@ -42,6 +46,56 @@ public struct SpanLimits: Sendable {
         self.linkAttributeCount = linkAttributeCount
     }
 
+    // What a span keeps whose listeners these are: enough for each of them.
+    static fn loosest(_ listeners: (any SpanListener)[]) -> SpanLimits {
+        var all = listeners[0].limits
+        for i in 1..<listeners.count {
+            let next = listeners[i].limits
+            all.attributeCount = all.attributeCount.max(other: next.attributeCount)
+            if let length = all.attributeValueLength {
+                all.attributeValueLength = next.attributeValueLength.map { $0.max(other: length) }
+            }
+
+            all.eventCount = all.eventCount.max(other: next.eventCount)
+            all.eventAttributeCount = all.eventAttributeCount.max(other: next.eventAttributeCount)
+            all.linkCount = all.linkCount.max(other: next.linkCount)
+            all.linkAttributeCount = all.linkAttributeCount.max(other: next.linkAttributeCount)
+        }
+
+        return all
+    }
+
+    // The attribute, its text cut to the length.
+    fn cut(_ attribute: KeyValue) -> KeyValue {
+        if let length = attributeValueLength {
+            if case .Text(let text) = attribute.value {
+                if text.count > length {
+                    return KeyValue(attribute.key, text.slice(from: 0, to: length))
+                }
+            }
+        }
+
+        return attribute
+    }
+
+    fn apply(_ event: SpanEvent) -> SpanEvent {
+        if event.attributes.count <= eventAttributeCount && attributeValueLength == none {
+            return event
+        }
+
+        let attributes = kept(event.attributes, eventAttributeCount)
+        return SpanEvent(name: event.name, time: event.time, attributes: attributes, droppedAttributes: event.droppedAttributes + event.attributes.count - attributes.count)
+    }
+
+    fn apply(_ link: SpanLink) -> SpanLink {
+        if link.attributes.count <= linkAttributeCount && attributeValueLength == none {
+            return link
+        }
+
+        let attributes = kept(link.attributes, linkAttributeCount)
+        return SpanLink(link.context, attributes: attributes, droppedAttributes: link.droppedAttributes + link.attributes.count - attributes.count)
+    }
+
     /// The span as kept.
     public fn apply(_ span: SpanRecord) -> SpanRecord {
         if span.attributes.count <= attributeCount && span.events.count <= eventCount && span.links.count <= linkCount && attributeValueLength == none {
@@ -62,42 +116,40 @@ public struct SpanLimits: Sendable {
         var events: SpanEvent[] = []
         for event in span.events {
             if events.count < eventCount {
-                events.append(SpanEvent(name: event.name, time: event.time, attributes: kept(event.attributes, eventAttributeCount)))
+                events.append(apply(event))
             }
         }
 
         var links: SpanLink[] = []
         for link in span.links {
             if links.count < linkCount {
-                links.append(SpanLink(link.context, attributes: kept(link.attributes, linkAttributeCount)))
+                links.append(apply(link))
             }
         }
 
+        let attributes = kept(span.attributes, attributeCount)
         return SpanRecord {
             name: span.name, context: span.context, parentSpanId: span.parentSpanId, kind: span.kind, tracer: span.tracer,
-            tracerVersion: span.tracerVersion, startTime: span.startTime, endTime: span.endTime, attributes: kept(span.attributes, attributeCount),
+            tracerVersion: span.tracerVersion, startTime: span.startTime, endTime: span.endTime, attributes: attributes,
             events: events, status: span.status, links: links, duration: span.duration,
+            droppedAttributes: span.droppedAttributes + span.attributes.count - attributes.count,
+            droppedEvents: span.droppedEvents + span.events.count - events.count, droppedLinks: span.droppedLinks + span.links.count - links.count,
         }
     }
 
     // The first so many attributes, their text cut to the length.
     fn kept(_ attributes: KeyValue[], _ count: Int) -> KeyValue[] {
+        if attributes.count <= count && attributeValueLength == none {
+            return attributes
+        }
+
         var all: KeyValue[] = []
         for attribute in attributes {
             if all.count >= count {
                 break
             }
 
-            if let length = attributeValueLength {
-                if case .Text(let text) = attribute.value {
-                    if text.count > length {
-                        all.append(KeyValue(attribute.key, text.slice(from: 0, to: length)))
-                        continue
-                    }
-                }
-            }
-
-            all.append(attribute)
+            all.append(cut(attribute))
         }
 
         return all

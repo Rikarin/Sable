@@ -43,11 +43,14 @@ public struct Span: Sendable {
     /// Whether what is said to it is kept, for the listeners.
     public var isRecording: Bool => state != none
 
-    /// The attribute set, or the one of its key replaced.
+    /// The attribute set, or the one of its key replaced; dropped, and counted,
+    /// where the span has as many as its limits keep (`SpanLimits`), as an
+    /// event and a link are.
     public fn setAttribute(_ attribute: KeyValue) {
         if let state = state {
+            let limits = state.limits
             state.change { data in
-                data.setAttribute(attribute)
+                data.setAttribute(attribute, limits)
             }
         }
     }
@@ -55,9 +58,10 @@ public struct Span: Sendable {
     /// Each of the attributes set.
     public fn setAttributes(_ attributes: KeyValue[]) {
         if let state = state {
+            let limits = state.limits
             state.change { data in
                 for attribute in attributes {
-                    data.setAttribute(attribute)
+                    data.setAttribute(attribute, limits)
                 }
             }
         }
@@ -66,10 +70,7 @@ public struct Span: Sendable {
     /// An event at this moment.
     public fn addEvent(_ name: String, _ attributes: KeyValue[] = []) {
         if let state = state {
-            let event = SpanEvent(name: name, time: Runtime.wallClockNanoseconds(), attributes: attributes)
-            state.change { data in
-                data.events.append(event)
-            }
+            state.add(SpanEvent(name: name, time: Runtime.wallClockNanoseconds(), attributes: attributes), none)
         }
     }
 
@@ -78,8 +79,13 @@ public struct Span: Sendable {
     /// where a sampler could see it.
     public fn addLink(_ link: SpanLink) {
         if let state = state {
+            let limits = state.limits
             state.change { data in
-                data.links.append(link)
+                if data.links.count < limits.linkCount {
+                    data.links.append(limits.apply(link))
+                } else {
+                    data.droppedLinks += 1
+                }
             }
         }
     }
@@ -99,10 +105,7 @@ public struct Span: Sendable {
         if let state = state {
             let message = "\(error)"
             let event = SpanEvent(name: "exception", time: Runtime.wallClockNanoseconds(), attributes: [KeyValue("exception.message", message)])
-            state.change { data in
-                data.events.append(event)
-                data.status = .Error(message)
-            }
+            state.add(event, .Error(message))
         }
     }
 
@@ -110,9 +113,10 @@ public struct Span: Sendable {
     /// `recordError` or an `error.type` before it said of why stays.
     package fn markFailed(_ kind: String) {
         if let state = state {
+            let limits = state.limits
             state.change { data in
                 if !data.attributes.contains(where: { $0.key == "error.type" }) {
-                    data.attributes.append(KeyValue("error.type", kind))
+                    data.setAttribute(KeyValue("error.type", kind), limits)
                 }
 
                 if case .Error(_) = data.status {
@@ -197,16 +201,23 @@ struct SpanData {
     var links: SpanLink[]
     var status: SpanStatus
     var ended: Bool
+    var droppedAttributes: Int = 0
+    var droppedEvents: Int = 0
+    var droppedLinks: Int = 0
 
-    mutating fn setAttribute(_ attribute: KeyValue) {
+    mutating fn setAttribute(_ attribute: KeyValue, _ limits: SpanLimits) {
         for i in 0..<attributes.count {
             if attributes[i].key == attribute.key {
-                attributes[i] = attribute
+                attributes[i] = limits.cut(attribute)
                 return
             }
         }
 
-        attributes.append(attribute)
+        if attributes.count < limits.attributeCount {
+            attributes.append(limits.cut(attribute))
+        } else {
+            droppedAttributes += 1
+        }
     }
 }
 
@@ -234,7 +245,37 @@ final class SpanState {
         self.startTime = Runtime.wallClockNanoseconds()
         self.started = Runtime.monotonicNanoseconds()
         self.listeners = listeners
-        self.data = Mutex(SpanData { name: name, attributes: attributes, events: [], links: links, status: .Unset, ended: false })
+        let limits = SpanLimits.loosest(listeners)
+        let kept = limits.kept(attributes, limits.attributeCount)
+        var linked = links
+        if !links.isEmpty {
+            linked = links.prefix(limits.linkCount.max(other: 0)).map { limits.apply($0) }.toArray()
+        }
+
+        self.data = Mutex(SpanData {
+            name: name, attributes: kept, events: [], links: linked, status: .Unset, ended: false, droppedAttributes: attributes.count - kept.count,
+            droppedLinks: links.count - linked.count,
+        })
+    }
+
+    // What the span keeps.
+    var limits: SpanLimits => .loosest(listeners)
+
+    // The event, unless there are as many as the limits keep, and the
+    // status, where one is given.
+    fn add(_ event: SpanEvent, _ status: SpanStatus?) {
+        let limits = self.limits
+        change { data in
+            if data.events.count < limits.eventCount {
+                data.events.append(limits.apply(event))
+            } else {
+                data.droppedEvents += 1
+            }
+
+            if let given = status {
+                data.status = given
+            }
+        }
     }
 
     // Said to, unless it has ended.
@@ -265,10 +306,17 @@ final class SpanState {
         let record = SpanRecord {
             name: done.name, context: context, parentSpanId: parentSpanId, kind: kind, tracer: tracer.name, tracerVersion: tracer.version,
             startTime: startTime, endTime: startTime + duration, attributes: done.attributes, events: done.events, status: done.status,
-            links: done.links, duration: duration,
+            links: done.links, duration: duration, droppedAttributes: done.droppedAttributes, droppedEvents: done.droppedEvents,
+            droppedLinks: done.droppedLinks,
         }
+        if listeners.count == 1 {
+            listeners[0].ended(record)
+            return
+        }
+
+        // It keeps what the loosest of them asks.
         for listener in listeners {
-            listener.ended(record)
+            listener.ended(listener.limits.apply(record))
         }
     }
 }

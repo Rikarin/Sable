@@ -88,6 +88,74 @@ fn limitsCutWhatASpanKeeps() {
     expect(kept.attributes == [KeyValue("t", "lo"), KeyValue("n", 1)])
     expect(kept.events.count == 1 && kept.events[0].attributes == [KeyValue("x", 1)])
     expect(kept.name == "s" && kept.duration == 1)
+    expect(kept.droppedAttributes == 1 && kept.droppedEvents == 1 && kept.droppedLinks == 0 && kept.events[0].droppedAttributes == 1)
+    // What was dropped before is counted still.
+    let less = SpanLimits(attributeCount: 1, eventCount: 0).apply(kept)
+    expect(less.droppedAttributes == 2 && less.droppedEvents == 2)
+}
+
+// What a span that records is given past its limits it does not hold (#3384):
+// asked of the objects alive before it ends, and of the record after, whichever
+// processor listens.
+@test(arguments: [false, true])
+fn aSpanHoldsNoMoreThanItsLimits(_ inBatches: Bool) {
+    let exporter = InMemorySpanExporter()
+    let batches = BatchSpanProcessor(exporter)
+    let listener: any SpanListener = inBatches ? batches : SimpleSpanProcessor(exporter)
+    let listening = Tracing.addListener(listener)
+    let remote = SpanContext(traceId: .random(), spanId: .random())
+    let span = tracer.startSpan("long", attributes: [KeyValue("first", 1)], links: [SpanLink(remote)], parent: .Root)
+    let before = MemoryStatistics.current().liveObjects
+    for i in 0..<5000 {
+        span.setAttribute(KeyValue("k\(i)", "v\(i)"))
+        span.addEvent("e\(i)", [KeyValue("i", i)])
+        span.addLink(SpanLink(remote, attributes: [KeyValue("i", i)]))
+    }
+
+    // One that is there already is set all the same.
+    span.setAttribute(KeyValue("first", 2))
+    let held = MemoryStatistics.current().liveObjects - before
+    span.end()
+    listening.cancel()
+    batches.flush()
+    expect(held < 5000, "\(held) objects are alive")
+    let record = exporter.spans[0]
+    expect(record.attributes.count == 128 && record.events.count == 128 && record.links.count == 128)
+    expect(record.attributes[0] == KeyValue("first", 2) && record.attributes[127].key == "k126" && record.events[127].name == "e127")
+    expect(record.droppedAttributes == 4873 && record.droppedEvents == 4872 && record.droppedLinks == 4873)
+}
+
+// What a span is begun with counts too; and of two listeners each is given
+// what its own limits keep.
+@test
+fn eachListenerHasItsOwnLimits() {
+    let first = InMemorySpanExporter()
+    let second = InMemorySpanExporter()
+    let tight = SpanLimits(attributeCount: 1, attributeValueLength: 2, eventCount: 2, eventAttributeCount: 0, linkCount: 1, linkAttributeCount: 1)
+    let loose = SpanLimits(attributeCount: 2, attributeValueLength: 3, eventCount: 1, eventAttributeCount: 1, linkCount: 0, linkAttributeCount: 0)
+    let listening = [
+        Tracing.addListener(SimpleSpanProcessor(first, limits: tight)), Tracing.addListener(SimpleSpanProcessor(second, limits: loose)),
+    ]
+    let link = SpanLink(SpanContext(traceId: .random(), spanId: .random()), attributes: [KeyValue("a", 1), KeyValue("b", 2)])
+    let span = tracer.startSpan("two", attributes: [KeyValue("a", "long"), KeyValue("b", 1), KeyValue("c", 2)], links: [link, link], parent: .Root)
+    span.setAttribute(KeyValue("b", "longer"))
+    for name in ["x", "y", "z"] {
+        span.addEvent(name, [KeyValue("a", 1), KeyValue("b", 2)])
+    }
+
+    span.end()
+    for each in listening {
+        each.cancel()
+    }
+
+    let one = first.spans[0]
+    expect(one.attributes == [KeyValue("a", "lo")] && one.droppedAttributes == 2)
+    expect(one.events.map { $0.name } == ["x", "y"] && one.droppedEvents == 1 && one.events[0].attributes.isEmpty && one.events[0].droppedAttributes == 2)
+    expect(one.links.count == 1 && one.droppedLinks == 1 && one.links[0].attributes == [KeyValue("a", 1)] && one.links[0].droppedAttributes == 1)
+    let two = second.spans[0]
+    expect(two.attributes == [KeyValue("a", "lon"), KeyValue("b", "lon")] && two.droppedAttributes == 1)
+    expect(two.events.map { $0.name } == ["x"] && two.droppedEvents == 2 && two.events[0].droppedAttributes == 1)
+    expect(two.links.isEmpty && two.droppedLinks == 2)
 }
 
 @test

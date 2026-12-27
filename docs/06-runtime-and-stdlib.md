@@ -4804,7 +4804,8 @@ a reference-counted runtime (#244):
   reader. `sable diag dump <pid>` keeps all of that at once in a file — the
   counters, every thread's stack (`threads`), the task tree and the heap with
   its retainers, each the endpoint's answer under a `== name` line after a
-  `sable-dump 1` header — and `sable diag analyze <file>` reads it back. It is
+  `sable-dump 1` header — and `sable diag analyze <file>` reads it back, as text or, with
+  `--message-format json`, as the objects a running program gives (docs/05 §5.1). It is
   the program as Sable sees it, not the system's core dump: a debugger is for
   that.
 - **Retained sizes.** A snapshot takes each object's bytes (its class's

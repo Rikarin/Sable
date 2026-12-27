@@ -5848,6 +5848,15 @@ says how far it got.
   a whole request each, only where something listens, and on the system's
   monotonic clock, not the handler's.
 
+**Credentials are not in a debug text** (#6467): a value is `***` in that of
+a field that holds them (`Authorization`, `Proxy-Authorization`, `Cookie`,
+`Set-Cookie`: the list that HPACK and QPACK keep out of their tables, and the
+logging of either end out of its records), and so in that of the
+`HttpHeaders`, the request or the response it is in; in a `Cookie`'s; and in
+an `AuthenticationHeader`'s, for its token68 and each parameter but those a
+challenge says of itself (`realm`, `algorithm`, `error`). The values, and an
+`AuthenticationHeader`'s own text, are what is sent.
+
 ### Typed fields, and what networking leaves out
 
 `Sable.Net.Http` reads and writes the fields whose values have a grammar

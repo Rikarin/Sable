@@ -2727,7 +2727,11 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   makes a struct of its fields, an enum's case and a union's of its payload,
   coming to an end when it holds its own kind. The built-in types, optionals,
   arrays, dictionaries, sets, ranges and `Outcome` are Arbitrary; `Gen` is for
-  anything else (`Gen.number(in: 0...9).array(count: 1...5)`). A body that
+  anything else (`Gen.number(in: 0...9).array(count: 1...5)`). `Gen.number(in:)`
+  and `Gen.float(in:)` draw much as the types themselves do: both ends of the
+  range now and then, 0 where it is in it, and a small distance from the
+  simplest, the number nearest 0, as often as a large one, most of them small in
+  the first cases (#4157). A body that
   traps is shrunk by running the test again, a process for each case, which
   tears its fixtures down before it ends, whether the case held or not (#4156).
   `--cases-scale <f>` or SABLE_TEST_CASES_SCALE multiplies every `forAll`'s

@@ -96,6 +96,23 @@ and exit status 2; not with the help itself, which is longer than a screen
 (#2895). So are options that do not go together, rather than one of them being
 dropped (#2892).
 
+**Exit codes** (#4270). Every command ends with one of three:
+
+- **0**: it is done, also where there was nothing to do: a package without
+  tests, benchmarks or fuzz targets, a query nothing answers.
+- **1**: it was understood and failed: errors in the program, a file, folder,
+  member, binary, feature, baseline or version that is not there, a folder
+  named that holds no `.sb` file, a finding of `--check`, `--deny-warnings`.
+- **2**: the command line cannot be read, whatever is on the disk: an unknown
+  option, command or word of a fixed list (a refactoring, a module of the
+  library), a value that is none (a number, a target triple, a version, a
+  package's name), an argument missing, options that do not go together. So is
+  an environment variable of `sable`'s own that cannot be read.
+
+`sable run`, `sable tool run`, `sable debug` and a package's command end with
+the program's own code; `sable run` ends with 1 too for a program that does not
+compile, which `sable build` before it tells apart.
+
 **An option that takes one value is given once** (#4264). A second value is
 refused, whichever the command, with both named: `'--bin' takes one value, and
 was given 'a' and 'b'`. Neither the first nor the last of them is taken in

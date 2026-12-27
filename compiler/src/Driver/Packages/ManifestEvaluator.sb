@@ -15,7 +15,8 @@ module Main
 // and the compiler's identity.
 //
 // The library is lowered where the manifest reaches it, not whole
-// (SilGen.Lower): the interpreter runs the same functions.
+// (SilGen.Lower): the interpreter runs the same functions. A workspace's
+// members are evaluated together, in one program (evaluateTogether).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -50,24 +51,163 @@ struct ManifestEvaluator {
     static fn evaluate(_ path: String) throws(PackageError) -> String {
         let text = Library.source(path)
         let key = ManifestEvaluator.key(path, text)
+        if let known = ManifestEvaluator.known(key) {
+            return known
+        }
+
+        let toml = try ManifestEvaluator.evaluateUncached(path, text)
+        ManifestEvaluator.keep(toml, key)
+        return toml
+    }
+
+    /// What the manifest of a key was evaluated to, in this process or one
+    /// before.
+    static fn known(_ key: String) -> String? {
         if let known = ManifestEvaluator.memory.withLock({ $0[key] }) {
             return known
         }
 
         let cached = Path.join(ManifestEvaluator.cacheDirectory, key + ".toml")
-        if File.exists(cached) {
-            let toml = Library.source(cached)
-            _ = ManifestEvaluator.memory.withLock({ $0.updateValue(toml, forKey: key) })
-            return toml
+        if !File.exists(cached) {
+            return none
         }
 
-        let toml = try ManifestEvaluator.evaluateUncached(path, text)
-
-        // A cache that cannot be written is only slower.
-        _ = try? Directory.create(ManifestEvaluator.cacheDirectory, recursive: true)
-        try? File.replaceContents(cached, toml, sync: false)
+        let toml = Library.source(cached)
         _ = ManifestEvaluator.memory.withLock({ $0.updateValue(toml, forKey: key) })
         return toml
+    }
+
+    static fn keep(_ toml: String, _ key: String) {
+        // A cache that cannot be written is only slower.
+        _ = try? Directory.create(ManifestEvaluator.cacheDirectory, recursive: true)
+        try? File.replaceContents(Path.join(ManifestEvaluator.cacheDirectory, key + ".toml"), toml, sync: false)
+        _ = ManifestEvaluator.memory.withLock({ $0.updateValue(toml, forKey: key) })
+    }
+
+    /// Evaluates the package manifests at 'paths' that are not known yet, in
+    /// one compilation, so that 'evaluate' finds them: most of what one takes
+    /// is the library's declarations and what 'renderManifest' reaches, the
+    /// same for each (#3089). Says nothing of one that is wrong, or that
+    /// stops the others: 'evaluate' works that one out by itself, and says it.
+    /// How many it evaluated.
+    @discardable
+    static fn evaluateTogether(_ paths: String[]) -> Int {
+        var pending: (text: String, key: String)[] = []
+        for path in paths {
+            let text = Library.source(path)
+            let key = ManifestEvaluator.key(path, text)
+            // One that asks where it is written ('#line') is told when it is
+            // evaluated as it is.
+            if !text.contains('#') && !pending.contains(where: { $0.key == key }) && ManifestEvaluator.known(key) == none {
+                pending.append((text: text, key: key))
+            }
+        }
+
+        // Without those that are wrong, once.
+        for _ in 0..<2 {
+            if pending.count < 2 {
+                return 0
+            }
+
+            let (rendered, wrong) = ManifestEvaluator.renderedTogether(pending.map { $0.text })
+            if rendered.count == pending.count {
+                for (i, toml) in rendered.enumerated() {
+                    ManifestEvaluator.keep(toml, pending[i].key)
+                }
+
+                return rendered.count
+            }
+
+            if wrong.isEmpty {
+                return 0
+            }
+
+            var rest: (text: String, key: String)[] = []
+            for (i, manifest) in pending.enumerated() where !wrong.contains(i) {
+                rest.append(manifest)
+            }
+
+            pending = rest
+        }
+
+        return 0
+    }
+
+    /// What manifests, of these texts, are as TOML, each in a module of its
+    /// own of one program; none of them where anything is wrong, and which
+    /// are, where that is known.
+    static fn renderedTogether(_ texts: String[]) -> (rendered: String[], wrong: Set<Int>) {
+        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set(["DEBUG"]))
+        let (value, type) = ManifestEvaluator.declared(ManifestFiles.packageFile)
+        var trees: SourceFile[] = []
+        var wrong = Set<Int>()
+        for (i, text) in texts.enumerated() {
+            let path = "<manifests>/\(i)/\(ManifestFiles.packageFile)"
+            var errors: ManifestError[] = []
+            ManifestEvaluator.checkShape(SourceFile(path, .parse(text, options)), value, type, &errors, path)
+            trees.append(SourceFile(path, .parse("module Manifest\(i)\n\(text)", options)))
+            ManifestEvaluator.checkLints(trees[i], &errors, path)
+            if !errors.isEmpty || trees[i].diagnostics.contains(where: { $0.severity == .Error }) {
+                wrong.insert(i)
+            }
+        }
+
+        if !wrong.isEmpty {
+            return (rendered: [], wrong: wrong)
+        }
+
+        var program = trees
+        let main = TextBuilder()
+        let calls = TextBuilder()
+        for i in 0..<texts.count {
+            program.append(SourceFile("<manifests>/\(i)/<manifest>.sb", .parse("module Manifest\(i)\n\nimport Sable.Build\n\npublic fn rendered\(i)() -> String => renderManifest(\(value))\n", options)))
+            main.append("import Manifest\(i)\n")
+            calls.append("    print(rendered\(i)())\n    print(\"\\u{1e}\")\n")
+        }
+
+        program.append(SourceFile("<manifests>/<main>.sb", .parse("module Manifests\n\n\(main.build())\nfn main() {\n\(calls.build())}\n", options)))
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, options))
+        let compilation = Compilation(files, options)
+        for (i, tree) in program.enumerated() {
+            if compilation.getSemanticModel(tree).getDiagnostics().contains(where: { $0.severity == .Error }) {
+                wrong.insert(i % texts.count)
+            }
+        }
+
+        for (i, tree) in trees.enumerated() {
+            if !CompileTimeRules.usesOfMachine(compilation, tree).isEmpty {
+                wrong.insert(i)
+            }
+        }
+
+        if !wrong.isEmpty || compilation.getDiagnostics().contains(where: { $0.severity == .Error }) {
+            return (rendered: [], wrong: wrong)
+        }
+
+        let own = Set(program)
+        let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: { !own.contains($0) })
+        if lowering.contains(where: { $0.diagnostic.severity == .Error }) || !SilVerifier.verify(silModule).isEmpty {
+            return (rendered: [], wrong: Set())
+        }
+
+        // All within what one may take: more is worked out one by one.
+        let interpreter = SilInterpreter(silModule, ManifestEvaluator.stepLimit, memoryLimit: ManifestEvaluator.memoryLimit)
+        interpreter.isCompileTime = true
+        do {
+            _ = try interpreter.run(silModule.entryPoint!)
+        } catch {
+            return (rendered: [], wrong: Set())
+        }
+
+        var rendered: String[] = []
+        for text in interpreter.output.build().split("\u{1e}\n") {
+            rendered.append(ManifestEvaluator.ended(text))
+        }
+
+        // What follows the last.
+        rendered.removeLast()
+        return (rendered: rendered, wrong: Set())
     }
 
     /// Where evaluated manifests are kept: '$SABLE_HOME/manifests' (default
@@ -197,7 +337,12 @@ struct ManifestEvaluator {
             throw .manifest([ManifestEvaluator.error(path, text, declaration, value, reason)])
         }
 
-        var output = interpreter.output.build()
+        return ManifestEvaluator.ended(interpreter.output.build())
+    }
+
+    /// The text with one line break at its end.
+    static fn ended(_ text: String) -> String {
+        var output = text
         while output.hasSuffix("\n") {
             output = output.slice(from: 0, to: output.count - 1)
         }

@@ -1,11 +1,14 @@
 module Sable.Drawing
 
-// A VP8L encoder: subtract-green, then the predictor transform of blocks
-// of 16 by 16 pixels, each the mode of the smallest residuals; then the
-// residuals as backward references, found through a hash chain, colors of
-// a cache and literals, each of a prefix code of their counts, limited to
-// 15 bits. The image is written without a cache and with one, and the
-// shorter kept.
+// A VP8L encoder. The image's pixels are counted once, for which of its
+// transforms makes the fewest bits by the entropy of what they leave: of
+// 256 colors or fewer, the color indexing transform, with 2, 4 or 8
+// pixels in one where there are 16 colors or fewer; subtract-green; and the
+// predictor transform of blocks of 16 by 16 pixels, each the mode of the
+// smallest residuals. Then what they leave as backward references, found
+// through a hash chain, colors of a cache and literals, each of a prefix
+// code of their counts, limited to 15 bits. The references are found once,
+// and the cache is of the size that makes the fewest bits with them.
 
 /// Bits written least significant first.
 struct WebPBitWriter {
@@ -35,77 +38,279 @@ struct WebPBitWriter {
     }
 }
 
-/// A token of an entropy-coded image: a literal (its pixel), a color of
-/// the cache (its index), or a backward reference (its length and
-/// distance code).
-struct WebPToken {
-    /// 0 literal, 1 cache, 2 reference.
-    var kind: Int
-    var value: U32
-    var length: Int
-    var distanceCode: Int
-}
+/// The VP8L bitstream of the ARGB pixels, which are transformed where they
+/// are.
+fn vp8lEncode(_ argb: inout U32[], _ width: Int, _ height: Int) -> U8[] {
+    let census = WebPCensus(argb, width)
+    var w = WebPBitWriter()
+    w.write(0x2F, 8)
+    w.write(width - 1, 14)
+    w.write(height - 1, 14)
+    w.write(census.alpha ? 1 : 0, 1)
+    w.write(0, 3)
+    if census.indexed {
+        // Color indexing, its colors each less the one before; then no more.
+        let palette = census.palette
+        w.write(1, 1)
+        w.write(3, 2)
+        w.write(palette.count - 1, 8)
+        var deltas = palette
+        for k in 1..<palette.count {
+            deltas[k] = subtractPixels(palette[k], palette[k - 1])
+        }
 
-/// The VP8L bitstream of the ARGB pixels.
-fn vp8lEncode(_ argb: U32[:], _ width: Int, _ height: Int) -> U8[] {
-    var alpha = false
-    var residuals = U32[](repeating: 0, count: argb.count)
-    for i in 0..<argb.count {
-        let p = argb[i]
-        alpha = alpha || p >> 24 != 255
-        // Subtract-green: red and blue less green.
-        let green = (p >> 8) & 0xFF
-        residuals[i] = (p & 0xFF00_FF00) | (((p | 0xFF00_FF00) &- (green << 16 | green)) & 0x00FF_00FF)
+        writeEntropyImage(&w, deltas, palette.count, [0], main: false)
+        w.write(0, 1)
+        let bits = bundleBits(palette.count)
+        let packed = (width + (1 << bits) - 1) >> bits
+        bundle(&argb, width, height, bits, palette)
+        // A cache has nothing to give where a pixel is one symbol already.
+        writeEntropyImage(&w, argb[0..<packed * height], packed, [0], main: true)
+        return w.finish()
     }
 
-    let blockBits = 4
-    let modes = choosePredictors(residuals, width, height, blockBits)
-    let predicted = forwardPredict(residuals, width, height, blockBits, modes)
-    let blocks = (width + (1 << blockBits) - 1) >> blockBits
-    var best: U8[] = []
-    for cacheBits in [0, 10] {
-        var w = WebPBitWriter()
-        w.write(0x2F, 8)
-        w.write(width - 1, 14)
-        w.write(height - 1, 14)
-        w.write(alpha ? 1 : 0, 1)
-        w.write(0, 3)
-        // Subtract-green, then the predictor; then no more.
+    if census.subtractGreen {
         w.write(1, 1)
         w.write(2, 2)
-        w.write(1, 1)
-        w.write(0, 2)
-        w.write(blockBits - 2, 3)
-        writeEntropyImage(&w, modes, blocks, 0, main: false)
-        w.write(0, 1)
-        writeEntropyImage(&w, predicted, width, cacheBits, main: true)
-        let bytes = w.finish()
-        if best.isEmpty || bytes.count < best.count {
-            best = bytes
+        for i in 0..<argb.count {
+            // Red and blue less green.
+            let p = argb[i]
+            let green = (p >> 8) & 0xFF
+            argb[i] = (p & 0xFF00_FF00) | (((p | 0xFF00_FF00) &- (green << 16 | green)) & 0x00FF_00FF)
         }
     }
 
-    return best
+    if census.predict {
+        let blockBits = 4
+        let modes = choosePredictors(argb, width, height, blockBits)
+        w.write(1, 1)
+        w.write(0, 2)
+        w.write(blockBits - 2, 3)
+        writeEntropyImage(&w, modes, (width + (1 << blockBits) - 1) >> blockBits, [0], main: false)
+        forwardPredict(&argb, width, height, blockBits, modes)
+    }
+
+    w.write(0, 1)
+    writeEntropyImage(&w, argb, width, [0, 10], main: true)
+    return w.finish()
 }
 
-/// Each block's mode, as its subimage's pixel holds it in green: that of the
-/// smallest residuals, summed as signed bytes.
+/// How the pixels of so many colors are bundled: 1 << of these to a pixel.
+fn bundleBits(_ colors: Int) -> Int => colors <= 2 ? 3 : (colors <= 4 ? 2 : (colors <= 16 ? 1 : 0))
+
+/// The base 2 logarithm of a number of 1 at least, in 256ths, by its first
+/// 8 bits.
+fn log2In256ths(_ n: Int) -> Int {
+    let shift = 56 - n.leadingZeroCount
+    return (shift + 8) * 256 - vp8BitCosts[shift < 0 ? n << -shift : n >> shift]
+}
+
+/// The bits, in 256ths, that symbols of these counts take, each of as many
+/// bits as its share of them all is worth.
+fn entropyBits(_ counts: Int[:]) -> Int {
+    var total = 0
+    var own = 0
+    for c in counts {
+        if c > 0 {
+            total += c
+            own += c * log2In256ths(c)
+        }
+    }
+
+    return total == 0 ? 0 : total * log2In256ths(total) - own
+}
+
+/// What an image's pixels are, for its transforms to be chosen by.
+struct WebPCensus {
+    /// Whether a pixel is not opaque.
+    var alpha: Bool = false
+
+    /// The colors, sorted, where there are 256 or fewer; else none.
+    var palette: U32[] = []
+
+    /// The transforms to use: color indexing, alone; or those of these.
+    var indexed: Bool = false
+    var subtractGreen: Bool = false
+    var predict: Bool = false
+
+    init(_ argb: U32[:], _ width: Int) {
+        // The colors, each at its hash or the first free place after it.
+        // Those there is no place for are more than a palette has.
+        var colors = U32[](repeating: 0, count: 1024)
+        var places = I16[](repeating: -1, count: 1024)
+        var uses = Int[](repeating: 0, count: 257)
+        var count = 0
+        // Of each value: alpha, red, green and blue; red and blue less
+        // green; and the same six of each pixel less the one before.
+        var seen = Int[](repeating: 0, count: 12 * 256)
+        var last: U32 = 0
+        var slot = 0
+        for i in 0..<argb.count {
+            let p = argb[i]
+            if i > 0 && p == last {
+                continue
+            }
+
+            let d = subtractPixels(p, last)
+            last = p
+            alpha = alpha || p >> 24 != 255
+            if count <= 256 {
+                slot = Int((p &* 0x1E35_A7BD) >> 22)
+                while places[slot] >= 0 && colors[slot] != p {
+                    slot = (slot + 1) & 1023
+                }
+
+                if places[slot] < 0 {
+                    if count < 256 {
+                        colors[slot] = p
+                        places[slot] = I16(count)
+                        palette.append(p)
+                    }
+
+                    count += 1
+                }
+            }
+
+            // A pixel like the one above is a backward reference's.
+            if i >= width && argb[i - width] == p {
+                continue
+            }
+
+            if count <= 256 {
+                uses[Int(places[slot])] += 1
+            }
+
+            let g = Int(p >> 8 & 0xFF)
+            let r = Int(p >> 16 & 0xFF)
+            let b = Int(p & 0xFF)
+            seen[Int(p >> 24)] += 1
+            seen[256 + r] += 1
+            seen[512 + g] += 1
+            seen[768 + b] += 1
+            seen[1024 + ((r - g) & 0xFF)] += 1
+            seen[1280 + ((b - g) & 0xFF)] += 1
+            let dg = Int(d >> 8 & 0xFF)
+            let dr = Int(d >> 16 & 0xFF)
+            let db = Int(d & 0xFF)
+            seen[1536 + Int(d >> 24)] += 1
+            seen[1792 + dr] += 1
+            seen[2048 + dg] += 1
+            seen[2304 + db] += 1
+            seen[2560 + ((dr - dg) & 0xFF)] += 1
+            seen[2816 + ((db - dg) & 0xFF)] += 1
+        }
+
+        var bits: Int[] = []
+        bits.reserveCapacity(12)
+        for k in 0..<12 {
+            bits.append(entropyBits(seen[256 * k..<256 * k + 256]))
+        }
+
+        var best = Int.max
+        for choice in 0..<4 {
+            let of = choice >= 2 ? 6 : 0
+            let green = (choice & 1) == 1
+            // A block's mode is some 3 bits.
+            let modes = choice >= 2 ? argb.count / 256 * 3 * 256 : 0
+            let cost = bits[of] + bits[of + 2] + (green ? bits[of + 4] + bits[of + 5] : bits[of + 1] + bits[of + 3]) + modes
+            if cost < best {
+                best = cost
+                subtractGreen = green
+                predict = choice >= 2
+            }
+        }
+
+        if count > 256 {
+            palette = []
+        } else {
+            // A color is some 16 bits.
+            indexed = entropyBits(uses) + count * 16 * 256 <= best || count <= 16
+            palette.sort()
+        }
+    }
+}
+
+/// Each pixel made its color's place in the sorted palette, in green, with
+/// 1 << `bits` of a row's in one, the first in the lowest bits: from the
+/// array's start, rows of the bundles after each other.
+fn bundle(_ argb: inout U32[], _ width: Int, _ height: Int, _ bits: Int, _ palette: U32[:]) {
+    let each = 8 >> bits
+    let mask = (1 << bits) - 1
+    var last = palette[0]
+    var place = 0
+    var target = 0
+    for y in 0..<height {
+        var held = 0
+        for x in 0..<width {
+            let p = argb[y * width + x]
+            if p != last {
+                last = p
+                var low = 0
+                var high = palette.count
+                while high - low > 1 {
+                    let middle = (low + high) / 2
+                    if palette[middle] <= p {
+                        low = middle
+                    } else {
+                        high = middle
+                    }
+                }
+
+                place = low
+            }
+
+            held |= place << (each * (x & mask))
+            if (x & mask) == mask || x == width - 1 {
+                argb[target] = 0xFF00_0000 | U32(held) << 8
+                target += 1
+                held = 0
+            }
+        }
+    }
+}
+
+/// Each block's mode, as its subimage's pixel holds it in green: that whose
+/// residuals take the fewest bits, by how often each has been left by the
+/// rows of blocks before, as one code is written for them all.
 fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) -> U32[] {
     let blocks = (width + (1 << bits) - 1) >> bits
     let rows = (height + (1 << bits) - 1) >> bits
     var modes = U32[](repeating: 0xFF00_0000 | 1 << 8, count: blocks * rows)
+    // Of blue, green, red and alpha: how often each residual was left, to
+    // begin with one the more often the smaller it is; and what it takes, in
+    // 256ths of a bit.
+    var counts = Int[](repeating: 0, count: 1024)
+    for k in 0..<1024 {
+        let c = k & 0xFF
+        counts[k] = 512 / (1 + (c < 128 ? c : 256 - c)) + 1
+    }
+
+    var costs = Int[](repeating: 0, count: 1024)
     for by in 0..<rows {
+        for channel in 0..<4 {
+            var total = 0
+            for k in 0..<256 {
+                total += counts[channel << 8 | k]
+            }
+
+            let all = log2In256ths(total)
+            for k in 0..<256 {
+                costs[channel << 8 | k] = all - log2In256ths(counts[channel << 8 | k])
+            }
+        }
+
+        let yEnd = ((by + 1) << bits).min(height)
         for bx in 0..<blocks {
+            let xStart = (bx << bits).max(1)
+            let xEnd = ((bx + 1) << bits).min(width)
             var bestMode = 1
             var bestCost = Int.max
             for mode in 0..<14 {
                 var cost = 0
-                let yEnd = ((by + 1) << bits).min(height)
-                let xEnd = ((bx + 1) << bits).min(width)
                 for y in (by << bits).max(1)..<yEnd {
-                    for x in (bx << bits).max(1)..<xEnd {
-                        let at = y * width + x
-                        cost += residualCost(pixels[at], predict(mode, pixels, at, width))
+                    for at in y * width + xStart..<y * width + xEnd {
+                        let d = subtractPixels(pixels[at], predict(mode, pixels, at, width))
+                        cost += costs[Int(d & 0xFF)] + costs[256 | Int(d >> 8 & 0xFF)] + costs[512 | Int(d >> 16 & 0xFF)] + costs[768 | Int(d >> 24)]
                     }
                 }
 
@@ -116,26 +321,19 @@ fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) 
             }
 
             modes[by * blocks + bx] = 0xFF00_0000 | U32(bestMode) << 8
+            for y in (by << bits).max(1)..<yEnd {
+                for at in y * width + xStart..<y * width + xEnd {
+                    let d = subtractPixels(pixels[at], predict(bestMode, pixels, at, width))
+                    counts[Int(d & 0xFF)] += 1
+                    counts[256 | Int(d >> 8 & 0xFF)] += 1
+                    counts[512 | Int(d >> 16 & 0xFF)] += 1
+                    counts[768 | Int(d >> 24)] += 1
+                }
+            }
         }
     }
 
     return modes
-}
-
-/// How large the residual of the pixel from its prediction is: its
-/// channels' differences as signed bytes, their magnitudes summed.
-@inline(always)
-fn residualCost(_ p: U32, _ prediction: U32) -> Int {
-    let d = subtractPixels(p, prediction)
-    var cost = 0
-    var shift: U32 = 0
-    while shift < 32 {
-        let c = Int(d >> shift & 0xFF)
-        cost += c < 128 ? c : 256 - c
-        shift += 8
-    }
-
-    return cost
 }
 
 /// Each channel of `a` less `b`'s, modulo 256.
@@ -146,123 +344,241 @@ fn subtractPixels(_ a: U32, _ b: U32) -> U32 {
     return ag | rb
 }
 
-/// The residuals of the predictor transform: each pixel less its
-/// prediction, of the pixels as they are, which the decoder will have.
-fn forwardPredict(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int, _ modes: U32[:]) -> U32[] {
-    var result = U32[](repeating: 0, count: pixels.count)
+/// Each pixel made the residual of the predictor transform, itself less its
+/// prediction: from the last to the first, as a prediction is of the pixels
+/// before, as they are.
+fn forwardPredict(_ pixels: inout U32[], _ width: Int, _ height: Int, _ bits: Int, _ modes: U32[:]) {
     let blocks = (width + (1 << bits) - 1) >> bits
-    result[0] = subtractPixels(pixels[0], 0xFF00_0000)
-    for x in 1..<width {
-        result[x] = subtractPixels(pixels[x], pixels[x - 1])
-    }
-
-    for y in 1..<height {
+    var y = height - 1
+    while y > 0 {
         let row = y * width
-        result[row] = subtractPixels(pixels[row], pixels[row - width])
-        for x in 1..<width {
+        var x = width - 1
+        while x > 0 {
             let mode = Int(modes[(y >> bits) * blocks + (x >> bits)] >> 8 & 0xF)
-            result[row + x] = subtractPixels(pixels[row + x], predict(mode, pixels, row + x, width))
+            pixels[row + x] = subtractPixels(pixels[row + x], predict(mode, pixels, row + x, width))
+            x -= 1
         }
+
+        pixels[row] = subtractPixels(pixels[row], pixels[row - width])
+        y -= 1
     }
 
-    return result
+    var x = width - 1
+    while x > 0 {
+        pixels[x] = subtractPixels(pixels[x], pixels[x - 1])
+        x -= 1
+    }
+
+    pixels[0] = subtractPixels(pixels[0], 0xFF00_0000)
 }
 
-/// The distance code of a distance in an image of the width: the map's
-/// shortest code of it, or the distance and 120.
-fn distanceCodes(_ width: Int) -> [Int: Int] {
-    var codes: [Int: Int] = [:]
-    var code = 120
-    while code >= 1 {
-        let packed = Int(distanceMap[code - 1])
-        let d = (packed >> 4) * width + (8 - (packed & 0xF))
-        if d >= 1 {
-            codes[d] = code
-        }
-
-        code -= 1
+/// The distance code of each byte of `distanceMap`, by the byte.
+let distanceMapCodes: U8[] = {
+    var codes = U8[](repeating: 0, count: 256)
+    for (k, packed) in distanceMap.enumerated() {
+        codes[Int(packed)] = U8(k + 1)
     }
 
     return codes
-}
+}()
 
-/// The pixels as tokens: backward references where a hash chain of pairs
-/// of pixels finds one of 3 or more, colors of the cache, and literals.
-fn tokenize(_ pixels: U32[:], _ width: Int, _ cacheBits: Int) -> WebPToken[] {
-    let n = pixels.count
-    let hashBits = 16
-    var head = Int[](repeating: -1, count: 1 << hashBits)
-    var chain = Int[](repeating: -1, count: n)
-    let codes = distanceCodes(width)
-    let window = (1 << 20) - 120
-    var cache = U32[](repeating: 0, count: cacheBits > 0 ? 1 << cacheBits : 0)
-    let cacheShift = U32(32 - cacheBits)
-    var tokens: WebPToken[] = []
-    var i = 0
-    while i < n {
-        var bestLength = 0
-        var bestDistance = 0
-        if i + 1 < n {
-            var candidate = head[pairHash(pixels[i], pixels[i + 1], hashBits)]
-            var tries = 0
-            let most = (n - i).min(4096)
-            while candidate >= 0 && i - candidate <= window && tries < 32 {
-                var length = 0
-                while length < most && pixels[candidate + length] == pixels[i + length] {
-                    length += 1
-                }
-
-                if length > bestLength {
-                    bestLength = length
-                    bestDistance = i - candidate
-                    if length == most {
-                        break
-                    }
-                }
-
-                candidate = chain[candidate]
-                tries += 1
-            }
+/// The distance code of a distance in an image of the width: the map's code
+/// of a pixel near, or the distance and 120.
+fn distanceCode(_ distance: Int, _ width: Int) -> Int {
+    let rows = distance / width
+    let left = distance - rows * width
+    if left <= 8 && rows < 8 {
+        let code = distanceMapCodes[rows << 4 | (8 - left)]
+        if code > 0 {
+            return Int(code)
         }
-
-        var advance = 1
-        if bestLength >= 3 {
-            let code = codes[bestDistance] ?? bestDistance + 120
-            tokens.append(WebPToken(kind: 2, value: 0, length: bestLength, distanceCode: code))
-            advance = bestLength
-        } else {
-            let p = pixels[i]
-            let key = cacheBits > 0 ? Int((p &* 0x1E35_A7BD) >> cacheShift) : 0
-            if cacheBits > 0 && cache[key] == p {
-                tokens.append(WebPToken(kind: 1, value: U32(key), length: 1, distanceCode: 0))
-            } else {
-                tokens.append(WebPToken(kind: 0, value: p, length: 1, distanceCode: 0))
-            }
+    } else if left > width - 8 && rows < 7 {
+        let code = distanceMapCodes[(rows + 1) << 4 | (8 + width - left)]
+        if code > 0 {
+            return Int(code)
         }
-
-        for k in i..<i + advance {
-            if k + 1 < n {
-                let h = pairHash(pixels[k], pixels[k + 1], hashBits)
-                chain[k] = head[h]
-                head[h] = k
-            }
-
-            if cacheBits > 0 {
-                let p = pixels[k]
-                cache[Int((p &* 0x1E35_A7BD) >> cacheShift)] = p
-            }
-        }
-
-        i += advance
     }
 
-    return tokens
+    return distance + 120
 }
 
-@inline(always)
-fn pairHash(_ a: U32, _ b: U32, _ bits: Int) -> Int {
-    let h = (U64(a) << 32 | U64(b)) &* 0x9E37_79B9_7F4A_7C15
-    return Int(h >> U64(64 - bits))
+/// The backward references of an image, found through hash chains of three
+/// pixels.
+struct WebPMatcher {
+    let count: Int
+    let width: Int
+
+    /// The hash's bits: as many as there are pixels to find, that chains
+    /// have few that only share it.
+    let hashBits: Int
+
+    /// The last pixel of each hash, and of each pixel the one of its hash
+    /// before, for as many pixels as a distance can reach: a pixel by its
+    /// place's 20 last bits, and above them 12 more of its hash, so that
+    /// most of those that only share a chain are passed over unseen.
+    var head: U32[] = []
+    var chain: U32[] = []
+    let mask: Int
+
+    /// What `find` found.
+    var length: Int = 0
+    var distance: Int = 0
+
+    init(count: Int, width: Int) {
+        self.count = count
+        self.width = width
+        var bits = 8
+        while bits < 20 && 1 << bits < count {
+            bits += 1
+        }
+
+        hashBits = bits
+        mask = (1 << bits) - 1
+        head = U32[](repeating: 0, count: 1 << bits)
+        chain = U32[](repeating: 0, count: 1 << bits)
+    }
+
+    /// The hash of the three pixels from `i`, in 32 bits: its chain is its
+    /// first `hashBits`, its tag its last 12.
+    @inline(always)
+    fn hash(_ pixels: U32[:], _ i: Int) -> Int {
+        let h = (U64(pixels[i]) << 32 | U64(pixels[i + 1])) &* 0x9E37_79B9_7F4A_7C15 &+ U64(pixels[i + 2]) &* 0xC2B2_AE3D_27D4_EB4F
+        return Int(((h ^ (h >> 29)) &* 0x9E37_79B9_7F4A_7C15) >> 32)
+    }
+
+    /// The pixel put in its chain.
+    @inline(always)
+    mutating fn insert(_ pixels: U32[:], _ i: Int) {
+        if i + 2 < count {
+            let h = hash(pixels, i)
+            let slot = h >> (32 - hashBits)
+            chain[i & mask] = head[slot]
+            head[slot] = U32(h & 0xFFF) << 20 | U32(i & 0xF_FFFF)
+        }
+    }
+
+    /// The pixels from `i` held against those `d` before, kept where more
+    /// are the same than of the best.
+    @inline(always)
+    mutating fn hold(_ pixels: U32[:], _ i: Int, _ d: Int, _ most: Int) {
+        let from = i - d
+        if length < most && pixels[from + length] == pixels[i + length] {
+            var n = 0
+            while n < most && pixels[from + n] == pixels[i + n] {
+                n += 1
+            }
+
+            if n > length {
+                length = n
+                distance = d
+            }
+        }
+    }
+
+    /// The longest reference from pixel `i`, which is not in its chain.
+    mutating fn find(_ pixels: U32[:], _ i: Int) {
+        length = 0
+        distance = 0
+        if i + 2 >= count {
+            return
+        }
+
+        let most = (count - i).min(4096)
+        // The one before and the one above first, of the shortest codes.
+        if i > 0 {
+            hold(pixels, i, 1, most)
+        }
+
+        if i >= width {
+            hold(pixels, i, width, most)
+        }
+
+        let window = ((1 << 20) - 120).min(mask).min(i)
+        let h = hash(pixels, i)
+        var candidate = Int(head[h >> (32 - hashBits)])
+        var before = 0
+        for _ in 0..<32 {
+            // Each further back than the last; one that is not, or that is
+            // none, was left by an older pixel, and ends the chain.
+            let d = (i - (candidate & 0xF_FFFF)) & 0xF_FFFF
+            if d <= before || d > window || length >= most {
+                break
+            }
+
+            if candidate >> 20 == (h & 0xFFF) {
+                hold(pixels, i, d, most)
+            }
+
+            before = d
+            candidate = Int(chain[(i - d) & mask])
+        }
+    }
+
+    /// Whether what was found is less than its pixels as literals.
+    var isWorth: Bool => length >= 4 || (length == 3 && distance < 4096)
+
+    /// The references of the pixels: of each, how many literals are before
+    /// it, its length and its distance code. Where there have been hundreds
+    /// of literals, as in noise, one is looked for from each fourth pixel
+    /// only, and what is found taken back over the pixels before.
+    mutating fn references(_ pixels: U32[:]) -> U32[] {
+        var result: U32[] = []
+        var literals = 0
+        // Up to which the pixels are in their chains.
+        var put = 0
+        var i = 0
+        find(pixels, 0)
+        while i < count {
+            if put == i {
+                insert(pixels, i)
+                put += 1
+            }
+
+            if !isWorth {
+                literals += 1
+                i += 1
+                if literals < 256 || (i & 3) == 0 {
+                    find(pixels, i)
+                } else {
+                    length = 0
+                }
+
+                continue
+            }
+
+            var n = length
+            let d = distance
+            if n < 32 {
+                // A longer one may start at the next.
+                find(pixels, i + 1)
+                if length > n + 1 {
+                    literals += 1
+                    i += 1
+                    continue
+                }
+            }
+
+            while literals > 0 && i > d && n < 4096 && pixels[i - 1] == pixels[i - 1 - d] {
+                i -= 1
+                n += 1
+                literals -= 1
+            }
+
+            result.append(U32(literals))
+            result.append(U32(n))
+            result.append(U32(distanceCode(d, width)))
+            literals = 0
+            i += n
+            while put < i {
+                insert(pixels, put)
+                put += 1
+            }
+
+            find(pixels, i)
+        }
+
+        return result
+    }
 }
 
 /// The prefix symbol of a length or distance code, its extra bits' count
@@ -282,66 +598,336 @@ fn prefixOf(_ value: Int) -> (Int, Int, Int) {
     return (2 * h + second, h - 1, d & ((1 << (h - 1)) - 1))
 }
 
-/// An entropy-coded image: its cache's bits, no meta prefix codes, its
-/// five codes, and its tokens.
-fn writeEntropyImage(_ w: inout WebPBitWriter, _ pixels: U32[:], _ width: Int, _ cacheBits: Int, main: Bool) {
+/// How often each symbol of an image is written: of each band of its rows,
+/// those of its five codes after each other.
+struct WebPCounts {
+    let cacheBits: Int
+
+    /// Where each code's counts start in a band's, and where the last ends.
+    let starts: Int[]
+    let bands: Int
+    var counts: Int[]
+
+    /// Of the pixels as the references and literals with a cache of so many
+    /// bits, in bands of 1 << `bandBits` rows.
+    init(_ pixels: U32[:], _ width: Int, _ references: U32[:], cacheBits: Int, bandBits: Int) {
+        self.cacheBits = cacheBits
+        let green = 280 + (cacheBits > 0 ? 1 << cacheBits : 0)
+        starts = [0, green, green + 256, green + 512, green + 768, green + 808]
+        let each = width << bandBits
+        bands = (pixels.count + each - 1) / each
+        counts = Int[](repeating: 0, count: bands * (green + 808))
+        var cache = WebPColorCache(cacheBits)
+        var base = 0
+        var bandEnd = each
+        var i = 0
+        var at = 0
+        while i < pixels.count {
+            let end = at < references.count ? i + Int(references[at]) : pixels.count
+            while i < end {
+                while i >= bandEnd {
+                    bandEnd += each
+                    base += green + 808
+                }
+
+                let p = pixels[i]
+                let key = cache.find(p)
+                if key >= 0 {
+                    counts[base + 280 + key] += 1
+                } else {
+                    counts[base + Int(p >> 8 & 0xFF)] += 1
+                    counts[base + green + Int(p >> 16 & 0xFF)] += 1
+                    counts[base + green + 256 + Int(p & 0xFF)] += 1
+                    counts[base + green + 512 + Int(p >> 24)] += 1
+                }
+
+                i += 1
+            }
+
+            if at < references.count {
+                while i >= bandEnd {
+                    bandEnd += each
+                    base += green + 808
+                }
+
+                let length = Int(references[at + 1])
+                counts[base + 256 + prefixOf(length).0] += 1
+                counts[base + green + 768 + prefixOf(Int(references[at + 2])).0] += 1
+                cache.add(pixels[i..<i + length])
+                i += length
+                at += 3
+            }
+        }
+    }
+
+    /// What every band's symbols take with one set of codes.
+    fn total() -> Int {
+        var all = self
+        for band in 1..<bands {
+            all.add(band, to: 0)
+        }
+
+        return all.cost(0)
+    }
+
+    /// What a band's symbols take with codes of their own, in 256ths of a
+    /// bit: their entropy, and some bits for the length of each.
+    fn cost(_ band: Int) -> Int {
+        var bits = 0
+        let base = band * starts[5]
+        for code in 0..<5 {
+            let own = counts[base + starts[code]..<base + starts[code + 1]]
+            bits += entropyBits(own) + 5120
+            for c in own {
+                bits += c > 0 ? 1280 : 0
+            }
+        }
+
+        return bits
+    }
+
+    /// The band's counts added to another's.
+    mutating fn add(_ from: Int, to: Int) {
+        let size = starts[5]
+        for k in 0..<size {
+            counts[to * size + k] += counts[from * size + k]
+        }
+    }
+
+    /// The first band of each run of bands that are to share codes: each
+    /// joined with the runs beside it for as long as that saves most.
+    mutating fn runs() -> Int[] {
+        if bands == 1 {
+            return [0]
+        }
+
+        var firsts = (0..<bands).toArray()
+        var own = firsts.map { cost($0) }
+        // What it saves to join a run with the one after.
+        var saves: Int[] = []
+        saves.reserveCapacity(bands)
+        for k in 0..<bands - 1 {
+            saves.append(own[k] + own[k + 1] - joined(k, k + 1))
+        }
+
+        while firsts.count > 1 {
+            var best = 0
+            for k in 1..<saves.count {
+                if saves[k] > saves[best] {
+                    best = k
+                }
+            }
+
+            // No more groups than a code of a few bits can name.
+            if saves[best] <= 0 && firsts.count <= 64 {
+                break
+            }
+
+            add(firsts[best + 1], to: firsts[best])
+            own[best] = cost(firsts[best])
+            firsts.remove(at: best + 1)
+            own.remove(at: best + 1)
+            saves.remove(at: best)
+            if best > 0 {
+                saves[best - 1] = own[best - 1] + own[best] - joined(firsts[best - 1], firsts[best])
+            }
+
+            if best < saves.count {
+                saves[best] = own[best] + own[best + 1] - joined(firsts[best], firsts[best + 1])
+            }
+        }
+
+        return firsts
+    }
+
+    /// The cost of two bands as one.
+    fn joined(_ a: Int, _ b: Int) -> Int {
+        var bits = 0
+        let size = starts[5]
+        for code in 0..<5 {
+            var total = 0
+            var own = 0
+            var used = 0
+            for k in starts[code]..<starts[code + 1] {
+                let c = counts[a * size + k] + counts[b * size + k]
+                if c > 0 {
+                    total += c
+                    own += c * log2In256ths(c)
+                    used += 1
+                }
+            }
+
+            bits += (total == 0 ? 0 : total * log2In256ths(total) - own) + 5120 + 1280 * used
+        }
+
+        return bits
+    }
+}
+
+/// An entropy-coded image: its cache's bits, that of `caches` which makes it
+/// the shortest; which of its rows share prefix codes, where it is the
+/// main one; their codes; and its pixels as backward references, colors of
+/// the cache and literals.
+fn writeEntropyImage(_ w: inout WebPBitWriter, _ pixels: U32[:], _ width: Int, _ caches: Int[:], main: Bool) {
+    var matcher = WebPMatcher(count: pixels.count, width: width)
+    let references = matcher.references(pixels)
+    let rows = pixels.count / width
+    // Bands of 16 rows, or of as many as make 256 of them.
+    var bandBits = main ? 4 : 14
+    while main && rows >> bandBits > 256 {
+        bandBits += 1
+    }
+
+    var counts = WebPCounts(pixels, width, references, cacheBits: caches[0], bandBits: bandBits)
+    if caches.count > 1 {
+        var cost = counts.total()
+        for bits in caches[1...] {
+            let other = WebPCounts(pixels, width, references, cacheBits: bits, bandBits: bandBits)
+            let its = other.total()
+            if its < cost {
+                cost = its
+                counts = other
+            }
+        }
+    }
+
+    let cacheBits = counts.cacheBits
+    w.write(cacheBits > 0 ? 1 : 0, 1)
     if cacheBits > 0 {
-        w.write(1, 1)
         w.write(cacheBits, 4)
-    } else {
-        w.write(0, 1)
     }
 
+    let firsts = counts.runs()
     if main {
-        w.write(0, 1)
-    }
+        w.write(firsts.count > 1 ? 1 : 0, 1)
+        if firsts.count > 1 {
+            // Each block's group, in red and green: a band's are the same.
+            let across = (width + (1 << bandBits) - 1) >> bandBits
+            var groups: U32[] = []
+            groups.reserveCapacity(across * counts.bands)
+            var group = 0
+            for band in 0..<counts.bands {
+                if group + 1 < firsts.count && band == firsts[group + 1] {
+                    group += 1
+                }
 
-    let tokens = tokenize(pixels, width, cacheBits)
-    let alphabets = [256 + 24 + (cacheBits > 0 ? 1 << cacheBits : 0), 256, 256, 256, 40]
-    var counts = alphabets.map { Int[](repeating: 0, count: $0) }
-    for t in tokens {
-        if t.kind == 0 {
-            counts[0][Int(t.value >> 8 & 0xFF)] += 1
-            counts[1][Int(t.value >> 16 & 0xFF)] += 1
-            counts[2][Int(t.value & 0xFF)] += 1
-            counts[3][Int(t.value >> 24)] += 1
-        } else if t.kind == 1 {
-            counts[0][280 + Int(t.value)] += 1
-        } else {
-            counts[0][256 + prefixOf(t.length).0] += 1
-            counts[4][prefixOf(t.distanceCode).0] += 1
+                groups.append(repeating: 0xFF00_0000 | U32(group) << 8, count: across)
+            }
+
+            w.write(bandBits - 2, 3)
+            writeEntropyImage(&w, groups, across, [0], main: false)
         }
     }
 
-    var lengths: Int[][] = []
-    var codes: Int[][] = []
-    for c in 0..<5 {
-        let l = writePrefixCode(&w, counts[c])
-        codes.append(canonicalCodes(l))
-        lengths.append(l)
+    var codes: WebPSymbolCode[] = []
+    codes.reserveCapacity(5 * firsts.count)
+    for first in firsts {
+        let base = first * counts.starts[5]
+        for code in 0..<5 {
+            codes.append(WebPSymbolCode(writePrefixCode(&w, counts.counts[base + counts.starts[code]..<base + counts.starts[code + 1]])))
+        }
     }
 
-    for t in tokens {
-        if t.kind == 0 {
-            let g = Int(t.value >> 8 & 0xFF)
-            let r = Int(t.value >> 16 & 0xFF)
-            let b = Int(t.value & 0xFF)
-            let a = Int(t.value >> 24)
-            w.write(codes[0][g], lengths[0][g])
-            w.write(codes[1][r], lengths[1][r])
-            w.write(codes[2][b], lengths[2][b])
-            w.write(codes[3][a], lengths[3][a])
-        } else if t.kind == 1 {
-            let s = 280 + Int(t.value)
-            w.write(codes[0][s], lengths[0][s])
-        } else {
-            let (ls, lb, lv) = prefixOf(t.length)
-            w.write(codes[0][256 + ls], lengths[0][256 + ls])
+    var cache = WebPColorCache(cacheBits)
+    var group = 0
+    // Where the next group's rows start.
+    var next = firsts.count > 1 ? (firsts[1] << bandBits) * width : pixels.count
+    var i = 0
+    var at = 0
+    while i < pixels.count {
+        let end = at < references.count ? i + Int(references[at]) : pixels.count
+        while i < end {
+            while i >= next {
+                group += 1
+                next = group + 1 < firsts.count ? (firsts[group + 1] << bandBits) * width : pixels.count
+            }
+
+            let p = pixels[i]
+            let key = cache.find(p)
+            if key >= 0 {
+                codes[5 * group].write(&w, 280 + key)
+            } else {
+                codes[5 * group].write(&w, Int(p >> 8 & 0xFF))
+                codes[5 * group + 1].write(&w, Int(p >> 16 & 0xFF))
+                codes[5 * group + 2].write(&w, Int(p & 0xFF))
+                codes[5 * group + 3].write(&w, Int(p >> 24))
+            }
+
+            i += 1
+        }
+
+        if at < references.count {
+            while i >= next {
+                group += 1
+                next = group + 1 < firsts.count ? (firsts[group + 1] << bandBits) * width : pixels.count
+            }
+
+            let length = Int(references[at + 1])
+            let (ls, lb, lv) = prefixOf(length)
+            codes[5 * group].write(&w, 256 + ls)
             w.write(lv, lb)
-            let (ds, db, dv) = prefixOf(t.distanceCode)
-            w.write(codes[4][ds], lengths[4][ds])
+            let (ds, db, dv) = prefixOf(Int(references[at + 2]))
+            codes[5 * group + 4].write(&w, ds)
             w.write(dv, db)
+            cache.add(pixels[i..<i + length])
+            i += length
+            at += 3
         }
+    }
+}
+
+/// The color cache of so many bits, of none for 0.
+struct WebPColorCache {
+    var colors: U32[]
+    let shift: U32
+
+    init(_ bits: Int) {
+        colors = U32[](repeating: 0, count: bits > 0 ? 1 << bits : 0)
+        shift = U32(32 - bits)
+    }
+
+    /// Where the color is in the cache; -1 where it is not, and it is put
+    /// there.
+    @inline(always)
+    mutating fn find(_ p: U32) -> Int {
+        if colors.isEmpty {
+            return -1
+        }
+
+        let key = Int((p &* 0x1E35_A7BD) >> shift)
+        if colors[key] == p {
+            return key
+        }
+
+        colors[key] = p
+        return -1
+    }
+
+    /// The colors of a backward reference put there.
+    mutating fn add(_ pixels: U32[:]) {
+        if colors.isEmpty {
+            return
+        }
+
+        for p in pixels {
+            colors[Int((p &* 0x1E35_A7BD) >> shift)] = p
+        }
+    }
+}
+
+/// A prefix code to write symbols by: each one's bits and their count.
+struct WebPSymbolCode {
+    let lengths: Int[]
+    let codes: Int[]
+
+    init(_ lengths: Int[]) {
+        self.lengths = lengths
+        codes = canonicalCodes(lengths)
+    }
+
+    @inline(always)
+    fn write(_ w: inout WebPBitWriter, _ symbol: Int) {
+        w.write(codes[symbol], lengths[symbol])
     }
 }
 
@@ -349,18 +935,26 @@ fn writeEntropyImage(_ w: inout WebPBitWriter, _ pixels: U32[:], _ width: Int, _
 /// symbols below 256 and normal otherwise: its lengths, as the decoder
 /// builds it.
 fn writePrefixCode(_ w: inout WebPBitWriter, _ counts: Int[:]) -> Int[] {
-    var used: Int[] = []
+    // How many symbols are used, and the first two.
+    var usedCount = 0
+    var used = (0, 0)
     for (s, c) in counts.enumerated() {
         if c > 0 {
-            used.append(s)
+            if usedCount == 0 {
+                used.0 = s
+            } else if usedCount == 1 {
+                used.1 = s
+            }
+
+            usedCount += 1
         }
     }
 
     var lengths = Int[](repeating: 0, count: counts.count)
-    if used.count <= 2 && (used.isEmpty || used[used.count - 1] < 256) {
+    if usedCount <= 2 && used.0 < 256 && used.1 < 256 {
         w.write(1, 1)
-        if used.count <= 1 {
-            let s = used.isEmpty ? 0 : used[0]
+        if usedCount <= 1 {
+            let s = used.0
             w.write(0, 1)
             w.write(s > 1 ? 1 : 0, 1)
             w.write(s, s > 1 ? 8 : 1)
@@ -369,18 +963,18 @@ fn writePrefixCode(_ w: inout WebPBitWriter, _ counts: Int[:]) -> Int[] {
 
         w.write(1, 1)
         w.write(1, 1)
-        w.write(used[0], 8)
-        w.write(used[1], 8)
-        lengths[used[0]] = 1
-        lengths[used[1]] = 1
+        w.write(used.0, 8)
+        w.write(used.1, 8)
+        lengths[used.0] = 1
+        lengths[used.1] = 1
         return lengths
     }
 
-    if used.count == 1 {
+    if usedCount == 1 {
         // One symbol past those a simple code can name: a code of it and
         // another, each of a bit.
-        lengths[used[0]] = 1
-        lengths[used[0] == 0 ? 1 : 0] = 1
+        lengths[used.0] = 1
+        lengths[used.0 == 0 ? 1 : 0] = 1
     } else {
         lengths = limitedLengths(counts, 15)
     }
@@ -388,6 +982,8 @@ fn writePrefixCode(_ w: inout WebPBitWriter, _ counts: Int[:]) -> Int[] {
     // The lengths, runs of zeros as 17 and 18, by a code of their own.
     var symbols: Int[] = []
     var extras: Int[] = []
+    symbols.reserveCapacity(lengths.count)
+    extras.reserveCapacity(lengths.count)
     var i = 0
     while i < lengths.count {
         var run = 0
@@ -494,6 +1090,7 @@ fn canonicalCodes(_ lengths: Int[:]) -> Int[] {
 /// until none is. Of two symbols or more.
 fn limitedLengths(_ counts: Int[:], _ limit: Int) -> Int[] {
     var weights: Int[] = []
+    weights.reserveCapacity(counts.count)
     weights.append(contentsOf: counts)
     while true {
         let lengths = huffmanLengths(weights)
@@ -518,6 +1115,7 @@ fn limitedLengths(_ counts: Int[:], _ limit: Int) -> Int[] {
 /// in order of their counts, and the nodes made in the order they are.
 fn huffmanLengths(_ counts: Int[:]) -> Int[] {
     var leaves: Int[] = []
+    leaves.reserveCapacity(counts.count)
     for (s, c) in counts.enumerated() {
         if c > 0 {
             leaves.append(c << 16 | s)
@@ -543,20 +1141,22 @@ fn huffmanLengths(_ counts: Int[:]) -> Int[] {
     var made = n
     var taken = n
     for _ in 0..<n - 1 {
-        var pair = Int[](repeating: 0, count: 2)
-        for p in 0..<2 {
+        var both = 0
+        for _ in 0..<2 {
+            // The lighter of the next leaf and the next node made.
+            var node = taken
             if leaf < n && (taken >= made || weight[leaf] <= weight[taken]) {
-                pair[p] = leaf
+                node = leaf
                 leaf += 1
             } else {
-                pair[p] = taken
                 taken += 1
             }
+
+            both += weight[node]
+            parent[node] = made
         }
 
-        weight[made] = weight[pair[0]] + weight[pair[1]]
-        parent[pair[0]] = made
-        parent[pair[1]] = made
+        weight[made] = both
         made += 1
     }
 

@@ -352,6 +352,9 @@ struct SourceGenerators {
             }
         }
 
+        // The files written so far, each by its generator and its name in
+        // lower case.
+        var names: Dictionary<String, (run: GeneratorRun, name: String)> = [:]
         for generatorSet in sets {
             var group: GeneratorRun[] = []
             for request in requests {
@@ -388,7 +391,6 @@ struct SourceGenerators {
                 }
             }
 
-            var names: Dictionary<String, GeneratorRun> = [:]
             for i in 0..<group.count {
                 if let output = outputs[i] {
                     generated.append(contentsOf: SourceGenerators.collect(input, group[i], output, &names, modules, &diagnostics))
@@ -1167,7 +1169,7 @@ struct SourceGenerators {
         _ input: GenerationInput,
         _ request: GeneratorRun,
         _ output: RunOutput,
-        _ names: inout Dictionary<String, GeneratorRun>,
+        _ names: inout Dictionary<String, (run: GeneratorRun, name: String)>,
         _ modules: Set<String>,
         _ diagnostics: inout PlacedDiagnostic[]
     ) -> GeneratedFile[] {
@@ -1186,10 +1188,14 @@ struct SourceGenerators {
         for (name, moduleName, text) in output.files {
             index += 1
             var invalid: String? = none
+            // Where a file system takes 'Up.sb' for 'up.sb', they are one.
+            let key = "\(generator)\u{1f}\(name)".lowercased()
             if let problem = SourceGenerators.fileNameProblem(name) {
                 invalid = "a file called '\(name)': \(problem)"
-            } else if let first = names["\(generator)\u{1f}\(name)"] {
-                invalid = "'\(name)' for \(first.subject) already, in package '\(input.packageName)': each file it writes needs a name of its own, such as one with the type's name in it"
+            } else if let first = names[key] {
+                invalid = first.name == name && first.run.generator.name == generator
+                    ? "'\(name)' for \(first.run.subject) already, in package '\(input.packageName)': each file it writes needs a name of its own, such as one with the type's name in it"
+                    : "'\(generator)/\(name)', and '\(first.run.generator.name)/\(first.name)' for \(first.run.subject) already, in package '\(input.packageName)': two names that differ only in case are one file on Windows and macOS"
             } else if home == none {
                 invalid = "'\(name)' for a package with no file that declares a module: there is no module to put it in"
             }
@@ -1208,7 +1214,7 @@ struct SourceGenerators {
                 continue
             }
 
-            names["\(generator)\u{1f}\(name)"] = request
+            names[key] = (run: request, name: name)
             // In a module of the package's choosing, it goes beside the first
             // declaration there is in that module: a binary's, with the binary.
             let beside = moduleName.isEmpty ? home! : SourceGenerators.homeIn(input, request, moduleName) ?? home!
@@ -1253,6 +1259,13 @@ struct SourceGenerators {
         return none
     }
 
+    /// The characters no file's name may have on Windows, beside the
+    /// separators and the control characters.
+    static let barredFromNames: Char[] = ['<', '>', ':', '"', '|', '?', '*']
+
+    /// The names Windows keeps for devices, whatever suffix they are given.
+    static let devices: String[] = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"]
+
     static fn fileNameProblem(_ name: String) -> String? {
         if name.isEmpty {
             return "a file needs a name"
@@ -1270,6 +1283,18 @@ struct SourceGenerators {
             if c.codePoint < 0x20 || (c.codePoint >= 0x7F && c.codePoint < 0xA0) {
                 return "a name cannot have control characters in it"
             }
+
+            // Windows's rules, on every system: a generator that works on one
+            // works on all.
+            if SourceGenerators.barredFromNames.contains(c) {
+                return "Windows allows no '\(c)' in a file's name"
+            }
+        }
+
+        // A device whatever follows its first '.': 'con.sb', 'con.x.sb'.
+        let device = (name.split(".", omittingEmpty: false)[0]).trimmed().uppercased()
+        if SourceGenerators.devices.contains(device) {
+            return "'\(device)' names a device on Windows, not a file"
         }
 
         return none

@@ -4176,6 +4176,10 @@ calls (`runtime/fs.c`, over `platform_fs_posix.c` and `platform_fs_win32.c`).
 Times are `Sable.Time`'s `UtcDateTime`: `Sable.IO` imports `Sable.Time`, which
 imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
 
+- **`Temp`'s names** are the start, twelve letters and the end: a start or an
+  end with a separator of the system's paths (`/`, and `\` and `:` on Windows)
+  is `.InvalidInput`, so that a name someone else gave, as an upload's, leads
+  to no other directory.
 - **Removing a tree** goes by what it has opened, never by a path looked up
   again. On POSIX each directory is opened in its parent's descriptor, with
   `O_NOFOLLOW`, and its entries unlinked in its own; the way up is `..`,

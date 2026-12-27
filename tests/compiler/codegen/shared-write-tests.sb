@@ -955,3 +955,207 @@ fn main() {
         }
     }
 }
+//=== the-rows-of-an-array-of-arrays-are-made-unique-before-a-loop-of-each
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Concurrency
+final class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { gone.withLock { $0 += n } }
+}
+
+let gone: Mutex<Int> = Mutex(0)
+
+struct Failure: Error {
+    fn debugDescription() -> String { return "failure" }
+}
+
+struct Board {
+    var cells: Int[][]
+    var log: Int[][] = []
+
+    // Another field may do anything.
+    mutating fn fill(_ i: Int, _ v: Int) {
+        for j in 0..<cells[i].count {
+            cells[i][j] = v + j
+            log.append([j])
+        }
+    }
+
+    // A row is kept as the loop goes: what is written after is not seen there.
+    mutating fn keeping(_ i: Int) {
+        for j in 0..<cells[i].count {
+            cells[i][j] = -1
+            log.append(cells[i])
+        }
+    }
+}
+
+fn fill(_ g: inout Int[][], _ v: Int) {
+    for i in 0..<g.count {
+        for j in 0..<g[i].count {
+            g[i][j] = g[i][j] + v
+        }
+    }
+}
+
+fn first(_ g: inout Int[][], _ n: Int) {
+    for j in 0..<n {
+        g[0][j] = 9
+    }
+}
+
+// Rows of two indexes, which may be one.
+fn swap(_ g: inout Int[][], _ a: Int, _ b: Int) {
+    for j in 0..<g[a].count {
+        let held = g[a][j]
+        g[a][j] = g[b][j]
+        g[b][j] = held + 1
+    }
+}
+
+// Another row is put there as the loop goes: one that something else holds.
+fn replacing(_ g: inout Int[][], _ other: Int[], _ i: Int) {
+    for j in 0..<g[i].count {
+        g[i][j] = 5
+        g[i] = other
+    }
+}
+
+fn copied(_ g: inout Int[][], _ i: Int, _ k: Int) {
+    for j in 0..<g[i].count {
+        g[i][j] = j
+        g[k] = g[i]
+    }
+}
+
+fn larger(_ g: inout Int[][], _ i: Int) {
+    for j in 0..<g[i].count {
+        if g[i][j] > 100 {
+            g[i][j] = 0
+        }
+    }
+}
+
+fn thrown(_ g: inout Int[][], _ i: Int) throws(Failure) {
+    for j in 0..<g[i].count {
+        if j == 2 {
+            throw Failure()
+        }
+
+        g[i][j] = 70 + j
+    }
+}
+
+fn three(_ g: inout Int[][][]) {
+    for i in 0..<g.count {
+        for j in 0..<g[i].count {
+            for k in 0..<g[i][j].count {
+                g[i][j][k] = i * 100 + j * 10 + k
+            }
+        }
+    }
+}
+
+fn items(_ g: inout Item[][], _ i: Int) {
+    for j in 0..<g[i].count {
+        g[i][j] = Item(j)
+    }
+}
+
+fn never(_ g: inout Int[][], _ i: Int, _ n: Int) {
+    for j in 0..<n {
+        g[i][j] = 1
+    }
+}
+
+@main
+fn main() {
+    let row = [1, 2, 3]
+    var g = [row, row, row]
+    let whole = g
+    fill(&g, 10)
+    print("\(g) \(whole) \(row)")
+    first(&g, 2)
+    print("\(g)")
+    var same = whole
+    swap(&same, 1, 1)
+    swap(&same, 0, 2)
+    print("\(same) \(whole)")
+    let other = [7, 8, 9]
+    replacing(&g, other, 1)
+    print("\(g) \(other)")
+    copied(&g, 0, 2)
+    print("\(g)")
+    var board = Board(cells: whole)
+    board.fill(1, 40)
+    print("\(board.cells) \(board.log) \(whole)")
+    board.keeping(1)
+    print("\(board.cells) \(board.log)")
+    var untouched = whole
+    larger(&untouched, 0)
+    never(&untouched, 50, 0)
+    never(&untouched, -1, 0)
+    do {
+        try thrown(&untouched, 2)
+    } catch {
+        print(error.debugDescription())
+    }
+
+    print("\(untouched) \(whole)")
+    let plane = [[0, 0], [0, 0]]
+    var cube = [plane, plane]
+    three(&cube)
+    print("\(cube) \(plane)")
+    let kept = [Item(1), Item(2)]
+    var shelves = [kept, kept]
+    items(&shelves, 0)
+    print("\(gone.withLock { $0 }) \(shelves[0][1].n) \(kept[1].n)")
+    items(&shelves, 0)
+    print("\(gone.withLock { $0 })")
+}
+//=== a-row-out-of-range-traps-where-the-loop-asks-for-it
+//@ agree: interpret
+//@ run: run
+module Test
+@inline(never)
+fn mark(_ g: inout Int[][], _ i: Int) {
+    for j in 0..<3 {
+        print("turn \(j)")
+        g[i][j] = 1
+    }
+}
+
+@main
+fn main() {
+    var g = [[0, 0, 0]]
+    mark(&g, 0)
+    mark(&g, 1)
+}
+//=== a-row-someone-else-holds-is-copied-once
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+module Test
+@inline(never)
+fn fill(_ g: inout Int[][], _ n: Int) {
+    for i in 0..<g.count {
+        for j in 0..<n {
+            g[i][j] = j
+        }
+    }
+}
+
+@main
+fn main() {
+    // The row, the grid, and its copy; then a copy of the row for each of
+    // the three; and nothing for the loops that write nothing.
+    let row = Int[](repeating: 1, count: 100)
+    let grid = Int[][](repeating: row, count: 3)
+    var g = grid
+    fill(&g, 0)
+    fill(&g, 100)
+    fill(&g, 100)
+    print("\(g[2][99] + grid[2][99] + row[99])")
+}

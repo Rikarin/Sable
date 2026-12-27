@@ -46,7 +46,10 @@ extension DateTimeFormatter {
     }
 
     /// The date and time the text writes as the locale does, its whole. An
-    /// offset the pattern has is passed over, or may be left off.
+    /// offset the pattern has is passed over, or may be left off, and the
+    /// comma or the brackets it stands in with it: one as the locale writes
+    /// it ("GMT+1"), or as ISO 8601 does ("+01:00", "Z"). Another word there
+    /// is an error.
     ///
     /// ```sable
     /// let czech = DateTimeFormatter(date: .Short, time: .Short, locale: Locale.of("cs")!)
@@ -70,6 +73,11 @@ extension DateTimeFormatter {
         // "44 BC" is the year 44.
         let hasEra = tokens.contains(where: { $0.letter == 'G' })
         var index = 0
+        // Whether an offset was left off just before: the bracket after it
+        // goes with it.
+        var skipped = false
+        // The text before an offset that is left off with it.
+        var lead = ""
         for token in tokens {
             let n = token.count
             let start = reader.position
@@ -77,7 +85,22 @@ extension DateTimeFormatter {
             let packed = index + 1 < tokens.count && isNumeric(tokens[index + 1])
             index += 1
             match token.letter {
-                case ' ' => { try reader.literal(token.text) }
+                case ' ' => {
+                    var wanted = token.text
+                    if skipped && wanted.hasPrefix(")") {
+                        wanted = wanted.slice(from: 1, to: wanted.count)
+                    }
+
+                    if index < tokens.count && isOffset(tokens[index]) {
+                        // What the writer leaves off with an offset is read
+                        // with it.
+                        let kept = beforeOffset(wanted)
+                        try reader.literal(kept)
+                        lead = wanted.slice(from: kept.count, to: wanted.count)
+                    } else {
+                        try reader.literal(wanted)
+                    }
+                }
                 case 'G' => {
                     if calendar.isChinese {
                         fields.era = try reader.number(4)
@@ -224,8 +247,14 @@ extension DateTimeFormatter {
 
                     fields.nanosecond = value
                 }
-                case _ => { reader.skipOffset() }
+                case _ => {
+                    skipped = !reader.offset(after: lead, data.items("gmt"))
+                    lead = ""
+                    continue
+                }
             }
+
+            skipped = false
         }
 
         reader.skipSpaces()
@@ -234,6 +263,13 @@ extension DateTimeFormatter {
         }
 
         return fields
+    }
+
+    fn isOffset(_ token: DateToken) -> Bool {
+        return match token.letter {
+            case 'z', 'Z', 'O', 'x', 'X', 'v', 'V' => true
+            case _                                 => false
+        }
     }
 
     fn isNumeric(_ token: DateToken) -> Bool {
@@ -449,11 +485,6 @@ struct DateReader {
             }
 
             skipSpaces()
-            if at >= chars.count && (wanted.char == ')' || wanted.char == '(') {
-                // The brackets of an offset left off.
-                continue
-            }
-
             if at >= chars.count || chars[at].char != wanted.char {
                 throw .Invalid(at: position)
             }
@@ -683,13 +714,104 @@ struct DateReader {
         return true
     }
 
-    /// An offset, up to a bracket, white space or the end.
-    mutating fn skipOffset() {
-        skipSpaces()
-        while at < chars.count && chars[at].char != ' ' && chars[at].char != ')' {
+    /// Reads the text and an offset after it, by the locale's forms ('gmt':
+    /// the offset's place, that of none, and hours and minutes) or ISO 8601's:
+    /// the longest that comes next. Where none does, nothing is read.
+    mutating fn offset(after lead: String, _ forms: String[]) -> Bool {
+        let start = at
+        guard optional(lead) else {
+            return false
+        }
+
+        let from = at
+        var end = -1
+        for form in [forms[1], "Z"] {
+            at = from
+            if word(form) && at > end {
+                end = at
+            }
+        }
+
+        if let (before, after) = forms[0].splitOnce("{0}") {
+            at = from
+            if word(before.toString()) && hoursAndMinutes(forms[2], least: 1) && word(after.toString()) && at > end {
+                end = at
+            }
+        }
+
+        at = from
+        if hoursAndMinutes(forms[2], least: 2) && at > end {
+            end = at
+        }
+
+        at = end < 0 ? start : end
+        return end >= 0
+    }
+
+    /// Whether the text comes next, in any case and with any white space,
+    /// read if it does.
+    mutating fn word(_ text: String) -> Bool {
+        for wanted in readable(text) {
+            skipSpaces()
+            if wanted.char == ' ' {
+                continue
+            }
+
+            if at >= chars.count || !matches([wanted]) {
+                return false
+            }
+
             at += 1
         }
+
+        return true
     }
+
+    /// Whether a sign and hours come next, of so many digits at least, and
+    /// minutes after them where there are any: two digits, after a colon or
+    /// what the locale has between them ("+HH.mm"), or straight after two of
+    /// the hours'.
+    mutating fn hoursAndMinutes(_ forms: String, least: Int) -> Bool {
+        skipSpaces()
+        if at >= chars.count || chars[at].char != '+' && chars[at].char != '-' {
+            return false
+        }
+
+        at += 1
+        let from = at
+        guard let hours = try? number(2) else {
+            return false
+        }
+
+        let count = at - from
+        if hours > 23 || count < least {
+            return false
+        }
+
+        var i = at
+        let between = forms.indexOf('m').map { forms.slice(from: $0 - 1, to: $0) } ?? ":"
+        if i < chars.count && (chars[i].char == ':' || .fromChar(chars[i].char) == between) {
+            i += 1
+        } else if count < 2 {
+            return true
+        }
+
+        if i + 1 < chars.count && digit(chars[i].char) >= 0 && digit(chars[i + 1].char) >= 0 {
+            if digit(chars[i].char) > 5 {
+                return false
+            }
+
+            at = i + 2
+        }
+
+        return true
+    }
+}
+
+/// The pattern's text before an offset without what goes with an offset that
+/// is left off: white space, a bracket, a comma.
+fn beforeOffset(_ text: String) -> String {
+    return text.trimmedEnd().trimmingSuffix("(").trimmedEnd().trimmingSuffix(",").toString()
 }
 
 /// The era a year with no era is of: the calendar's latest.

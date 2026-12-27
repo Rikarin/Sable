@@ -203,6 +203,13 @@ final class AsyncLowerer {
     /// And the instruction each is made of: a wait, or a call.
     var awaited: SilInstruction[] = []
 
+    /// What each call to an async function gives, read from its frame.
+    var results: Dictionary<SilInstruction, SilValue> = [:]
+
+    /// How many instructions were moved, operands looked at and values that
+    /// came to a block as live there: what a test bounds.
+    var work: Int = 0
+
     init(_ silModule: SilModule) {
         self.silModule = silModule
     }
@@ -949,14 +956,12 @@ final class AsyncLowerer {
         let blocksAfterEntry = function.blocks
         for k in 1..<blocksAfterEntry.count {
             let block = blocksAfterEntry[k]
-            for i in 0..<block.instructions.count {
-                if AsyncLowering.isSuspension(block.instructions[i]) {
-                    suspend(function, block, i, frameSelf, inAsync: true)
-                    // The rest of the block has moved on: nothing more here.
-                    break
-                }
+            if let i = block.instructions.firstIndex(where: { AsyncLowering.isSuspension($0) }) {
+                suspendEach(function, block, i, frameSelf, inAsync: true)
             }
         }
+
+        takeResults(function)
 
         // What a debugger shows of the frame while its task is suspended.
         if silModule.debugged {
@@ -977,9 +982,10 @@ final class AsyncLowerer {
         // Leaving: the result or the error in the frame, and finished.
         let resultField = frameHead.fieldIndex("$result")
         let errorField = frameHead.fieldIndex("$error")
+        let suspends = Set(suspensions.map({ $0.suspend }))
         for block in function.blocks {
             if let returned = block.terminator as? ReturnInst {
-                if AsyncLowerer.isSuspendBlock(block, suspensions) {
+                if suspends.contains(block) {
                     continue
                 }
 
@@ -1005,7 +1011,9 @@ final class AsyncLowerer {
             targets.append(s.resume)
         }
 
+        let before = function.blocks.count
         let otherwise = CoroutineSplit.dispatch(function, entry, state, targets, 0, at)
+        let dispatch = Set(function.blocks[before...])
         _ = otherwise.append(CondFailInst(otherwise.append(IntegerLiteralInst(.bool, 1)), "a finished async function resumed"))
         _ = otherwise.append(UnreachableInst())
 
@@ -1015,7 +1023,7 @@ final class AsyncLowerer {
             resumeBlocks.append(s.resume)
         }
 
-        var spilled = AsyncLowerer.spill(function, entry, resumeBlocks, frameField, frameTail)
+        var spilled = spill(function, entry, resumeBlocks, dispatch, frameField, frameTail)
         for i in 0..<parameters.count {
             spilled[parameters[i]] = parameterFields[i]
         }
@@ -1484,8 +1492,6 @@ final class AsyncLowerer {
         return declared <= 0
     }
 
-    static fn isSuspendBlock(_ block: SilBlock, _ suspensions: AsyncSuspension[]) -> Bool => suspensions.contains(where: { $0.suspend === block })
-
     /// A return or a throw: what it gives, in the frame, the state finished, and 'true' returned.
     static fn leave(_ block: SilBlock, _ exit: SilInstruction, _ kept: (value: SilValue, index: Int)?, _ state: Int, _ frameSelf: SilValue) {
         let location = exit.location
@@ -1516,25 +1522,59 @@ final class AsyncLowerer {
         _ = block.append(store)
     }
 
-    /// Splits the block at a place the body may suspend: a wait, or a call
-    /// to an async function. In a resume function it becomes a state; in an
-    /// ordinary function ('async' false), a call polled once, which must
-    /// finish.
-    fn suspend(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ frameSelf: SilValue?, inAsync: Bool) {
-        let instruction = block.instructions[index]
+    /// Splits the block at each place the body may suspend, the first at
+    /// 'first': what is between two of them a block of its own.
+    fn suspendEach(_ function: SilFunction, _ block: SilBlock, _ first: Int, _ frameSelf: SilValue?, inAsync: Bool) {
+        let all = block.instructions
+        block.instructions = all[0..<first].toArray()
+        var here = block
+        var at = first
+        while at < all.count {
+            var next = at + 1
+            while next < all.count && !AsyncLowering.isSuspension(all[next]) {
+                next += 1
+            }
+
+            work += next - at
+            let after = function.addBlock()
+            after.instructions = all[(at + 1)..<next].toArray()
+            for moved in after.instructions {
+                moved.block = after
+            }
+
+            suspend(function, here, all[at], after, frameSelf, inAsync: inAsync)
+            here = after
+            at = next
+        }
+    }
+
+    /// The calls' results, each read where its frame has it, are what their
+    /// uses take: changed in one walk of the function, once every call is.
+    fn takeResults(_ function: SilFunction) {
+        if results.isEmpty {
+            return
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                for i in 0..<instruction.operandList.count {
+                    work += 1
+                    if let call = instruction.operandList[i] as? SilInstruction, let value = results[call] {
+                        instruction.setOperand(i, value)
+                    }
+                }
+            }
+        }
+
+        results = [:]
+    }
+
+    /// Ends the block at a place the body may suspend: a wait, or a call
+    /// to an async function, 'after' what follows it. In a resume function
+    /// it becomes a state; in an ordinary function ('async' false), a call
+    /// polled once, which must finish.
+    fn suspend(_ function: SilFunction, _ block: SilBlock, _ instruction: SilInstruction, _ after: SilBlock, _ frameSelf: SilValue?, inAsync: Bool) {
         let location = instruction.location
-        let after = function.addBlock()
-        for i in (index + 1)..<block.instructions.count {
-            after.instructions.append(block.instructions[i])
-        }
-
-        for moved in after.instructions {
-            moved.block = after
-        }
-
-        while block.instructions.count > index {
-            block.instructions.removeLast()
-        }
 
         // The suspension: the state to resume at, and 'false' returned.
         fn suspended(_ resume: SilBlock, _ callee: SilValue?, shares: BuiltinInst[] = []) -> SilBlock {
@@ -1654,28 +1694,24 @@ final class AsyncLowerer {
 
                 _ = place(normal, BuiltinInst("async_frame_free", SilType.unit, [frame]))
                 _ = place(normal, BranchInst(tryApply.normal, normalArguments))
-                if let afterIndex = function.blocks.firstIndex(where: { $0 === after }) {
-                    function.blocks.remove(at: afterIndex)
+                // Nothing follows it in its block. The one made for that is among the last.
+                var afterIndex = function.blocks.count - 1
+                while function.blocks[afterIndex] !== after {
+                    afterIndex -= 1
                 }
+
+                function.blocks.remove(at: afterIndex)
 
                 return
             }
 
             if let type = result, type != SilType.unit {
                 let value = place(done, LoadInst(place(done, RefElementAddrInst(frame, calleeHead.fieldIndex("$result"))), .Trivial))
-                AsyncLowerer.replaceUses(function, instruction, value)
+                results[instruction] = value
             }
 
             _ = place(done, BuiltinInst("async_frame_free", SilType.unit, [frame]))
             _ = place(done, BranchInst(after))
-        }
-
-        // What follows may suspend again.
-        for i in 0..<after.instructions.count {
-            if AsyncLowering.isSuspension(after.instructions[i]) {
-                suspend(function, after, i, frameSelf, inAsync: inAsync)
-                break
-            }
         }
     }
 
@@ -1685,11 +1721,13 @@ final class AsyncLowerer {
             for i in 0..<block.instructions.count {
                 let instruction = block.instructions[i]
                 if (instruction is ApplyInst || instruction is TryApplyInst) && AsyncLowering.isSuspension(instruction) {
-                    suspend(function, block, i, none, inAsync: false)
+                    suspendEach(function, block, i, none, inAsync: false)
                     break
                 }
             }
         }
+
+        takeResults(function)
     }
 
     /// In unspecialized code (#297), a value of a type parameter's type
@@ -1768,9 +1806,10 @@ final class AsyncLowerer {
     /// initializer's writes happen before the copy's reads, on arm64 as on
     /// x64. So in a program built for hot reload too, whose frames resume in
     /// the body that made them (#980).
-    static fn spill(_ function: SilFunction, _ entry: SilBlock, _ resumes: SilBlock[], _ makeField: (String, SilType) -> SilInstruction, _ makeTail: (String, SilType) -> SilInstruction) -> Dictionary<SilValue, Int> {
+    fn spill(_ function: SilFunction, _ entry: SilBlock, _ resumes: SilBlock[], _ dispatch: Set<SilBlock>, _ makeField: (String, SilType) -> SilInstruction, _ makeTail: (String, SilType) -> SilInstruction) -> Dictionary<SilValue, Int> {
         var kept: Dictionary<SilValue, Int> = [:]
-        let live = CoroutineSplit.liveIn(function).live
+        let (live, came) = CoroutineSplit.liveIn(function, without: dispatch)
+        work += came
         var spilled = Set<SilValue>()
         var order: SilValue[] = []
         for resume in resumes {

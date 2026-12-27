@@ -70,10 +70,36 @@ struct CoroutineSplit {
         }
     }
 
+    /// How many states are asked for one after the other: more are halved
+    /// first, by a compare each time, so that going on in a function of
+    /// thousands takes a few compares and not as many as it has (#2050).
+    static let askedInTurn: Int = 64
+
     /// Branches from 'block' on the state: to each target for its state,
     /// counted from 'first'. The block left — for any other state — is
     /// returned, for the caller to end.
     static fn dispatch(_ function: SilFunction, _ block: SilBlock, _ state: SilValue, _ targets: SilBlock[], _ first: Int, _ location: SilLocation? = none) -> SilBlock {
+        if targets.count > CoroutineSplit.askedInTurn {
+            let half = targets.count / 2
+            let middle = block.append(IntegerLiteralInst(.int, first + half))
+            middle.location = location
+            let isBelow = block.append(BuiltinInst("cmp_lt_Int", .bool, [state, middle]))
+            isBelow.location = location
+            let below = function.addBlock()
+            let above = function.addBlock()
+            let branch = block.append(CondBranchInst(isBelow, below, [], above, []))
+            branch.location = location
+            let one = CoroutineSplit.dispatch(function, below, state, targets[0..<half].toArray(), first, location)
+            let other = CoroutineSplit.dispatch(function, above, state, targets[half...].toArray(), first + half, location)
+            let otherwise = function.addBlock()
+            for end in [one, other] {
+                let on = end.append(BranchInst(otherwise))
+                on.location = location
+            }
+
+            return otherwise
+        }
+
         var from = block
         for k in 0..<targets.count {
             let value = from.append(IntegerLiteralInst(.int, first + k))
@@ -101,9 +127,11 @@ struct CoroutineSplit {
     /// each of its successors, however many turns that takes. An async
     /// function's blocks are not in an order that takes few: each 'await'
     /// is a turn (#2051). 'work' is how many values came, what a test
-    /// bounds.
-    static fn liveIn(_ function: SilFunction) -> (live: Dictionary<SilBlock, NetHashSet>, work: Int) {
-        let blocks = function.blocks
+    /// bounds. The blocks of a dispatch, from which every state can be
+    /// reached, are left out ('without'): what each state needs is not
+    /// asked of them, and would be kept for each (#2050).
+    static fn liveIn(_ function: SilFunction, without dispatch: Set<SilBlock> = Set()) -> (live: Dictionary<SilBlock, NetHashSet>, work: Int) {
+        let blocks = dispatch.isEmpty ? function.blocks : function.blocks.filter({ !dispatch.contains($0) }).toArray()
         var position: Dictionary<SilBlock, Int> = [:]
         position.reserveCapacity(blocks.count)
         var defined: Set<SilValue>[] = []
@@ -150,7 +178,10 @@ struct CoroutineSplit {
         for i in 0..<blocks.count {
             var edges: (successor: Int, came: Int)[] = []
             for successor in blocks[i].successors {
-                let at = position[successor]!
+                guard let at = position[successor] else {
+                    continue
+                }
+
                 edges.append((successor: at, came: 0))
                 predecessors[at].append(i)
             }

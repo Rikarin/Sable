@@ -18,9 +18,10 @@ extension DateTimeFormatter {
     /// year with no era is of the calendar's latest era. The year of an era counts
     /// on past the era's end, and from before its first day, as documents
     /// have it (Heisei 31 for all of 2019), which `Calendar.date(era:)` does
-    /// not take. A Chinese calendar's
-    /// year is its related Gregorian year (`r`), or where only its year of
-    /// the sixty is written, that of 1984 to 2043; a leap month is read by
+    /// not take. The related Gregorian year (`r`), where it is all there is
+    /// of a year, is the calendar's year that begins in it, the first of two
+    /// Islamic ones; one beside another year must be that year's. A Chinese
+    /// calendar's year of the sixty alone is that of 1984 to 2043; a leap month is read by
     /// its name. A year of a calendar that counts on below its first has a
     /// minus sign there, as `u` and `r` have, and one in Hebrew letters below
     /// a thousand is of the sixth thousand, which the letters leave out. A
@@ -121,7 +122,7 @@ extension DateTimeFormatter {
                         year += 5000
                     }
 
-                    if calendar.isChinese {
+                    if calendar.isChinese && token.letter == 'y' {
                         // The year of the sixty.
                         fields.cyclicYear = year
                     }
@@ -138,7 +139,7 @@ extension DateTimeFormatter {
                     let isNegative = reader.sign()
                     let year = try reader.number(packed && n > 1 ? n : 6)
                     fields.relatedYear = isNegative ? 0 - year : year
-                    fields.yearAt = start
+                    fields.relatedAt = start
                 }
                 case 'U' => {
                     if calendar.isChinese {
@@ -206,7 +207,12 @@ extension DateTimeFormatter {
                 }
                 case 'E', 'e', 'c' => {
                     if token.letter != 'E' && n <= 2 {
-                        fields.weekday = locale.firstDayOfWeek.adding(try reader.number(1) - 1).number
+                        let number = try reader.number(1)
+                        if number < 1 || number > 7 {
+                            throw .Invalid(at: start)
+                        }
+
+                        fields.weekday = locale.firstDayOfWeek.adding(number - 1).number
                     } else {
                         fields.weekday = try reader.name([data.items("days"), data.items("days.alone"), data.items("days.short"), data.items("days.alone.short"),
                             weekdayNames(data, "days.shorter"), weekdayNames(data, "days.alone.shorter")]) + 1
@@ -283,8 +289,13 @@ extension DateTimeFormatter {
 
 /// What the text's fields said.
 struct DateFields {
-    var year: Int = 1
+    /// The year, or none where the text has no field of it.
+    var year: Int? = none
     var yearAt: Int = 0
+
+    /// The related Gregorian year, and where it is.
+    var relatedYear: Int? = none
+    var relatedAt: Int = 0
 
     /// The era named, by the CLDR's number; none for the calendar's latest.
     var era: Int? = none
@@ -295,7 +306,6 @@ struct DateFields {
     /// Whether the year was two digits of another calendar's: of the
     /// hundred years about its year of 2000.
     var twoDigits: Bool = false
-    var relatedYear: Int? = none
 
     /// A Chinese calendar's year in its cycle of sixty, 1 to 60.
     var cyclicYear: Int? = none
@@ -307,7 +317,9 @@ struct DateFields {
     var monthAt: Int = 0
     var day: Int = 1
     var dayAt: Int = 0
-    var dayOfYear: Int = 0
+
+    /// The day of the year, or none where the text has no field of it.
+    var dayOfYear: Int? = none
     var weekday: Int = 0
     var weekdayAt: Int = 0
     var hour: Int = 0
@@ -327,24 +339,8 @@ struct DateFields {
     init() { }
 
     fn date(_ calendar: Calendar) throws(ParseError) -> Date {
-        var found: Date? = none
-        if calendar == .Gregorian {
-            if month < 1 || month > 12 {
-                throw .Invalid(at: monthAt)
-            }
-
-            if year < 0 && !extended {
-                // The Gregorian eras count from 1, both ways.
-                throw .Invalid(at: yearAt)
-            }
-
-            let astronomical = era == 0 && !extended ? 1 - year : year
-            found = dayOfYear > 0 ? Date.of(year: astronomical, dayOfYear: dayOfYear) : Date.of(year: astronomical, month: month, day: day)
-        } else {
-            found = try otherDate(calendar)
-        }
-
-        guard let date = found else {
+        let y = try countedYear(calendar)
+        guard let date = calendar == .Gregorian ? try gregorianDate(y) : otherDate(calendar, y) else {
             throw .Invalid(at: dayAt)
         }
 
@@ -352,60 +348,96 @@ struct DateFields {
             throw .Invalid(at: weekdayAt)
         }
 
+        if let related = relatedYear {
+            // Beside another year it must be that one's.
+            let counted = calendar.date(date)
+            if counted.relatedYear != related {
+                throw .Invalid(at: relatedAt)
+            }
+
+            if cyclicYear != none && counted.year != cyclicYear! {
+                throw .Invalid(at: yearAt)
+            }
+        }
+
         return date
     }
 
-    /// The date of another calendar's fields.
-    fn otherDate(_ calendar: Calendar) throws(ParseError) -> Date? {
-        let named = era ?? latestEra(calendar)
-        var y = year
+    /// The year the fields say, counted on through the eras.
+    fn countedYear(_ calendar: Calendar) throws(ParseError) -> Int {
+        if calendar.isChinese && !extended {
+            if let related = relatedYear {
+                return related + chineseEpoch(calendar)
+            }
+
+            guard let cyclic = cyclicYear, cyclic >= 1 && cyclic <= 60 else {
+                throw .Invalid(at: yearAt)
+            }
+
+            // Of the cycle of 1984 to 2043.
+            return 1983 + cyclic + chineseEpoch(calendar)
+        }
+
+        if year == none {
+            if let related = relatedYear {
+                guard let counted = calendar.extendedYear(related: related) else {
+                    throw .Invalid(at: relatedAt)
+                }
+
+                return counted
+            }
+        }
+
+        var y = year ?? 1
+        if extended || calendar == .Gregorian && era == none && y == 0 {
+            // The year 0000 of ISO 8601, too.
+            return y
+        }
+
         if twoDigits {
             // Of the era of 2000, about its year then.
             let then = calendar.date(Date.of(year: 2000, month: 1, day: 1)!)
             if era == none || era! == then.era {
                 let base = then.year - 50
-                y = base + (year - base).remEuclid(100)
+                y = base + (y - base).remEuclid(100)
             }
         }
 
-        if calendar.isChinese {
-            var related = 0
-            if let r = relatedYear {
-                related = r
-            } else if let cyclic = cyclicYear {
-                // Of the cycle of 1984 to 2043.
-                related = 1983 + cyclic
-            } else {
-                throw .Invalid(at: yearAt)
-            }
-
-            y = related + chineseEpoch(calendar)
-        } else if !extended {
-            // An era's year after it ended, as in "Heisei 31" of December
-            // 2019, is one that is written.
-            guard let counted = calendar.extendedYear(named, y) else {
-                throw .Invalid(at: yearAt)
-            }
-
-            y = counted
+        // An era's year after it ended, as in "Heisei 31" of December 2019,
+        // is one that is written.
+        guard let counted = calendar.extendedYear(era ?? latestEra(calendar), y) else {
+            throw .Invalid(at: yearAt)
         }
 
-        var m = month
-        // A common year has no Adar I: its sixth month is Adar.
-        if calendar == .Hebrew && ordinalMonth && m >= 6 && !hebrewIsLeap(y) {
-            m += 1
+        return counted
+    }
+
+    fn gregorianDate(_ y: Int) throws(ParseError) -> Date? {
+        if month < 1 || month > 12 {
+            throw .Invalid(at: monthAt)
         }
 
-        if dayOfYear > 0 {
-            guard let (first, _) = calendar.day(y, 1, false, 1) else {
+        if let place = dayOfYear {
+            return Date.of(year: y, dayOfYear: place)
+        }
+
+        return Date.of(year: y, month: month, day: day)
+    }
+
+    /// The date of another calendar's fields.
+    fn otherDate(_ calendar: Calendar, _ y: Int) -> Date? {
+        if let place = dayOfYear {
+            guard place > 0, let (first, _) = calendar.day(y, 1, false, 1) else {
                 return none
             }
 
-            let date = first.adding(days: dayOfYear - 1)
-            return calendar.date(date).dayOfYear == dayOfYear ? date : none
+            let date = first.adding(days: place - 1)
+            return calendar.date(date).dayOfYear == place ? date : none
         }
 
-        return calendar.day(y, m, isLeapMonth, day)?.0
+        // A common year has no Adar I: its sixth month is Adar.
+        let isPastAdar = calendar == .Hebrew && ordinalMonth && month >= 6 && !hebrewIsLeap(y)
+        return calendar.day(y, isPastAdar ? month + 1 : month, isLeapMonth, day)?.0
     }
 
     fn time() throws(ParseError) -> TimeOfDay {

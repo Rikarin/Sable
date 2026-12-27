@@ -733,6 +733,19 @@ public struct ConformanceChecker {
                     continue
                 }
 
+                // One of the same name and types that is static, or is not.
+                if let other = ConformanceChecker.findOverridden(type, function, ofOtherKind: true)?.method {
+                    ConformanceChecker.report(
+                        diagnostics,
+                        .ERR_OverrideSignatureMismatch,
+                        function,
+                        "'\(type.name).\(name)' overrides '\(ConformanceChecker.ownerName(other)).\(name)', "
+                        + (other.isStatic ? "which is 'static', but is not" : "which is not 'static', but is"),
+                        other.declaredHere("the member of that name")
+                    )
+                    continue
+                }
+
                 ConformanceChecker.report(
                     diagnostics,
                     .ERR_NothingToOverride,
@@ -949,12 +962,6 @@ public struct ConformanceChecker {
             return overridden.isAsync
                 ? "which is 'async', but is not"
                 : "which is not 'async', but is"
-        }
-
-        if function.isStatic != overridden.isStatic {
-            return overridden.isStatic
-                ? "which is 'static', but is not"
-                : "which is not 'static', but is"
         }
 
         if function.isUnsafe && !overridden.isUnsafe {
@@ -1327,13 +1334,17 @@ public struct ConformanceChecker {
     /// is called alike with no name written, 'subscript(i: Int)' by
     /// 'subscript(index: Int)', if there is one and the class does not
     /// replace it by its names (#4278).
+    ///
+    /// A static method and an instance one are two, whatever they share, so
+    /// each replaces its own kind (#2686); 'ofOtherKind' finds the other.
     static fn findOverridden(
         _ type: NamedTypeSymbol,
         _ function: FunctionSymbol,
         dispatched: Bool = true,
         unseenBy subclass: NamedTypeSymbol? = none,
         seenBy viewer: NamedTypeSymbol? = none,
-        byNames: Bool = true
+        byNames: Bool = true,
+        ofOtherKind: Bool = false
     ) -> Overridden? {
         guard let baseClass = type.superclass, function.typeParameters.isEmpty else {
             return none
@@ -1344,7 +1355,7 @@ public struct ConformanceChecker {
 
         for candidate in baseClass.members(named: function.name) {
             // One generic itself has no slot, and is given none by the other.
-            guard let other = candidate as? FunctionSymbol, other.typeParameters.isEmpty, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
+            guard let other = candidate as? FunctionSymbol, other.typeParameters.isEmpty, (other.isStatic == function.isStatic) != ofOtherKind, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
                 ConformanceChecker.isSeen(other, by: subclass ?? viewer ?? type) == (subclass == none) else {
                 continue
             }
@@ -1364,18 +1375,18 @@ public struct ConformanceChecker {
 
         if let only = alike.first {
             let replacedByNames = (viewer ?? type).members(named: function.name).contains(where: { member in
-                (member as? FunctionSymbol).map({ $0 !== function && $0.acceptsLabels(of: only) && ConformanceChecker.takesSame($0, as: only, seen) }) ?? false
+                (member as? FunctionSymbol).map({ $0 !== function && $0.isStatic == function.isStatic && $0.acceptsLabels(of: only) && ConformanceChecker.takesSame($0, as: only, seen) }) ?? false
             })
 
             return alike.count == 1 && !replacedByNames ? Overridden(method: only, seen: seen) : none
         }
 
-        if let inherited = ConformanceChecker.findOverridden(baseClass, function, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type, byNames: byNames) {
+        if let inherited = ConformanceChecker.findOverridden(baseClass, function, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type, byNames: byNames, ofOtherKind: ofOtherKind) {
             return inherited
         }
 
         if byNames && viewer == none && function.functionKind == .Subscript {
-            return ConformanceChecker.findOverridden(type, function, dispatched: dispatched, unseenBy: subclass, byNames: false)
+            return ConformanceChecker.findOverridden(type, function, dispatched: dispatched, unseenBy: subclass, byNames: false, ofOtherKind: ofOtherKind)
         }
 
         return none

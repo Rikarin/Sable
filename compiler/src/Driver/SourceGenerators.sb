@@ -962,8 +962,9 @@ struct SourceGenerators {
     // ---- Running ------------------------------------------------------------
 
     /// Each request's output: from the cache, or from running the program
-    /// over those it does not have, all in one run. A request whose run
-    /// traps is reported, and the run goes on from the one after it.
+    /// over those it does not have, all in one run, each held to its own
+    /// limit of steps, whatever others are run with it (#4310). A request
+    /// whose run traps is reported, and the run goes on from the one after it.
     static fn execute(_ compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[], _ stepLimit: Int, _ inputSteps: Int, _ diagnostics: inout PlacedDiagnostic[]) -> RunOutput?[] {
         // No more than a run may take, so that nothing below is past an Int.
         let limit = stepLimit > SourceGenerators.mostSteps - inputSteps ? SourceGenerators.mostSteps : stepLimit + inputSteps
@@ -981,19 +982,20 @@ struct SourceGenerators {
         SourceGenerators.ran.add(pending.count)
         while !pending.isEmpty {
             let input = TextBuilder()
-            var steps = 0
+            var steps: Int[] = []
             for i in 0..<pending.count {
                 let request = requests[pending[i]]
                 input.append("R\(SourceGenerators.fieldSeparator)\(request.generator.name)\(SourceGenerators.fieldSeparator)\(i)\(SourceGenerators.fieldSeparator)\(request.input)")
                 // As many steps for each declaration given, up to the most a run may take.
                 let each = request.items.count > 1 ? request.items.count : 1
-                steps = limit > (SourceGenerators.mostSteps - steps) / each ? SourceGenerators.mostSteps : steps + limit * each
+                steps.append(limit > SourceGenerators.mostSteps / each ? SourceGenerators.mostSteps : limit * each)
             }
 
             let given = input.build()
             let (trap, text) = compiled.gate.withLock({ (_: inout Int) in
                 SourceGenerators.executions.add(1)
-                let interpreter = SilInterpreter(silModule, steps, memoryLimit: SourceGenerators.memoryLimit)
+                let interpreter = SilInterpreter(silModule, steps[0], memoryLimit: SourceGenerators.memoryLimit)
+                interpreter.allowances = (start: "R\(SourceGenerators.fieldSeparator)", steps: steps)
                 interpreter.input = given
                 var trapped: String? = none
                 do {
@@ -1033,7 +1035,7 @@ struct SourceGenerators {
             let said = reason == "memory limit reached"
                 ? "the generator '\(request.generator.name)' took more than \(SourceGenerators.memoryLimit / (1024 * 1024)) MB of memory for \(request.subject), and was stopped (docs/08 §8.5)"
                 : reason.contains("step limit")
-                ? "the generator '\(request.generator.name)' ran \(SourceGenerators.grouped(steps)) steps for \(request.subject), its limit, and was stopped: a run may take \(SourceGenerators.grouped(stepLimit)) steps for each declaration it is given\(inputSteps > 0 ? ", and \(SourceGenerators.stepsOfByte) for each byte of its package's 'generatorInputs'" : ""); if it does not loop forever, raise that with 'generatorStepLimit:' in the package's manifest (docs/08 §8.5)"
+                ? "the generator '\(request.generator.name)' ran \(SourceGenerators.grouped(steps[failed])) steps for \(request.subject), its limit, and was stopped: a run may take \(SourceGenerators.grouped(stepLimit)) steps for each declaration it is given\(inputSteps > 0 ? ", and \(SourceGenerators.stepsOfByte) for each byte of its package's 'generatorInputs'" : ""); if it does not loop forever, raise that with 'generatorStepLimit:' in the package's manifest (docs/08 §8.5)"
                 : "the generator '\(request.generator.name)' trapped on \(request.subject): \(reason)"
             let (tree, span) = SourceGenerators.defaultPlace(request)
             diagnostics.append((diagnostic: .error(.ERR_GeneratorFailed, span, said), tree: tree))

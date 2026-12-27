@@ -333,10 +333,11 @@ checked the same way:
 - **No conditional compilation.** No `#if` in a generator file. Code that
   depends on the platform belongs in the generated output, behind its own
   `#if`.
-- **Bounded.** Each run is limited in steps: 50,000,000 for each declaration
-  it is given, or for the package where a package generator is given none,
-  and 100 more for each byte of the package's `generatorInputs`, so that a
-  generator that reads a document has the steps a long one takes.
+- **Bounded.** Each run is limited in steps, whatever other runs the build
+  makes: 50,000,000 for each declaration it is given, or for the package
+  where a package generator is given none, and 100 more for each byte of the
+  package's `generatorInputs`, so that a generator that reads a document has
+  the steps a long one takes.
   A generator that loops forever stops with S3231 at the attribute that
   started it, which says how many steps it ran and what its limit was. A
   step is an operation of the interpreter: a call of the library's that

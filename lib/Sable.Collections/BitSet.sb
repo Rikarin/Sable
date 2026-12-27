@@ -3,7 +3,17 @@ module Sable.Collections
 /// A set of small non-negative integers, a bit each: 64 to a word, the
 /// words growing to hold the largest member. Membership is a shift and a
 /// mask; union and intersection work a word at a time.
-public final class BitSet {
+///
+/// A value, as a `Set` is: a copy is a set of its own, which shares the
+/// words until either changes.
+///
+/// ```sable
+/// var odd = BitSet([1, 3])
+/// let before = odd
+/// odd.insert(5)
+/// assert(odd.count == 3 && before == BitSet([1, 3]))
+/// ```
+public struct BitSet {
     var words: U64[] = []
     var members: Int = 0
 
@@ -14,6 +24,11 @@ public final class BitSet {
         for try value in values {
             insert(value)
         }
+    }
+
+    /// An empty set with room for the values below 'minimumCapacity'.
+    public init(minimumCapacity: Int) {
+        reserveCapacity(minimumCapacity)
     }
 
     /// How many integers it holds.
@@ -32,13 +47,13 @@ public final class BitSet {
     /// holds a few large values in less.
     ///
     /// ```sable
-    /// let seen = BitSet()
+    /// var seen = BitSet()
     /// assert(seen.insert(700) && !seen.insert(700))
     /// assert(seen.count == 1 && seen.contains(700))
     /// ```
     @discardable
     @inline(always)
-    public fn insert(_ value: Int) -> Bool {
+    public mutating fn insert(_ value: Int) -> Bool {
         let word = value >> 6
         if value < 0 || word >= words.count {
             extend(to: word + 1)
@@ -58,7 +73,7 @@ public final class BitSet {
     // it does. A call, as it is hardly ever made: 'insert' is then short
     // enough to be part of what calls it.
     @inline(never)
-    fn extend(to count: Int) {
+    mutating fn extend(to count: Int) {
         if count <= 0 {
             let nothing: Int[] = []
             _ = nothing[count - 1]
@@ -71,7 +86,7 @@ public final class BitSet {
 
     /// Removes the value; true if it was there.
     @discardable
-    public fn remove(_ value: Int) -> Bool {
+    public mutating fn remove(_ value: Int) -> Bool {
         if !contains(value) {
             return false
         }
@@ -93,7 +108,7 @@ public final class BitSet {
     /// traps.
     ///
     /// ```sable
-    /// let flags = BitSet()
+    /// var flags = BitSet()
     /// flags[3] = true
     /// flags[70] = true
     /// flags[3] = false
@@ -112,8 +127,117 @@ public final class BitSet {
         }
     }
 
+    /// Room for the values below 'minimumCapacity', so that adding them
+    /// grows nothing: an eighth of it in bytes.
+    ///
+    /// ```sable
+    /// var seen = BitSet(minimumCapacity: 1000)
+    /// seen.insert(999)
+    /// assert(seen.count == 1)
+    /// ```
+    public mutating fn reserveCapacity(_ minimumCapacity: Int) {
+        if minimumCapacity > 0 {
+            words.reserveCapacity(((minimumCapacity - 1) >> 6) + 1)
+        }
+    }
+
+    /// Adds every value of the range, a word at a time; a negative one
+    /// traps.
+    ///
+    /// ```sable
+    /// var pages = BitSet([500])
+    /// pages.insert(contentsOf: 100..<300)
+    /// assert(pages.count == 201 && pages.contains(299) && !pages.contains(300))
+    /// ```
+    public mutating fn insert(contentsOf range: Range<Int>) {
+        if range.isEmpty {
+            return
+        }
+
+        let last = range.upperBound - 1
+        extend(to: range.lowerBound < 0 ? 0 : (last >> 6) + 1)
+        for word in (range.lowerBound >> 6)...(last >> 6) {
+            let held = words[word]
+            let filled = held | BitSet.mask(range.lowerBound, last, in: word)
+            words[word] = filled
+            members += (filled ^ held).popCount
+        }
+    }
+
+    /// Removes every value of the range that is there, a word at a time.
+    ///
+    /// ```sable
+    /// var pages = BitSet(0..<1000)
+    /// pages.remove(contentsOf: 10..<990)
+    /// assert(pages.count == 20 && pages.contains(990) && !pages.contains(989))
+    /// ```
+    public mutating fn remove(contentsOf range: Range<Int>) {
+        let first = range.lowerBound < 0 ? 0 : range.lowerBound
+        let past = words.count * 64
+        let last = (range.upperBound < past ? range.upperBound : past) - 1
+        if last < first {
+            return
+        }
+
+        for word in (first >> 6)...(last >> 6) {
+            let held = words[word]
+            let left = held & ~BitSet.mask(first, last, in: word)
+            words[word] = left
+            members -= (left ^ held).popCount
+        }
+    }
+
+    // The bits of the word that are of the values 'first' to 'last'.
+    static fn mask(_ first: Int, _ last: Int, in word: Int) -> U64 {
+        var mask = U64.max
+        if first >> 6 == word {
+            mask = mask << U64(first & 63)
+        }
+
+        if last >> 6 == word {
+            mask = mask & (U64.max >> U64(63 - (last & 63)))
+        }
+
+        return mask
+    }
+
+    /// Keeps the values `shouldKeep` says to keep, asked in ascending order.
+    /// All are asked about before any is removed: where the closure throws,
+    /// nothing is changed.
+    ///
+    /// ```sable
+    /// var bits = BitSet(0..<10)
+    /// bits.retain(where: { $0 % 4 == 0 })
+    /// assert(bits.toArray() == [0, 4, 8])
+    /// ```
+    public mutating fn retain(where shouldKeep: (Int) throws -> Bool) rethrows {
+        var kept = words
+        var count = 0
+        for word in 0..<words.count {
+            var asked = words[word]
+            var left = asked
+            while asked != 0 {
+                let lowest = asked & (~asked &+ 1)
+                if try shouldKeep(word * 64 + asked.trailingZeroCount) {
+                    count += 1
+                } else {
+                    left = left ^ lowest
+                }
+
+                asked = asked ^ lowest
+            }
+
+            if left != words[word] {
+                kept[word] = left
+            }
+        }
+
+        words = kept
+        members = count
+    }
+
     /// Removes every value.
-    public fn removeAll() {
+    public mutating fn removeAll() {
         words = []
         members = 0
     }
@@ -177,7 +301,6 @@ public final class BitSet {
         return true
     }
 
-    /// The bits set in the words: each word's lowest set bit cleared until none is left.
     // A set of the bits of these words, counted.
     init(words: U64[]) {
         self.words = words
@@ -215,7 +338,7 @@ public final class BitSet {
     }
 
     /// Adds the other's members.
-    public fn formUnion(_ other: BitSet) {
+    public mutating fn formUnion(_ other: BitSet) {
         if words.count < other.words.count {
             extend(to: other.words.count)
         }
@@ -230,7 +353,7 @@ public final class BitSet {
     }
 
     /// Keeps only the members the other has too.
-    public fn formIntersection(_ other: BitSet) {
+    public mutating fn formIntersection(_ other: BitSet) {
         var i = 0
         while i < words.count {
             words[i] = i < other.words.count ? words[i] & other.words[i] : 0
@@ -241,7 +364,7 @@ public final class BitSet {
     }
 
     /// Removes the other's members.
-    public fn subtract(_ other: BitSet) {
+    public mutating fn subtract(_ other: BitSet) {
         var i = 0
         while i < words.count && i < other.words.count {
             words[i] = words[i] & ~other.words[i]
@@ -252,7 +375,7 @@ public final class BitSet {
     }
 
     /// Keeps the members in one set or the other, not both.
-    public fn formSymmetricDifference(_ other: BitSet) {
+    public mutating fn formSymmetricDifference(_ other: BitSet) {
         if words.count < other.words.count {
             extend(to: other.words.count)
         }
@@ -352,7 +475,7 @@ public final class BitSet {
         var found: Int[] = []
         var value = range.lowerBound < 0 ? 0 : range.lowerBound
         while value < range.upperBound && value >> 6 < words.count {
-            var bits = words[value >> 6] >> U64(value & 63)
+            let bits = words[value >> 6] >> U64(value & 63)
             if bits == 0 {
                 value = ((value >> 6) + 1) << 6
                 continue
@@ -367,6 +490,36 @@ public final class BitSet {
         }
 
         return found
+    }
+}
+
+extension BitSet: Equatable, Hashable {
+    /// The same members, whatever larger ones either once held.
+    ///
+    /// ```sable
+    /// var bits = BitSet([1, 2, 900])
+    /// bits.remove(900)
+    /// assert(bits == BitSet([2, 1]) && bits.hashValue == BitSet([1, 2]).hashValue)
+    /// ```
+    public operator == (lhs: BitSet, rhs: BitSet) -> Bool {
+        if lhs.members != rhs.members {
+            return false
+        }
+
+        // Where all the words both have are the same, so many members are in
+        // them that the rest of the longer has none.
+        let shared = lhs.words.count < rhs.words.count ? lhs.words.count : rhs.words.count
+        return lhs.words[..<shared] == rhs.words[..<shared]
+    }
+
+    /// By the words up to the last that is not 0.
+    public fn hash(into hasher: inout Hasher) {
+        var used = words.count
+        while used > 0 && words[used - 1] == 0 {
+            used -= 1
+        }
+
+        hasher.combine(words[..<used])
     }
 }
 

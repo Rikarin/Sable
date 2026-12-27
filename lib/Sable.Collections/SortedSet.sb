@@ -33,6 +33,7 @@ public struct SortedSet<Element: Comparable>: Sequence {
     /// made into the tree in linear time.
     public init<S: Sequence>(_ elements: S) throws(S.Failure) where S.Element == Element {
         var all: Element[] = []
+        all.reserveCapacity(elements.underestimatedCount)
         var ordered = true
         for try element in elements {
             if !all.isEmpty && !all[all.count - 1].sortsBefore(element) {
@@ -53,6 +54,7 @@ public struct SortedSet<Element: Comparable>: Sequence {
     /// Each element once, from elements in order.
     static fn unique(_ sorted: Element[]) -> Element[] {
         var kept: Element[] = []
+        kept.reserveCapacity(sorted.count)
         for element in sorted {
             if kept.isEmpty || kept[kept.count - 1].sortsBefore(element) {
                 kept.append(element)
@@ -98,6 +100,56 @@ public struct SortedSet<Element: Comparable>: Sequence {
         return tree.remove(element) != none
     }
 
+    /// The element put in, in place of one equal to it if there is one: the
+    /// one it replaced, or none when there was none and it was added.
+    /// (Elements of one place in the order can differ in what it does not look
+    /// at.)
+    ///
+    /// ```sable
+    /// var numbers = SortedSet([1, 2])
+    /// assert(numbers.update(with: 2) == 2)
+    /// assert(numbers.update(with: 3) == none)
+    /// assert(numbers.count == 3)
+    /// ```
+    public mutating fn update(with element: Element) -> Element? {
+        let way = tree.find(element)
+        if !way.found {
+            tree.add(way, element, SortedSetMember { })
+            return none
+        }
+
+        return tree.replace(way.node, way.path & 15, (element, SortedSetMember { })).0
+    }
+
+    /// Keeps the elements `keep` says to keep; the rest are removed, once it
+    /// has been asked of all. Where the closure throws, all are there.
+    ///
+    /// ```sable
+    /// var numbers = SortedSet([1, 2, 3, 4])
+    /// numbers.retain(where: { $0 % 2 == 0 })
+    /// assert(numbers.toArray() == [2, 4])
+    /// ```
+    public mutating fn retain(where keep: (Element) throws -> Bool) rethrows {
+        var refused: Int[] = []
+        var rank = 0
+        for element in self {
+            if !(try keep(element)) {
+                refused.append(rank)
+            }
+
+            rank += 1
+        }
+
+        tree.removeAll(ranks: refused)
+    }
+
+    /// The element at a position, taken out, in O(log n); one not an
+    /// element's traps.
+    @discardable
+    public mutating fn remove(at position: SortedIndex) -> Element {
+        return tree.remove(rank: position.rank).0
+    }
+
     /// Removes every element.
     public mutating fn removeAll() {
         tree = BTree()
@@ -141,6 +193,24 @@ public struct SortedSet<Element: Comparable>: Sequence {
         return rank == tree.count ? none : tree.entry(rank: rank).0
     }
 
+    /// The greatest element below the value, or none.
+    ///
+    /// ```sable
+    /// let s = SortedSet([1, 3, 5])
+    /// assert(s.element(before: 3) == 1 && s.element(after: 3) == 5)
+    /// assert(s.element(after: 5) == none)
+    /// ```
+    public fn element(before value: Element) -> Element? {
+        let rank = tree.rank(of: value, orEqual: false)
+        return rank == 0 ? none : tree.entry(rank: rank - 1).0
+    }
+
+    /// The least element above the value, or none.
+    public fn element(after value: Element) -> Element? {
+        let rank = tree.rank(of: value, orEqual: true)
+        return rank == tree.count ? none : tree.entry(rank: rank).0
+    }
+
     /// The elements in the range, in order (.NET's `GetViewBetween`).
     ///
     /// ```sable
@@ -152,27 +222,71 @@ public struct SortedSet<Element: Comparable>: Sequence {
     /// assert(found == [3, 5, 7])
     /// ```
     public fn range(_ values: Range<Element>) -> SortedSetRange<Element> {
-        return SortedSetRange { tree: tree, lower: values.lowerBound, lowerIncluded: true, upper: values.upperBound, upperIncluded: false }
+        return slice(values.lowerBound, values.upperBound, included: false)
     }
 
     /// The elements in the range, both ends included.
     public fn range(_ values: ClosedRange<Element>) -> SortedSetRange<Element> {
-        return SortedSetRange { tree: tree, lower: values.lowerBound, lowerIncluded: true, upper: values.upperBound, upperIncluded: true }
+        return slice(values.lowerBound, values.upperBound, included: true)
     }
 
     /// The elements not below the bound.
     public fn range(_ values: PartialRangeFrom<Element>) -> SortedSetRange<Element> {
-        return SortedSetRange { tree: tree, lower: values.lowerBound, lowerIncluded: true, upper: none, upperIncluded: false }
+        return slice(values.lowerBound, none, included: false)
     }
 
     /// The elements below the bound.
     public fn range(_ values: PartialRangeUpTo<Element>) -> SortedSetRange<Element> {
-        return SortedSetRange { tree: tree, lower: none, lowerIncluded: true, upper: values.upperBound, upperIncluded: false }
+        return slice(none, values.upperBound, included: false)
     }
 
     /// The elements not above the bound.
     public fn range(_ values: PartialRangeThrough<Element>) -> SortedSetRange<Element> {
-        return SortedSetRange { tree: tree, lower: none, lowerIncluded: true, upper: values.upperBound, upperIncluded: true }
+        return slice(none, values.upperBound, included: true)
+    }
+
+    /// The elements from the one bound to the other, by their ranks.
+    fn slice(_ lower: Element?, _ upper: Element?, included: Bool) -> SortedSetRange<Element> {
+        let (low, high) = tree.ranks(from: lower, to: upper, included: included)
+        return SortedSetRange { tree: tree, low: low, high: high }
+    }
+
+    mutating fn removeAll(_ lower: Element?, _ upper: Element?, included: Bool) {
+        let (low, high) = tree.ranks(from: lower, to: upper, included: included)
+        tree.removeAll(from: low, to: high)
+    }
+
+    /// Removes the elements in the range.
+    /// Few are taken out one by one, each in O(log n); of many, the rest are
+    /// made into a tree again, in linear time.
+    ///
+    /// ```sable
+    /// var times = SortedSet([1, 3, 5, 7])
+    /// times.removeAll(in: ..<5)
+    /// assert(times.toArray() == [5, 7])
+    /// ```
+    public mutating fn removeAll(in values: Range<Element>) {
+        removeAll(values.lowerBound, values.upperBound, included: false)
+    }
+
+    /// Removes the elements in the range, both ends included.
+    public mutating fn removeAll(in values: ClosedRange<Element>) {
+        removeAll(values.lowerBound, values.upperBound, included: true)
+    }
+
+    /// Removes the elements not below the bound.
+    public mutating fn removeAll(in values: PartialRangeFrom<Element>) {
+        removeAll(values.lowerBound, none, included: false)
+    }
+
+    /// Removes the elements below the bound.
+    public mutating fn removeAll(in values: PartialRangeUpTo<Element>) {
+        removeAll(none, values.upperBound, included: false)
+    }
+
+    /// Removes the elements not above the bound.
+    public mutating fn removeAll(in values: PartialRangeThrough<Element>) {
+        removeAll(none, values.upperBound, included: true)
     }
 
     /// The elements from the value on taken out, as a set of their own:
@@ -180,6 +294,9 @@ public struct SortedSet<Element: Comparable>: Sequence {
     public mutating fn split(at value: Element) -> SortedSet<Element> {
         var low: Element[] = []
         var high: Element[] = []
+        let below = tree.rank(of: value, orEqual: false)
+        low.reserveCapacity(below)
+        high.reserveCapacity(count - below)
         for element in self {
             if element.sortsBefore(value) {
                 low.append(element)
@@ -198,6 +315,7 @@ public struct SortedSet<Element: Comparable>: Sequence {
     /// greatest here are added in linear time.
     public mutating fn append<S: Sequence>(contentsOf elements: S) throws(S.Failure) where S.Element == Element {
         var added: Element[] = []
+        added.reserveCapacity(elements.underestimatedCount)
         var ordered = true
         for try element in elements {
             if !added.isEmpty && !added[added.count - 1].sortsBefore(element) {
@@ -213,10 +331,7 @@ public struct SortedSet<Element: Comparable>: Sequence {
 
         if ordered && (tree.count == 0 || last!.sortsBefore(added[0])) && added.count >= tree.count {
             var all = self.toArray()
-            for element in added {
-                all.append(element)
-            }
-
+            all.append(contentsOf: added)
             tree = SortedSet.treeOf(all)
             return
         }
@@ -367,11 +482,11 @@ public struct SortedSet<Element: Comparable>: Sequence {
 
     /// The elements in order.
     public fn makeIterator() -> SortedSetIterator<Element> {
-        return SortedSetIterator { cursor: BTreeCursor(tree, from: none, included: true, to: none, included: false) }
+        return SortedSetIterator { cursor: BTreeCursor(tree, from: 0, to: tree.count) }
     }
 }
 
-extension SortedSet: BidirectionalCollection {
+extension SortedSet: BidirectionalCollection, FromSequence<Element> {
     public alias Index = SortedIndex
 
     public var startIndex: SortedIndex => SortedIndex { rank: 0 }
@@ -425,6 +540,16 @@ extension SortedSet: Equatable {
     }
 }
 
+extension SortedSet: Hashable where Element: Hashable {
+    /// Feeds how many elements there are and each, in order, to the hasher.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(count)
+        for element in self {
+            hasher.combine(element)
+        }
+    }
+}
+
 extension SortedSet: Debug {
     public fn debugDescription() -> String {
         var parts: String[] = []
@@ -450,17 +575,54 @@ public struct SortedSetIterator<Element: Comparable>: Iterator {
 }
 
 /// The elements of a SortedSet in a range, in order: what `range(_:)` gives.
-public struct SortedSetRange<Element: Comparable>: Sequence {
+/// Its positions are the set's own, and how many it has, its ends and going
+/// backwards need no walk of it.
+///
+/// ```sable
+/// let odd = SortedSet([1, 3, 5, 7, 9]).range(2...7)
+/// assert(odd.count == 3 && odd.first == 3 && odd.last == 7)
+/// assert(odd.reversed().toArray() == [7, 5, 3])
+/// ```
+public struct SortedSetRange<Element: Comparable>: BidirectionalCollection {
     public alias Iter = SortedSetIterator<Element>
+    public alias Index = SortedIndex
 
     let tree: BTree<Element, SortedSetMember>
-    let lower: Element?
-    let lowerIncluded: Bool
-    let upper: Element?
-    let upperIncluded: Bool
+
+    // The ranks of the first and of the one after the last.
+    let low: Int
+    let high: Int
+
+    /// How many there are.
+    public var count: Int => high - low
+
+    public var startIndex: SortedIndex => SortedIndex { rank: low }
+
+    public var endIndex: SortedIndex => SortedIndex { rank: high }
+
+    /// The element at a position, found in O(log n); one not of the range's
+    /// traps.
+    public subscript(position: SortedIndex) -> Element {
+        get {
+            precondition(position.rank >= low && position.rank < high, "index out of range")
+            return tree.entry(rank: position.rank).0
+        }
+    }
+
+    public fn index(after position: SortedIndex) -> SortedIndex {
+        return SortedIndex { rank: position.rank + 1 }
+    }
+
+    public fn index(before position: SortedIndex) -> SortedIndex {
+        return SortedIndex { rank: position.rank - 1 }
+    }
+
+    public fn index(_ position: SortedIndex, offsetBy distance: Int) -> SortedIndex {
+        return SortedIndex { rank: position.rank + distance }
+    }
 
     public fn makeIterator() -> SortedSetIterator<Element> {
-        return SortedSetIterator { cursor: BTreeCursor(tree, from: lower, included: lowerIncluded, to: upper, included: upperIncluded) }
+        return SortedSetIterator { cursor: BTreeCursor(tree, from: low, to: high) }
     }
 }
 

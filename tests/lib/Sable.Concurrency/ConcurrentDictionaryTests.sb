@@ -167,7 +167,7 @@ fn iteratingWhileOthersWriteGivesEachLastingEntryOnce() async {
                 dictionary.remove(10000 + (i + 150) % 300)
                 i += 1
                 if i % 100 == 0 {
-                    await yieldNow()
+                    await Task.yield()
                 }
             }
 
@@ -196,7 +196,7 @@ fn iteratingWhileOthersWriteGivesEachLastingEntryOnce() async {
                 }
 
                 round += 1
-                await yieldNow()
+                await Task.yield()
             }
 
             done.store(true)
@@ -289,4 +289,134 @@ fn theValueKeptFirstIsGivenToAll() {
 
     assertEqual(got, 1)
     assertEqual(dictionary["a"], 1)
+}
+
+// ---- Conditions, throws and results (#3271) ----------------------------------------
+
+@derive(Equatable, Debug)
+struct Refused: Error { }
+
+@test
+fn aClosureThatThrowsLeavesWhatItMadeAndLetsTheLockGo() {
+    // One shard: a lock kept would stop every operation after.
+    let dictionary = ConcurrentDictionary(["a": 1], shards: 1)
+    expectThrows(Refused()) {
+        try dictionary.update("a") { (value: inout Int) throws(Refused) in
+            value = 5
+            throw Refused()
+        }
+    }
+
+    assertEqual(dictionary["a"], 5)
+    expectThrows(Refused()) {
+        try dictionary.update("b", default: 7) { (value: inout Int) throws(Refused) in
+            value += 1
+            throw Refused()
+        }
+    }
+
+    assertEqual(dictionary["b"], 8)
+    expectThrows(Refused()) { _ = try dictionary.getOrInsert("c", with: { () throws(Refused) in
+        throw Refused()
+    }) }
+
+    expect(!dictionary.contains("c") && dictionary.count == 2)
+    expect(dictionary.update("a") { $0 += 1 } && dictionary["a"] == 6)
+}
+
+@test
+fn anUpdateGivesWhatItsClosureGives() {
+    let dictionary = ConcurrentDictionary<String, Int[]>()
+    let count = dictionary.update("a", default: []) { list in
+        list.append(3)
+        return list.count
+    }
+
+    expect(count == 1 && dictionary["a"]! == [3])
+}
+
+@test
+fn aDictionaryIsMadeOfAnotherAndDrained() {
+    let entries = Dictionary(uniqueKeysWithValues: (0..<500).map { ($0, "\($0)") })
+    let dictionary = ConcurrentDictionary(entries, shards: 5)
+    expect(dictionary.count == 500 && dictionary.snapshot() == entries)
+    expect(dictionary.remove(3, where: { $0 == "4" }) == none && dictionary.contains(3))
+    expect(dictionary.remove(3, where: { $0 == "3" }) == "3" && !dictionary.contains(3))
+    expect(dictionary.remove(3, where: { _ in true }) == none)
+    expect(dictionary.drain().count == 499 && dictionary.isEmpty && dictionary.drain() == [:])
+}
+
+// Tickets counted down to none, and the entry removed only by who sees none
+// left; each update gives a number no other thread was given.
+@test(timeout: .seconds(60))
+fn conditionsAndResultsHoldOnManyThreads() {
+    let dictionary = ConcurrentDictionary<Int, Int>(shards: 2)
+    let given = ConcurrentBag<Int>()
+    let removed = Atomic(0)
+    let failed = Atomic(0)
+    let threads = (0..<4).map { t in
+        Thread.spawn {
+            for i in 0..<4000 {
+                given.add(dictionary.update(0, default: 0) { (count: inout Int) in
+                    count += 1
+                    return count
+                })
+
+                dictionary.update(1, default: 0) { $0 += 1 }
+                if dictionary.remove(1, where: { $0 >= 3 }) != none {
+                    removed.add(1)
+                }
+
+                do {
+                    try dictionary.update(2, default: 0) { (count: inout Int) throws(Refused) in
+                        count += 1
+                        if (i + t) % 2 == 0 {
+                            throw Refused()
+                        }
+                    }
+                } catch {
+                    failed.add(1)
+                }
+
+                _ = dictionary.getOrInsert(100 + i, with: { i })
+            }
+        }
+    }.toArray()
+
+    for thread in threads {
+        thread.join()
+    }
+
+    expect(given.drain().sorted() == (1...16000).toArray())
+    expect(dictionary[0] == 16000 && dictionary[2] == 16000)
+    assertEqual(failed.load(), 8000)
+    // Three or a few more go at once.
+    expect(removed.load() > 0 && removed.load() <= 16000 / 3)
+    expect((0..<4000).allSatisfy { dictionary[100 + $0] == $0 })
+}
+
+@test(timeout: .seconds(60))
+fn aDrainBesideWritersLosesNoEntry() {
+    let dictionary = ConcurrentDictionary<Int, Int>(shards: 4)
+    let finished = Atomic(0)
+    let writers = (0..<3).map { t in
+        Thread.spawn {
+            for i in 0..<5000 {
+                dictionary.updateValue(i, forKey: t * 5000 + i)
+            }
+
+            finished.add(1)
+        }
+    }.toArray()
+
+    var keys: Int[] = []
+    while finished.load() < 3 || !dictionary.isEmpty {
+        keys.append(contentsOf: dictionary.drain().keys)
+    }
+
+    for thread in writers {
+        thread.join()
+    }
+
+    expect(keys.sorted() == (0..<15000).toArray())
 }

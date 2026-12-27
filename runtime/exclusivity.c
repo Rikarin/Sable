@@ -117,6 +117,15 @@ void sable_access_check(SableAccesses *state, void *storage, int64_t size, int32
     access_check(state, storage, size, modify, site);
 }
 
+// Two places one call is given, one of them to change: a trap where they
+// overlap, in every build (SharedStorage.apart).
+void sable_storage_apart(void *first, int64_t first_size, void *second, int64_t second_size, const char *site) {
+    SableAccess access = { first, first_size, 1 };
+    if (overlaps(&access, second, second_size)) {
+        sable_trap_at("overlapping accesses to the same storage", site);
+    }
+}
+
 void sable_access_begin(SableAccesses *state, void *storage, int64_t size, int32_t modify, const char *site) {
     access_check(state, storage, size, modify, site);
     if (state->count == state->capacity) {

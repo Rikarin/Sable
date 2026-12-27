@@ -5,6 +5,7 @@ module CancellationTests
 // their body, tokens and their handlers, promises, continuations — a
 // leaked one caught in a debug build — races, and whenAll/Any/Each.
 
+import ConcurrencySupport
 import Sable.Concurrency
 import Sable.Time
 import Sable.Testing
@@ -655,4 +656,245 @@ fn whenEachLeavesNothingOnTheTasksStillRunning() async {
     }
 
     assertEqual(values, [5, 5])
+}
+
+// ---- Waits a cancellation ends (#3277) -----------------------------------------
+
+/// How a wait ended: a value, or a cancellation.
+fn ended(_ wait: async () throws -> Int) async -> String {
+    do {
+        return "\(try await wait())"
+    } catch {
+        return "\(error)"
+    }
+}
+
+@test(arguments: [false, true])
+fn aCanceledWaitForAPromiseLeavesTheOthers(canceledBefore: Bool) async {
+    let promise = Promise<Int, Broken>()
+    let go = Promise<Bool, Never>()
+    let stays = Task.spawn { await ended { try await promise.valueOrCanceled().get() } }
+    let deaf = Task.spawn { await ended { try await promise.value() } }
+    let leaves = Task.spawn {
+        if canceledBefore {
+            _ = await go.value()
+        }
+
+        return await ended { try await promise.valueOrCanceled().get() }
+    }
+
+    await Task.settle()
+    leaves.cancel()
+    deaf.cancel()
+    go.succeed(true)
+    assertEqual(await leaves.value, "\(CancellationError())")
+    promise.succeed(7)
+    assertEqual(await stays.value, "7")
+    assertEqual(await deaf.value, "7")
+}
+
+@test
+fn whatAPromiseWasCompletedWithIsGivenToACanceledTask() async {
+    let given = Promise<Int, Broken>()
+    given.fail(Broken())
+    let task = Task.spawn {
+        while !Task.isCanceled {
+            await Task.yield()
+        }
+
+        return await ended { try await given.valueOrCanceled().get() }
+    }
+
+    task.cancel()
+    assertEqual(await task.value, "\(Broken())")
+}
+
+@test(timeout: .seconds(60))
+fn aTimeLimitEndsTheWaitForAPromiseAndAThread() async throws {
+    let promise = Promise<Int, Never>()
+    let gate = Semaphore(0)
+    let thread = Thread.spawn {
+        gate.acquire()
+        return 5
+    }
+
+    let clock = TestClock()
+    let limited = Task.spawn {
+        await ended { try await withTimeout(.seconds(1), clock: clock) { try await promise.valueOrCanceled().get() } }
+    }
+    let limitedThread = Task.spawn {
+        await ended { try await withTimeout(.seconds(1), clock: clock) { try await thread.valueOrCanceled().get() } }
+    }
+    await clock.advance(by: .seconds(1))
+    assertEqual(await limited.value, "\(TimeoutError(.seconds(1)))")
+    assertEqual(await limitedThread.value, "\(TimeoutError(.seconds(1)))")
+    gate.release()
+    assertEqual(try await thread.valueOrCanceled().get(), 5)
+}
+
+// ---- What a body gives once canceled (#3298) -----------------------------------
+
+/// A job taken once it was canceled as it slept.
+fn takesLate(_ jobs: Channel<Int>, _ clock: TestClock<Instant>) async throws -> Int {
+    do {
+        try await clock.sleep(for: .hours(1))
+    } catch { }
+
+    return jobs.tryReceive() ?? -1
+}
+
+/// An error of its own once it was canceled as it slept.
+fn failsLate(_ clock: TestClock<Instant>) async throws -> Int {
+    try? await clock.sleep(for: .hours(1))
+    throw Broken()
+}
+
+@test(arguments: ["clock", "token", "caller", "token's caller"], timeout: .seconds(60))
+fn aValueGivenOnceCanceledIsNotLost(_ by: String) async {
+    let jobs = Channel<Int>()
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let taker = Task.spawn {
+        return await ended {
+            if by == "clock" || by == "caller" {
+                return try await withTimeout(.seconds(1), clock: clock) { try await takesLate(jobs, clock) }
+            }
+
+            return try await withCancellation(source.token) { try await takesLate(jobs, clock) }
+        }
+    }
+
+    await Task.settle()
+    await jobs.send(7)
+    match by {
+        case "clock" => await clock.advance(by: .seconds(1))
+        case "token" => source.cancel()
+        case _       => taker.cancel()
+    }
+
+    assertEqual(await taker.value, "7")
+    assertEqual(jobs.count, 0)
+}
+
+@test(timeout: .seconds(60))
+fn anErrorOnceCanceledIsTheLimits() async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let limited = Task.spawn { await ended { try await withTimeout(.seconds(1), clock: clock) { try await failsLate(clock) } } }
+    let stopped = Task.spawn { await ended { try await withCancellation(source.token) { try await failsLate(clock) } } }
+    await Task.settle()
+    source.cancel()
+    await clock.advance(by: .seconds(1))
+    assertEqual(await limited.value, "\(TimeoutError(.seconds(1)))")
+    assertEqual(await stopped.value, "\(CancellationError())")
+    // Before that, it is the body's own.
+    assertEqual(await ended { try await withTimeout(.seconds(1), clock: clock) {
+        throw Broken()
+    } }, "\(Broken())")
+
+    assertEqual(await ended { try await withCancellation(.never) {
+        throw Broken()
+    } }, "\(Broken())")
+}
+
+@test
+fn aBodyIsNotRunOnceItsTokenIsCanceled() async {
+    let source = CancellationTokenSource()
+    source.cancel()
+    let ran = Atomic(0)
+    for _ in 0..<100 {
+        let how = await ended { try await withCancellation(source.token) { ran.add(1) } }
+        assertEqual(how, "\(CancellationError())")
+    }
+
+    assertEqual(ran.load(), 0)
+}
+
+// ---- A source's time limit (#3297) -----------------------------------------------
+
+@test
+fn aCanceledSourceCallsItsLimitOff() async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let heard = Atomic(0)
+    source.token.register { heard.add(1) }
+    source.cancel(after: .hours(1), clock: clock)
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 1)
+    source.cancel()
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+    assertEqual(heard.load(), 1)
+    // One canceled already takes no limit.
+    source.cancel(after: .hours(1), clock: clock)
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+}
+
+@test
+fn aSourceLetGoOfCallsItsLimitOff() async {
+    let clock = TestClock()
+    let gone = Atomic(0)
+    let ran = Atomic(0)
+    var _token: CancellationToken? = none
+    do {
+        let source = CancellationTokenSource()
+        let held = Farewell { gone.add(1) }
+        source.token.register {
+            _ = held
+            ran.add(1)
+        }
+
+        source.cancel(after: .hours(1), clock: clock)
+        _token = source.token
+    }
+
+    await Task.settle()
+    // The token has it still.
+    assertEqual(clock.sleeperCount, 1)
+    assertEqual(gone.load(), 0)
+    _token = none
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+    assertEqual(gone.load(), 1)
+    assertEqual(ran.load(), 0)
+}
+
+@test(arguments: [(1, 10), (10, 1)])
+fn aLaterLimitReplacesTheOneBefore(_ limits: (Int, Int)) async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    source.cancel(after: .seconds(limits.0), clock: clock)
+    source.cancel(after: .seconds(limits.1), clock: clock)
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 1)
+    await clock.advance(by: .milliseconds(limits.1 * 1000 - 1))
+    expect(!source.isCancellationRequested)
+    await clock.advance(by: .milliseconds(1))
+    expect(source.isCancellationRequested)
+    assertEqual(clock.sleeperCount, 0)
+}
+
+@test
+fn theHandlersOfALimitDoNotRunInACanceledTask() async {
+    let clock = TestClock()
+    let source = CancellationTokenSource()
+    let seen = Atomic(0)
+    source.token.register { seen.store(Task.isCanceled ? 1 : 2) }
+    source.cancel(after: .seconds(1), clock: clock)
+    await clock.advance(by: .seconds(1))
+    assertEqual(seen.load(), 2)
+}
+
+@test
+fn whatAPromiseWasCompletedWithIsThereAtOnce() {
+    let promise = Promise<Int, Broken>()
+    expect(promise.outcome == none)
+    promise.succeed(1)
+    promise.fail(Broken())
+    expect(promise.isCompleted)
+    expect((try? promise.outcome?.get()) == 1)
+    let failed = Promise<Int, Broken>()
+    failed.fail(Broken())
+    expectThrows(saying: "broken") { _ = try failed.outcome?.get() }
 }

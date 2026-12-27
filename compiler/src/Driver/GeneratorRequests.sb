@@ -625,8 +625,10 @@ final class GeneratorDescription {
     /// The type a function says it throws; -1 for one that throws nothing,
     /// and for 'throws' alone, which is 'throws(any Error)': it is not said
     /// to be.
-    fn thrownBy(_ function: FunctionSymbol?) -> Int {
-        guard let type = function?.thrownType else {
+    fn thrownBy(_ function: FunctionSymbol?) -> Int => typeThrown(function?.thrownType)
+
+    fn typeThrown(_ thrown: TypeSymbol?) -> Int {
+        guard let type = thrown else {
             return -1
         }
 
@@ -755,37 +757,42 @@ final class GeneratorDescription {
     /// A protocol's requirements, its own and those of the protocols it
     /// refines, each once, as members: what a type that conforms has to
     /// give. Each says which protocol asks for it; one declared elsewhere
-    /// is reported at the protocol's name.
+    /// is reported at the protocol's name. Those of a generic one it refines
+    /// are of the types it refines it with: 'next' of 'Source<Int>' gives an
+    /// 'Int' (#3021).
     fn requirements(_ conformed: NamedTypeSymbol?, _ at: String) {
-        var seen = Set<NamedTypeSymbol>()
+        var seen: NamedTypeSymbol[] = []
         if let given = conformed {
             requirementsOf(given, at, &seen)
         }
     }
 
-    fn requirementsOf(_ each: NamedTypeSymbol, _ at: String, _ seen: inout Set<NamedTypeSymbol>) {
-        let definition = each.originalDefinition
-        if seen.contains(definition) {
+    fn requirementsOf(_ each: NamedTypeSymbol, _ at: String, _ seen: inout NamedTypeSymbol[]) {
+        if seen.contains(where: { $0.equals(each) }) {
             return
         }
 
-        seen.insert(definition)
+        let definition = each.originalDefinition
+        // Its associated types are named once, however often it is refined.
+        let isFirst = !seen.contains(where: { $0.originalDefinition === definition })
+        seen.append(each)
+        let given = TypeSubstitution.forType(each)
         for base in definition.baseTypes {
-            if let refined = base as? NamedTypeSymbol, refined.typeKind == .Protocol {
+            if let refined = given.apply(base) as? NamedTypeSymbol, refined.typeKind == .Protocol {
                 requirementsOf(refined, at, &seen)
             }
         }
 
-        for associated in definition.associatedTypes {
+        for associated in definition.associatedTypes where isFirst {
             line(["M", "associatedtype", associated.name, "1", "0", "0", "0", "-1", at, "0", "-1", "0", definition.name])
             line(["ME"])
         }
 
-        for requirement in definition.members {
+        for requirement in definition.members where isFirst || GeneratorDescription.isChanged(requirement, given) {
             if let function = requirement as? FunctionSymbol, function.isAbstract {
-                requirementFunction(function, definition.name, at)
+                requirementFunction(function, given, definition.name, at)
             } else if let property = requirement as? FieldSymbol, property.isAbstract {
-                let type = property.type
+                let type = given.apply(property.type)
                 line(["M", "var", property.name, "1", GeneratorRequests.flag(property.isStatic), GeneratorRequests.flag(property.isAsyncGetter), "0",
                     GeneratorRequests.id(types.add(type)), place(property, at),
                     "0", "-1", GeneratorRequests.flag(property.isComputed ? property.hasSetter : property.isMutable), definition.name])
@@ -794,7 +801,22 @@ final class GeneratorDescription {
         }
     }
 
-    fn requirementFunction(_ function: FunctionSymbol, _ declaredIn: String, _ at: String) {
+    /// Whether the arguments a protocol is refined with are in what a
+    /// requirement of it takes or gives: one without them is the same of
+    /// every instance, and is described once.
+    static fn isChanged(_ requirement: Symbol, _ given: TypeSubstitution) -> Bool {
+        if let function = requirement as? FunctionSymbol {
+            return !given.apply(function.returnType).equals(function.returnType) || function.parameters.contains(where: { !given.apply($0.type).equals($0.type) })
+        }
+
+        guard let property = requirement as? FieldSymbol else {
+            return false
+        }
+
+        return !given.apply(property.type).equals(property.type)
+    }
+
+    fn requirementFunction(_ function: FunctionSymbol, _ given: TypeSubstitution, _ declaredIn: String, _ at: String) {
         var kind = ""
         match function.functionKind {
             case .Initializer => kind = "init"
@@ -804,14 +826,17 @@ final class GeneratorDescription {
             default           => return
         }
 
-        let returned = kind == "init" ? none : function.returnType
-        let thrownId = thrownBy(function)
+        let returned = kind == "init" ? none : given.apply(function.returnType)
+        let thrown = function.thrownType.map({ given.apply($0) })
+        // 'throws(E)' of a protocol refined with 'Never' for it throws nothing.
+        let isThrowing = thrown.map({ $0.name != "Never" }) ?? false
+        let thrownId = isThrowing ? typeThrown(thrown) : -1
         var returnId = -1
         if let type = returned, type.name != "Void" {
             returnId = types.add(type)
         }
 
-        line(["M", kind, function.name, "1", GeneratorRequests.flag(function.isStatic), GeneratorRequests.flag(function.isAsync), GeneratorRequests.flag(function.thrownType != none),
+        line(["M", kind, function.name, "1", GeneratorRequests.flag(function.isStatic), GeneratorRequests.flag(function.isAsync), GeneratorRequests.flag(isThrowing),
             GeneratorRequests.id(returnId), place(function, at),
             GeneratorRequests.flag(function.isMutating), GeneratorRequests.id(thrownId), "0", declaredIn])
         // Its attributes, and its parameters', as a type's methods have theirs.
@@ -830,9 +855,11 @@ final class GeneratorDescription {
             }
 
             let label = parameter.acceptedLabel == "_" ? "" : parameter.acceptedLabel
+            let type = given.apply(parameter.type)
+            let isAsWritten = type.equals(parameter.type)
             var described = ["Q", label, parameter.name,
-                written?.type.node.text.trimmed() ?? parameter.type.toPlainString(), GeneratorRequests.flag(parameter.hasDefaultValue),
-                place(parameter, at), GeneratorRequests.id(types.add(parameter.type)),
+                isAsWritten ? (written?.type.node.text.trimmed() ?? type.toPlainString()) : GeneratorDescription.typeText(type, parameter), GeneratorRequests.flag(parameter.hasDefaultValue),
+                place(parameter, at), GeneratorRequests.id(types.add(type)),
                 written?.defaultValue?.value.node.text.trimmed() ?? ""]
             described.append(contentsOf: GeneratorDescription.passing(parameter))
             line(described)
@@ -842,6 +869,17 @@ final class GeneratorDescription {
         }
 
         line(["ME"])
+    }
+
+    /// A parameter's type as it would be written, where a refined protocol's
+    /// arguments are put in it.
+    static fn typeText(_ type: TypeSymbol, _ parameter: ParameterSymbol) -> String {
+        if parameter.isVariadic, let list = type as? ArrayTypeSymbol {
+            return list.elementType.toPlainString()
+        }
+
+        let marks = type is FunctionTypeSymbol && !parameter.isAutoclosure ? "\(parameter.isEscaping ? "@escaping " : "")\(parameter.isSendable ? "@Sendable " : "")" : ""
+        return marks + type.toPlainString()
     }
 
     /// Where a requirement declared in this protocol is; the protocol's
@@ -871,9 +909,31 @@ final class GeneratorDescription {
         return fallback
     }
 
+    /// An import as it is written after 'import', its 'as' and its braces
+    /// with it, on one line and without comments.
+    static fn importWritten(_ importing: ImportDeclarationSyntax) -> String {
+        let text = TextBuilder()
+        var isAfter = false
+        var isApart = false
+        for token in importing.node.descendantTokens() {
+            if isAfter {
+                if !text.isEmpty && (isApart || !token.green.leadingTrivia.isEmpty) {
+                    text.append(" ")
+                }
+
+                text.append(token.text)
+                isApart = !token.green.trailingTrivia.isEmpty
+            } else if token.kind == SableKind.ImportKeyword.raw {
+                isAfter = true
+            }
+        }
+
+        return text.build()
+    }
+
     fn common(_ typeParameters: GenericParameterListSyntax?, _ baseTypes: BaseTypeListSyntax?) {
         for importing in unit.imports {
-            line(["I", importing.name.node.text.trimmed()])
+            line(["I", GeneratorDescription.importWritten(importing)])
         }
 
         if let list = typeParameters {

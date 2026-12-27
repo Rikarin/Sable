@@ -1123,14 +1123,6 @@ static bool ping_echo(const PlatformAddress *to, int timeout, int hops, bool don
 
 // ---- Changes to the interfaces ----------------------------------------------------
 
-static PlatformSocket changes_open(void) {
-    return socket_fail_as(NET_ERROR_UNSUPPORTED);
-}
-
-static void changes_drain(PlatformSocket socket) {
-    (void)socket;
-}
-
 typedef struct ChangeNotices {
     int64_t event;
     HANDLE interfaces, addresses;

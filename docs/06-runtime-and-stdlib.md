@@ -1812,7 +1812,10 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     GrpcCallOptions (metadata, `-bin` keys as base64, gzip),
                     GrpcClientInterceptor (before a call, and told how
                     it ended), GrpcStatus and GrpcStatusCode
-                    (`grpc-message` percent-encoded, rich details), the
+                    (`grpc-message` percent-encoded; a status thrown with
+                    `packing:` carries messages, those of
+                    google/rpc/error_details.proto in GrpcDetails or the
+                    program's own, which `detail(_:)` reads by type), the
                     framing (GrpcFrame, GrpcFrameReader) and the health
                     check's messages; the clients `@protobuf` generates
                     call it. gRPC-Web, binary and text (GrpcWebMode, over
@@ -2083,8 +2086,8 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     move-only; PoolPolicy, Resettable; leases tracked
                     with where they were rented) and AsyncPool (made
                     asynchronously, at most so many, rents waiting in
-                    turn, idle timeout and maximum lifetime on a
-                    Clock, validation, drained as it closes: what an
+                    turn and for a time, idle timeout and maximum
+                    lifetime on a Clock, validation, drained as it closes: what an
                     HTTP client's connections need),
                     Mutex RwLock (each tried, and timed: glibc's
                     pthread_mutex_clocklock, elsewhere a condition the
@@ -2110,7 +2113,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     linked, cancel(after:), withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
                     withTimeout, race, whenAll/whenAny/whenEach,
-                    Task.sleep(for:), Timer, Interval, TestClock; each, and
+                    Task.sleep(for:) and (until:), Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
                     (Task (isFinished, isCancellationRequested),
                     TaskGroup, WaitList, LocalExecutor, LocalTaskGroup, AsyncSequence with map,
@@ -2414,10 +2417,14 @@ Sable.Logging       A structured pipeline, Serilog's shape (below):
                     LogPipeline; MessageTemplate, LogEvent, LogValue,
                     LogContext; formatters (output templates, CLEF, JSON,
                     ECS, OpenTelemetry's); sinks: console, rolling file,
-                    Seq, Elasticsearch, Loki, Splunk, syslog (RFC 5424,
-                    UDP and TCP), OTLP, a Sable.Diagnostics LogSink;
-                    LogSettings (from a configuration's section, JSON or
-                    TOML); Sable.Hosting's useLogPipeline
+                    syslog (RFC 5424, UDP and TCP), a Sable.Diagnostics
+                    LogSink
+Sable.Logging.Http  The pipeline's sinks that send by HTTP: SeqSink,
+                    ElasticsearchSink, LokiSink, SplunkSink, OtlpEventSink
+Sable.Logging.Configuration
+                    The pipeline from a configuration's section, JSON or
+                    TOML: LoggerConfiguration.from, LogSettings and
+                    LogSinkArguments; a host's useLogPipeline
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -2438,7 +2445,8 @@ Sable.Reflect       the reflection surface described above
 Each module is **core** or an **extension**, as `lib/package.sb` lists them
 (`modules: [.core("Sable.IO"), .extension("Sable.Hosting"), ...]`), the one
 list the compiler reads. The extensions are Sable.DependencyInjection,
-Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
+Caching, Hosting, Configuration, Logging, Logging.Http,
+Logging.Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
 Web.Server, Web, Audio, Web.Grpc, Web.Localization, Web.Logging and
 Mediator. A core module never imports
@@ -2798,12 +2806,12 @@ name.
 |---|---|
 | `Set` | distinct values by hash, in the order they were added |
 | `Deque` | adding and taking at both ends in constant time: a queue, at either end |
-| `PriorityQueue` | the least (or, by a `Comparator`, the first) element out first; `Prioritized` for elements that are not Comparable |
-| `SortedSet`, `SortedDictionary` | keys in their order: ranges, ranks, the next above or below (B-trees) |
+| `PriorityQueue` | the least element out first, or, of elements of any type, the first by a closure or a `Comparator`; `Prioritized` for a priority that is not in the element |
+| `SortedSet`, `SortedDictionary` | keys in their order: ranks, the next above or below, ranges that are collections and can be counted and removed (B-trees), and the operations of `Set` and `Dictionary` |
 | `OrderedSet`, `OrderedDictionary` | the order of insertion kept whatever is removed, and positions |
 | `FrozenDictionary`, `FrozenSet` | made once, then quicker lookups (below; `FrozenTable` is theirs) |
 | `SmallVec` | elements inline up to a count, spilling to the heap past it |
-| `BitSet` | a set of small integers, a bit each |
+| `BitSet` | a set of small integers, a bit each, ranges of them added and removed a word at a time |
 | `WeakKeyDictionary` | values for objects that the table does not keep alive |
 
 Keys told apart other than by their own equality — .NET's
@@ -4196,7 +4204,11 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   #embed(directory: "wwwroot", bytes: true))`, spec/SYNTAX.md §21.1), its
   composite `CompositeFileSystem`, and FileSystemGlobbing's `Matcher`
   `FileMatcher`. A provider's root is its user's: `StaticFileMiddleware`
-  and `StaticAssets` take one, so `DiskFileSystem` has none of its own. A
+  and `StaticAssets` take one (a String or a `FilePath`), so
+  `DiskFileSystem` has none of its own. An empty root is the current
+  directory, as an empty path that another is joined to is everywhere in
+  the library, never the disk's root; one that ends in a separator, as "/",
+  gets no second one, as "//name" is another machine on Windows. A
   provider's change tokens (`Watch(filter)`) are not on `FileSystem`
   (#608): the disk's changes are `FileWatcher`'s, which configuration's
   reload already uses, and memory and what is embedded do not change but
@@ -4627,6 +4639,14 @@ $row
   there were. Sable.Web.Logging's `RequestLoggingMiddleware` logs one event a
   request: a module of its own, so that a program that logs carries no web
   server.
+- **What is not every program's is in modules beside it**, so that a program
+  that logs to its console or a file links no HTTP client, TLS, certificates,
+  configuration or host: 1.2 MB in all on Windows, where it was 12.4.
+  Sable.Logging.Http has the sinks that send by HTTP (`SeqSink`,
+  `ElasticsearchSink`, `LokiSink`, `SplunkSink`, `OtlpEventSink`), and
+  Sable.Logging.Configuration `LoggerConfiguration.from`, `LogSettings` and
+  `useLogPipeline`, whose built-in names are all of the sinks. LibraryTierTests
+  holds `Sable.Logging` to reach none of them.
 - **What it costs** (`benchmarks/library/log-pipeline-file`, a million
   events of two values through a file sink batching 1,000 at a time):
   638 ms on a loaded 24-core Windows machine, about 1.6 million events a
@@ -5032,11 +5052,12 @@ the query layer, `sable-db`, which no driver is part of.
   (`Suppress`) so needs a second connection, and waits where the pool has
   no room for it.
 - **Pooling** is `DataSource` over `AsyncPool`: at most so many
-  connections, the rest waiting in turn; an idle timeout and a lifetime on
-  any clock; a ping before lending where asked (`PoolOptions`). A source given
+  connections, the rest waiting in turn, 15 seconds at most unless told
+  otherwise (`waitTimeout`), and then a `DataError` that says all are lent;
+  an idle timeout and a lifetime on any clock; a ping before lending where asked (`PoolOptions`). A source given
   no options reads them from its connection string, by ADO.NET's keys
   (`Pooling`, `Max Pool Size`, `Min Pool Size`, `Connection Idle Lifetime`,
-  `Connection Lifetime`); `clear()` (`ClearPool`) and `drain()`.
+  `Connection Lifetime`, `Timeout`); `clear()` (`ClearPool`) and `drain()`.
 - **A session is reset by its driver.** What was let go of open (rows, a
   transaction begun by `begin`, prepared statements) the pool itself
   settles before it lends a connection again. What a program did by SQL
@@ -6232,7 +6253,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   the first of the formats (`ResponseFormat`: JSON, XML) the request's
   `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415. A
   `@produces` of a media type no format writes is an error of the build, and
-  one a convention says of `mapActions` (`ControllerError.UnknownFormat`).
+  one a convention says of `mapActions` (`ControllerError.UnknownFormat`);
+  so is a `@consumes` of a type the action does not read (a value is read of
+  JSON and XML, a `JsonBody` of JSON, a `FormData` of a form's two types, and
+  a `Body` of any; `ControllerAction.reads`, `UnreadBody`), of a controller's
+  `consumes:` where the action reads none of them, and options without a
+  format are `NoFormats`.
   Asp.Versioning's API versions: a controller's `versions:` and an
   action's `@apiVersion`; the actions of one route and methods are one
   endpoint, whatever each names the route's parameters, which answers by the version the request asks for in its query,
@@ -6279,7 +6305,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   its message the client's to read; any other error is `unknown`, of which
   the client is told no more unless `GrpcServiceOptions.detailedErrors`, and
   is logged under "Sable.Web.Grpc" with the call's trace, and noted by its
-  span. A `GrpcServerInterceptor` runs around a call of any kind, seeing how
+  span. A status says more with `GrpcStatus(code, message, packing:
+  [ProtoAny(packing: detail)])`, each detail a message of `GrpcDetails`
+  (`BadRequest`, `RetryInfo`, `ErrorInfo`…) or of the program's own, and the
+  client asks for one by its type: `status.detail(GrpcDetails.BadRequest.self)`. A `GrpcServerInterceptor` runs around a call of any kind, seeing how
   it ended and what it threw, for which it may throw a status: of every
   service by `app.use(interceptor)`, of one by its
   `GrpcServiceOptions.interceptors`, within those.
@@ -6697,13 +6726,24 @@ table is indexed by a secret anywhere.
 - **ECDSA's nonces** are RFC 6979's with 32 random bytes added (§3.6): neither
   a bad random source nor a glitch in the hashing gives the key away.
   `deterministic: true` is the RFC's.
+- **A hash chosen as the program runs**, by a file, a certificate or a token
+  that names it, is a `HashAlgorithm`, which does what the types do: `digest`
+  of bytes and of a stream, `begin` for bytes in parts (`AnyHash`), HMAC
+  (`authenticationCode`, `isValid`), `hkdf` and `pbkdf2`. The library's own
+  code of such a hash calls these, and has no default that is another hash.
 - **Key formats.** `PublicKey` and `PrivateKey` are keys of any algorithm, and
   `AsymmetricPublicKey`'s and `AsymmetricPrivateKey`'s conformers those of
   one. DER is read by its own rules alone. Encrypted PKCS #8 is PBES2's
   (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
   PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
   on the iterations a file may ask for. Curves by their parameters are not
-  read, nor RSA keys of more than two primes or without them.
+  read, nor RSA keys without their primes. An RSA key of three to five primes
+  is read, written and worked with, in PKCS #1, JWK (`oth`) and COSE; keys are
+  made of two. ML-KEM's, ML-DSA's and SLH-DSA's keys are among them, a case
+  for each parameter set (`.MlDsa65`), encrypted PKCS #8 with them. As a JWK
+  or a COSE_Key one is an algorithm's key pair (`AKP`), whose `alg` is the
+  parameter set and whose `priv` is the seed; of a key read without its seed
+  it is all of the key. JWS and COSE do not sign with them.
 - **Randomness** is one source, `sable_random_fill` of the runtime, for
   `SecureRandom`, `SystemRandomNumberGenerator` and UUIDs: arc4random_buf on
   Apple's systems, BCryptGenRandom, WASI's random_get, and on Linux a
@@ -6901,11 +6941,15 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   for servers, without the Disallowed one and without the roots Windows
   itself distrusts, each with the last time of issue that counts under it
   where Windows keeps one (`WindowsRootProperties`; `TrustStore.lastIssue`,
-  which `CertificateVerifier` holds the path's first certificate to). Windows
-  also has Microsoft's list of distrusted certificates, by their hashes
-  (`DisallowedCertEncodedCtl` in the registry): it is not read, nor is an
-  intermediate that is in the Disallowed store refused, as a `TrustStore` is
-  of roots. Both libraries are loaded when
+  which `CertificateVerifier` holds the path's first certificate to). What
+  the Disallowed store of the machine or the user has, or macOS's trust
+  settings deny, is `TrustStore.distrusted`: a path with such a certificate
+  anywhere in it, a server's or an intermediate too, is refused
+  (`CertificateError.Distrusted`), told by what its issuer signed, as a
+  signature can be written another way. A store of one's own names some with
+  `distrusting`. Windows also has Microsoft's list of distrusted
+  certificates, by their hashes (`DisallowedCertEncodedCtl` in the registry,
+  downloaded by the system): it is not read. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system. A
@@ -7696,6 +7740,25 @@ never reads what it was moved from (#3131):
   outside refers to C's memory, as the call's end did not come. The function
   is `unsafe`, and its body is not to panic into a `catchingPanic` around it.
 
+A collection is whole after a caught panic in the change of one of its
+elements: it counts, finds and iterates what it has, and takes more. What
+became of the element is one rule (#6356):
+
+- A value that had to be taken out for the change is gone, with its key. That
+  is a value of a `Dictionary`, an `OrderedDictionary` or a `SortedDictionary`
+  that holds a reference, and any of a `WeakKeyDictionary`, one of whose fields is changed by way of `d[key]!` (`d[key]!.n +=
+  1`), and of an `OrderedDictionary` by way of `d[key, default: x]` as well.
+  An `OrderedDictionary`'s other entries keep their order.
+- Any other is still there, holding what it did before, or what the change had
+  made of it by then: a value that is its bits (`counts[key]! += 1`), the
+  element of an array, a `Deque`, a `SmallVec` or a `SlabPool`, an optional's
+  value, and what a `modify` closure is given.
+
+A `Tensor` whose elements were lent (`withMutableView`) keeps its shape and
+has no elements: reading one traps. A closure that throws comes back through
+the function that called it, so nothing is lost, and what it had changed is
+changed.
+
 ## 6.7 Concurrency runtime
 
 - **Cooperative thread pool** sized to the core count, with work stealing:
@@ -7786,6 +7849,16 @@ never reads what it was moved from (#3131):
   (.NET's design, Vyukov's ring), each slot claimed by one compare-and-swap,
   a lock taken only to append a segment, the segments left behind retired
   so. The interpreter, one thread, frees what was retired as it unpins.
+- **The concurrent collections share one set of operations** (#3271).
+  `drain()` takes all there is, `removeAll()` drops it, a `for` loop goes
+  through a copy; the copy is `toArray()`, or a dictionary's `snapshot()`.
+  Several go in with `enqueue(contentsOf:)`, `push(contentsOf:)` and
+  `add(contentsOf:)`, and out with `dequeue(upTo:)`, `pop(upTo:)` and
+  `take(upTo:)`. What goes into a queue or a stack at once stays in a row.
+  A dictionary has none of these two: its operations are atomic a key at a
+  time, so a loop is the same. `update` and `getOrInsert` take closures that
+  throw, and `remove(_:where:)` and `update(_:_:)` do .NET's `TryRemove` of a
+  pair and `TryUpdate`.
 
 ### A library's own executor
 
@@ -7927,9 +8000,11 @@ actor or the task that started them may start or run any.
   `onePerCore(of:)` to choose from. macOS gives it by `hw.perflevel*` (which
   processor is of which level it does not say: the efficiency cores are taken
   to be numbered first, as XNU numbers them), Linux by
-  `/sys/devices/system/cpu` and `/sys/devices/system/node` (a hybrid Intel's
-  kinds from `/sys/devices/cpu_core` and `cpu_atom`, an ARM's from
-  `cpu_capacity`), Windows by `GetLogicalProcessorInformationEx` (a
+  `/sys/devices/system/cpu` and `/sys/devices/system/node` (a core is the
+  processors of one `core_cpus_list`, since clusters may each number their
+  `core_id`s from 0, #2017; a hybrid Intel's kinds are from
+  `/sys/devices/cpu_core` and `cpu_atom`, an ARM's from `cpu_capacity`; a test
+  has another tree read in place of `/sys` with `SABLE_SYSFS`), Windows by `GetLogicalProcessorInformationEx` (a
   processor's id is its group's number times 64 and its own); WASI, and a
   system that says nothing, a core per processor, alike, with no caches.
   The calling thread's `Thread.priority` and `setPriority`, `affinity` and
@@ -8014,7 +8089,8 @@ actor or the task that started them may start or run any.
   combined in order, so a sum of floats is the same for a degree.
   `array.parallelModify`, `parallelModifyChunks(of:)` and `parallelSort` change
   the elements where they are, with no copy of an array that is no one else's;
-  a chunk is a class whose every access is checked, and which is empty once
+  a chunk is a class whose every access is checked, a sequence of its
+  elements that can be filled, copied into and sorted, and which is empty once
   its body returns. `parallelModifyChunks(of:in:)` gives the same chunk of
   two to four arrays as parameters; of more (a bake's row of fifteen
   channels, a struct's fields), each array is held by a Sendable

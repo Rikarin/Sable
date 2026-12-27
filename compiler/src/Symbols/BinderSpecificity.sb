@@ -37,6 +37,67 @@ extension Binder {
             && other.conformanceRequirements.allSatisfy({ Conversions.satisfies($0.subject, $0.constraint, known) })
     }
 
+    /// The members of a name with one alone of the computed properties that
+    /// constrained extensions of a type give: the one whose condition the
+    /// type meets, and of several met the one that asks more. Where neither
+    /// of two met asks all the other does, nothing says which: S3008.
+    fn withoutConditional(_ members: Symbol[], _ type: NamedTypeSymbol?, _ substitution: TypeSubstitution, _ at: SyntaxNode) -> Symbol[]? {
+        let given = members.filter { Compilation.isConditionalProperty($0) }
+        if given.count < 2 {
+            return members
+        }
+
+        let arguments = substitution.parameters.isEmpty ? type.map({ TypeSubstitution.forType($0) }) ?? substitution : substitution
+        let met = given.filter { ($0.containingSymbol as? ExtensionSymbol)?.unmet(arguments, conversions.equivalence) == none }
+        guard var chosen = met.first else {
+            return members
+        }
+
+        for other in met.dropFirst(1) where Binder.moreAsked(other, chosen) === other {
+            chosen = other
+        }
+
+        if let one = chosen.containingSymbol as? ExtensionSymbol {
+            for other in met where other !== chosen && Binder.isStaticMember(other) == Binder.isStaticMember(chosen) && Binder.moreAsked(chosen, other) !== chosen {
+                // Under one condition they are declared twice, which was said.
+                guard !Binder.sameCondition(other, chosen), let two = other.containingSymbol as? ExtensionSymbol else {
+                    continue
+                }
+
+                let name = one.extendedType.name
+                var diagnostic = SableDiagnostic.error(
+                    .ERR_AmbiguousOverload,
+                    at.span,
+                    "'\(chosen.name)' is ambiguous between that of 'extension \(name)\(ConformanceChecker.asked(one))' and that of 'extension \(name)\(ConformanceChecker.asked(two))': "
+                    + "both hold here, and neither asks all that the other does"
+                )
+                for contender in [chosen, other] {
+                    if let there = contender.declaredHere("declared here") {
+                        diagnostic.related.append(there)
+                    }
+                }
+
+                diagnosticBag.add(diagnostic)
+                return none
+            }
+        }
+
+        // One of the same condition stays beside it: another module's, which
+        // the file is told of (S2003).
+        return members.filter { member in
+            member === chosen || !given.contains(where: { $0 === member }) || Binder.sameCondition(member, chosen)
+        }
+    }
+
+    /// Whether two members are of constrained extensions that ask the same.
+    private static fn sameCondition(_ first: Symbol, _ second: Symbol) -> Bool {
+        guard let one = first.containingSymbol as? ExtensionSymbol, let two = second.containingSymbol as? ExtensionSymbol else {
+            return false
+        }
+
+        return Binder.asksAll(of: one, two) && Binder.asksAll(of: two, one)
+    }
+
     /// Of two that fit a call alike, the one written for what it passes;
     /// none where neither is.
     static fn closer(_ first: FunctionSymbol, _ second: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[]) -> FunctionSymbol? {

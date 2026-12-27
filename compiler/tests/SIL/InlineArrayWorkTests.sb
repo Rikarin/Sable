@@ -1,0 +1,105 @@
+module Compiler.SIL
+
+// The interpreter writes an element, or a part of any aggregate, where it is
+// when nothing else holds the aggregate: each write copied the whole of it,
+// so that a constant table filled in a loop took time by its square (#2256).
+// What is counted is copies: whether the values are still where they were.
+
+import Sable.Testing
+
+/// Where the parts of an aggregate are; zero of none.
+fn placeOf(_ value: AnyValue) -> Int => (value as? AnyValue[])?.withPointer { $0.address } ?? 0
+
+@test
+fn aWrittenElementOfAnInlineArrayIsWrittenWhereItIs() {
+    let type = FixedArrayType(.int, 100, false)
+    let slot = Slot()
+    slot.held = SilInterpreter.newInline(type, 100)
+    let at = AllocStackInst(type)
+    let literal = IntegerLiteralInst(.int, 0)
+    let interpreter = SilInterpreter(SilModule())
+    let place = placeOf(slot.held)
+    do {
+        for i in 0..<100 {
+            _ = try interpreter.inlineArrayBuiltin(BuiltinInst("array_set", .unit, [at, literal, literal]), [slot, i, i * 2], 0)
+        }
+    } catch {
+        fail(error.message)
+    }
+
+    expect(placeOf(slot.held) == place)
+    expect(((slot.held as! AnyValue[])[99] as! Int) == 198)
+}
+
+@test
+fn aBoundedOneGrowsAndShrinksWhereItIs() {
+    let type = FixedArrayType(.int, 100, true)
+    let slot = Slot()
+    slot.held = SilInterpreter.newInline(type, 0)
+    let at = AllocStackInst(type)
+    let literal = IntegerLiteralInst(.int, 0)
+    let interpreter = SilInterpreter(SilModule())
+    let place = placeOf(slot.held)
+    do {
+        for i in 0..<100 {
+            _ = try interpreter.inlineArrayBuiltin(BuiltinInst("array_append", .unit, [at, literal]), [slot, i], 0)
+        }
+
+        for _ in 0..<40 {
+            _ = try interpreter.inlineArrayBuiltin(BuiltinInst("array_remove_last", .int, [at]), [slot], 0)
+        }
+    } catch {
+        fail(error.message)
+    }
+
+    expect(placeOf(slot.held) == place)
+    expect(SilInterpreter.inlineCount(type, slot.held as! AnyValue[]) == 60)
+}
+
+@test
+fn aPartOfAPartIsWrittenWhereItIsAndACopyKeepsItsOwn() {
+    let inner: AnyValue[] = [1, 2, 3]
+    let outer: AnyValue[] = [inner, 9]
+    let slot = Slot()
+    slot.held = outer
+    let part = Element(Element(slot, 0, 2), 1, 3)
+    do {
+        // 'inner' and 'outer' hold what they were made with.
+        try part.set(20)
+        let place = placeOf(slot.held)
+        let within = placeOf((slot.held as! AnyValue[])[0])
+        for i in 0..<10 {
+            try part.set(i)
+        }
+
+        expect(placeOf(slot.held) == place && placeOf((slot.held as! AnyValue[])[0]) == within)
+        expect((try part.get()! as! Int) == 9)
+    } catch {
+        fail(error.message)
+    }
+
+    expect((inner[1] as! Int) == 2)
+    expect((((outer[0] as! AnyValue[])[1]) as! Int) == 2)
+}
+
+@test
+fn aPartFarDownIsWrittenByOneWalk() {
+    // Twenty structs, each the only field of the one around it: a walk for
+    // each of them, and one for each of those, would be a million.
+    let slot = Slot()
+    var at: StorageReference = slot
+    for _ in 0..<20 {
+        at = Element(at, 0, 1)
+    }
+
+    do {
+        for i in 0..<100 {
+            try at.set(i)
+        }
+
+        expect((try at.takeOut()! as! Int) == 99)
+        expect(try at.peek() == none)
+    } catch {
+        fail(error.message)
+    }
+}

@@ -1,0 +1,901 @@
+module Sable.Net.Grpc
+
+import Sable.Serialize.Protobuf
+
+/// What a status may say beside its code and its message: the messages of
+/// google/rpc/error_details.proto, each packed in a `google.protobuf.Any`,
+/// and google/rpc/status.proto's `Status`, which holds them. A service throws
+/// a `GrpcStatus` made with them, and a client asks one for each with
+/// `GrpcStatus.detail`.
+///
+/// ```sable
+/// import Sable.Serialize.Protobuf
+///
+/// var wrong = GrpcDetails.BadRequest.FieldViolation()
+/// wrong.field = "email"
+/// wrong.description = "has no '@'"
+/// var request = GrpcDetails.BadRequest()
+/// request.fieldViolations = [wrong]
+/// let status = GrpcStatus(.invalidArgument, "the user is not valid", packing: [ProtoAny(packing: request)])
+/// assert(status.detail(GrpcDetails.BadRequest.self)!.fieldViolations[0].field == "email")
+/// assert(status.detail(GrpcDetails.RetryInfo.self) == none)
+/// ```
+// As '@protobuf' writes them, but for the JSON, which is made by their
+// descriptors: the library runs no generator of its own (docs/05 §5.4).
+public enum GrpcDetails {
+    /// The message `google.rpc.Status`.
+    ///
+    /// How a call ended and what more there is to say of it: what
+    /// `grpc-status-details-bin` carries.
+    @derive(Equatable, Debug)
+    public struct Status: ProtoCodable, Sendable {
+        public var code: I32 = 0
+        public var message: String = ""
+        public var details: ProtoAny[] = []
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.Status", fields: [
+            ProtoField(number: 1, name: "code", type: .Int32),
+            ProtoField(number: 2, name: "message", type: .String),
+            ProtoField(number: 3, name: "details", type: .Message, typeName: "google.protobuf.Any", isRepeated: true, isPacked: false),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            if self.code != 0 {
+                writer.writeInt32(1, self.code)
+            }
+
+            if !self.message.isEmpty {
+                writer.writeString(2, self.message)
+            }
+
+            for v in self.details {
+                v.serialize(field: 3, into: &writer)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .Varint {
+                    self.code = try reader.readInt32()
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    self.message = try reader.readString()
+                } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                    var value = ProtoAny()
+                    try value.merge(field: &reader)
+                    self.details.append(value)
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.ErrorInfo`.
+    ///
+    /// Why the call failed, for a program to act on: a reason such as
+    /// "API_DISABLED", the domain it is one of, and more by name.
+    @derive(Equatable, Debug)
+    public struct ErrorInfo: ProtoCodable, Sendable {
+        public var reason: String = ""
+        public var domain: String = ""
+        public var metadata: [String: String] = [:]
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.ErrorInfo", fields: [
+            ProtoField(number: 1, name: "reason", type: .String),
+            ProtoField(number: 2, name: "domain", type: .String),
+            ProtoField(number: 3, name: "metadata", type: .Message, typeName: "google.rpc.ErrorInfo.MetadataEntry", isRepeated: true, isPacked: false),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            if !self.reason.isEmpty {
+                writer.writeString(1, self.reason)
+            }
+
+            if !self.domain.isEmpty {
+                writer.writeString(2, self.domain)
+            }
+
+            for (k, v) in self.metadata {
+                writer.beginLengthDelimited(3)
+                writer.writeString(1, k)
+                writer.writeString(2, v)
+                writer.endLengthDelimited()
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    self.reason = try reader.readString()
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    self.domain = try reader.readString()
+                } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                    var entry = try reader.readMessage()
+                    var k = ""
+                    var v = ""
+                    while let entryTag = try entry.next() {
+                        if entryTag.field == 1 && entryTag.wire == .LengthDelimited {
+                            k = try entry.readString()
+                        } else if entryTag.field == 2 && entryTag.wire == .LengthDelimited {
+                            v = try entry.readString()
+                        } else {
+                            try entry.skip()
+                        }
+                    }
+
+                    self.metadata[k] = v
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.RetryInfo`.
+    ///
+    /// When the call may be tried again.
+    @derive(Equatable, Debug)
+    public struct RetryInfo: ProtoCodable, Sendable {
+        public var retryDelay: ProtoDuration? = none
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.RetryInfo", fields: [
+            ProtoField(number: 1, name: "retry_delay", type: .Message, typeName: "google.protobuf.Duration"),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            if let v = self.retryDelay {
+                v.serialize(field: 1, into: &writer)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    if self.retryDelay == none {
+                        self.retryDelay = ProtoDuration()
+                    }
+
+                    try self.retryDelay!.merge(field: &reader)
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.DebugInfo`.
+    ///
+    /// Where the server was as it failed: for a server's own people, not for
+    /// its callers.
+    @derive(Equatable, Debug)
+    public struct DebugInfo: ProtoCodable, Sendable {
+        public var stackEntries: String[] = []
+        public var detail: String = ""
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.DebugInfo", fields: [
+            ProtoField(number: 1, name: "stack_entries", type: .String, isRepeated: true, isPacked: false),
+            ProtoField(number: 2, name: "detail", type: .String),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            for v in self.stackEntries {
+                writer.writeString(1, v)
+            }
+
+            if !self.detail.isEmpty {
+                writer.writeString(2, self.detail)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    self.stackEntries.append(try reader.readString())
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    self.detail = try reader.readString()
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.QuotaFailure`.
+    ///
+    /// Which limits were reached.
+    @derive(Equatable, Debug)
+    public struct QuotaFailure: ProtoCodable, Sendable {
+        public var violations: GrpcDetails.QuotaFailure.Violation[] = []
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.QuotaFailure", fields: [
+            ProtoField(number: 1, name: "violations", type: .Message, typeName: "google.rpc.QuotaFailure.Violation", isRepeated: true, isPacked: false),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            for v in self.violations {
+                v.serialize(field: 1, into: &writer)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    var value = GrpcDetails.QuotaFailure.Violation()
+                    try value.merge(field: &reader)
+                    self.violations.append(value)
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+
+        /// The message `google.rpc.QuotaFailure.Violation`.
+        @derive(Equatable, Debug)
+        public struct Violation: ProtoCodable, Sendable {
+            public var subject: String = ""
+            public var description: String = ""
+            public var apiService: String = ""
+            public var quotaMetric: String = ""
+            public var quotaId: String = ""
+            public var quotaDimensions: [String: String] = [:]
+            public var quotaValue: Int = 0
+            public var futureQuotaValue: Int? = none
+            public var unknownFields: U8[] = []
+
+            public init() { }
+
+            public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.QuotaFailure.Violation", fields: [
+                ProtoField(number: 1, name: "subject", type: .String),
+                ProtoField(number: 2, name: "description", type: .String),
+                ProtoField(number: 3, name: "api_service", type: .String),
+                ProtoField(number: 4, name: "quota_metric", type: .String),
+                ProtoField(number: 5, name: "quota_id", type: .String),
+                ProtoField(number: 6, name: "quota_dimensions", type: .Message, typeName: "google.rpc.QuotaFailure.Violation.QuotaDimensionsEntry", isRepeated: true, isPacked: false),
+                ProtoField(number: 7, name: "quota_value", type: .Int64),
+                ProtoField(number: 8, name: "future_quota_value", type: .Int64, isOptional: true),
+            ])
+
+            public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+            public fn serialize(into writer: inout ProtoWriter) {
+                if !self.subject.isEmpty {
+                    writer.writeString(1, self.subject)
+                }
+
+                if !self.description.isEmpty {
+                    writer.writeString(2, self.description)
+                }
+
+                if !self.apiService.isEmpty {
+                    writer.writeString(3, self.apiService)
+                }
+
+                if !self.quotaMetric.isEmpty {
+                    writer.writeString(4, self.quotaMetric)
+                }
+
+                if !self.quotaId.isEmpty {
+                    writer.writeString(5, self.quotaId)
+                }
+
+                for (k, v) in self.quotaDimensions {
+                    writer.beginLengthDelimited(6)
+                    writer.writeString(1, k)
+                    writer.writeString(2, v)
+                    writer.endLengthDelimited()
+                }
+
+                if self.quotaValue != 0 {
+                    writer.writeInt64(7, self.quotaValue)
+                }
+
+                if let v = self.futureQuotaValue {
+                    writer.writeInt64(8, v)
+                }
+
+                writer.writeRaw(unknownFields)
+            }
+
+            public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+                while true {
+                    let start = reader.offset
+                    guard let tag = try reader.next() else {
+                        return
+                    }
+
+                    if tag.field == 1 && tag.wire == .LengthDelimited {
+                        self.subject = try reader.readString()
+                    } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                        self.description = try reader.readString()
+                    } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                        self.apiService = try reader.readString()
+                    } else if tag.field == 4 && tag.wire == .LengthDelimited {
+                        self.quotaMetric = try reader.readString()
+                    } else if tag.field == 5 && tag.wire == .LengthDelimited {
+                        self.quotaId = try reader.readString()
+                    } else if tag.field == 6 && tag.wire == .LengthDelimited {
+                        var entry = try reader.readMessage()
+                        var k = ""
+                        var v = ""
+                        while let entryTag = try entry.next() {
+                            if entryTag.field == 1 && entryTag.wire == .LengthDelimited {
+                                k = try entry.readString()
+                            } else if entryTag.field == 2 && entryTag.wire == .LengthDelimited {
+                                v = try entry.readString()
+                            } else {
+                                try entry.skip()
+                            }
+                        }
+
+                        self.quotaDimensions[k] = v
+                    } else if tag.field == 7 && tag.wire == .Varint {
+                        self.quotaValue = try reader.readInt64()
+                    } else if tag.field == 8 && tag.wire == .Varint {
+                        self.futureQuotaValue = try reader.readInt64()
+                    } else {
+                        try reader.skip()
+                        unknownFields.append(contentsOf: reader.raw(from: start))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.PreconditionFailure`.
+    ///
+    /// Which conditions of the call were not met.
+    @derive(Equatable, Debug)
+    public struct PreconditionFailure: ProtoCodable, Sendable {
+        public var violations: GrpcDetails.PreconditionFailure.Violation[] = []
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.PreconditionFailure", fields: [
+            ProtoField(number: 1, name: "violations", type: .Message, typeName: "google.rpc.PreconditionFailure.Violation", isRepeated: true, isPacked: false),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            for v in self.violations {
+                v.serialize(field: 1, into: &writer)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    var value = GrpcDetails.PreconditionFailure.Violation()
+                    try value.merge(field: &reader)
+                    self.violations.append(value)
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+
+        /// The message `google.rpc.PreconditionFailure.Violation`.
+        @derive(Equatable, Debug)
+        public struct Violation: ProtoCodable, Sendable {
+            public var type: String = ""
+            public var subject: String = ""
+            public var description: String = ""
+            public var unknownFields: U8[] = []
+
+            public init() { }
+
+            public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.PreconditionFailure.Violation", fields: [
+                ProtoField(number: 1, name: "type", type: .String),
+                ProtoField(number: 2, name: "subject", type: .String),
+                ProtoField(number: 3, name: "description", type: .String),
+            ])
+
+            public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+            public fn serialize(into writer: inout ProtoWriter) {
+                if !self.type.isEmpty {
+                    writer.writeString(1, self.type)
+                }
+
+                if !self.subject.isEmpty {
+                    writer.writeString(2, self.subject)
+                }
+
+                if !self.description.isEmpty {
+                    writer.writeString(3, self.description)
+                }
+
+                writer.writeRaw(unknownFields)
+            }
+
+            public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+                while true {
+                    let start = reader.offset
+                    guard let tag = try reader.next() else {
+                        return
+                    }
+
+                    if tag.field == 1 && tag.wire == .LengthDelimited {
+                        self.type = try reader.readString()
+                    } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                        self.subject = try reader.readString()
+                    } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                        self.description = try reader.readString()
+                    } else {
+                        try reader.skip()
+                        unknownFields.append(contentsOf: reader.raw(from: start))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.BadRequest`.
+    ///
+    /// Which fields of the request were wrong.
+    @derive(Equatable, Debug)
+    public struct BadRequest: ProtoCodable, Sendable {
+        public var fieldViolations: GrpcDetails.BadRequest.FieldViolation[] = []
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.BadRequest", fields: [
+            ProtoField(number: 1, name: "field_violations", type: .Message, typeName: "google.rpc.BadRequest.FieldViolation", isRepeated: true, isPacked: false),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            for v in self.fieldViolations {
+                v.serialize(field: 1, into: &writer)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    var value = GrpcDetails.BadRequest.FieldViolation()
+                    try value.merge(field: &reader)
+                    self.fieldViolations.append(value)
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+
+        /// The message `google.rpc.BadRequest.FieldViolation`.
+        @derive(Equatable, Debug)
+        public struct FieldViolation: ProtoCodable, Sendable {
+            public var field: String = ""
+            public var description: String = ""
+            public var reason: String = ""
+            public var localizedMessage: GrpcDetails.LocalizedMessage? = none
+            public var unknownFields: U8[] = []
+
+            public init() { }
+
+            public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.BadRequest.FieldViolation", fields: [
+                ProtoField(number: 1, name: "field", type: .String),
+                ProtoField(number: 2, name: "description", type: .String),
+                ProtoField(number: 3, name: "reason", type: .String),
+                ProtoField(number: 4, name: "localized_message", type: .Message, typeName: "google.rpc.LocalizedMessage"),
+            ])
+
+            public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+            public fn serialize(into writer: inout ProtoWriter) {
+                if !self.field.isEmpty {
+                    writer.writeString(1, self.field)
+                }
+
+                if !self.description.isEmpty {
+                    writer.writeString(2, self.description)
+                }
+
+                if !self.reason.isEmpty {
+                    writer.writeString(3, self.reason)
+                }
+
+                if let v = self.localizedMessage {
+                    v.serialize(field: 4, into: &writer)
+                }
+
+                writer.writeRaw(unknownFields)
+            }
+
+            public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+                while true {
+                    let start = reader.offset
+                    guard let tag = try reader.next() else {
+                        return
+                    }
+
+                    if tag.field == 1 && tag.wire == .LengthDelimited {
+                        self.field = try reader.readString()
+                    } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                        self.description = try reader.readString()
+                    } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                        self.reason = try reader.readString()
+                    } else if tag.field == 4 && tag.wire == .LengthDelimited {
+                        if self.localizedMessage == none {
+                            self.localizedMessage = GrpcDetails.LocalizedMessage()
+                        }
+
+                        try self.localizedMessage!.merge(field: &reader)
+                    } else {
+                        try reader.skip()
+                        unknownFields.append(contentsOf: reader.raw(from: start))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.RequestInfo`.
+    ///
+    /// Which request it was, for one who asks about it.
+    @derive(Equatable, Debug)
+    public struct RequestInfo: ProtoCodable, Sendable {
+        public var requestId: String = ""
+        public var servingData: String = ""
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.RequestInfo", fields: [
+            ProtoField(number: 1, name: "request_id", type: .String),
+            ProtoField(number: 2, name: "serving_data", type: .String),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            if !self.requestId.isEmpty {
+                writer.writeString(1, self.requestId)
+            }
+
+            if !self.servingData.isEmpty {
+                writer.writeString(2, self.servingData)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    self.requestId = try reader.readString()
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    self.servingData = try reader.readString()
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.ResourceInfo`.
+    ///
+    /// Which resource the call failed on.
+    @derive(Equatable, Debug)
+    public struct ResourceInfo: ProtoCodable, Sendable {
+        public var resourceType: String = ""
+        public var resourceName: String = ""
+        public var owner: String = ""
+        public var description: String = ""
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.ResourceInfo", fields: [
+            ProtoField(number: 1, name: "resource_type", type: .String),
+            ProtoField(number: 2, name: "resource_name", type: .String),
+            ProtoField(number: 3, name: "owner", type: .String),
+            ProtoField(number: 4, name: "description", type: .String),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            if !self.resourceType.isEmpty {
+                writer.writeString(1, self.resourceType)
+            }
+
+            if !self.resourceName.isEmpty {
+                writer.writeString(2, self.resourceName)
+            }
+
+            if !self.owner.isEmpty {
+                writer.writeString(3, self.owner)
+            }
+
+            if !self.description.isEmpty {
+                writer.writeString(4, self.description)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    self.resourceType = try reader.readString()
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    self.resourceName = try reader.readString()
+                } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                    self.owner = try reader.readString()
+                } else if tag.field == 4 && tag.wire == .LengthDelimited {
+                    self.description = try reader.readString()
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.Help`.
+    ///
+    /// Links to what helps.
+    @derive(Equatable, Debug)
+    public struct Help: ProtoCodable, Sendable {
+        public var links: GrpcDetails.Help.Link[] = []
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.Help", fields: [
+            ProtoField(number: 1, name: "links", type: .Message, typeName: "google.rpc.Help.Link", isRepeated: true, isPacked: false),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            for v in self.links {
+                v.serialize(field: 1, into: &writer)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    var value = GrpcDetails.Help.Link()
+                    try value.merge(field: &reader)
+                    self.links.append(value)
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+
+        /// The message `google.rpc.Help.Link`.
+        @derive(Equatable, Debug)
+        public struct Link: ProtoCodable, Sendable {
+            public var description: String = ""
+            public var url: String = ""
+            public var unknownFields: U8[] = []
+
+            public init() { }
+
+            public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.Help.Link", fields: [
+                ProtoField(number: 1, name: "description", type: .String),
+                ProtoField(number: 2, name: "url", type: .String),
+            ])
+
+            public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+            public fn serialize(into writer: inout ProtoWriter) {
+                if !self.description.isEmpty {
+                    writer.writeString(1, self.description)
+                }
+
+                if !self.url.isEmpty {
+                    writer.writeString(2, self.url)
+                }
+
+                writer.writeRaw(unknownFields)
+            }
+
+            public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+                while true {
+                    let start = reader.offset
+                    guard let tag = try reader.next() else {
+                        return
+                    }
+
+                    if tag.field == 1 && tag.wire == .LengthDelimited {
+                        self.description = try reader.readString()
+                    } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                        self.url = try reader.readString()
+                    } else {
+                        try reader.skip()
+                        unknownFields.append(contentsOf: reader.raw(from: start))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The message `google.rpc.LocalizedMessage`.
+    ///
+    /// A message for the person who uses the program, in their language.
+    @derive(Equatable, Debug)
+    public struct LocalizedMessage: ProtoCodable, Sendable {
+        public var locale: String = ""
+        public var message: String = ""
+        public var unknownFields: U8[] = []
+
+        public init() { }
+
+        public static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor("google.rpc.LocalizedMessage", fields: [
+            ProtoField(number: 1, name: "locale", type: .String),
+            ProtoField(number: 2, name: "message", type: .String),
+        ])
+
+        public static var protoRegistry: ProtoRegistry => GrpcDetails.protoRegistry()
+
+        public fn serialize(into writer: inout ProtoWriter) {
+            if !self.locale.isEmpty {
+                writer.writeString(1, self.locale)
+            }
+
+            if !self.message.isEmpty {
+                writer.writeString(2, self.message)
+            }
+
+            writer.writeRaw(unknownFields)
+        }
+
+        public mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+            while true {
+                let start = reader.offset
+                guard let tag = try reader.next() else {
+                    return
+                }
+
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    self.locale = try reader.readString()
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    self.message = try reader.readString()
+                } else {
+                    try reader.skip()
+                    unknownFields.append(contentsOf: reader.raw(from: start))
+                }
+            }
+        }
+    }
+
+    /// The descriptors of the messages and enums of the `.proto` files, for JSON.
+    public static fn protoRegistry() -> ProtoRegistry {
+        return Types.registry
+    }
+
+    // Made once.
+    enum Types {
+        static let registry: ProtoRegistry = make()
+
+        static fn make() -> ProtoRegistry {
+            var messages: ProtoMessageDescriptor[] = []
+            messages.append(GrpcDetails.Status.protoDescriptor)
+            messages.append(GrpcDetails.ErrorInfo.protoDescriptor)
+            messages.append(ProtoMessageDescriptor("google.rpc.ErrorInfo.MetadataEntry", fields: [ProtoField(number: 1, name: "key", type: .String), ProtoField(number: 2, name: "value", type: .String)], isMapEntry: true))
+            messages.append(GrpcDetails.RetryInfo.protoDescriptor)
+            messages.append(GrpcDetails.DebugInfo.protoDescriptor)
+            messages.append(GrpcDetails.QuotaFailure.protoDescriptor)
+            messages.append(GrpcDetails.QuotaFailure.Violation.protoDescriptor)
+            messages.append(ProtoMessageDescriptor("google.rpc.QuotaFailure.Violation.QuotaDimensionsEntry", fields: [ProtoField(number: 1, name: "key", type: .String), ProtoField(number: 2, name: "value", type: .String)], isMapEntry: true))
+            messages.append(GrpcDetails.PreconditionFailure.protoDescriptor)
+            messages.append(GrpcDetails.PreconditionFailure.Violation.protoDescriptor)
+            messages.append(GrpcDetails.BadRequest.protoDescriptor)
+            messages.append(GrpcDetails.BadRequest.FieldViolation.protoDescriptor)
+            messages.append(GrpcDetails.RequestInfo.protoDescriptor)
+            messages.append(GrpcDetails.ResourceInfo.protoDescriptor)
+            messages.append(GrpcDetails.Help.protoDescriptor)
+            messages.append(GrpcDetails.Help.Link.protoDescriptor)
+            messages.append(GrpcDetails.LocalizedMessage.protoDescriptor)
+            return ProtoRegistry(messages: messages)
+        }
+    }
+}

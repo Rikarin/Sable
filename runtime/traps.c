@@ -200,6 +200,7 @@ typedef struct PanicCatch {
     GlobalMaking *globals; // globals_making, threads.c
     SableHandler *handlers; // handlers_running
     SableLent *lent; // lent_places
+    struct SableRegion *regions, **regions_outer; // region_loans, references.c
     const char *trap_site;
     // The trap, once caught: its message and place copied (they may be in
     // the frames dropped), and the frames of the calls that led to it.

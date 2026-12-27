@@ -1,10 +1,11 @@
 module Sable.Collections
 
 /// Distinct values in the order they were added — an order that can be
-/// read and changed by position: swift-collections' OrderedSet. The values
-/// are an array in that order, with a dictionary from each to its
-/// position: finding and adding are constant time, inserting and removing
-/// linear, as later positions move.
+/// read and changed by position: swift-collections' OrderedSet. It holds
+/// each value once, as the keys of a dictionary without gaps
+/// (Dictionary+Order.sb): finding and adding are constant time, inserting
+/// and removing linear, as later positions move, and no value is hashed
+/// again for it. Two are equal when their values are in the same order.
 ///
 /// ```sable
 /// let seen = OrderedSet(["b", "a", "b"])
@@ -13,8 +14,7 @@ module Sable.Collections
 /// assert(seen.index(of: "c") == 2)
 /// ```
 public final class OrderedSet<Element: Hashable> {
-    var elements: Element[] = []
-    var positions: [Element: Int] = [:]
+    var map: [Element: SetMember] = [:]
 
     /// An empty set.
     public init() { }
@@ -28,86 +28,129 @@ public final class OrderedSet<Element: Hashable> {
     }
 
     /// How many values it holds.
-    public var count: Int => elements.count
+    public var count: Int => map.count
 
     /// Whether it holds none.
-    public var isEmpty: Bool => elements.count == 0
+    public var isEmpty: Bool => map.count == 0
 
     /// Whether the value is one of them.
     public fn contains(_ value: Element) -> Bool {
-        return positions.contains(value)
+        return map.contains(value)
     }
 
     /// The value's position, or none.
     public fn index(of value: Element) -> Int? {
-        return positions[value]
+        let at = map.order(of: value)
+        return at < 0 ? none : at
     }
 
     /// Adds the value at the end, unless it is there: whether it was added.
     @discardable
     public fn append(_ value: Element) -> Bool {
-        if !positions.insert(elements.count, forKey: value) {
-            return false
-        }
+        return map.insert(SetMember { }, forKey: value)
+    }
 
-        elements.append(value)
-        return true
+    /// Adds each of the values at the end that is not there. Room is made
+    /// once for as many as the sequence says it has. Where going through
+    /// them throws, those before stay.
+    ///
+    /// ```sable
+    /// let seen = OrderedSet(["b", "a"])
+    /// seen.append(contentsOf: ["c", "b", "d"])
+    /// assert(seen.toArray() == ["b", "a", "c", "d"])
+    /// ```
+    public fn append<S: Sequence>(contentsOf values: S) throws(S.Failure) where S.Element == Element {
+        // Before room is made: the values may be this set's.
+        var iterator = values.makeIterator()
+        map.reserveCapacity(map.count + values.underestimatedCount)
+        while let value = try iterator.next() {
+            append(value)
+        }
     }
 
     /// Puts the value at the position, those from there on moved one along,
-    /// unless it is there already: whether it was.
+    /// unless it is there already: whether it was. A position outside
+    /// 0...count traps.
     @discardable
     public fn insert(_ value: Element, at position: Int) -> Bool {
-        if positions.contains(value) {
+        let held = map.count
+        precondition(position >= 0 && position <= held, "position \(position) is out of range for count \(held)")
+        if !map.insert(SetMember { }, forKey: value) {
             return false
         }
 
-        elements.insert(value, at: position)
-        reindex(from: position)
+        map.moveLast(to: position)
         return true
     }
 
     /// Takes the value out, those after it moved up: whether it was there.
     @discardable
     public fn remove(_ value: Element) -> Bool {
-        guard let position = positions[value] else {
+        let at = map.order(of: value)
+        if at < 0 {
             return false
         }
 
-        remove(at: position)
+        _ = map.closeUp(at: at)
         return true
     }
 
     /// The value at the position, taken out.
     @discardable
     public fn remove(at position: Int) -> Element {
-        let value = elements.remove(at: position)
-        positions.remove(value)
-        reindex(from: position)
-        return value
+        return map.closeUp(at: position).0
     }
 
-    /// Every value taken out.
-    public fn removeAll() {
-        elements.removeAll()
-        positions.removeAll()
+    /// Keeps the values `keep` says to keep, in their order. All are asked
+    /// about before any is removed: where the closure throws, nothing is
+    /// changed.
+    ///
+    /// ```sable
+    /// let numbers = OrderedSet([5, 2, 4, 1])
+    /// numbers.retain(where: { $0 % 2 == 0 })
+    /// assert(numbers.toArray() == [2, 4] && numbers.index(of: 4) == 1)
+    /// ```
+    public fn retain(where keep: (Element) throws -> Bool) rethrows {
+        try map.retainKeysInOrder(where: keep)
     }
 
-    /// The values at the two positions exchanged.
+    /// Room for so many values in all, so that adding up to that many grows
+    /// nothing.
+    ///
+    /// ```sable
+    /// let seen = OrderedSet<Int>()
+    /// seen.reserveCapacity(100)
+    /// seen.append(contentsOf: 0..<100)
+    /// assert(seen.count == 100)
+    /// ```
+    public fn reserveCapacity(_ minimumCapacity: Int) {
+        map.reserveCapacity(minimumCapacity)
+    }
+
+    /// Every value taken out; with `keepingCapacity: true` the room is kept,
+    /// for as many again.
+    public fn removeAll(keepingCapacity: Bool = false) {
+        map.removeAll(keepingCapacity: keepingCapacity)
+    }
+
+    /// The values at the two positions exchanged; traps, with nothing
+    /// changed, where either is outside 0..<count.
     public fn swapAt(_ i: Int, _ j: Int) {
-        elements.swapAt(i, j)
-        positions[elements[i]] = i
-        positions[elements[j]] = j
+        precondition(index: i, inBounds: map.count)
+        precondition(index: j, inBounds: map.count)
+        if i != j {
+            map.exchange(i, j)
+        }
     }
 
     /// The values put in the order the closure says: stable.
     public fn sort(by before: (Element, Element) -> Bool) {
-        // A copy, so that where the closure panics the set is as it was: its
-        // index says where each value is.
-        var ordered = elements
-        ordered.sort(by: before)
-        elements = ordered
-        reindex(from: 0)
+        // The positions, so that where the closure panics the set is as it
+        // was.
+        var order = (0..<map.count).toArray()
+        let held = map
+        order.sort(by: (a, b) => before(held.orderedKey(at: a), held.orderedKey(at: b)))
+        map.reorder(order)
     }
 
     /// The values put in the comparator's order: stable.
@@ -117,57 +160,58 @@ public final class OrderedSet<Element: Hashable> {
 
     /// This set's values, then the other's not among them, in order.
     public fn union(_ other: OrderedSet<Element>) -> OrderedSet<Element> {
-        let result = OrderedSet<Element>(elements)
-        for value in other.elements {
-            result.append(value)
-        }
-
-        return result
+        var both = map
+        both.formUnion(other.map)
+        return OrderedSet(map: both)
     }
 
     /// This set's values the other has too, in this set's order.
     public fn intersection(_ other: OrderedSet<Element>) -> OrderedSet<Element> {
-        return OrderedSet(elements.filter { other.contains($0) })
+        return OrderedSet(map: map.entries(whoseKeysIn: other.map, present: true))
     }
 
     /// This set's values the other does not have, in order.
     public fn subtracting(_ other: OrderedSet<Element>) -> OrderedSet<Element> {
-        return OrderedSet(elements.filter { !other.contains($0) })
+        return OrderedSet(map: map.entries(whoseKeysIn: other.map, present: false))
     }
 
     /// Whether every value is one of the other's.
     public fn isSubset(of other: OrderedSet<Element>) -> Bool {
-        return elements.allSatisfy { other.contains($0) }
+        return map.count <= other.count && !map.hasKey(in: other.map, present: false)
     }
 
     /// The values, in order.
     public fn toArray() -> Element[] {
-        return elements
+        var values: Element[] = []
+        values.reserveCapacity(map.count)
+        for i in 0..<map.count {
+            values.append(map.orderedKey(at: i))
+        }
+
+        return values
     }
 
-    // Each value's position, from the one given on.
-    fn reindex(from start: Int) {
-        var i = start
-        while i < elements.count {
-            positions[elements[i]] = i
-            i += 1
-        }
+    // A set of a dictionary without gaps.
+    init(map: [Element: SetMember]) {
+        self.map = map
     }
 }
 
 extension OrderedSet: RandomAccessCollection, FromSequence<Element> {
-    public fn makeIterator() -> ArrayIterator<Element> {
-        return elements.makeIterator()
+    /// An iterator over the values, in order: those the set holds now,
+    /// whatever is done to it later.
+    public fn makeIterator() -> OrderedSetIterator<Element> {
+        return OrderedSetIterator { map: map, position: 0 }
     }
 
     /// The value at the position.
     public subscript(position: Int) -> Element {
-        get => elements[position]
+        get => map.orderedKey(at: position)
     }
 
     public var startIndex: Int => 0
 
-    public var endIndex: Int => elements.count
+    public var endIndex: Int => map.count
 
     public fn index(after position: Int) -> Int => position + 1
 
@@ -178,9 +222,51 @@ extension OrderedSet: RandomAccessCollection, FromSequence<Element> {
     public fn distance(from start: Int, to end: Int) -> Int => end - start
 }
 
+/// Gives an ordered set's values, in order.
+public struct OrderedSetIterator<Element: Hashable>: Iterator {
+    let map: [Element: SetMember]
+    var position: Int
+
+    /// The next value, or none past the last.
+    public mutating fn next() -> Element? {
+        if position >= map.count {
+            return none
+        }
+
+        let value = map.orderedKey(at: position)
+        position += 1
+        return value
+    }
+}
+
 extension OrderedSet: Debug where Element: Debug {
     /// `OrderedSet(["b", "a"])`, in order.
     public fn debugDescription() -> String {
-        return described("OrderedSet", descriptions(elements))
+        return described("OrderedSet", descriptions(self))
+    }
+}
+
+extension OrderedSet: Equatable {
+    /// The same values in the same order: the order counts, as it does not
+    /// for a `Set`; `isSubset(of:)` both ways compares without it. (An
+    /// ordered set changes in place, so it is no key: it is not Hashable.)
+    ///
+    /// ```sable
+    /// assert(OrderedSet([1, 2]) == OrderedSet([1, 2, 1]))
+    /// assert(OrderedSet([1, 2]) != OrderedSet([2, 1]))
+    /// ```
+    public operator == (lhs: OrderedSet<Element>, rhs: OrderedSet<Element>) -> Bool {
+        let count = lhs.count
+        if count != rhs.count {
+            return false
+        }
+
+        for i in 0..<count {
+            if lhs[i] != rhs[i] {
+                return false
+            }
+        }
+
+        return true
     }
 }

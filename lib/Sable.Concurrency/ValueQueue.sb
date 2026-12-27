@@ -1,51 +1,57 @@
 module Sable.Concurrency
 
-// The values a stream or a broadcast holds, in the order they came: taken
-// from the front. Taking moves a head along the
-// array rather than shifting what is behind it; the array starts again
-// once it is emptied, and is compacted once most of it lies behind the
-// head, so a long-lived queue does not grow.
+// The values a stream or a broadcast holds, in the order they came: a ring of
+// a power of two of slots, as a Deque's (Sable.Collections), but a value of its
+// own, so that what holds it under a lock makes no object for it. The values
+// are in the slots numbered from 'head' up to 'tail', whose place is the low
+// bits of the number; the others are holes (Array.sb). One taken is moved out
+// of its slot, so that nothing of it is left here: it goes as whoever took it
+// lets it go, and is theirs alone to change.
 struct ValueQueue<Element> {
-    var items: Element[] = []
+    var slots: Element[] = []
     var head: Int = 0
+    var tail: Int = 0
 
     init() { }
 
-    var count: Int => items.count - head
+    var count: Int => tail - head
 
-    var isEmpty: Bool => head >= items.count
+    var isEmpty: Bool => tail == head
 
     // The value so many after the first.
     fn at(_ offset: Int) -> Element {
-        return items[head + offset]
+        return slots[(head + offset) & (slots.count - 1)]
     }
 
     mutating fn append(_ value: Element) {
-        items.append(value)
-    }
-
-    mutating fn removeFirst() -> Element {
-        let value = items[head]
-        head += 1
-        if head == items.count {
-            items.removeAll(keepingCapacity: true)
-            head = 0
-        } else if head >= 32 && head * 2 >= items.count {
-            var kept: Element[] = []
-            kept.reserveCapacity(items.count - head)
-            for i in head..<items.count {
-                kept.append(items[i])
-            }
-
-            items = kept
-            head = 0
+        if count == slots.count {
+            grow()
         }
 
-        return value
+        slots[tail & (slots.count - 1)] = value
+        tail += 1
     }
 
-    mutating fn removeAll() {
-        items.removeAll()
+    // The first, of a queue that has one.
+    mutating fn removeFirst() -> Element {
+        let place = head & (slots.count - 1)
+        head += 1
+        return slots.take(at: place)
+    }
+
+    // Twice the slots, the values at the start of them in order.
+    mutating fn grow() {
+        let held = count
+        let room = held == 0 ? 8 : held * 2
+        var grown: Element[] = []
+        grown.reserveCapacity(room)
+        for i in 0..<held {
+            grown.append(slots.take(at: (head + i) & (held - 1)))
+        }
+
+        grown.append(holes: room - held)
+        slots = grown
         head = 0
+        tail = held
     }
 }

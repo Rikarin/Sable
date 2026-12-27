@@ -70,7 +70,6 @@ public struct AsyncTimedIterator<Value: Sendable, Failure: Error>: AsyncIterator
     public alias Element = Value
 
     var output: StreamIterator<Value, Failure>
-    let pump: TaskCanceler
 
     /// The next element let through; none once the sequence has ended, or
     /// if the task is canceled while it waits.
@@ -80,8 +79,8 @@ public struct AsyncTimedIterator<Value: Sendable, Failure: Error>: AsyncIterator
 }
 
 // The task that hands the sequence's elements to the gate, started; it is
-// canceled when the stream ends early — its consumer canceled — or the
-// iterator is let go.
+// canceled when the stream ends early: its consumer canceled, or the
+// iterator let go.
 fn startTimed<S: AsyncSequence, C: Clock>(_ base: S, _ gate: TimedGate<S.Element, S.Failure, C>, _ stream: AsyncThrowingStream<S.Element, S.Failure>, _ continuation: StreamContinuation<S.Element, S.Failure>) -> AsyncTimedIterator<S.Element, S.Failure>
     where S: Sendable, S.Element: Sendable {
     let pump = Task.detached {
@@ -102,13 +101,15 @@ fn startTimed<S: AsyncSequence, C: Clock>(_ base: S, _ gate: TimedGate<S.Element
         pump.cancel()
     }
 
-    return AsyncTimedIterator<S.Element, S.Failure> { output: stream.makeAsyncIterator(), pump: TaskCanceler([pump]) }
+    return AsyncTimedIterator<S.Element, S.Failure> { output: stream.makeAsyncIterator() }
 }
 
 // When a timed operator lets an element through. Debouncing, each element
 // replaces the one waiting and starts the timer again; throttling, one is
 // let through at once if the interval since the last has passed, else it
-// waits — the newest, or the first — for a timer to the interval's end.
+// waits — the newest, or the first — for a timer to the interval's end. One
+// that comes past that end finds the timer late where one waits still: it
+// takes that one's place, or has that one go first and waits an interval.
 actor TimedGate<Element: Sendable, Failure: Error, C: Clock> {
     let output: StreamContinuation<Element, Failure>
     let interval: Duration
@@ -151,16 +152,25 @@ actor TimedGate<Element: Sendable, Failure: Error, C: Clock> {
             }
         }
 
-        send(value, at: now)
+        guard let waiting = pending else {
+            send(value, at: now)
+            return
+        }
+
+        stop()
+        if latest {
+            pending = none
+            send(value, at: now)
+        } else {
+            pending = value
+            send(waiting, at: now)
+            start(after: interval)
+        }
     }
 
     // A timer for the element waiting, in place of any before it.
     fn start(after duration: Duration) {
-        generation += 1
-        if let running = timer {
-            running.cancel()
-        }
-
+        stop()
         let expected = generation
         let gate = self
         let clock = self.clock
@@ -170,6 +180,15 @@ actor TimedGate<Element: Sendable, Failure: Error, C: Clock> {
             }
 
             await gate.fire(expected)
+        }
+    }
+
+    // The timer, if there is one, is not to fire.
+    fn stop() {
+        generation += 1
+        if let running = timer {
+            running.cancel()
+            timer = none
         }
     }
 
@@ -193,12 +212,7 @@ actor TimedGate<Element: Sendable, Failure: Error, C: Clock> {
     // The sequence has ended: the element waiting let through, and the
     // stream finished — with the error, if it threw.
     fn end(_ error: Failure?) {
-        generation += 1
-        if let running = timer {
-            running.cancel()
-            timer = none
-        }
-
+        stop()
         if let value = pending {
             pending = none
             output.yield(value)

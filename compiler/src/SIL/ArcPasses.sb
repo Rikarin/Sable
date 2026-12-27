@@ -1651,7 +1651,9 @@ public final class BorrowLoads: SilFunctionPass {
     /// array or the existential, the outermost where one is in another, as
     /// writing the element changes what a borrow of the array reads (#1692).
     /// Of an address a call gives back, those it was given. None where the
-    /// address came by more than one way: it may be in any.
+    /// address came by more than one way, or is a reference read from a
+    /// variable or a struct of the function's own, which one of several may
+    /// have put there: it may be in any (#6357).
     static fn holders(_ address: SilValue) -> SilValue[]? {
         var at = address
         while let inner = HeldStorage.around(at) {
@@ -1662,20 +1664,52 @@ public final class BorrowLoads: SilFunctionPass {
             return argument.block === argument.block.function.entry ? [address] : none
         }
 
-        guard let made = at as? SilInstruction, made.type is AddressType, made is BuiltinInst || made is ApplyInst else {
+        guard let made = at as? SilInstruction, made.type is AddressType else {
+            return [address]
+        }
+
+        if made is LoadInst || made is StructExtractInst || made is TupleExtractInst || made is StructTakeInst {
+            return BorrowLoads.isGiven(made) ? [address] : none
+        }
+
+        guard made is BuiltinInst || made is ApplyInst else {
             return [address]
         }
 
         var found: SilValue[] = []
-        for operand in made.operands where operand.type is AddressType {
-            guard let outer = BorrowLoads.holders(operand) else {
+        for operand in made.operands {
+            if operand.type is AddressType {
+                guard let outer = BorrowLoads.holders(operand) else {
+                    return none
+                }
+
+                found.append(contentsOf: outer)
+            } else if made is ApplyInst && !(operand is FunctionRefInst) && RootChecker.holdsReference(operand.type) && !BorrowLoads.isGiven(operand) {
                 return none
             }
-
-            found.append(contentsOf: outer)
         }
 
         return found.isEmpty ? [address] : found
+    }
+
+    /// Whether a value is read, through whatever holds it, from what the
+    /// function was given: a reference among it was made before the function's
+    /// own variables were.
+    static fn isGiven(_ value: SilValue) -> Bool {
+        var at = value
+        for _ in 0..<32 {
+            if let argument = at as? SilArgument {
+                return argument.block === argument.block.function.entry
+            }
+
+            guard let read = at as? SilInstruction, read.operandList.count == 1, !(read is ApplyInst || read is BuiltinInst) else {
+                return false
+            }
+
+            at = read.operandList[0]
+        }
+
+        return false
     }
 
     /// Whether what is done through an address may change exclusive storage.
@@ -4131,22 +4165,72 @@ public final class ForwardCopies: SilFunctionPass {
     }
 
     /// True when the value is the source, or reaches it through what is not
-    /// owned on its own — a field's address, a borrow, a cast — and so is
-    /// only good while the source is.
+    /// owned on its own — a field's address, a borrow, a cast, of any block —
+    /// and so is only good while the source is. Where that cannot be told, it
+    /// is: a payload a switch lends, or an address one of several branches
+    /// passes, made after the source was, and what a variable holds that does
+    /// not own it.
     static fn dependsOn(_ value: SilValue, _ source: SilValue) -> Bool {
         var at = value
-        var depth = 0
-        while depth < 32 {
-            if at === source {
+
+        // The other operands of what is made of several: a call's arguments,
+        // whose storage the address it gives back may be in.
+        var others: SilValue[] = []
+        var steps = 0
+        while true {
+            steps += 1
+            if at === source || steps > 32 {
                 return true
             }
 
-            guard let instruction = at as? SilInstruction, !instruction.operands.isEmpty, SilVerifier.ownershipOf(at) != .Owned else {
+            var from: SilValue[] = []
+            if let argument = at as? SilArgument {
+                if ForwardCopies.mayBorrow(argument, source) {
+                    return true
+                }
+            } else if let slot = at as? AllocStackInst {
+                if slot.unmanaged && !slot.elementType.isTrivial {
+                    return true
+                }
+            } else if let made = at as? SilInstruction, SilVerifier.ownershipOf(at) != .Owned, !ForwardCopies.isOwnBits(made) {
+                from = made.operandList
+            }
+
+            if from.count == 1 {
+                at = from[0]
+                continue
+            }
+
+            others.append(contentsOf: from)
+            guard let next = others.popLast() else {
                 return false
             }
 
-            at = instruction.operands[0]
-            depth += 1
+            at = next
+        }
+    }
+
+    /// Whether what the instruction gives is bits of its own, whatever they
+    /// were read or worked out from: not an address, nor what holds one.
+    static fn isOwnBits(_ instruction: SilInstruction) -> Bool {
+        return (instruction is LoadInst || instruction is ApplyInst) && instruction.type.isTrivial && !RootChecker.holdsReference(instruction.type)
+    }
+
+    /// Whether a block's argument may be borrowed from the source, or an
+    /// address in it: not one of a block the source is made in, nor a
+    /// parameter of the function, which another keeps.
+    static fn mayBorrow(_ argument: SilArgument, _ source: SilValue) -> Bool {
+        if argument.block === argument.block.function.entry || SilVerifier.ownershipOf(argument) == .Owned {
+            return false
+        }
+
+        guard argument.type is AddressType || !argument.type.isTrivial else {
+            return false
+        }
+
+        // What a block is passed was there before what the block makes.
+        if let made = source as? SilInstruction {
+            return !(made.block! === argument.block)
         }
 
         return true

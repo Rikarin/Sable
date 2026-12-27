@@ -565,12 +565,88 @@ fn aMediaTypeNoFormatWritesIsAnError() throws {
     expect(wrong.description() == "the action of '/formats/xml' writes its value as 'text/csv', which no format does: 'application/json' and 'application/xml' are written")
 }
 
+@controller("reads")
+struct ReadsController {
+    @post("json")
+    fn json(body: JsonBody<Int>) -> Int {
+        return body.value
+    }
+
+    @post("form")
+    fn form(form: FormData) -> String {
+        return form.fields.map { $0.name }.joined(separator: ",")
+    }
+
+    @post("raw")
+    fn raw(body: Body) -> String {
+        return body.text
+    }
+
+    // Its type is one of a format the options do not have.
+    @post("atom")
+    @consumes("application/atom+xml")
+    fn atom(@body order: Order) -> Int {
+        return order.id
+    }
+}
+
+// As of what is written (above), of what a convention says is consumed: the
+// attribute is told as the program is built.
+@test(arguments: [("json", "text/csv", ControllerBody.Json), ("form", "application/json", .Form), ("atom", "text/plain", .Value), ("raw", "text/csv; header=present", .Any), ("raw", "text/*", .Any)])
+fn anActionThatReadsNothingItConsumesIsAnError(_ name: String, _ media: String, _ reads: ControllerBody) throws {
+    var given = ControllerOptions()
+    given.conventions.append(ClosureConvention { action in
+        if action.name == name {
+            action.consumes = [media]
+        }
+    })
+
+    let wrong = ControllerError.UnreadBody("/reads/\(name)", media, reads)
+    expectThrows(wrong) { _ = try WebApplication().mapActions(ReadsController.actions(), given) }
+    expect(wrong.description() == "the action of '/reads/\(name)' takes a body of '\(media)', which it does not read: \(reads.description())")
+}
+
+@test(arguments: [("json", "APPLICATION/problem+json", "7", "7"), ("form", "multipart/form-data,application/x-www-form-urlencoded", "a=1&b=2", "a,b"), ("raw", "text/csv", "x,y", "x,y")])
+fn anActionReadsWhatAConventionSaysItConsumes(_ name: String, _ media: String, _ body: String, _ answer: String) async throws {
+    let app = WebApplication()
+    var given = ControllerOptions()
+    given.conventions.append(ClosureConvention { action in
+        if action.name == name {
+            action.consumes = media.split(separator: ',')
+        }
+    })
+
+    try app.mapActions(ReadsController.actions(), given)
+    let sent = media.split(separator: ',').last!
+    let read = await app.handle(HttpServerRequest(.post, "/reads/\(name)", headers: HttpHeaders([HttpField("Content-Type", "\(sent); charset=utf-8")]), body: HttpBody(text: body)))
+    expect(read.status == .ok && try await read.body.text() == answer)
+    let other = await app.handle(HttpServerRequest(.post, "/reads/\(name)", headers: HttpHeaders([HttpField("Content-Type", "application/pdf")]), body: HttpBody(text: body)))
+    expect(other.status == .unsupportedMediaType)
+}
+
+@test
+fn aBodyIsReadInTheFormatOfATypeTheActionConsumes() async throws {
+    let app = WebApplication()
+    try app.mapActions(ReadsController.actions())
+    let order = try Sable.Serialize.Xml.Xml.encode(Order(id: 9, item: "jam", quantity: 3))
+    let read = await app.handle(HttpServerRequest(.post, "/reads/atom", headers: HttpHeaders([HttpField("Content-Type", "application/atom+xml")]), body: HttpBody(text: order)))
+    expect(read.status == .ok && try await read.body.text() == "9")
+}
+
+@test
+fn optionsWithNoFormatAreAnError() throws {
+    var given = ControllerOptions()
+    given.formats = []
+    expectThrows(ControllerError.NoFormats) { _ = try WebApplication().mapActions(ReadsController.actions(), given) }
+    expect(ControllerError.NoFormats.description().hasPrefix("'ControllerOptions.formats' is empty"))
+}
+
 @test
 fn everyControllersActionsAreRoutesOfOneRouter() throws {
     let app = application()
     let endpoints = try app.mapControllers()
     _ = try app.routes()
-    expect(endpoints.count == 24)
+    expect(endpoints.count == 28)
     expect(app.url(name: "order", ["id": "5"]) == "/api/orders/5")
 }
 

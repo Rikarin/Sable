@@ -454,7 +454,20 @@ public final class SilInterpreter {
     /// Whether what runs is run by the compiler, to compute a constant or
     /// for a 'comptime' block: it may ask the system for nothing, whose
     /// answer would differ from one build to the next (SYNTAX.md §21).
-    var isCompileTime: Bool = false
+    public var isCompileTime: Bool = false
+
+    /// Whether what runs so may read the input it is given, as a generator
+    /// does: it still asks for nothing else.
+    public var readsInput: Bool = false
+
+    /// Where what runs is given one piece of work after another as lines of
+    /// input: what a line that begins one starts with, and the steps that
+    /// each may take, counted anew from that line; none for one limit for
+    /// all that runs.
+    public var allowances: (start: String, steps: Int[])? = none
+
+    /// The next of them to be begun.
+    var allowanceAt: Int = 0
 
     /// For compile-time evaluation: whether a global with nothing in it is a
     /// constant that is still to be computed, which it notes. The code run
@@ -470,7 +483,7 @@ public final class SilInterpreter {
     var computed: ComputedValue = .Nothing
 
     /// What a trap for that starts with, before what was asked for.
-    static let askedSystem: String = "asked the system for "
+    public static let askedSystem: String = "asked the system for "
 
     /// What a runtime call asks the system for, or does to it; none for one
     /// that only computes.
@@ -518,6 +531,10 @@ public final class SilInterpreter {
     /// What is out of its place for a call (HeldStorage.lend), the last lent
     /// last: the slot it is in, or the array itself, and the place.
     var lentOut: (note: SilValue, value: AnyValue, place: StorageReference, view: Bool)[] = []
+
+    /// The regions of the 'region frame = pool' blocks running, newest last:
+    /// a caught panic gives back what was lent in what it left.
+    var regionsLent: RegionObject[] = []
 
     /// The accesses in progress (docs/02 §2.3) of what runs now: a task's
     /// are its own, and wait with it (step), as a thread's are its own.
@@ -650,6 +667,11 @@ public final class SilInterpreter {
     var nextHandle: Int = 0
     var nextTicket: Int = 0
     let mainTask: InterpretedTask = InterpretedTask()
+
+    /// Whether the code that runs is a task's the executor resumed, where
+    /// natively a worker runs it: not the entry's own, nor a thread's a
+    /// program started.
+    var isInTask: Bool = false
 
     // SilInterpreterLocal.sb: the LocalExecutors and their groups, by
     // handle; and the group the next task spawned is started in, if on one.
@@ -909,17 +931,34 @@ final class WeakEntry {
 }
 
 /// A region: the cells allocated in it, released in reverse when it goes.
+/// A 'region frame = pool' block has one of its own, as natively.
 final class RegionObject: Counted {
     var cells: RegionCell[] = []
 
     /// How many are destroying what is in it: a reset, or a block's end.
     var emptying: Int = 0
 
-    /// Where each 'region frame = pool' block in progress began.
-    var marks: Int[] = []
+    /// 'region frame = pool { … }': the pool the block's region was lent by,
+    /// kept while the block runs, and in the pool, that one.
+    var from: RegionObject? = none
+    weak var lent: RegionObject? = none
+
+    /// A block's, which has ended.
+    var ended: Bool = false
 
     init() {
         super.init()
+    }
+
+    /// Traps where it is lent to a block's region, or was one that ended.
+    fn checkOpen() throws(SilTrap) {
+        if lent != none {
+            throw SilTrap("a region is used while a block has it lent ('region frame = pool'): allocate through the block's region, whose allocations end with the block")
+        }
+
+        if ended {
+            throw SilTrap("a region is used after the block it was made for ended")
+        }
     }
 }
 
@@ -962,6 +1001,11 @@ final class RegionCell: StorageReference {
         }
 
         held = value
+    }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        _ = try peek()
+        return take()
     }
 
     /// What the cell holds, for the region to destroy as it goes.
@@ -1270,7 +1314,10 @@ extension SilInterpreter {
     ///
     /// An uncounted release, 'destroy_value [uncounted]', is of an object's
     /// only reference and not counted, as native code does not count it; the
-    /// releases its fields' destruction makes are.
+    /// releases its fields' destruction makes are. Copies that the frames a
+    /// caught panic dropped held are counted still, and nothing has them
+    /// (#6437): which copies those are no count says, so after one any count
+    /// above one passes (runtime/memory.c).
     fn release(_ type: SilType, _ value: AnyValue, _ depth: Int, uncounted: Bool = false) throws(SilTrap) {
         guard let value = value else {
             return
@@ -1318,6 +1365,8 @@ extension SilInterpreter {
             // that is on the heap after all, which it releases as any.
             if !uncounted || !counted.onStack {
                 releases += 1
+            } else if counted.strong > 1 && panicsCaught > 0 {
+                counted.strong = 1
             } else if counted.strong != 1 {
                 throw SilTrap("an uncounted object was shared")
             }
@@ -1498,7 +1547,8 @@ extension SilInterpreter {
         } else if let regionObject = counted as? RegionObject {
             // A region destroys what was allocated in it, last first.
             // Its cells keep it, to say it is gone; it keeps them no longer.
-            try empty(regionObject, 0, depth)
+            try endRegion(regionObject, depth)
+            try empty(regionObject, depth)
         }
 
         if counted.strong != 1 {
@@ -1542,6 +1592,31 @@ abstract class StorageReference {
 
     /// The value, or none when the storage is empty.
     abstract fn peek() throws(SilTrap) -> AnyValue
+
+    /// The value to change and 'set' again at once, or none when the storage
+    /// is empty: where the storage can, it lets go of it meanwhile, so that
+    /// an aggregate nothing else holds is changed where it is.
+    fn takeOut() throws(SilTrap) -> AnyValue => try peek()
+
+    /// An aggregate's 'count' parts, taken out, all none where it holds
+    /// nothing yet.
+    final fn takeParts(_ count: Int) throws(SilTrap) -> AnyValue[] => StorageReference.parts(try takeOut(), count)
+
+    /// The 'count' parts of what an aggregate's storage held.
+    static fn parts(_ held: AnyValue, _ count: Int) -> AnyValue[] {
+        if let whole = held as? AnyValue[] {
+            return whole
+        }
+
+        var parts = AnyValue[](repeating: none, count: count)
+        if let carried = held as? CarriedValue {
+            for i in 0..<count {
+                parts[i] = carried.part(i)
+            }
+        }
+
+        return parts
+    }
 }
 
 /// An 'alloc_stack'.
@@ -1565,11 +1640,18 @@ final class Slot: StorageReference {
     }
 
     override fn peek() throws(SilTrap) -> AnyValue => held
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        let value = held
+        held = none
+        return value
+    }
 }
 
-/// A field or element inside an aggregate at another address. Writing
-/// replaces the whole aggregate with a changed copy, so that a struct value
-/// someone else holds never changes under them.
+/// A field or element inside an aggregate at another address. Writing takes
+/// the aggregate out of its storage and puts it back changed: an array, it
+/// is copied where someone else holds it, so that a struct value of theirs
+/// never changes under them, and only there.
 ///
 /// An initializer fills an empty aggregate one field at a time, so writing
 /// into one that holds nothing yet makes it; reading a part that was never
@@ -1608,19 +1690,48 @@ final class Element: StorageReference {
     }
 
     override fn set(_ value: AnyValue) throws(SilTrap) {
-        var copy = AnyValue[](repeating: none, count: count)
-        let held = try parent.peek()
-        if let whole = held as? AnyValue[] {
-            copy = whole
-        } else if let carried = held as? CarriedValue {
-            // The rest of it as it is.
-            for i in 0..<count {
-                copy[i] = carried.part(i)
-            }
+        try exchange(value)
+    }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue => try exchange(none)
+
+    /// The part replaced, and what it was. Each aggregate from the storage
+    /// down to the part is taken out of the one around it, and put back once.
+    @discardable
+    private fn exchange(_ value: AnyValue) throws(SilTrap) -> AnyValue {
+        if !(parent is Element) {
+            var parts = try parent.takeParts(count)
+            let old = parts[index]
+            parts[index] = value
+            try parent.set(parts)
+            return old
         }
 
-        copy[index] = value
-        try parent.set(copy)
+        var path = [self]
+        while let outer = path[path.count - 1].parent as? Element {
+            path.append(outer)
+        }
+
+        let storage = path[path.count - 1].parent
+        var parts = try storage.takeParts(path[path.count - 1].count)
+        var around: AnyValue[][] = []
+        for i in (1..<path.count).reversed() {
+            let inner = parts[path[i].index]
+            parts[path[i].index] = none
+            around.append(parts)
+            parts = StorageReference.parts(inner, path[i - 1].count)
+        }
+
+        let old = parts[index]
+        parts[index] = value
+        for i in 1..<path.count {
+            var outer = around.removeLast()
+            outer[path[i].index] = parts
+            parts = outer
+        }
+
+        try storage.set(parts)
+        return old
     }
 }
 
@@ -1668,6 +1779,11 @@ final class EnumPayload: StorageReference {
 
         try parent.set(EnumValue(caseIndex, value))
     }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        _ = try peek()
+        return (try parent.takeOut() as? EnumValue)?.payload ?? none
+    }
 }
 
 /// An element of an array, passed inout: the array is the only reference to
@@ -1695,6 +1811,13 @@ final class ArrayElement: StorageReference {
     override fn set(_ value: AnyValue) throws(SilTrap) {
         (try SilInterpreter.alive(array)).elements[index] = value
     }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        let holder = try SilInterpreter.alive(array)
+        let value = holder.elements[index]
+        holder.elements[index] = none
+        return value
+    }
 }
 
 /// A field of an object.
@@ -1720,6 +1843,13 @@ final class Field: StorageReference {
 
     override fn set(_ value: AnyValue) throws(SilTrap) {
         (try SilInterpreter.alive(instance)).fields[index] = value
+    }
+
+    override fn takeOut() throws(SilTrap) -> AnyValue {
+        let holder = try SilInterpreter.alive(instance)
+        let value = holder.fields[index]
+        holder.fields[index] = none
+        return value
     }
 }
 
@@ -2522,10 +2652,13 @@ extension SilInterpreter {
         } else if let literal = instruction as? BytesLiteralInst {
             let values = (0..<256).map { SilInterpreter.integer(IntegerLiteralInst(.u8, $0)) }
             frame.values[literal] = allocate(HeapArray(literal.type as! ArrayType, literal.bytes.map { values[Int($0)] }))
-        } else if let builtin = instruction as? BuiltinInst, builtin.name.hasPrefix("print_") {
-            output.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
-            output.append("\n")
         } else if let builtin = instruction as? BuiltinInst {
+            if builtin.operation == .Print {
+                output.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
+                output.append("\n")
+                return
+            }
+
             var operands: AnyValue[] = []
             for operand in builtin.operands {
                 operands.append(frame.get(operand))
@@ -2943,49 +3076,55 @@ extension SilInterpreter {
     }
 
     fn perform(_ builtin: BuiltinInst, _ given: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        // Arithmetic first, by far the most often: it asks no system.
+        let operation = builtin.operation
+        if let answer = try SilInterpreter.number(operation, given) {
+            return answer.value
+        }
+
         var operands = given
         if let inlineResult = try inlineArrayBuiltin(builtin, operands, depth) {
             return inlineResult.value
         }
 
         let name = builtin.name
-        if isCompileTime, let asked = SilInterpreter.asks(name) {
+        if isCompileTime, let asked = SilInterpreter.asks(name), !(readsInput && (operation == .IoReadLine || operation == .IoSucceeded)) {
             throw SilTrap(SilInterpreter.askedSystem + asked)
         }
 
         // Lowering compile-time evaluation makes of a closure's parts
         // (SilGenComputing.sb): a value of the program's, and an
         // 'ExpressionError', its place counted from the closure's first.
-        if name == SilGen.carriedBuiltin {
+        if operation == .Carried {
             return CarriedValue(SilInterpreter.integer(operands[0]), [])
         }
 
-        if name == SilGen.expressionErrorBuiltin {
+        if operation == .ExpressionError {
             let error = operands[0]! as! AnyValue[]
             throw SilTrap("\(SilGen.compileErrorPrefix) #\(SilInterpreter.integer(operands[1]) + SilInterpreter.integer(error[1])): \((try text(error[0])).value)")
         }
 
-        match name {
+        match operation {
             // Counted as the native runtime counts it, so that a program
             // interpreted reports the coverage it would natively.
-            case "coverage_hit" => {
+            case .CoverageHit => {
                 let counter = SilInterpreter.anyInteger(operands[0])
                 coverageCounts[counter] = (coverageCounts[counter] ?? 0) + 1
                 return none
             }
 
-            case "array_empty" => return builtin.type is SliceType ? SliceValue.empty : none
+            case .ArrayEmpty => return builtin.type is SliceType ? SliceValue.empty : none
 
-            case "no_context" => return none
+            case .NoContext => return none
 
             // A profile is of native code: interpreted, a call is not counted.
-            case "profile_count" => return none
+            case .ProfileCount => return none
 
-            case "function_is" => return functionIsBuiltin(operands)
+            case .FunctionIs => return functionIsBuiltin(operands)
 
-            case "closure_context_borrowed" => return (operands[0]! as! ClosureValue).context
+            case .ClosureContextBorrowed => return (operands[0]! as! ClosureValue).context
 
-            case "closure_context" => {
+            case .ClosureContext => {
                 let context = (operands[0]! as! ClosureValue).context
                 try retain(.object, context)
                 return context
@@ -2993,76 +3132,77 @@ extension SilInterpreter {
 
             // A fresh array of the constants, room for them alone, as the
             // native constant has.
-            case "array_literal", "array_literal_stack" => return allocate(HeapArray(try concrete(builtin.type) as! ArrayType, operands))
+            case .ArrayLiteral, .ArrayLiteralStack => return allocate(HeapArray(try concrete(builtin.type) as! ArrayType, operands))
 
-            case "slice_of_take" => return try sliceOfTakeBuiltin(operands)
+            case .SliceOfTake => return try sliceOfTakeBuiltin(operands)
 
-            case "slice_of", "slice_of_borrowed" => return try sliceOfBuiltin(builtin, name, operands)
+            case .SliceOf, .SliceOfBorrowed => return try sliceOfBuiltin(builtin, name, operands)
 
-            case "region_create" => return allocate(RegionObject())
+            case .RegionCreate => return allocate(RegionObject())
 
-            case "region_reset", "region_pop" => return try regionResetBuiltin(name, operands, depth)
+            case .RegionReset => return try regionResetBuiltin(operands, depth)
 
-            case "region_push" => {
-                let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
-                regionObject.marks.append(regionObject.cells.count)
+            case .RegionLend => return try regionLendBuiltin(operands)
+
+            case .RegionEnd => {
+                try endRegion(try SilInterpreter.alive(operands[0]! as! RegionObject), depth)
                 return none
             }
 
-            case "region_alloc" => return try regionAllocBuiltin(builtin, operands)
+            case .RegionAlloc => return try regionAllocBuiltin(builtin, operands)
 
-            case "string_concat" => return try stringConcatManyBuiltin(operands)
+            case .StringConcat => return try stringConcatManyBuiltin(operands)
 
-            case "string_concat_many" => return try stringConcatManyBuiltin(operands)
+            case .StringConcatMany => return try stringConcatManyBuiltin(operands)
 
-            case "string_append" => return try stringAppendBuiltin(operands)
+            case .StringAppend => return try stringAppendBuiltin(operands)
 
             // A number for each object, given when first asked for, that no
             // other has: an address, natively (ObjectIdentity).
-            case "object_address" => return namedByAddress(try SilInterpreter.alive(operands[0]! as! HeapObject))
+            case .ObjectAddress => return namedByAddress(try SilInterpreter.alive(operands[0]! as! HeapObject))
 
-            case "enum_case" => return (operands[0]! as! EnumValue).caseIndex
+            case .EnumCase => return (operands[0]! as! EnumValue).caseIndex
 
-            case "ref_identical" => return (try SilInterpreter.alive(operands[0]! as! HeapObject)) === (try SilInterpreter.alive(operands[1]! as! HeapObject))
+            case .RefIdentical => return (try SilInterpreter.alive(operands[0]! as! HeapObject)) === (try SilInterpreter.alive(operands[1]! as! HeapObject))
 
-            case "object_kept"   => return try SilInterpreter.reference(operands[0]).peek()
-            case "ref_is_unique" => return try refIsUniqueBuiltin(builtin, operands)
+            case .ObjectKept  => return try SilInterpreter.reference(operands[0]).peek()
+            case .RefIsUnique => return try refIsUniqueBuiltin(builtin, operands)
 
-            case "make_immortal" => {
+            case .MakeImmortal => {
                 try makeImmortal(builtin.operands[0].type, operands[0])
                 return none
             }
 
             // One thread runs every task here: nothing is shared between threads.
-            case "share", "share_at", "share_into", "share_into_at", "share_global", "share_global_at", "array_unshare" => return none
+            case .Share, .ShareAt, .ShareInto, .ShareIntoAt, .ShareGlobal, .ShareGlobalAt, .ArrayUnshare => return none
 
-            case "object_unmade" => {
+            case .ObjectUnmade => {
                 (try SilInterpreter.alive(operands[0]! as! HeapObject)).unmade = true
                 return none
             }
 
             // The interpreter's functions have no C entries.
-            case "c_address" => throw SilTrap("a C pointer to a function, which the interpreter has none of; build the program to run it")
+            case .CAddress => throw SilTrap("a C pointer to a function, which the interpreter has none of; build the program to run it")
 
-            case "address_begin", "array_address", "array_address_unique", "slice_address" => return try lend(builtin, operands)
+            case .AddressBegin, .ArrayAddress, .ArrayAddressUnique, .SliceAddress => return try lend(builtin, operands)
 
-            case "address_end", "slice_end" => {
+            case .AddressEnd, .SliceEnd => {
                 try endLoan()
                 return none
             }
 
-            case "forget" => return none
+            case .Forget => return none
 
-            case "object_moved_out" => return try objectMovedOutBuiltin(operands)
+            case .ObjectMovedOut => return try objectMovedOutBuiltin(operands)
 
-            case "enum_take_payload" => return operands[0]
+            case .EnumTakePayload => return operands[0]
 
-            case let moved where moved == LentAddresses.builtin => {
+            case .AddressMovedBack => {
                 return SilInterpreter.movedBack(SilInterpreter.reference(operands[0]), SilInterpreter.reference(operands[1]), SilInterpreter.reference(operands[2]))
             }
 
             // An actor's identity, for a hop: the object's, while it lives.
-            case "address_to_int" => {
+            case .AddressToInt => {
                 guard let field = operands[0] as? Field, field.instance.type.fields[field.index].name == SilGen.executorField else {
                     return 0
                 }
@@ -3071,110 +3211,110 @@ extension SilInterpreter {
             }
 
             // Nothing to keep from an interpreter, which optimizes nothing.
-            case "black_box" => return none
+            case .BlackBox => return none
 
-            case "value_barrier", "unlikely" => return operands[0]
+            case .ValueBarrier, .Unlikely => return operands[0]
 
-            case "string_count" => return (try text(operands[0])).scalars.count
+            case .StringCount => return (try text(operands[0])).scalars.count
 
-            case "string_count_range" => return try stringCountRangeBuiltin(operands)
+            case .StringCountRange => return try stringCountRangeBuiltin(operands)
 
             // Fixed for what is computed while compiling, so that builds of
             // one source are the same (#1609).
-            case "hash_seed" => return isCompileTime ? SilInterpreter.fixedHashSeed : SilInterpreter.hashSeed
+            case .HashSeed => return isCompileTime ? SilInterpreter.fixedHashSeed : SilInterpreter.hashSeed
 
-            case "vector_bytes" => return 16
+            case .VectorBytes => return 16
 
             // The library reads the system's files, as where the runtime has nothing.
-            case "trust_load" => return 0
+            case .TrustLoad => return 0
 
-            case "trust_free" => return none
+            case .TrustFree => return none
 
             // A runtime function with no table entry, by its C name (#751): the
             // library runs its portable Montgomery product.
-            case "sable_crypto_montgomery" => return false
+            case .CryptoMontgomery => return false
 
-            case "random_bits" => return Int.random(in: Int.min...Int.max)
+            case .RandomBits => return Int.random(in: Int.min...Int.max)
 
             // UTF-8's byte order is the scalars' order, as the runtime compares.
-            case "string_compare" => return SilInterpreter.compareBytes((try text(operands[0])).utf8, (try text(operands[1])).utf8)
+            case .StringCompare => return SilInterpreter.compareBytes((try text(operands[0])).utf8, (try text(operands[1])).utf8)
 
-            case "string_at" => return try stringAtBuiltin(operands)
+            case .StringAt => return try stringAtBuiltin(operands)
 
-            case "string_slice" => return try stringSliceBuiltin(operands)
+            case .StringSlice => return try stringSliceBuiltin(operands)
 
             // A cursor, as natively, is a byte offset.
-            case "string_utf8_count" => return (try text(operands[0])).utf8.count
+            case .StringUtf8Count => return (try text(operands[0])).utf8.count
 
-            case "string_cursor_scalar" => return SilInterpreter.decodeUtf8((try text(operands[0])).utf8, SilInterpreter.integer(operands[1])).scalar
+            case .StringCursorScalar => return SilInterpreter.decodeUtf8((try text(operands[0])).utf8, SilInterpreter.integer(operands[1])).scalar
 
-            case "string_cursor_next" => {
+            case .StringCursorNext => {
                 let at = SilInterpreter.integer(operands[1])
                 return at + SilInterpreter.decodeUtf8((try text(operands[0])).utf8, at).width
             }
 
-            case "string_utf8_at" => return try stringUtf8AtBuiltin(operands)
+            case .StringUtf8At => return try stringUtf8AtBuiltin(operands)
 
-            case "string_utf8_load_U64" => return try stringUtf8LoadU64Builtin(operands)
+            case .StringUtf8LoadU64 => return try stringUtf8LoadU64Builtin(operands)
 
-            case "string_utf8_bytes", "string_utf8_lend" => return try stringUtf8BytesBuiltin(name, operands)
+            case .StringUtf8Bytes, .StringUtf8Lend => return try stringUtf8BytesBuiltin(name, operands)
 
-            case "string_utf8_last_U64" => return try stringUtf8LastU64Builtin(operands)
+            case .StringUtf8LastU64 => return try stringUtf8LastU64Builtin(operands)
 
-            case "string_utf8_slice" => return try stringUtf8SliceBuiltin(operands)
+            case .StringUtf8Slice => return try stringUtf8SliceBuiltin(operands)
 
-            case "bytes_find" => {
+            case .BytesFind => {
                 let bytes = try SilInterpreter.bytesOf(operands[0])
                 let wanted = U8.truncating(SilInterpreter.integer(operands[1]))
                 return bytes.firstIndex(of: wanted) ?? -1
             }
 
-            case "bytes_find_any" => return try bytesFindAnyBuiltin(operands)
+            case .BytesFindAny => return try bytesFindAnyBuiltin(operands)
 
-            case "bytes_count" => return try bytesCountBuiltin(operands)
+            case .BytesCount => return try bytesCountBuiltin(operands)
 
-            case "utf8_validate" => {
+            case .Utf8Validate => {
                 // The first ill-formed sequence's offset, as the runtime's
                 // check stops there; -1 when there is none.
                 return SilInterpreter.firstInvalidUtf8(try SilInterpreter.bytesOf(operands[0]))
             }
 
-            case "string_from_utf8_unchecked" => return allocate(HeapString(.fromUtf8Lossy(try SilInterpreter.bytesOf(operands[0]))))
+            case .StringFromUtf8Unchecked => return allocate(HeapString(.fromUtf8Lossy(try SilInterpreter.bytesOf(operands[0]))))
 
-            case "string_buffer_make", "string_buffer_grow", "string_buffer_copy", "string_buffer_valid", "string_buffer_take" => return try stringBufferBuiltin(builtin, operands)
+            case .StringBufferMake, .StringBufferGrow, .StringBufferCopy, .StringBufferValid, .StringBufferTake => return try stringBufferBuiltin(builtin, operands)
 
-            case "string_from_ascii_words" => return stringFromAsciiWordsBuiltin(operands)
+            case .StringFromAsciiWords => return stringFromAsciiWordsBuiltin(operands)
 
-            case "string_split" => return try stringSplitBuiltin(operands)
+            case .StringSplit => return try stringSplitBuiltin(operands)
 
-            case "io_write" => {
+            case .IoWrite => {
                 output.append((try text(operands[0])).value)
                 return none
             }
 
-            case "io_write_error" => {
+            case .IoWriteError => {
                 errorOutput.append((try text(operands[0])).value)
                 return none
             }
 
-            case "trap" => return try trapBuiltin(operands)
+            case .Trap => return try trapBuiltin(operands)
 
             // The interpreter's frames are not the program's, and it has no
             // symbols to name them by: a backtrace here has none.
-            case "backtrace_capture" => return allocate(HeapArray(ArrayType(.string), []))
+            case .BacktraceCapture => return allocate(HeapArray(ArrayType(.string), []))
 
-            case "trap_uncaught" => return try trapUncaughtBuiltin(operands)
+            case .TrapUncaught => return try trapUncaughtBuiltin(operands)
 
-            case "trap_hook_set" => return try trapHookSetBuiltin(builtin, operands, depth)
+            case .TrapHookSet => return try trapHookSetBuiltin(builtin, operands, depth)
 
-            case "trap_hook_take" => return try trapHookTakeBuiltin(builtin, operands)
+            case .TrapHookTake => return try trapHookTakeBuiltin(builtin, operands)
 
-            case HeldStorage.kept, HeldStorage.keptWithAddresses, HeldStorage.keptView => {
+            case .LentKept, .LentKeptWithAddresses, .LentKeptView => {
                 lentOut.append((note: builtin.operands[0], value: operands[0], place: SilInterpreter.reference(operands[1]), view: name == HeldStorage.keptView))
                 return none
             }
 
-            case HeldStorage.back => {
+            case .LentBack => {
                 if let at = lentOut.lastIndex(where: { $0.note === builtin.operands[0] }) {
                     lentOut.remove(at: at)
                 }
@@ -3182,23 +3322,30 @@ extension SilInterpreter {
                 return none
             }
 
-            case "panic_catch" => return try panicCatchBuiltin(operands, depth)
+            case .PanicCatch => return try panicCatchBuiltin(operands, depth)
 
             // Nothing debugs the interpreted program, as a debugger traces a process.
-            case "debugger_attached" => return false
+            case .DebuggerAttached => return false
 
-            case "debugger_break", "will_throw" => return none
+            case .DebuggerBreak, .WillThrow => return none
 
             // An interpreted program's trap is the interpreter's to say, never a crash.
-            case "trap_expected" => return none
+            case .TrapExpected => return none
 
             // An interpreted program is not stopped at a time limit: its caller may be.
-            case "watchdog" => return none
+            case .Watchdog => return none
 
-            case "io_succeeded" => return !ioFailed
+            case .IoSucceeded => return !ioFailed
 
-            case "io_read_line" => {
+            case .IoReadLine => {
                 let line = try readInputLine()
+                // Not past the memory limit, which stops at the next step.
+                if let each = allowances, let read = line, stepBound >= 0, allowanceAt < each.steps.count, read.hasPrefix(each.start) {
+                    steps = 0
+                    stepBound = each.steps[allowanceAt]
+                    allowanceAt += 1
+                }
+
                 ioFailed = line == none
                 // None is the end: the input is read whole before it.
                 fileError = 0
@@ -3206,61 +3353,61 @@ extension SilInterpreter {
                 return allocate(HeapString(line ?? ""))
             }
 
-            case "io_read_file" => return try ioReadFileBuiltin(operands)
+            case .IoReadFile => return try ioReadFileBuiltin(operands)
 
-            case "io_write_file" => return try ioWriteFileBuiltin(operands)
+            case .IoWriteFile => return try ioWriteFileBuiltin(operands)
 
-            case "io_file_exists" => {
+            case .IoFileExists => {
                 let path = try pathFor(operands[0], .Read)
                 return File.exists(path) || Directory.exists(path)
             }
 
-            case "io_is_directory" => return Directory.exists(try pathFor(operands[0], .Read))
+            case .IoIsDirectory => return Directory.exists(try pathFor(operands[0], .Read))
 
-            case "io_remove_file" => return try ioRemoveFileBuiltin(operands)
+            case .IoRemoveFile => return try ioRemoveFileBuiltin(operands)
 
-            case "io_make_directory" => return try ioMakeDirectoryBuiltin(operands)
+            case .IoMakeDirectory => return try ioMakeDirectoryBuiltin(operands)
 
-            case "io_list_directory" => return try ioListDirectoryBuiltin(operands)
+            case .IoListDirectory => return try ioListDirectoryBuiltin(operands)
 
-            case "env_all", "env_bytes" => return envAllBuiltin(name)
+            case .EnvAll, .EnvBytes => return envAllBuiltin(name)
 
-            case "system_text" => return systemTextBuiltin(operands)
+            case .SystemText => return systemTextBuiltin(operands)
 
-            case "system_number" => {
+            case .SystemNumber => {
                 let which = SilInterpreter.integer(operands[0])
                 // 3, the baseline's registers: the interpreter's vector_bytes.
                 return which == 3 ? 16 : which >= 0 && which <= 5 ? Runtime.systemNumber(which) : 0
             }
 
-            case "measurement" => return measurementBuiltin(operands)
+            case .Measurement => return measurementBuiltin(operands)
 
             // The runtime's one monotonic clock for both.
-            case "time_monotonic", "time_suspending" => return Runtime.monotonicNanoseconds()
+            case .TimeMonotonic, .TimeSuspending => return Runtime.monotonicNanoseconds()
 
-            case "time_wall_clock" => return Runtime.wallClockNanoseconds()
+            case .TimeWallClock => return Runtime.wallClockNanoseconds()
 
-            case "time_sleep" => return timeSleepBuiltin(operands)
+            case .TimeSleep => return timeSleepBuiltin(operands)
 
-            case "process_current_directory" => return allocate(HeapString(sandbox?.currentDirectory ?? Runtime.currentDirectory()))
+            case .ProcessCurrentDirectory => return allocate(HeapString(sandbox?.currentDirectory ?? Runtime.currentDirectory()))
 
-            case "process_service" => return processServiceBuiltin()
+            case .ProcessService => return processServiceBuiltin()
 
-            case "process_notify" => return try processNotifyBuiltin(operands)
+            case .ProcessNotify => return try processNotifyBuiltin(operands)
 
-            case "process_change_directory" => return try processChangeDirectoryBuiltin(operands)
+            case .ProcessChangeDirectory => return try processChangeDirectoryBuiltin(operands)
 
-            case "process_id" => return Runtime.processId()
+            case .ProcessId => return Runtime.processId()
 
-            case "io_environment" => {
+            case .IoEnvironment => {
                 let value = variableOf((try text(operands[0])).value)
                 ioFailed = value == none
                 return allocate(HeapString(value ?? ""))
             }
 
-            case "process_status" => return lastStatus
+            case .ProcessStatus => return lastStatus
 
-            case "process_error_output" => {
+            case .ProcessErrorOutput => {
                 // Handed over, as the runtime does.
                 let errors = lastErrorOutput
                 lastErrorOutput = ""
@@ -3268,147 +3415,147 @@ extension SilInterpreter {
             }
 
             // What it interprets has no terminal: its output is kept.
-            case "terminal_is", "terminal_styles", "pty_attach" => return false
+            case .TerminalIs, .TerminalStyles, .PtyAttach => return false
 
-            case "terminal_size", "pty_open", "pty_call" => return 0
+            case .TerminalSize, .PtyOpen, .PtyCall => return 0
 
-            case "terminal_mode", "terminal_read" => return -1
+            case .TerminalMode, .TerminalRead => return -1
 
-            case "terminal_show" => return none
+            case .TerminalShow => return none
 
-            case "pty_name" => return ""
+            case .PtyName => return ""
 
-            case "memory_allocations" => return allocations
+            case .MemoryAllocations => return allocations
 
             // No executable runs here: an interpreted program cannot start
             // itself again.
-            case "process_executable_path" => return allocate(HeapString(""))
+            case .ProcessExecutablePath => return allocate(HeapString(""))
 
-            case "io_argument_count" => return arguments.count
+            case .IoArgumentCount => return arguments.count
 
-            case "io_argument_bytes" => return try ioArgumentBytesBuiltin(operands)
+            case .IoArgumentBytes => return try ioArgumentBytesBuiltin(operands)
 
-            case "env_set", "env_remove" => return try envSetBuiltin(name, operands)
+            case .EnvSet, .EnvRemove => return try envSetBuiltin(name, operands)
 
             // Nothing is counted but what the machine itself does.
-            case "memory_counting" => return none
+            case .MemoryCounting => return none
 
-            case "memory_statistic" => return memoryStatisticBuiltin(operands)
+            case .MemoryStatistic => return memoryStatisticBuiltin(operands)
 
-            case "heap_report" => return allocate(HeapString(heapReport(SilInterpreter.integer(operands[0]))))
+            case .HeapReport => return allocate(HeapString(heapReport(SilInterpreter.integer(operands[0]))))
 
             // No tool traces an interpreted program.
-            case "diagnostics_event" => return none
+            case .DiagnosticsEvent => return none
 
-            case "io_argument" => return try ioArgumentBuiltin(operands)
+            case .IoArgument => return try ioArgumentBuiltin(operands)
 
-            case "string_from_Char" => return allocate(HeapString(.fromChar(character: SilInterpreter.scalar(operands[0]))))
+            case .StringFromChar => return allocate(HeapString(.fromChar(character: SilInterpreter.scalar(operands[0]))))
 
-            case "cmp_eq_String" => return (try text(operands[0])).value == (try text(operands[1])).value
+            case .CmpEqString => return (try text(operands[0])).value == (try text(operands[1])).value
 
-            case "cmp_ne_String" => return (try text(operands[0])).value != (try text(operands[1])).value
+            case .CmpNeString => return (try text(operands[0])).value != (try text(operands[1])).value
 
-            case "char_to_Int" => return SilInterpreter.scalar(operands[0]).codePoint
+            case .CharToInt => return SilInterpreter.scalar(operands[0]).codePoint
 
-            case "char_from_Int" => return charFromIntBuiltin(operands)
+            case .CharFromInt => return charFromIntBuiltin(operands)
 
-            case "char_is_digit" => {
+            case .CharIsDigit => {
                 let code = SilInterpreter.scalar(operands[0]).codePoint
                 return code >= 0x30 && code <= 0x39
             }
 
-            case "array_count" => return (try SilInterpreter.elementsOf(operands[0])).count
+            case .ArrayCount => return (try SilInterpreter.elementsOf(operands[0])).count
 
-            case "array_shares" => {
+            case .ArrayShares => {
                 let one = try SilInterpreter.elementsOf(operands[0])
                 let other = try SilInterpreter.elementsOf(operands[1])
                 return one.buffer === other.buffer && one.start == other.start && one.count == other.count
             }
 
-            case "array_get", "array_get_borrowed" => return try arrayGetBuiltin(builtin, name, operands)
+            case .ArrayGet, .ArrayGetBorrowed => return try arrayGetBuiltin(builtin, name, operands)
 
-            case "array_append" => {
+            case .ArrayAppend => {
                 let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
                 array.add(operands[1])
                 charge(array)
                 return none
             }
 
-            case "array_init_once" => return try arrayInitOnceBuiltin(operands)
+            case .ArrayInitOnce => return try arrayInitOnceBuiltin(operands)
 
-            case "array_make_unique" => return try arrayMakeUniqueBuiltin(builtin, operands)
+            case .ArrayMakeUnique => return try arrayMakeUniqueBuiltin(builtin, operands)
 
-            case "array_set", "array_set_unique" => return try arraySetBuiltin(builtin, name, operands, depth)
+            case .ArraySet, .ArraySetUnique => return try arraySetBuiltin(builtin, name, operands, depth)
 
-            case "array_element_addr", "array_element_addr_unique" => {
+            case .ArrayElementAddr, .ArrayElementAddrUnique => {
                 let (array, at) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), SilInterpreter.integer(operands[1]))
                 return ArrayElement(array, at)
             }
 
-            case "array_element_ref" => return try arrayElementRefBuiltin(operands)
+            case .ArrayElementRef => return try arrayElementRefBuiltin(operands)
 
-            case "array_remove_last" => return try arrayRemoveLastBuiltin(builtin, operands)
+            case .ArrayRemoveLast => return try arrayRemoveLastBuiltin(builtin, operands)
 
             // A slice's bytes as another plain type's (SilInterpreterViews.sb).
-            case "slice_reinterpret" => return try reinterpret(builtin, operands)
+            case .SliceReinterpret => return try reinterpret(builtin, operands)
 
-            case "array_slice", "array_slice_borrowed" => return try arraySliceBuiltin(name, operands)
+            case .ArraySlice, .ArraySliceBorrowed => return try arraySliceBuiltin(name, operands)
 
-            case "array_of_slice_take" => return try arrayOfSliceTakeBuiltin(builtin, operands, depth)
+            case .ArrayOfSliceTake => return try arrayOfSliceTakeBuiltin(builtin, operands, depth)
 
-            case "array_of_slice" => return try arrayOfSliceBuiltin(operands)
+            case .ArrayOfSlice => return try arrayOfSliceBuiltin(operands)
 
             // A slice's elements stored over [from, to) of an array or a
             // slice: nothing when it is still the view of that range.
-            case "array_store_slice" => {
+            case .ArrayStoreSlice => {
                 try storeSlice(builtin.operands[0], SilInterpreter.reference(operands[0]), SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2]), operands[3], depth)
                 return none
             }
 
-            case "array_lend_range" => return try arrayLendRangeBuiltin(builtin, operands)
+            case .ArrayLendRange => return try arrayLendRangeBuiltin(builtin, operands)
 
-            case "array_return_range" => return try arrayReturnRangeBuiltin(builtin, operands, depth)
+            case .ArrayReturnRange => return try arrayReturnRangeBuiltin(builtin, operands, depth)
 
-            case "slice_lend_range" => return try sliceLendRangeBuiltin(builtin, operands)
+            case .SliceLendRange => return try sliceLendRangeBuiltin(builtin, operands)
 
-            case "slice_return_range" => return try sliceReturnRangeBuiltin(builtin, operands, depth)
+            case .SliceReturnRange => return try sliceReturnRangeBuiltin(builtin, operands, depth)
 
-            case "array_end_lend", "slice_end_lend" => return try arrayEndLendBuiltin(builtin, operands, depth)
+            case .ArrayEndLend, .SliceEndLend => return try arrayEndLendBuiltin(builtin, operands, depth)
 
-            case "array_capacity" => return try arrayCapacityBuiltin(operands)
+            case .ArrayCapacity => return try arrayCapacityBuiltin(operands)
 
             // No room is said to be there: the loop VersionLoops checks it
             // for runs as written, which appends as any append does.
-            case "array_append_room" => return 0
+            case .ArrayAppendRoom => return 0
 
-            case "array_reserve" => return try arrayReserveBuiltin(builtin, operands)
+            case .ArrayReserve => return try arrayReserveBuiltin(builtin, operands)
 
-            case "array_append_all" => return try arrayAppendAllBuiltin(builtin, operands)
+            case .ArrayAppendAll => return try arrayAppendAllBuiltin(builtin, operands)
 
-            case "array_append_repeating" => return try arrayAppendRepeatingBuiltin(builtin, operands)
+            case .ArrayAppendRepeating => return try arrayAppendRepeatingBuiltin(builtin, operands)
 
-            case "array_append_holes" => return try arrayAppendHolesBuiltin(builtin, operands)
+            case .ArrayAppendHoles => return try arrayAppendHolesBuiltin(builtin, operands)
 
-            case "array_take" => return try arrayTakeBuiltin(builtin, operands)
+            case .ArrayTake => return try arrayTakeBuiltin(builtin, operands)
 
-            case "array_take_or_copy" => return try arrayTakeOrCopyBuiltin(operands)
+            case .ArrayTakeOrCopy => return try arrayTakeOrCopyBuiltin(operands)
 
-            case "array_append_taken" => return try arrayAppendTakenBuiltin(builtin, operands, depth)
+            case .ArrayAppendTaken => return try arrayAppendTakenBuiltin(builtin, operands, depth)
 
-            case "array_append_utf8" => return try arrayAppendUtf8Builtin(builtin, operands)
+            case .ArrayAppendUtf8 => return try arrayAppendUtf8Builtin(builtin, operands)
 
-            case "array_truncate" => return try arrayTruncateBuiltin(builtin, operands, depth)
+            case .ArrayTruncate => return try arrayTruncateBuiltin(builtin, operands, depth)
 
-            case "array_clear" => return try arrayClearBuiltin(builtin, operands, depth)
+            case .ArrayClear => return try arrayClearBuiltin(builtin, operands, depth)
 
             default => { }
         }
 
-        if name.hasPrefix("string_from_") {
+        if operation == .TextOf {
             return allocate(HeapString(try SilInterpreter.format(operands[0])))
         }
 
-        if SilBuiltins.runtimeCall(name) != none {
+        if case .RuntimeCall(_) = operation {
             return try runtimeCall(name, operands)
         }
 
@@ -3416,83 +3563,79 @@ extension SilInterpreter {
         // answers, so that a program asking does here what it does built;
         // the interpreter computes each of the instructions itself
         // (SilInterpreterInstructions.sb).
-        if name == "sable_processor_has" {
+        if operation == .ProcessorHas {
             let families: ProcessorInstructions[] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3, .MultiplyAdd52]
             let which = SilInterpreter.integer(operands[0])
             return which >= 0 && which < families.count && Platform.processorHas(families[which])
         }
 
         // Those of tasks, which the interpreter runs itself.
-        if ["sable_task_shield_enter", "sable_task_shield_leave", "sable_task_handle_canceled", "sable_task_handle_finished"].contains(name) {
+        if operation == .TaskRuntime {
             return try task(name.dropFirst(SilBuiltins.runtimePrefix.count).toString(), operands, depth)
         }
 
         // Main has not returned while it interprets, and there is no waiting
         // for the tasks main left: ProgramEnd's (Sable.Concurrency).
-        if name == "sable_tasks_ending" || name == "sable_task_background_sleep" {
+        if operation == .ProgramEnd {
             return 0
         }
 
         // A LocalExecutor's, which it runs itself too.
-        if name.hasPrefix("sable_local_") {
+        if operation == .LocalExecutor {
             return try local(name.dropFirst("sable_local_".utf8Count).toString(), operands, depth)
         }
 
         // The runtime's function of a '@builtin' no table has (#751).
-        if name.hasPrefix(SilBuiltins.runtimePrefix) {
+        if operation == .OfRuntimeAlone {
             throw SilTrap("'\(name)' is the runtime's, which the interpreter does not have; build the program to run it")
         }
 
-        if name.hasSuffix("_Char") && operands.count == 2, let left = operands[0] as? Char, let right = operands[1] as? Char {
-            return try SilInterpreter.builtin(name.replacing("_Char", with: "_Int"), [left.codePoint, right.codePoint])
-        }
-
-        if name.hasPrefix("inline_") {
+        if operation == .Inline {
             return try inline(builtin, operands, depth)
         }
 
-        if name.hasPrefix("thread_") || name.hasPrefix("task_local_") {
+        if operation == .Threads {
             return try threadBuiltin(name, operands, depth)
         }
 
-        if name.hasPrefix("task_") || name.hasPrefix("async_") {
+        if operation == .Tasks {
             return try task(name, operands, depth)
         }
 
         // Datagrams into slots of a slice, and reads into one.
-        if name == "bytes_net_receive_many" || name == "bytes_net_read" || name == "bytes_net_receive" {
+        if operation == .NetIntoSlice {
             return try netIntoSlice(builtin, operands)
         }
 
-        if name == "bytes_file_read" {
+        if operation == .FileIntoSlice {
             return try fileIntoSlice(builtin, operands)
         }
 
-        if name.hasPrefix("net_") {
+        if operation == .Net {
             return try net(name, operands)
         }
 
-        if name.hasPrefix("process_") {
+        if operation == .Processes {
             return try processes(name, operands)
         }
 
-        if name.hasPrefix("signal_") {
+        if operation == .Signals {
             return try signals(name, operands)
         }
 
-        if name.hasPrefix("fs_") {
+        if operation == .FileSystem {
             return try fileSystem(name, operands)
         }
 
-        if name.hasPrefix("file_") {
+        if operation == .Files {
             return try files(name, operands)
         }
 
-        if let answer = try metadataBuiltin(builtin, &operands, depth) {
+        if operation == .Metadata, let answer = try metadataBuiltin(builtin, &operands, depth) {
             return answer.value
         }
 
-        if name.hasPrefix("class_conforms:") {
+        if operation == .ClassConforms {
             let dynamic = (try SilInterpreter.alive(operands[0]! as! HeapObject)).type
             for protocolName in name.slice(from: "class_conforms:".count, to: name.count).split(separator: '&') {
                 var found = false
@@ -3515,7 +3658,7 @@ extension SilInterpreter {
         }
 
         // Run as the program ends, the last first (runHere).
-        if name == SilBuiltins.globalAtExit {
+        if operation == .GlobalAtExit {
             let deinitName = operands[0]! as! String
             if operands.count == 1 {
                 globalsAtExit.append(deinitName)
@@ -3528,29 +3671,29 @@ extension SilInterpreter {
             return none
         }
 
-        if name == SilBuiltins.globalGone {
+        if operation == .GlobalGone {
             let global = (builtin.operands[0] as! GlobalAddrInst).global
             state.globals[global]!.held = none
             state.initialized.remove(global)
             return none
         }
 
-        if name == SilBuiltins.globalEndUsed {
+        if operation == .GlobalEndUsed {
             try endUsedGlobals(depth + 1)
             return none
         }
 
         // Its 'global_addr' set the global up.
-        if name == SilBuiltins.globalSetUp {
+        if operation == .GlobalSetUp {
             return none
         }
 
-        if let field = SilBuiltins.keptField(name) {
+        if operation == .KeptField, let field = SilBuiltins.keptField(name) {
             let object = try SilInterpreter.reference(operands[0]).peek()
             return Field(try SilInterpreter.alive(object! as! HeapObject), field)
         }
 
-        if name.hasPrefix("class_is:") {
+        if operation == .ClassIs {
             guard let target = silModule.findType(name.slice(from: "class_is:".count, to: name.count)) as? ClassType else {
                 throw SilTrap("no class \(name)")
             }
@@ -3558,32 +3701,40 @@ extension SilInterpreter {
             return (try SilInterpreter.alive(operands[0]! as! HeapObject)).type.isSubclassOf(target)
         }
 
-        if name == "bytes_from_raw" || name == "array_append_raw" || name.hasPrefix("raw_") {
+        if operation == .Raw {
             return try rawBuiltin(builtin, operands)
         }
 
-        if name.hasPrefix("atomic_") {
+        if operation == .Atomics {
             return try atomicBuiltin(builtin, operands)
         }
 
-        if name.hasPrefix("epoch_") {
+        if operation == .Epochs {
             return try epochBuiltin(builtin, operands)
         }
 
-        if name.hasPrefix("lock_") || name.hasPrefix("rwlock_") || name.hasPrefix("condition_") {
+        if operation == .Locks {
             return try lockBuiltin(builtin, operands)
         }
 
-        if name.hasPrefix("access_") {
+        if operation == .StorageApart {
+            if SilInterpreter.overlaps(SilInterpreter.storageOf(SilInterpreter.reference(operands[0])), SilInterpreter.storageOf(SilInterpreter.reference(operands[1]))) {
+                throw SilTrap("overlapping accesses to the same storage")
+            }
+
+            return none
+        }
+
+        if operation == .Accesses {
             try access(name, SilInterpreter.reference(operands[0]))
             return none
         }
 
-        if SimdBuiltins.isSimd(name) {
+        if operation == .Simd {
             return try simd(builtin, operands)
         }
 
-        if name.hasPrefix("bytes_load_") {
+        if operation == .BytesLoad {
             let width = SilInterpreter.bytesWidth(builtin.type)
             let run = try SilInterpreter.elementsOf(operands[0])
             let at = SilInterpreter.integer(operands[1])
@@ -3603,7 +3754,7 @@ extension SilInterpreter {
             return Int.truncating(value)
         }
 
-        if name.hasPrefix("bytes_store_") {
+        if operation == .BytesStore {
             // The last byte's index checked, and the array made unique, as a
             // write of that byte would; then every byte written.
             let width = SilInterpreter.bytesWidth(builtin.operands[2].type)
@@ -3627,35 +3778,31 @@ extension SilInterpreter {
             return none
         }
 
-        if name == "bytes_random" || name == "bytes_secure_zero" {
+        if operation == .BytesRandom || operation == .BytesSecureZero {
             let count = (try SilInterpreter.elementsOf(try SilInterpreter.reference(operands[0]).peek())).count
             if count > 0 {
                 let (array, first) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), 0)
                 for i in 0..<count {
-                    array.elements[first + i] = name == "bytes_random" ? Int.random(in: 0...255) : 0
+                    array.elements[first + i] = operation == .BytesRandom ? Int.random(in: 0...255) : 0
                 }
             }
 
             return none
         }
 
-        if let found = FloatFunctions.find(name) {
+        if operation == .FloatFunction, let found = FloatFunctions.find(name) {
             return Libm.call(found.function, found.type, operands)
         }
 
-        if let intrinsic = try SilInterpreter.numericIntrinsic(name, operands) {
-            return intrinsic.value
+        if operation == .Bitcast, let answer = SilInterpreter.byteOrder(name, operands) {
+            return answer.value
         }
 
-        if let reordered = SilInterpreter.byteOrder(name, operands) {
-            return reordered.value
+        if operation == .OverflowAt || operation == .Overflowed, let answer = try SilInterpreter.overflow(name, operands) {
+            return answer.value
         }
 
-        if let numeric = try SilInterpreter.numeric(name, operands) {
-            return numeric.value
-        }
-
-        return try SilInterpreter.builtin(name, operands)
+        throw SilTrap("builtin \"\(name)\" cannot take these operands")
     }
 }
 
@@ -3678,6 +3825,53 @@ extension SilInterpreter {
     /// A type of the numbers by its name: 'Int', 'U8', 'F32'.
     static fn numberNamed(_ typeName: String) -> SilType? => SilType.numbers.first(where: { $0.description == typeName })
 
+    /// Arithmetic, a comparison or a conversion of numbers, as the native
+    /// code computes it; none for a builtin that is none of these.
+    static fn number(_ operation: BuiltinOperation, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
+        match operation {
+            case .Arithmetic(let op, let kind) => {
+                match kind {
+                    case .Int  => return try SilInterpreter.arithmeticOfInt(op, operands)
+                    case .F64  => return try SilInterpreter.arithmeticOfF64(op, operands)
+                    case .Bool => return SilInterpreter.logic(op, operands)
+
+                    // A Char is compared as its code point.
+                    case .Char => {
+                        guard operands.count == 2, let left = operands[0] as? Char, let right = operands[1] as? Char else {
+                            return none
+                        }
+
+                        return try SilInterpreter.arithmeticOfInt(op, [left.codePoint, right.codePoint])
+                    }
+
+                    default => return try SilInterpreter.arithmetic(op, kind.type, operands)
+                }
+            }
+            case .Intrinsic(let op, let kind) => return try SilInterpreter.numericIntrinsic(op, kind.type, operands)
+            case .Convert(let from, let to) => {
+                if from == to {
+                    return Answer(operands[0])
+                }
+
+                if from == .Int && to == .F64, let whole = operands[0] as? Int {
+                    return Answer(F64(whole))
+                }
+
+                if from == .F64 && to == .Int, let real = operands[0] as? F64 {
+                    if real >= -9.2233720368547758e18 && real < 9.2233720368547758e18 {
+                        return Answer(Int(real))
+                    }
+
+                    throw SilTrap("F64 does not fit in Int")
+                }
+
+                return Answer(try SilInterpreter.convertNumber(operands[0], from.type, to.type))
+            }
+            case .Wrap(let from, let to) => return Answer(from == to ? operands[0] : try SilInterpreter.wrapNumber(operands[0], from.type, to.type))
+            default                      => return none
+        }
+    }
+
     /// Where a character last is in a name, or -1: the C#'s LastIndexOf.
     static fn lastIndexOf(_ c: Char, _ name: String) -> Int {
         var found = -1
@@ -3693,24 +3887,12 @@ extension SilInterpreter {
         return found
     }
 
-    /// The numeric protocols' builtins (SilBuiltins.isNumericIntrinsic), as
-    /// the native code computes them: an integer's through BigInt at its
-    /// width, a float's in IEEE operations of its own width.
-    static fn numericIntrinsic(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
-        let parts = name.split(separator: '_')
-        if parts.count == 3 && (parts[0] == "wrap" || parts[0] == "convert") && parts[1] == parts[2] {
-            return Answer(operands[0])
-        }
-
-        if !SilBuiltins.isNumericIntrinsic(name) {
-            return none
-        }
-
-        let separator = SilInterpreter.lastIndexOf('_', name)
-        let op = name.slice(from: 0, to: separator)
-        let type = SilInterpreter.numberNamed(name.slice(from: separator + 1, to: name.count))!
-        if let floatBits = SilType.floatBits(type) {
-            return try SilInterpreter.floatIntrinsic(op, type, floatBits, operands)
+    /// The numeric protocols' builtins (NumericIntrinsic), as the native
+    /// code computes them: an integer's through BigInt at its width, a
+    /// float's in IEEE operations of its own width.
+    static fn numericIntrinsic(_ op: NumericIntrinsic, _ type: SilType, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
+        if SilType.floatBits(type) != none {
+            return try SilInterpreter.floatIntrinsic(op, type, operands)
         }
 
         let (bits, signed) = SilType.integerInfo(type)!
@@ -3721,8 +3903,8 @@ extension SilInterpreter {
         let high = signed ? (one << (bits - 1)) - one : (one << bits) - one
 
         match op {
-            case "count_leading_zeros" => return Answer(bits - (pattern.isZero ? 0 : pattern.bitLength))
-            case "count_trailing_zeros" => {
+            case .CountLeadingZeros => return Answer(bits - (pattern.isZero ? 0 : pattern.bitLength))
+            case .CountTrailingZeros => {
                 if pattern.isZero {
                     return Answer(bits)
                 }
@@ -3735,7 +3917,7 @@ extension SilInterpreter {
 
                 return Answer(count)
             }
-            case "count_ones" => {
+            case .CountOnes => {
                 var count = 0
                 while !pattern.isZero {
                     if pattern.isOdd {
@@ -3747,8 +3929,8 @@ extension SilInterpreter {
 
                 return Answer(count)
             }
-            case "byte_swap", "bit_reverse" => {
-                let unit = op == "byte_swap" ? 8 : 1
+            case .ByteSwap, .BitReverse => {
+                let unit = op == .ByteSwap ? 8 : 1
                 var reversed = BigInt(0)
                 var i = 0
                 while i < bits {
@@ -3758,51 +3940,50 @@ extension SilInterpreter {
 
                 return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(reversed, bits, signed), type))
             }
-            case "rotate_left", "rotate_right" => {
+            case .RotateLeft, .RotateRight => {
                 var count = ((SilInterpreter.integer(operands[1]) % bits) + bits) % bits
-                if op == "rotate_right" {
+                if op == .RotateRight {
                     count = (bits - count) % bits
                 }
 
                 return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped((pattern << count) | (pattern >> (bits - count)), bits, signed), type))
             }
-            case "add_overflow", "sub_overflow", "mul_overflow" => {
+            case .AddOverflow, .SubOverflow, .MulOverflow => {
                 let y = try SilInterpreter.big(operands[1])
-                let kind = op.slice(from: 0, to: 3)
-                let exact = kind == "add" ? x + y : kind == "sub" ? x - y : x * y
+                let exact = op == .AddOverflow ? x + y : op == .SubOverflow ? x - y : x * y
                 return Answer(SilInterpreter.pair(SilInterpreter.narrowBig(SilInterpreter.wrapped(exact, bits, signed), type), exact < low || exact > high))
             }
-            case "add_saturating", "sub_saturating" => {
+            case .AddSaturating, .SubSaturating => {
                 let y = try SilInterpreter.big(operands[1])
-                let exact = op.slice(from: 0, to: 3) == "add" ? x + y : x - y
+                let exact = op == .AddSaturating ? x + y : x - y
                 let clamped = exact < low ? low : exact > high ? high : exact
                 return Answer(SilInterpreter.narrowBig(clamped, type))
             }
-            case "mul_high" => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped((x * (try SilInterpreter.big(operands[1]))) >> bits, bits, signed), type))
-            default         => return none
+            case .MulHigh => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped((x * (try SilInterpreter.big(operands[1]))) >> bits, bits, signed), type))
+            default       => return none
         }
     }
 
     /// A float's intrinsic, at its own width: F16 through the float or double
     /// that holds its every value exactly.
-    static fn floatIntrinsic(_ op: String, _ type: SilType, _ _bits: Int, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
+    static fn floatIntrinsic(_ op: NumericIntrinsic, _ type: SilType, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
         let x = SilInterpreter.real(operands[0])
-        let y = operands.count > 1 && op != "scale" ? SilInterpreter.real(operands[1]) : F64(0)
+        let y = operands.count > 1 && op != .Scale ? SilInterpreter.real(operands[1]) : F64(0)
         match op {
-            case "sqrt"       => return Answer(SilInterpreter.realOf(x.squareRoot(), type))
-            case "floor"      => return Answer(SilInterpreter.realOf(x.floor(), type))
-            case "ceil"       => return Answer(SilInterpreter.realOf(x.ceiling(), type))
-            case "trunc"      => return Answer(SilInterpreter.realOf(x.truncated(), type))
-            case "round"      => return Answer(SilInterpreter.realOf(x.rounded(), type))
-            case "round_even" => return Answer(SilInterpreter.realOf(x.roundedToNearestOrEven(), type))
-            case "copysign"   => return Answer(SilInterpreter.realOf(x.copySign(y), type))
-            case "minimum"    => return Answer(SilInterpreter.realOf(x.minimum(y), type))
-            case "maximum"    => return Answer(SilInterpreter.realOf(x.maximum(y), type))
-            case "remainder"  => return Answer(SilInterpreter.realOf(x.remainder(dividingBy: y), type))
+            case .Sqrt      => return Answer(SilInterpreter.realOf(x.squareRoot(), type))
+            case .Floor     => return Answer(SilInterpreter.realOf(x.floor(), type))
+            case .Ceil      => return Answer(SilInterpreter.realOf(x.ceiling(), type))
+            case .Trunc     => return Answer(SilInterpreter.realOf(x.truncated(), type))
+            case .Round     => return Answer(SilInterpreter.realOf(x.rounded(), type))
+            case .RoundEven => return Answer(SilInterpreter.realOf(x.roundedToNearestOrEven(), type))
+            case .Copysign  => return Answer(SilInterpreter.realOf(x.copySign(y), type))
+            case .Minimum   => return Answer(SilInterpreter.realOf(x.minimum(y), type))
+            case .Maximum   => return Answer(SilInterpreter.realOf(x.maximum(y), type))
+            case .Remainder => return Answer(SilInterpreter.realOf(x.remainder(dividingBy: y), type))
 
             // An F16's product is exact in a double and so is the sum, which
             // is then rounded once; an F32's needs its own fused operation.
-            case "fma" => {
+            case .Fma => {
                 if type == .f32 {
                     return Answer((operands[0]! as! F32).fusedMultiplyAdd(operands[1]! as! F32, operands[2]! as! F32))
                 }
@@ -3810,7 +3991,7 @@ extension SilInterpreter {
                 return Answer(SilInterpreter.realOf(x.fusedMultiplyAdd(y, SilInterpreter.real(operands[2])), type))
             }
 
-            case "scale" => {
+            case .Scale => {
                 var power = SilInterpreter.integer(operands[1])
                 if power < -100000 {
                     power = -100000
@@ -3820,14 +4001,14 @@ extension SilInterpreter {
 
                 return Answer(SilInterpreter.realOf(x.scaled(byPowerOfTwo: power), type))
             }
-            case "exponent" => {
+            case .Exponent => {
                 if x == 0 {
                     return Answer(Int.min)
                 }
 
                 return Answer(x.isFinite ? x.exponent : Int.max)
             }
-            case "next_up" => {
+            case .NextUp => {
                 if let h = operands[0] as? F16 {
                     return Answer(h.nextUp)
                 }
@@ -3858,7 +4039,7 @@ extension SilInterpreter {
     static fn bytesWidth(_ type: SilType) -> Int => SilType.integerInfo(type)!.bits / 8
 
     /// An integer's bytes reversed, and a float's bits as an integer and
-    /// back, on the values as the interpreter holds them (see 'numeric').
+    /// back, on the values as the interpreter holds them (see 'arithmetic').
     static fn byteOrder(_ name: String, _ operands: AnyValue[]) -> Answer? {
         if operands.count != 1 {
             return none
@@ -3912,38 +4093,8 @@ extension SilInterpreter {
         return none
     }
 
-    /// The sized integers, F32 and F16, as the native code computes them:
-    /// through I128 (BigInt for the 128-bit types), trapping where the
-    /// result does not fit. A U64 or UInt is held as a U64, an I128 as an
-    /// I128, a U128 as a U128, any other integer as an Int; an F32 as an F32
-    /// and an F16 as an F16.
-    static fn numeric(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
-        if name.hasPrefix("convert_") {
-            let parts = name.split(separator: '_')
-            if name == "convert_Int_F64" || name == "convert_F64_Int" || parts.count < 3 {
-                return none
-            }
-
-            guard let from = SilInterpreter.numberNamed(parts[1]), let to = SilInterpreter.numberNamed(parts[2]) else {
-                return none
-            }
-
-            return Answer(try SilInterpreter.convertNumber(operands[0], from, to))
-        }
-
-        if name.hasPrefix("wrap_") {
-            let parts = name.split(separator: '_')
-            if parts.count >= 3, let from = SilInterpreter.numberNamed(parts[1]), let to = SilInterpreter.numberNamed(parts[2]) {
-                return Answer(try SilInterpreter.wrapNumber(operands[0], from, to))
-            }
-
-            return none
-        }
-
-        if name.hasPrefix(SilBuiltins.wrappingPrefix) {
-            return try SilInterpreter.wrapping(name, operands)
-        }
-
+    /// How far an operation has overflowed (VersionLoops.DeferOverflow).
+    static fn overflow(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
         // The first iteration an operation overflowed in (VersionLoops.DeferOverflow).
         if name.hasPrefix("overflow_at_"), let overflowing = SilInterpreter.numberNamed(name.slice(from: 16, to: name.count)) {
             let width = SilType.integerInfo(overflowing)!.bits
@@ -3982,20 +4133,20 @@ extension SilInterpreter {
             return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped((try SilInterpreter.big(operands[2])) | overflowBits, width, true), wrappedType))
         }
 
-        let separator = SilInterpreter.lastIndexOf('_', name)
-        if separator < 0 {
-            return none
+        return none
+    }
+
+    /// The sized integers, F32 and F16, as the native code computes them:
+    /// through I128 (BigInt for the 128-bit types), trapping where the
+    /// result does not fit. A U64 or UInt is held as a U64, an I128 as an
+    /// I128, a U128 as a U128, any other integer as an Int; an F32 as an F32
+    /// and an F16 as an F16.
+    static fn arithmetic(_ op: ArithmeticOperation, _ type: SilType, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
+        match op {
+            case .WrappingAdd, .WrappingSub, .WrappingMul, .WrappingNeg, .WrappingAbs => return try SilInterpreter.wrapping(op, type, operands)
+            default                                                                   => { }
         }
 
-        guard let type = SilInterpreter.numberNamed(name.slice(from: separator + 1, to: name.count)) else {
-            return none
-        }
-
-        if type == .int || type == .f64 {
-            return none
-        }
-
-        let op = name.slice(from: 0, to: separator)
         if type == .f32 || type == .f16 || type == .bf16 {
             // An F16 or a BF16 is computed as a float and rounded back, which
             // gives the value each operation would: a float has room enough
@@ -4003,22 +4154,22 @@ extension SilInterpreter {
             let a = SilInterpreter.single(operands[0])
             let b = operands.count > 1 ? SilInterpreter.single(operands[1]) : F32(0)
             match op {
-                case "add"    => return Answer(SilInterpreter.singleOf(a + b, type))
-                case "sub"    => return Answer(SilInterpreter.singleOf(a - b, type))
-                case "mul"    => return Answer(SilInterpreter.singleOf(a * b, type))
-                case "div"    => return Answer(SilInterpreter.singleOf(a / b, type))
-                case "rem"    => return Answer(SilInterpreter.singleOf(a.truncatingRemainder(dividingBy: b), type))
-                case "neg"    => return Answer(SilInterpreter.singleOf(-a, type))
-                case "abs"    => return Answer(SilInterpreter.singleOf(a.abs(), type))
-                case "min"    => return Answer(SilInterpreter.singleOf(a.isNaN ? b : b.isNaN ? a : a.minimum(b), type))
-                case "max"    => return Answer(SilInterpreter.singleOf(a.isNaN ? b : b.isNaN ? a : a.maximum(b), type))
-                case "cmp_eq" => return Answer(a == b)
-                case "cmp_ne" => return Answer(a != b)
-                case "cmp_lt" => return Answer(a < b)
-                case "cmp_le" => return Answer(a <= b)
-                case "cmp_gt" => return Answer(a > b)
-                case "cmp_ge" => return Answer(a >= b)
-                default       => return none
+                case .Add            => return Answer(SilInterpreter.singleOf(a + b, type))
+                case .Sub            => return Answer(SilInterpreter.singleOf(a - b, type))
+                case .Mul            => return Answer(SilInterpreter.singleOf(a * b, type))
+                case .Div            => return Answer(SilInterpreter.singleOf(a / b, type))
+                case .Rem            => return Answer(SilInterpreter.singleOf(a.truncatingRemainder(dividingBy: b), type))
+                case .Neg            => return Answer(SilInterpreter.singleOf(-a, type))
+                case .Abs            => return Answer(SilInterpreter.singleOf(a.abs(), type))
+                case .Min            => return Answer(SilInterpreter.singleOf(a.isNaN ? b : b.isNaN ? a : a.minimum(b), type))
+                case .Max            => return Answer(SilInterpreter.singleOf(a.isNaN ? b : b.isNaN ? a : a.maximum(b), type))
+                case .Equal          => return Answer(a == b)
+                case .NotEqual       => return Answer(a != b)
+                case .Less           => return Answer(a < b)
+                case .LessOrEqual    => return Answer(a <= b)
+                case .Greater        => return Answer(a > b)
+                case .GreaterOrEqual => return Answer(a >= b)
+                default              => return none
             }
         }
 
@@ -4030,39 +4181,39 @@ extension SilInterpreter {
         let x = try SilInterpreter.wide(operands[0])
         let y = operands.count > 1 ? try SilInterpreter.wide(operands[1]) : I128(0)
         match op {
-            case "add" => return Answer(try SilInterpreter.fit(x + y, bits, signed, type))
-            case "sub" => return Answer(try SilInterpreter.fit(x - y, bits, signed, type))
-            case "mul" => return Answer(try SilInterpreter.fit(x &* y, bits, signed, type))
-            case "neg" => return Answer(try SilInterpreter.fit(-x, bits, signed, type))
-            case "abs" => return Answer(try SilInterpreter.fit(x < 0 ? -x : x, bits, signed, type))
-            case "div", "rem" => {
+            case .Add => return Answer(try SilInterpreter.fit(x + y, bits, signed, type))
+            case .Sub => return Answer(try SilInterpreter.fit(x - y, bits, signed, type))
+            case .Mul => return Answer(try SilInterpreter.fit(x &* y, bits, signed, type))
+            case .Neg => return Answer(try SilInterpreter.fit(-x, bits, signed, type))
+            case .Abs => return Answer(try SilInterpreter.fit(x < 0 ? -x : x, bits, signed, type))
+            case .Div, .Rem => {
                 if y == 0 {
                     throw SilTrap("division by zero")
                 }
 
-                return Answer(try SilInterpreter.fit(op == "div" ? x / y : x % y, bits, signed, type))
+                return Answer(try SilInterpreter.fit(op == .Div ? x / y : x % y, bits, signed, type))
             }
-            case "shl", "shr" => {
+            case .Shl, .Shr => {
                 if y < 0 || y >= I128(bits) {
                     throw SilTrap("shift out of range")
                 }
 
                 let by = Int.truncating(y)
-                return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(op == "shl" ? x << by : x >> by, bits, signed), type))
+                return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(op == .Shl ? x << by : x >> by, bits, signed), type))
             }
-            case "and"    => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(x & y, bits, signed), type))
-            case "or"     => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(x | y, bits, signed), type))
-            case "xor"    => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(x ^ y, bits, signed), type))
-            case "not"    => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(~x, bits, signed), type))
-            case "min"    => return Answer(SilInterpreter.narrow(x < y ? x : y, type))
-            case "max"    => return Answer(SilInterpreter.narrow(x < y ? y : x, type))
-            case "cmp_eq" => return Answer(x == y)
-            case "cmp_ne" => return Answer(x != y)
-            case "cmp_lt" => return Answer(x < y)
-            case "cmp_le" => return Answer(x <= y)
-            case "cmp_gt" => return Answer(x > y)
-            case "cmp_ge" => return Answer(x >= y)
-            default       => return none
+            case .And            => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(x & y, bits, signed), type))
+            case .Or             => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(x | y, bits, signed), type))
+            case .Xor            => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(x ^ y, bits, signed), type))
+            case .Not            => return Answer(SilInterpreter.narrow(SilInterpreter.wrapped(~x, bits, signed), type))
+            case .Min            => return Answer(SilInterpreter.narrow(x < y ? x : y, type))
+            case .Max            => return Answer(SilInterpreter.narrow(x < y ? y : x, type))
+            case .Equal          => return Answer(x == y)
+            case .NotEqual       => return Answer(x != y)
+            case .Less           => return Answer(x < y)
+            case .LessOrEqual    => return Answer(x <= y)
+            case .Greater        => return Answer(x > y)
+            case .GreaterOrEqual => return Answer(x >= y)
+            default              => return none
         }
     }
 
@@ -4105,28 +4256,18 @@ extension SilInterpreter {
     /// 'wrapping_add_I32' and the rest, which a build with 'overflow-checks
     /// = false' has in place of the trapping operations: the exact result,
     /// keeping the type's low bits.
-    static fn wrapping(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
-        let separator = SilInterpreter.lastIndexOf('_', name)
-        let typeName = name.slice(from: separator + 1, to: name.count)
-        guard let type = SilType.integers.first(where: { $0.description == typeName }) else {
-            return none
-        }
-
-        if separator <= SilBuiltins.wrappingPrefix.count {
-            return none
-        }
-
+    static fn wrapping(_ op: ArithmeticOperation, _ type: SilType, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
         let (bits, signed) = SilType.integerInfo(type)!
         let x = try SilInterpreter.big(operands[0])
         let y = operands.count > 1 ? try SilInterpreter.big(operands[1]) : BigInt(0)
         var exact: BigInt
-        match name.slice(from: SilBuiltins.wrappingPrefix.count, to: separator) {
-            case "add" => exact = x + y
-            case "sub" => exact = x - y
-            case "mul" => exact = x * y
-            case "neg" => exact = -x
-            case "abs" => exact = x.magnitude
-            default    => return none
+        match op {
+            case .WrappingAdd => exact = x + y
+            case .WrappingSub => exact = x - y
+            case .WrappingMul => exact = x * y
+            case .WrappingNeg => exact = -x
+            case .WrappingAbs => exact = x.magnitude
+            default           => return none
         }
 
         return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(exact, bits, signed), type))
@@ -4134,43 +4275,43 @@ extension SilInterpreter {
 
     /// An I128 or U128 operation: Numeric's, over BigInt, which holds a
     /// U128's every value.
-    static fn numeric128(_ op: String, _ type: SilType, _ signed: Bool, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
+    static fn numeric128(_ op: ArithmeticOperation, _ type: SilType, _ signed: Bool, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
         let x = try SilInterpreter.big(operands[0])
         let y = operands.count > 1 ? try SilInterpreter.big(operands[1]) : BigInt(0)
         match op {
-            case "add" => return Answer(try SilInterpreter.fitBig(x + y, signed, type))
-            case "sub" => return Answer(try SilInterpreter.fitBig(x - y, signed, type))
-            case "mul" => return Answer(try SilInterpreter.fitBig(x * y, signed, type))
-            case "neg" => return Answer(try SilInterpreter.fitBig(-x, signed, type))
-            case "abs" => return Answer(try SilInterpreter.fitBig(x.magnitude, signed, type))
-            case "div", "rem" => {
+            case .Add => return Answer(try SilInterpreter.fitBig(x + y, signed, type))
+            case .Sub => return Answer(try SilInterpreter.fitBig(x - y, signed, type))
+            case .Mul => return Answer(try SilInterpreter.fitBig(x * y, signed, type))
+            case .Neg => return Answer(try SilInterpreter.fitBig(-x, signed, type))
+            case .Abs => return Answer(try SilInterpreter.fitBig(x.magnitude, signed, type))
+            case .Div, .Rem => {
                 if y.isZero {
                     throw SilTrap("division by zero")
                 }
 
-                return Answer(try SilInterpreter.fitBig(op == "div" ? x / y : x % y, signed, type))
+                return Answer(try SilInterpreter.fitBig(op == .Div ? x / y : x % y, signed, type))
             }
-            case "shl", "shr" => {
+            case .Shl, .Shr => {
                 if y < BigInt(0) || y >= BigInt(128) {
                     throw SilTrap("shift out of range")
                 }
 
                 let by = Int.truncating(y.wideBitPattern)
-                return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(op == "shl" ? x << by : x >> by, 128, signed), type))
+                return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(op == .Shl ? x << by : x >> by, 128, signed), type))
             }
-            case "and"    => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(x & y, 128, signed), type))
-            case "or"     => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(x | y, 128, signed), type))
-            case "xor"    => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(x ^ y, 128, signed), type))
-            case "not"    => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(~x, 128, signed), type))
-            case "min"    => return Answer(SilInterpreter.narrowBig(x < y ? x : y, type))
-            case "max"    => return Answer(SilInterpreter.narrowBig(x < y ? y : x, type))
-            case "cmp_eq" => return Answer(x == y)
-            case "cmp_ne" => return Answer(x != y)
-            case "cmp_lt" => return Answer(x < y)
-            case "cmp_le" => return Answer(x <= y)
-            case "cmp_gt" => return Answer(x > y)
-            case "cmp_ge" => return Answer(x >= y)
-            default       => return none
+            case .And            => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(x & y, 128, signed), type))
+            case .Or             => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(x | y, 128, signed), type))
+            case .Xor            => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(x ^ y, 128, signed), type))
+            case .Not            => return Answer(SilInterpreter.narrowBig(SilInterpreter.wrapped(~x, 128, signed), type))
+            case .Min            => return Answer(SilInterpreter.narrowBig(x < y ? x : y, type))
+            case .Max            => return Answer(SilInterpreter.narrowBig(x < y ? y : x, type))
+            case .Equal          => return Answer(x == y)
+            case .NotEqual       => return Answer(x != y)
+            case .Less           => return Answer(x < y)
+            case .LessOrEqual    => return Answer(x <= y)
+            case .Greater        => return Answer(x > y)
+            case .GreaterOrEqual => return Answer(x >= y)
+            default              => return none
         }
     }
 
@@ -4790,126 +4931,129 @@ extension SilInterpreter {
         return value
     }
 
-    /// The Int builtins, the F64 and Bool ones, on the values the
-    /// interpreter holds; any other is a trap.
-    static fn builtin(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+    /// Arithmetic of Ints, on the values the interpreter holds.
+    static fn arithmeticOfInt(_ op: ArithmeticOperation, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
         if operands.count == 2, let a = operands[0] as? Int, let b = operands[1] as? Int {
-            match name {
-                case "add_Int"          => return try SilInterpreter.checked(a.overflowingAdd(b))
-                case "wrapping_add_Int" => return a &+ b
-                case "wrapping_sub_Int" => return a &- b
-                case "wrapping_mul_Int" => return a &* b
-                case "sub_Int"          => return try SilInterpreter.checked(a.overflowingSub(b))
-                case "mul_Int"          => return try SilInterpreter.checked(a.overflowingMul(b))
-                case "div_Int" => {
+            match op {
+                case .Add         => return Answer(try SilInterpreter.checked(a.overflowingAdd(b)))
+                case .WrappingAdd => return Answer(a &+ b)
+                case .WrappingSub => return Answer(a &- b)
+                case .WrappingMul => return Answer(a &* b)
+                case .Sub         => return Answer(try SilInterpreter.checked(a.overflowingSub(b)))
+                case .Mul         => return Answer(try SilInterpreter.checked(a.overflowingMul(b)))
+                case .Div => {
                     if b == 0 {
                         throw SilTrap("division by zero")
                     }
 
-                    return try SilInterpreter.checked(a.overflowingDiv(b))
+                    return Answer(try SilInterpreter.checked(a.overflowingDiv(b)))
                 }
-                case "rem_Int" => {
+                case .Rem => {
                     if b == 0 {
                         throw SilTrap("division by zero")
                     }
 
-                    return try SilInterpreter.checked(a.overflowingRem(b))
+                    return Answer(try SilInterpreter.checked(a.overflowingRem(b)))
                 }
-                case "and_Int" => return a & b
-                case "or_Int"  => return a | b
-                case "xor_Int" => return a ^ b
-                case "shl_Int" => {
+                case .And => return Answer(a & b)
+                case .Or  => return Answer(a | b)
+                case .Xor => return Answer(a ^ b)
+                case .Shl => {
                     if b < 0 || b > 63 {
                         throw SilTrap("shift out of range")
                     }
 
-                    return a << b
+                    return Answer(a << b)
                 }
-                case "shr_Int" => {
+                case .Shr => {
                     if b < 0 || b > 63 {
                         throw SilTrap("shift out of range")
                     }
 
-                    return a >> b
+                    return Answer(a >> b)
                 }
-                case "min_Int"    => return a < b ? a : b
-                case "max_Int"    => return a < b ? b : a
-                case "cmp_eq_Int" => return a == b
-                case "cmp_ne_Int" => return a != b
-                case "cmp_lt_Int" => return a < b
-                case "cmp_le_Int" => return a <= b
-                case "cmp_gt_Int" => return a > b
-                case "cmp_ge_Int" => return a >= b
-                default           => { }
+                case .Min            => return Answer(a < b ? a : b)
+                case .Max            => return Answer(a < b ? b : a)
+                case .Equal          => return Answer(a == b)
+                case .NotEqual       => return Answer(a != b)
+                case .Less           => return Answer(a < b)
+                case .LessOrEqual    => return Answer(a <= b)
+                case .Greater        => return Answer(a > b)
+                case .GreaterOrEqual => return Answer(a >= b)
+                default              => { }
             }
         }
 
-        if operands.count == 3, name == "select_Int", let c = operands[0] as? Bool, let a = operands[1] as? Int, let b = operands[2] as? Int {
-            return c ? a : b
+        if operands.count == 3, op == .Select, let c = operands[0] as? Bool, let a = operands[1] as? Int, let b = operands[2] as? Int {
+            return Answer(c ? a : b)
         }
 
         if operands.count == 1, let a = operands[0] as? Int {
-            match name {
-                case "neg_Int"         => return try SilInterpreter.checked(a.overflowingNeg())
-                case "not_Int"         => return ~a
-                case "abs_Int"         => return try SilInterpreter.checked(a.overflowingAbs())
-                case "convert_Int_F64" => return F64(a)
-                default                => { }
+            match op {
+                case .Neg         => return Answer(try SilInterpreter.checked(a.overflowingNeg()))
+                case .Not         => return Answer(~a)
+                case .Abs         => return Answer(try SilInterpreter.checked(a.overflowingAbs()))
+                case .WrappingNeg => return Answer(a.wrappingNeg())
+                case .WrappingAbs => return Answer(a.wrappingAbs())
+                default           => { }
             }
         }
 
+        return none
+    }
+
+    /// Arithmetic of F64s.
+    static fn arithmeticOfF64(_ op: ArithmeticOperation, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
         if operands.count == 2, let a = operands[0] as? F64, let b = operands[1] as? F64 {
-            match name {
-                case "add_F64" => return a + b
-                case "sub_F64" => return a - b
-                case "mul_F64" => return a * b
-                case "div_F64" => return a / b
-                case "rem_F64" => return a.truncatingRemainder(dividingBy: b)
+            match op {
+                case .Add => return Answer(a + b)
+                case .Sub => return Answer(a - b)
+                case .Mul => return Answer(a * b)
+                case .Div => return Answer(a / b)
+                case .Rem => return Answer(a.truncatingRemainder(dividingBy: b))
 
                 // C's fmin and fmax: a NaN operand gives the other one.
-                case "min_F64"    => return a.isNaN ? b : b.isNaN ? a : a.minimum(b)
-                case "max_F64"    => return a.isNaN ? b : b.isNaN ? a : a.maximum(b)
-                case "cmp_eq_F64" => return a == b
-                case "cmp_ne_F64" => return a != b
-                case "cmp_lt_F64" => return a < b
-                case "cmp_le_F64" => return a <= b
-                case "cmp_gt_F64" => return a > b
-                case "cmp_ge_F64" => return a >= b
-                default           => { }
+                case .Min            => return Answer(a.isNaN ? b : b.isNaN ? a : a.minimum(b))
+                case .Max            => return Answer(a.isNaN ? b : b.isNaN ? a : a.maximum(b))
+                case .Equal          => return Answer(a == b)
+                case .NotEqual       => return Answer(a != b)
+                case .Less           => return Answer(a < b)
+                case .LessOrEqual    => return Answer(a <= b)
+                case .Greater        => return Answer(a > b)
+                case .GreaterOrEqual => return Answer(a >= b)
+                default              => { }
             }
         }
 
         if operands.count == 1, let a = operands[0] as? F64 {
-            match name {
-                case "neg_F64" => return -a
-                case "abs_F64" => return a.abs()
-                case "convert_F64_Int" => {
-                    if a >= -9.2233720368547758e18 && a < 9.2233720368547758e18 {
-                        return Int(a)
-                    }
-
-                    throw SilTrap("F64 does not fit in Int")
-                }
-                default => { }
+            match op {
+                case .Neg => return Answer(-a)
+                case .Abs => return Answer(a.abs())
+                default   => { }
             }
         }
 
+        return none
+    }
+
+    /// Logic on Bools.
+    static fn logic(_ op: ArithmeticOperation, _ operands: AnyValue[]) -> Answer? {
         if operands.count == 2, let a = operands[0] as? Bool, let b = operands[1] as? Bool {
-            match name {
-                case "and_Bool"    => return a && b
-                case "or_Bool"     => return a || b
-                case "xor_Bool"    => return a != b
-                case "cmp_eq_Bool" => return a == b
-                case "cmp_ne_Bool" => return a != b
-                default            => { }
+            match op {
+                case .And      => return Answer(a && b)
+                case .Or       => return Answer(a || b)
+                case .Xor      => return Answer(a != b)
+                case .Equal    => return Answer(a == b)
+                case .NotEqual => return Answer(a != b)
+                default        => { }
             }
         }
 
-        if operands.count == 1, name == "not_Bool", let a = operands[0] as? Bool {
-            return !a
+        if operands.count == 1, op == .Not, let a = operands[0] as? Bool {
+            return Answer(!a)
         }
 
-        throw SilTrap("builtin \"\(name)\" cannot take these operands")
+        return none
     }
 
     /// An operation's result, or the trap its overflow is: the C#'s Wrap.

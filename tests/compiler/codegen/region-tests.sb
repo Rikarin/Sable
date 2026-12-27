@@ -8253,3 +8253,283 @@ fn turns() {
 }
 @main
 fn main() { }
+//=== a-region-lent-to-a-block-is-not-allocated-in-by-another-name
+//@ run: run
+//@ agree: interpret
+module Test
+
+struct Node { var label: String }
+
+@main
+fn main() {
+    let n = 41
+    region pool {
+        let other = pool
+        var last = pool.alloc(Node(label: "first \(n)"))
+        region frame = pool {
+            print(frame.alloc(Node(label: "in the block")).label)
+            last = other.alloc(Node(label: "second \(n)"))
+        }
+        print(last.label)
+    }
+}
+//=== a-region-lent-to-a-block-is-not-allocated-in-by-another-name-release
+//@ run: run -O3
+module Test
+
+struct Node { var v: Int }
+
+@main
+fn main() {
+    region pool {
+        let other = pool
+        var last = pool.alloc(Node(v: 1))
+        region frame = pool {
+            last = other.alloc(Node(v: 41))
+        }
+        print(last.v)
+    }
+}
+//=== a-region-lent-by-a-structs-field-is-not-allocated-in-by-its-own-name
+//@ run: run
+//@ agree: interpret
+module Test
+
+struct Node { var v: Int }
+struct Holder { let r: Region }
+
+@main
+fn main() {
+    region pool {
+        let h = Holder(r: pool)
+        var last = pool.alloc(Node(v: 1))
+        region frame = h.r {
+            last = pool.alloc(Node(v: 41))
+        }
+        print(last.v)
+    }
+}
+//=== a-region-lent-to-a-block-is-not-allocated-in-by-a-structs-field
+//@ run: run
+//@ agree: interpret
+module Test
+
+struct Node { var v: Int }
+struct Holder { let r: Region }
+
+@main
+fn main() {
+    region pool {
+        let h = Holder(r: pool)
+        var last = pool.alloc(Node(v: 1))
+        region frame = pool {
+            last = h.r.alloc(Node(v: 41))
+        }
+        print(last.v)
+    }
+}
+//=== a-region-lent-to-a-block-is-not-allocated-in-by-a-function-that-has-it
+//@ run: run
+//@ agree: interpret
+module Test
+
+struct Node { var v: Int }
+struct Holder { let r: Region }
+
+fn put(_ h: Holder, _ v: Int) -> Int => h.r.alloc(Node(v: v)).v
+
+@main
+fn main() {
+    region pool {
+        let h = Holder(r: pool)
+        print(put(h, 1))
+        region frame = pool {
+            print(frame.alloc(Node(v: 2)).v)
+            print(put(h, 3))
+        }
+    }
+}
+//=== a-region-lent-to-a-block-is-not-allocated-in-from-an-array-a-tuple-or-an-optional
+//@ run: run
+module Test
+
+import Sable.Diagnostics
+
+struct Node { var v: Int }
+
+fn tries(_ what: String, _ allocate: () -> Int) {
+    do {
+        print("\(what) \(try Task.catchingPanic { allocate() })")
+    } catch {
+        print("\(what) traps")
+    }
+}
+
+@main
+fn main() {
+    region pool {
+        let array = [pool]
+        let tuple = (pool, 1)
+        let maybe: Region? = pool
+        region frame = pool {
+            tries("array") { array[0].alloc(Node(v: 2)).v }
+            tries("tuple") { tuple.0.alloc(Node(v: 3)).v }
+            tries("optional") { maybe!.alloc(Node(v: 4)).v }
+            tries("frame") { frame.alloc(Node(v: 5)).v }
+        }
+        tries("array") { array[0].alloc(Node(v: 2)).v }
+    }
+}
+//=== a-region-lent-to-a-block-is-not-reset-by-another-name
+//@ run: run
+//@ agree: interpret
+module Test
+
+struct Node { var v: Int }
+
+@main
+fn main() {
+    region pool {
+        let other = pool
+        region frame = pool {
+            let kept = frame.alloc(Node(v: 1))
+            other.reset()
+            print(kept.v)
+        }
+    }
+}
+//=== a-region-lent-to-a-block-is-not-lent-again
+//@ run: run
+//@ agree: interpret
+module Test
+
+struct Node { var v: Int }
+
+@main
+fn main() {
+    region pool {
+        let other = pool
+        region frame = pool {
+            region second = other {
+                print(second.alloc(Node(v: 1)).v)
+            }
+        }
+    }
+}
+//=== a-blocks-region-is-not-kept-past-the-block
+//@ run: check
+module Test
+
+struct Node { var v: Int }
+struct Holder { var r: Region }
+
+fn main() {
+    region pool {
+        var other = pool
+        var h = Holder(r: pool)
+        var last = pool.alloc(Node(v: 1))
+        region frame = pool {
+            other = frame
+            last = other.alloc(Node(v: 2))
+        }
+        print(last.v)
+        region second = pool {
+            h.r = second
+            last = h.r.alloc(Node(v: 3))
+        }
+        print(last.v)
+    }
+}
+//=== blocks-of-a-region-give-back-what-they-took-and-no-more
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_REGIONS=1
+module Test
+
+final class Noisy {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("\(name) gone") }
+}
+
+struct Node { var v: Int; var held: Noisy? }
+
+fn early(_ pool: Region, _ stop: Bool) -> Int {
+    region frame = pool {
+        let one = frame.alloc(Node(v: 5, held: Noisy("early")))
+        if stop {
+            return one.v
+        }
+    }
+    return 0
+}
+
+@main
+fn main() {
+    region pool {
+        let first = pool.alloc(Node(v: 1, held: Noisy("first")))
+        for i in 0..<2 {
+            region frame = pool {
+                let a = frame.alloc(Node(v: 10 + i, held: Noisy("a\(i)")))
+                region inner = frame {
+                    let b = inner.alloc(Node(v: 20 + i, held: Noisy("b\(i)")))
+                    print("\(first.v) \(a.v) \(b.v)")
+                }
+                let c = frame.alloc(Node(v: 30 + i, held: Noisy("c\(i)")))
+                print("\(a.v) \(c.v)")
+            }
+        }
+        region frame = pool {
+            for i in 0..<3 {
+                _ = frame.alloc(Node(v: i, held: Noisy("turn \(i)")))
+                frame.reset()
+            }
+            let big = frame.alloc(Int[]())
+            for i in 0..<2000 { big.append(i) }
+            frame.reset()
+            print("after a block's reset \(first.v)")
+        }
+        print(early(pool, true) + early(pool, false))
+        let next = pool.alloc(Node(v: 2, held: none))
+        print("\(first.v) \(next.v)")
+    }
+}
+//=== a-region-lent-to-a-block-a-caught-panic-left-is-the-programs-again
+//@ run: run
+//@ agree: interpret
+module Test
+
+import Sable.Diagnostics
+
+struct Node { var v: Int; var label: String }
+
+fn fails(in pool: Region) {
+    region frame = pool {
+        region inner = frame {
+            _ = inner.alloc(Node(v: 2, label: "inner"))
+            let kept = inner.alloc(Int[]())
+            kept.append(1)
+            fatalError("gave up")
+        }
+    }
+}
+
+@main
+fn main() {
+    region pool {
+        let first = pool.alloc(Node(v: 1, label: "first"))
+        do {
+            try Task.catchingPanic { fails(in: pool) }
+        } catch {
+            print("caught")
+        }
+
+        let next = pool.alloc(Node(v: 3, label: "next"))
+        print("\(first.label) \(next.label)")
+        region frame = pool {
+            print(frame.alloc(Node(v: 4, label: "again")).label)
+        }
+        pool.reset()
+        print(pool.alloc(Node(v: 5, label: "reset")).label)
+    }
+}

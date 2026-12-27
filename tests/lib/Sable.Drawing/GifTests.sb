@@ -342,6 +342,57 @@ fn theLimitsAreKept() {
     expectThrows(ImageError.TooLarge(width: 2000, height: 1)) { _ = try Gif.decode(wide, limits: ImageLimits(maximumWidth: 1000)) as Image<Rgba8> }
 }
 
+@test
+fn imagesOfNoDataTakeNoMemoryEach() throws(ImageError) {
+    // Each says it is of 4096 by 4096 and has no pixel, in 19 bytes.
+    let empty = image(4096, 4096, [])
+    var parts = [header(4096, 4096, [black, white])]
+    for k in 0..<2000 {
+        parts.append(control(disposal: k % 4))
+        parts.append(empty)
+    }
+
+    parts.append(control(delay: 1))
+    parts.append(image(1, 1, [1]))
+    let bytes = gif(parts)
+    var decoded: Image<L8>? = none
+    let made = allocations { decoded = try? Gif.decode(bytes) }
+    expect(decoded?[0, 0] != L8(value: 0))
+    expect(made < 200, "\(made) allocations")
+}
+
+@test
+fn imagesClearedWithoutEndAreRefused() {
+    // Two pixels far apart make the whole screen one drawn on, and an
+    // image of no data clears it: 4 million pixels for each 80 bytes.
+    let colors = [black, white]
+    var parts = [header(2048, 2048, colors)]
+    for _ in 0..<17 {
+        parts.append(image(1, 1, [1]))
+        parts.append(image(1, 1, [1], x: 2047, y: 2047))
+        parts.append(control(disposal: 2))
+        parts.append(image(2048, 2048, []))
+    }
+
+    parts.append(control(delay: 1))
+    parts.append(image(1, 1, [1]))
+    let bytes = gif(parts)
+    expectThrows(ImageError.Corrupt("images that clear more than 67108864 pixels together")) { _ = try Gif.decode(bytes, limits: ImageLimits(maximumBytes: 1 << 24)) as Image<L8> }
+}
+
+@test
+fn anImageIsPutBackWhereItWasClipped() throws(ImageError) {
+    // Interlaced, past the screen's right and bottom edges, and of fewer
+    // indices than it says: what it was drawn over comes back, row by row.
+    let colors = [black, white, red, [0, 0, 255]]
+    let under: U8[] = [0, 1, 2, 3, 1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2, 1, 1, 2, 2]
+    let before = try Gif.decode(gif([header(4, 5, colors), image(4, 5, under)])) as Image<Rgba8>
+    let over = image(4, 6, U8[](repeating: 1, count: 22), x: 1, y: 1, interlaced: true)
+    let animation = try Gif.decodeAnimation(gif([header(4, 5, colors), control(delay: 1), image(4, 5, under), control(delay: 1, disposal: 3), over, control(delay: 1), image(1, 1, [0])])) as Animation<Rgba8>
+    expect(animation.frames[1].image != before)
+    expect(animation.frames[2].image == before)
+}
+
 /// An image of noise in the colors given.
 fn noise(_ width: Int, _ height: Int, colors: Int, seed: U32 = 1) -> Image<Rgba8> {
     var state = seed
@@ -415,6 +466,29 @@ fn animationsComeBackFrameByFrame() throws(ImageError) {
     expect(read.loopCount == 65536)
     let once = try Gif.decodeAnimation(Gif.encodeAnimation(Animation(frames: frames, loopCount: 1))) as Animation<Rgba8>
     expect(once.loopCount == 1 && once.frames == frames)
+}
+
+@test
+fn aFrameIsOnlyWhatChangesWhereNoPixelIsCleared() throws(ImageError) {
+    // A square moved over noise, then nothing changed, then the last column
+    // and row.
+    let back = noise(60, 60, colors: 200, seed: 1)
+    var frames = (0..<8).map { k in
+        AnimationFrame(image: Image(width: 60, height: 60) { x, y in x >= 3 * k && x < 3 * k + 6 && y >= 7 && y < 13 ? Rgba8(r: 255, g: 0, b: 0) : back[x, y] }, delay: 0.1)
+    }
+
+    let one = Gif.encodeAnimation(Animation(frames: [frames[0]], loopCount: 0)).count
+    frames.append(frames[7])
+    var img = frames[7].image
+    img[59, 59] = Rgba8(r: 255, g: 0, b: 0)
+    frames.append(AnimationFrame(image: img, delay: 0.1))
+    let bytes = Gif.encodeAnimation(Animation(frames: frames, loopCount: 0))
+    expect((try Gif.decodeAnimation(bytes) as Animation<Rgba8>).frames == frames)
+    expect(bytes.count < 2 * one, "\(one) for a frame, \(bytes.count) for ten")
+    // A pixel made transparent after the others.
+    img[5, 5] = clear
+    frames.append(AnimationFrame(image: img, delay: 0.1))
+    expect((try Gif.decodeAnimation(Gif.encodeAnimation(Animation(frames: frames, loopCount: 0))) as Animation<Rgba8>).frames == frames)
 }
 
 @test

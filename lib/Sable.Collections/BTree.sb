@@ -21,6 +21,12 @@ module Sable.Collections
 // contradicts itself, or keys whose order changes in the tree, may lose a
 // key or put it out of order, but never have the tree read a hole (#3130).
 //
+// A value is taken out while a caller changes it by way of `d[key]!`, so that
+// the caller has it alone. Its slot is a hole until then, and 'lent' says
+// which: whatever reads the tree passes it over, as a panic in the change that
+// is caught leaves it so (docs/06, "Panics"). The next change of the tree
+// makes it again without the key.
+//
 // Insertion splits a full node on the way down (Cormen et al., 18.2), and
 // removal makes sure on the way down that each node it goes into has a key
 // to spare (18.3), borrowing one from a sibling or merging with it, so that
@@ -30,6 +36,19 @@ module Sable.Collections
 const bTreeDegree = 8
 const bTreeMostKeys = 2 * bTreeDegree - 1
 const bTreeMostChildren = 2 * bTreeDegree
+
+/// The way down to a key, or to the leaf it would be added in: the last node,
+/// and which key or child was taken in each node on the way, four bits a
+/// level, the last node's the lowest. With at least eight children to a node
+/// there is no memory for a tree of more levels than sixteen.
+struct BTreeWay {
+    var node: Int
+    var path: Int = 0
+
+    // How many bits of the path are above the last node's.
+    var depth: Int = 0
+    var found: Bool = false
+}
 
 struct BTree<Key: Comparable, Value> {
     var keys: Key[] = []
@@ -41,6 +60,10 @@ struct BTree<Key: Comparable, Value> {
     var sizes: Int[] = []
     var unused: Int[] = []
     var root: Int = -1
+
+    // Where the value is out, or -1. The root's size, and no other node's,
+    // is then without its key.
+    var lent: Int = -1
 
     var count: Int => root < 0 ? 0 : sizes[root]
 
@@ -116,15 +139,11 @@ struct BTree<Key: Comparable, Value> {
     mutating fn insertKey(_ n: Int, _ i: Int, _ key: Key, _ value: Value) {
         let at = place(n, i)
         let end = place(n, keyCount(n))
-        if at < end {
-            keys.rotate(from: at, to: end + 1, left: -1)
-            if BTree.hasValues {
-                values.rotate(from: at, to: end + 1, left: -1)
-            }
+        keys.fillHole(at: end, putting: key, at: at)
+        if BTree.hasValues {
+            values.fillHole(at: end, putting: value, at: at)
         }
 
-        keys[at] = key
-        values[at] = value
         counts[n] = counts[n] + 1
     }
 
@@ -135,11 +154,9 @@ struct BTree<Key: Comparable, Value> {
         let end = place(n, keyCount(n))
         let key = keys.take(at: at)
         let value = values.take(at: at)
-        if at + 1 < end {
-            keys.rotate(from: at, to: end, left: 1)
-            if BTree.hasValues {
-                values.rotate(from: at, to: end, left: 1)
-            }
+        keys.closeHole(at: at, upTo: end)
+        if BTree.hasValues {
+            values.closeHole(at: at, upTo: end)
         }
 
         counts[n] = counts[n] - 1
@@ -168,7 +185,7 @@ struct BTree<Key: Comparable, Value> {
         while n >= 0 {
             let (i, found) = locate(key, n)
             if found {
-                return true
+                return place(n, i) != lent
             }
 
             n = child(n, isLeaf(n) ? 0 : i)
@@ -182,7 +199,8 @@ struct BTree<Key: Comparable, Value> {
         while n >= 0 {
             let (i, found) = locate(key, n)
             if found {
-                return values[place(n, i)]
+                let at = place(n, i)
+                return at == lent ? none : values[at]
             }
 
             n = child(n, isLeaf(n) ? 0 : i)
@@ -193,6 +211,18 @@ struct BTree<Key: Comparable, Value> {
 
     /// The key and value of a rank, 0 the least.
     fn entry(rank: Int) -> (Key, Value) {
+        var at = slot(ofRank: rank)
+        if lent >= 0 {
+            at = slot(ofRank: rank + lentBelow(rank + 1))
+
+            precondition(at != lent, "the order of the keys contradicts itself")
+        }
+
+        return (keys[at], values[at])
+    }
+
+    /// Where the key of a rank is, one whose value is lent counted.
+    fn slot(ofRank rank: Int) -> Int {
         var n = root
         var r = rank
         while true {
@@ -200,29 +230,56 @@ struct BTree<Key: Comparable, Value> {
                 // One out of range is past the leaf's keys: a trap, as it
                 // would be of an array of them.
                 precondition(index: r, inBounds: keyCount(n))
-                return (keys[place(n, r)], values[place(n, r)])
+                return place(n, r)
             }
 
-            var j = 0
-            while true {
-                let below = sizes[child(n, j)]
-                if r < below {
-                    n = child(n, j)
-                    break
-                }
-
-                if r == below {
-                    return (keys[place(n, j)], values[place(n, j)])
-                }
-
-                r = r - below - 1
-                j = j + 1
+            let (j, below, found) = childHolding(r, n)
+            if found {
+                return place(n, j)
             }
+
+            n = child(n, j)
+            r = below
+        }
+    }
+
+    /// Where the key of a rank among those in the node, not a leaf, and below
+    /// it is: the child it is in and its rank there, or, with true, which of
+    /// the node's own keys it is.
+    @inline(always)
+    fn childHolding(_ rank: Int, _ n: Int) -> (Int, Int, Bool) {
+        var r = rank
+        var j = 0
+        while true {
+            let below = sizes[child(n, j)]
+            if r <= below {
+                return (j, r, r == below)
+            }
+
+            r = r - below - 1
+            j = j + 1
         }
     }
 
     /// How many keys are below the key, or, with 'orEqual', not above it.
     fn rank(of key: Key, orEqual: Bool) -> Int {
+        let rank = rankOfAny(key, orEqual: orEqual)
+        return lent < 0 ? rank : rank - lentBelow(rank)
+    }
+
+    /// The ranks of the keys between two bounds: that of the first, and the
+    /// one after the last's.
+    fn ranks(from lower: Key?, to upper: Key?, included: Bool) -> (Int, Int) {
+        let low = if let bound = lower { rank(of: bound, orEqual: false) } else { 0 }
+        let high = if let bound = upper { rank(of: bound, orEqual: included) } else { count }
+        return (low, high < low ? low : high)
+    }
+
+    /// 1 if the key whose value is lent has a lower rank, or 0.
+    fn lentBelow(_ rank: Int) -> Int => rankOfAny(keys[lent], orEqual: false) < rank ? 1 : 0
+
+    /// As 'rank(of:orEqual:)', a key whose value is lent counted.
+    fn rankOfAny(_ key: Key, orEqual: Bool) -> Int {
         var n = root
         var r = 0
         while n >= 0 {
@@ -252,40 +309,125 @@ struct BTree<Key: Comparable, Value> {
         return r
     }
 
+    // ---- Lending --------------------------------------------------------
+
+    /// Whether a value is its bits: a copy of it is lent, and the tree is as
+    /// it was until it comes back.
+    static var lendsCopies: Bool {
+        get {
+            let type: Type = Value.self
+            return type.isTrivial
+        }
+    }
+
+    /// The value at the end of the way, for a caller to change alone and give
+    /// back with 'giveBack' or 'dropLent'.
+    mutating fn lend(_ way: BTreeWay) -> Value {
+        let at = place(way.node, way.path & 15)
+        if BTree.lendsCopies {
+            return values[at]
+        }
+
+        lent = at
+        sizes[root] = sizes[root] - 1
+        return values.take(at: at)
+    }
+
+    /// The value that 'lend' gave, put back where it was.
+    mutating fn giveBack(_ way: BTreeWay, _ value: consuming Value) {
+        values[place(way.node, way.path & 15)] = move value
+        settleLent()
+    }
+
+    /// The key whose value was lent counted again.
+    mutating fn settleLent() {
+        if lent >= 0 {
+            lent = -1
+            sizes[root] = sizes[root] + 1
+        }
+    }
+
+    /// The key whose value 'lend' gave, taken out.
+    mutating fn dropLent(_ way: BTreeWay) {
+        settleLent()
+        _ = removeFound(way)
+    }
+
+    /// The tree made again without a key whose value never came back.
+    mutating fn makeWhole() {
+        if lent < 0 {
+            return
+        }
+
+        var allKeys: Key[] = []
+        var allValues: Value[] = []
+        allKeys.reserveCapacity(count)
+        allValues.reserveCapacity(count)
+        var cursor = BTreeCursor(self, from: 0, to: count)
+        while let (key, value) = cursor.next() {
+            allKeys.append(key)
+            allValues.append(value)
+        }
+
+        self = .build(allKeys, allValues)
+    }
+
     // ---- Insertion ------------------------------------------------------
+
+    /// The way down to the key, or to the leaf it is to be added in, in a
+    /// tree made whole: what is found there is right until the tree changes.
+    @inline(always)
+    fn find(_ key: Key) -> BTreeWay {
+        var way = BTreeWay { node: root }
+        if root < 0 {
+            return way
+        }
+
+        while true {
+            let (i, found) = locate(key, way.node)
+            way.path = way.path << 4 | i
+            way.found = found
+            if found || isLeaf(way.node) {
+                return way
+            }
+
+            way.node = child(way.node, i)
+            way.depth += 4
+        }
+    }
 
     /// Sets the key's value: the value it replaced, or none when the key is
     /// new.
     @discardable
     mutating fn insert(_ key: Key, _ value: Value) -> Value? {
+        makeWhole()
+        let way = find(key)
+        if way.found {
+            // It keeps its place: only its value changes.
+            let at = place(way.node, way.path & 15)
+            let old = values.take(at: at)
+            values[at] = value
+            return old
+        }
+
+        add(way, key, value)
+        return none
+    }
+
+    /// The key, which is not there, added at the end of the way to it: where
+    /// it is then.
+    @discardable
+    mutating fn add(_ way: BTreeWay, _ key: Key, _ value: Value) -> Int {
         if root < 0 {
             root = makeNode()
+            sizes[root] = 1
+            insertKey(root, 0, key, value)
+            return place(root, 0)
         }
 
-        // A key there already keeps its place: only its value changes. The
-        // way down is kept, four bits a level: with at least eight children
-        // to a node there is no memory for a tree of more levels than sixteen.
-        var n = root
-        var path = 0
-        var depth = 0
-        while true {
-            let (i, found) = locate(key, n)
-            if found {
-                let at = place(n, i)
-                let old = values.take(at: at)
-                values[at] = value
-                return old
-            }
-
-            path = path << 4 | i
-            if isLeaf(n) {
-                break
-            }
-
-            n = child(n, i)
-            depth += 4
-        }
-
+        var n = way.node
+        let path = way.path
+        var depth = way.depth
         if !isFull(n) {
             // Into the leaf, each node on the way one key the larger.
             let leaf = n
@@ -298,7 +440,7 @@ struct BTree<Key: Comparable, Value> {
 
             sizes[leaf] = sizes[leaf] &+ 1
             insertKey(leaf, path & 15, key, value)
-            return none
+            return place(leaf, path & 15)
         }
 
         // Each full node of the way is split as it is come to, so the place
@@ -323,7 +465,7 @@ struct BTree<Key: Comparable, Value> {
             sizes[n] = sizes[n] + 1
             if isLeaf(n) {
                 insertKey(n, at, key, value)
-                return none
+                return place(n, at)
             }
 
             depth -= 4
@@ -382,32 +524,19 @@ struct BTree<Key: Comparable, Value> {
     /// Takes the key out: its value, or none when it is not there.
     @discardable
     mutating fn remove(_ key: Key) -> Value? {
-        // The way down to the key, kept as in `insert`.
-        var n = root
-        var path = 0
-        var depth = 0
-        while true {
-            if n < 0 {
-                return none
-            }
+        makeWhole()
+        let way = find(key)
+        return way.found ? removeFound(way) : none
+    }
 
-            let (i, found) = locate(key, n)
-            path = path << 4 | i
-            if found {
-                break
-            }
-
-            if isLeaf(n) {
-                return none
-            }
-
-            n = child(n, i)
-            depth += 4
-        }
+    /// The key at the end of the way taken out: its value.
+    mutating fn removeFound(_ way: BTreeWay) -> Value {
+        let path = way.path
+        var depth = way.depth
 
         // Down again by the places alone, each node made to have a key to
         // spare: what a node was given before its own moves the place along.
-        n = root
+        var n = root
         var at = path >> depth & 15
         while depth > 0 {
             sizes[n] = sizes[n] - 1
@@ -422,9 +551,107 @@ struct BTree<Key: Comparable, Value> {
         return removed
     }
 
+    /// The key of a rank, with its value, taken out.
+    mutating fn remove(rank: Int) -> (Key, Value) {
+        makeWhole()
+        precondition(rank >= 0 && rank < count, "index out of range")
+        var way = BTreeWay { node: root }
+        var r = rank
+        while !isLeaf(way.node) {
+            let (j, below, found) = childHolding(r, way.node)
+            r = below
+            way.path = way.path << 4 | j
+            if found {
+                let key = keys[place(way.node, j)]
+                return (key, removeFound(way))
+            }
+
+            way.node = child(way.node, j)
+            way.depth += 4
+        }
+
+        way.path = way.path << 4 | r
+        let key = keys[place(way.node, r)]
+        return (key, removeFound(way))
+    }
+
+    /// The keys of the ranks, which ascend, taken out: one after another where
+    /// they are few, else the tree is made again of the rest, in linear time.
+    mutating fn removeAll(ranks: Int[:]) {
+        makeWhole()
+        if ranks.count < count / 16 {
+            var i = ranks.count
+            while i > 0 {
+                i -= 1
+                _ = remove(rank: ranks[i])
+            }
+        } else if !ranks.isEmpty {
+            var next = 0
+            self = without(ranks.count) { rank in
+                let isOne = next < ranks.count && ranks[next] == rank
+                next += isOne ? 1 : 0
+                return isOne
+            }
+        }
+    }
+
+    /// As 'removeAll(ranks:)', those of every rank from one to another.
+    mutating fn removeAll(from low: Int, to high: Int) {
+        makeWhole()
+        let gone = high - low
+        if gone >= count {
+            self = BTree()
+        } else if gone < count / 16 {
+            var i = 0
+            while i < gone {
+                _ = remove(rank: low)
+                i += 1
+            }
+        } else {
+            self = without(gone) { rank in rank >= low && rank < high }
+        }
+    }
+
+    /// A tree of the keys but those, so many of them, whose rank is left out.
+    fn without(_ gone: Int, _ isLeftOut: (Int) -> Bool) -> BTree<Key, Value> {
+        var allKeys: Key[] = []
+        var allValues: Value[] = []
+        allKeys.reserveCapacity(count - gone)
+        allValues.reserveCapacity(count - gone)
+        var cursor = BTreeCursor(self, from: 0, to: count)
+        var rank = 0
+        while let (key, value) = cursor.next() {
+            if !isLeftOut(rank) {
+                allKeys.append(key)
+                allValues.append(value)
+            }
+
+            rank += 1
+        }
+
+        return .build(allKeys, allValues)
+    }
+
+    /// The ranks of the keys that 'keep' refuses.
+    fn ranks(refusedBy keep: (Key, Value) throws -> Bool) rethrows -> Int[] {
+        var refused: Int[] = []
+        var cursor = BTreeCursor(self, from: 0, to: count)
+        var rank = 0
+        while let (key, value) = cursor.next() {
+            if !(try keep(key, value)) {
+                refused.append(rank)
+            }
+
+            rank += 1
+        }
+
+        return refused
+    }
+
     /// The least or the greatest key, with its value, taken out.
     @discardable
     mutating fn removeExtreme(greatest: Bool) -> (Key, Value)? {
+        makeWhole()
         if root < 0 {
             return none
         }
@@ -595,6 +822,12 @@ struct BTree<Key: Comparable, Value> {
             height = height + 1
         }
 
+        let nodes = BTree.nodeCount(keys.count, height)
+        tree.keys.reserveCapacity(nodes * bTreeMostKeys)
+        tree.values.reserveCapacity(nodes * bTreeMostKeys)
+        tree.children.reserveCapacity(nodes * bTreeMostChildren)
+        tree.counts.reserveCapacity(nodes)
+        tree.sizes.reserveCapacity(nodes)
         tree.root = tree.buildNode(keys, values, 0, keys.count, height)
         return tree
     }
@@ -609,6 +842,31 @@ struct BTree<Key: Comparable, Value> {
         }
 
         return most - 1
+    }
+
+    /// How many subtrees a node of the height above the leaves, with so many
+    /// keys in all, is made of: as few as hold them.
+    static fn parts(_ count: Int, _ height: Int) -> Int {
+        let below = BTree.capacity(height - 1)
+        let parts = (count + 1 + below) / (below + 1)
+        return parts < 2 ? 2 : parts
+    }
+
+    /// How many nodes 'buildNode' makes for so many keys.
+    static fn nodeCount(_ count: Int, _ height: Int) -> Int {
+        if height == 0 {
+            return 1
+        }
+
+        let parts = BTree.parts(count, height)
+        let shared = count - (parts - 1)
+        let larger = shared % parts
+        var nodes = 1 + (parts - larger) * BTree.nodeCount(shared / parts, height - 1)
+        if larger > 0 {
+            nodes += larger * BTree.nodeCount(shared / parts + 1, height - 1)
+        }
+
+        return nodes
     }
 
     mutating fn buildNode(_ allKeys: Key[:], _ allValues: Value[:], _ low: Int, _ high: Int, _ height: Int) -> Int {
@@ -628,12 +886,7 @@ struct BTree<Key: Comparable, Value> {
         }
 
         // As few children as hold them all, the keys shared out evenly.
-        let below = BTree.capacity(height - 1)
-        var parts = (n + 1 + below) / (below + 1)
-        if parts < 2 {
-            parts = 2
-        }
-
+        let parts = BTree.parts(n, height)
         let shared = n - (parts - 1)
         var start = low
         var part = 0
@@ -662,39 +915,38 @@ struct BTreeCursor<Key: Comparable, Value> {
     let tree: BTree<Key, Value>
 
     // The nodes on the way down, and in each the next key to give.
-    var path: Int[]
-    var slots: Int[]
+    var path: Int[] = []
+    var slots: Int[] = []
 
-    // Keys from here on are past the end: above the bound, or, unless the
-    // bound is in, at it.
-    let upper: Key?
-    let upperIncluded: Bool
+    // How many keys are still to give.
+    var left: Int
 
-    /// At the least key not below 'lower' (or, unless 'lowerIncluded', above
-    /// it); at the least key of all when there is no lower bound.
-    init(_ tree: BTree<Key, Value>, from lower: Key?, included lowerIncluded: Bool, to upper: Key?, included upperIncluded: Bool) {
+    /// At the key of rank 'low', and as far as that of rank 'high', which is
+    /// not given.
+    init(_ tree: BTree<Key, Value>, from low: Int, to high: Int) {
         self.tree = tree
-        self.path = []
-        self.slots = []
-        self.upper = upper
-        self.upperIncluded = upperIncluded
-        // At each node, the first key not below the bound (above it, if
-        // the bound is out), and down into the child before that key.
-        var n = tree.root
-        while n >= 0 {
-            var i = 0
-            if let bound = lower {
-                let (at, found) = tree.locate(bound, n)
-                i = found && !lowerIncluded ? at + 1 : at
-            }
+        left = high - low
+        if left <= 0 {
+            return
+        }
 
+        var r = tree.lent < 0 ? low : low + tree.lentBelow(low + 1)
+        var n = tree.root
+        while true {
             path.append(n)
-            slots.append(i)
             if tree.isLeaf(n) {
+                slots.append(r)
                 return
             }
 
-            n = tree.child(n, i)
+            let (j, below, found) = tree.childHolding(r, n)
+            slots.append(j)
+            if found {
+                return
+            }
+
+            n = tree.child(n, j)
+            r = below
         }
     }
 
@@ -713,24 +965,22 @@ struct BTreeCursor<Key: Comparable, Value> {
     }
 
     mutating fn next() -> (Key, Value)? {
-        while !path.isEmpty {
+        while left > 0 && !path.isEmpty {
             let n = path[path.count - 1]
             let i = slots[slots.count - 1]
             if i < tree.keyCount(n) {
-                let key = tree.keys[tree.place(n, i)]
-                if let bound = upper {
-                    if bound.sortsBefore(key) || !upperIncluded && !key.sortsBefore(bound) {
-                        path = []
-                        return none
-                    }
-                }
-
                 slots[slots.count - 1] = i + 1
                 if !tree.isLeaf(n) {
                     lowerFrom(tree.child(n, i + 1))
                 }
 
-                return (key, tree.values[tree.place(n, i)])
+                let at = tree.place(n, i)
+                if at != tree.lent {
+                    left -= 1
+                    return (tree.keys[at], tree.values[at])
+                }
+
+                continue
             }
 
             path.removeLast()

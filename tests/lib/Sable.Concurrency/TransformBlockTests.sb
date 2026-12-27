@@ -1090,16 +1090,39 @@ fn anItemItsTargetEndedWithoutIsReceived() async throws {
 }
 
 @test(timeout: .seconds(60))
-fn aBroadcastItemNoTargetTakesIsReceived() async throws {
-    let source = BroadcastBlock<Int>(capacity: 2)
-    let evens = BufferBlock<Int>()
-    source.link(to: evens, where: { $0 % 2 == 0 })
-    await source.send(1)
-    await source.send(2)
+fn aBroadcastItemNoTargetTakesIsDropped() async throws {
+    let events = BroadcastBlock<Int>(capacity: 2)
+    let seen = Mutex<Int[]>([])
+    let evens = ActionBlock<Int> { n in
+        seen.withLock { $0.append(n) }
+    }
+
+    events.link(to: evens, propagateCompletion: true, where: { $0 % 2 == 0 })
+    for i in 1...5 {
+        await events.send(i)
+    }
+
+    events.complete()
+    try await evens.completion()
+    try await events.completion()
+    expect(seen.withLock { $0 } == [2, 4])
+    assertEqual(events.count, 0)
+}
+
+@test(timeout: .seconds(60))
+fn aBroadcastWithNoTargetKeepsItsItems() async throws {
+    let events = BroadcastBlock<Int>()
+    await events.send(1)
+    await events.send(2)
     await Task.settle()
-    assertEqual(source.count, 2)
-    assertEqual(try await source.receive(), 1)
-    assertEqual(try await evens.receive(), 2)
+    assertEqual(events.count, 2)
+    assertEqual(try await events.receive(), 1)
+    let odds = BufferBlock<Int>()
+    events.link(to: odds, propagateCompletion: true, where: { $0 % 2 == 1 })
+    await events.send(3)
+    events.complete()
+    assertEqual(try await odds.receive(), 3)
+    try await odds.completion()
 }
 
 // ---- Blocks nobody has any more (#4735) --------------------------------------
@@ -1260,7 +1283,7 @@ fn aBlockNobodyTakesFromEndsItsWorkers(_ kind: LetGoWork, _ block: String) async
     let before = TaskStatistics.current().alive
     do {
         let given = Atomic(0)
-        let limit: Int? = kind == .LinkEnded ? 1 : none
+        let limit = kind == .LinkEnded ? 1 : none
         let isLinked = kind == .Linked || kind == .LinkEnded
         match block {
             case "many" => {
@@ -1318,6 +1341,83 @@ fn aBlockNobodyTakesFromEndsItsWorkers(_ kind: LetGoWork, _ block: String) async
     expect(worked.load() >= 3)
 }
 
+/// A block whose links refuse the first of what it holds, and which nobody has
+/// any more, or only an iterator of it.
+@test(arguments: ["buffer", "transform", "many", "batch", "join"], [false, true], timeout: .seconds(60))
+fn whatTheLinksOfABlockLetGoOfRefuseIsDropped(_ block: String, isRead: Bool) async {
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    let given = Mutex<Int[]>([])
+    let target = ActionBlock<Int> { n in
+        given.withLock { $0.append(n) }
+    }
+
+    var items: DataflowIterator<Int>? = none
+    do {
+        match block {
+            case "buffer" => {
+                let buffer = BufferBlock<Int>()
+                buffer.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+                items = isRead ? buffer.makeAsyncIterator() : none
+                await fourTo(buffer)
+            }
+            case "many" => {
+                let many = TransformManyBlock<Int, Int> { [$0] }
+                many.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+                items = isRead ? many.makeAsyncIterator() : none
+                await fourTo(many)
+            }
+            case "batch" => {
+                let batches = BatchBlock<Int>(size: 1)
+                let first = TransformBlock<Int[], Int> { $0[0] }
+                batches.link(to: first, propagateCompletion: true, where: { $0[0] % 2 == 0 })
+                first.link(to: target, propagateCompletion: true)
+                await fourTo(batches)
+            }
+            case "join" => {
+                let join = JoinBlock<Int, Int>()
+                let first = TransformBlock<(Int, Int), Int> { $0.0 }
+                join.link(to: first, propagateCompletion: true, where: { $0.0 % 2 == 0 })
+                first.link(to: target, propagateCompletion: true)
+                await fourTo(join.first)
+                await fourTo(join.second)
+                await Task.settle()
+            }
+            case _ => {
+                let transform = TransformBlock<Int, Int> { $0 }
+                transform.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+                items = isRead ? transform.makeAsyncIterator() : none
+                await fourTo(transform)
+            }
+        }
+    }
+
+    await Task.settle()
+    if var reader = items {
+        // The iterator may take the first, so it stays there.
+        expect(given.withLock { $0 } == [])
+        items = none
+        assertEqual(try? await reader.next(), 1)
+        await Task.settle()
+        expect(given.withLock { $0 } == [2])
+    }
+
+    await Task.settle()
+    expect(given.withLock { $0 } == [2, 4])
+    expect(target.failure == none)
+    expect((try? await target.completion()) != none)
+
+    await Task.settle()
+    expect(TaskStatistics.current().alive == before)
+}
+
+/// The numbers from one to four sent to the block.
+fn fourTo<Block: DataflowTarget>(_ block: Block) async where Block.Input == Int, Block: Sendable {
+    for n in 1...4 {
+        await block.send(n)
+    }
+}
+
 /// As many items as a block takes with nobody to read them: one made, one that
 /// waits for room, and one that waits to be worked on.
 fn feed<Block: DataflowTarget>(_ block: Block, _ left: Atomic<Int>) async where Block.Input == CountedItem, Block: Sendable {
@@ -1326,4 +1426,136 @@ fn feed<Block: DataflowTarget>(_ block: Block, _ left: Atomic<Int>) async where 
     }
 
     await Task.settle()
+}
+
+// ---- A wait for a block that is canceled (#3277) --------------------------------
+
+@test(timeout: .seconds(60))
+fn aCanceledWaitForABlocksCompletionLeavesTheBlock() async throws {
+    let doubled = TransformBlock<Int, Int> { $0 * 2 }
+    let log = ActionBlock<Int> { _ in }
+    let waiting = Task.spawn { try? await log.completion() }
+    // Its work done and an item not yet taken.
+    await doubled.send(1)
+    doubled.complete()
+    let untaken = Task.spawn { try? await doubled.completion() }
+    await Task.settle()
+    waiting.cancel()
+    untaken.cancel()
+    expect(await waiting.value == none)
+    expect(await untaken.value == none)
+    let clock = TestClock()
+    let limited = Task.spawn {
+        do {
+            try await withTimeout(.seconds(1), clock: clock) { try await log.completion() }
+            return "completed"
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    await clock.advance(by: .seconds(1))
+    assertEqual(await limited.value, "\(TimeoutError(.seconds(1)))")
+    assertEqual(await log.send(1), .Sent)
+    log.complete()
+    try await log.completion()
+    assertEqual(try await doubled.receive(), 2)
+    try await doubled.completion()
+}
+
+// ---- A join one of whose targets is over (#3267) --------------------------------
+
+/// The pairs the join gives until it completes.
+fn pairs(_ join: JoinBlock<Int, Int>) -> Task<Int[]> {
+    return Task.spawn {
+        var sums: Int[] = []
+        while let pair = try? await join.receive() {
+            sums.append(pair.0 * 10 + pair.1)
+        }
+
+        try! await join.completion()
+        return sums
+    }
+}
+
+@test(arguments: [false, true], [0, 1, 2], timeout: .seconds(60))
+fn aJoinEndsWithEitherOfItsTargets(isFirst: Bool, others: Int) async {
+    let join = JoinBlock<Int, Int>()
+    let taken = pairs(join)
+    await Task.settle()
+    // The one that completes has one item, and the other as many as said.
+    await (isFirst ? join.first : join.second).send(1)
+    let other = isFirst ? join.second : join.first
+    for n in 0..<others {
+        await other.send(n + 2)
+    }
+
+    await Task.settle()
+    (isFirst ? join.first : join.second).complete()
+    if others == 0 {
+        // The one item is still to be paired.
+        await Task.settle()
+        assertEqual(await other.send(2), .Sent)
+    }
+
+    assertEqual(await taken.value, [isFirst ? 12 : 21])
+    assertEqual(await other.send(3), .Closed)
+}
+
+@test(arguments: [false, true], [false, true], timeout: .seconds(60))
+fn aJoinEndsWithATargetThatHadNothing(isFirst: Bool, holdsOther: Bool) async {
+    let join = JoinBlock<Int, Int>()
+    let other = isFirst ? join.second : join.first
+    if holdsOther {
+        await other.send(1)
+    }
+
+    let taken = pairs(join)
+    await Task.settle()
+    (isFirst ? join.first : join.second).complete()
+    assertEqual(await taken.value, [])
+    assertEqual(await other.send(2), .Closed)
+}
+
+@test
+fn aFullJoinHasItsFaultAtOnce() async {
+    let join = JoinBlock<Int, Int>(capacity: 1)
+    for n in 0..<2 {
+        await join.first.send(n)
+        await join.second.send(n)
+    }
+
+    await Task.settle()
+    join.fault(Broken.Down)
+    expect(join.failure is Broken)
+    await expectThrows(Broken.Down) { try await join.completion() }
+}
+
+// ---- What a block let go of holds is let go of (#3268) --------------------------
+
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aLinkedBlockLetGoOfIsFreedWithItsItems(isBroadcast: Bool) async {
+    let left = Atomic(0)
+    let given = Atomic(0)
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    for _ in 0..<100 {
+        let next = BufferBlock<CountedItem>()
+        let last = ActionBlock<CountedItem> { _ in given.add(1) }
+        next.link(to: last, propagateCompletion: true)
+        if isBroadcast {
+            let block = BroadcastBlock<CountedItem>()
+            block.link(to: next, propagateCompletion: true)
+            await block.send(CountedItem(left))
+        } else {
+            let block = BufferBlock<CountedItem>()
+            block.link(to: next, propagateCompletion: true)
+            await block.send(CountedItem(left))
+        }
+    }
+
+    await Task.settle()
+    assertEqual(given.load(), 100)
+    assertEqual(left.load(), 0)
+    expect(TaskStatistics.current().alive == before)
 }

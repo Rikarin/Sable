@@ -62,7 +62,6 @@ extension FunctionEmitter {
             }
 
             case "string_utf8_slice" => {
-                siteForRuntime()
                 callRuntime(builtin, "sable_string_utf8_slice", runtimeArguments(builtin))
             }
 
@@ -170,12 +169,10 @@ extension FunctionEmitter {
             // The same, of one that makes an array, given the metadata to make it with.
             case "file_read", "file_metadata", "fs_metadata", "fs_read_link", "fs_next_entry", "fs_watch_take", "env_bytes" => callRuntime(builtin, "sable_\(name)", runtimeArguments(builtin, making: true))
             case "io_argument" => {
-                siteForRuntime()
                 callRuntime(builtin, "sable_io_argument", runtimeArguments(builtin))
             }
 
             case "io_argument_bytes" => {
-                siteForRuntime()
                 callRuntime(builtin, "sable_io_argument_bytes", runtimeArguments(builtin, making: true))
             }
 
@@ -303,8 +300,7 @@ extension FunctionEmitter {
                 } else if let unique = FunctionEmitter.viewAt(builtin.operands[0]) {
                     // A slice made the only reference to its buffer: the runtime
                     // copies its run alone when the buffer is shared.
-                    siteForCopy(unique.element)
-                    callRuntime("sable_slice_make_unique", .void, [given(0), arrayMetadataOf(ArrayType(unique.element))])
+                    callRuntime("sable_slice_make_unique", .void, [given(0), arrayMetadataOf(ArrayType(unique.element))], copying: unique.element)
                 } else {
                     makeUnique(given(0), FunctionEmitter.arrayAt(builtin.operands[0]))
                 }
@@ -331,7 +327,6 @@ extension FunctionEmitter {
                 let viewed = FunctionEmitter.viewAt(builtin.operands[0])
                 let element = viewed?.element ?? FunctionEmitter.arrayAt(builtin.operands[0]).element
                 let (buffer, start, count) = partsOf(given(3))
-                siteForRuntime()
                 callRuntime(viewed == none ? "sable_array_store_slice" : "sable_slice_store_slice", .void, [given(0), arrayMetadataOf(ArrayType(element)), given(1), given(2), buffer, start, count])
             }
 
@@ -339,7 +334,6 @@ extension FunctionEmitter {
             // range's view, the buffer's one reference the view's for
             // the call (sable_array_lend_range); and given back after.
             case "array_lend_range" => {
-                siteForRuntime()
                 callRuntime("sable_array_lend_range", .void, [given(0), arrayMetadataOf(FunctionEmitter.arrayAt(builtin.operands[0])), given(1), given(2)])
                 let lent = builder.load(.pointer, given(0))
                 let length = builder.binary(.Subtract, given(2), given(1))
@@ -348,7 +342,6 @@ extension FunctionEmitter {
 
             case "array_return_range" => {
                 let (buffer, start, count) = partsOf(given(3))
-                siteForRuntime()
                 callRuntime("sable_array_return_range", .void, [given(0), arrayMetadataOf(FunctionEmitter.arrayAt(builtin.operands[0])), given(1), given(2), buffer, start, count])
             }
 
@@ -357,7 +350,6 @@ extension FunctionEmitter {
             // the slot at operand 3 for the return.
             case "slice_lend_range" => {
                 let type = FunctionEmitter.sliceAt(builtin.operands[0])
-                siteForRuntime()
                 callRuntime("sable_slice_lend_range", .void, [given(0), arrayMetadataOf(ArrayType(type.element)), given(1), given(2), given(3)])
                 let whole = builder.load(LlvmEmitter.llvmType(type), given(0))
                 let startName = builder.name()
@@ -371,7 +363,6 @@ extension FunctionEmitter {
             case "slice_return_range" => {
                 let type = FunctionEmitter.sliceAt(builtin.operands[0])
                 let (buffer, start, count) = partsOf(given(4))
-                siteForRuntime()
                 callRuntime("sable_slice_return_range", .void, [given(0), arrayMetadataOf(ArrayType(type.element)), given(1), given(2), given(3), buffer, start, count])
             }
 
@@ -404,12 +395,10 @@ extension FunctionEmitter {
                     repeated = slot
                 }
 
-                siteForRuntime()
                 callRuntime("sable_array_append_repeating", .void, [given(0), arrayMetadataOf(type), repeated, given(2)])
             }
 
             case "array_append_holes" => {
-                siteForRuntime()
                 callRuntime("sable_array_append_holes", .void, [given(0), arrayMetadataOf(FunctionEmitter.arrayAt(builtin.operands[0])), given(1)])
             }
 
@@ -969,13 +958,12 @@ extension FunctionEmitter {
         match builtin.name {
             case "array_truncate" => callRuntime("sable_array_truncate", .void, [slot, arrayMetadataOf(type), value(builtin.operands[1])])
             case "array_reserve" => {
-                siteForCopy(type.element)
-                callRuntime("sable_array_reserve", .void, [slot, arrayMetadataOf(type), value(builtin.operands[1])])
+                callRuntime("sable_array_reserve", .void, [slot, arrayMetadataOf(type), value(builtin.operands[1])], copying: type.element)
             }
 
             case "array_append_all", "array_append_taken" => {
                 let (buffer, start, count) = partsOf(value(builtin.operands[1]))
-                callRuntime(builtin.name == "array_append_taken" ? "sable_array_append_taken" : "sable_array_append_all", .void, [slot, arrayMetadataOf(type), buffer, start, count])
+                callRuntime(builtin.name == "array_append_taken" ? "sable_array_append_taken" : "sable_array_append_all", .void, [slot, arrayMetadataOf(type), buffer, start, count], copying: type.element)
             }
 
             default => {
@@ -1012,7 +1000,6 @@ extension FunctionEmitter {
             case "array_truncate", "array_clear" => {
                 let array = bufferAt(slot)
                 let count = builtin.name == "array_clear" ? builder.integer(.i64, 0) : value(builtin.operands[1])
-                siteForRuntime()
                 callRuntime("sable_frame_array_truncate", .void, [array, metadata, count])
             }
 
@@ -1124,13 +1111,15 @@ extension FunctionEmitter {
         let builder = self.builder
         let given = { (index: Int) in self.value(builtin.operands[index]) }
         match builtin.name {
-            case "region_create", "region_reset", "region_push", "region_pop" => callRuntime(builtin, "sable_\(builtin.name)", runtimeArguments(builtin))
+            case "region_reset", "region_lend" => callRuntime(builtin, "sable_\(builtin.name)", [given(0), site])
+
+            case "region_create", "region_end" => callRuntime(builtin, "sable_\(builtin.name)", runtimeArguments(builtin))
 
             // Room in the region for the value, and how to destroy it when the region goes.
             case "region_alloc" => {
                 let type = (builtin.type as! AddressType).pointee
                 let destroyer = emitter.elementDestroyerName(type).map { builder.named($0) } ?? builder.null()
-                callRuntime(builtin, "sable_region_alloc", [given(0), builder.sizeOf(LlvmEmitter.llvmType(type)), destroyer])
+                callRuntime(builtin, "sable_region_alloc", [given(0), builder.sizeOf(LlvmEmitter.llvmType(type)), destroyer, site])
             }
 
             // The whole of an array, viewed: its buffer retained, or borrowed from
@@ -1167,6 +1156,9 @@ extension FunctionEmitter {
             // A slice's bytes as another plain type's slice: the same
             // buffer, retained, the run's bytes measured in the other
             // stride — a whole number of it, from a multiple of it, or a trap.
+            // A buffer whose run is not aligned for the other type is C's
+            // memory, a trap, or the frame's, a text's or a small block of
+            // the heap, and then its run in an aligned one (#6366).
             case "slice_reinterpret" => {
                 let zero = builder.integer(.i64, 0)
                 let (buffer, start, count) = partsOf(given(0))
@@ -1182,14 +1174,57 @@ extension FunctionEmitter {
                 trapIf(builder.compare(.NotEqual, startRest, zero, as: misplacedName), "a slice reinterpreted as a type it does not start at a multiple of the stride of")
                 let first = builder.binary(.DivideUnsigned, firstByte, given(2))
                 let length = builder.binary(.DivideUnsigned, byteCount, given(2))
-                retainBuffer(buffer)
-                define(builtin, makeSlice(builtin.type as! SliceType, buffer, first, length))
+                let from = (builtin.operands[0].type as! SliceType).element
+                let to = (builtin.type as! SliceType).element
+                if let below = unalignedBits(from, to) {
+                    let placed = builder.block("placed")
+                    let kept = builder.block("kept")
+                    let moved = builder.block("moved")
+                    let viewed = builder.block("viewed")
+                    builder.branch(if: builder.compare(.Equal, byteCount, zero), kept, placed)
+                    builder.start(placed)
+                    let at = builder.binary(.Add, builder.convert(.PointerToInteger, elements(buffer), to: .i64), firstByte)
+                    builder.branch(if: builder.compare(.Equal, builder.binary(.And, at, below), zero), kept, moved)
+                    builder.start(kept)
+                    retainBuffer(buffer)
+                    builder.branch(viewed)
+                    builder.start(moved)
+                    let copy = callRuntime("sable_slice_aligned", .pointer, [buffer, start, count, arrayMetadataOf(ArrayType(from))])
+                    builder.branch(viewed)
+                    builder.start(viewed)
+                    let seen = builder.phi(.pointer, [(value: buffer, from: kept), (value: copy, from: moved)])
+                    let begins = builder.phi(.i64, [(value: first, from: kept), (value: zero, from: moved)])
+                    define(builtin, makeSlice(builtin.type as! SliceType, seen, begins, length))
+                } else {
+                    retainBuffer(buffer)
+                    define(builtin, makeSlice(builtin.type as! SliceType, buffer, first, length))
+                }
             }
 
             default => return false
         }
 
         return true
+    }
+
+    /// The bits of an address that are clear where a value of 'to' may be, if
+    /// a value of 'from' may be where they are not; none if each place of the
+    /// one is good for the other.
+    fn unalignedBits(_ from: SilType, _ to: SilType) -> LlvmValue? {
+        if SilType.isIndirect(to) {
+            let field = builder.partAddress(opaqueMetadata(to), emitter.records.type, [LlvmEmitter.metadataAlignmentField])
+            let alignment = builder.load(.i64, field, facts: LoadFacts.metadataField)
+            let block = builder.integer(.i64, LlvmEmitter.heapAlign)
+            let known = builder.select(builder.compare(.UnsignedGreater, alignment, block), block, alignment)
+            return builder.binary(.Subtract, known, builder.integer(.i64, 1))
+        }
+
+        let wanted = LlvmEmitter.align(to).min(other: LlvmEmitter.heapAlign)
+        if !SilType.isIndirect(from) && wanted <= LlvmEmitter.align(from) {
+            return none
+        }
+
+        return wanted == 1 ? none : builder.integer(.i64, wanted - 1)
     }
 
     /// The buffer that a view of an array, or of a slice, holds, retained: an

@@ -35,8 +35,8 @@ error is at the call the program writes, and names the function whose union it i
 call through a protocol's requirement is not followed to the types that conform.
 
 **An existential holds what the union holds.** A union put in an existential
-— an `any Any`, or in code generic over what it catches an `any Debug` or an
-`any Error` of a union of errors — is the value it holds, as the type that
+— an `any Any`, an `any Error` of a union of errors, as a `catch` has, or an
+`any P` of one whose types are each a `P` — is the value it holds, as the type that
 value has: no existential holds a union. Of
 
 ```sable
@@ -951,7 +951,8 @@ The subtyping relation is deliberately small:
                                           class of them   (union injection)
   A | B        <: A | B | C    each value under its own type, or the class it derives from
   T?           <: (A | B)?     when T <: A | B            (none stays none)
-  A | B        <: any Any                 (what the union holds, boxed: §3.1; not a @noncopy one)
+  A | B        <: any P        when A: P and B: P   (what the union holds, boxed: §3.1;
+                                          so to any Any and any Error; not a @noncopy one)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)
   (A, B)       <: (a: A, b: B) and back    (tuple labels added or taken away, never changed)

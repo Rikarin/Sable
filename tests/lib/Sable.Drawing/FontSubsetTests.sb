@@ -268,6 +268,26 @@ fn aCmapOfTheKeptGlyphsIsMadeWhereAsked(_ retain: Bool) {
     expect(again.characters.count == mapped)
 }
 
+@test(arguments: [(8188, 1, 4), (8189, 1, 12), (9000, 1, 12)])
+fn aCmapTooScatteredForFormat4HasFormat12Alone(_ count: Int, _ encodings: Int, _ format: Int) {
+    // Every second code point, so that none is in a run with another.
+    let codes = (0..<count).map { 0x3000 + 2 * $0 }
+    let font = fontOf(codes)
+    var options = FontSubsetOptions()
+    options.cmap = true
+    let again = try! Font((try! font.subset((0...count).map { GlyphID(U16($0)) }, options: options)).data)
+    let cmap = again.table("cmap")!
+    assertEqual(Int(cmap.readU16(at: 2, endian: .Big)), encodings)
+    let at = Int(cmap.readU32(at: 8, endian: .Big))
+    assertEqual(Int(cmap.readU16(at: at, endian: .Big)), format)
+    let length = format == 4 ? Int(cmap.readU16(at: at + 2, endian: .Big)) : Int(cmap.readU32(at: at + 4, endian: .Big))
+    assertEqual(at + length, cmap.count)
+    assertEqual(again.characters.count, count)
+    for k in [0, 1, count / 2, count - 1] {
+        assertEqual(again.glyph(for: Char.fromCodePoint(value: codes[k])!), GlyphID(U16(k + 1)))
+    }
+}
+
 @test
 fn aCmapOfCharactersPastTheBmpHasFormat12() {
     let font = load("shaping/TestCMAP14.otf")
@@ -511,4 +531,44 @@ fn aVariedFontsSubsetHasItsOutlines(_ retained: Bool, _ weight: F32) {
     let id = retained ? i : GlyphID(1)
     expect(one.advance(of: id) == font.advance(of: i))
     expect(((try! one.outline(of: id)).bounds.width - (try! font.outline(of: i)).bounds.width).abs() <= 1)
+}
+
+/// The font of the name with a loca table of its own, of four bytes an
+/// offset, that gives glyph 1 the first `count` bytes of its outline.
+fn cutGlyph(_ count: Int) -> Font {
+    let name = "fonts/SableTestSans.ttf"
+    var bytes = try! File.readBytes(drawingData(name))
+    while bytes.count % 4 != 0 {
+        bytes.append(0)
+    }
+
+    let loca = bytes.count
+    let glyphs = load(name).glyphCount
+    for g in 0...glyphs {
+        bytes.append(contentsOf: [0, 0, 0, 0])
+        bytes.writeU32(U32(g < 2 ? 0 : count), at: loca + 4 * g, endian: .Big)
+    }
+
+    for k in 0..<u16(bytes, 4) {
+        let at = 12 + 16 * k
+        let tag = u32(bytes, at)
+        if tag == 0x6C6F_6361 {
+            bytes.writeU32(U32(loca), at: at + 8, endian: .Big)
+            bytes.writeU32(U32(4 * (glyphs + 1)), at: at + 12, endian: .Big)
+        } else if tag == 0x6865_6164 {
+            bytes.writeU16(1, at: u32(bytes, at + 8) + 50, endian: .Big)
+        }
+    }
+
+    return try! Font(bytes)
+}
+
+@test(arguments: [1, 2, 9])
+fn aGlyphShorterThanItsHeaderIsTruncated(_ count: Int) {
+    let font = cutGlyph(count)
+    expectThrows(FontError.Truncated) { _ = try font.outline(of: GlyphID(1)) }
+    expectThrows(FontError.Truncated) { _ = try font.subset([GlyphID(1)]) }
+    // Not one of the subset, it does no harm; and one of no bytes is empty.
+    expect((try? font.subset([GlyphID(2)])) != none)
+    expect((try? cutGlyph(0).subset([GlyphID(1)])) != none)
 }

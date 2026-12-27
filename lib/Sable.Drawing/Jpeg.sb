@@ -183,6 +183,16 @@ struct JpegBits {
     }
 }
 
+/// The most scans read of an image, and of any one coefficient of a
+/// progressive one: a scan of runs of ends of block goes through the whole
+/// image for some bytes, so that a small file could ask for it without end.
+/// An encoder's scripts have some ten scans, and a coefficient at most 14
+/// (its first bits and 13 refined, T.81 G.1.1.1.2); libjpeg-turbo's own
+/// programs for files not trusted stop at 500 scans. A coefficient may be
+/// sent again more often than it has bits, of which libjpeg only warns.
+let maximumJpegScans: Int = 500
+let maximumCoefficientScans: U8 = 32
+
 struct JpegDecoder {
     var width: Int = 0
     var height: Int = 0
@@ -231,6 +241,10 @@ struct JpegDecoder {
     /// first scan, in natural order.
     var coefficients: I16[] = []
     var latchedQuant: Int[] = []
+
+    /// How many scans of a progressive image each of a component's 64
+    /// coefficients was in.
+    var coefficientScans: U8[] = []
 
     /// The markers read, and the scans decoded unless only the headers are
     /// wanted, which stops at the first scan.
@@ -311,6 +325,10 @@ struct JpegDecoder {
 
                     finishIcc()
                     return
+                }
+
+                if scans == maximumJpegScans {
+                    throw .Corrupt("more than \(maximumJpegScans) scans")
                 }
 
                 at = try decodeScan(bytes, segment, next)
@@ -792,9 +810,18 @@ struct JpegDecoder {
             let last = components[components.count - 1]
             coefficients = I16[](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
             latchedQuant = Int[](repeating: 0, count: 64 * components.count)
+            coefficientScans = U8[](repeating: 0, count: 64 * components.count)
         }
 
         for i in scan {
+            for k in ss...se {
+                if coefficientScans[i * 64 + k] == maximumCoefficientScans {
+                    throw .Corrupt("coefficient \(k) of component \(components[i].id) in more than \(maximumCoefficientScans) scans")
+                }
+
+                coefficientScans[i * 64 + k] += 1
+            }
+
             if !components[i].latched {
                 components[i].latched = true
                 for k in 0..<64 {

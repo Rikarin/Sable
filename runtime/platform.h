@@ -97,7 +97,9 @@ typedef struct LineSections {
     const void *image;
 } LineSections;
 
+#if !defined(_WIN32) && !defined(__wasi__)
 static bool line_sections(LineSections *sections);
+#endif
 
 // Ends the program as a trap does: as an abort is reported, status 134 in
 // a shell, on every platform.
@@ -158,10 +160,11 @@ static void each_thread_frames(void (*told)(void **frames, int count));
 
 // ---- Memory --------------------------------------------------------------
 
-// 'size' bytes of zeroed memory straight from the system, starting at a
-// multiple of 'size' (a power of two, a multiple of the page); NULL when
-// there is none. unmap_slab gives it back to the system.
-static void *map_slab(size_t size);
+// As many slabs as '*count' says, one after another, each of 'size' bytes (a
+// power of two) and aligned to it, zeroed; '*count' is then how many there are,
+// one where the system cannot take back a part of what it gave. NULL when there
+// is no memory. unmap_slab gives one back to the system.
+static void *map_slabs(size_t size, int *count);
 static void unmap_slab(void *slab, size_t size);
 
 // 'size' bytes from the C library's heap, starting at a multiple of
@@ -1340,10 +1343,13 @@ static bool ping_echo(const PlatformAddress *to, int timeout, int hops, bool don
 // Changes to the interfaces and their addresses, as they come: a socket the
 // reactor watches (POSIX), whose messages are drained and only said to have
 // come; or (Windows) the system's callbacks, which tell the event.
-static PlatformSocket changes_open(void);
-static void changes_drain(PlatformSocket socket);
+#ifdef _WIN32
 static void *changes_watch(int64_t event);
 static void changes_unwatch(void *watch);
+#else
+static PlatformSocket changes_open(void);
+static void changes_drain(PlatformSocket socket);
+#endif
 
 // A TCP connection or listener, or a UDP socket, of the system's.
 typedef struct PlatformConnection {

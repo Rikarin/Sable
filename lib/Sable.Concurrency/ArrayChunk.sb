@@ -85,6 +85,20 @@ public final class ArrayChunk<Element: Sendable> {
     /// assert(rows == [[1, 0], [2, 0]])
     /// ```
     public fn modifyEach<E: Error>(_ body: (inout Element) throws(E) -> Void) throws(E) {
+        try modifyEnumerated { (_, element: inout Element) throws(E) in try body(&element) }
+    }
+
+    /// As `modifyEach`, the body given each element's place in the chunk too.
+    ///
+    /// ```sable
+    /// var squares = [0, 0, 0, 0]
+    /// squares.parallelModifyChunks(of: 2) { chunk in
+    ///     let start = chunk.startIndex
+    ///     chunk.modifyEnumerated { i, square in square = (start + i) * (start + i) }
+    /// }
+    /// assert(squares == [0, 1, 4, 9])
+    /// ```
+    public fn modifyEnumerated<E: Error>(_ body: (Int, inout Element) throws(E) -> Void) throws(E) {
         // One called in the body of another has no element to change.
         if length == 0 {
             return
@@ -92,8 +106,8 @@ public final class ArrayChunk<Element: Sendable> {
 
         let held = length
         let apart = step
-        let end = first + held * apart
-        var i = first
+        let start = first
+        var i = 0
         length = 0
         step = -apart
         defer {
@@ -101,20 +115,115 @@ public final class ArrayChunk<Element: Sendable> {
             step = apart
         }
 
-        while i < end {
+        while i < held {
+            let at = start &+ i &* apart
             unsafe {
-                var element = array.move(at: i)
+                var element = array.move(at: at)
                 do {
-                    try body(&element)
-                    array.initialize(to: move element, at: i)
+                    try body(i, &element)
+                    array.initialize(to: move element, at: at)
                 } catch {
-                    array.initialize(to: move element, at: i)
+                    array.initialize(to: move element, at: at)
                     throw error
                 }
             }
 
-            i += apart
+            i += 1
         }
+    }
+
+    /// Every element made the value.
+    ///
+    /// ```sable
+    /// var grid = [1, 2, 3, 4]
+    /// grid.parallelModifyChunks(columnsOf: 2) { column in
+    ///     column.fill(column.startIndex)
+    /// }
+    /// assert(grid == [0, 1, 0, 1])
+    /// ```
+    public fn fill(_ value: Element) {
+        var i = 0
+        while i < length {
+            unsafe {
+                array.store(value, at: first &+ i &* step)
+            }
+
+            i += 1
+        }
+    }
+
+    /// The elements of the array, as many as the chunk's, put in its place,
+    /// in order.
+    ///
+    /// ```sable
+    /// let rows = [[1, 2], [3, 4]]
+    /// var all = [0, 0, 0, 0]
+    /// all.parallelModifyChunks(of: 2) { row in
+    ///     row.copy(from: rows[row.startIndex / 2])
+    /// }
+    /// assert(all == [1, 2, 3, 4])
+    /// ```
+    public fn copy(from source: Element[:]) {
+        let count = length
+        precondition(source.count == count, "\(source.count) elements copied into a chunk of \(count)")
+        var i = 0
+        while i < count {
+            unsafe {
+                array.store(source[i], at: first &+ i &* step)
+            }
+
+            i += 1
+        }
+    }
+
+    /// The elements put in the order the closure says ('a' before 'b' when it
+    /// is true), as an array's `sort(by:)` does: stable. The chunk is empty
+    /// until they are, or the closure has thrown, with every element still
+    /// there. They are sorted in an array of the thread's own.
+    ///
+    /// ```sable
+    /// var words = ["pear", "fig", "banana", "kiwi"]
+    /// words.parallelModifyChunks(of: 2) { $0.sort(by: { $0.count < $1.count }) }
+    /// assert(words == ["fig", "pear", "kiwi", "banana"])
+    /// ```
+    public fn sort(by before: (Element, Element) throws -> Bool) rethrows {
+        let (held, apart) = (length, step)
+        var elements = takeOut()
+        defer {
+            putBack(&elements, held, apart)
+        }
+
+        try elements.sort(by: before)
+    }
+
+    // The elements moved into an array, which may reorder them, and the chunk
+    // empty until 'putBack'.
+    fn takeOut() -> Element[] {
+        let held = length
+        let apart = step
+        var elements: Element[] = []
+        elements.reserveCapacity(held)
+        length = 0
+        step = -apart
+        for i in 0..<held {
+            unsafe {
+                elements.append(array.move(at: first + i * apart))
+            }
+        }
+
+        return elements
+    }
+
+    // What 'takeOut' gave, in the array's order, in the places it was in.
+    fn putBack(_ elements: inout Element[], _ held: Int, _ apart: Int) {
+        for i in (0..<held).reversed() {
+            unsafe {
+                array.initialize(to: elements.removeLast(), at: first + i * apart)
+            }
+        }
+
+        length = held
+        step = apart
     }
 
     /// Two elements, each put in the other's place.
@@ -210,6 +319,66 @@ public final class ArrayChunk<Element: Sendable> {
     }
 }
 
+extension ArrayChunk: Sequence {
+    /// The chunk's elements as they are when each is come to, in order: `for`,
+    /// `reduce`, `min`, `enumerated`. It gives none once the chunk has gone.
+    ///
+    /// ```sable
+    /// var rows = [3, 1, 2, 5, 4, 6]
+    /// let least = Mutex(Int.max)
+    /// rows.parallelModifyChunks(of: 3) { row in
+    ///     let smallest = row.min()!
+    ///     least.withLock { $0 = $0 < smallest ? $0 : smallest }
+    /// }
+    /// assert(least.withLock { $0 } == 1)
+    /// ```
+    public fn makeIterator() -> ArrayChunkIterator<Element> {
+        return ArrayChunkIterator<Element> { chunk: self, start: first, place: 0 }
+    }
+
+    public var underestimatedCount: Int => length
+}
+
+/// Gives an `ArrayChunk`'s elements.
+public struct ArrayChunkIterator<Value: Sendable>: Iterator {
+    public alias Element = Value
+
+    let chunk: ArrayChunk<Value>
+    let start: Int
+    var place: Int
+
+    /// The next element; none after the last, and once the body the chunk was
+    /// lent to has returned, though its thread go on with another piece.
+    public mutating fn next() -> Value? {
+        if place >= chunk.length || chunk.first != start {
+            return none
+        }
+
+        let at = start &+ place &* chunk.step
+        place += 1
+        unsafe {
+            return chunk.array.load(at: at)
+        }
+    }
+}
+
+extension ArrayChunk where Element: Comparable {
+    /// The elements put in order, least first, as an array's `sort()` does:
+    /// stable, a NaN last.
+    ///
+    /// ```sable
+    /// var xs = [2, 1, 9, 8, 7]
+    /// xs.parallelModifyChunks(of: 3) { $0.sort() }
+    /// assert(xs == [1, 2, 9, 7, 8])
+    /// ```
+    public fn sort() {
+        let (held, apart) = (length, step)
+        var elements = takeOut()
+        elements.sort()
+        putBack(&elements, held, apart)
+    }
+}
+
 // Where the chunks lie in arrays of `total` elements: runs of `size` one after
 // another (0: each range of them a thread takes, as one), or, where `width` is
 // more than 0, the columns of rows `width` long.
@@ -262,18 +431,6 @@ struct ChunkLayout: Sendable {
         }
 
         return total
-    }
-}
-
-// What the elements hold may be one object, which several threads then count.
-fn shareElements<Element>(_ start: RawPtr<Element>, _ count: Int) {
-    var i = 0
-    while i < count {
-        unsafe {
-            Runtime.share(start.load(at: i))
-        }
-
-        i += 1
     }
 }
 

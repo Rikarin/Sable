@@ -332,3 +332,341 @@ fn aNaNIsAKeyAfterEveryNumber() {
     let high = many.split(at: 499)
     expect(high.count == 2 && high[nan] == -1 && !many.contains(nan))
 }
+
+@test
+fn whatIsMadeOfEntriesInOrderHoldsThemAll() {
+    let pairs = (0..<10_000).map { ($0, $0 * 2) }
+    var made = SortedDictionary(pairs)
+    expect(made.keys.count == 10_000 && made.values[9_999] == 19_998)
+    let high = made.split(at: 2_500)
+    expect(made.count == 2_500 && high.count == 7_500 && high.first!.key == 2_500)
+    made.append(contentsOf: pairs[2_500...])
+    expect(made.keys == (0..<10_000).toArray())
+}
+
+// The nodes counted beforehand are those that are made, whatever the count.
+@test
+fn aTreeOfEveryCountHoldsItsKeysAndGrowsOn() {
+    for count in [0, 1, 14, 15, 16, 17, 31, 32, 239, 240, 254, 255, 256, 257, 271, 272, 4_094, 4_095, 4_096, 4_097, 8_191] {
+        var made = SortedDictionary((0..<count).map { ($0 * 2, $0) })
+        assertEqual(made.count, count)
+        expect(made.keys == (0..<count).map { $0 * 2 } && made.values == (0..<count).toArray(), "\(count)")
+        for i in 0..<40 {
+            made[i * 2 + 1] = -i
+        }
+
+        expect(made.count == count + 40 && made[79] == -39 && made[count == 0 ? 1 : 0] == 0, "\(count)")
+    }
+}
+
+// ---- Changed in place (#3272) ------------------------------------------------------
+
+union Change {
+    Append(Int)
+    Set(Int)
+    Remove(Int)
+    Keep(Int)
+}
+
+// Through `d[key]`'s modify alone: the key is changed, added, removed or left,
+// each beside a copy of the dictionary, which stays as it was.
+@test
+fn changesInPlaceAgreeWithAModel() {
+    let keys = Gen.number(in: 0...199)
+    let step = Gen.weighted([
+        (6, keys.map { Change.Append($0) }),
+        (2, keys.map { Change.Set($0) }),
+        (5, keys.map { Change.Remove($0) }),
+        (1, keys.map { Change.Keep($0) }),
+    ])
+    forAll(many(step, upTo: 1500), cases: 12) { steps in
+        var d = SortedDictionary<Int, Int[]>()
+        var model: [Int: Int[]] = [:]
+        var number = 0
+        for step in steps {
+            number += 1
+            let before = number % 50 == 0 ? d : none
+            let old = number % 50 == 0 ? model : [:]
+            match step {
+                case .Append(let key) => {
+                    change(&d[key]) { $0 = $0 ?? [] }
+                    d[key]!.append(number)
+                    model[key, default: []].append(number)
+                    d[key]!.append(-number)
+                    model[key]!.append(-number)
+                }
+                case .Set(let key) => {
+                    change(&d[key]) { $0 = [number] }
+                    model[key] = [number]
+                }
+                case .Remove(let key) => {
+                    change(&d[key]) { $0 = none }
+                    model[key] = none
+                }
+                case .Keep(let key) => {
+                    d[key]?.append(number)
+                    model[key]?.append(number)
+                }
+            }
+
+            if d.count != model.count {
+                recordFailure("step \(number), \(step:?): \(d.count) entries, the model's \(model.count)")
+                return
+            }
+
+            if let copy = before {
+                expect(copy.count == old.count && copy.allSatisfy { old[$0.key] == $0.value })
+            }
+        }
+
+        expect(d.keys == model.keys.sorted())
+        expect(d.allSatisfy { model[$0.key] == $0.value })
+        for (rank, entry) in d.enumerated() {
+            expect(d[SortedIndex { rank: rank }].value == entry.value)
+        }
+    }
+}
+
+fn change<T>(_ place: inout T, _ body: (inout T) -> Void) {
+    body(&place)
+}
+
+@test
+fn appendingToAValueCopiesNothing() {
+    var d = SortedDictionary((0..<100).map { ($0, [$0]) })
+    let made = objectsMade {
+        for i in 0..<8000 {
+            d[50]!.append(i)
+        }
+    }
+
+    expect(made < 20, "\(made) allocations")
+    expect(d[50]!.count == 8001 && d[49]! == [49])
+}
+
+// ---- What a Dictionary can do, and ranges (#3274) ----------------------------------
+
+@derive(Equatable, Debug)
+struct Refused: Error { }
+
+fn entriesOf(_ model: [Int: Int]) -> (key: Int, value: Int)[] {
+    return sortedKeys(model).map { (key: $0, value: model[$0]!) }.toArray()
+}
+
+fn expectSame(_ d: SortedDictionary<Int, Int>, _ model: [Int: Int]) {
+    let entries = entriesOf(model)
+    expect(d.count == entries.count)
+    expect(d.keys == entries.map { $0.key }.toArray() && d.values == entries.map { $0.value }.toArray())
+}
+
+@test
+fn theOperationsOfADictionaryAgreeWithIt() {
+    forAll(many(Gen.number(in: 0...1_000_000), upTo: 400), cases: 60) { steps in
+        var d = SortedDictionary<Int, Int>()
+        var model: [Int: Int] = [:]
+        for step in steps {
+            let key = step / 16 % 150
+            let value = step / 3000
+            match step % 11 {
+                case 0 => {
+                    d[key, default: 7] += value
+                    model[key, default: 7] += value
+                }
+                case 1 => { expect(d.orInsert(key, value) == model.orInsert(key, value)) }
+                case 2 => {
+                    expect(d.orInsertWith(key) { value } == model.orInsertWith(key) { value })
+                }
+                case 3 => {
+                    expect(d.modify(key) { $0 += value } == model.modify(key) { $0 += value })
+                }
+                case 4 => {
+                    d.modify(key, default: 3) { $0 -= value }
+                    model.modify(key, default: 3) { $0 -= value }
+                }
+                case 5 => { expect(d.insert(value, forKey: key) == model.insert(value, forKey: key)) }
+                case 6 => {
+                    // A few refused, or many.
+                    let modulus = value % 2 == 0 ? 2 : 60
+                    d.retain(where: (key, _) => key % modulus != 0)
+                    model.retain(where: (key, _) => key % modulus != 0)
+                }
+                case 7 => {
+                    let other = (key..<key + 40).map { ($0, $0 * 3) }.toArray()
+                    d.merge(SortedDictionary(other), uniquingKeysWith: { $0 * 2 + $1 })
+                    model.merge(Dictionary(uniqueKeysWithValues: other), uniquingKeysWith: { $0 * 2 + $1 })
+                }
+                case 8 => {
+                    if !d.isEmpty {
+                        let position = d.index(d.startIndex, offsetBy: value % d.count)
+                        let entry = d[position]
+                        let removed = d.remove(at: position)
+                        expect(removed.key == entry.key && model.remove(entry.key) == removed.value)
+                    }
+                }
+                case 9 => {
+                    let upper = key + value % 40
+                    d.removeAll(in: key..<upper)
+                    model.retain(where: (k, _) => k < key || k >= upper)
+                }
+                case _ => { expect(d[key, default: -1] == (model[key] ?? -1)) }
+            }
+
+            expect(d.count == model.count)
+        }
+
+        expectSame(d, model)
+        expectSame(d.mapValues { $0 + 1 }, model.mapValues { $0 + 1 })
+    }
+}
+
+@test
+fn aRangeIsACollectionOfItsEntries() {
+    let bound = Gen.number(in: -3...130)
+    forAll(many(Gen.number(in: 0...120), upTo: 150), bound, bound, cases: 60) { keys, a, b in
+        let d = SortedDictionary(keys.map { ($0, $0 * 2) })
+        let low = a < b ? a : b
+        let high = a < b ? b : a
+        let all = d.keys
+        let kinds = [
+            (d.range(low..<high), all.filter { $0 >= low && $0 < high }),
+            (d.range(low...high), all.filter { $0 >= low && $0 <= high }),
+            (d.range(low...), all.filter { $0 >= low }),
+            (d.range(..<high), all.filter { $0 < high }),
+            (d.range(...high), all.filter { $0 <= high }),
+        ]
+        for (range, expected) in kinds {
+            expect(keysOf(range) == expected)
+            expect(range.count == expected.count && range.isEmpty == expected.isEmpty)
+            expect(range.first?.key == expected.first && range.last?.key == expected.last)
+            expect(keysOf(range.reversed()) == expected.reversed().toArray())
+            var at = range.startIndex
+            for key in expected {
+                expect(range[at].key == key && d[at].key == key)
+                at = range.index(after: at)
+            }
+
+            expect(at == range.endIndex)
+        }
+
+        expect(d.entry(before: a)?.key == all.last(where: { $0 < a }))
+        expect(d.entry(after: a)?.key == all.first(where: { $0 > a }))
+    }
+}
+
+@test
+fn eachKindOfRangeIsRemoved() {
+    // Of few entries, whose tree is made again, and of many.
+    for count in [0, 1, 20, 5000] {
+        let d = SortedDictionary((0..<count).map { ($0, $0) })
+        for (low, high) in [(0, 0), (3, 9), (count / 2, count / 2 + 7), (0, count), (-5, count + 5)] {
+            var copies = [d, d, d, d, d]
+            copies[0].removeAll(in: low..<high)
+            copies[1].removeAll(in: low...high)
+            copies[2].removeAll(in: low...)
+            copies[3].removeAll(in: ..<high)
+            copies[4].removeAll(in: ...high)
+            expect(copies[0].keys == d.keys.filter { $0 < low || $0 >= high })
+            expect(copies[1].keys == d.keys.filter { $0 < low || $0 > high })
+            expect(copies[2].keys == d.keys.filter { $0 < low })
+            expect(copies[3].keys == d.keys.filter { $0 >= high })
+            expect(copies[4].keys == d.keys.filter { $0 > high })
+            copies[0][low] = 1
+            expect(copies[0][low] == 1 && d.count == count)
+        }
+    }
+}
+
+@test
+fn everyEntryIsRemovedByItsPosition() {
+    for start in 0..<7 {
+        var d = SortedDictionary((0..<700).map { ($0, "\($0)") })
+        var left = (0..<700).toArray()
+        var at = start * 97
+        while !left.isEmpty {
+            at = (at * 31 + 11) % left.count
+            let removed = d.remove(at: d.index(d.startIndex, offsetBy: at))
+            let key = left.remove(at: at)
+            expect(removed.key == key && removed.value == "\(key)")
+        }
+
+        expect(d.isEmpty)
+    }
+}
+
+@test
+fn aPositionOutsideTraps() {
+    var d = SortedDictionary([(1, 1), (2, 2), (3, 3)])
+    let range = d.range(2...2)
+    expectPanic("index out of range") { _ = range[d.startIndex] }
+    expectPanic("index out of range") { _ = range[range.endIndex] }
+    expectPanic("index out of range") { d.remove(at: d.endIndex) }
+    var empty = SortedDictionary<Int, Int>()
+    expectPanic("index out of range") { empty.remove(at: empty.startIndex) }
+}
+
+@test
+fn whatThrowsLeavesTheDictionaryWhole() {
+    var d = SortedDictionary((0..<100).map { ($0, $0) })
+    let before = d
+    expectThrows(Refused()) {
+        try d.retain(where: (key, _) throws(Refused) => {
+            if key == 60 {
+                throw Refused()
+            }
+
+            return false
+        })
+    }
+
+    expect(d == before)
+    expectThrows(Refused()) { _ = try d.orInsertWith(200) { () throws(Refused) in
+        throw Refused()
+    } }
+
+    expect(d == before)
+    expectThrows(Refused()) {
+        try d.modify(5) { (value: inout Int) throws(Refused) in
+            value = -5
+            throw Refused()
+        }
+    }
+
+    expect(d[5] == -5 && d.count == 100)
+    expectThrows(Refused()) { _ = try d.mapValues { (_) throws(Refused) -> Int in
+        throw Refused()
+    } }
+
+    let pairs = [(1, 1), (1, 2)]
+    expectThrows(Refused()) { _ = try SortedDictionary(pairs, uniquingKeysWith: { (_, _) throws(Refused) in
+        throw Refused()
+    }) }
+}
+
+@test
+fn aSortedDictionaryIsAKeyAndIsCollected() {
+    let a = SortedDictionary([("b", 2), ("a", 1)])
+    var b = SortedDictionary([("a", 1)])
+    var known = [a: 1]
+    expect(known[b] == none)
+    b["b"] = 2
+    expect(known[b] == 1)
+    known[b] = 3
+    expect(known.count == 1)
+    let collected: SortedDictionary<Int, Int> = [3, 1, 2].lazy.map { ($0, $0 * $0) }.collect()
+    expect(collected.keys == [1, 2, 3])
+    let counted = SortedDictionary([(2, 1), (1, 1), (2, 1), (2, 1)], uniquingKeysWith: { $0 + $1 })
+    expect(counted.keys == [1, 2] && counted.values == [1, 3])
+}
+
+@test
+fn addingToAValueByItsDefaultCopiesNothing() {
+    let before = MemoryStatistics.current().allocations
+    var d = SortedDictionary<Int, Int[]>()
+    for i in 0..<8000 {
+        d[i % 2, default: []].append(i)
+        d.modify(i % 2) { $0.append(i) }
+    }
+
+    expect(d[0]!.count == 8000 && d[1]!.count == 8000)
+    expect(MemoryStatistics.current().allocations - before < 200)
+}

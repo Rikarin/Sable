@@ -22,36 +22,23 @@ extension LayoutEngine {
         return result
     }
 
-    /// The glyphs from `at`, `count` of them, replaced by `with`.
-    mutating fn replace(_ at: Int, _ count: Int, with replacement: LayoutGlyph[:]) {
-        let grow = replacement.count - count
-        if grow > 0 {
-            for _ in 0..<grow {
-                glyphs.append(replacement[0])
-            }
-
-            var j = glyphs.count - 1
-            while j >= at + replacement.count {
-                glyphs[j] = glyphs[j - grow]
-                j -= 1
-            }
-        } else if grow < 0 {
-            for j in (at + replacement.count)..<(glyphs.count + grow) {
-                glyphs[j] = glyphs[j - grow]
-            }
-
-            glyphs.removeLast(-grow)
-        }
-
-        for k in 0..<replacement.count {
-            glyphs[at + k] = replacement[k]
-        }
-    }
-
-    /// The glyphs from `start` up to `end` given the smallest cluster of
-    /// them, and of the glyphs either side sharing a cluster with them.
+    /// The glyphs from `start` up to `end`, among which the gap is not, given
+    /// the smallest cluster of them, and of the glyphs either side sharing a
+    /// cluster with them, those after the gap too.
     mutating fn mergeClusters(_ start: Int, _ end: Int) {
-        mergeGlyphClusters(&glyphs, start, end)
+        if gapStart == gapEnd || end != gapStart || end - start < 2 {
+            mergeGlyphClusters(&glyphs, start, end)
+            return
+        }
+
+        let old = glyphs[end - 1].cluster
+        mergeGlyphClusters(&glyphs, start, end, limit: end)
+        let cluster = glyphs[end - 1].cluster
+        var j = gapEnd
+        while cluster != old && j < glyphs.count && glyphs[j].cluster == old {
+            glyphs[j].cluster = cluster
+            j += 1
+        }
     }
 
     /// A GSUB subtable of the type applied at the glyph; the index to go on
@@ -95,11 +82,13 @@ extension LayoutEngine {
                         return -1
                     }
 
-                    var pick = 0
+                    var pick = alternate - 1
                     if random {
                         // In 32 bits, as HarfBuzz's state is.
                         randomState = (randomState * 48271 & 0xFFFF_FFFF) % 2147483647
                         pick = randomState % count
+                    } else if pick < 0 || pick >= count {
+                        return -1
                     }
 
                     glyphs[i] = classified(glyphs[i], data.u16(sequence + 2 + 2 * pick), guess: 0)
@@ -111,28 +100,11 @@ extension LayoutEngine {
                     return i + 1
                 }
 
-                if glyphs.count + count - 1 > limit {
+                if glyphCount + count - 1 > limit {
                     return -1
                 }
 
-                var replacement: LayoutGlyph[] = []
-                let guess = glyphs[i].glyphClass == 2 ? 1 : 0
-                // A glyph of a ligature (a mark on one of its components)
-                // keeps its place on it, as HarfBuzz keeps it.
-                let onLigature = glyphs[i].ligature != 0
-                for k in 0..<count {
-                    var g = classified(glyphs[i], data.u16(sequence + 2 + 2 * k), guess: guess)
-                    g.multiplied = true
-                    if !onLigature {
-                        g.ligature = 0
-                        g.component = k
-                    }
-
-                    replacement.append(g)
-                }
-
-                replace(i, 1, with: replacement)
-                return i + count
+                return split(i, sequence + 2, count)
             }
             case 4 => {
                 let covered = data.coverage(s + data.u16(s + 2), glyph)
@@ -142,6 +114,11 @@ extension LayoutEngine {
 
                 let chosen = s + data.u16(s + 6 + 2 * covered)
                 for l in 0..<data.u16(chosen) {
+                    work -= 1
+                    if work <= 0 {
+                        return -1
+                    }
+
                     let ligature = chosen + data.u16(chosen + 2 + 2 * l)
                     let count = data.u16(ligature + 2)
                     if count == 0 {
@@ -153,6 +130,10 @@ extension LayoutEngine {
                     let found = matchInput(i, count, SequenceMatcher(mode: 0, array: ligature + 4, base: 0, classDef: 0), flag, markSet, into: &buffer)
                     var next = -1
                     if found {
+                        if depth > 0 {
+                            gather(&buffer)
+                        }
+
                         next = ligate(buffer, data.u16(ligature), depth)
                     }
 
@@ -171,12 +152,133 @@ extension LayoutEngine {
         }
     }
 
+    /// The `k`th of the glyphs that a glyph is split into.
+    fn piece(_ whole: LayoutGlyph, _ k: Int, _ glyph: Int) -> LayoutGlyph {
+        var g = classified(whole, glyph, guess: whole.glyphClass == 2 ? 1 : 0)
+        g.multiplied = true
+        // A glyph of a ligature (a mark on one of its components) keeps its
+        // place on it, as HarfBuzz keeps it.
+        if whole.ligature == 0 {
+            g.component = k
+        }
+
+        return g
+    }
+
+    /// How many glyphs the run has, the gap in it not counted.
+    var glyphCount: Int => glyphs.count - (gapEnd - gapStart)
+
+    /// Which of the run's glyphs the one at the index is, the gap not
+    /// counted, and the index of the one that is so many.
+    fn ordinal(_ i: Int) -> Int => i < gapEnd ? i : i - (gapEnd - gapStart)
+    fn indexOf(_ ordinal: Int) -> Int => ordinal < gapStart ? ordinal : ordinal + (gapEnd - gapStart)
+
+    /// The glyph split into the `count` glyphs read from `sequence` (none
+    /// takes it out). The glyphs after it are not moved for each: the run
+    /// has a gap, `gapStart` to `gapEnd`, of glyphs taken out
+    /// (`removedGlyph`), brought to where the run is changed and filled from
+    /// its start, which is made larger, twice as large each time, where it is
+    /// too small, and closed once the lookup is done (`closeGap`). The index
+    /// to go on from.
+    mutating fn split(_ at: Int, _ sequence: Int, _ count: Int) -> Int {
+        let whole = glyphs[at]
+        moveGap(to: at + 1)
+        let start = gapStart - 1
+        let lacking = count - 1 - (gapEnd - gapStart)
+        if lacking > 0 {
+            let grow = lacking + gapGrown
+            gapGrown += grow
+            var empty = whole
+            empty.glyphClass = removedGlyph
+            for _ in 0..<grow {
+                glyphs.append(empty)
+            }
+
+            var j = glyphs.count - 1
+            while j >= gapEnd + grow {
+                glyphs[j] = glyphs[j - grow]
+                glyphs[j - grow].glyphClass = removedGlyph
+                j -= 1
+            }
+
+            gapEnd += grow
+        }
+
+        for k in 0..<count {
+            glyphs[start + k] = piece(whole, k, data.u16(sequence + 2 * k))
+        }
+
+        if count == 0 {
+            glyphs[start].glyphClass = removedGlyph
+        }
+
+        gapStart = start + count
+        return gapEnd
+    }
+
+    /// The gap moved to where the glyph at the index, or the end, is, which
+    /// is not in it: the glyphs between are moved over it, at the cost of
+    /// the work they are.
+    mutating fn moveGap(to at: Int) {
+        if gapStart == gapEnd {
+            gapStart = at
+            gapEnd = at
+        } else if at >= gapEnd {
+            work -= at - gapEnd
+            for from in gapEnd..<at {
+                glyphs[gapStart] = glyphs[from]
+                glyphs[from].glyphClass = removedGlyph
+                gapStart += 1
+            }
+
+            gapEnd = at
+        } else {
+            work -= gapStart - at
+            while gapStart > at {
+                gapStart -= 1
+                gapEnd -= 1
+                glyphs[gapEnd] = glyphs[gapStart]
+                glyphs[gapStart].glyphClass = removedGlyph
+            }
+        }
+    }
+
+    /// The gap moved to after the last of the matched glyphs, which are
+    /// told where they are then.
+    mutating fn gather(_ matched: inout Int[]) {
+        let last = matched[matched.count - 1]
+        if gapStart != gapEnd && last >= gapEnd {
+            let (from, to) = (gapEnd, gapStart)
+            moveGap(to: last + 1)
+            for k in 0..<matched.count {
+                if matched[k] >= from {
+                    matched[k] -= from - to
+                }
+            }
+        } else {
+            moveGap(to: last + 1)
+        }
+    }
+
+    /// The run closed up where a lookup left a gap.
+    mutating fn closeGap() {
+        if gapStart != gapEnd {
+            moveGap(to: glyphs.count)
+            glyphs.removeLast(gapEnd - gapStart)
+        }
+
+        gapStart = 0
+        gapEnd = 0
+        gapGrown = 0
+    }
+
     /// The matched glyphs made the ligature glyph, at the first of them;
     /// the marks between them kept after it, each told which component it
     /// is on, as HarfBuzz does. In a lookup applied along the run (`depth`
     /// 0) the other components are only marked taken out, and the run is
     /// closed up once the lookup is done (`compact`), rather than moved for
-    /// each ligature. The index to go on from.
+    /// each ligature; within a context the gap is after the last (`gather`)
+    /// and takes them in. The index to go on from.
     mutating fn ligate(_ matched: Int[:], _ ligatureGlyph: Int, _ depth: Int) -> Int {
         let first = matched[0]
         let last = matched[matched.count - 1]
@@ -233,7 +335,7 @@ extension LayoutEngine {
         }
 
         glyphs[first] = ligatureInfo
-        var j = last + 1
+        var j = last + 1 == gapStart ? gapEnd : last + 1
         if id != 0 && lastId != 0 {
             while j < glyphs.count && glyphs[j].ligature == lastId && glyphs[j].glyphClass == 3 {
                 var comp = glyphs[j].component
@@ -248,17 +350,22 @@ extension LayoutEngine {
         }
 
         if depth > 0 {
-            // Within a context, the glyphs are moved now, as the rule's
-            // later lookups follow them by how many there are.
-            var result: LayoutGlyph[] = []
-            for g in first..<(last + 1) {
-                if glyphs[g].glyphClass != removedGlyph {
-                    result.append(glyphs[g])
+            // Within a context the run is closed up now, as the rule's later
+            // lookups follow its glyphs by how many there are.
+            var to = first
+            for from in first..<(last + 1) {
+                if glyphs[from].glyphClass != removedGlyph {
+                    if to != from {
+                        glyphs[to] = glyphs[from]
+                        glyphs[from].glyphClass = removedGlyph
+                    }
+
+                    to += 1
                 }
             }
 
-            replace(first, last + 1 - first, with: result)
-            return first + result.count
+            gapStart = to
+            return gapEnd
         }
 
         removed = true

@@ -44,7 +44,7 @@ fn pushersAndPoppersAtOnceLoseNothing() async {
                     stack.push(base + i)
                     i += 1
                     if i % 1000 == 0 {
-                        await yieldNow()
+                        await Task.yield()
                     }
                 }
 
@@ -58,7 +58,7 @@ fn pushersAndPoppersAtOnceLoseNothing() async {
                         sum += value
                         popped.add(1)
                     } else {
-                        await yieldNow()
+                        await Task.yield()
                     }
                 }
 
@@ -88,4 +88,56 @@ fn aValueRemovedMayUseTheStackAsItGoes() {
     stack.push(Farewell { left.store(stack.count) })
     stack.removeAll()
     assertEqual(left.load(), 0)
+}
+
+// ---- The whole of it (#3271) -------------------------------------------------------
+
+@test
+fn aCopyAndADrainGiveTheTopFirst() {
+    let stack = ConcurrentStack<Int>()
+    expect(stack.toArray() == [] && stack.drain() == [])
+    stack.push(contentsOf: [1, 2, 3])
+    expect(stack.toArray() == [3, 2, 1] && stack.count == 3)
+    var seen: Int[] = []
+    for value in stack {
+        seen.append(value)
+    }
+
+    expect(seen == [3, 2, 1])
+    expect(stack.drain() == [3, 2, 1] && stack.isEmpty)
+}
+
+@test(timeout: .seconds(60))
+fn aDrainBesidePushersLosesNothingAndCutsNoBatch() {
+    let stack = ConcurrentStack<Int>()
+    let finished = Atomic(0)
+    let pushers = (0..<3).map { p in
+        Thread.spawn {
+            for b in 0..<2000 {
+                stack.push(contentsOf: (0..<5).map { p * 1_000_000 + b * 5 + $0 }.toArray())
+            }
+
+            finished.add(1)
+        }
+    }.toArray()
+
+    var all: Int[] = []
+    while finished.load() < 3 || !stack.isEmpty {
+        let drained = stack.drain()
+        all.append(contentsOf: drained)
+        for run in [stack.toArray(), drained] {
+            expect(run.count % 5 == 0)
+            for i in stride(from: 0, to: run.count, by: 5) {
+                expect((1..<5).allSatisfy { run[i + $0] == run[i] - $0 })
+            }
+        }
+    }
+
+    for thread in pushers {
+        thread.join()
+    }
+
+    expect(all.sorted() == (0..<3).flatMap { p in
+        (0..<10000).map { p * 1_000_000 + $0 }
+    }.toArray())
 }

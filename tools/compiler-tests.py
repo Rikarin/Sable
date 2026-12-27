@@ -2173,7 +2173,7 @@ class LspSession:
                     with open(path(name), "w", encoding="utf-8", newline="") as f:
                         f.write(json.loads(content))
                 elif word == "delete":
-                    os.remove(path(rest))
+                    shutil.rmtree(path(rest)) if os.path.isdir(path(rest)) else os.remove(path(rest))
                 elif word == "copy":
                     source, target = rest.split()
                     shutil.copytree(source, path(target)) if os.path.isdir(source) else shutil.copy(source, path(target))

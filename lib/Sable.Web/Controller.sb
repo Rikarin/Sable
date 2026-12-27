@@ -113,6 +113,9 @@ public struct ControllerAction: Sendable {
     /// The media types of the bodies it reads; none, any its formats read.
     public var consumes: String[] = []
 
+    /// What it reads its body as, which says which types it may consume.
+    public var reads: ControllerBody = .Any
+
     /// The media types it writes its value in, each a `ResponseFormat`'s;
     /// none, the application's formats.
     public var produces: String[] = []
@@ -164,6 +167,50 @@ public struct ControllerAction: Sendable {
         get {
             let route = template.hasPrefix("/") ? template : RouteGroup.join(base, template)
             return route.replacing("[controller]", with: controller).replacing("[action]", with: name)
+        }
+    }
+}
+
+/// What an action reads its request's body as, and so which media types it can
+/// be sent: '@controller' says it of the actions it writes, and an action made
+/// by hand may.
+@derive(Equatable, Debug)
+public enum ControllerBody: Sendable {
+    /// Whatever it is, by the action itself, or not at all.
+    Any
+
+    /// A value, in a `ResponseFormat` (`ActionContext.body`).
+    Value
+
+    /// A value in JSON (`JsonBody`).
+    Json
+
+    /// A form (`FormData`).
+    Form
+
+    /// Whether a body of the media type, in lowercase, is read. One with
+    /// parameters is none's: a body's are not compared.
+    ///
+    /// ```sable
+    /// assert(ControllerBody.Value.isRead("application/xml") && !ControllerBody.Json.isRead("application/xml"))
+    /// assert(ControllerBody.Any.isRead("text/csv") && !ControllerBody.Any.isRead("text/csv; header=present"))
+    /// ```
+    public fn isRead(_ media: String) -> Bool {
+        return match self {
+            case .Any   => media.contains("/") && !media.contains(";") && !media.contains("*")
+            case .Value => ResponseFormat.all.contains(where: { $0.reads(media) })
+            case .Json  => ResponseFormat.Json.reads(media)
+            case .Form  => media == "application/x-www-form-urlencoded" || media == "multipart/form-data"
+        }
+    }
+
+    /// Which media types are read.
+    public fn description() -> String {
+        return match self {
+            case .Any   => "a media type is written without parameters or '*'"
+            case .Value => "a value is read of 'application/json', 'application/xml', 'text/xml' and those that end in '+json' or '+xml'"
+            case .Json  => "a 'JsonBody' is read of 'application/json' and those that end in '+json'"
+            case .Form  => "a form is read of 'application/x-www-form-urlencoded' and 'multipart/form-data'"
         }
     }
 }
@@ -330,12 +377,23 @@ public union ControllerError: Error {
     /// route, and the media type.
     UnknownFormat(String, String)
 
+    /// An action takes only bodies it does not read, so that every request
+    /// that has one would be answered 415: the route, the first media type it
+    /// consumes, and what it reads.
+    UnreadBody(String, String, ControllerBody)
+
+    /// `ControllerOptions.formats` is empty: no value could be written, nor
+    /// a body read.
+    NoFormats
+
     public fn description() -> String {
         return match self {
             case .Ambiguous(let route)                              => "the actions of '\(route)' cannot be told apart: give each its own route, or versions none of the others has"
             case .ConflictingMetadata(let route, let key)           => "the actions of '\(route)' are one endpoint, and do not say the same of it as '\(key)': give each the same metadata, or a route of its own"
             case .ConflictingNames(let route, let one, let another) => "the actions of '\(route)' are one endpoint, which cannot be named both '\(one)' and '\(another)': give each the same name, or a route of its own"
             case .UnknownFormat(let route, let media)               => "the action of '\(route)' writes its value as '\(media)', which no format does: \(ControllerError.formats)"
+            case .UnreadBody(let route, let media, let reads)       => "the action of '\(route)' takes a body of '\(media)', which it does not read: \(reads.description())"
+            case .NoFormats                                         => "'ControllerOptions.formats' is empty: the actions' values are written, and their bodies read, in one of them"
         }
     }
 
@@ -352,7 +410,9 @@ extension RouteBuilder {
     /// endpoint say or name it differently: middleware sees the endpoint,
     /// not yet the version, and would hold one version to what was said of
     /// another. `UnknownFormat` where an action writes a media type
-    /// (`ControllerAction.produces`) that no format is of.
+    /// (`ControllerAction.produces`) that no format is of, `UnreadBody` where
+    /// it consumes only what it does not read, and `NoFormats` where the
+    /// options have none.
     ///
     /// ```sable
     /// let app = WebApplication()
@@ -366,6 +426,10 @@ extension RouteBuilder {
     /// ```
     @discardable
     public fn mapActions(_ actions: ControllerAction[:], _ options: ControllerOptions = ControllerOptions()) throws(ControllerError) -> Endpoint[] {
+        if options.formats.isEmpty {
+            throw .NoFormats
+        }
+
         // By route and methods, in the order first seen.
         var groups: ActionGroup[] = []
         for each in actions {
@@ -375,6 +439,11 @@ extension RouteBuilder {
             action.filters = filters
             for convention in options.conventions {
                 convention.apply(&action)
+            }
+
+            action.consumes = action.consumes.map { $0.asciiLowercased() }
+            if let media = action.consumes.first, !action.consumes.contains(where: { action.reads.isRead($0) }) {
+                throw .UnreadBody(action.pattern, media, action.reads)
             }
 
             for media in action.produces {

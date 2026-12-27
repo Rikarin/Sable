@@ -951,3 +951,101 @@ fn main() {
     let s = h.chunk.at(0)
     s.v = 3
 }
+//=== a-view-of-cs-memory-that-is-not-aligned-for-its-type-traps
+//@ run: run -O2
+// #6366: its U128 were read as aligned ones, an access violation.
+module Test
+
+import Sable.Interop
+
+@inline(never)
+fn mix(_ result: inout U128[], _ bytes: U8[:], _ key: U128) {
+    let view = bytes.reinterpreted(as: U128.self)
+    var i = 0
+    while i < result.count {
+        result[i] = view[i] ^ key
+        i += 1
+    }
+}
+
+fn mixed(at offset: Int) {
+    unsafe {
+        let memory = NativeMemory.allocate(byteCount: 1040, alignment: 16, zeroed: true)
+        withForeignArray(memory.advanced(by: offset), count: 1024) { (xs: inout U8[]) in
+            var results = U128[](repeating: 0, count: 64)
+            mix(&results, xs[0..<1024], 3)
+            print("\(offset) on: \(results[63])")
+            print("none: \(xs[1..<1].reinterpreted(as: U8.self).count) \(xs[0..<0].reinterpreted(as: U128.self).count)")
+        }
+
+        NativeMemory.deallocate(memory)
+    }
+}
+
+@main
+fn main() {
+    mixed(at: 0)
+    mixed(at: 1)
+}
+//=== a-view-of-sables-own-bytes-is-right-wherever-they-are
+//@ run: run -O2
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6366: what is in the frame, or in a block of 8 bytes' alignment, is seen
+// in a buffer that is aligned, and what is written comes back from there.
+module Test
+
+struct Packet {
+    var kind: U8
+    var body: U8[48]
+}
+
+@inline(never)
+fn sum(_ bytes: U8[:]) -> U128 {
+    var total: U128 = 0
+    for value in bytes.reinterpreted(as: U128.self) {
+        total ^= value
+    }
+
+    return total
+}
+
+@inline(never)
+fn half(_ bytes: U8[:]) -> U64 {
+    var total: U64 = 0
+    for value in bytes.reinterpreted(as: U64.self) {
+        total ^= value
+    }
+
+    return total
+}
+
+@inline(never)
+fn change(_ words: inout U128[:]) {
+    for i in 0..<words.count {
+        words[i] += 1
+    }
+}
+
+@main
+fn main() {
+    var packet = Packet(kind: 1, body: U8[48](repeating: 0))
+    for i in 0..<48 {
+        packet.body[i] = U8(i)
+    }
+
+    print("\(sum(packet.body)) \(half(packet.body))")
+    change(&packet.body.reinterpreted(as: U128.self))
+    print("\(packet.kind) \(packet.body[0]) \(packet.body[1]) \(packet.body[16]) \(packet.body[32]) \(packet.body[47])")
+
+    for count in 1...6 {
+        var words = U64[](repeating: 1, count: count * 2)
+        let kept = words
+        change(&words.reinterpreted(as: U128.self))
+        words.append(9)
+        print("\(words[0]) \(words[1]) \(words[count * 2]) \(words.count) \(kept[0])")
+    }
+
+    let text = "0123456789abcdef0123456789abcdex"
+    print("\(sum(text.utf8Slice())) \(half(text.utf8Slice()))")
+}

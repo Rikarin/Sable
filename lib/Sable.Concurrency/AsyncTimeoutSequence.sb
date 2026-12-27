@@ -4,16 +4,17 @@ import Sable.Time
 
 // The timed operators that wait for an element or a deadline, whichever
 // comes first ('timeout', 'chunked(maxCount:orEvery:)'): a task goes
-// through the sequence and sends each element, with the instant it came,
-// to a channel of one, and a timer task armed by the iterator sends a tick
-// to the same channel at the deadline. The iterator takes what comes from
+// through the sequence and sends each element
+// to a channel of sixteen, and a timer armed by the iterator sends a tick to
+// the same channel at the deadline. The iterator takes what comes from
 // the channel alone, so nothing is taken and lost when the deadline wins,
 // and the sequence waits — backpressure — while the iterator is not asked.
 
 extension AsyncSequence where Self: Sendable, Element: Sendable {
     /// The elements, each within the interval of being asked for: one that
     /// takes longer ends the sequence with `TimeoutError` — tokio-stream's
-    /// `timeout`, Rx's `Timeout`.
+    /// `timeout`, Rx's `Timeout`. At most sixteen elements are taken ahead
+    /// of the loop, and one in hand.
     ///
     /// ```sable
     /// fn heartbeats(_ beats: Channel<Int>) async -> Int {
@@ -54,10 +55,13 @@ extension AsyncSequence where Self: Sendable, Element: Sendable {
     }
 
     /// The elements in arrays of at most so many, each given once it is
-    /// full or the interval has passed since its first element came,
+    /// full or the interval has passed since its first element was taken,
     /// whichever is first; never an empty one. What is left is given as the
     /// sequence ends — tokio-stream's `chunks_timeout`, Rx's
-    /// `Buffer(timeSpan, count)`.
+    /// `Buffer(timeSpan, count)`. The interval is counted from when the loop
+    /// takes a chunk's first element, not from when that came: a loop that is
+    /// slow finds what came meanwhile in full chunks: up to sixteen elements,
+    /// and one in hand, are taken ahead of it, the rest wait in the sequence.
     ///
     /// ```sable
     /// fn batches(_ events: Channel<String>) async throws -> Int {
@@ -114,7 +118,7 @@ public struct AsyncTimeoutIterator<Value: Sendable, Failure: Error, C: Clock>: A
         let deadline = events.clock.now().saturatingAdding(interval)
         do {
             match try await events.next(until: deadline) {
-                case .Value(let value, _) => {
+                case .Value(let value) => {
                     return value
                 }
                 case .Late => {
@@ -148,7 +152,7 @@ public struct AsyncTimedChunksSequence<Base: AsyncSequence, C: Clock>: AsyncSequ
     public fn makeAsyncIterator() -> AsyncTimedChunksIterator<Base.Element, Base.Failure, C> {
         return AsyncTimedChunksIterator<Base.Element, Base.Failure, C> {
             events: TimedEvents(base, clock), maxCount: maxCount, interval: interval,
-            waiting: none, failure: none, done: false
+            failure: none, done: false
         }
     }
 }
@@ -161,15 +165,12 @@ public struct AsyncTimedChunksIterator<Value: Sendable, Failure: Error, C: Clock
     let maxCount: Int
     let interval: Duration
 
-    // An element that came after its chunk was due: the next chunk's first.
-    var waiting: TimedElement<Value, C.Instant>?
-
     // What the sequence threw, thrown once its chunk has been given.
     var failure: (any Error)?
     var done: Bool
 
-    /// The next chunk: as soon as it is full, or the interval after its
-    /// first element came; what is left as the sequence ends; none after.
+    /// The next chunk: as soon as it is full, or the interval after this
+    /// took its first element; what is left as the sequence ends; none after.
     /// What the sequence throws is thrown after the chunk before it.
     public mutating fn next() async throws -> Value[]? {
         if let error = failure {
@@ -184,14 +185,8 @@ public struct AsyncTimedChunksIterator<Value: Sendable, Failure: Error, C: Clock
 
         var chunk: Value[] = []
         var deadline: C.Instant? = none
-        if let first = waiting {
-            waiting = none
-            chunk.append(first.value)
-            deadline = first.at.saturatingAdding(interval)
-        }
-
         while chunk.count < maxCount {
-            var event: TimedEvent<Value, C.Instant> = .Ended
+            var event: TimedEvent<Value> = .Ended
             do {
                 if let due = deadline {
                     event = try await events.next(until: due)
@@ -210,15 +205,9 @@ public struct AsyncTimedChunksIterator<Value: Sendable, Failure: Error, C: Clock
             }
 
             match event {
-                case .Value(let value, let at) => {
-                    if let due = deadline {
-                        if at >= due {
-                            // It came once the chunk was due: it begins the next.
-                            waiting = TimedElement<Value, C.Instant> { value: value, at: at }
-                            return chunk
-                        }
-                    } else {
-                        deadline = at.saturatingAdding(interval)
+                case .Value(let value) => {
+                    if deadline == none {
+                        deadline = events.clock.now().saturatingAdding(interval)
                     }
 
                     chunk.append(value)
@@ -237,43 +226,36 @@ public struct AsyncTimedChunksIterator<Value: Sendable, Failure: Error, C: Clock
     }
 }
 
-// An element and the instant it came.
-struct TimedElement<E, I> {
-    let value: E
-    let at: I
-}
-
 // What a timed operator's iterator takes from its channel.
-union TimedMessage<E, I> {
-    Element(E, I)
+union TimedMessage<E> {
+    Element(E)
     Tick(Int)
 }
 
 // What waiting for the next element came to.
-union TimedEvent<E, I> {
-    Value(E, I)
+union TimedEvent<E> {
+    Value(E)
     Late
     Ended
 }
 
 // The channel a timed operator's elements and ticks come by, the task that
-// sends the elements, and the timer armed now.
+// sends the elements, and the timer that sends the ticks.
 struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
-    let channel: ThrowingChannel<TimedMessage<Value, C.Instant>, Failure>
+    let channel: ThrowingChannel<TimedMessage<Value>, Failure>
     let clock: C
     let pump: TaskCanceler
-    var timer: Task<Void>? = none
-    var armed: Int = 0
+    let timer: DeadlineTimer<C>
 
     init<S: AsyncSequence>(_ base: S, _ clock: C) where S: Sendable, S.Element == Value, S.Failure == Failure {
-        let channel = ThrowingChannel<TimedMessage<Value, C.Instant>, Failure>(capacity: 1)
+        let channel = ThrowingChannel<TimedMessage<Value>, Failure>(capacity: elementsAhead)
         self.channel = channel
         self.clock = clock
         let task = Task.detached {
             var iterator = base.makeAsyncIterator()
             do {
                 while let value = try await iterator.next() {
-                    if await channel.send(.Element(value, clock.now())) != .Sent {
+                    if await channel.send(.Element(value)) != .Sent {
                         return
                     }
                 }
@@ -286,18 +268,19 @@ struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
         }
 
         pump = TaskCanceler([task])
+        timer = DeadlineTimer(clock) { await channel.send(.Tick($0)) }
     }
 
     // The next element, however long it takes.
-    mutating fn next() async throws(Failure) -> TimedEvent<Value, C.Instant> {
+    mutating fn next() async throws(Failure) -> TimedEvent<Value> {
         while true {
             guard let message = try await channel.receive() else {
                 return .Ended
             }
 
             match message {
-                case .Element(let value, let at) => {
-                    return .Value(value, at)
+                case .Element(let value) => {
+                    return .Value(value)
                 }
                 case .Tick(_) => { }
             }
@@ -305,11 +288,11 @@ struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
     }
 
     // The next element, or Late if none has come by the deadline.
-    mutating fn next(until deadline: C.Instant) async throws(Failure) -> TimedEvent<Value, C.Instant> {
+    mutating fn next(until deadline: C.Instant) async throws(Failure) -> TimedEvent<Value> {
         if let message = channel.tryReceive() {
             match message {
-                case .Element(let value, let at) => {
-                    return .Value(value, at)
+                case .Element(let value) => {
+                    return .Value(value)
                 }
                 case .Tick(_) => { }
             }
@@ -319,21 +302,9 @@ struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
             return .Late
         }
 
-        armed += 1
-        let tick = armed
-        let channel = self.channel
-        let clock = self.clock
-        timer = Task.detached {
-            if (try? await clock.sleep(until: deadline)) != none {
-                await channel.send(.Tick(tick))
-            }
-        }
-
+        let tick = timer.arm(deadline)
         defer {
-            if let running = timer {
-                running.cancel()
-                timer = none
-            }
+            timer.disarm()
         }
 
         while true {
@@ -342,8 +313,8 @@ struct TimedEvents<Value: Sendable, Failure: Error, C: Clock> {
             }
 
             match message {
-                case .Element(let value, let at) => {
-                    return .Value(value, at)
+                case .Element(let value) => {
+                    return .Value(value)
                 }
                 case .Tick(let which) => {
                     if which == tick {

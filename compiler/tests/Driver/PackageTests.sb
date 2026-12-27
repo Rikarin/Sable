@@ -154,3 +154,37 @@ fn anEditedManifestKeepsItsLineEnds() {
     expect(SableManifestEditor.lineEnds("a\nb\n", as: "a\n") == "a\nb\n")
     expect(SableManifestEditor.lineEnds("a\r\nb\nc\n", as: "a\r\nc\n") == "a\r\nb\nc\n")
 }
+
+/// What a build compiles of what its generators wrote is what they wrote,
+/// not what is on the disk by then: a build of another profile takes away and
+/// writes there what is its own (#3078).
+@test
+fn whatGeneratorsWroteIsReadFromMemory() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "package.sb", "import Sable.Build\n\nlet manifest = Package { name: \"org/app\", version: \"1.0.0\" }\n")
+        try writeUnder(root, "generators/more.sb", """
+            module More
+
+            import Sable.Generators
+
+            @generator("more")
+            fn more(_ d: Declaration, into output: inout Output) {
+                output.add(file: "More.sb", "public struct More { }\\n")
+            }
+            """)
+        try writeUnder(root, "src/lib.sb", "module App\n\n@more\npublic struct S { }\n")
+        let graph = try graphWith(try Workspace.load(root), [])
+        let pkg = require(graph.packages["org/app"])
+        let origin = require(pkg.pkg.librarySources().first)
+        let generated = PackageGenerators.run(graph, "org/app", optimize: false)
+        let path = require(generated.forOrigin(origin).first, "nothing was generated")
+        let written = try File.read(path)
+        expect(written.contains("struct More"))
+        expect(FilePath(path) == FilePath(NativeBuild.fullPath(Path.join(root, "target/generated/org~app/more/More.sb"))), path)
+
+        try File.write(path, "of another build")
+        expect(Library.source(path) == written)
+        try Directory.remove(Path.join(root, "target"), recursive: true)
+        expect(try PackageBuilder.parse(graph, pkg, path, false).text == written)
+    })
+}

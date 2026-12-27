@@ -1,0 +1,136 @@
+module HangulTests
+
+// Korean, as HarfBuzz's Hangul shaper shapes it: jamo composed where the font
+// has the syllable, syllables decomposed where it has only their jamo, and
+// what is left of them one cluster with the features of its places.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.Testing
+
+/// Each glyph's character, by the font's list of them (0 for .notdef), and
+/// its cluster, as the text is shaped.
+fn drawn(_ codes: Int[], in font: Int[], shaper: OpenTypeShaper = OpenTypeShaper()) -> (Int, Int)[] {
+    var text = ""
+    for code in codes {
+        text += "\(Char.fromCodePoint(value: code)!)"
+    }
+
+    return shaper.shape(text, font: fontOf(font)).map { ($0.glyph.value == 0 ? 0 : font[Int($0.glyph.value) - 1], $0.cluster) }
+}
+
+fn same(_ found: (Int, Int)[], _ expected: (Int, Int)[]) {
+    expect(found.map { $0.0 } == expected.map { $0.0 } && found.map { $0.1 } == expected.map { $0.1 }, "\(found)")
+}
+
+@test
+fn jamoAreDrawnByTheSyllablesTheFontHas() {
+    let font = [0xAC00, 0xAC01]
+    same(drawn([0xAC00, 0xAC01], in: font), [(0xAC00, 0), (0xAC01, 3)])
+    same(drawn([0x1100, 0x1161], in: font), [(0xAC00, 0)])
+    same(drawn([0x1100, 0x1161, 0x11A8], in: font), [(0xAC01, 0)])
+    // An open syllable and its last jamo; and two syllables.
+    same(drawn([0xAC00, 0x11A8], in: font), [(0xAC01, 0)])
+    same(drawn([0x1100, 0x1161, 0x1100, 0x1161, 0x11A8], in: font), [(0xAC00, 0), (0xAC01, 6)])
+    // The last of Unicode's.
+    same(drawn([0x1112, 0x1175, 0x11C2], in: [0xD7A3]), [(0xD7A3, 0)])
+}
+
+@test
+fn aSyllableTheFontLacksIsDrawnByItsJamo() {
+    let jamo = [0x1100, 0x1161, 0x11A8]
+    same(drawn([0xAC00, 0xAC01], in: jamo), [(0x1100, 0), (0x1161, 0), (0x1100, 3), (0x1161, 3), (0x11A8, 3)])
+    same(drawn(jamo, in: jamo), [(0x1100, 0), (0x1161, 0), (0x11A8, 0)])
+    // An open syllable the font has, whose last jamo makes one it lacks.
+    same(drawn([0xAC00, 0x11A8], in: [0xAC00, 0x1100, 0x1161, 0x11A8]), [(0x1100, 0), (0x1161, 0), (0x11A8, 0)])
+    // Without the jamo of all of it, the open syllable and the last one.
+    same(drawn([0xAC01], in: [0xAC00, 0x11A8]), [(0xAC00, 0), (0x11A8, 0)])
+    same(drawn([0xAC01], in: [0x1100, 0x1161]), [(0, 0)])
+    same(drawn([0xAC00, 0x11A8], in: [0xAC00, 0x11A8]), [(0xAC00, 0), (0x11A8, 3)])
+}
+
+@test
+fn oldHangulStaysApartInOneCluster() {
+    let old = [0xA960, 0xD7B0, 0xD7CB, 0x1100, 0x119E]
+    same(drawn([0xA960, 0xD7B0, 0xD7CB, 0x1100, 0x119E], in: old), [(0xA960, 0), (0xD7B0, 0), (0xD7CB, 0), (0x1100, 9), (0x119E, 9)])
+    // Jamo of no syllable are each their own.
+    same(drawn([0x1161, 0x1100, 0x11A8], in: [0x1100, 0x1161, 0x11A8]), [(0x1161, 0), (0x1100, 3), (0x11A8, 6)])
+}
+
+@test
+fn aToneMarkIsDrawnBeforeItsSyllable() {
+    // Each glyph of `fontOf` has an advance.
+    let font = [0xAC00, 0x302E, 0x25CC, 0x1100, 0x119E]
+    same(drawn([0xAC00, 0x302E], in: font), [(0x302E, 0), (0xAC00, 0)])
+    same(drawn([0x1100, 0x1161, 0x302E, 0xAC00], in: font), [(0x302E, 0), (0xAC00, 0), (0xAC00, 9)])
+    same(drawn([0x1100, 0x119E, 0x302E], in: font), [(0x302E, 0), (0x1100, 0), (0x119E, 0)])
+    // After no syllable, it is by a dotted circle, where the font has one.
+    same(drawn([0x302E], in: font), [(0x302E, 0), (0x25CC, 0)])
+    same(drawn([0x302E], in: [0x302E]), [(0x302E, 0)])
+}
+
+/// A font of the characters, and U+E000 to U+E004 after them, with lookups
+/// that make a glyph 1 more than the last character's by each of the
+/// features, each the one after the last.
+fn featured(_ codes: Int[], _ features: String[]) -> Font {
+    var gsub: U8[] = []
+    let count = features.count
+    put16(&gsub, [1, 0, 10, 28 + 2 * count, 28 + 2 * count + 2 + 12 * count])
+    put16(&gsub, [1, 0x4446, 0x4C54, 8, 4, 0, 0, 0xFFFF, count])
+    for k in 0..<count {
+        put16(&gsub, [k])
+    }
+
+    put16(&gsub, [count])
+    for (k, name) in features.enumerated() {
+        let tag = Int(Feature(name).tag)
+        put16(&gsub, [tag >> 16, tag & 0xFFFF, 2 + 6 * count + 6 * k])
+    }
+
+    for k in 0..<count {
+        put16(&gsub, [0, 1, k])
+    }
+
+    // Single substitutions of format 1: the feature k moves every
+    // character's glyph on by so many.
+    put16(&gsub, [count])
+    for k in 0..<count {
+        put16(&gsub, [2 + 2 * count + 24 * k])
+    }
+
+    for k in 0..<count {
+        put16(&gsub, [1, 0, 1, 8, 1, 6, (k + 1) * codes.count, 2, 1, 1, codes.count, 0])
+    }
+
+    var all = codes
+    for k in 0..<codes.count * count {
+        all.append(0xE000 + k)
+    }
+
+    return try! Font(withTables(fontBytesOf(all), [(0x4753_5542, gsub)]))
+}
+
+@test
+fn jamoApartHaveTheFeaturesOfTheirPlaces() {
+    let font = featured([0x1100, 0x1161, 0x11A8, 0xAC00], ["ljmo", "tjmo", "vjmo"])
+    let shaped = { (text: String) in
+        OpenTypeShaper().shape(text, font: font).map { Int($0.glyph.value) }
+    }
+
+    // 4 on for the first, 8 for the last, 12 for the vowel.
+    expect(shaped("\u{1100}\u{1161}\u{11A8}") == [5, 14, 11])
+    expect(shaped("\u{AC01}") == [5, 14, 11])
+    expect(shaped("\u{AC00}\u{1100}\u{1161}") == [4, 4])
+    expect(shaped("\u{1161}") == [2])
+}
+
+@test
+fn hangulHasNoContextualAlternatesUnlessAsked() {
+    let font = featured([0xAC00, 0x41, 0x1100, 0x119E], ["calt"])
+    expect(OpenTypeShaper().shape("\u{AC00}", font: font)[0].glyph == GlyphID(1))
+    expect(OpenTypeShaper().shape("A", font: font)[0].glyph == GlyphID(6))
+    expect(OpenTypeShaper().shape("\u{1100}\u{119E}", font: font).map { Int($0.glyph.value) } == [3, 4])
+    let asked = OpenTypeShaper(features: [Feature("calt"): 1])
+    expect(asked.shape("\u{AC00}", font: font)[0].glyph == GlyphID(5))
+    expect(asked.shape("\u{1100}\u{119E}", font: font).map { Int($0.glyph.value) } == [7, 8])
+}

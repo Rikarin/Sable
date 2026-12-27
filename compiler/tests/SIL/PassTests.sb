@@ -9,6 +9,7 @@ module Compiler.SIL
 //
 //     sable test compiler/src compiler/tests
 
+import Sable.Collections
 import Sable.Testing
 
 /// The module the text reads as, which must be SIL.
@@ -621,4 +622,85 @@ fn thePassesForSizeAreThoseOfAnOptimizedBuildButForSome() {
     let replaced = ["share-layouts", "expand-views"]
     expect(small.allSatisfy { all.contains($0) || replaced.contains($0) })
     expect(smallest.allSatisfy { all.contains($0) || replaced.contains($0) })
+}
+
+/// The place of the release is after what an earlier block borrowed from the
+/// object, whichever way that comes to the release's block: the borrow
+/// itself, the payload of an optional it is of, or an address passed on
+/// (#6359). With no such use the release goes before the call.
+@test
+fn aReleaseIsNotMovedOverWhatAnEarlierBlockBorrowed() throws(SilParseError) {
+    let text = { (before: String, start: String, use: String) in
+        """
+        sil_class M.Inner { v: $Int }
+        sil_enum Optional$M.Inner { Some($M.Inner), None }
+        sil_class M.Node { inner: $M.Inner, maybe: $Optional$M.Inner, v: $Int }
+
+        sil @work : $(Int) -> Int {
+        bb0(%0 : $Int):
+          return %0
+        }
+
+        sil @f : $(@owned M.Node, @owned M.Inner, @owned Optional$M.Inner) -> M.Node {
+        bb0(%0 : $M.Node, %1 : $M.Inner, %2 : $Optional$M.Inner):
+          \(before)
+        \(start)
+          %20 = ref_element_addr %0, #v
+          %21 = load [trivial] %20
+          %22 = function_ref @work : $(Int) -> Int
+          %23 = apply %22(%21) : $Int
+          \(use)
+          %29 = alloc_ref $M.Node
+          %30 = ref_element_addr %29, #inner
+          store %1 to [init] %30
+          %31 = ref_element_addr %29, #maybe
+          store %2 to [init] %31
+          %32 = ref_element_addr %29, #v
+          store %23 to [init] %32
+          destroy_value %0
+          return %29
+        \(before.contains("bb2") ? "bb2:\n  unreachable" : "")
+        }
+        """
+    }
+
+    fn releasedFirst(_ sil: String) throws(SilParseError) -> Bool {
+        let silModule = try SilParser.parse(sil)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+        let function = require(silModule.find("f"))
+        (function.entry.arguments[0].type as! ClassType).letFields = Set([0, 1, 2])
+        let pass = ReuseMemory()
+        pass.prepare(silModule)
+        pass.run(function)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+        let block = function.blocks[1]
+        let release = require(block.instructions.firstIndex(where: { ($0 as? DestroyValueInst)?.reuse ?? false }))
+        return release < require(block.instructions.firstIndex(where: { $0 is ApplyInst }))
+    }
+
+    expect(try releasedFirst(text("br bb1", "bb1:", "")))
+    expect(!(try releasedFirst(text("""
+        %3 = ref_element_addr %0, #inner
+          %4 = load_borrow %3
+          br bb1
+        """, "bb1:", """
+        %24 = ref_element_addr %4, #v
+          %25 = load [trivial] %24
+          end_borrow %4
+        """))))
+    expect(!(try releasedFirst(text("""
+        %3 = ref_element_addr %0, #maybe
+          %4 = load_borrow %3
+          switch_enum %4, case #Some: bb1, default bb2
+        """, "bb1(%5 : @guaranteed $M.Inner):", """
+        %24 = ref_element_addr %5, #v
+          %25 = load [trivial] %24
+          end_borrow %4
+        """))))
+    expect(!(try releasedFirst(text("""
+        %3 = ref_element_addr %0, #v
+          br bb1(%3)
+        """, "bb1(%5 : $*Int):", """
+        %24 = load [trivial] %5
+        """))))
 }

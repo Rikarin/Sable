@@ -4689,6 +4689,68 @@ fn main() {
     print(view[0].n)
 }
 
+//=== a-call-of-the-runtimes-that-traps-names-its-own-line
+//@ steps
+//@ stderr: grep -o fatal error: .*|at [\w.-]+\.sb:\d+:\d+|at lib/[\w./]+\.sb
+// #2357: these stored no place, and named the write in 'shared' before them,
+// or none. The array is cut short in the library's 'removeLast'.
+sable run places.sb -- text
+sable run -O0 places.sb -- text
+sable run places.sb -- cut
+sable run -O0 places.sb -- cut
+sable run places.sb -- reserve
+sable run -O0 places.sb -- reserve
+sable interpret places.sb -- text
+//--- places.sb
+module Test
+
+import Sable.IO
+
+@noncopy
+struct Handle { var id: Int }
+
+@inline(never)
+fn shared(_ xs: Int[]) -> Int[] {
+    var ys = xs
+    ys[0] = 9
+    return ys
+}
+
+@inline(never)
+fn text(_ s: String, _ n: Int) -> U8[] {
+    var bytes: U8[] = [1, 2]
+    bytes.append(utf8: s, from: 0, to: n)
+    return bytes
+}
+
+@inline(never)
+fn cut(_ handles: inout Handle[], _ n: Int) {
+    let view = handles[0..<2]
+    handles.removeLast(n)
+    print(view.count)
+}
+
+@inline(never)
+fn reserve(_ handles: inout Handle[], _ n: Int) {
+    let view = handles[0..<2]
+    handles.reserveCapacity(n)
+    print(view.count)
+}
+
+fn main() {
+    print(text("abc", 2).count)
+    let kept = [1, 2, 3]
+    print(shared(kept)[0] + kept[0])
+    var handles: Handle[] = []
+    handles.append(Handle { id: 1 })
+    handles.append(Handle { id: 2 })
+    match Environment.arguments().last ?? "" {
+        case "text" => print(text("abc", 9).count)
+        case "cut"  => cut(&handles, 1)
+        default     => reserve(&handles, 100)
+    }
+}
+
 //=== a-loop-over-a-slice-of-noncopy-elements-borrows-each
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -6699,3 +6761,238 @@ fn f(_ s: inout State) -> Int {
     s = .Closed  //! S3062
     return f.n
 }
+//=== a-union-is-looked-at-through-a-reference
+//@ agree: interpret
+// #6302: 'if case', 'guard case', 'while case' and 'match' lend the parts of
+// a @noncopy union a reference refers to, of the union itself, of a tuple
+// and of a struct that holds one, and of an optional.
+module M
+@noncopy struct Lock { let n: Int; deinit { print("closed \(n)") } }
+@noncopy union Door { Open(Lock), Shut }
+@noncopy struct Room { let door: Door; let size: Int }
+fn byIf(_ t: Door&) -> Int {
+    if case .Open(let f) = t { return f.n }
+    return 0
+}
+fn byGuard(_ t: Door&) -> Int {
+    guard case .Open(let f) = t else { return -1 }
+    return f.n + 1
+}
+fn byWhile(_ t: Door&) -> Int {
+    var n = 0
+    while case .Open(let f) = t, n < 10 { n += f.n }
+    return n
+}
+fn byMatch(_ t: Door&) -> Int => match t {
+    case .Open(let f) => f.n * 2
+    case .Shut => 0
+}
+fn ofTuple(_ t: (Door, Int)&) -> Int {
+    guard case .Open(let g) = t.0 else { return t.1 }
+    if case .Open(let f) = t.0 { return f.n + g.n + t.1 }
+    return match t.0 {
+        case .Open(let f) => f.n
+        case .Shut => 0
+    }
+}
+fn ofStruct(_ r: Room&) -> Int {
+    var n = 0
+    while case .Open(let f) = r.door, n < 10 { n += f.n }
+    if case .Open(let f) = r.door { n += f.n }
+    return match r.door {
+        case .Open(let f) => f.n + n
+        case .Shut => r.size
+    }
+}
+fn ofOptional(_ t: Lock?&) -> Int {
+    if let f = t { return f.n }
+    return 0
+}
+fn main() {
+    let open = Door.Open(Lock(n: 3))
+    print((byIf(open), byGuard(open), byWhile(open), byMatch(open)))
+    let shut = Door.Shut
+    print((byIf(shut), byGuard(shut), byWhile(shut), byMatch(shut)))
+    let pair = (Door.Open(Lock(n: 4)), 5)
+    print(ofTuple(pair))
+    let room = Room(door: .Open(Lock(n: 5)), size: 6)
+    print(ofStruct(room))
+    let held: Lock? = Lock(n: 7)
+    print(ofOptional(held))
+}
+//=== a-unions-part-is-not-moved-out-through-a-reference
+//@ view: claims
+module M
+@noncopy struct Lock { let n: Int }
+@noncopy union Door { Open(Lock), Shut }
+fn keep(_ l: consuming Lock) { }
+fn byIf(_ t: Door&) {
+    if case .Open(let f) = t { keep(move f) }  //! S3059
+}
+fn byMatch(_ t: Door&) {
+    match t {
+        case .Open(let f) => keep(move f)  //! S3059
+        case .Shut => { }
+    }
+}
+fn ofTuple(_ t: (Door, Int)&) {
+    guard case .Open(let f) = t.0 else { return }
+    keep(move f)  //! S3059
+}
+//=== a-closure-that-does-not-escape-reads-the-noncopy-parameter-of-a-kept-one
+//@ agree: interpret
+//@ agree: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+// The kept closure's call lends it, and the one within is over before that
+// ends (#6311).
+module Test
+
+@noncopy
+struct W {
+    let id: Int = 7
+    fn read(_ at: Int) -> Int => at + id
+    deinit { print("gone") }
+}
+
+final class Held {
+    let encode: (W, Int[]) -> Int[]
+    init(_ write: @escaping (Int) -> Int) {
+        encode = { world, list in
+            return list.map { world.read(write($0)) }
+        }
+    }
+}
+
+fn twice(_ f: () -> Int) -> Int => f() + f()
+
+fn kept(_ f: @escaping (W) -> Int) -> (W) -> Int => f
+
+@main
+fn main() {
+    print("\(Held({ $0 }).encode(W(), [1]))")
+    // Through two, a local function, and one a 'let' names around it.
+    let deep = kept({ w in twice({ twice({ w.read(1) }) }) })
+    print("\(deep(W()))")
+    let local = kept({ w in
+        fn ask() -> Int => w.read(2)
+        return twice({ ask() }) + ask()
+    })
+    print("\(local(W()))")
+}
+//=== a-closure-that-may-outlive-a-kept-ones-call-does-not-capture-its-noncopy-parameter
+//@ view: claims
+module Test
+
+@noncopy
+struct W {
+    let id: Int = 7
+    fn read(_ at: Int) -> Int => at + id
+}
+
+fn kept(_ f: @escaping (W) -> () -> Int) -> (W) -> () -> Int => f
+fn keep(_ f: @escaping () -> Int) -> Int => f()
+
+fn main() {
+    let a = kept({ w in return { w.read(1) } })   //! S3058 'w' is of @noncopy type 'W' and borrowed for the call
+    let b = { (w: W) -> Int in keep({ w.read(1) }) }   //! S3058 'w' is of @noncopy type 'W' and borrowed for the call
+    let c = { (w: W) -> Int in
+        return keep({ [1].map { w.read($0) }.count })   //! S3058 'w' is of @noncopy type 'W' and borrowed for the call
+    }
+    print("\(a(W())()) \(b(W())) \(c(W()))")
+}
+//=== the-rest-of-an-array-beside-a-move-only-part-is-made-once
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// '(let f, [let a, ...let rest])' of a tuple taken apart: 'rest' is made only
+// as the tuple is taken, not as the pattern is tested, and is lent to a 'where'
+// however often it is named there, or never (#6361).
+module Test
+final class Noisy {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("  deinit \(n)") }
+}
+@noncopy struct F {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("  F gone") }
+}
+fn noisy(_ n: Int) -> Noisy[] {
+    var all: Noisy[] = []
+    for i in 0..<n { all.append(Noisy(i + 1)) }
+    return all
+}
+fn made(_ n: Int) -> (F, Noisy[]) { return (F(7), noisy(n)) }
+
+@noncopy union Either {
+    A(F, Noisy[]),
+    B(F, Noisy[])
+}
+
+fn plain(_ n: Int) {
+    match made(n) {
+        case (let f, [let a, ...let rest]) => print("  plain \(f.n) \(a.n) \(rest.count)")
+        default => print("  none")
+    }
+}
+fn guarded(_ n: Int) {
+    match made(n) {
+        case (let f, [let a, ...let rest]) where rest.count > 1 => print("  guarded \(f.n) \(a.n) \(rest.count)")
+        default => print("  none")
+    }
+}
+fn guardedTwice(_ n: Int) {
+    match made(n) {
+        case (let f, [let a, ...let rest, let z]) where rest.count > 1 => print("  first \(f.n) \(a.n) \(rest.count) \(z.n)")
+        case (let f, [...let rest, let z]) where rest.count > 0 && z.n > 1 => print("  second \(f.n) \(rest[0].n) \(z.n)")
+        case (let f, [...let rest]) => print("  third \(f.n) \(rest.count)")
+    }
+}
+fn either(_ e: consuming Either) {
+    match e {
+        case .A(let f, [_, ...let rest]) | .B(let f, [...let rest]) => print("  either \(f.n) \(rest.count)")
+        default => print("  none")
+    }
+}
+fn eitherWhere(_ e: consuming Either) {
+    match e {
+        case .A(let f, [_, ...let rest]) | .B(let f, [...let rest]) where rest.count > 1 => print("  either \(f.n) \(rest.count)")
+        default => print("  none")
+    }
+}
+fn iflet(_ n: Int) {
+    if case (let f, [let a, ...let rest]) = made(n) { print("  if \(f.n) \(a.n) \(rest.count)") } else { print("  not") }
+}
+
+fn whole(_ xs: Noisy[:]) -> Int => xs.count
+fn manyWheres(_ n: Int) {
+    match made(n) {
+        case (let f, [let a, ...let rest]) where a.n > 1 => print("  unused \(f.n) \(rest.count)")
+        case (let f, [let a, ...let rest]) where rest.count > 1 && whole(rest) > 1 && rest[0].n == 2 && rest.map({ $0.n }).count == rest.count => print("  often \(f.n) \(rest.count)")
+        default => print("  none")
+    }
+}
+fn main() {
+    for n in 0..<4 {
+        print("n \(n)")
+        plain(n)
+        guarded(n)
+        guardedTwice(n)
+        iflet(n)
+        manyWheres(n)
+        either(.A(F(8), noisy(n)))
+        either(.B(F(8), noisy(n)))
+        eitherWhere(.A(F(8), noisy(n)))
+        eitherWhere(.B(F(8), noisy(n)))
+    }
+    print("end")
+}
+//=== the-rest-of-an-array-beside-a-move-only-part-is-made-once-at-o2
+//@ source: the-rest-of-an-array-beside-a-move-only-part-is-made-once
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== the-rest-of-an-array-beside-a-move-only-part-is-made-once-at-o3
+//@ source: the-rest-of-an-array-beside-a-move-only-part-is-made-once
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1

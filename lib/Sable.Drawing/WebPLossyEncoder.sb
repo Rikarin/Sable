@@ -2,7 +2,9 @@ module Sable.Drawing
 
 // A VP8 encoder (RFC 6386) of one key frame, as WebP's lossy bitstream
 // holds it. The pixels are made YUV 4:2:0 as libwebp makes them (BT.601 of
-// limited range, each chroma sample of four pixels); each macroblock is
+// limited range, each chroma sample of four pixels, weighed by their
+// alpha), those wholly transparent of the color of the visible ones by them,
+// as nobody sees what they were (`flattenHidden`); each macroblock is
 // predicted from the samples reconstructed before it, as the decoder
 // predicts them, the shared `vp8LoadBorders`, `predict16`, `predict4` and
 // `addTransform` making the two the same. Each macroblock's modes are those
@@ -553,7 +555,8 @@ struct VP8Encoder {
     }
 
     /// The pixels as YUV 4:2:0, as libwebp's `VP8RGBToY`, `VP8RGBToU` and
-    /// `VP8RGBToV` make them, of each 2×2 pixels' sums for chroma.
+    /// `VP8RGBToV` make them, of each 2×2 pixels' sums for chroma, each by its
+    /// alpha where they differ in it.
     mutating fn importPlanes(_ argb: U32[:]) {
         let yStride = mbw * 16
         let uvStride = mbw * 8
@@ -571,6 +574,7 @@ struct VP8Encoder {
             }
         }
 
+        var hidden = false
         for cy in 0..<mbh * 8 {
             let y0 = (2 * cy).min(height - 1) * width
             let y1 = (2 * cy + 1).min(height - 1) * width
@@ -581,9 +585,23 @@ struct VP8Encoder {
                 let p1 = argb[y0 + x1]
                 let p2 = argb[y1 + x0]
                 let p3 = argb[y1 + x1]
-                let r = Int(p0 >> 16 & 0xFF) + Int(p1 >> 16 & 0xFF) + Int(p2 >> 16 & 0xFF) + Int(p3 >> 16 & 0xFF)
-                let g = Int(p0 >> 8 & 0xFF) + Int(p1 >> 8 & 0xFF) + Int(p2 >> 8 & 0xFF) + Int(p3 >> 8 & 0xFF)
-                let b = Int(p0 & 0xFF) + Int(p1 & 0xFF) + Int(p2 & 0xFF) + Int(p3 & 0xFF)
+                var r = Int(p0 >> 16 & 0xFF) + Int(p1 >> 16 & 0xFF) + Int(p2 >> 16 & 0xFF) + Int(p3 >> 16 & 0xFF)
+                var g = Int(p0 >> 8 & 0xFF) + Int(p1 >> 8 & 0xFF) + Int(p2 >> 8 & 0xFF) + Int(p3 >> 8 & 0xFF)
+                var b = Int(p0 & 0xFF) + Int(p1 & 0xFF) + Int(p2 & 0xFF) + Int(p3 & 0xFF)
+                if (p0 & p1 & p2 & p3) >> 24 != 255 {
+                    hidden = hidden || p0 >> 24 == 0 || p1 >> 24 == 0 || p2 >> 24 == 0 || p3 >> 24 == 0
+                    let a0 = Int(p0 >> 24)
+                    let a1 = Int(p1 >> 24)
+                    let a2 = Int(p2 >> 24)
+                    let a3 = Int(p3 >> 24)
+                    let all = a0 + a1 + a2 + a3
+                    if all > 0 {
+                        // Four times their mean by alpha.
+                        r = (4 * (Int(p0 >> 16 & 0xFF) * a0 + Int(p1 >> 16 & 0xFF) * a1 + Int(p2 >> 16 & 0xFF) * a2 + Int(p3 >> 16 & 0xFF) * a3) + all / 2) / all
+                        g = (4 * (Int(p0 >> 8 & 0xFF) * a0 + Int(p1 >> 8 & 0xFF) * a1 + Int(p2 >> 8 & 0xFF) * a2 + Int(p3 >> 8 & 0xFF) * a3) + all / 2) / all
+                        b = (4 * (Int(p0 & 0xFF) * a0 + Int(p1 & 0xFF) * a1 + Int(p2 & 0xFF) * a2 + Int(p3 & 0xFF) * a3) + all / 2) / all
+                    }
+                }
 
                 let u = (-9719 * r - 19081 * g + 28800 * b + (128 << 18) + (1 << 17)) >> 18
                 let v = (28800 * r - 24116 * g - 4684 * b + (128 << 18) + (1 << 17)) >> 18
@@ -591,6 +609,135 @@ struct VP8Encoder {
                 vPlane[cy * uvStride + cx] = clip8(v)
             }
         }
+
+        if hidden {
+            flattenHidden(argb)
+        }
+    }
+
+    /// Gives the wholly transparent pixels a color near the visible ones by
+    /// them that takes few bits, by blocks of 8 by 8 pixels: in one with
+    /// visible pixels, their mean; in one with none, the mean of the blocks
+    /// around it that have some, or else the color of the block above it or
+    /// before it.
+    mutating fn flattenHidden(_ argb: U32[:]) {
+        let yStride = mbw * 16
+        let uvStride = mbw * 8
+        let across = mbw * 2
+        let down = mbh * 2
+        // Of each block its Y, U and V, and whether it has visible pixels.
+        var means = Int[](repeating: 128, count: 3 * across * down)
+        var visible = Bool[](repeating: false, count: across * down)
+        for block in 0..<across * down {
+            let left = block % across * 8
+            let top = block / across * 8
+            var luma = 0
+            var lumas = 0
+            for y in top..<top + 8 {
+                let row = y.min(height - 1) * width
+                for x in left..<left + 8 {
+                    if argb[row + x.min(width - 1)] >> 24 != 0 {
+                        luma += Int(yPlane[y * yStride + x])
+                        lumas += 1
+                    }
+                }
+            }
+
+            if lumas == 0 {
+                continue
+            }
+
+            visible[block] = true
+            means[3 * block] = luma / lumas
+            var u = 0
+            var v = 0
+            var chromas = 0
+            for y in top / 2..<top / 2 + 4 {
+                for x in left / 2..<left / 2 + 4 {
+                    if !isHidden(argb, x, y) {
+                        u += Int(uPlane[y * uvStride + x])
+                        v += Int(vPlane[y * uvStride + x])
+                        chromas += 1
+                    }
+                }
+            }
+
+            means[3 * block + 1] = u / chromas
+            means[3 * block + 2] = v / chromas
+            if lumas == 64 {
+                continue
+            }
+
+            for y in top..<top + 8 {
+                let row = y.min(height - 1) * width
+                for x in left..<left + 8 {
+                    if argb[row + x.min(width - 1)] >> 24 == 0 {
+                        yPlane[y * yStride + x] = U8(luma / lumas)
+                    }
+                }
+            }
+
+            for y in top / 2..<top / 2 + 4 {
+                for x in left / 2..<left / 2 + 4 {
+                    if isHidden(argb, x, y) {
+                        uPlane[y * uvStride + x] = U8(u / chromas)
+                        vPlane[y * uvStride + x] = U8(v / chromas)
+                    }
+                }
+            }
+        }
+
+        for block in 0..<across * down {
+            if visible[block] {
+                continue
+            }
+
+            let bx = block % across
+            let by = block / across
+            var sums = [0, 0, 0]
+            var n = 0
+            for y in (by - 1).max(0)..<(by + 2).min(down) {
+                for x in (bx - 1).max(0)..<(bx + 2).min(across) {
+                    let other = y * across + x
+                    if visible[other] {
+                        n += 1
+                        for k in 0..<3 {
+                            sums[k] += means[3 * other + k]
+                        }
+                    }
+                }
+            }
+
+            for k in 0..<3 {
+                if n > 0 {
+                    means[3 * block + k] = sums[k] / n
+                } else if block > 0 {
+                    means[3 * block + k] = means[3 * (by > 0 ? block - across : block - 1) + k]
+                }
+            }
+
+            for y in by * 8..<by * 8 + 8 {
+                for x in bx * 8..<bx * 8 + 8 {
+                    yPlane[y * yStride + x] = U8(means[3 * block])
+                }
+            }
+
+            for y in by * 4..<by * 4 + 4 {
+                for x in bx * 4..<bx * 4 + 4 {
+                    uPlane[y * uvStride + x] = U8(means[3 * block + 1])
+                    vPlane[y * uvStride + x] = U8(means[3 * block + 2])
+                }
+            }
+        }
+    }
+
+    /// Whether the four pixels of a chroma sample are wholly transparent.
+    fn isHidden(_ argb: U32[:], _ x: Int, _ y: Int) -> Bool {
+        let x0 = (2 * x).min(width - 1)
+        let x1 = (2 * x + 1).min(width - 1)
+        let y0 = (2 * y).min(height - 1) * width
+        let y1 = (2 * y + 1).min(height - 1) * width
+        return (argb[y0 + x0] | argb[y0 + x1] | argb[y1 + x0] | argb[y1 + x1]) >> 24 == 0
     }
 
     /// Each macroblock's modes and levels, chosen against its samples as the

@@ -23,7 +23,9 @@ import Sable.Time
 /// but one idle too long is kept where the minimum would not be left without
 /// it; one the validation finds broken as it is rented is dropped, and
 /// another rented in its place. Dropping an object is its deinit, which closes
-/// what it holds. `close()` stops the rents, and `drain()` waits too, until
+/// what it holds. A rent that has waited for the wait timeout gives up its
+/// place, so that a pool whose objects are never given back says so.
+/// `close()` stops the rents, and `drain()` waits too, until
 /// the leased have come back and every object is gone.
 ///
 /// The timeouts are measured on the clock given, so a test passes it a
@@ -54,7 +56,9 @@ public final class AsyncPool<T> {
     /// 'validate' checks one idle as it is rented (false drops it). One idle
     /// for longer than the idle timeout, or made longer ago than the maximum
     /// lifetime, on the clock, is dropped; the first of these only while there
-    /// are more than 'minimumCount'.
+    /// are more than 'minimumCount'. A rent that has waited for the wait
+    /// timeout for one to come back, on the clock, throws
+    /// `PoolExhaustedError`; the time to make one is not part of it.
     ///
     /// ```sable
     /// let clock = TestClock()
@@ -66,7 +70,7 @@ public final class AsyncPool<T> {
     /// assert(pool.count == 1)
     /// ```
     public init<C: Clock>(
-        maximumCount: Int, minimumCount: Int = 0, idleTimeout: Duration? = none, maximumLifetime: Duration? = none, clock: C,
+        maximumCount: Int, minimumCount: Int = 0, idleTimeout: Duration? = none, maximumLifetime: Duration? = none, waitTimeout: Duration? = none, clock: C,
         create: @escaping @Sendable async () throws -> T,
         recycle: @escaping @Sendable (inout T) -> Bool = { _ in true },
         validate: @escaping @Sendable async (inout T) -> Bool = { _ in true }
@@ -81,21 +85,25 @@ public final class AsyncPool<T> {
             precondition(lifetime > Duration.zero, "a maximum lifetime of \(lifetime)")
         }
 
+        if let timeout = waitTimeout {
+            precondition(timeout > Duration.zero, "a wait timeout of \(timeout)")
+        }
+
         self.maximumCount = maximumCount
         self.minimumCount = minimumCount
         let start = clock.now()
-        core = AsyncPoolCore(maximumCount, minimumCount, idleTimeout, maximumLifetime, { clock.now().durationSince(start) }, create, recycle, validate)
+        core = AsyncPoolCore(maximumCount, minimumCount, idleTimeout, maximumLifetime, waitTimeout, { clock.now().durationSince(start) }, { try? await clock.sleep(for: $0) }, create, recycle, validate)
     }
 
-    /// As `init(maximumCount:minimumCount:idleTimeout:maximumLifetime:clock:create:recycle:validate:)`,
+    /// As `init(maximumCount:minimumCount:idleTimeout:maximumLifetime:waitTimeout:clock:create:recycle:validate:)`,
     /// on the monotonic clock.
     public convenience init(
-        maximumCount: Int, minimumCount: Int = 0, idleTimeout: Duration? = none, maximumLifetime: Duration? = none,
+        maximumCount: Int, minimumCount: Int = 0, idleTimeout: Duration? = none, maximumLifetime: Duration? = none, waitTimeout: Duration? = none,
         create: @escaping @Sendable async () throws -> T,
         recycle: @escaping @Sendable (inout T) -> Bool = { _ in true },
         validate: @escaping @Sendable async (inout T) -> Bool = { _ in true }
     ) {
-        self.init(maximumCount: maximumCount, minimumCount: minimumCount, idleTimeout: idleTimeout, maximumLifetime: maximumLifetime, clock: MonotonicClock(), create: create, recycle: recycle, validate: validate)
+        self.init(maximumCount: maximumCount, minimumCount: minimumCount, idleTimeout: idleTimeout, maximumLifetime: maximumLifetime, waitTimeout: waitTimeout, clock: MonotonicClock(), create: create, recycle: recycle, validate: validate)
     }
 
     deinit {
@@ -105,14 +113,32 @@ public final class AsyncPool<T> {
     /// An object for the caller alone until the lease goes: an idle one,
     /// or one made now if there is room, or else the first to come back
     /// after those that waited before. Throws what making one throws,
-    /// `CancellationError` if the task is canceled while it waits, and
+    /// `CancellationError` if the task is canceled while it waits,
+    /// `PoolExhaustedError` if none came back within the wait timeout, and
     /// `PoolClosedError` once the pool is closed.
+    ///
+    /// ```sable
+    /// let clock = TestClock()
+    /// let pool = AsyncPool(maximumCount: 1, waitTimeout: .seconds(15), clock: clock, create: { 1 })
+    /// let lease = try! await pool.rent()
+    /// let late = Task.spawn {
+    ///     do {
+    ///         return try await pool.with { "\($0)" }
+    ///     } catch {
+    ///         return error.description()
+    ///     }
+    /// }
+    /// await clock.advance(by: .seconds(15))
+    /// assert(await late.value == "the pool is exhausted: at most 1 at once, and none came back in 15s")
+    /// assert(lease.value == 1)
+    /// ```
     public fn rent() async throws -> AsyncLease<T> {
         return AsyncLease(core, try await core.take())
     }
 
     /// An idle object, if there is one now; none otherwise, without making
-    /// one or waiting. Not validated.
+    /// one or waiting. One idle too long, or too old, is dropped as `rent()`
+    /// drops it, and the next given; 'validate' is not asked.
     public fn tryRent() -> AsyncLease<T>? {
         let cell = core.takeIdle()
         if cell == 0 {
@@ -208,7 +234,7 @@ public final class AsyncPool<T> {
     public var idleCount: Int => core.state.withLock { $0.idle.count }
 
     /// How many rents wait for an object.
-    public var waitingCount: Int => core.state.withLock { $0.waiters.count }
+    public var waitingCount: Int => core.state.withLock { $0.waiters.count - $0.left }
 
     /// Whether it has been closed.
     public var isClosed: Bool => core.state.withLock { $0.closed }
@@ -221,6 +247,27 @@ public struct PoolClosedError: Error {
 
     public fn description() -> String {
         return "the pool is closed"
+    }
+}
+
+/// What a rent throws that waited for the pool's wait timeout: as many
+/// objects as there may be are leased, or being made, and none came back.
+/// Most often a lease was kept.
+@derive(Equatable, Debug)
+public struct PoolExhaustedError: Error {
+    /// The most objects the pool may have, all of them leased or being made.
+    public let maximumCount: Int
+
+    /// How long the rent waited: the pool's wait timeout.
+    public let waited: Duration
+
+    public init(maximumCount: Int, waited: Duration) {
+        self.maximumCount = maximumCount
+        self.waited = waited
+    }
+
+    public fn description() -> String {
+        return "the pool is exhausted: at most \(maximumCount) at once, and none came back in \(waited)"
     }
 }
 
@@ -327,6 +374,10 @@ final class AsyncPoolWaiter {
 const poolRoom = -1
 const poolClosed = -2
 
+// What one that was canceled first, or waited too long, is marked with: it is
+// passed over.
+const poolLeft = -3
+
 struct AsyncPoolIdle {
     let cell: Int
     let since: Duration
@@ -336,19 +387,52 @@ struct AsyncPoolState {
     var idle: AsyncPoolIdle[] = []
     var total: Int = 0
     var waiters: ValueQueue<AsyncPoolWaiter> = ValueQueue()
+
+    // How many of the waiters have left. They are taken out as their turn
+    // comes, or once they are more than half, so that leaving costs no search.
+    var left: Int = 0
     var closed: Bool = false
 
     init() { }
 
     // The first waiter given what came back, if one waits.
     mutating fn handOver(_ what: Int) -> AsyncPoolWaiter? {
-        if waiters.isEmpty {
+        guard let first = nextWaiter() else {
             return none
         }
 
-        let first = waiters.removeFirst()
         first.given.store(what)
         return first
+    }
+
+    // The first waiter that has not left, taken out.
+    mutating fn nextWaiter() -> AsyncPoolWaiter? {
+        while !waiters.isEmpty {
+            let first = waiters.removeFirst()
+            if first.given.load() != poolLeft {
+                return first
+            }
+
+            left -= 1
+        }
+
+        return none
+    }
+
+    // The waiter, which was given nothing yet, waits no more.
+    mutating fn leave(_ waiter: AsyncPoolWaiter) {
+        waiter.given.store(poolLeft)
+        left += 1
+        if left * 2 <= waiters.count {
+            return
+        }
+
+        var kept = ValueQueue<AsyncPoolWaiter>()
+        while let other = nextWaiter() {
+            kept.append(other)
+        }
+
+        waiters = kept
     }
 }
 
@@ -367,7 +451,11 @@ final class AsyncPoolCore<T> {
     let minimum: Int
     let idleTimeout: Duration?
     let lifetime: Duration?
+    let waitTimeout: Duration?
     let elapsed: @Sendable () -> Duration
+
+    // Sleeps so long, unless canceled.
+    let sleep: @Sendable async (Duration) -> Void
     let create: @Sendable async () throws -> T
     let recycle: @Sendable (inout T) -> Bool
     let validate: @Sendable async (inout T) -> Bool
@@ -379,7 +467,7 @@ final class AsyncPoolCore<T> {
     let bornAt: Int
     let cellBytes: Int
 
-    init(_ maximum: Int, _ minimum: Int, _ idleTimeout: Duration?, _ lifetime: Duration?, _ elapsed: @escaping @Sendable () -> Duration, _ create: @escaping @Sendable async () throws -> T, _ recycle: @escaping @Sendable (inout T) -> Bool, _ validate: @escaping @Sendable async (inout T) -> Bool) {
+    init(_ maximum: Int, _ minimum: Int, _ idleTimeout: Duration?, _ lifetime: Duration?, _ waitTimeout: Duration?, _ elapsed: @escaping @Sendable () -> Duration, _ sleep: @escaping @Sendable async (Duration) -> Void, _ create: @escaping @Sendable async () throws -> T, _ recycle: @escaping @Sendable (inout T) -> Bool, _ validate: @escaping @Sendable async (inout T) -> Bool) {
         state = Mutex(AsyncPoolState())
         self.maximum = maximum
         self.minimum = minimum
@@ -389,19 +477,27 @@ final class AsyncPoolCore<T> {
         let step = MemoryLayout<Duration>.alignment
         bornAt = (MemoryLayout<T?>.stride + step - 1) / step * step
         cellBytes = bornAt + MemoryLayout<Duration>.size
+        self.waitTimeout = waitTimeout
         self.elapsed = elapsed
+        self.sleep = sleep
         self.create = create
         self.recycle = recycle
         self.validate = validate
     }
 
     fn take() async throws -> Int {
+        // When it has waited long enough, from its first wait on.
+        var deadline: Duration? = none
         while true {
             try Task.checkCancellation()
             var step = next()
             match step {
                 case .Wait(let waiter, let ticket) => {
-                    step = try await wait(waiter, ticket)
+                    if let limit = waitTimeout {
+                        deadline = deadline ?? elapsed().saturatingAdd(limit)
+                    }
+
+                    step = try await wait(waiter, ticket, until: deadline)
                 }
                 case _ => { }
             }
@@ -433,8 +529,6 @@ final class AsyncPoolCore<T> {
     // too long dropped on the way.
     fn next() -> AsyncPoolStep {
         let now = elapsed()
-        let timeout = idleTimeout ?? Duration.max
-        let checksAge = idleTimeout != none || lifetime != none
         let maximum = self.maximum
         var expired: Int[] = []
         let step = state.withLock { (state: inout AsyncPoolState) -> AsyncPoolStep in
@@ -442,23 +536,7 @@ final class AsyncPoolCore<T> {
                 return .Closed
             }
 
-            if checksAge {
-                // The one idle longest first.
-                var kept: AsyncPoolIdle[] = []
-                for idle in state.idle {
-                    if tooOld(idle.cell, now) || now - idle.since >= timeout && state.total - expired.count > minimum {
-                        expired.append(idle.cell)
-                    } else {
-                        kept.append(idle)
-                    }
-                }
-
-                if !expired.isEmpty {
-                    state.idle = kept
-                    state.total -= expired.count
-                }
-            }
-
+            expired = expire(&state, now)
             if !state.idle.isEmpty {
                 return .Take(state.idle.removeLast().cell)
             }
@@ -481,10 +559,52 @@ final class AsyncPoolCore<T> {
         return step
     }
 
+    // Those idle too long, or too old, taken out: for the caller to destroy,
+    // outside the lock.
+    fn expire(_ state: inout AsyncPoolState, _ now: Duration) -> Int[] {
+        var expired: Int[] = []
+        if idleTimeout == none && lifetime == none {
+            return expired
+        }
+
+        // The one idle longest first.
+        let timeout = idleTimeout ?? Duration.max
+        var kept: AsyncPoolIdle[] = []
+        for idle in state.idle {
+            if tooOld(idle.cell, now) || now - idle.since >= timeout && state.total - expired.count > minimum {
+                expired.append(idle.cell)
+            } else {
+                kept.append(idle)
+            }
+        }
+
+        if !expired.isEmpty {
+            state.idle = kept
+            state.total -= expired.count
+        }
+
+        return expired
+    }
+
     // Waits until the waiter is given something: what it is to do with it.
     // Canceled first, it leaves the queue; canceled once given something,
-    // it passes that on.
-    fn wait(_ waiter: AsyncPoolWaiter, _ ticket: Int) async throws -> AsyncPoolStep {
+    // it passes that on. At the deadline another task takes it out of the
+    // queue, unless it was given something first.
+    fn wait(_ waiter: AsyncPoolWaiter, _ ticket: Int, until deadline: Duration?) async throws -> AsyncPoolStep {
+        var timer: Task<Void>? = none
+        if let time = deadline {
+            timer = Task.detached {
+                await self.sleep(time - self.elapsed())
+                if !Task.isCanceled {
+                    self.giveUp(waiter)
+                }
+            }
+        }
+
+        defer {
+            timer?.cancel()
+        }
+
         var since = ticket
         while true {
             await waiter.woken.parkCancellably(since: since)
@@ -492,15 +612,8 @@ final class AsyncPoolCore<T> {
             let canceled = Task.isCanceled
             let given = state.withLock { (state: inout AsyncPoolState) in
                 if waiter.given.load() == 0 && canceled {
-                    var kept = ValueQueue<AsyncPoolWaiter>()
-                    while !state.waiters.isEmpty {
-                        let other = state.waiters.removeFirst()
-                        if other !== waiter {
-                            kept.append(other)
-                        }
-                    }
-
-                    state.waiters = kept
+                    state.leave(waiter)
+                    return 0
                 }
 
                 return waiter.given.load()
@@ -518,6 +631,14 @@ final class AsyncPoolCore<T> {
                 return .Closed
             }
 
+            if given == poolLeft {
+                if canceled {
+                    throw CancellationError()
+                }
+
+                throw PoolExhaustedError(maximumCount: maximum, waited: waitTimeout ?? .zero)
+            }
+
             if canceled {
                 if given == poolRoom {
                     giveRoomBack()
@@ -529,6 +650,23 @@ final class AsyncPoolCore<T> {
             }
 
             return given == poolRoom ? .Make : .Take(given)
+        }
+    }
+
+    // The waiter has waited long enough: out of the queue and woken, unless
+    // it was given something.
+    fn giveUp(_ waiter: AsyncPoolWaiter) {
+        let left = state.withLock { (state: inout AsyncPoolState) in
+            if waiter.given.load() != 0 {
+                return false
+            }
+
+            state.leave(waiter)
+            return true
+        }
+
+        if left {
+            waiter.woken.wakeAll()
         }
     }
 
@@ -586,14 +724,20 @@ final class AsyncPoolCore<T> {
         }
     }
 
+    // An idle cell, or 0; those idle too long dropped on the way.
     fn takeIdle() -> Int {
-        return state.withLock { (state: inout AsyncPoolState) in
-            if state.closed || state.idle.isEmpty {
-                return 0
-            }
-
-            return state.idle.removeLast().cell
+        let now = elapsed()
+        var expired: Int[] = []
+        let cell = state.withLock { (state: inout AsyncPoolState) in
+            expired = expire(&state, now)
+            return state.closed || state.idle.isEmpty ? 0 : state.idle.removeLast().cell
         }
+
+        for old in expired {
+            destroy(old)
+        }
+
+        return cell
     }
 
     // A cell back, its value recycled where its holder held it: to the
@@ -710,8 +854,7 @@ final class AsyncPoolCore<T> {
         let waiters = state.withLock { (state: inout AsyncPoolState) in
             state.closed = true
             var all: AsyncPoolWaiter[] = []
-            while !state.waiters.isEmpty {
-                let waiter = state.waiters.removeFirst()
+            while let waiter = state.nextWaiter() {
                 waiter.given.store(poolClosed)
                 all.append(waiter)
             }

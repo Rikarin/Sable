@@ -84,7 +84,7 @@ fn producersAndConsumersAtOnceLoseAndReorderNothing() async {
                     queue.enqueue(producer * 1000000 + i)
                     i += 1
                     if i % 1000 == 0 {
-                        await yieldNow()
+                        await Task.yield()
                     }
                 }
 
@@ -103,7 +103,7 @@ fn producersAndConsumersAtOnceLoseAndReorderNothing() async {
                         got.append(value)
                         taken.add(1)
                     } else {
-                        await yieldNow()
+                        await Task.yield()
                     }
                 }
 
@@ -195,7 +195,7 @@ fn peeksBesideConsumersSeeOnlyValuesStillThere() async {
                 for i in 0..<total {
                     queue.enqueue(Kept(i, live))
                     if i % 1000 == 0 {
-                        await yieldNow()
+                        await Task.yield()
                     }
                 }
 
@@ -212,7 +212,7 @@ fn peeksBesideConsumersSeeOnlyValuesStillThere() async {
                             last = kept.number
                             taken.add(1)
                         } else {
-                            await yieldNow()
+                            await Task.yield()
                         }
                     }
 
@@ -227,7 +227,7 @@ fn peeksBesideConsumersSeeOnlyValuesStillThere() async {
                         assert(kept.number >= 0 && kept.number < total, "peeked \(kept.number)")
                         seen += 1
                     } else {
-                        await yieldNow()
+                        await Task.yield()
                     }
                 }
 
@@ -326,4 +326,243 @@ fn aBlockRetiredIsNotFreedWhileAThreadPinnedBeforeIsPinnedStill() {
     Runtime.epochUnpin()
     expect(reclaimAll())
     assertEqual(MemoryStatistics.current().blocksReclaimed - before.blocksReclaimed, 11)
+}
+
+// A peeker that lost the processor as it copied the value at the front
+// (#3269), as the queue's memory has one: counted in the bits from the 56th of
+// the slot's word (ConcurrentQueue.sb), and never out. No consumer waits for
+// it, and a producer that comes to its slot a lap later goes elsewhere.
+@test(timeout: .seconds(60))
+fn noDequeueWaitsForAPeeker() {
+    let queue = ConcurrentQueue<Int>()
+    queue.enqueue(0)
+    unsafe {
+        let lock = RawPtr<Int>(address: Unmanaged.passUnretained(queue).toOpaque().address + 16).load()
+        let segment = RawPtr<Int>(address: lock - Runtime.lockRoom).load()
+        let firstSlot = RawPtr<Int>(address: segment + 48 * 8)
+        assertEqual(firstSlot.load(), 1)
+        firstSlot.store(1 + (1 << 56))
+    }
+
+    assertEqual(queue.peek(), 0)
+    for i in 1..<200 {
+        queue.enqueue(i)
+        assertEqual(queue.dequeue(), i - 1)
+        assertEqual(queue.peek(), i)
+    }
+
+    assertEqual(queue.count, 1)
+}
+
+// ---- Several at once (#3271) -------------------------------------------------------
+
+union QueueStep {
+    Add(Int)
+    Take(Int)
+    Drain
+    Copy
+    One
+}
+
+@test
+fn severalAtOnceAgreeWithAnArray() {
+    let step = Gen.weighted([
+        (6, Gen.number(in: 0...90).map { QueueStep.Add($0) }),
+        (5, Gen.number(in: 0...70).map { QueueStep.Take($0) }),
+        (1, .always(.Drain)),
+        (2, .always(.Copy)),
+        (4, .always(.One)),
+    ])
+    forAll(many(step, upTo: 300), cases: 40) { steps in
+        let queue = ConcurrentQueue<Int>()
+        var model: Int[] = []
+        var next = 0
+        for step in steps {
+            match step {
+                case .Add(let count) => {
+                    let values = (next..<next + count).toArray()
+                    next += count
+                    queue.enqueue(contentsOf: values)
+                    model.append(contentsOf: values)
+                }
+                case .Take(let count) => {
+                    let taken = queue.dequeue(upTo: count)
+                    let expected = model.drain(0..<(count < model.count ? count : model.count))
+                    expect(taken == expected)
+                }
+                case .Drain => {
+                    expect(queue.drain() == model)
+                    model = []
+                }
+                case .Copy => {
+                    expect(queue.toArray() == model)
+                    var seen: Int[] = []
+                    for value in queue {
+                        seen.append(value)
+                    }
+
+                    expect(seen == model)
+                }
+                case .One => {
+                    queue.enqueue(next)
+                    model.append(next)
+                    next += 1
+                    expect(queue.dequeue() == model.remove(at: 0))
+                }
+            }
+
+            expect(queue.count == model.count && queue.isEmpty == model.isEmpty)
+        }
+
+        queue.removeAll()
+        expect(queue.isEmpty && queue.toArray() == [])
+    }
+}
+
+@test
+fn takingNoneOrFewerThanNoneTakesNothing() {
+    let queue = ConcurrentQueue<Int>()
+    queue.enqueue(contentsOf: [])
+    expect(queue.isEmpty && queue.drain() == [])
+    queue.enqueue(1)
+    expect(queue.dequeue(upTo: 0) == [] && queue.dequeue(upTo: -3) == [] && queue.count == 1)
+    expect(queue.dequeue(upTo: Int.max) == [1])
+}
+
+// Batches of three producers, on threads of their own, taken by two
+// consumers in runs, one by one and all at once: each value comes out once,
+// those of a batch in a row, and those of a producer in order.
+@test(timeout: .seconds(60))
+fn batchesOfManyThreadsStayWhole() {
+    let live = Atomic(0)
+    let batches = 1500
+    if true {
+        let queue = ConcurrentQueue<Kept>()
+        let finished = Atomic(0)
+        let producers = (0..<3).map { p in
+            Thread.spawn {
+                for b in 0..<batches {
+                    queue.enqueue(contentsOf: (0..<7).map { Kept(p * 1_000_000 + b * 7 + $0, live) }.toArray())
+                }
+
+                finished.add(1)
+            }
+        }.toArray()
+
+        let taken = Mutex<Int[][]>([])
+        let consumers = (0..<2).map { c in
+            Thread.spawn {
+                var runs: Int[][] = []
+                var turn = c
+                while true {
+                    let isLast = finished.load() == 3
+                    var run: Int[] = []
+                    match turn % 5 {
+                        case 0 => {
+                            run = queue.drain().map { $0.number }.toArray()
+                        }
+                        case 1 => {
+                            run = queue.dequeue().map { [$0.number] } ?? []
+                        }
+                        case _ => {
+                            run = queue.dequeue(upTo: turn % 13).map { $0.number }.toArray()
+                        }
+                    }
+
+                    turn += 1
+                    if !run.isEmpty {
+                        runs.append(run)
+                    } else if isLast && queue.isEmpty {
+                        break
+                    }
+                }
+
+                taken.withLock { $0.append(contentsOf: runs) }
+            }
+        }.toArray()
+
+        let copier = Thread.spawn {
+            while finished.load() < 3 {
+                // In a row as they were put in: a batch's values follow each
+                // other, whatever others take.
+                let copy = queue.toArray()
+                for i in 0..<copy.count where i > 0 {
+                    if copy[i].number % 1_000_000 % 7 != 0 {
+                        assert(copy[i].number == copy[i - 1].number + 1, "\(copy[i].number) after \(copy[i - 1].number)")
+                    }
+                }
+            }
+        }
+
+        for thread in producers {
+            thread.join()
+        }
+
+        for thread in consumers {
+            thread.join()
+        }
+
+        copier.join()
+        let runs = taken.withLock { $0 }
+        for run in runs {
+            var last = [-1, -1, -1]
+            for number in run {
+                let p = number / 1_000_000
+                expect(number > last[p])
+                last[p] = number
+            }
+        }
+
+        let all = runs.flatMap { $0 }.sorted()
+        expect(all == (0..<3).flatMap { p in
+            (0..<batches * 7).map { p * 1_000_000 + $0 }
+        }.toArray())
+
+        queue.enqueue(contentsOf: [Kept(1, live), Kept(2, live)])
+        queue.removeAll()
+        queue.enqueue(contentsOf: [Kept(1, live), Kept(2, live)])
+    }
+
+    expect(live.load() == 0, "\(live.load()) not let go of")
+}
+
+// One consumer: what it drains has every batch whole.
+@test(timeout: .seconds(60))
+fn aDrainNeverCutsABatch() {
+    let queue = ConcurrentQueue<Int>()
+    let finished = Atomic(0)
+    let producers = (0..<3).map { p in
+        Thread.spawn {
+            for b in 0..<2000 {
+                queue.enqueue(contentsOf: (0..<5).map { p * 1_000_000 + b * 5 + $0 }.toArray())
+            }
+
+            finished.add(1)
+        }
+    }.toArray()
+
+    var count = 0
+    while finished.load() < 3 || !queue.isEmpty {
+        let run = queue.drain()
+        count += run.count
+        assertEqual(run.count % 5, 0)
+        for i in stride(from: 0, to: run.count, by: 5) {
+            expect((1..<5).allSatisfy { run[i + $0] == run[i] + $0 })
+        }
+    }
+
+    for thread in producers {
+        thread.join()
+    }
+
+    assertEqual(count, 30000)
+}
+
+@test(timeout: .seconds(60))
+fn aValueRemovedMayUseTheQueueAsItGoes() {
+    let queue = ConcurrentQueue<Farewell>()
+    let left = Atomic(-1)
+    queue.enqueue(Farewell { left.store(queue.count) })
+    queue.removeAll()
+    assertEqual(left.load(), 0)
 }

@@ -38,9 +38,13 @@ struct DeclaredPlace: Equatable {
     let key: String
     let offset: Int
 
-    operator == (a: DeclaredPlace, b: DeclaredPlace) -> Bool => a.key == b.key && a.offset == b.offset
+    /// The signature of an initializer nobody wrote, whose place is that of
+    /// its type's name; empty for what is declared there.
+    var made: String = ""
 
-    var text: String => "\(key)\n\(offset)"
+    operator == (a: DeclaredPlace, b: DeclaredPlace) -> Bool => a.key == b.key && a.offset == b.offset && a.made == b.made
+
+    var text: String => "\(key)\n\(offset)\n\(made)"
 }
 
 extension LanguageServer {
@@ -170,7 +174,7 @@ extension LanguageServer {
             }
 
             let model = after.model(document.file)
-            for member in Analysis.membersOf(document.file.root) where text.origin(member.span.start) == none || !text.isOneRun(member.span) {
+            for member in LanguageServer.changedMembers(document.file.root, text) {
                 if member.descendantTokens().contains(where: { $0.kind == SableKind.AmpersandToken.raw || $0.kind == SableKind.InoutKeyword.raw }) {
                     return true
                 }
@@ -187,6 +191,18 @@ extension LanguageServer {
         }
 
         return false
+    }
+
+    /// The members of a file that a plan wrote or changed: of a script's
+    /// body, each of its statements, not the declarations between them
+    /// (#3201).
+    static fn changedMembers(_ root: SyntaxNode, _ made: PlannedText) -> SyntaxNode[] {
+        var members = Analysis.membersOf(root).filter { $0 != root }
+        if let unit = CompilationUnitSyntax.cast(root) {
+            members.append(contentsOf: LanguageServer.nodesOf(unit.members).filter { TopLevelStatementSyntax.cast($0) != none })
+        }
+
+        return members.filter { made.origin($0.span.start) == none || !made.isOneRun($0.span) }
     }
 
     /// Whether a type is one whose values the checks of moves and references
@@ -374,6 +390,12 @@ extension LanguageServer {
     /// Where a symbol is declared, as an analysis has it.
     static fn placeOf(_ analysis: Analysis, _ symbol: Symbol) -> DeclaredPlace {
         guard let declaration = symbol.declarations.first, let tree = analysis.treeOf(declaration) else {
+            if let function = symbol as? FunctionSymbol, function.functionKind == .Initializer, let type = function.containingSymbol as? NamedTypeSymbol, !type.declarations.isEmpty {
+                var place = LanguageServer.placeOf(analysis, type)
+                place.made = SymbolDisplay.signature(symbol)
+                return place
+            }
+
             return DeclaredPlace(key: "built in: \(SymbolDisplay.signature(symbol))", offset: 0)
         }
 
@@ -492,13 +514,13 @@ extension LanguageServer {
             }
 
             for (run, key) in placed[source] ?? [] {
-                if key == now.key && then.offset >= run.from && then.offset < run.from + run.length && run.start + then.offset - run.from == now.offset {
+                if key == now.key && then.made == now.made && then.offset >= run.from && then.offset < run.from + run.length && run.start + then.offset - run.from == now.offset {
                     return true
                 }
             }
 
             if let tag = plan.standsFor[then.text], let stand = declared[tag] {
-                return stand == now
+                return stand.key == now.key && stand.offset == now.offset
             }
 
             return false
@@ -520,15 +542,7 @@ extension LanguageServer {
 
             // Every name of a member the plan changes, and elsewhere those
             // that are one it may change.
-            var changedMembers: TextSpan[] = []
-            if let known = text {
-                for member in Analysis.membersOf(document.file.root) {
-                    let span = member.span
-                    if known.origin(span.start) == none || !known.isOneRun(span) {
-                        changedMembers.append(span)
-                    }
-                }
-            }
+            let changedMembers = text.map({ LanguageServer.changedMembers(document.file.root, $0).map { $0.span } }) ?? []
 
             for token in document.file.root.descendantTokens() {
                 let start = token.span.start

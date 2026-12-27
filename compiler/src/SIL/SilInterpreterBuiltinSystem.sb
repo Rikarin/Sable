@@ -20,33 +20,62 @@ extension SilInterpreter {
         return function == (operands[1] as? String)
     }
 
-    /// 'region_reset' and 'region_pop'.
-    fn regionResetBuiltin(_ name: String, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+    /// 'region_reset'.
+    fn regionResetBuiltin(_ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
         let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
-        var keep = regionObject.cells.count
-        if name == "region_reset" {
-            if regionObject.emptying > 0 {
-                throw SilTrap("a region is reset by a 'deinit' of what is in it, run as that is destroyed", located: false)
-            }
-
-            keep = 0
-        } else if !regionObject.marks.isEmpty {
-            keep = regionObject.marks.removeLast()
+        try regionObject.checkOpen()
+        if regionObject.emptying > 0 {
+            throw SilTrap("a region is reset by a 'deinit' of what is in it, run as that is destroyed", located: false)
         }
 
-        if name == "region_reset" {
-            regionObject.marks = []
-        }
-
-        try empty(regionObject, keep, depth)
+        try empty(regionObject, depth)
         return none
     }
 
-    /// Destroys what is in a region but the first 'keep', last first: each
-    /// off the list before its 'deinit' runs, which may allocate there too.
-    fn empty(_ regionObject: RegionObject, _ keep: Int, _ depth: Int) throws(SilTrap) {
+    /// 'region_lend': a region for a block, the one given lent to it until
+    /// 'endRegion'.
+    fn regionLendBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let pool = try SilInterpreter.alive(operands[0]! as! RegionObject)
+        try pool.checkOpen()
+        let frame = allocate(RegionObject())
+        try retain(.regionType, pool)
+        frame.from = pool
+        pool.lent = frame
+        regionsLent.append(frame)
+        return frame
+    }
+
+    /// The end of a block's region: what is in it destroyed, and the region
+    /// that was lent to it the program's again. Nothing for another region.
+    fn endRegion(_ frame: RegionObject, _ depth: Int) throws(SilTrap) {
+        guard let pool = frame.from else {
+            return
+        }
+
+        if let inner = frame.lent {
+            try endRegion(inner, depth)
+        }
+
+        try empty(frame, depth)
+        try partRegion(frame, pool, depth)
+    }
+
+    fn partRegion(_ frame: RegionObject, _ pool: RegionObject, _ depth: Int) throws(SilTrap) {
+        frame.from = none
+        frame.ended = true
+        pool.lent = none
+        if let index = regionsLent.lastIndex(where: { $0 === frame }) {
+            regionsLent.remove(at: index)
+        }
+
+        try release(.regionType, pool, depth)
+    }
+
+    /// Destroys what is in a region, last first: each off the list before its
+    /// 'deinit' runs, which may allocate there too.
+    fn empty(_ regionObject: RegionObject, _ depth: Int) throws(SilTrap) {
         regionObject.emptying += 1
-        while regionObject.cells.count > keep {
+        while !regionObject.cells.isEmpty {
             let cell = regionObject.cells.removeLast()
             try release(cell.type, cell.take(), depth)
             cell.released = true
@@ -58,6 +87,7 @@ extension SilInterpreter {
     /// 'region_alloc'.
     fn regionAllocBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
         let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
+        try regionObject.checkOpen()
         let cell = RegionCell(regionObject, (builtin.type as! AddressType).pointee)
         regionObject.cells.append(cell)
         return cell
@@ -73,6 +103,10 @@ extension SilInterpreter {
             }
 
             return soleBuffer.strong == 1
+        }
+
+        if let view = place as? SliceValue {
+            return (view.buffer?.strong ?? 1) == 1
         }
 
         // An empty array holds no buffer, and is as unique as one can be.
@@ -172,6 +206,7 @@ extension SilInterpreter {
         let once = describingOnce
         let settingUp = state.settingUp
         let lent = lentOut.count
+        let regions = regionsLent.count
         do {
             let (body, passed) = try callee(operands[0]! as! ClosureValue, [])
             _ = try call(body, passed, depth + 1)
@@ -195,6 +230,20 @@ extension SilInterpreter {
                 } else {
                     try last.place.set(last.value)
                 }
+            }
+
+            // The regions lent to blocks it left: the program's again, with
+            // what the blocks put in them.
+            while regionsLent.count > regions {
+                let frame = regionsLent[regionsLent.count - 1]
+                let pool = frame.from!
+                pool.cells.append(contentsOf: frame.cells)
+                for cell in frame.cells {
+                    cell.regionObject = pool
+                }
+
+                frame.cells = []
+                try partRegion(frame, pool, depth)
             }
 
             describingDepth = describing
@@ -252,14 +301,8 @@ extension SilInterpreter {
 
     /// 'io_remove_file'.
     fn ioRemoveFileBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
-        let path = try pathFor(operands[0], .Write)
-        let metadata = Runtime.pathMetadata(path, true)
-        if metadata.count > 1 {
-            // A file, or an empty directory.
-            return Runtime.removePath(path, metadata[1] == 1)
-        }
-
-        return false
+        // A link is removed itself, wherever it leads, and if to nothing.
+        return Runtime.removeFile(path: try pathItself(operands[0], .Write))
     }
 
     /// 'io_make_directory'.

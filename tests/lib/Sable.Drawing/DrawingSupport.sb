@@ -108,7 +108,10 @@ fn smallerOf(_ a: Int, _ b: Int) -> Int => a < b ? a : b
 
 /// A TrueType font of no outlines with a glyph for each of the scalars
 /// (in order, from glyph 1), each 500 units wide.
-public fn fontOf(_ codes: Int[:]) -> Font {
+public fn fontOf(_ codes: Int[:]) -> Font => try! Font(fontBytesOf(codes))
+
+/// The bytes of `fontOf`'s font, for a test to add a table to.
+public fn fontBytesOf(_ codes: Int[:]) -> U8[] {
     var tables: (String, U8[])[] = []
     let count = codes.count + 1
     var cmap: U8[] = []
@@ -192,7 +195,7 @@ public fn fontOf(_ codes: Int[:]) -> Font {
         }
     }
 
-    return try! Font(bytes)
+    return bytes
 }
 
 public fn put16(_ bytes: inout U8[], _ values: Int[:]) {
@@ -208,4 +211,68 @@ public fn put32(_ bytes: inout U8[], _ v: Int) {
 
 public fn glyphsOf(_ font: Font, _ codes: Int[:]) -> GlyphID[] {
     return codes.map { font.glyph(for: Char.fromCodePoint(value: $0)!) ?? GlyphID.notdef }
+}
+
+/// The least of the instructions that the body takes in so many tries, or of
+/// the processor's cycles where the system counts those alone: for a test
+/// that work grows as its input does, with a wide margin, where nothing else
+/// shows it. Negative where the system counts neither.
+public fn effort(tries: Int = 3, _ body: () -> Void) -> Int {
+    let which = Runtime.measurement(2) >= 0 ? 2 : 3
+    var least = Int.max
+    for _ in 0..<tries {
+        let before = Runtime.measurement(which)
+        body()
+        least = least.min(Runtime.measurement(which) - before)
+    }
+
+    return least
+}
+
+/// The font with the tables put in, or in place of those of their tags.
+public fn withTables(_ bytes: U8[:], _ added: (U32, U8[])[:]) -> U8[] {
+    var all: (U32, U8[])[] = []
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        let tag = bytes.readU32(at: at, endian: .Big)
+        let from = Int(bytes.readU32(at: at + 8, endian: .Big))
+        if !(added.contains { $0.0 == tag }) {
+            all.append((tag, bytes[from..<from + Int(bytes.readU32(at: at + 12, endian: .Big))].toArray()))
+        }
+    }
+
+    for a in added {
+        all.append(a)
+    }
+
+    all.sort { $0.0 < $1.0 }
+    var made = bytes[0..<4].toArray()
+    put16(&made, [all.count, 0, 0, 0])
+    var at = 12 + 16 * all.count
+    for (tag, data) in all {
+        put32(&made, Int(tag))
+        put32(&made, 0)
+        put32(&made, at)
+        put32(&made, data.count)
+        at += (data.count + 3) / 4 * 4
+    }
+
+    for (_, data) in all {
+        made.append(contentsOf: data)
+        while made.count % 4 != 0 {
+            made.append(0)
+        }
+    }
+
+    return made
+}
+
+/// How many bytes the body allocates, with what other threads do meanwhile.
+public fn bytesMade(_ body: () -> Void) -> Int {
+    Runtime.countMemory(true)
+    let before = MemoryStatistics.current().bytesAllocated
+    body()
+    let after = MemoryStatistics.current().bytesAllocated
+    Runtime.countMemory(false)
+    return after - before
 }

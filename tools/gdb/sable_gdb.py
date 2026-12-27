@@ -79,7 +79,7 @@ DICTIONARY = r"^Sable\.Core\.Dictionary<.*>$"
 # What the types of Sable.Collections are called, and which of them are
 # structs: the others are classes, whose objects say what they are.
 COLLECTIONS = "Sable.Collections."
-STRUCT_COLLECTIONS = r"^Sable\.Collections\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>$"
+STRUCT_COLLECTIONS = r"^Sable\.Collections\.(BitSet|(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
 
 
 # ---------------------------------------------------------------------------
@@ -1019,7 +1019,7 @@ _COLLECTIONS = {
     "Deque": _deque,
     "SmallVec": _small_vec,
     "PriorityQueue": lambda f: _of_list(f["items"]),
-    "OrderedSet": lambda f: _of_list(f["elements"]),
+    "OrderedSet": lambda f: _of_dictionary(f["map"], keys_only=True),
     "OrderedDictionary": lambda f: _of_dictionary(f["map"]),
     "SortedSet": lambda f: _sorted(f["tree"], False),
     "SortedDictionary": lambda f: _sorted(f["tree"], True),

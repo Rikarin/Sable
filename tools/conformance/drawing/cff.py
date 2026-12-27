@@ -845,7 +845,7 @@ OPS_GLYPHS = [
     (49, 500, [10, 10, "rmoveto", "return"]),
     (50, 500, [5, "rmoveto", "endchar"]),
     (51, 500, [10, 10, "rmoveto", 0, 0, 65, 194, "endchar"]),
-    (52, 500, [b"\x0c\x00"]),
+    (52, 500, [b"\x0c\x01"]),
     (53, 500, [10, 10, "rmoveto", 1, "index", "endchar"]),
 ]
 

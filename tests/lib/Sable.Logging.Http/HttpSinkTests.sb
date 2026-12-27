@@ -1,0 +1,471 @@
+module HttpSinkTests
+
+// The sinks of Sable.Logging.Http: Seq, Elasticsearch, Loki, Splunk and an
+// OTLP collector, against a fake handler and servers on loopback.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.IO
+import Sable.Logging
+import Sable.Logging.Http
+import Sable.Net.Http
+import Sable.Serialize.Json
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sable.Web.Server
+
+fn event(_ template: String, at seconds: Int, _ properties: LogProperty[] = [], level: Level = .Info) -> LogEvent {
+    return LogEvent(level: level, template: template, properties: properties, timestamp: .fromUnix(seconds))
+}
+
+fn written(_ sink: any LogEventSink, _ events: LogEvent[]) {
+    let log = LoggerConfiguration().minimumLevel(.Trace).writeTo(sink).create()
+    for each in events {
+        log.write(each)
+    }
+
+    log.flushNow()
+}
+
+// 2023-11-14T22:13:20Z.
+let day1: Int = 1_700_000_000
+
+fn fake() -> FakeHttpHandler {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    return fake
+}
+
+@test
+fn seqIsPostedCLEF() async throws {
+    let served = fake()
+    written(SeqSink("http://seq:5341/", apiKey: "key", client: HttpClient(served)), [event("A {N}", at: day1, [LogProperty("N", .Int(1))]), event("B", at: day1)])
+    let request = served.requests[0]
+    expect(request.url.href == "http://seq:5341/ingest/clef")
+    expect(request.headers["X-Seq-ApiKey"] == "key" && request.body!.contentType == "application/vnd.serilog.clef")
+    let body = try await request.body!.text()
+    let lines = body.split("\n", omittingEmpty: true)
+    expect(lines.count == 2)
+    expect(ClefFormatter.parse(lines[0])!.message == "A 1")
+}
+
+@test
+fn seqWithoutAKeySendsNone() async {
+    let served = fake()
+    written(SeqSink("http://seq", client: HttpClient(served)), [event("A", at: day1)])
+    expect(served.requests[0].headers["X-Seq-ApiKey"] == none)
+}
+
+@test
+fn aStatusThatIsNotASuccessFailsTheBatch() async {
+    let served = FakeHttpHandler()
+    served.respond(.badRequest, text: "bad clef", always: true)
+    var reason = ""
+    do {
+        try await SeqSink("http://seq", client: HttpClient(served)).emit([event("A", at: day1)])
+    } catch {
+        reason = error.description()
+    }
+
+    expect(reason.contains("400") && reason.contains("bad clef"), reason)
+}
+
+@test
+fn aFailedRequestFailsTheBatch() async {
+    let served = FakeHttpHandler()
+    served.fail(with: .InvalidRequest("refused"), always: true)
+    var failed = false
+    do {
+        try await SeqSink("http://seq", client: HttpClient(served)).emit([event("A", at: day1)])
+    } catch {
+        failed = error.description().hasPrefix("http://seq/ingest/clef")
+    }
+
+    expect(failed)
+}
+
+@test
+fn elasticsearchIsABulkOfEcsDocuments() async throws {
+    let served = fake()
+    var headers = HttpHeaders()
+    headers.set("Authorization", "ApiKey abc")
+    written(ElasticsearchSink("http://es:9200", index: "logs-app-default", headers: headers, client: HttpClient(served)), [event("A {N}", at: day1, [LogProperty("N", .Int(1))])])
+    let request = served.requests[0]
+    expect(request.url.href == "http://es:9200/_bulk" && request.headers["Authorization"] == "ApiKey abc")
+    expect(try await request.body!.text() == "{\"create\":{\"_index\":\"logs-app-default\"}}\n"
+        + "{\"@timestamp\":\"2023-11-14T22:13:20Z\",\"log.level\":\"information\",\"message_template.text\":\"A {N}\",\"message\":\"A 1\",\"labels\":{\"N\":1}}\n")
+}
+
+// Elasticsearch's bulk API on loopback: the documents of each request, and
+// the replies a test gives, in order, then ones that take every document.
+@immutable
+final class BulkServer {
+    let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+    let bodies: Mutex<String[]>
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>, _ bodies: Mutex<String[]>) {
+        self.server = server
+        self.source = source
+        self.task = task
+        self.bodies = bodies
+    }
+
+    static fn start(_ replies: String[]) async -> BulkServer {
+        let bodies = Mutex<String[]>([])
+        let left = Mutex(replies)
+        var options = HttpServerOptions()
+        options.endpoints = [.loopback(port: 0)]
+        let server = HttpServer(options: options, app: ClosureHandler({ request in
+            let body = (try? await request.body.text(limit: 1 << 20)) ?? ""
+            bodies.withLock { $0.append(body) }
+            let reply = left.withLock { all in all.isEmpty ? "{\"took\":1,\"errors\":false,\"items\":[]}" : all.remove(at: 0) }
+            return HttpResponse(.ok, body: HttpBody(bytes: reply.utf8Bytes(), contentType: "application/json"))
+        }), clock: MonotonicClock())
+
+        try! await server.start(cancellation: .never)
+        let source = CancellationTokenSource()
+        let token = source.token
+        let task = Task.spawn { try! await server.run(cancellation: token) }
+        return BulkServer(server, source, task, bodies)
+    }
+
+    var url: String => "http://127.0.0.1:\(server.ports[0])"
+
+    // The messages of the documents of each request.
+    var messages: String[][] {
+        get {
+            var all: String[][] = []
+            for body in bodies.withLock({ $0 }) {
+                var each: String[] = []
+                for line in body.split("\n", omittingEmpty: true) {
+                    if let text = (try! JsonValue.parse(line))["message"] {
+                        each.append(text.string!)
+                    }
+                }
+
+                all.append(each)
+            }
+
+            return all
+        }
+    }
+
+    fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}
+
+fn bulkReply(_ statuses: Int[]) -> String {
+    var items: String[] = []
+    for status in statuses {
+        let error = status < 300 ? "" : ",\"error\":{\"type\":\"refused_\(status)\",\"reason\":\"no\"}"
+        items.append("{\"create\":{\"_index\":\"logs\",\"status\":\(status)\(error)}}")
+    }
+
+    return "{\"took\":1,\"errors\":true,\"items\":[" + items.joined(separator: ",") + "]}"
+}
+
+// A 200 whose items were refused (#1486): by Elasticsearch's guidance those
+// with 429 or a 5xx are sent again, alone; the others are said and failed.
+@test
+fn elasticsearchSendsAgainTheDocumentsItMay() async {
+    let served = await BulkServer.start([bulkReply([201, 400, 429, 201, 503]), bulkReply([429, 201])])
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let clock = TestClock()
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(ElasticsearchSink(served.url), batching: .size(5, every: .hours(1))).create()
+    // The ticker's sleep, and then the retry's beside it.
+    try! await clock.waitForSleepers()
+    for name in ["a", "b", "c", "d", "e"] {
+        log.write(event(name, at: day1))
+    }
+
+    let flushed = Task.spawn { await log.flush() }
+    for wait in [100, 200] {
+        try! await clock.waitForSleepers(2)
+        await clock.advance(by: .milliseconds(wait))
+    }
+
+    expect(await flushed.value)
+    SelfLog.disable()
+    expect(served.messages == [["a", "b", "c", "d", "e"], ["c", "e"], ["c"]], "\(served.messages)")
+    expect(log.deliveries[0].emitted == 4 && log.deliveries[0].failed == 1)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 2 && lines[0].contains("400 refused_400: no") && lines[0].contains("503 refused_503: no"), "\(lines)")
+    await log.close()
+    await served.stop()
+}
+
+// Where the tries end, a buffer keeps the documents left and no other; a
+// refused one does not hold up those after it.
+@test
+fn theBufferKeepsOnlyWhatElasticsearchMayTake() async {
+    let served = await BulkServer.start([bulkReply([400, 429, 201])])
+    let files = InMemoryFileSystem()
+    var batching = LogBatching.size(3, every: .hours(1))
+    batching.retries = 0
+    let log = LoggerConfiguration().sleeping(on: TestClock()).writeTo(ElasticsearchSink(served.url), batching: batching, durable: DurableLogBuffer("b", files: files)).create()
+    for name in ["a", "b", "c"] {
+        log.write(event(name, at: day1))
+    }
+
+    await log.flush()
+    let buffer = DurableLogBuffer("b", files: files)
+    expect(try! files.list("b").count == 1)
+    expect(try! buffer.read(buffer.pending()[0]).map { $0.message } == ["b"])
+    expect(log.deliveries[0].emitted == 1 && log.deliveries[0].failed == 1)
+    log.write(event("d", at: day1))
+    await log.flush()
+    await log.close()
+    expect(served.messages == [["a", "b", "c"], ["b"], ["d"]], "\(served.messages)")
+    expect(buffer.pending().isEmpty && log.deliveries[0].emitted == 3)
+    await served.stop()
+}
+
+@test
+fn aBulkReplyThatIsNotOneSaysNothingWasRefused() {
+    expect(ElasticsearchSink.refusals("", of: 1) == none && ElasticsearchSink.refusals("[]", of: 1) == none)
+    expect(ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{}, 1, {\"create\":{}}]}", of: 3) == none)
+    // More items than documents, and an error given as a text.
+    let error = ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{\"create\":{\"error\":\"old\"}},{\"create\":{\"status\":500}}]}", of: 1)!
+    expect(error.refused == 1 && error.again == [] && error.reason == "400 old", "\(error)")
+}
+
+@test
+fn lokiSendsATimeOutsideAnI64OfNanosecondsAsTheNearest() {
+    let late = LogEvent(level: .Info, template: "late", timestamp: UtcDateTime.of(year: 2300, month: 1, day: 1, hour: 0, minute: 0, second: 0)!)
+    let early = LogEvent(level: .Info, template: "early", timestamp: UtcDateTime.of(year: 1600, month: 1, day: 1, hour: 0, minute: 0, second: 0)!)
+    let body = LokiSink.body([late, early], labels: ["app": "shop"])
+    expect(body.contains("[\"9223372036854775807\","), body)
+    expect(body.contains("[\"-9223372036854775808\","), body)
+}
+
+@test
+fn lokiHasAStreamALevel() {
+    let body = LokiSink.body([event("a", at: 1), event("b", at: 2, level: .Error), event("c", at: 3)], labels: ["app": "shop", "env": "test"])
+    let json = try! JsonValue.parse(body)
+    expect(body.hasPrefix("{\"streams\":[{\"stream\":{\"app\":\"shop\",\"env\":\"test\",\"level\":\"information\"},\"values\":[[\"1000000000\","), body)
+    guard case .Object(let top) = json else {
+        expect(false, body)
+        return
+    }
+
+    guard case .Array(let streams) = top[0].value else {
+        expect(false, body)
+        return
+    }
+
+    expect(streams.count == 2)
+    expect(body.contains("\"level\":\"error\"},\"values\":[[\"2000000000\""), body)
+}
+
+@test
+fn lokiIsPushed() async {
+    let served = fake()
+    written(LokiSink("http://loki:3100", client: HttpClient(served)), [event("a", at: 1)])
+    expect(served.requests[0].url.href == "http://loki:3100/loki/api/v1/push")
+}
+
+@test
+fn splunkIsAnEventObjectAnEvent() async throws {
+    let body = SplunkSink.body([event("a", at: 1), event("b", at: 2)], sourceType: "_json", host: "web1")
+    expect(body == "{\"time\":1.0,\"host\":\"web1\",\"sourcetype\":\"_json\",\"event\":{\"Timestamp\":\"1970-01-01T00:00:01Z\",\"Level\":\"Information\",\"MessageTemplate\":\"a\",\"RenderedMessage\":\"a\"}}"
+        + "{\"time\":2.0,\"host\":\"web1\",\"sourcetype\":\"_json\",\"event\":{\"Timestamp\":\"1970-01-01T00:00:02Z\",\"Level\":\"Information\",\"MessageTemplate\":\"b\",\"RenderedMessage\":\"b\"}}", body)
+    let served = fake()
+    written(SplunkSink("http://splunk:8088", token: "t0k", client: HttpClient(served)), [event("a", at: 1)])
+    expect(served.requests[0].url.href == "http://splunk:8088/services/collector/event" && served.requests[0].headers["Authorization"] == "Splunk t0k")
+}
+
+@test
+fn otlpIsGivenLogRecords() async throws {
+    let served = fake()
+    let exporter = OtlpExporter(endpoint: "http://otel:4318", exportProtocol: .HttpJson, resource: Resource([KeyValue("service.name", "shop")]), pipeline: served)
+    var traced = event("Paid {Order}", at: day1, [LogProperty("Order", .Int(7)), LogProperty("SourceContext", .Text("Billing"))], level: .Warning)
+    traced.traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")
+    traced.spanId = SpanId.parse(hex: "00f067aa0ba902b7")
+    written(OtlpEventSink(exporter), [traced])
+    let request = served.requests[0]
+    expect(request.url.href == "http://otel:4318/v1/logs")
+    let body = try await request.body!.text()
+    expect(body.contains("\"Paid 7\"") && body.contains("4bf92f3577b34da6a3ce929d0e0e4736") && body.contains("\"Order\"") && body.contains("Billing"), body)
+}
+
+fn delivering(_ exporter: OtlpExporter, _ files: InMemoryFileSystem) -> LogPipeline {
+    var batching = LogBatching.size(10, every: .hours(1))
+    batching.retries = 0
+    return LoggerConfiguration().sleeping(on: TestClock()).writeTo(OtlpEventSink(exporter), batching: batching, durable: DurableLogBuffer("b", files: files)).create()
+}
+
+fn once(_ served: any HttpHandler, protocol exportProtocol: OtlpProtocol = .HttpProtobuf) -> OtlpExporter {
+    return OtlpExporter(exportProtocol: exportProtocol, pipeline: served, retry: { _, _, _ in .Stop }, clock: TestClock())
+}
+
+@test
+fn theBufferKeepsWhatACollectorThatIsDownWasSent() async throws {
+    let served = FakeHttpHandler()
+    served.respond(.serviceUnavailable)
+    served.respond(.ok, always: true)
+    let files = InMemoryFileSystem()
+    let exporter = once(served, protocol: .HttpJson)
+    let log = delivering(exporter, files)
+    log.info("Order {Id}", 7)
+    await log.flush()
+    let buffer = DurableLogBuffer("b", files: files)
+    expect(buffer.pending().count == 1 && log.deliveries[0].emitted == 0 && log.deliveries[0].failed == 0)
+    expect(exporter.failed == 1 && exporter.exported == 0)
+    // Back: what was kept goes first, once.
+    log.info("Order {Id}", 8)
+    await log.flush()
+    await log.close()
+    expect(served.requests.count == 3 && buffer.pending().isEmpty && log.deliveries[0].emitted == 2)
+    expect(try await served.requests[1].body!.text().contains("Order 7"))
+    expect(try await served.requests[2].body!.text().contains("Order 8"))
+}
+
+@test
+fn whatACollectorRefusesForGoodIsNotKept() async {
+    let served = FakeHttpHandler()
+    served.respond(.badRequest, always: true)
+    let files = InMemoryFileSystem()
+    let log = delivering(once(served), files)
+    log.info("Order {Id}", 7)
+    await log.flush()
+    await log.close()
+    expect(served.requests.count == 1 && DurableLogBuffer("b", files: files).pending().isEmpty)
+    expect(log.deliveries[0].emitted == 0 && log.deliveries[0].failed == 1)
+}
+
+// A key that is wrong, or a path, is mended by whoever runs it: the events
+// are not at fault.
+@test(arguments: [401, 403, 404, 429, 500])
+fn whatIsNotTheEventsFaultIsTriedAgain(_ status: Int) async throws {
+    let served = FakeHttpHandler()
+    served.respond(HttpStatus(code: status), always: true)
+    if (try? await OtlpEventSink(once(served)).emit([event("a", at: day1)])) != none {
+        expect(false, "taken")
+    }
+
+    let sent = await once(served).send([LogRecordSink.record(event("a", at: day1))])
+    expect(sent.unsent == [0] && sent.refused == 0)
+}
+
+@test
+fn anExporterShutDownOrUnreachableTakesNothing() async {
+    let served = fake()
+    let exporter = once(served)
+    await exporter.shutdown()
+    let sent = await exporter.send([LogRecordSink.record(event("a", at: day1)), LogRecordSink.record(event("b", at: day1))])
+    expect(sent.unsent == [0, 1] && sent.reason == "the OTLP exporter is shut down" && served.requests.isEmpty)
+}
+
+// A server on loopback that answers each request as the closure says, and
+// what stops it.
+fn answering(_ answer: @escaping @Sendable (HttpServerRequest) -> HttpResponse) async -> (HttpServer, CancellationTokenSource, Task<()>) {
+    var options = HttpServerOptions()
+    options.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: options, app: ClosureHandler({ request in answer(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    return (server, source, Task.spawn { try! await server.run(cancellation: token) })
+}
+
+// A server that sends Seq's batch on to another host does not give that
+// host the API key, nor the fields given to a sink for its server (#4319).
+@test(arguments: ["X-Seq-ApiKey", "X-Scope-OrgID"])
+fn aSinksKeyIsNotSentToAnotherOrigin(_ name: String) async {
+    let elsewhere = Mutex<HttpHeaders[]>([])
+    let (other, stopOther, otherTask) = await answering { request in
+        elsewhere.withLock { $0.append(request.headers) }
+        return HttpResponse(.ok)
+    }
+
+    let given = Mutex<String?[]>([])
+    let port = other.ports[0]
+    let (server, stop, task) = await answering { request in
+        given.withLock { $0.append(request.headers[name]) }
+        return HttpResponse(.temporaryRedirect, headers: HttpHeaders([HttpField("Location", "http://127.0.0.1:\(port)/elsewhere")]))
+    }
+
+    let url = "http://127.0.0.1:\(server.ports[0])"
+    let connections = HttpClientHandler()
+    let client = HttpClient(connections)
+    let batch = [event("A", at: day1)]
+    if name == "X-Seq-ApiKey" {
+        written(SeqSink(url, apiKey: "k3y", client: client), batch)
+    } else {
+        written(LokiSink(url, headers: HttpHeaders([HttpField(name, "k3y")]), client: client), batch)
+    }
+
+    connections.closeConnections()
+    stop.cancel()
+    stopOther.cancel()
+    await task.value
+    await otherTask.value
+    expect(given.withLock { $0 } == ["k3y"])
+    let there = elsewhere.withLock { $0 }
+    expect(there.count == 1 && !there[0].contains(name))
+}
+
+// A log of a Seq server that answers with the statuses in turn, and 201
+// after them, through a buffer in the files; tried once each.
+fn toSeq(_ statuses: HttpStatus[], _ buffer: DurableLogBuffer?) -> (LogPipeline, FakeHttpHandler) {
+    let served = FakeHttpHandler()
+    for status in statuses {
+        served.respond(status)
+    }
+
+    served.respond(.created, always: true)
+    var batching = LogBatching()
+    batching.retries = 0
+    let sink = SeqSink("http://seq", client: HttpClient(served))
+    return (LoggerConfiguration().sleeping(on: TestClock()).writeTo(sink, batching: batching, durable: buffer).create(), served)
+}
+
+// What is wrong with a batch stays wrong: it is refused, counted and said,
+// and the next is sent.
+@test(arguments: [HttpStatus.badRequest, .contentTooLarge, .unsupportedMediaType, .unprocessableContent])
+fn aBatchTheServerRefusesDoesNotHoldUpTheNext(_ status: HttpStatus) async {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
+    let (log, served) = toSeq([status], buffer)
+    log.info("poison")
+    await log.flush()
+    expect(buffer.pending().isEmpty)
+    log.info("good")
+    await log.flush()
+    await log.close()
+    SelfLog.disable()
+    expect(served.requests.count == 2 && buffer.pending().isEmpty)
+    expect(log.deliveries[0].failed == 1 && log.deliveries[0].emitted == 1)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 1 && lines[0].contains("refused 1 of 1 events") && lines[0].contains("\(status.code)"), "\(lines)")
+}
+
+// What is wrong with the server, or the way to it, may be put right: the
+// batch stays, and is sent before the next.
+@test(arguments: [HttpStatus.unauthorized, .forbidden, .notFound, .requestTimeout, .tooManyRequests, .internalServerError, .serviceUnavailable])
+fn aBatchTheServerCannotTakeYetIsKept(_ status: HttpStatus) async {
+    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
+    let (log, served) = toSeq([status], buffer)
+    log.info("one")
+    await log.flush()
+    expect(buffer.pending().count == 1 && log.deliveries[0].failed == 0)
+    log.info("two")
+    await log.flush()
+    await log.close()
+    expect(served.requests.count == 3 && buffer.pending().isEmpty)
+    expect(log.deliveries[0].failed == 0 && log.deliveries[0].emitted == 2)
+}

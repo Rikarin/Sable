@@ -85,6 +85,10 @@ extension LanguageServer {
             return words
         }
 
+        if let words = LanguageServer.wordsAfterSignature(token) {
+            return words
+        }
+
         // 'move' and the like are read as names while nothing is after them.
         if ["move", "await", "try", "throw", "yield", "unsafe", "some", "any", "inout", "consuming"].contains(token.text) || !LanguageServer.endsOperand(token) {
             return []
@@ -145,6 +149,84 @@ extension LanguageServer {
         }
 
         return words
+    }
+
+    /// What may follow the part of a function's signature that a token ends:
+    /// its effects after its parameters, and 'where' where there is a type
+    /// parameter to ask something of. None where it ends no part of one.
+    static fn wordsAfterSignature(_ token: SyntaxToken) -> String[]? {
+        var at = LanguageServer.tokenParent(token)
+        while let node = at, DeclarationSyntax.cast(node) == none {
+            if BlockSyntax.cast(node) != none || StatementSyntax.cast(node) != none || ExpressionSyntax.cast(node) != none {
+                return none
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        let ends = { (part: SyntaxNode?) in
+            part.map({ LanguageServer.endsWith($0, token) }) ?? false
+        }
+
+        guard let holder = at else {
+            return none
+        }
+
+        var words: String[] = []
+        if let function = FunctionDeclarationSyntax.cast(holder) {
+            let isAsync = token.kind == SableKind.AsyncKeyword.raw && function.asyncKeyword?.span == token.span
+            if ends(function.parameters.node) || isAsync {
+                if !isAsync && function.asyncKeyword == none {
+                    words.append("async")
+                }
+
+                if function.throwsSpec == none {
+                    words.append("throws")
+                    if function.parameters.node.descendantNodes().contains(where: { FunctionTypeSyntax.cast($0) != none }) {
+                        words.append("rethrows")
+                    }
+                }
+            } else if !ends(function.throwsSpec?.node) && !ends(function.returnClause?.node) {
+                return none
+            }
+
+            if function.whereClause == none && LanguageServer.hasTypeParameter(holder) {
+                words.append("where")
+            }
+
+            return words
+        }
+
+        if let initializer = InitDeclarationSyntax.cast(holder) {
+            if ends(initializer.parameters.node) {
+                words = initializer.throwsSpec == none ? ["throws"] : []
+            } else if !ends(initializer.throwsSpec?.node) {
+                return none
+            }
+
+            if initializer.whereClause == none && LanguageServer.hasTypeParameter(holder) {
+                words.append("where")
+            }
+
+            return words
+        }
+
+        return none
+    }
+
+    /// Whether a declaration has type parameters, or is in one that may.
+    static fn hasTypeParameter(_ declaration: SyntaxNode) -> Bool {
+        var at: SyntaxNode? = declaration
+        while let node = at {
+            if ExtensionDeclarationSyntax.cast(node) != none || ProtocolDeclarationSyntax.cast(node) != none
+                || LanguageServer.childNodes(node).contains(where: { GenericParameterListSyntax.cast($0) != none }) {
+                return true
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return false
     }
 
     /// What may follow the block a '}' closes: 'else', 'catch', a

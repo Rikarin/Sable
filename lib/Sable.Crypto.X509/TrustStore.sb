@@ -24,6 +24,11 @@ public struct TrustStore: Sendable {
     /// with such a store throws it (`CertificateError.NoRoots`).
     public let whyEmpty: String?
 
+    /// The certificates no path may have anywhere in it, whoever issued them
+    /// (`distrusting`, and what the system's store names so): none of them is
+    /// among `certificates`.
+    public let distrusted: Certificate[]
+
     // Where the certificates of a subject are.
     let bySubject: [DistinguishedName: Int[]]
 
@@ -34,7 +39,7 @@ public struct TrustStore: Sendable {
         self.init(certificates, lastIssues: [:])
     }
 
-    init(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String? = none) {
+    init(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String? = none, distrusted: Certificate[] = []) {
         var bySubject: [DistinguishedName: Int[]] = [:]
         var i = 0
         while i < certificates.count {
@@ -48,6 +53,42 @@ public struct TrustStore: Sendable {
         self.bySubject = bySubject
         self.lastIssues = lastIssues
         self.whyEmpty = certificates.isEmpty ? whyEmpty : none
+        self.distrusted = distrusted
+    }
+
+    /// A store of the certificates but for those distrusted, each of the
+    /// rest with its limit.
+    static fn sifted(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String?, distrusted: Certificate[]) -> TrustStore {
+        if distrusted.isEmpty {
+            return TrustStore(certificates, lastIssues: lastIssues, whyEmpty: whyEmpty)
+        }
+
+        var kept: Certificate[] = []
+        var limits: [Int: UtcDateTime] = [:]
+        for i in 0..<certificates.count {
+            if !TrustStore.isAmong(distrusted, certificates[i]) {
+                if let last = lastIssues[i] {
+                    limits[kept.count] = last
+                }
+
+                kept.append(certificates[i])
+            }
+        }
+
+        return TrustStore(kept, lastIssues: limits, whyEmpty: whyEmpty ?? "every certificate of the store is distrusted", distrusted: distrusted)
+    }
+
+    /// Whether one of them is the certificate, by what its issuer signed: a
+    /// signature written another way that still holds, as anyone can make of
+    /// an ECDSA one, makes no other certificate of it.
+    static fn isAmong(_ certificates: Certificate[], _ certificate: Certificate) -> Bool {
+        for each in certificates {
+            if each.contents.signed == certificate.contents.signed {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// The store with more certificates in it, those there keeping their
@@ -62,7 +103,36 @@ public struct TrustStore: Sendable {
     public fn adding(_ more: Certificate[:]) -> TrustStore {
         var all = certificates
         all.append(contentsOf: more)
-        return TrustStore(all, lastIssues: lastIssues, whyEmpty: whyEmpty)
+        return .sifted(all, lastIssues: lastIssues, whyEmpty: whyEmpty, distrusted: distrusted)
+    }
+
+    /// The store with certificates that must not be trusted, as Windows'
+    /// Disallowed one has them: a `CertificateVerifier` refuses a path with
+    /// one of them anywhere in it (`CertificateError.Distrusted`), the
+    /// certificate itself, one between or the root. One that is in the store
+    /// is taken out, and `adding` does not put it back.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    /// let leaf = try! CertificateBuilder(subject: DistinguishedName([]), host: "test.example").issued(to: key.publicKey, by: root, signingKey: key)
+    /// let store = TrustStore([root]).distrusting([leaf])
+    /// expectThrows(CertificateError.Distrusted(subject: "")) { _ = try CertificateVerifier(roots: store).verify(leaf) }
+    /// ```
+    public fn distrusting(_ certificates: Certificate[:]) -> TrustStore {
+        var all = distrusted
+        for each in certificates {
+            if !TrustStore.isAmong(all, each) {
+                all.append(each)
+            }
+        }
+
+        return .sifted(self.certificates, lastIssues: lastIssues, whyEmpty: whyEmpty, distrusted: all)
+    }
+
+    /// Whether the certificate is one of those distrusted.
+    public fn distrusts(_ certificate: Certificate) -> Bool {
+        return TrustStore.isAmong(distrusted, certificate)
     }
 
     /// The store with a limit to one of its certificates: only what was
@@ -88,7 +158,7 @@ public struct TrustStore: Sendable {
             }
         }
 
-        return TrustStore(certificates, lastIssues: limits, whyEmpty: whyEmpty)
+        return TrustStore(certificates, lastIssues: limits, whyEmpty: whyEmpty, distrusted: distrusted)
     }
 
     /// Until when a certificate must have been issued to count under this

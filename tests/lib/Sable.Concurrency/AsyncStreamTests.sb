@@ -190,8 +190,8 @@ fn theConsumersCancellationEndsTheStream() async {
 }
 
 @test
-fn onTerminationHearsTheFinish() {
-    let (_, continuation) = AsyncStream<Int>.make()
+fn onTerminationHearsTheFinish() async {
+    let (stream, continuation) = AsyncStream<Int>.make()
     let heard = Atomic(0)
     continuation.onTermination { reason in
         heard.store(reason == .Finished ? 1 : 2)
@@ -206,6 +206,7 @@ fn onTerminationHearsTheFinish() {
     }
 
     assertEqual(heard.load(), 3)
+    expect(await stream.collect() == [])
 }
 
 @test
@@ -232,8 +233,8 @@ fn aContinuationKeptFeedsTheStreamLater() async {
 }
 
 @test(timeout: .seconds(60))
-fn whatAReplacedHandlerHeldMayUseTheStreamAsItGoes() {
-    let (_, continuation) = AsyncStream<Int>.make()
+fn whatAReplacedHandlerHeldMayUseTheStreamAsItGoes() async {
+    let (stream, continuation) = AsyncStream<Int>.make()
     let seen = Atomic(0)
     let held = {
         Farewell { seen.store(continuation.isTerminated ? 2 : 1) }
@@ -243,4 +244,137 @@ fn whatAReplacedHandlerHeldMayUseTheStreamAsItGoes() {
     assertEqual(seen.load(), 0)
     continuation.onTermination { _ in }
     assertEqual(seen.load(), 1)
+    continuation.finish()
+    expect(await stream.collect() == [])
+}
+
+// ---- A consumer that is gone (#3254) ---------------------------------------------
+
+/// The first value of the stream, whose loop is then left.
+fn first(_ stream: AsyncStream<Farewell>) async -> Bool {
+    for await _ in stream {
+        return true
+    }
+
+    return false
+}
+
+/// A stream left after a value, with others held, and let go of.
+fn feedLetGo(_ gone: Atomic<Int>, _ heard: Atomic<Int>) async -> StreamContinuation<Farewell, Never> {
+    let (stream, continuation) = AsyncStream<Farewell>.make()
+    continuation.onTermination { reason in
+        heard.add(reason == .Canceled ? 1 : 100)
+    }
+
+    for _ in 0..<3 {
+        continuation.yield(Farewell { gone.add(1) })
+    }
+
+    expect(await first(stream))
+    expect(!continuation.isTerminated)
+    return continuation
+}
+
+@test
+fn aStreamLetGoAfterABreakIsCanceled() async {
+    let gone = Atomic(0)
+    let heard = Atomic(0)
+    let continuation = await feedLetGo(gone, heard)
+    expect(continuation.isTerminated)
+    assertEqual(heard.load(), 1)
+    assertEqual(gone.load(), 3)
+    match continuation.yield(Farewell { gone.add(1) }) {
+        case .Terminated => { }
+        case _ => {
+            fail("a value was taken for nobody")
+        }
+    }
+
+    continuation.finish()
+    assertEqual(heard.load(), 1)
+}
+
+@test
+fn aStreamKeptMayBeGoneThroughAgain() async {
+    let (stream, continuation) = AsyncStream<Int>.make()
+    for i in 1...4 {
+        continuation.yield(i)
+    }
+
+    for await value in stream {
+        assertEqual(value, 1)
+        break
+    }
+
+    expect(!continuation.isTerminated)
+    continuation.yield(5)
+    continuation.finish()
+    expect(await stream.collect() == [2, 3, 4, 5])
+}
+
+/// An iterator that outlives its stream.
+fn iterator(_ made: Mutex<StreamContinuation<Int, Never>?>) -> StreamIterator<Int, Never> {
+    let (stream, continuation) = AsyncStream<Int>.make()
+    made.withLock { $0 = continuation }
+    return stream.makeAsyncIterator()
+}
+
+@test
+fn anIteratorKeepsItsStream() async {
+    let made: Mutex<StreamContinuation<Int, Never>?> = Mutex(none)
+    var values = iterator(made)
+    let continuation = made.withLock { $0 }!
+    continuation.yield(1)
+    assertEqual(await values.next(), 1)
+    expect(!continuation.isTerminated)
+}
+
+@test
+fn aFinishedStreamLetGoDropsWhatItHeld() {
+    let gone = Atomic(0)
+    var (streams, continuation) = {
+        let (stream, continuation) = AsyncStream<Farewell>.make()
+        return ([stream], continuation)
+    }()
+
+    continuation.yield(Farewell { gone.add(1) })
+    continuation.finish()
+    assertEqual(gone.load(), 0)
+    streams.removeAll()
+    assertEqual(gone.load(), 1)
+    expect(continuation.isTerminated)
+}
+
+// ---- A value taken is let go of (#3259) ------------------------------------------
+
+@test
+fn aValueTakenFromAStreamGoesWithWhoTookIt() async {
+    let gone = Atomic(0)
+    let (stream, continuation) = AsyncStream<Farewell>.make()
+    var values = stream.makeAsyncIterator()
+    for _ in 0..<3 {
+        continuation.yield(Farewell { gone.add(1) })
+    }
+
+    for i in 1...2 {
+        expect(await values.next() != none)
+        assertEqual(gone.load(), i)
+    }
+
+    expect(await values.next() != none)
+    assertEqual(gone.load(), 3)
+}
+
+@test
+fn anArrayTakenFromAStreamIsChangedWhereItIs() async {
+    let (stream, continuation) = AsyncStream<Int[]>.make()
+    var values = stream.makeAsyncIterator()
+    // Not literals, which are copied as they are changed anyway.
+    continuation.yield((1...20).toArray())
+    continuation.yield((1...3).toArray())
+    var taken = await values.next()!
+    let before = taken.withPointer { $0.address }
+    taken[0] = 5
+    expect(taken.withPointer { $0.address } == before)
+    expect(taken[0] == 5 && taken.count == 20)
 }

@@ -38,8 +38,13 @@ async function start(context) {
       synchronize: {
         // Sources, and what decides how they are compiled: a manifest
         // (package.sb, workspace.sb) or the lock file changing makes the
-        // server read the packages again.
-        fileEvents: vscode.workspace.createFileSystemWatcher("**/{*.sb,sable.lock}"),
+        // server read the packages again. Of a folder that is deleted or
+        // renamed, VS Code says that alone, so whatever is made or goes is
+        // told, and of the rest only what changes.
+        fileEvents: [
+          vscode.workspace.createFileSystemWatcher("**/{*.sb,sable.lock}", true, false, true),
+          vscode.workspace.createFileSystemWatcher("**/*", false, true, false),
+        ],
         // The server's settings ('sable.diagnostics.*', hints and lints),
         // sent again whenever they change.
         configurationSection: "sable",

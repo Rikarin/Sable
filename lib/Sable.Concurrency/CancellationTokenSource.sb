@@ -33,9 +33,11 @@ public final class CancellationTokenSource {
 
     // A linked one lets go of its parents. Where a handler is left on it,
     // which nothing can undo anymore, it goes on waiting for them without
-    // the source, as one registered on a token of theirs would.
+    // the source, as one registered on a token of theirs would. Its own time
+    // limit goes with it.
     deinit {
-        let (links, isDone) = handlers.withLock { (list: inout CancellationHandlers) in list.unlink() }
+        let ((links, isDone), timer) = handlers.withLock { (list: inout CancellationHandlers) in (list.unlink(), list.takeTimer()) }
+        timer?.cancel()
         if let undo = links {
             if isDone {
                 undo.run()
@@ -61,13 +63,14 @@ public final class CancellationTokenSource {
             return
         }
 
-        let toRun = handlers.withLock { (list: inout CancellationHandlers) in
+        let (toRun, timer) = handlers.withLock { (list: inout CancellationHandlers) in
             list.closed = true
             let all = list.entries
             list.entries = []
-            return all
+            return (all, list.takeTimer())
         }
 
+        timer?.cancel()
         for entry in toRun {
             if let action = entry.action {
                 action.run()
@@ -76,7 +79,21 @@ public final class CancellationTokenSource {
     }
 
     /// Cancels its tokens once the duration has passed, from a task of its
-    /// own; at once for none.
+    /// own; at once for none. A later call replaces the limit of the one
+    /// before, though it be longer, as .NET's `CancelAfter` does. The task
+    /// ends, and nothing is canceled by it, as the source is canceled, or
+    /// nobody has it or a token of it.
+    ///
+    /// ```sable
+    /// let clock = TestClock()
+    /// let source = CancellationTokenSource()
+    /// source.cancel(after: .seconds(1), clock: clock)
+    /// source.cancel(after: .seconds(10), clock: clock)
+    /// await clock.advance(by: .seconds(9))
+    /// assert(!source.isCancellationRequested)
+    /// await clock.advance(by: .seconds(1))
+    /// assert(source.isCancellationRequested)
+    /// ```
     public fn cancel(after duration: Duration) {
         cancel(after: duration, clock: MonotonicClock())
     }
@@ -88,9 +105,52 @@ public final class CancellationTokenSource {
             return
         }
 
-        _ = Task.detached {
-            try? await clock.sleep(for: duration)
-            self.cancel()
+        let (number, before) = handlers.withLock { (list: inout CancellationHandlers) in
+            let before = list.takeTimer()
+            return (list.closed ? 0 : list.timers, before)
+        }
+
+        before?.cancel()
+        if number == 0 {
+            return
+        }
+
+        // The task has what is canceled, not the source, which goes when its
+        // user lets go of it.
+        let canceled = self.canceled
+        let handlers = self.handlers
+        let timer = Task.detached {
+            if (try? await clock.sleep(for: duration)) == none {
+                return
+            }
+
+            // Its own task let go of first: the handlers do not run canceled.
+            let isCurrent = handlers.withLock { (list: inout CancellationHandlers) in
+                if list.timers != number {
+                    return false
+                }
+
+                _ = list.takeTimer()
+                return true
+            }
+
+            if isCurrent {
+                CancellationTokenSource.cancel(canceled, handlers)
+            }
+        }
+
+        let isKept = handlers.withLock { (list: inout CancellationHandlers) in
+            if list.timers != number {
+                return false
+            }
+
+            list.timer = timer
+            return true
+        }
+
+        if !isKept {
+            // Canceled, limited anew, or over meanwhile.
+            timer.cancel()
         }
     }
 
@@ -179,6 +239,20 @@ struct CancellationHandlers {
     var empty: Int = 0
     var next: Int = 0
     var closed: Bool = false
+
+    // The task of the source's time limit, and the limit's number: another
+    // once it is replaced, over or called off, from 1 on.
+    var timer: Task<Void>? = none
+    var timers: Int = 0
+
+    // The limit's task taken out, to be canceled outside the lock: it cancels
+    // nothing any more, whether or not it was kept yet.
+    mutating fn takeTimer() -> Task<Void>? {
+        let taken = timer
+        timer = none
+        timers += 1
+        return taken
+    }
 
     // What takes a linked source off its parents, kept first; whether it was
     // not canceled yet.

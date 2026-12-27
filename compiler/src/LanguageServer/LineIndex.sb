@@ -106,9 +106,14 @@ final class LineIndex {
             return bytes.count
         }
 
-        let end = lineEnd(position.line)
-        var at = starts[position.line]
-        var units = position.character > 0 ? position.character : 0
+        return LineIndex.offset(ofColumn: position.character, in: bytes, from: starts[position.line], to: lineEnd(position.line))
+    }
+
+    /// The offset of a column of the line between two offsets, which leave
+    /// its line break out; past its end, the end.
+    static fn offset(ofColumn column: Int, in bytes: U8[], from start: Int, to end: Int) -> Int {
+        var at = start
+        var units = column > 0 ? column : 0
         while units > 0 && at < end {
             let length = LineIndex.sequenceLength(bytes[at])
             let width = length == 4 ? 2 : 1
@@ -197,5 +202,153 @@ final class LineIndex {
         }
 
         return end
+    }
+}
+
+/// A text being edited, by its lines, for the edits of one notification
+/// (#3204): the lines above the last edit, and those below it, the next one
+/// last. An edit near the last one moves few of them, wherever it is in the
+/// text, and the edits an editor sends are in order.
+struct EditedLines {
+    /// Each line with its line break; the last has none.
+    var above: U8[][] = []
+    var below: U8[][] = []
+
+    init(_ bytes: U8[]) {
+        below = EditedLines.split(bytes)
+        below.reverse()
+    }
+
+    var count: Int => above.count + below.count
+
+    /// A text's lines, one at least.
+    static fn split(_ bytes: U8[]) -> U8[][] {
+        var lines: U8[][] = []
+        var start = 0
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            i += 1
+            if b == 0x0A || b == 0x0D {
+                if b == 0x0D && i < bytes.count && bytes[i] == 0x0A {
+                    i += 1
+                }
+
+                lines.append(bytes[start..<i].toArray())
+                start = i
+            }
+        }
+
+        lines.append(bytes[start..<bytes.count].toArray())
+        return lines
+    }
+
+    /// Where a position is: its line, and the offset in that, as
+    /// LineIndex.offsetOf has it.
+    mutating fn placeOf(_ position: LspPosition) -> (line: Int, offset: Int) {
+        if position.line < 0 {
+            return (line: 0, offset: 0)
+        }
+
+        let isPast = position.line >= count
+        let line = isPast ? count - 1 : position.line
+        seek(line)
+        let bytes = below[below.count - 1]
+        var end = bytes.count
+        while end > 0 && (bytes[end - 1] == 0x0A || bytes[end - 1] == 0x0D) {
+            end -= 1
+        }
+
+        return (line: line, offset: isPast ? end : LineIndex.offset(ofColumn: position.character, in: bytes, from: 0, to: end))
+    }
+
+    /// Makes a line the first of those below.
+    mutating fn seek(_ line: Int) {
+        while above.count > line {
+            below.append(above.removeLast())
+        }
+
+        while above.count < line {
+            above.append(below.removeLast())
+        }
+    }
+
+    mutating fn replace(_ range: LspRange, with text: String) {
+        var end = placeOf(range.end)
+        let start = placeOf(range.start)
+        if end.line < start.line || end.line == start.line && end.offset < start.offset {
+            end = start
+        }
+
+        seek(start.line)
+        var made = below[below.count - 1][0..<start.offset].toArray()
+        made.append(contentsOf: text.utf8Bytes())
+        for _ in start.line..<end.line {
+            below.removeLast()
+        }
+
+        let last = below.removeLast()
+        made.append(contentsOf: last[end.offset..<last.count])
+
+        // A line that ended with a carriage return alone goes on with the
+        // line feed that is after it now.
+        if made.first == 0x0A, let before = above.last, before.last == 0x0D {
+            above.removeLast()
+            made.insert(contentsOf: before, at: 0)
+        }
+
+        let lines = EditedLines.split(made)
+        let isLast = below.isEmpty
+        for (i, line) in lines.enumerated() where i < lines.count - 1 || isLast {
+            above.append(line)
+        }
+
+        if isLast {
+            below.append(above.removeLast())
+        }
+    }
+
+    var bytes: U8[] {
+        get {
+            var all: U8[] = []
+            for line in above {
+                all.append(contentsOf: line)
+            }
+
+            for line in below.reversed() {
+                all.append(contentsOf: line)
+            }
+
+            return all
+        }
+    }
+
+    var text: String => .fromUtf8Lossy(bytes)
+
+    /// The one change that makes this text of an earlier one: the lines
+    /// between those that both begin with and those that both end with.
+    fn change(from old: U8[]) -> TextChange {
+        let new = bytes
+        let most = old.count.min(other: new.count)
+        var same = 0
+        var head = 0
+        while same < most && old[same] == new[same] {
+            same += 1
+            if old[same - 1] == 0x0A {
+                head = same
+            }
+        }
+
+        var tail = 0
+        same = 0
+        while same < most - head && old[old.count - 1 - same] == new[new.count - 1 - same] {
+            if old[old.count - 1 - same] == 0x0A {
+                tail = same
+            }
+
+            same += 1
+        }
+
+        return TextChange(TextSpan(from: head, to: old.count - tail), .fromUtf8Lossy(new[head..<(new.count - tail)]))
     }
 }

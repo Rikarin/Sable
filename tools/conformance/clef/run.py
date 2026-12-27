@@ -10,7 +10,7 @@ read as. 'clef' gives the file to Datalust's clef-tool
 (Serilog.Formatting.Compact.Reader, rendering each message from '@mt' and
 the properties, not from '@m') and writes each event by its output
 template; each line must be the event's level and message. 'seq' sends the
-events to a Seq server's /ingest/clef (Sable.Logging's SeqSink), then reads
+events to a Seq server's /ingest/clef (Sable.Logging.Http's SeqSink), then reads
 them back from its /api/events, a bounded number of times while Seq
 indexes them; each must be there, of its level, its message rendered by
 Seq the same.

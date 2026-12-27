@@ -258,3 +258,64 @@ fn whatADeinitThatAnyGlobalMayRunReadsGoesLast() {
     ])
     expect(said == "1 1\ncalls SECOND THIRD\ndirect 1 FIRST\n", said)
 }
+
+/// How often lowering came to a function to find what it reaches, for as many
+/// globals, each calling into a chain of a tenth as many functions, whose
+/// first reads a global.
+fn reachedInAChain(_ count: Int) -> Int {
+    var text = "fn main() { }\nlet first: Int = 1.max(other: 2)\nfn f0(_ n: Int) -> Int => n + first\n"
+    for i in 1..<(count / 10) {
+        text += "fn f\(i)(_ n: Int) -> Int => f\(i - 1)(n)\n"
+    }
+
+    for i in 0..<count {
+        text += "let g\(i): Int = f\(i % (count / 10))(\(i))\n"
+    }
+
+    return loweredFiles([text])?.silModule.reachedForOrder ?? 0
+}
+
+@test
+fn whatAFunctionReachesIsFoundOnceForAllTheGlobalsThatCallIt() {
+    // #2132: each global walked the chain again.
+    let few = reachedInAChain(100)
+    let many = reachedInAChain(200)
+    expect(few > 0 && many <= 2 * few + 20, "\(few) and \(many)")
+}
+
+@test
+fn functionsThatCallOneAnotherReachTheSame() {
+    // Each of the three is come to first by some global.
+    let said = printed([
+        """
+        fn main() { print("\\(viaA) \\(viaB) \\(viaC)") }
+        let viaA: Int = a(5)
+        let viaB: Int = b(5)
+        let viaC: Int = c(5)
+        fn a(_ n: Int) -> Int => n <= 0 ? ofA : b(n - 1)
+        fn b(_ n: Int) -> Int => n <= 0 ? ofB : c(n - 1)
+        fn c(_ n: Int) -> Int => n <= 0 ? ofC : a(n - 1)
+        let ofA: Int = "a".count
+        let ofB: Int = "bb".count
+        let ofC: Int = "ccc".count
+        """,
+    ])
+    expect(said == "3 1 2\n", said)
+}
+
+@test
+fn aCycleNamesTheShortestWay() {
+    let said = cycle([
+        """
+        fn main() { print(first) }
+        let first: Int = long()
+        fn long() -> Int => middle() + short()
+        fn middle() -> Int => deep()
+        fn deep() -> Int => second
+        fn short() -> Int => second
+        let second: Int = back()
+        fn back() -> Int => first
+        """,
+    ])
+    expect(said.contains("'first' reads 'second' through 'long()', 'short()'") && said.contains("'second' reads 'first' through 'back()'"), said)
+}

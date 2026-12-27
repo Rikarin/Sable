@@ -267,8 +267,9 @@ extension Font {
     /// made to run from 0 to 1, its geometry moved to match, and a sweep's
     /// is a conic gradient's from 0 to 360 degrees. A PaintColrGlyph of a
     /// glyph being read already (a cycle) paints nothing. A paint graph
-    /// nested more than 64 deep, of more than 65,536 paints, or that reads
-    /// past its table throws.
+    /// nested more than 64 deep, of more than 65,536 paints and color stops
+    /// together (one read again counted again), or that reads past its table
+    /// throws.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/test_glyphs-glyf_colr_1.ttf")
@@ -969,6 +970,16 @@ struct PaintReader {
         return paint
     }
 
+    /// Counts `n` more paints or color stops: a paint of 5 bytes may name a
+    /// color line of thousands that others name too. Fonts have some
+    /// hundreds in a glyph.
+    mutating fn take(_ n: Int) throws(FontError) {
+        count += n
+        if count > 65536 {
+            throw .Corrupt("a COLR glyph of more than 65,536 paints and color stops")
+        }
+    }
+
     /// Throws unless `n` bytes from `at` are in COLR.
     fn need(_ at: Int, _ n: Int) throws(FontError) {
         if at < tables.colrAt || at > tables.colrEnd - n {
@@ -982,11 +993,7 @@ struct PaintReader {
             throw .Corrupt("COLR paints nested more than 64 deep")
         }
 
-        count += 1
-        if count > 65536 {
-            throw .Corrupt("a COLR glyph of more than 65,536 paints")
-        }
-
+        try take(1)
         try need(at, 1)
         let format = Int(bytes[at])
         match format {
@@ -1023,7 +1030,7 @@ struct PaintReader {
                 try need(at, 12)
                 let stops = try colorLine(at + fontU24(bytes, at + 1), format == 9)
                 // The angles are stored less a half turn: -1 is 0 degrees.
-                return .Fill(sweep(stops.0, stops.1, point(at + 4), 180 * (f2dot14(at + 8) + 1), 180 * (f2dot14(at + 10) + 1)))
+                return .Fill(try sweep(stops.0, stops.1, point(at + 4), 180 * (f2dot14(at + 8) + 1), 180 * (f2dot14(at + 10) + 1)))
             }
             case 10 => {
                 try need(at, 6)
@@ -1104,29 +1111,24 @@ struct PaintReader {
     }
 
     /// The color line's stops, sorted by offset, and its extend.
-    fn colorLine(_ at: Int, _ variable: Bool) throws(FontError) -> (GradientStop[], Spread) {
+    mutating fn colorLine(_ at: Int, _ variable: Bool) throws(FontError) -> (GradientStop[], Spread) {
         try need(at, 3)
         let n = fontU16(bytes, at + 1)
         let width = variable ? 10 : 6
         try need(at, 3 + width * n)
+        try take(n)
         var stops: GradientStop[] = []
+        stops.reserveCapacity(n)
+        var sorted = true
         for k in 0..<n {
             let s = at + 3 + width * k
             stops.append(GradientStop(f2dot14(s), stopColor(fontU16(bytes, s + 2), f2dot14(s + 4))))
+            sorted = sorted && (k == 0 || stops[k - 1].offset <= stops[k].offset)
         }
 
         // Stable, so stops at one offset keep their order.
-        var k = 1
-        while k < stops.count {
-            var j = k
-            while j > 0 && stops[j - 1].offset > stops[j].offset {
-                let t = stops[j - 1]
-                stops[j - 1] = stops[j]
-                stops[j] = t
-                j -= 1
-            }
-
-            k += 1
+        if !sorted {
+            stops.sort(by: { $0.offset < $1.offset })
         }
 
         let extend = Int(bytes[at])
@@ -1201,7 +1203,7 @@ struct PaintReader {
     /// counter-clockwise with y up, as a conic gradient over the whole turn
     /// from 0 degrees: the color line extended over the angles from 0 to
     /// 360, as COLR's sweeps are drawn, its stops where their angles are.
-    fn sweep(_ line: GradientStop[], _ spread: Spread, _ center: PointF, _ start: F32, _ end: F32) -> Paint {
+    mutating fn sweep(_ line: GradientStop[], _ spread: Spread, _ center: PointF, _ start: F32, _ end: F32) throws(FontError) -> Paint {
         var stops = line
         guard let range = normalized(&stops) else {
             // Every stop at one angle: the first's color before it and the
@@ -1226,8 +1228,11 @@ struct PaintReader {
         // that 0 to 360 degrees reach, reflected in odd periods where it
         // reflects; no more than 256 periods, past which the stops are
         // closer than a pixel.
-        let t0 = (0 - a0) / span
-        let t1 = (360 - a0) / span
+        // A t within a thousandth of a degree of a period's end is there.
+        var t0 = (0 - a0) / span
+        var t1 = (360 - a0) / span
+        t0 = ((t0 - t0.rounded()) * span).abs() < 1.0 / 1024 ? t0.rounded() : t0
+        t1 = ((t1 - t1.rounded()) * span).abs() < 1.0 / 1024 ? t1.rounded() : t1
         let low = t0 < t1 ? t0 : t1
         let high = t0 < t1 ? t1 : t0
         var first = spread == .Pad ? F32(0) : low.floor()
@@ -1239,6 +1244,11 @@ struct PaintReader {
         var cuts: GradientStop[] = []
         var n = first
         while n <= last {
+            // The line's stops counted already are the first period's.
+            if n > first {
+                try take(stops.count)
+            }
+
             let odd = spread == .Reflect && (n / 2).floor() * 2 != n
             for k in 0..<stops.count {
                 let s = odd ? stops[stops.count - 1 - k] : stops[k]
@@ -1256,9 +1266,10 @@ struct PaintReader {
             cuts.reverse()
         }
 
-        var turn = [GradientStop(0, colorAt(stops, spread, t0))]
+        // The turn's ends have the colors come to from inside it.
+        var turn = [GradientStop(0, colorAt(stops, spread, t0, above: span > 0))]
         turn.append(contentsOf: cuts)
-        turn.append(GradientStop(1, colorAt(stops, spread, t1)))
+        turn.append(GradientStop(1, colorAt(stops, spread, t1, above: span < 0)))
         return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: 2 * F32.pi, stops: turn, spread: .Pad))
     }
 
@@ -1271,26 +1282,52 @@ struct PaintReader {
         return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: 2 * F32.pi, stops: [GradientStop(0, first), GradientStop(at, first), GradientStop(at, last), GradientStop(1, last)], spread: .Pad))
     }
 
-    /// The color of the normalized stops at t, spread, interpolated
-    /// premultiplied as the canvas interpolates.
-    fn colorAt(_ stops: GradientStop[], _ spread: Spread, _ t: F32) -> Color {
-        let s = spread.apply(t)
-        if s <= stops[0].offset {
-            return stops[0].color
+    /// The color of the normalized stops, spread, that is come to at t from
+    /// beyond it (`above`) or from before it, which differ where stops share
+    /// an offset or a period ends; interpolated premultiplied as the canvas
+    /// interpolates.
+    fn colorAt(_ stops: GradientStop[], _ spread: Spread, _ t: F32, above: Bool) -> Color {
+        var s = t
+        var beyond = above
+        match spread {
+            case .Pad => { }
+            case .Repeat => {
+                s = t - t.floor()
+                if s == 0 && !beyond {
+                    s = 1
+                }
+            }
+            case .Reflect => {
+                s = t - (t * 0.5).floor() * 2
+                if s == 0 && !beyond {
+                    s = 2
+                }
+
+                if s > 1 || (s == 1 && beyond) {
+                    s = 2 - s
+                    beyond = !beyond
+                }
+            }
         }
 
+        // The first stop past s: one at s is past it where s is come to
+        // from before.
         var k = 0
-        while k + 1 < stops.count && stops[k + 1].offset < s {
+        while k < stops.count && (stops[k].offset < s || (beyond && stops[k].offset == s)) {
             k += 1
         }
 
-        if k + 1 == stops.count {
-            return stops[k].color
+        if k == 0 {
+            return stops[0].color
         }
 
-        let a = stops[k].color.premultiplied()
-        let b = stops[k + 1].color.premultiplied()
-        let f = (s - stops[k].offset) / (stops[k + 1].offset - stops[k].offset)
+        if k == stops.count {
+            return stops[k - 1].color
+        }
+
+        let a = stops[k - 1].color.premultiplied()
+        let b = stops[k].color.premultiplied()
+        let f = (s - stops[k - 1].offset) / (stops[k].offset - stops[k - 1].offset)
         let alpha = a.a + (b.a - a.a) * f
         if alpha <= 0 {
             return .transparent

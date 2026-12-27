@@ -745,8 +745,11 @@ bool sable_net_ping(int64_t family, int64_t high, int64_t low, int64_t scope, in
 // what the system has for it.
 typedef struct ChangeWatch {
     int64_t source;
-    PlatformSocket socket; // -1 where the system calls back instead
+#ifdef _WIN32
     void *watch;
+#else
+    PlatformSocket socket;
+#endif
 } ChangeWatch;
 
 // Changes watched from now on: the watch, or 0.
@@ -756,7 +759,6 @@ int64_t sable_net_changes_open(void) {
         sable_trap("out of memory");
     }
 
-    watch->socket = -1;
 #ifdef _WIN32
     watch->source = io_event_open(true);
     watch->watch = watch->source == 0 ? NULL : changes_watch(watch->source);
@@ -808,15 +810,13 @@ void sable_net_changes_drain(int64_t handle) {
 
 void sable_net_changes_close(int64_t handle) {
     ChangeWatch *watch = (ChangeWatch *)(intptr_t)handle;
-    if (watch->watch != NULL) {
-        changes_unwatch(watch->watch);
-    }
-
+#ifdef _WIN32
+    changes_unwatch(watch->watch);
     io_source_close(watch->source);
-    if (watch->socket >= 0) {
-        socket_close(watch->socket);
-    }
-
+#else
+    io_source_close(watch->source);
+    socket_close(watch->socket);
+#endif
     free(watch);
 }
 

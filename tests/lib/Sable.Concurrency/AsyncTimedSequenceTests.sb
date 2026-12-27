@@ -292,6 +292,29 @@ fn aChunkIsGivenTheIntervalAfterItsFirstElement() async {
     await seen.finish()
 }
 
+/// What came while the loop was at work on a chunk for longer than the interval
+/// is in chunks as full as if it had not been (#3252).
+@test
+fn aSlowLoopGetsFullChunks() async throws {
+    let clock = TestClock()
+    let input = Channel<Int>()
+    for i in 0..<25 {
+        await input.send(i)
+    }
+
+    var sizes: Int[] = []
+    var chunks = input.chunked(maxCount: 10, orEvery: .seconds(1), clock: clock).makeAsyncIterator()
+    for _ in 0..<2 {
+        sizes.append(try await chunks.next()?.count ?? 0)
+        await clock.advance(by: .seconds(5))
+    }
+
+    input.close()
+    sizes.append(try await chunks.next()?.count ?? 0)
+    expect(sizes == [10, 10, 5])
+    expect(try await chunks.next() == none)
+}
+
 @test
 fn chunkedThrowsTheErrorAfterTheChunkBeforeIt() async {
     let input = ThrowingChannel<Int, Broken>()
@@ -344,4 +367,141 @@ fn samplePassesTheErrorOn() async {
     input.close(error: .Down)
     var iterator = input.sample(every: .seconds(1), clock: TestClock()).makeAsyncIterator()
     await expectThrows(Broken.Down) { _ = try await iterator.next() }
+}
+
+// ---- throttle, its timer late (#3251) ---------------------------------------------
+
+/// A clock ahead of the one its sleeps wait on: who sleeps until an instant
+/// that has come goes on only as that one is advanced.
+struct LateClock: Clock {
+    let sleeps: TestClock<Instant>
+    let ahead: Atomic<Int>
+
+    fn now() -> Instant {
+        return sleeps.now() + Duration.milliseconds(ahead.load())
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        try await sleeps.sleep(until: deadline)
+    }
+}
+
+@test(arguments: [true, false])
+fn throttleKeepsTheOrderAndTheIntervalWhereItsTimerIsLate(latest: Bool) async {
+    let clock = LateClock(sleeps: TestClock(), ahead: Atomic(0))
+    let input = Channel<Int>()
+    let seen = gather(input.throttle(for: .seconds(1), latest: latest, clock: clock))
+    await input.send(1)
+    await input.send(2)
+    await Task.settle()
+    expect(seen.all == [1])
+    assertEqual(clock.sleeps.sleeperCount, 1)
+
+    // The interval is over, and the timer still sleeps, as the next comes.
+    clock.ahead.store(1500)
+    await input.send(3)
+    await Task.settle()
+    expect(seen.all == (latest ? [1, 3] : [1, 2]))
+
+    // The end of the late sleep, at the same half past one, gives nothing.
+    clock.ahead.store(500)
+    await clock.sleeps.advance(by: .seconds(1))
+    expect(seen.all == (latest ? [1, 3] : [1, 2]))
+
+    // The next is an interval after that one.
+    await input.send(4)
+    await Task.settle()
+    await clock.sleeps.advance(by: .milliseconds(1499))
+    expect(seen.all == (latest ? [1, 3] : [1, 2]))
+    await clock.sleeps.advance(by: .milliseconds(1))
+    expect(seen.all == (latest ? [1, 3, 4] : [1, 2, 3]))
+    await seen.finish()
+}
+
+// ---- One timer for all the deadlines (#3257) ----------------------------------------
+
+@test
+fn oneTimerIsPutOffByEachElementInTime() async {
+    let clock = TestClock()
+    let input = Channel<Int>()
+    let seen = gather(input.timeout(after: .seconds(5), clock: clock))
+    await Task.settle()
+    for i in 0..<20 {
+        await input.send(i)
+        await Task.settle()
+        assertEqual(clock.sleeperCount, 1)
+        await clock.advance(by: .seconds(3))
+    }
+
+    // The last came three seconds ago.
+    await clock.advance(by: .milliseconds(1999))
+    expect(!seen.timedOut.load())
+    await clock.advance(by: .milliseconds(1))
+    expect(seen.timedOut.load())
+    expect(seen.all == (0..<20).toArray())
+    assertEqual(clock.sleeperCount, 0)
+    await seen.finish()
+}
+
+@test
+fn aTimerThatWokeWithNothingToWaitForIsStartedAgain() async throws {
+    let clock = TestClock()
+    let input = Channel<Int>()
+    var iterator = input.timeout(after: .seconds(5), clock: clock).makeAsyncIterator()
+    let sender = Task.spawn {
+        await Task.settle()
+        await input.send(1)
+    }
+
+    expect(try await iterator.next() == 1)
+    await sender.value
+
+    // The loop is at its work as the timer's time comes.
+    await clock.advance(by: .seconds(6))
+    assertEqual(clock.sleeperCount, 0)
+    let late = Task.spawn {
+        await Task.settle()
+        await clock.advance(by: .seconds(5))
+    }
+
+    await expectThrows(TimeoutError.self) { _ = try await iterator.next() }
+    await late.value
+}
+
+// ---- How far ahead of its loop an operator goes (#3257) -----------------------------
+
+/// Numbers without end, counted as they are taken.
+struct Counted: AsyncSequence, AsyncIterator {
+    alias Element = Int
+    alias Iter = Counted
+
+    let taken: Atomic<Int>
+
+    fn makeAsyncIterator() -> Counted {
+        return self
+    }
+
+    mutating fn next() async -> Int? {
+        return taken.update { $0 + 1 }
+    }
+}
+
+@test
+fn anOperatorTakesSixteenElementsAhead() async throws {
+    let taken = Atomic(0)
+    // The sixteen, and the one that waits for room.
+    var merged = merge(Counted(taken: taken), Counted(taken: taken)).makeAsyncIterator()
+    await Task.settle()
+    assertEqual(taken.load(), 18)
+    _ = await merged.next()
+    await Task.settle()
+    assertEqual(taken.load(), 19)
+
+    taken.store(0)
+    var timed = Counted(taken: taken).timeout(after: .seconds(1), clock: TestClock()).makeAsyncIterator()
+    await Task.settle()
+    assertEqual(taken.load(), 17)
+    expect(try await timed.next() == 0)
+    await Task.settle()
+    assertEqual(taken.load(), 18)
 }

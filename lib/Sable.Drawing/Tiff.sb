@@ -138,6 +138,7 @@ struct TiffFile {
 
         var offset = Int(bytes.readU32(at: 4, endian: file.endian))
         var seen = Dictionary<Int, Bool>()
+        var read = 0
         while offset != 0 && file.pages.count < limit {
             if seen[offset] != none {
                 throw .Corrupt("IFDs that loop, at \(offset)")
@@ -145,6 +146,13 @@ struct TiffFile {
 
             seen[offset] = true
             let end = try TiffPage.end(bytes, file.endian, offset)
+            // No two share a byte, or a small file could have an IFD of
+            // 65,535 entries begin at every few of its bytes.
+            read += end + 4 - offset
+            if read > bytes.count {
+                throw .Corrupt("IFDs that overlap, at \(offset)")
+            }
+
             file.pages.append(offset)
             offset = Int(bytes.readU32(at: end, endian: file.endian))
         }
@@ -670,8 +678,11 @@ fn tiffReversed(_ v: U8) -> U8 {
 
 /// A strip's or a tile's data uncompressed into `output`, which must be
 /// filled; `table` is LZW's, held from one to the next.
-fn tiffInflate(_ data: U8[:], _ compression: Int, _ output: inout U8[:], _ table: inout LzwTable) throws(ImageError) {
+fn tiffInflate(_ stored: U8[:], _ compression: Int, _ output: inout U8[:], _ table: inout LzwTable) throws(ImageError) {
     let expected = output.count
+    // No more is read than twice what sound data takes: strips may all name
+    // the same bytes, which may make nothing for as long as they go on.
+    let data = stored[0..<stored.count.min(2 * expected + 4096)]
     match compression {
         case 1 => {
             if data.count < expected {

@@ -353,3 +353,100 @@ fn aWideCanvasReusesItsBufferForManyFills() {
     assertEqual(img[15 * 4 + 2, 15].a, 128)
     assertEqual(img[3, 1].a, 0)
 }
+
+/// Fills, strokes, single pixels, a mask and layers in layers, by the clip.
+fn drawInLayers(_ canvas: inout Canvas) {
+    let across = Paint.Linear(LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 40, y: 30), stops: [GradientStop(0, .red), GradientStop(1, .rgba(0, 0, 1, 0.5))]))
+    canvas.fill(.circle(center: PointF(x: 18, y: 14), radius: 9), with: across)
+    canvas.beginLayer(opacity: 0.7, blend: .Multiply)
+    canvas.clip(.roundedRect(RectF(x: 11, y: 7.5, width: 12, height: 14), radius: 3))
+    canvas.fill(.rect(RectF(x: 0, y: 0, width: 40, height: 30)), with: .Solid(.rgba(0.2, 0.9, 0.4, 0.8)))
+    canvas.stroke(.circle(center: PointF(x: 16, y: 15), radius: 5), Stroke(width: 2), with: across)
+    canvas.pushMask(.Luminance)
+    canvas.fill(.rect(RectF(x: 12.5, y: 0, width: 6, height: 30)), with: .Solid(.white))
+    canvas.beginMaskedContent()
+    canvas.antialias = false
+    canvas.stroke(Path2D.parse("M 5 5 L 30 22")!, Stroke(width: 1), with: .Solid(.black))
+    canvas.popMask()
+    canvas.endLayer()
+}
+
+@test(arguments: [RectF(x: 9, y: 5, width: 20, height: 18), RectF(x: 9.5, y: 5.25, width: 20, height: 18), RectF(x: 30, y: 25, width: 90, height: 90), RectF(x: 50, y: 50, width: 5, height: 5)])
+fn aLayerBegunInAClipIsDrawnAsOneOfTheWholeCanvas(_ box: RectF) {
+    var inside = Canvas(width: 40, height: 30, background: .rgba(0.9, 0.8, 0.7))
+    let background = inside.image[0, 0]
+    inside.clip(.rect(box))
+    inside.beginLayer(opacity: 0.8)
+    drawInLayers(&inside)
+    inside.endLayer()
+
+    var whole = Canvas(width: 40, height: 30, background: .rgba(0.9, 0.8, 0.7))
+    whole.beginLayer(opacity: 0.8)
+    drawInLayers(&whole)
+    whole.endLayer()
+
+    // What the clip wholly has is the same, what it has not is as it was;
+    // the pixels it has in part are between.
+    let clip = Mask(filling: .rect(box), width: 40, height: 30)
+    let image = inside.image
+    let reference = whole.image
+    var wrong = 0
+    for y in 0..<30 {
+        for x in 0..<40 {
+            let c = clip.values[y * 40 + x]
+            if (c == 255 && image[x, y] != reference[x, y]) || (c == 0 && image[x, y] != background) {
+                wrong += 1
+            }
+        }
+    }
+
+    expect(wrong == 0, "\(wrong) pixels")
+}
+
+@test
+fn anOpenLayersImageIsOfTheCanvas() {
+    var canvas = Canvas(width: 6, height: 4, background: .white)
+    canvas.clip(.rect(RectF(x: 2, y: 1, width: 3, height: 2)))
+    canvas.beginLayer()
+    canvas.fill(.rect(RectF(x: 0, y: 0, width: 4, height: 4)), with: .Solid(.black))
+    expect(canvas.width == 6 && canvas.height == 4)
+    expect(canvas.image.pixels.map { Int($0.a) } == [0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+    canvas.endLayer()
+    expect(canvas.image.pixels.map { Int($0.r) } == [255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255])
+}
+
+@test
+fn aLayerAllocatesItsPixelsOnce() {
+    // The least of three, as other tests may allocate meanwhile. Four
+    // layers of 1.2 MB.
+    var canvas = Canvas(width: 600, height: 500, background: .white)
+    var made = Int.max
+    for _ in 0..<3 {
+        made = made.min(bytesMade {
+            for _ in 0..<4 {
+                canvas.beginLayer(opacity: 0.5)
+                canvas.fill(.rect(RectF(x: 0, y: 0, width: 10, height: 10)), with: .Solid(.black))
+                canvas.endLayer()
+            }
+        })
+    }
+
+    expect(made < 6 * 1_200_000, "\(made) bytes")
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aLayerCostsWhatTheClipDoes() {
+    var costs: Int[] = []
+    for side in [32, 1024] {
+        var canvas = Canvas(width: side, height: side, background: .white)
+        canvas.clip(.rect(RectF(x: 0, y: 0, width: 16, height: 16)))
+        costs.append(effort {
+            for _ in 0..<20 {
+                canvas.beginLayer(opacity: 0.5)
+                canvas.endLayer()
+            }
+        })
+    }
+
+    expect(costs[1] < costs[0] * 8, "\(costs)")
+}

@@ -41,7 +41,12 @@ extension PrivateKey {
                     numbers.append(try jwk.bytes(name))
                 }
 
-                made = .Rsa(try RsaPrivateKey(modulus: modulus, exponent: exponent, privateExponent: numbers[0], prime1: numbers[1], prime2: numbers[2], exponent1: numbers[3], exponent2: numbers[4], coefficient: numbers[5]))
+                var primes = try jwk.otherPrimes()
+                defer {
+                    zeroPrimes(&primes)
+                }
+
+                made = .Rsa(try RsaPrivateKey(modulus: modulus, exponent: exponent, privateExponent: numbers[0], prime1: numbers[1], prime2: numbers[2], exponent1: numbers[3], exponent2: numbers[4], coefficient: numbers[5], otherPrimes: primes))
             }
             case "EC" => {
                 let curve = try jwk.curve()
@@ -52,6 +57,10 @@ extension PrivateKey {
             }
             case "X25519" => {
                 made = .X25519(try zeroing(try jwk.bytes("d", count: 32)) { (bytes) throws(CryptoError) in try X25519PrivateKey(bytes) })
+            }
+            case "AKP" => {
+                let set = try jwk.set()
+                made = try zeroing(try jwk.bytes("priv")) { (bytes) throws(CryptoError) in try PrivateKey(set, bytes) }
             }
             case _ => {
                 throw .InvalidKey(reason: "a JWK of a kind the library does not have: '\(kind)'")
@@ -65,22 +74,36 @@ extension PrivateKey {
         return made
     }
 
-    /// The key as a JWK. Nothing zeroes the string: whoever has it has the
+    /// The key as a JWK. One of ML-KEM, ML-DSA or SLH-DSA is an algorithm's
+    /// key pair ("AKP"), whose 'priv' is the seed; of one read without its
+    /// seed it is the whole key, which not every reader takes. Nothing zeroes the string: whoever has it has the
     /// key, and its memory keeps it after the string is gone.
     public fn jwk() -> String {
-        return Jwk.write(publicKey.jwkMembers, secret: self.jwkSecrets())
+        return Jwk.write(publicKey.jwkMembers, secret: self.jwkSecrets(), otherPrimes: self.jwkOtherPrimes())
     }
 
     /// The text of the key's JWK, for the caller to zero.
     package fn jwkText() -> U8[] {
         var secrets = self.jwkSecrets()
-        let text = Jwk.bytes(publicKey.jwkMembers, secrets)
+        var primes = self.jwkOtherPrimes()
+        let text = Jwk.bytes(publicKey.jwkMembers, secrets, primes)
         zeroSecrets(&secrets)
+        zeroPrimes(&primes)
         return text
     }
 
-    /// The members of the key's JWK that its public key's does not have, for
-    /// the caller to zero (`zeroSecrets`).
+    /// The primes of an RSA key after its first two, which are 'oth' of its
+    /// JWK, for the caller to zero (`zeroPrimes`).
+    package fn jwkOtherPrimes() -> RsaOtherPrime[] {
+        guard case .Rsa(let key) = self else {
+            return []
+        }
+
+        return key.otherPrimes()
+    }
+
+    /// The members of the key's JWK that its public key's does not have, but
+    /// for 'oth', for the caller to zero (`zeroSecrets`).
     package fn jwkSecrets() -> (String, U8[])[] {
         var secret: (String, U8[])[] = []
         match self {
@@ -101,6 +124,7 @@ extension PrivateKey {
             case .BrainpoolP512r1(let key) => secret.append(("d", key.bytes()))
             case .Ed25519(let key)         => secret.append(("d", key.seed()))
             case .X25519(let key)          => secret.append(("d", key.bytes()))
+            default                        => secret.append(("priv", self.postQuantum!.secret()))
         }
 
         return secret

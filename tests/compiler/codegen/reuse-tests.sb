@@ -499,3 +499,210 @@ fn main() {
 //@ run: run
 //@ env: SABLE_STATS=1
 //@ view: grep allocations
+//=== an-object-is-released-after-what-an-earlier-block-borrowed-from-it
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The callee's branch, inlined, puts the borrow of the field in a block before
+// the call: the release of the object is not moved up past the call, where the
+// field is still read after it (#6359). A field read whole by then, a payload,
+// an element, a part of a tuple, a text, and a borrow one of two ways gives.
+module Test
+
+final class Inner {
+    let v: Int
+    init(_ v: Int) { self.v = v }
+}
+
+final class Node {
+    let inner: Inner
+    let v: Int
+    init(_ inner: Inner, _ v: Int) {
+        self.inner = inner
+        self.v = v
+    }
+}
+
+/// Of one size with Node, with a payload a switch lends.
+final class Maybe {
+    let inner: Inner?
+    let v: Int
+    init(_ inner: Inner?, _ v: Int) {
+        self.inner = inner
+        self.v = v
+    }
+}
+
+final class Listed {
+    let all: Inner[]
+    let v: Int
+    init(_ all: Inner[], _ v: Int) {
+        self.all = all
+        self.v = v
+    }
+}
+
+final class Parted {
+    let part: (Inner, Int)
+    init(_ inner: Inner, _ v: Int) { part = (inner, v) }
+}
+
+final class Texted {
+    let text: String
+    let v: Int
+    init(_ text: String, _ v: Int) {
+        self.text = text
+        self.v = v
+    }
+}
+
+final class Below: Node2 { }
+class Node2 {
+    let inner: Inner
+    let v: Int
+    init(_ inner: Inner, _ v: Int) {
+        self.inner = inner
+        self.v = v
+    }
+}
+
+@inline(never)
+fn make(_ v: Int) -> Inner => Inner(v)
+
+@inline(never)
+fn work(_ n: Int) -> Int => make(n * 1000).v / 1000
+
+@inline(never)
+fn wrote(_ n: Int) -> Int => "text \(n) that is made anew each time it is asked".utf8.count + n * 0
+
+fn add(_ i: Inner, _ n: Node, _ log: Bool) -> Int {
+    if log {
+        print("adding")
+    }
+    let x = work(n.v)
+    return x + i.v
+}
+@inline(never)
+fn next(_ n: consuming Node, _ log: Bool) -> Node {
+    let sum = add(n.inner, n, log)
+    return Node(Inner(0), sum)
+}
+
+fn addMaybe(_ i: Inner?, _ n: Maybe, _ log: Bool) -> Int {
+    guard let held = i else { return 0 }
+    if log {
+        print("adding")
+    }
+    let x = work(n.v)
+    return x + held.v
+}
+@inline(never)
+fn nextMaybe(_ n: consuming Maybe, _ log: Bool) -> Maybe {
+    let sum = addMaybe(n.inner, n, log)
+    return Maybe(none, sum)
+}
+
+fn addListed(_ i: Inner[], _ n: Listed, _ log: Bool) -> Int {
+    if log {
+        print("adding")
+    }
+    let x = work(n.v)
+    return x + i[0].v
+}
+@inline(never)
+fn nextListed(_ n: consuming Listed, _ log: Bool) -> Listed {
+    let sum = addListed(n.all, n, log)
+    return Listed([], sum)
+}
+
+fn addParted(_ i: Inner, _ n: Parted, _ log: Bool) -> Int {
+    if log {
+        print("adding")
+    }
+    let x = work(n.part.1)
+    return x + i.v
+}
+@inline(never)
+fn nextParted(_ n: consuming Parted, _ log: Bool) -> Parted {
+    let sum = addParted(n.part.0, n, log)
+    return Parted(Inner(0), sum)
+}
+
+fn addTexted(_ i: String, _ n: Texted, _ log: Bool) -> Int {
+    if log {
+        print("adding")
+    }
+    let x = wrote(n.v)
+    return x + i.utf8.count
+}
+@inline(never)
+fn nextTexted(_ n: consuming Texted, _ log: Bool) -> Texted {
+    let sum = addTexted(n.text, n, log)
+    return Texted("", sum)
+}
+
+fn addBelow(_ i: Inner, _ n: Node2, _ log: Bool) -> Int {
+    if log {
+        print("adding")
+    }
+    let x = work(n.v)
+    return x + i.v
+}
+@inline(never)
+fn nextBelow(_ n: consuming Below, _ log: Bool) -> Below {
+    let sum = addBelow(n.inner, n, log)
+    return Below(Inner(0), sum)
+}
+
+@inline(never)
+fn inSlot(_ times: Int, _ log: Bool) -> Int {
+    var n = Node(Inner(3), 7)
+    for _ in 0..<times {
+        let sum = add(n.inner, n, log)
+        n = Node(Inner(1), sum)
+    }
+    return n.v
+}
+
+fn chosen(_ a: Inner, _ b: Inner, _ n: Node, _ first: Bool) -> Int {
+    let i = first ? a : b
+    let x = work(n.v)
+    return x + i.v
+}
+@inline(never)
+fn nextChosen(_ n: consuming Node, _ other: Inner, _ first: Bool) -> Node {
+    let sum = chosen(n.inner, other, n, first)
+    return Node(Inner(0), sum)
+}
+
+fn main() {
+    print(next(Node(Inner(3), 7), false).v)
+    print(nextMaybe(Maybe(Inner(3), 7), false).v)
+    print(nextListed(Listed([Inner(3), Inner(4)], 7), false).v)
+    print(nextParted(Parted(Inner(3), 7), false).part.1)
+    print(nextTexted(Texted("a text \(make(4).v) made here, long enough for the heap", 7), false).v)
+    print(nextBelow(Below(Inner(3), 7), false).v)
+    print(inSlot(4, false))
+    print(nextChosen(Node(Inner(3), 7), Inner(5), true).v)
+    print(nextChosen(Node(Inner(3), 7), Inner(5), false).v)
+}
+//=== an-object-is-released-after-what-an-earlier-block-borrowed-from-it-at-o1
+//@ source: an-object-is-released-after-what-an-earlier-block-borrowed-from-it
+//@ run: run -O1
+//@ env: SABLE_VERIFY_PASSES=1
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-object-is-released-after-what-an-earlier-block-borrowed-from-it-at-o2
+//@ source: an-object-is-released-after-what-an-earlier-block-borrowed-from-it
+//@ run: run -O2
+//@ env: SABLE_VERIFY_PASSES=1
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-object-is-released-after-what-an-earlier-block-borrowed-from-it-at-o3
+//@ source: an-object-is-released-after-what-an-earlier-block-borrowed-from-it
+//@ run: run -O3
+//@ env: SABLE_VERIFY_PASSES=1
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-object-is-released-after-what-an-earlier-block-borrowed-from-it-at-os
+//@ source: an-object-is-released-after-what-an-earlier-block-borrowed-from-it
+//@ run: run -Os
+//@ env: SABLE_VERIFY_PASSES=1
+//@ env: SABLE_CHECK_LEAKS=1

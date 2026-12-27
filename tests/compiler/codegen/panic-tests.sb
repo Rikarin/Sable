@@ -196,6 +196,449 @@ fn main() async {
     print(await task.value)
     print(await supervisor.failures)
 }
+//=== a-caught-panic-in-the-change-of-a-dictionarys-value-leaves-it-whole
+//@ run: run
+//@ agree: interpret
+// #6356: an entry taken out to be changed was a hole that the table counted,
+// and that was read as if it were there. A value changed so is gone with its
+// key; every other is as it was, or as far as its change had come.
+module Test
+import Sable.Collections
+import Sable.Diagnostics
+
+struct Row {
+    var number: Int
+    var list: Int[]
+}
+
+final class Tables {
+    var numbers: [String: Int] = ["a": Int.max, "b": 2]
+    var rows: [String: Row] = [:]
+    var lists: [String: Int[]] = ["a": [Int.max], "b": [2]]
+    let ordered: OrderedDictionary<String, Row> = OrderedDictionary()
+}
+
+fn row(_ number: Int) -> Row => Row { number: number, list: [number % 10] }
+
+fn caught(_ what: String, _ body: () -> Void) {
+    do {
+        try Task.catchingPanic(body)
+        print("\(what): no panic")
+    } catch {
+        print("\(what): \(error.message)")
+    }
+}
+
+fn show(_ rows: [String: Row]) -> String => "\(rows.count) \(rows.keys) \(rows.values.map { $0.list })"
+
+@main
+fn main() {
+    let tables = Tables()
+    caught("a number") { tables.numbers["a"]! += 1 }
+    tables.numbers["b"]! += 1
+    print("\(tables.numbers) \(tables.numbers.count)")
+
+    for key in ["a", "b", "c"] {
+        tables.rows = ["a": row(Int.max), "b": row(Int.max), "c": row(Int.max)]
+        caught("a field of \(key)") { tables.rows[key]!.number += 1 }
+        print("\(show(tables.rows)) first \(tables.rows.first!.0) \(tables.rows[key] == none)")
+        _ = tables.rows.remove(key)
+        tables.rows[key] = row(1)
+        tables.rows[key]!.number += 1
+        print("\(show(tables.rows)) \(tables.rows[key]!.number)")
+    }
+
+    caught("a field by default") { tables.rows["a", default: row(1)].number += Int.max }
+    print(show(tables.rows))
+    caught("in a closure") {
+        tables.rows.modify("b") {
+            $0.list.append(5)
+            $0.number += 1
+        }
+    }
+    print(show(tables.rows))
+    caught("an element") { tables.lists["a"]![0] += 1 }
+    tables.lists["a"]!.append(3)
+    print("\(tables.lists)")
+
+    for key in ["a", "b", "c"] {
+        for each in ["a", "b", "c"] {
+            tables.ordered[each] = row(Int.max)
+        }
+
+        caught("ordered") { tables.ordered[key]!.number += 1 }
+        print("\(tables.ordered.keys) \(tables.ordered.index(of: "b") ?? -1) \(tables.ordered.key(at: 1))")
+        tables.ordered[key] = row(Int.max)
+        caught("ordered by default") { tables.ordered[key, default: row(1)].number += 1 }
+        print("\(tables.ordered.keys) \(tables.ordered.count)")
+        tables.ordered.removeAll()
+    }
+}
+//=== a-variable-changed-through-a-modify-whose-panic-is-caught-ends-as-any
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6437: the closure had a copy of the variable's box for the length of the
+// change, which the panic dropped, and the end of the scope found it shared.
+// Nothing leaks: the box is freed, and all it held.
+module Test
+import Sable.Diagnostics
+
+final class Mark {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("\(name) ends")
+    }
+}
+
+struct Yielding {
+    var values: Int[] = [1, 2, 3]
+    var text: String = ""
+    let mark: Mark
+
+    subscript(i: Int) -> Int? {
+        get => values[i]
+        set { values[i] = newValue! }
+        modify {
+            var value: Int? = Int.max
+            yield &value
+            values[i] = value!
+        }
+    }
+}
+
+struct Nested {
+    var inner: Yielding
+
+    subscript(i: Int) -> Int? {
+        get => inner[i]
+        set { inner[i] = newValue }
+        modify {
+            var value = inner[i]
+            inner[i]! += blackBox(1)
+            yield &value
+        }
+    }
+
+    subscript(passed i: Int) -> Int? {
+        get => inner[i]
+        set { inner[i] = newValue }
+        modify { yield &inner[i] }
+    }
+}
+
+final class Held {
+    var values: Yielding
+
+    init(_ values: Yielding) {
+        self.values = values
+    }
+
+    subscript(i: Int) -> Int? {
+        get => values[i]
+        set { values[i] = newValue }
+        modify { yield &values[i] }
+    }
+}
+
+fn caught(_ body: () -> Void) {
+    do {
+        try Task.catchingPanic(body)
+        print("no panic")
+    } catch {
+        print("caught \(error.message)")
+    }
+}
+
+fn local() {
+    var one = Yielding { mark: Mark("local") }
+    caught { one[1]! += blackBox(1) }
+    caught { one[1]! += blackBox(1) }
+    print("\(one.values)")
+    one.values[0] = 5
+    let two = one
+    one.values.append(4)
+    print("\(one.values) \(two.values)")
+}
+
+fn nested() {
+    var one = Nested { inner: Yielding { mark: Mark("nested") } }
+    caught { one[1]! += blackBox(1) }
+    caught { one[passed: 1]! += blackBox(1) }
+    print("\(one.inner.values)")
+}
+
+fn held() {
+    let one = Held(Yielding { mark: Mark("held") })
+    caught { one[1]! += blackBox(1) }
+    caught { one.values[1]! += blackBox(1) }
+    print("\(one.values.values)")
+}
+
+// The variable's list and text held by another too, who reads them once the
+// variable is gone: what the box holds is counted as ever.
+fn shared() -> (Int[], String) {
+    var one = Yielding { values: (0..<blackBox(3)).toArray(), text: "a text of \(blackBox(3)), long enough for the heap", mark: Mark("shared") }
+    caught { one[1]! += blackBox(1) }
+    let kept = (one.values, one.text)
+    one.values.append(4)
+    return kept
+}
+
+final class Later {
+    var says: (() -> String)? = none
+    init() {}
+}
+
+// The box itself held by another: a closure that is kept, made before the
+// panic, which sees what was done to the variable after it.
+fn escaping(_ later: Later) {
+    var one = Yielding { mark: Mark("escaping") }
+    caught {
+        later.says = { "\(one.values)" }
+        one[1]! += blackBox(1)
+    }
+
+    one.values.append(4)
+}
+
+@main
+fn main() {
+    local()
+    nested()
+    held()
+    let kept = shared()
+    print("\(kept.0) \(kept.1)")
+    let later = Later()
+    escaping(later)
+    print(later.says!())
+    later.says = none
+    print("done")
+}
+//=== a-variable-changed-through-a-modify-whose-panic-is-caught-ends-as-any-unoptimized
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+// #6437: the closure had a copy of the variable's box for the length of the
+// change, which the panic dropped, and the end of the scope found it shared.
+// Nothing leaks: the box is freed, and all it held.
+module Test
+import Sable.Diagnostics
+
+final class Mark {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("\(name) ends")
+    }
+}
+
+struct Yielding {
+    var values: Int[] = [1, 2, 3]
+    var text: String = ""
+    let mark: Mark
+
+    subscript(i: Int) -> Int? {
+        get => values[i]
+        set { values[i] = newValue! }
+        modify {
+            var value: Int? = Int.max
+            yield &value
+            values[i] = value!
+        }
+    }
+}
+
+struct Nested {
+    var inner: Yielding
+
+    subscript(i: Int) -> Int? {
+        get => inner[i]
+        set { inner[i] = newValue }
+        modify {
+            var value = inner[i]
+            inner[i]! += blackBox(1)
+            yield &value
+        }
+    }
+
+    subscript(passed i: Int) -> Int? {
+        get => inner[i]
+        set { inner[i] = newValue }
+        modify { yield &inner[i] }
+    }
+}
+
+final class Held {
+    var values: Yielding
+
+    init(_ values: Yielding) {
+        self.values = values
+    }
+
+    subscript(i: Int) -> Int? {
+        get => values[i]
+        set { values[i] = newValue }
+        modify { yield &values[i] }
+    }
+}
+
+fn caught(_ body: () -> Void) {
+    do {
+        try Task.catchingPanic(body)
+        print("no panic")
+    } catch {
+        print("caught \(error.message)")
+    }
+}
+
+fn local() {
+    var one = Yielding { mark: Mark("local") }
+    caught { one[1]! += blackBox(1) }
+    caught { one[1]! += blackBox(1) }
+    print("\(one.values)")
+    one.values[0] = 5
+    let two = one
+    one.values.append(4)
+    print("\(one.values) \(two.values)")
+}
+
+fn nested() {
+    var one = Nested { inner: Yielding { mark: Mark("nested") } }
+    caught { one[1]! += blackBox(1) }
+    caught { one[passed: 1]! += blackBox(1) }
+    print("\(one.inner.values)")
+}
+
+fn held() {
+    let one = Held(Yielding { mark: Mark("held") })
+    caught { one[1]! += blackBox(1) }
+    caught { one.values[1]! += blackBox(1) }
+    print("\(one.values.values)")
+}
+
+// The variable's list and text held by another too, who reads them once the
+// variable is gone: what the box holds is counted as ever.
+fn shared() -> (Int[], String) {
+    var one = Yielding { values: (0..<blackBox(3)).toArray(), text: "a text of \(blackBox(3)), long enough for the heap", mark: Mark("shared") }
+    caught { one[1]! += blackBox(1) }
+    let kept = (one.values, one.text)
+    one.values.append(4)
+    return kept
+}
+
+final class Later {
+    var says: (() -> String)? = none
+    init() {}
+}
+
+// The box itself held by another: a closure that is kept, made before the
+// panic, which sees what was done to the variable after it.
+fn escaping(_ later: Later) {
+    var one = Yielding { mark: Mark("escaping") }
+    caught {
+        later.says = { "\(one.values)" }
+        one[1]! += blackBox(1)
+    }
+
+    one.values.append(4)
+}
+
+@main
+fn main() {
+    local()
+    nested()
+    held()
+    let kept = shared()
+    print("\(kept.0) \(kept.1)")
+    let later = Later()
+    escaping(later)
+    print(later.says!())
+    later.says = none
+    print("done")
+}
+//=== an-object-in-a-variable-changed-through-its-modify-whose-panic-is-caught
+//@ run: run
+//@ agree: interpret
+// The variable's box ends as any (#6437). The first object is never let go:
+// the call held it, as any call holds the object of a variable a closure
+// shares, and what a caught panic's calls held is leaked, as Task.catchingPanic
+// says.
+module Test
+import Sable.Diagnostics
+
+final class Mark {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("\(name) ends")
+    }
+}
+
+struct Yielding {
+    var values: Int[] = [1, 2, 3]
+    var text: String = ""
+    let mark: Mark
+
+    subscript(i: Int) -> Int? {
+        get => values[i]
+        set { values[i] = newValue! }
+        modify {
+            var value: Int? = Int.max
+            yield &value
+            values[i] = value!
+        }
+    }
+}
+
+final class Held {
+    var values: Yielding
+
+    init(_ values: Yielding) {
+        self.values = values
+    }
+
+    subscript(i: Int) -> Int? {
+        get => values[i]
+        set { values[i] = newValue }
+        modify { yield &values[i] }
+    }
+}
+
+fn caught(_ body: () -> Void) {
+    do {
+        try Task.catchingPanic(body)
+        print("no panic")
+    } catch {
+        print("caught \(error.message)")
+    }
+}
+
+fn heldInVariable() {
+    var one = Held(Yielding { mark: Mark("held in a variable") })
+    caught { one[1]! += blackBox(1) }
+    print("\(one.values.values)")
+    one = Held(Yielding { mark: Mark("another") })
+    print("\(one.values.values)")
+}
+
+@main
+fn main() {
+    heldInVariable()
+    print("done")
+}
 //=== a-place-as-a-default-is-the-callers-place
 //@ run: run
 //@ agree: interpret

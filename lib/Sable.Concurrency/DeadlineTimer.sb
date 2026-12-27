@@ -1,0 +1,90 @@
+module Sable.Concurrency
+
+import Sable.Time
+
+// One deadline after another, each most often put off before it comes: what a
+// timed operator waits by. One task sleeps for all of them: armed again, the
+// timer only notes the new deadline, and the task, awake at the one it slept
+// until, sleeps on until the one there is now. A deadline is never before the
+// one armed last, or it is late. The task ends when it wakes with nothing
+// armed, and with the timer.
+@immutable
+final class DeadlineTimer<C: Clock> {
+    let state: Mutex<DeadlineState<C.Instant>>
+    let clock: C
+    let ring: @Sendable async (Int) -> Void
+
+    // It calls 'ring' with an arming's number once its deadline has come.
+    init(_ clock: C, _ ring: @escaping @Sendable async (Int) -> Void) {
+        state = Mutex(DeadlineState())
+        self.clock = clock
+        self.ring = ring
+    }
+
+    deinit {
+        state.withLock({ $0.task })?.cancel()
+    }
+
+    // The number it rings with at the deadline, if it is not disarmed or armed
+    // again before.
+    fn arm(_ deadline: C.Instant) -> Int {
+        return state.withLock { (state: inout DeadlineState<C.Instant>) in
+            state.armed += 1
+            state.deadline = deadline
+            if state.task == none {
+                state.task = sleeper(until: deadline)
+            }
+
+            return state.armed
+        }
+    }
+
+    fn disarm() {
+        state.withLock { $0.deadline = none }
+    }
+
+    // The task, which has the parts of the timer and not the timer, so that it
+    // does not keep it.
+    fn sleeper(until first: C.Instant) -> Task<Void> {
+        let state = self.state
+        let clock = self.clock
+        let ring = self.ring
+        return Task.detached {
+            var next: C.Instant? = first
+            while let deadline = next {
+                if (try? await clock.sleep(until: deadline)) == none {
+                    return
+                }
+
+                let (later, rung) = state.withLock { (state: inout DeadlineState<C.Instant>) -> (C.Instant?, Int) in
+                    if let armed = state.deadline {
+                        if armed > deadline {
+                            return (armed, 0)
+                        }
+
+                        state.deadline = none
+                        state.task = none
+                        return (none, state.armed)
+                    }
+
+                    state.task = none
+                    return (none, 0)
+                }
+
+                if rung > 0 {
+                    await ring(rung)
+                }
+
+                next = later
+            }
+        }
+    }
+}
+
+// What a timer and its task share: how many times it was armed, the deadline
+// armed now, and the task if it sleeps.
+struct DeadlineState<I> {
+    var armed: Int = 0
+    var deadline: I? = none
+    var task: Task<Void>? = none
+}

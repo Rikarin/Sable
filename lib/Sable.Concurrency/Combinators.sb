@@ -13,6 +13,35 @@ union Raced<T> {
     Stopped
 }
 
+// The body, canceled once 'stop' has returned, or this task is canceled, and
+// waited for in either case: what it gives is given though it come after that.
+// What it throws before, this throws; after, it says so.
+fn raced<T: Sendable>(_ body: @Sendable async () throws -> T, until stop: @Sendable async () -> Void) async throws -> Ended<T> {
+    return try await withThrowingTaskGroup(of: Raced<T>.self) { group in
+        group.spawn { Raced.Finished(try await body()) }
+        group.spawn {
+            await stop()
+            return .Stopped
+        }
+
+        let first = try await group.next()!
+        group.cancelAll()
+        if case .Finished(let value) = first {
+            return .Gave(value)
+        }
+
+        do {
+            if case .Finished(let value) = try await group.next()! {
+                return .Gave(value)
+            }
+
+            return .ThrewCanceled(CancellationError())
+        } catch {
+            return .ThrewCanceled(error)
+        }
+    }
+}
+
 /// The body's value if it finishes within the duration; else it is
 /// canceled, and TimeoutError thrown once it has stopped — it is a child,
 /// so the wait for it to notice is part of the call, as Swift's is. A body
@@ -44,6 +73,11 @@ public fn withTimeout<T: Sendable>(_ duration: Duration, _ body: @Sendable async
         throw TimeoutError(duration)
     }
 
+    return try value(of: ended, within: duration)
+}
+
+// What 'withTimeout' gives, or throws, for how its body ended.
+fn value<T>(of ended: Ended<T>, within duration: Duration) throws -> T {
     return match ended {
         case .Gave(let value) => value
         case .Threw(let error) => {
@@ -93,24 +127,7 @@ fn outcome<T>(of body: async () throws -> T) async -> Outcome<T, any Error> {
 /// assert(await timed.value)
 /// ```
 public fn withTimeout<T: Sendable, C: Clock>(_ duration: Duration, clock: C, _ body: @Sendable async () throws -> T) async throws -> T {
-    let raced = try await withThrowingTaskGroup(of: Raced<T>.self) { group in
-        group.spawn { Raced.Finished(try await body()) }
-        group.spawn {
-            try await clock.sleep(for: duration)
-            return .Stopped
-        }
-
-        let first = try await group.next()!
-        group.cancelAll()
-        return first
-    }
-
-    return match raced {
-        case .Finished(let value) => value
-        case .Stopped => {
-            throw TimeoutError(duration)
-        }
-    }
+    return try value(of: await raced(body, until: { try? await clock.sleep(for: duration) }), within: duration)
 }
 
 /// The first of the two bodies to finish: its value, or what it threw.
@@ -172,7 +189,8 @@ public struct Finished<T: Sendable>: Sendable {
 /// children — and run on, with nothing of this call left on them: a task
 /// may be waited for so again and again, with another each time. Of tasks
 /// that have finished already, the first given. They are raised to the
-/// caller's priority, as a task awaited is. No tasks traps.
+/// caller's priority, as a task awaited is. The caller's cancellation does
+/// not end the wait. No tasks traps.
 ///
 /// ```sable
 /// let gate = Channel<Int>()

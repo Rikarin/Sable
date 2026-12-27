@@ -391,7 +391,8 @@ pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
 `@noncopy` struct's fields, an array's elements and what an `indirect` case
 holds stay in it, and a pattern that would take one out says so (S3058).
 A union or an optional that the function is only lent, a parameter, `self`, an
-`inout` one, or a stored field or a tuple's element of a place, is asked by
+`inout` one, what a reference refers to, or a stored field or a tuple's element
+of a place, is asked by
 `match`, `if case`, `if let` and `while let` where it is: a name binds what it
 holds to read it, and nothing is taken. The place may be given another value
 meanwhile, `s = .Closed` in the arm, once no name that is lent part of the old
@@ -500,8 +501,10 @@ A `@noncopy` parameter taken the ordinary way, and the `self` of a member that
 changes nothing, are borrowed, and a closure that does not escape, or a local
 function, reads them where they are, without a copy or a count: `precondition`'s
 message, `[1, 2].map { world.read($0) }`, an `async` closure that is awaited
-there. It may not move or change them, and one that may outlive the call may
-not capture them (S3058).
+there. So may one within a closure that is kept, of what that closure's own call
+is lent: `encode = { world, list in list.map { world.read($0) } }`. It may not
+move or change them, and one that may outlive the call may not capture them
+(S3058).
 
 ### Exclusivity
 
@@ -546,6 +549,29 @@ what it is given. An object is a place apart from the variable it is found by:
 `with(&b.items) { b.n += 1 }` only reads `b`, and `lend(b) { b.n = 1 }` leaves
 `b` the object it was; `with(&b.items) { b = Box() }` is refused. What a method
 the closure calls does to the object is checked as it runs.
+
+A reference beside what a call changes is held to the same. Where it is to is
+known of one made by `&` of a variable or a part of one, and of a `let` of it, so
+`let r = &xs; replace(&xs, r)` and `replace(&xs) { r = [] }` are **refused**
+(S3062), as `replace(&xs, xs)` is; two variables, or two fields, need nothing.
+Where it is to is not known of one that a function, a property or a subscript
+gave, or that was in a field, a tuple, an optional or a `var`: it may be to a
+global the call changes, whether the call is given that `inout` or names it
+itself. What such a reference is to is **copied** for the call
+(`replace(&Shared.names, place())`), so the callee reads what was there as the
+call began. Nothing `@noncopy` is copied, nor what the call may give a
+reference to: that is lent as it is, and the call **traps** with "overlapping
+accesses to the same storage" where it overlaps what the call is given to
+change. So does one that a closure given to the call uses through such a
+reference. These compare two addresses, only where the types allow an overlap,
+in every build. What is lent so also counts as read until the call ends, as
+`f(Files.open)` does, for a call that changes the global by its own name.
+
+A closure given to a call that changes a global by its name, with no reference,
+while the call is given that global `inout`, is checked as it runs, as any
+access is: it traps where the build has the checks. Where it has not, what the
+call was lent is kept until it ends, so what it read before the change stays
+what it was.
 
 **When a place is evaluated.** What is written is evaluated from left to right,
 each part once, and an access begins after all of it:
@@ -1117,11 +1143,16 @@ each point, and `points.bytes` its `U8[:]`: a slice, the buffer held as any
 slice holds it, its run's start and count measured in the other stride.
 Nothing is copied, either way; the run must be a whole number of the other
 type's values, from a multiple of its stride in the buffer, or the view
-traps. Because neither type has a byte that is no one's or a pattern of
-bits that is no value, every read through the view is of a value, and every
-write leaves the other type's values whole. A buffer gives up its storage
-to an array of another type only where their elements are as large: its
-room is counted in its own elements.
+traps. An address that is not aligned for the other type is never read as
+one that is (#6366): the bytes of an inline array lent, of a string or of a
+small block of the heap that lie so are copied to a buffer that is aligned,
+the one case with a copy, which a write is stored back from as from any view
+given back; C's memory (`withForeignArray`, `init(adopting:)`), where the
+writes must go, traps. Because neither type has a byte that is no one's or
+a pattern of bits that is no value, every read through the view is of a
+value, and every write leaves the other type's values whole. A buffer gives
+up its storage to an array of another type only where their elements are as
+large: its room is counted in its own elements.
 
 The same view of a place, `points.reinterpreted(as: F32.self)[i] = v` or
 `&points.reinterpreted(as: F32.self)` passed inout, changes the elements
@@ -1285,8 +1316,10 @@ built; after every pass, so nothing is stored later):
   is shared, as another thread may come by it. A `var` that a scope's thread
   changes is in a box, shared as the thread is given it, so what either stores
   there is; the compiler holds that only one uses it at a time. A parallel
-  loop reads an array's elements by their address, so the array is not shared
-  for it, and what the elements hold is, before the loop begins.
+  loop reads an array's elements by their address, and what they hold is
+  shared before the loop begins: each time, of up to 1,024 elements, and of
+  more the array is, once, so that the next loop finds it done. Elements that
+  hold nothing leave the array as it was.
 - *C*, which may call Sable on a thread of its own: what it is given to call
   there — a `CCallback`'s captures, and the globals — is shared as it is given
   (docs/06, "Calling C"). A closure lent to it for a call is called on the

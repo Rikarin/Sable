@@ -37,7 +37,7 @@ extension Canvas {
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
     /// var canvas = Canvas(width: 60, height: 20, background: .white)
-    /// let glyphs = OpenTypeShaper(features: [Feature("kern"): false]).shape("AV", font: font)
+    /// let glyphs = OpenTypeShaper(features: [Feature("kern"): 0]).shape("AV", font: font)
     /// canvas.drawGlyphs(glyphs, at: PointF(x: 2, y: 15), font: font, size: 14, color: .black)
     /// assert(canvas.image.pixels.contains { $0.r < 64 })
     ///
@@ -48,8 +48,14 @@ extension Canvas {
     /// assert(colored.image.pixels.contains { $0.r != $0.g || $0.g != $0.b })
     /// ```
     public mutating fn drawGlyphs(_ glyphs: ShapedGlyph[:], at origin: PointF, font: Font, size: F32, color: Color, palette: Int = 0) {
+        drawGlyphs(glyphs, origin, font, size, .Solid(color), color, palette)
+    }
+
+    /// Fills the glyphs with the paint, those in color drawn in their
+    /// colors, with `foreground` the foreground color.
+    mutating fn drawGlyphs(_ glyphs: ShapedGlyph[:], _ origin: PointF, _ font: Font, _ size: F32, _ paint: Paint, _ foreground: Color, _ palette: Int) {
         if !font.hasColorGlyphs {
-            fill(font.path(of: glyphs, at: origin, size: size), with: .Solid(color))
+            fill(font.path(of: glyphs, at: origin, size: size), with: paint)
             return
         }
 
@@ -65,9 +71,9 @@ extension Canvas {
             let x = origin.x + F32(penX + g.xOffset) * scale
             let y = origin.y - F32(penY + g.yOffset) * scale
             if font.isColorGlyph(g.glyph) {
-                if drawColorGlyph(g.glyph, x, y, font, size, color, palette) {
+                if drawColorGlyph(g.glyph, x, y, font, size, foreground, palette) {
                     if runStart < k {
-                        fill(font.path(of: glyphs[runStart..<k], at: runOrigin, size: size), with: .Solid(color))
+                        fill(font.path(of: glyphs[runStart..<k], at: runOrigin, size: size), with: paint)
                     }
 
                     runStart = k + 1
@@ -80,7 +86,7 @@ extension Canvas {
         }
 
         if runStart < glyphs.count {
-            fill(font.path(of: glyphs[runStart..<glyphs.count], at: runOrigin, size: size), with: .Solid(color))
+            fill(font.path(of: glyphs[runStart..<glyphs.count], at: runOrigin, size: size), with: paint)
         }
     }
 
@@ -107,7 +113,7 @@ extension Canvas {
         if let p = paint {
             let s = font.metrics.scale(forSize: size)
             let user = transform
-            drawColorPaint(p, font, Matrix3x2(s, 0, 0, -s, x, y) * user)
+            drawColorPaint(p, font, Matrix3x2(s, 0, 0, -s, x, y) * user, bounded: false)
             transform = user
             return true
         }
@@ -154,12 +160,42 @@ extension Canvas {
         return drawn
     }
 
-    /// Draws the paint, its coordinates moved into the canvas's by `m`.
-    mutating fn drawColorPaint(_ paint: ColorPaint, _ font: Font, _ m: Matrix3x2) {
+    /// The pixels within the clip that the paint, moved into the canvas's
+    /// by `m`, may be drawn on: none where there are none.
+    fn colorExtent(_ paint: ColorPaint, _ font: Font, _ m: Matrix3x2) -> Rect? {
+        match paint {
+            case .Layers(let layers) => {
+                var all: Rect? = none
+                for layer in layers {
+                    all = joined(all, colorExtent(layer, font, m))
+                }
+
+                return all
+            }
+            case .Fill(_) => return drawable
+            case .Glyph(let g, _) => {
+                guard let outline = try? font.outline(of: g) else { return none }
+                return deviceWindow(outline, m, width, height)?.intersection(drawable)
+            }
+            case .Transform(let t, let child) => return colorExtent(child, font, t * m)
+            case .Composite(let source, _, let backdrop) => {
+                return joined(colorExtent(source, font, m), colorExtent(backdrop, font, m))
+            }
+            case .Clip(let box, let child) => {
+                guard let window = deviceWindow(.rect(box), m, width, height) else { return none }
+                return colorExtent(child, font, m)?.intersection(window)
+            }
+        }
+    }
+
+    /// Draws the paint, its coordinates moved into the canvas's by `m`;
+    /// `bounded` where the clip is already no larger than what a composite
+    /// about it is drawn on.
+    mutating fn drawColorPaint(_ paint: ColorPaint, _ font: Font, _ m: Matrix3x2, bounded: Bool) {
         match paint {
             case .Layers(let layers) => {
                 for layer in layers {
-                    drawColorPaint(layer, font, m)
+                    drawColorPaint(layer, font, m, bounded: bounded)
                 }
             }
             case .Fill(let p) => {
@@ -193,31 +229,54 @@ extension Canvas {
                 save()
                 transform = m
                 clip(outline)
-                drawColorPaint(child, font, m)
+                drawColorPaint(child, font, m, bounded: bounded)
                 restore()
             }
             case .Transform(let t, let child) => {
                 // A skew of 90 degrees is infinite: nothing is drawn.
                 let moved = t * m
                 if moved.m11.isFinite && moved.m12.isFinite && moved.m21.isFinite && moved.m22.isFinite && moved.m31.isFinite && moved.m32.isFinite {
-                    drawColorPaint(child, font, moved)
+                    drawColorPaint(child, font, moved, bounded: bounded)
                 }
             }
             case .Composite(let source, let mode, let backdrop) => {
+                // The layers are of what is drawn on them, not of the
+                // canvas. Outside it both are transparent, by every mode.
+                save()
+                if !bounded {
+                    guard let extent = colorExtent(paint, font, m) else {
+                        restore()
+                        return
+                    }
+
+                    transform = .identity
+                    clip(.rect(RectF(x: F32(extent.x), y: F32(extent.y), width: F32(extent.width), height: F32(extent.height))))
+                }
+
                 beginLayer()
-                drawColorPaint(backdrop, font, m)
+                drawColorPaint(backdrop, font, m, bounded: true)
                 beginLayer(blend: mode)
-                drawColorPaint(source, font, m)
+                drawColorPaint(source, font, m, bounded: true)
                 endLayer()
                 endLayer()
+                restore()
             }
             case .Clip(let box, let child) => {
                 save()
                 transform = m
                 clip(.rect(box))
-                drawColorPaint(child, font, m)
+                drawColorPaint(child, font, m, bounded: bounded)
                 restore()
             }
         }
     }
+}
+
+/// The box about both, where there are both.
+fn joined(_ a: Rect?, _ b: Rect?) -> Rect? {
+    guard let a = a else { return b }
+    guard let b = b else { return a }
+    let x = a.x.min(b.x)
+    let y = a.y.min(b.y)
+    return Rect(x: x, y: y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y)
 }

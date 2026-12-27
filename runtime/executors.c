@@ -425,7 +425,7 @@ void sable_local_executor_run(int64_t handle) {
     }
 
     local_enter(executor);
-    if (worker_count <= 0 && on_main_thread) {
+    if (workers_running() <= 0 && on_main_thread) {
         // No worker sees to the sleepers and the sockets: a loop that never
         // waits would hear of none.
         wake_sleepers();

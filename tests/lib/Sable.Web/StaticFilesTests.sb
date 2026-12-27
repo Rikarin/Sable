@@ -393,7 +393,7 @@ fn aFileOnDiskIsReadAsItIsSentAndOnlyWhereItIs() async throws {
     try File.write(temp.path.appending("digits.txt"), "0123456789")
     let files = Counted()
     let app = WebApplication()
-    app.use(StaticFileMiddleware(files, root: temp.path.string!))
+    app.use(StaticFileMiddleware(files, root: temp.path))
     let etag = (await get(app, "/digits.txt", method: .head)).headers["ETag"]!
     let unread: (HttpField, HttpMethod, Int)[] = [
         (HttpField("Accept", "*/*"), .head, 200), (HttpField("Range", "bytes=0-0"), .head, 206), (HttpField("If-None-Match", etag), .get, 304),
@@ -424,7 +424,7 @@ fn aFileReplacedMeanwhileIsAnsweredAsItIs() async throws {
     try File.write(temp.path.appending("a.txt"), "old")
     let files = Counted(before: { path in try! File.write(path, "newer text") })
     let app = WebApplication()
-    app.use(StaticFileMiddleware(files, root: temp.path.string!))
+    app.use(StaticFileMiddleware(files, root: temp.path))
     let old = (await get(app, "/a.txt", method: .head)).headers["ETag"]!
     let response = await get(app, "/a.txt")
     expect(response.headers["Content-Length"] == "10" && response.headers["ETag"] != old && try await response.body.text() == "newer text")
@@ -460,7 +460,7 @@ fn aShortNameIsNotServedAndANameWithATildeIs(_ hidden: Bool) async throws {
     options.serveHiddenFiles = hidden
     options.directoryBrowsing = true
     let app = WebApplication()
-    app.use(StaticFileMiddleware(files, root: temp.path.string!, options: options))
+    app.use(StaticFileMiddleware(files, root: temp.path, options: options))
     for target in ["/PRIVAT~1/data.json", "/PRIVAT~1/", "/PRIVAT~1", "/KEYS~1.TXT", "/LONGDI~1/page.txt", "/%4CONGDI%7E1/page.txt"] {
         expect((await get(app, target)).status == .notFound, target)
     }
@@ -478,11 +478,101 @@ fn aShortNameOfWindowsIsNotServed() async throws {
     try skip(if: (try? files.metadata(temp.path.appending("PRIVAT~1"))) == none, "the volume of the temporary directory makes no short names")
     expect(try files.read(temp.path.appending("PRIVAT~1").appending("data.json")) == "data.json")
     let app = WebApplication()
-    app.use(StaticFileMiddleware(root: temp.path.string!))
+    app.use(StaticFileMiddleware(root: temp.path))
     for target in ["/PRIVAT~1/data.json", "/privat~1/data.json", "/KEYS~1.TXT", "/KEYSTX~1.TXT", "/LONGDI~1/page.txt"] {
         expect((await get(app, target)).status == .notFound, target)
     }
 
     expect(try await (await get(app, "/My~1%20files/a~2.txt")).body.text() == "a~2.txt")
     expect((await get(app, "/MY~1%20FILES/A~2.TXT")).status == .ok)
+}
+
+// ---- Roots and files named by a path (#4273) ---------------------------------
+
+@test
+fn aRootIsAPathOrText() async throws {
+    let files = InMemoryFileSystem(["www/css/a.css": "a{}"])
+    for middleware in [StaticFileMiddleware(files, root: "www"), StaticFileMiddleware(files, root: FilePath("www"))] {
+        expect(middleware.root == FilePath("www"))
+        let app = WebApplication()
+        app.use(middleware)
+        expect(try await (await get(app, "/css/a.css")).body.text() == "a{}")
+    }
+
+    expect(try StaticAssets.scan(files, root: "www").asset("css/a.css") != none)
+    expect(try StaticAssets.scan(files, root: FilePath("www")).asset("css/a.css") != none)
+}
+
+// Bytes a system's names may have and no text does: on Windows half a
+// surrogate pair, as a path writes it (WTF-8).
+let notText: U8[] = Platform.os == "windows" ? [0xED, 0xA0, 0x80] : [0xFF]
+
+@test(skip(if: Platform.os == "macos", "its file systems take no name that is not UTF-8"))
+fn filesUnderARootThatIsNotUtf8AreServed() async throws {
+    let temp = try Temp.directory()
+    let root = temp.path.appending(FilePath(bytes: notText))
+    try Directory.create(root.appending("css"), recursive: true)
+    try File.write(root.appending("css/a.css"), "a{}")
+    try File.write(root.appending("index.html"), "<p>")
+    let middleware = StaticFileMiddleware(root: root)
+    assertEqual(middleware.root.bytes, root.bytes)
+    let app = WebApplication()
+    app.use(middleware)
+    expect(try await (await get(app, "/css/a.css")).body.text() == "a{}")
+    expect(try await (await get(app, "/")).body.text() == "<p>")
+    let assets = try StaticAssets.scan(root: root)
+    expect(assets.asset("css/a.css") != none && assets.asset("index.html") != none)
+}
+
+// An empty root is the current directory: joined as "" + "/" + name, each
+// name was the disk's own.
+@test(arguments: ["", ".", "/"])
+fn aRootOfAFileSystemsTop(_ root: String) async throws {
+    let files = InMemoryFileSystem(["index.html": "home", "css/a.css": "a{}", "docs/index.html": "docs", "docs/b.txt": "b"])
+    var options = StaticFileOptions()
+    options.directoryBrowsing = true
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: root, options: options))
+    for (target, text) in [("/", "home"), ("/css/a.css", "a{}"), ("/docs/", "docs"), ("/docs/b.txt", "b")] {
+        expect(try await (await get(app, target)).body.text() == text, target)
+    }
+
+    let listed = try await (await get(app, "/css/")).body.text()
+    expect(listed.contains("<a href=\"a.css\">a.css</a>"))
+    expect((await get(app, "/docs")).headers["Location"] == "/docs/")
+    expect((await get(app, "/a.css")).status == .notFound)
+    let assets = try StaticAssets.scan(files, root: root)
+    expect(assets.count == 4 && assets.asset("css/a.css") != none && assets.asset("docs/b.txt") != none)
+}
+
+@test
+fn anEmptyRootIsNotTheDisks() async throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("secret.txt"), "secret")
+    // The file's own path, from the drive's root on Windows.
+    let whole = try temp.path.appending("secret.txt").absolute().string!.replacing("\\", with: "/")
+    let target = whole.hasPrefix("/") ? whole : whole.dropFirst(2).toString()
+    var options = StaticFileOptions()
+    options.serveHiddenFiles = true
+    options.serveUnknownFileTypes = true
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(root: "", options: options))
+    expect((await get(app, target)).status == .notFound)
+    // The tests are run from the repository's root.
+    expect((await get(app, "/lib/package.sb")).status == .ok)
+}
+
+// "//name" is another machine's share on Windows.
+@test
+fn theDisksRootIsServedAsAsked() async throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("open.txt"), "open")
+    // By its long name: a short one ("RUNNER~1") is served to no one.
+    let whole = try temp.path.appending("open.txt").canonical().string!.replacing("\\", with: "/")
+    let drive = whole.hasPrefix("/") ? "" : whole.slice(from: 0, to: 2)
+    var options = StaticFileOptions()
+    options.serveHiddenFiles = true
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(root: drive + "/", options: options))
+    expect(try await (await get(app, whole.slice(from: drive.count, to: whole.count))).body.text() == "open")
 }

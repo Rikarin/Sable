@@ -724,7 +724,11 @@ node kept across a reset does not. `region frame = pool { … }` is a nested
 region in the same memory: the block allocates through `frame`, `pool` is
 lent to it meanwhile (a direct use is an error), and as the block ends
 what it took is given back — destroyed, its chunks freed, the bump pointer
-restored. `r.toOwned()` copies what a reference refers to out into a
+restored. `frame` is a region of its own that bumps on in `pool`'s chunk,
+which `pool` is without meanwhile: an allocation in `pool` by another name, a
+field or a function called takes the path for a full chunk, finds the region
+lent and traps, in release builds too, with nothing added to the path every
+other allocation takes (#6354). `r.toOwned()` copies what a reference refers to out into a
 value of its own (`OwnedCopy` in the binder); what `alloc` gives writes,
 so a growable array or any container is held in a region —
 `let tokens = arena.alloc(Token[]())`, appended to, passed `inout`,
@@ -740,7 +744,7 @@ release destroys its elements as any array's does. A copy of it is
 copy-on-write as any array's: written to while shared, the copy is a heap
 array; still held as the region ends, resets or a nested block ends (a
 `toOwned()` copy, a slice), its elements are moved to the heap first. One
-grown inside a nested block opened after it was made, or shared with
+grown inside a nested block its region is lent to, or shared with
 another thread, moves to the heap too. A region keeps the newest chunk it
 ends with, zeroed, as its thread's spare for the next region (up to 1 MiB).
 An array assigned anew in a region's memory (`tokens = []`, `removeAll()`)
@@ -2039,7 +2043,12 @@ call and no trap in the body.
   does not write: before it, each array it writes is asked for its count of
   references, changing nothing; where no one else holds any of them a copy
   of the loop runs whose writes ask nothing, and else the loop as it is
-  written, each write copying the buffer when it is reached and shared.
+  written, each write copying the buffer when it is reached and shared. A
+  turn that wrote has made the array its own, so the loop goes on in the
+  copy after it. The copy is of up to 2000 instructions, 3000 in a function,
+  which takes in a decoder's whole loop; an array written through a slice
+  counts, and so do loops left in several places, by an error too. What
+  the loop works out and later code uses must be trivial.
 - **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
   bounds check before the loop, the unchecked copy run when it passes, and
   integer overflow checked after the loop, as above (#179). The body may be
@@ -2277,7 +2286,7 @@ frames and nothing else while it waits: a hundred thousand tasks each
 sleeping a second take 1.04 s and under a kilobyte each — the task
 with its slab's first chunk 640 bytes, its `Task` object and its closure the
 rest — 93 MB at the peak (`AHundredThousandSleepingTasksTakeASecondInBoundedMemory`).
-`Clock.sleep` (now a clock's `sleep(for:)`) and `Sable.Concurrency`'s `sleep` are timers; only
+`Clock.sleep` (now a clock's `sleep(for:)`) and `Sable.Concurrency`'s `Task.sleep(for:)` are timers; only
 `Runtime.sleep` holds the thread. `SABLE_STATS` says how many tasks ran, how many
 were alive at once and were dropped, how many frames and chunks the slabs
 made, and the peak memory. `Task.spawn { … }` queues a task (a class
@@ -3191,7 +3200,8 @@ Scripts nobody opened are analyzed one at a time, after everything else, and
 their analyses are not kept. Each compilation has the library
 modules its trees import (the library's trees are shared, parsed once). A
 change to a manifest or to `sable.lock` reads the packages again. Edits are incremental
-(`TextDocumentSyncKind.Incremental`) and reparsed by the incremental parser;
+(`TextDocumentSyncKind.Incremental`) and reparsed by the incremental parser,
+all those of a notification at once;
 positions are UTF-16 columns, as the protocol defaults to. The message loop
 applies document changes in order; each request runs on the thread pool
 against the snapshot current when it arrived, and `$/cancelRequest` cancels
@@ -3214,7 +3224,9 @@ member at a time.
 - The workspace is every folder the editor has open, kept as folders are added
   and removed (`didChangeWorkspaceFolders`); a manifest saved, changed on disk
   or the lock file changing reads the packages again. A client that allows it
-  is asked to watch `*.sb` and `sable.lock`; one that shows
+  is asked to watch `*.sb` and `sable.lock`, and to say what is made or goes:
+  of a folder deleted, renamed or put there it may say that alone, and the
+  files in it are forgotten or read. One that shows
   progress is shown the loading. The setting `sable.diagnostics.workspace`
   (initialization options or `didChangeConfiguration`) turns off the files
   nobody opened.
@@ -3341,7 +3353,9 @@ member at a time.
   list; `renames`, the old name of each renamed; `values`, what calls pass for
   each new one) and `move` (`to`, a file; `module`), offered with the client's
   commands `sable.changeSignature` and `sable.moveDeclaration` where its
-  `initializationOptions` say `prompts`.
+  `initializationOptions` say `prompts`. Of the methods to override, one that
+  is `final` or cannot be written, as a generic one, is left out of the rest,
+  and is a refusal where it is asked for by name (`names`) or the only one.
 
   No edit is given untried: the plan is made into new texts, the packages it
   reaches are compiled with them, the files it changes are lowered for the
@@ -3349,7 +3363,10 @@ member at a time.
   error, where a name in what it changed or moved would name another
   declaration than it did, a closure's `$0` among them, where a literal, a
   closure or a local would be of another type, where a comment would be lost,
-  or where a doc example that mentions what changed no longer compiles. A
+  or where a doc example that mentions what changed no longer compiles. Where a
+  member it writes takes another's place, an override or an initializer, a name
+  may lead to that. Of a script's body, the statements it changed are held to
+  this, and the others as another file is. A
   package of more than a megabyte is lowered only where a member written has
   an `&`, a value that cannot be copied, a reference or a slice.
 

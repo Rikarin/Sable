@@ -120,7 +120,10 @@ reads the package's inputs, §8.3), Sable.Syntax's `@syntax`,
 Sable.Testing's `@mockable`, and Sable.Web's `@controller` (and the verbs,
 binding sources, filters and versions on its methods and their parameters)
 and `@openApiClient` (a typed client of an OpenAPI document, which may be
-one of the package's inputs).
+one of the package's inputs: a type for each schema of its components, for an
+object or an enum written where it is used, named after that place
+(`OrderAddress`, `CreateOrderBody`), and for the objects of an `allOf`
+together).
 
 So writing `@json` in your package takes one thing: depending on the package
 whose generator answers to `json`. A transitive dependency's generators do not
@@ -178,7 +181,7 @@ not the compiler's symbols:
 | `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure`, `isEscaping` and `isSendable`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |
 | `isAsync`, `throws` | A function's effects |
-| `imports` | The imports of the file it is in |
+| `imports` | The imports of the file it is in, each as written after `import`, on one line and without comments: `Sable.Text as Words`, `Sable.Collections.{Deque as Line}` |
 | `file` | That file's name, for messages |
 | `location` | Where it is, for messages (§8.4) |
 
@@ -305,10 +308,13 @@ use of the declaration file's import: `unused_import` (S3302) does not report
 an import only the generated code needs.
 
 A generated file is named after its package, generator and file name:
-`target/generated/<package>/<generator>/<file>`. Diagnostics in it point
-there, and the build writes the file to that path so that an editor or a
-debugger can open it. It is written again on every build, so editing it
-changes nothing, and a file the generators no longer write is removed.
+`target/generated/<package>/<generator>/<file>`, where the `/` of a package
+called `org/name` is a `~`. Diagnostics in it point there, and the build
+writes the file to that path so that an editor or a debugger can open it. The
+build itself compiles the text it has in memory, so two at once, a debug and a
+release one, do not disturb each other; the files are those of the last one.
+Each is written again on every build, so editing it changes nothing, and a
+file the generators no longer write is removed.
 
 Within one generator, two runs may not produce the same file name (S3234).
 File names may not contain `/` or `..`, and must end in `.sb`.
@@ -324,15 +330,29 @@ checked the same way:
   `Runtime.joinStrings` does.) A generator may import only `Sable.Generators`,
   `Sable.Text`, `Sable.Collections` and `Sable.Math`. The only files it sees
   are the inputs its package lists (§8.3).
+- **Nothing that varies.** No random number but from a generator with a seed
+  (`SeededRandomNumberGenerator(seed:)`), no `hashValue` and no `Hasher()`
+  without a seed, and no `Platform`: the machine that runs a generator is not
+  the one its output is for. What hashes without a name for it, a
+  dictionary's keys, does so with one seed while compiling, and a dictionary
+  and a set are gone through in the order they were filled. A runtime call
+  that would ask the system for anything stops the run (S3231).
 - **No conditional compilation.** No `#if` in a generator file. Code that
   depends on the platform belongs in the generated output, behind its own
   `#if`.
-- **Bounded.** Each run is limited in steps: 50,000,000 for each declaration
-  it is given, or for the package where a package generator is given none.
+- **Bounded.** Each run is limited in steps, whatever other runs the build
+  makes: 50,000,000 for each declaration it is given, or for the package
+  where a package generator is given none, and 100 more for each byte of the
+  package's `generatorInputs`, so that a generator that reads a document has
+  the steps a long one takes.
   A generator that loops forever stops with S3231 at the attribute that
   started it, which says how many steps it ran and what its limit was. A
-  generator whose work grows with the package, such as one that reads many
-  input files, may need more. The package that uses it raises the limit
+  step is an operation of the interpreter: a call of the library's that
+  searches or copies text (`split`, `firstIndex(ofAny:)`, `+=`) is a few,
+  however long the text, and a loop over its bytes some ten for each.
+  `@openApiClient`, written so, takes some 40 for a byte of its document, a
+  megabyte in well under a minute. A generator that does more may need a
+  higher limit. The package that uses it raises the limit
   for every generator run over its files, up to 2,147,483,647 for one run:
 
   ```sable

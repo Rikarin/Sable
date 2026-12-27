@@ -3,7 +3,18 @@ module Sable.Core
 // What an OrderedDictionary is made of: a dictionary none of whose entries
 // has been removed but by these, so that it has no holes and each entry's
 // place in the array of them is its position in the order, which the slots
-// say.
+// say. A panic caught in the change of a value may leave one ('hasHoles'),
+// closed before anything else is done by position or a key is added.
+
+/// Where a key's entry is or would be, with its key while its value is lent:
+/// what `lendValue(of:_:)` leaves for `settle`.
+package struct DictionaryLoan<Key> {
+    var found: Int = -1
+    var hash: Int = 0
+    var key: Key? = none
+
+    package init() { }
+}
 
 extension Dictionary {
     /// Where the key's entry is, or -1.
@@ -84,6 +95,162 @@ extension Dictionary {
         let hash = table[base + i]
         table[base + i] = table[base + j]
         table[base + j] = hash
+    }
+
+    /// The value of the entry at the position, replaced by this one; traps
+    /// outside 0..<count.
+    package mutating fn replaceValue(at index: Int, with value: Value) -> Value {
+        let old = entries[index].value
+        entries[index].value = value
+        return old
+    }
+
+    /// Where the key's entry is, first added with the fallback if there is
+    /// none.
+    package mutating fn order(of key: Key, default fallback: Value) -> Int {
+        let hash = Dictionary.hashOf(key)
+        let found = place(key, hash)
+        return found >= 0 ? found >> 32 : add(-1 &- found, key, fallback, hash)
+    }
+
+    /// The value at the position, to be changed by who then holds it alone,
+    /// and given to 'putBack' or 'dropLent': moved out with its key, whose
+    /// slot and hash are in 'place', and the dictionary one without them
+    /// until then (#6356); or a copy, of one that is its bits.
+    package mutating fn lendValue(at index: Int, _ key: inout Key?, _ place: inout Int) -> Value {
+        if Dictionary.lendsCopies {
+            return entries[index].value
+        }
+
+        let hash = Dictionary.widen(table[slotCount &+ index])
+        let at = slotOf(index, hash)
+        let entry = lend(index, at)
+        key = move entry.key
+        place = (at << 32) | hash
+        return move entry.value
+    }
+
+    /// A value that 'lendValue' gave, where it was.
+    package mutating fn putBack(_ key: consuming Key?, _ value: consuming Value, _ place: Int, at index: Int) {
+        match move key {
+            case .Some(let held) => {
+                entries[index] = DictionaryEntry { key: move held, value: move value }
+                giveBack(index, place >> 32, place & 4294967295)
+            }
+            case .None => {
+                entries[index].value = move value
+            }
+        }
+    }
+
+    /// The entry at the position, whose value 'lendValue' gave, gone.
+    package mutating fn dropLent(at index: Int) {
+        if Dictionary.lendsCopies {
+            _ = closeUp(at: index)
+        } else {
+            closeHoles()
+        }
+    }
+
+    /// The key's value, to be changed by who then holds it alone and given to
+    /// 'settle', or none: where the key is, or would be added, is found once
+    /// for both. Until then the dictionary is one without it (#6356).
+    package mutating fn lendValue(of key: Key, _ loan: inout DictionaryLoan<Key>) -> Value? {
+        loan.hash = Dictionary.hashOf(key)
+        loan.found = place(key, loan.hash)
+        if loan.found < 0 {
+            return none
+        }
+
+        let index = loan.found >> 32
+        if Dictionary.lendsCopies {
+            return entries[index].value
+        }
+
+        let entry = lend(index, loan.found & 4294967295)
+        loan.key = move entry.key
+        return move entry.value
+    }
+
+    /// What became of the value that 'lendValue(of:_:)' gave: put back, added,
+    /// or, where it is none, the key removed.
+    package mutating fn settle(_ loan: consuming DictionaryLoan<Key>, _ value: consuming Value?, for key: Key) {
+        let found = loan.found
+        let hash = loan.hash
+        let index = found >> 32
+        match move value {
+            case .Some(let changed) => {
+                if found < 0 {
+                    _ = add(-1 &- found, key, move changed, hash)
+                } else if let kept = move loan.key {
+                    entries[index] = DictionaryEntry { key: move kept, value: move changed }
+                    giveBack(index, found & 4294967295, hash)
+                } else {
+                    entries[index].value = move changed
+                }
+            }
+            case .None => {
+                if found >= 0 {
+                    if !Dictionary.lendsCopies {
+                        giveBack(index, found & 4294967295, hash)
+                    }
+
+                    _ = removeEntry(found)
+                }
+            }
+        }
+    }
+
+    /// Whether a position has no entry: one whose value 'lendValue' gave and
+    /// that never came back, as a panic was caught.
+    package var hasHoles: Bool => live != entries.count
+
+    /// The entries moved up over the holes.
+    package mutating fn closeHoles() {
+        rebuild(slotCount)
+    }
+
+    /// The entries 'keep' refuses taken out, the others moved up. All are
+    /// asked about first, so that where the closure throws, or panics, there
+    /// is no gap, and nothing is changed.
+    package mutating fn retainInOrder(where keep: (Key, Value) throws -> Bool) rethrows {
+        var refused: Int[] = []
+        for i in 0..<entries.count {
+            if !(try keep(entries[i].key, entries[i].value)) {
+                refused.append(i)
+            }
+        }
+
+        removeEntries(at: refused)
+    }
+
+    /// 'retainInOrder(where:)' by the key.
+    package mutating fn retainKeysInOrder(where keep: (Key) throws -> Bool) rethrows {
+        var refused: Int[] = []
+        for i in 0..<entries.count {
+            if !(try keep(entries[i].key)) {
+                refused.append(i)
+            }
+        }
+
+        removeEntries(at: refused)
+    }
+
+    /// The entries at the positions, which ascend, taken out, those between
+    /// them moved up. They are let go of last, as a deinit may read the
+    /// dictionary.
+    mutating fn removeEntries(at positions: Int[:]) {
+        if positions.isEmpty {
+            return
+        }
+
+        var taken: DictionaryEntry<Key, Value>[] = []
+        taken.reserveCapacity(positions.count)
+        for index in positions {
+            taken.append(removeEntry((index << 32) | slot(ofEntry: index)))
+        }
+
+        rebuild(slotCount)
     }
 
     /// The entries put in the order their positions are given in, which

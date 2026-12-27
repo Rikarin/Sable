@@ -98,7 +98,8 @@ static void platform_start(void) {
 
 // From the C library's heap, aligned to its size: linear memory grows and
 // never shrinks, so there is nothing to map or give back but to it.
-static void *map_slab(size_t size) {
+static void *map_slabs(size_t size, int *count) {
+    *count = 1;
     void *slab = aligned_alloc(size, size);
     if (slab != NULL) {
         memset(slab, 0, size);
@@ -1996,15 +1997,6 @@ static PlatformSocket changes_open(void) {
 
 static void changes_drain(PlatformSocket socket) {
     (void)socket;
-}
-
-static void *changes_watch(int64_t event) {
-    (void)event;
-    return NULL;
-}
-
-static void changes_unwatch(void *watch) {
-    (void)watch;
 }
 
 static int connections_list(int protocol, PlatformConnection **rows) {

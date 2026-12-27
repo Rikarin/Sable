@@ -275,8 +275,10 @@ extension LanguageServer {
         let own = LanguageServer.declarationSpan(document, node)
         let isPublic = type.declaredAccessibility == .Public
         var bases = ""
-        if type.superclass != none, let list = parts.baseTypes, let first = list.types.first(where: { _ in true }) {
-            // The class between takes its base's place.
+        if let above = type.superclass, let list = parts.baseTypes, let first = list.types.first(where: { _ in true }) {
+            // The class between takes its base's place, and has its
+            // initializers.
+            LanguageServer.standForInitializers(plan, place.analysis, of: above, "superclass")
             bases = ": \(plan.copy(document, first.node.span))"
             plan.replace(document, first.node.span, EditPlan.using("superclass", name))
         } else {
@@ -308,12 +310,13 @@ extension LanguageServer {
 
         try LanguageServer.refuseConditional(place, node, parts, "an initializer")
         let access = type.declaredAccessibility == .Public ? "public " : ""
-        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access) else {
+        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access, tag: "initializer") else {
             throw place.no("'\(type.name)' has no property an initializer would set, or one whose type cannot be written")
         }
 
         let plan = EditPlan()
         plan.names.insert(type.name)
+        LanguageServer.standForInitializers(plan, place.analysis, of: type, "initializer")
         plan.change(place.document, written.span, written.text)
         return plan
     }
@@ -353,7 +356,7 @@ extension LanguageServer {
         var above = type.superclass
         while let base = above {
             let fields = base.members.compactMap({ $0 as? FieldSymbol }).filter { !$0.isStatic && !$0.isConstant && !$0.isAbstract && !$0.isLazy && (!$0.isComputed || $0.backingField != none) && $0.backedProperty == none }
-            let isElsewhere = base.originalDefinition.containingModule?.name != LanguageServer.moduleOf(place.document)
+            let isElsewhere = !LanguageServer.isInModule(base.originalDefinition, of: place.document)
             for field in fields where field.declaredAccessibility == .Private || isElsewhere && field.declaredAccessibility != .Public {
                 throw place.no("'\(base.name)', which it derives from, stores '\(field.name)', which '\(type.name)' cannot read")
             }
@@ -452,15 +455,21 @@ extension LanguageServer {
 
         var at: NamedTypeSymbol? = base
         let analysis = place.analysis
-        let sameModule = { (each: NamedTypeSymbol) in each.originalDefinition.containingModule?.name == LanguageServer.moduleOf(place.document) }
+        let sameModule = { (each: NamedTypeSymbol) in LanguageServer.isInModule(each.originalDefinition, of: place.document) }
         while let each = at {
             let seen = TypeSubstitution.forType(each)
             for member in each.members {
-                guard let function = member as? FunctionSymbol, function.functionKind == .Ordinary, !function.isStatic, !function.isFinal, function.declaredAccessibility != .Private else {
+                guard let function = member as? FunctionSymbol, function.functionKind == .Ordinary, !function.isStatic, function.declaredAccessibility != .Private else {
                     continue
                 }
 
+                // One made 'final' hides those of the classes above it too.
                 let own = signature(function, seen)
+                if function.isFinal {
+                    has.insert(own)
+                    continue
+                }
+
                 if has.contains(own) || !(function.isOpen || function.isAbstract || function.isOverride || sameModule(each)) {
                     continue
                 }
@@ -481,73 +490,163 @@ extension LanguageServer {
             return none
         }
 
-        place.title = found.count == 1 ? "Override '\(found[0].function.name)'" : "Override the \(found.count) methods of '\(base.name)'"
-        let typePlace = TypePlace.inside(node, place.source.model)
-        var written: String[] = []
-        for (function, seen) in found {
-            if !function.typeParameters.isEmpty {
-                throw place.no("'\(function.name)' is generic")
-            }
-
-            var parameters: String[] = []
-            var arguments: String[] = []
-            for parameter in function.parameters {
-                guard let shown = LanguageServer.writtenType(seen.apply(parameter.type), at: typePlace) else {
-                    throw place.no("the type of '\(parameter.name)' of '\(function.name)' cannot be written")
-                }
-
-                let isInout = LanguageServer.writtenTypeOf(parameter).hasPrefix("inout ")
-                parameters.append("\(parameter.label.map { $0 + " " } ?? "")\(parameter.name): \(isInout ? "inout " : "")\(DeclarationText.attributes(parameter))\(shown)")
-                arguments.append("\(parameter.passedLabel == "_" ? "" : "\(parameter.passedLabel): ")\(isInout ? "&" : "")\(parameter.name)")
-            }
-
-            var head = "\(function.declaredAccessibility == .Public && type.declaredAccessibility == .Public ? "public " : "")override fn \(function.name)(\(parameters.joined(separator: ", ")))"
-            var call = "super.\(function.name)(\(arguments.joined(separator: ", ")))"
-            if function.isAsync {
-                head += " async"
-                call = "await " + call
-            }
-
-            if let thrown = function.thrownType {
-                guard let shown = LanguageServer.writtenType(seen.apply(thrown), at: typePlace) else {
-                    throw place.no("the type '\(function.name)' throws cannot be written")
-                }
-
-                head += " throws(\(shown))"
-                call = "try " + call
-            }
-
-            if function.isAbstract {
-                call = "fatalError(\"'\(function.name)' is not written yet\")"
-            }
-
-            let returned = seen.apply(function.returnType)
-            if !LanguageServer.isVoid(returned) {
-                guard let shown = LanguageServer.writtenType(returned, at: typePlace) else {
-                    throw place.no("the type '\(function.name)' returns cannot be written")
-                }
-
-                head += " -> \(shown)"
-                call = function.isAbstract ? call : "return \(call)"
-            }
-
-            written.append("\(head) {\n    \(call)\n}")
+        let title = { (functions: (function: FunctionSymbol, arguments: TypeSubstitution)[]) in
+            functions.count == 1 ? "Override '\(functions[0].function.name)'" : "Override the \(functions.count) methods of '\(base.name)'"
         }
 
+        // One that cannot be written is left out, unless it was asked for
+        // or nothing else is left.
+        place.title = title(found)
+        let plan = EditPlan()
+        let typePlace = TypePlace.inside(node, place.source.model)
+        var overridden: (function: FunctionSymbol, arguments: TypeSubstitution)[] = []
+        var written: String[] = []
+        var refusal: LspError? = none
+        for each in found {
+            do {
+                written.append(try LanguageServer.override(place, plan, each.function, each.arguments, at: typePlace, isPublic: type.declaredAccessibility == .Public))
+                overridden.append(each)
+            } catch {
+                if !asked.isEmpty {
+                    throw error
+                }
+
+                refusal = refusal ?? error
+            }
+        }
+
+        if overridden.isEmpty, let error = refusal {
+            throw error
+        }
+
+        place.title = title(overridden)
         guard let (span, text) = LanguageServer.placed(place.document, analysis, node, written, atEnd: true) else {
             throw place.no("'\(type.name)' has no place for a member")
         }
 
-        let plan = EditPlan()
         plan.names.insert(type.name)
         plan.change(place.document, span, text)
-        for (function, _) in found {
+        for (function, _) in overridden {
             if let declaration = function.declarations.first, let owner = analysis.documentOf(declaration), owner.file !== place.document.file {
                 LanguageServer.addImports(plan, place.document, LanguageServer.importLines(owner), tentative: true)
             }
         }
 
         return plan
+    }
+
+    /// A method of a class above, written again to call that one, its
+    /// parameters as they are declared there (#3199): how each is passed,
+    /// its attributes and its default value.
+    static fn override(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, isPublic: Bool) throws(LspError) -> String {
+        let name = SyntaxFacts.writtenMember(function.name)
+        if !function.typeParameters.isEmpty {
+            throw place.no("'\(function.name)' is generic, and such a method cannot be overridden")
+        }
+
+        var parameters: String[] = []
+        var arguments: String[] = []
+        for parameter in function.parameters {
+            var type = seen.apply(parameter.type)
+            if parameter.isVariadic, let elements = type as? ArrayTypeSymbol {
+                if !function.isAbstract {
+                    throw place.no("'\(parameter.name)' of '\(function.name)' is variadic, and what it was given cannot be given to 'super'")
+                }
+
+                type = elements.elementType
+            }
+
+            guard let shown = LanguageServer.writtenType(type, at: typePlace) else {
+                throw place.no("the type of '\(parameter.name)' of '\(function.name)' cannot be written")
+            }
+
+            let own = SyntaxFacts.written(parameter.name)
+            let label = parameter.label.map({ $0 == parameter.name ? "" : SyntaxFacts.writtenMember($0) + " " }) ?? ""
+            let passing = DeclarationText.modifier(parameter.modifier) + DeclarationText.attributes(parameter)
+            let value = try LanguageServer.defaultValue(place, plan, function, parameter)
+            parameters.append("\(label)\(own): \(passing)\(shown)\(parameter.isVariadic ? "..." : "")\(value.map({ " = " + $0 }) ?? "")")
+
+            // An '@autoclosure' is given the call of the one passed here.
+            var argument = parameter.modifier == .InOut || parameter.modifier == .Out ? "&" + own : own
+            if parameter.isAutoclosure, let closure = parameter.type as? FunctionTypeSymbol {
+                argument = "\(closure.thrownType == none ? "" : "try ")\(closure.isAsync ? "await " : "")\(own)()"
+            }
+
+            arguments.append("\(parameter.passedLabel == "_" ? "" : "\(SyntaxFacts.writtenMember(parameter.passedLabel)): ")\(argument)")
+        }
+
+        // Where a value is of the class, its method is this one now.
+        let tag = "override \(plan.standsFor.count)"
+        plan.standsFor[LanguageServer.placeOf(place.analysis, function).text] = tag
+
+        let access = function.declaredAccessibility == .Public && isPublic ? "public " : ""
+        let attributes = (function.hasAttribute("MainActor") ? "@MainActor " : "") + (function.hasAttribute("discardable") ? "@discardable " : "")
+        var head = "\(attributes)\(access)override \(function.isUnsafe ? "unsafe " : "")fn \(EditPlan.declaring(tag, name))(\(parameters.joined(separator: ", ")))"
+        var call = "super.\(name)(\(arguments.joined(separator: ", ")))"
+        if function.isAsync {
+            head += " async"
+            call = "await " + call
+        }
+
+        if function.isRethrows {
+            head += " rethrows"
+            call = "try " + call
+        } else if let thrown = function.thrownType {
+            guard let shown = LanguageServer.writtenType(seen.apply(thrown), at: typePlace) else {
+                throw place.no("the type '\(function.name)' throws cannot be written")
+            }
+
+            head += " throws(\(shown))"
+            call = "try " + call
+        }
+
+        if function.isAbstract {
+            call = "fatalError(\"'\(function.name)' is not written yet\")"
+        }
+
+        let returned = seen.apply(function.returnType)
+        if !LanguageServer.isVoid(returned) {
+            guard let shown = LanguageServer.writtenType(returned, at: typePlace) else {
+                throw place.no("the type '\(function.name)' returns cannot be written")
+            }
+
+            head += " -> \(shown)"
+            call = function.isAbstract ? call : "return \(call)"
+        }
+
+        return "\(head) {\n    \(call)\n}"
+    }
+
+    /// A parameter's default value, to be written in an override; none where
+    /// it has none. One that names what the class cannot is refused.
+    static fn defaultValue(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ parameter: ParameterSymbol) throws(LspError) -> String? {
+        guard parameter.hasDefaultValue else {
+            return none
+        }
+
+        let analysis = place.analysis
+        guard let declaration = parameter.declarations.first, let value = ParameterSyntax.cast(declaration)?.defaultValue?.value.node, let tree = analysis.treeOf(declaration) else {
+            throw place.no("the default value of '\(parameter.name)' of '\(function.name)' is not known")
+        }
+
+        let model = analysis.model(tree)
+        let isElsewhere = !LanguageServer.isInModule(function, of: place.document)
+        for token in value.descendantTokens() where SyntaxFacts.canName(token.kind as SableKind) {
+            guard let named = model.getSymbolAt(token.span.start) else {
+                continue
+            }
+
+            if named is TypeParameterSymbol {
+                throw place.no("the default value of '\(parameter.name)' of '\(function.name)' names '\(named.name)', which is not known here")
+            }
+
+            let isLocal = named is LocalSymbol || named is ParameterSymbol || named is ModuleSymbol
+            if !isLocal && (named.declaredAccessibility == .Private || isElsewhere && named.declaredAccessibility == .Internal && named.containingModule?.name == function.containingModule?.name) {
+                throw place.no("the default value of '\(parameter.name)' of '\(function.name)' names '\(named.name)', which is not visible here")
+            }
+        }
+
+        return analysis.documentOf(declaration).map({ plan.copy($0, value.span) }) ?? value.text.trimmed()
     }
 
     // A property others cannot reach
@@ -575,6 +674,39 @@ extension LanguageServer {
         return plan
     }
 
+    /// What a property stored under another name says to stay as it was in
+    /// what its type derives (#3203): its key in a format, as an attribute.
+    /// What else is made of the names of the stored properties is refused.
+    static fn keptKey(_ place: RefactoringPlace, _ field: FieldSymbol, _ type: NamedTypeSymbol) throws(LspError) -> String {
+        if field.isStatic {
+            return ""
+        }
+
+        let known = Set(Compilation.knownAttributeNames)
+        var kept = ""
+        for attribute in type.declarations.compactMap({ GeneratorRequests.typeParts($0) }).flatMap({ $0.attributes.map { $0 } }) {
+            let name = attribute.name.node.text.trimmed()
+            if name == "reflectable" || !known.contains(name) {
+                throw place.no("'@\(name)' of '\(type.name)' may use the name of '\(field.name)', which would be stored under another")
+            }
+
+            guard name == "derive", let list = attribute.argumentList else {
+                continue
+            }
+
+            for argument in list.arguments {
+                let derived = argument.expression.node.text.trimmed()
+                if derived == "Serializable" {
+                    kept = "@serialize(rename: \"\(SerializeOptions.key(of: field, in: type))\") "
+                } else if !["Equatable", "Comparable", "Hashable", "Arbitrary", "BitPackable"].contains(derived) {
+                    throw place.no("'\(type.name)' derives '\(derived)', which uses the name of '\(field.name)', and it would be stored under another")
+                }
+            }
+        }
+
+        return kept
+    }
+
     fn encapsulateField(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
         guard let (syntax, field, type) = LanguageServer.storedAt(place), field.declaredAccessibility != .Private, let keyword = syntax.letOrVarKeyword, let binding = BindingPatternSyntax.cast(syntax.declarator.pattern.node) else {
             return none
@@ -589,6 +721,7 @@ extension LanguageServer {
             throw place.no("the type of '\(field.name)' cannot be written")
         }
 
+        let kept = try LanguageServer.keptKey(place, field, type)
         let storage = try place.name("name", "_" + field.name)
         if type.members.contains(where: { $0.name == storage }) {
             throw place.no("'\(type.name)' has a '\(storage)' already")
@@ -605,7 +738,7 @@ extension LanguageServer {
         let modifiers = syntax.modifiers.map { $0.text + " " }.joined(separator: "").replacing("( ", with: "(").replacing(" )", with: ")").replacing(" (", with: "(")
         let rest = TextSpan(from: binding.identifier.span.end, to: syntax.declarator.node.span.end)
         plan.change(document, TextSpan(from: syntax.node.span.start, to: syntax.declarator.node.span.end),
-            "private \(isStatic ? "static " : "")\(plan.copy(document, keyword.span)) \(EditPlan.declaring("storage", storage))\(plan.copy(document, rest))\n\n\(margin)\(modifiers)var \(plan.copy(document, binding.identifier.span)): \(shown) {\n\(margin)    get => \(prefix)\(EditPlan.using("storage", storage))\(setter)\n\(margin)}")
+            "\(kept)private \(isStatic ? "static " : "")\(plan.copy(document, keyword.span)) \(EditPlan.declaring("storage", storage))\(plan.copy(document, rest))\n\n\(margin)\(modifiers)var \(plan.copy(document, binding.identifier.span)): \(shown) {\n\(margin)    get => \(prefix)\(EditPlan.using("storage", storage))\(setter)\n\(margin)}")
 
         // An initializer sets what is stored.
         for node in document.file.root.descendantNodes() where InitDeclarationSyntax.cast(node) != none && place.analysis.compilation.getDeclaredSymbol(node)?.containingSymbol === type {

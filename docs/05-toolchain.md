@@ -175,6 +175,15 @@ written over. The files are changed all or none: each new text is written
 beside its file first, and where one cannot be written, or replaced, the
 others are as they were.
 
+*What is derived* from a type's stored properties by their names (#3203) is no
+reason to change it without a word. `encapsulate-field` stores the property
+under another name: where the type derives `Serializable`, with
+`@serialize(rename:)`, so that its key in files and messages is what it was;
+where it derives `Debug` or `Validatable`, is `@reflectable`, or has a
+generator's attribute, a package's own among them, it is refused, as the names
+would be other ones there. The text `"\(value)"` gives of a type that derives
+no `Debug` has the new name.
+
 *For a coding agent*, in place of what it would do with text:
 
 | To | Instead of | Call |
@@ -1481,6 +1490,12 @@ each followed by a note of why that file was read. `sable build`, `check`,
 packages and `sable new`'s search for a workspace to join all look this
 one way.
 
+Where the file system takes one letter case of a name for another, as on
+Windows and by default on macOS, `members`, `exclude` and the paths of
+dependencies do too: a folder is the one it is listed as, however it is
+written. A folder of a package's sources that cannot be listed is an error
+that names it.
+
 An error in one member's manifest is that member's (#1204). A command on
 another member goes on where that one's own manifest, and those of the
 packages on disk it depends on, are well; the lock file keeps what it holds
@@ -1550,8 +1565,13 @@ under these rules. Each is an error at the line that breaks it, not a
 surprise later:
 
 - **No effects.** No file, network, process, clock, random or environment
-  call. `Sable.Core`'s `Runtime` effects are not in scope, and
-  `Sable.IO`, `Sable.Process`, `Sable.Time`, `Sable.Net` cannot be imported.
+  call: not `Sable.Core`'s `Runtime`, `Task`, `Region`, `print`,
+  `StandardOutput`, `StandardError` and `MemoryStatistics`, nor what answers
+  differently from one run or machine to another, which is a random number
+  that is not drawn from a generator with a seed, `hashValue`, a `Hasher()`
+  without a seed, and `Platform`. `Sable.IO`, `Sable.Process`, `Sable.Time`,
+  `Sable.Net` cannot be imported. The interpreter refuses the runtime calls
+  themselves too. A source generator is held to the same list (docs/08 §8.5).
 - **No host conditions.** `#if os()` and `#if arch()` are rejected in a
   manifest, because a manifest that branched on the machine evaluating it
   would give a different lock file on each one. Platform-specific choices are

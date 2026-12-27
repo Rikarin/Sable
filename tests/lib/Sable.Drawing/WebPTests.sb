@@ -182,6 +182,92 @@ fn encodedNoiseIsRandomButRoundTrips() {
     }
 }
 
+/// An image much like a photograph, of any size alike: smooth, with noise
+/// of 4 bits.
+fn noisy(_ side: Int) -> Image<Rgba8> {
+    var s: U64 = 88172645463325252
+    return Image(width: side, height: side) { x, y in
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        return Rgba8(r: U8(x * 200 / side + Int(s >> 40 & 15)), g: U8(y * 200 / side + Int(s >> 20 & 15)), b: U8((x + y) * 100 / side + Int(s >> 50 & 15)))
+    }
+}
+
+// What went wrong here was hash chains that fill up with other pixels, which
+// costs cache misses more than instructions, and in full only from a few
+// megapixels on: hence the large image. On a busy machine, over 20 runs, it
+// takes 239 to 281 times the cycles for 256 times the pixels; it took 896 to
+// 1093.
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn losslessEncodingTakesWorkInProportion() {
+    let small = noisy(128)
+    let large = noisy(2048)
+    let short = effort { _ = WebP.encode(small) }
+    let long = effort(tries: 1) { _ = WebP.encode(large) }
+    expect(long < 500 * short, "\(short) for 128 by 128, \(long) for 2048 by 2048")
+}
+
+/// The images of #4016: three colors in squares of 16 pixels, and gradients
+/// that wrap.
+fn threeColors(_ side: Int) -> Image<Rgba8> {
+    return Image(width: side, height: side) { x, y in
+        if (x / 16 + y / 16) % 2 == 0 {
+            return Rgba8(r: 250, g: 250, b: 250)
+        }
+
+        return (x * y) % 7 == 0 ? Rgba8(r: 20, g: 90, b: 160) : Rgba8(r: 0, g: 0, b: 0)
+    }
+}
+
+fn gradients(_ side: Int) -> Image<Rgba8> => Image(width: side, height: side) { x, y in Rgba8(r: U8((x * 7 + y * y / 9) & 255), g: U8((x * y / 31) & 255), b: U8((x / 3 + y) & 255)) }
+
+@test
+fn anImageOfFewColorsIsSmallerThanItsPng() throws(ImageError) {
+    for img in [threeColors(512), threeColors(1024), threeColors(2048), gradients(1024)] {
+        let bytes = WebP.encode(img)
+        let png = Png.encode(img).count
+        expect(bytes.count <= png, "\(img.width): \(bytes.count), PNG \(png)")
+        expect(try WebP.decode(bytes) as Image<Rgba8> == img)
+    }
+}
+
+@test(arguments: [1, 2, 3, 4, 5, 16, 17, 256, 257])
+fn everyCountOfColorsRoundTripsAtEveryWidth(_ colors: Int) throws(ImageError) {
+    // Widths that fill the last bundle of a row and that do not.
+    for width in [1, 2, 3, 7, 8, 9, 16, 31, 65] {
+        var k = 0
+        let height = 257 / width + 2
+        let img = Image(width: width, height: height) { _, _ in
+            k += 1
+            let c = k <= colors ? k - 1 : (k * k / 3) % colors
+            return Rgba8(r: U8(c * 37 & 255), g: U8(c >> 8 & 255), b: U8(c & 255), a: U8(255 - c % 5 * 60))
+        }
+
+        expect(try WebP.decode(WebP.encode(img)) as Image<Rgba8> == img, "\(colors) colors, \(width) by \(height)")
+    }
+}
+
+@test
+fn rowsUnlikeEachOtherRoundTrip() throws(ImageError) {
+    // Flat, then noise, then a gradient, and flat again: prefix codes of
+    // their own, and backward references from one to the next.
+    let noise = noisy(200)
+    let img = Image(width: 200, height: 200) { x, y in
+        return match y / 47 {
+            case 0 => Rgba8(r: 200, g: 1, b: 2)
+            case 1 => noise[x, y]
+            case 2 => Rgba8(r: U8(x), g: U8(y), b: U8((x ^ y) & 255), a: U8(255 - x))
+            case 3 => noise[x, y - 94]
+            case _ => Rgba8(r: 200, g: 1, b: 2)
+        }
+    }
+
+    let bytes = WebP.encode(img)
+    expect(try WebP.decode(bytes) as Image<Rgba8> == img)
+    expect(bytes.count < Png.encode(img).count)
+}
+
 @test
 fn anIccProfileIsWrittenInAnExtendedFile() throws(ImageError) {
     let img = Image(width: 5, height: 4, fill: Rgb8(r: 9, g: 8, b: 7))
@@ -205,6 +291,51 @@ fn encodedAnimationsReadBack() throws(ImageError) {
     // A still image is one frame, played once.
     let still = try WebP.decodeAnimation(WebP.encode(frames[0].image)) as Animation<Rgba8>
     expect(still == Animation(frames: [AnimationFrame(image: frames[0].image, delay: 0)], loopCount: 1))
+}
+
+/// The background with a red square of 16 pixels over it, moved for each
+/// frame.
+fn movingSquare(_ frames: Int) -> Animation<Rgba8> {
+    var s: U64 = 88172645463325252
+    let back = Image(width: 128, height: 128) { _, _ in
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        return Rgba8(r: U8(s & 255), g: U8(s >> 8 & 255), b: U8(s >> 16 & 255))
+    }
+
+    let all = (0..<frames).map { k in
+        AnimationFrame(image: Image(width: 128, height: 128) { x, y in x >= 11 + 5 * k && x < 27 + 5 * k && y >= 21 && y < 37 ? Rgba8(r: 255, g: 0, b: 0) : back[x, y] }, delay: 0.1)
+    }
+
+    return Animation(frames: all, loopCount: 0)
+}
+
+@test
+fn anAnimationsFramesAreWhatChanges() throws(ImageError) {
+    let one = WebP.encodeAnimation(movingSquare(1)).count
+    let ten = WebP.encodeAnimation(movingSquare(10))
+    expect(ten.count < one + one / 4, "\(one) for a frame, \(ten.count) for ten")
+    expect(try WebP.decodeAnimation(ten) as Animation<Rgba8> == movingSquare(10))
+}
+
+@test
+fn anAnimationsFramesReadBackWhereverTheyChange() throws(ImageError) {
+    // Nothing; the last column and row; from an odd column and row; a pixel
+    // made transparent, and one half so; and everything.
+    var img = Image(width: 21, height: 13) { x, y in Rgba8(r: U8(x * 10), g: U8(y * 10), b: 7) }
+    var frames = [AnimationFrame(image: img, delay: 0.1), AnimationFrame(image: img, delay: 0.2)]
+    img[20, 12] = Rgba8(r: 1, g: 2, b: 3)
+    frames.append(AnimationFrame(image: img, delay: 0.1))
+    img[7, 5] = Rgba8(r: 4, g: 5, b: 6)
+    img[9, 8] = Rgba8(r: 4, g: 5, b: 6)
+    frames.append(AnimationFrame(image: img, delay: 0.1))
+    img[3, 3] = Rgba8(r: 9, g: 9, b: 9, a: 0)
+    img[4, 4] = Rgba8(r: 9, g: 9, b: 9, a: 100)
+    frames.append(AnimationFrame(image: img, delay: 0.1))
+    frames.append(AnimationFrame(image: Image(width: 21, height: 13, fill: Rgba8(r: 0, g: 0, b: 0, a: 0)), delay: 0.1))
+    let animation = Animation(frames: frames, loopCount: 3)
+    expect(try WebP.decodeAnimation(WebP.encodeAnimation(animation)) as Animation<Rgba8> == animation)
 }
 
 @test
@@ -645,6 +776,49 @@ fn lossyAlphaIsKeptExactly() throws(ImageError) {
         // VP8X and ALPH before VP8 where there is alpha.
         expect((bytes[12] == 0x56 && bytes[15] == 0x58) == alpha, "sample \(k)")
     }
+}
+
+/// How far the red pixels of a sprite are from red, at most, in a channel.
+fn farthestFromRed(_ sprite: Image<Rgba8>, _ quality: Int) throws(ImageError) -> Int {
+    let read = try WebP.decode(WebP.encode(sprite, quality: quality)) as Image<Rgba8>
+    var most = 0
+    for y in 0..<sprite.height {
+        for x in 0..<sprite.width {
+            if sprite[x, y].a > 0 {
+                most = most.max(gap(read[x, y].r, 255)).max(Int(read[x, y].g)).max(Int(read[x, y].b))
+            }
+        }
+    }
+
+    return most
+}
+
+// Squares from an odd place, from a block's edge, and half transparent at
+// their left; all on transparent black.
+@test(arguments: [75, 100])
+fn hiddenColorsStayOutOfVisiblePixels(_ quality: Int) throws(ImageError) {
+    for (from, to, edge) in [(9, 23, 255), (8, 24, 255), (16, 32, 255), (0, 5, 255), (9, 23, 60)] as (Int, Int, Int)[] {
+        let sprite = Image(width: 37, height: 35) { x, y in
+            x >= from && x < to && y >= from && y < to ? Rgba8(r: 255, g: 0, b: 0, a: x == from ? U8(edge) : 255) : Rgba8(r: 0, g: 0, b: 0, a: 0)
+        }
+
+        let far = try farthestFromRed(sprite, quality)
+        expect(far <= 8, "\(from) to \(to): \(far)")
+    }
+}
+
+@test
+fn hiddenColorsTakeNoRoom() {
+    var state: U32 = 1
+    let noise = Image(width: 256, height: 256) { _, _ in
+        state = state &* 1103515245 &+ 12345
+        return Rgba8(r: U8(state >> 16 & 255), g: U8(state >> 8 & 255), b: U8(state >> 20 & 255), a: 0)
+    }
+
+    let flat = Image(width: 256, height: 256, fill: Rgba8(r: 0, g: 0, b: 0, a: 0))
+    let bytes = WebP.encode(noise, quality: 75).count
+    let least = WebP.encode(flat, quality: 75).count
+    expect(bytes <= least + 16, "\(bytes), of a flat one \(least)")
 }
 
 @test

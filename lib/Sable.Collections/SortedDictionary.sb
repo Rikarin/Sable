@@ -59,6 +59,9 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
     public init<S: Sequence>(_ pairs: S) throws(S.Failure) where S.Element == (Key, Value) {
         var keys: Key[] = []
         var values: Value[] = []
+        let expected = pairs.underestimatedCount
+        keys.reserveCapacity(expected)
+        values.reserveCapacity(expected)
         var ordered = true
         for try (key, value) in pairs {
             if !keys.isEmpty && !keys[keys.count - 1].sortsBefore(key) {
@@ -81,13 +84,46 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         }
     }
 
+    /// A dictionary of the pairs, `combine` called with the value so far and
+    /// the next one where a key comes again. What going through the pairs or
+    /// the closure throws, it throws.
+    ///
+    /// ```sable
+    /// let sales = [("pear", 5), ("fig", 3), ("fig", 4)]
+    /// let totals = SortedDictionary(sales, uniquingKeysWith: { $0 + $1 })
+    /// assert(totals["fig"] == 7 && totals.first!.key == "fig")
+    /// ```
+    public init<S: Sequence>(_ pairs: S, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows(S.Failure) where S.Element == (Key, Value) {
+        tree = BTree()
+        for try (key, value) in pairs {
+            let way = tree.find(key)
+            if way.found {
+                let at = tree.place(way.node, way.path & 15)
+                tree.values[at] = try combine(tree.values[at], value)
+            } else {
+                tree.add(way, key, value)
+            }
+        }
+    }
+
     /// How many entries there are.
     public var count: Int => tree.count
 
     /// Whether there are none.
     public var isEmpty: Bool => tree.count == 0
 
-    /// The key's value, or none; set to none, the key is removed.
+    /// The key's value, or none; set to none, the key is removed. Changing it
+    /// in place — `d[k]! += 1`, `d[k]!.append(x)`, or `d[k] = (d[k] ?? 0) + 1`,
+    /// which reads the same key — finds the key once: the value is changed
+    /// where it is, not copied, and stored, added or removed.
+    ///
+    /// ```sable
+    /// var groups = SortedDictionary<String, Int[]>()
+    /// groups["odd"] = [1]
+    /// groups["odd"]!.append(3)
+    /// groups["even"]?.append(2)
+    /// assert(groups["odd"]! == [1, 3] && groups["even"] == none)
+    /// ```
     public subscript(key: Key) -> Value? {
         get => tree.value(key)
         set {
@@ -97,6 +133,58 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
                 tree.remove(key)
             }
         }
+        modify {
+            tree.makeWhole()
+            let way = tree.find(key)
+            var value = way.found ? tree.lend(way) : none
+            yield &value
+            match move value {
+                case .Some(let changed) => {
+                    if way.found {
+                        tree.giveBack(way, move changed)
+                    } else {
+                        tree.add(way, key, move changed)
+                    }
+                }
+                case .None => {
+                    if way.found {
+                        tree.dropLent(way)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The key's value, or the fallback when it has none; setting it sets
+    /// the key's value. Changing it in place — `counts[word, default: 0] += 1`,
+    /// `groups[key, default: []].append(v)` — adds the key with the fallback if
+    /// it is new, and changes its value where it is.
+    ///
+    /// ```sable
+    /// var counts = SortedDictionary<String, Int>()
+    /// for word in ["b", "a", "b"] {
+    ///     counts[word, default: 0] += 1
+    /// }
+    /// assert(counts.keys == ["a", "b"] && counts["b"] == 2)
+    /// ```
+    public subscript(key: Key, default fallback: Value) -> Value {
+        get {
+            return tree.value(key) ?? fallback
+        }
+        set {
+            tree.insert(key, newValue)
+        }
+        modify {
+            let at = place(of: key, orAdding: fallback)
+            return &tree.values[at]
+        }
+    }
+
+    /// Where the key's value is, first set to this one if it has none.
+    mutating fn place(of key: Key, orAdding value: Value) -> Int {
+        tree.makeWhole()
+        let way = tree.find(key)
+        return way.found ? tree.place(way.node, way.path & 15) : tree.add(way, key, value)
     }
 
     /// Whether the key has a value.
@@ -110,10 +198,146 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         return tree.insert(key, value)
     }
 
+    /// Adds the key with the value, unless the key is there already, whose
+    /// value is then left as it is; true if it was added.
+    @discardable
+    public mutating fn insert(_ value: Value, forKey key: Key) -> Bool {
+        tree.makeWhole()
+        let way = tree.find(key)
+        if !way.found {
+            tree.add(way, key, value)
+        }
+
+        return !way.found
+    }
+
+    /// The key's value, first set to this one if the key had none.
+    public mutating fn orInsert(_ key: Key, _ value: Value) -> Value {
+        let at = place(of: key, orAdding: value)
+        return tree.values[at]
+    }
+
+    /// The key's value, first set to what `make` gives if the key had none:
+    /// `make` is called only then, and where it throws the key is not added.
+    ///
+    /// ```sable
+    /// var squares = SortedDictionary<Int, Int>()
+    /// assert(squares.orInsertWith(3) { 9 } == 9)
+    /// assert(squares.orInsertWith(3) { 0 } == 9)
+    /// ```
+    public mutating fn orInsertWith(_ key: Key, _ make: () throws -> Value) rethrows -> Value {
+        tree.makeWhole()
+        let way = tree.find(key)
+        if way.found {
+            return tree.values[tree.place(way.node, way.path & 15)]
+        }
+
+        let value = try make()
+        tree.add(way, key, value)
+        return value
+    }
+
+    /// Changes the key's value where it is, when the key has one; true if it
+    /// had. Where the closure throws, what it made of the value until then
+    /// stays.
+    ///
+    /// ```sable
+    /// var stock = SortedDictionary([("pears", 3)])
+    /// assert(stock.modify("pears") { $0 -= 1 })
+    /// assert(stock["pears"] == 2 && !stock.modify("plums") { $0 -= 1 })
+    /// ```
+    @discardable
+    public mutating fn modify(_ key: Key, _ change: (inout Value) throws -> Void) rethrows -> Bool {
+        tree.makeWhole()
+        let way = tree.find(key)
+        if !way.found {
+            return false
+        }
+
+        try change(&tree.values[tree.place(way.node, way.path & 15)])
+        return true
+    }
+
+    /// Changes the key's value where it is, the key first set to the
+    /// fallback if it had no value.
+    public mutating fn modify(_ key: Key, default fallback: Value, _ change: (inout Value) throws -> Void) rethrows {
+        let at = place(of: key, orAdding: fallback)
+        try change(&tree.values[at])
+    }
+
+    /// Adds the other's keys: a key both have gets what `combine` makes of
+    /// this one's value and the other's, in that order. Where `combine`
+    /// throws, the keys merged before stay so.
+    ///
+    /// ```sable
+    /// var stock = SortedDictionary([("fig", 1), ("pear", 2)])
+    /// stock.merge(SortedDictionary([("apple", 5), ("fig", 3)]), uniquingKeysWith: { $0 + $1 })
+    /// assert(stock.values == [5, 4, 2])
+    /// ```
+    public mutating fn merge(_ other: SortedDictionary<Key, Value>, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows {
+        tree.makeWhole()
+        for (key, value) in other {
+            let way = tree.find(key)
+            if way.found {
+                let at = tree.place(way.node, way.path & 15)
+                tree.values[at] = try combine(tree.values[at], value)
+            } else {
+                tree.add(way, key, value)
+            }
+        }
+    }
+
+    /// The same keys, each with its value transformed.
+    ///
+    /// ```sable
+    /// let lengths = SortedDictionary([(1, "one"), (3, "three")]).mapValues { $0.count }
+    /// assert(lengths.values == [3, 5])
+    /// ```
+    public fn mapValues<T>(_ transform: (Value) throws -> T) rethrows -> SortedDictionary<Key, T> {
+        var keys: Key[] = []
+        var values: T[] = []
+        keys.reserveCapacity(count)
+        values.reserveCapacity(count)
+        for (key, value) in self {
+            keys.append(key)
+            values.append(try transform(value))
+        }
+
+        var mapped = SortedDictionary<Key, T>()
+        mapped.tree = .build(keys, values)
+        return mapped
+    }
+
+    /// Keeps the entries `keep` says to keep; the rest are removed, once it
+    /// has been asked of all. Where the closure throws, all are there.
+    ///
+    /// ```sable
+    /// var ages = SortedDictionary([("ann", 31), ("bo", 12)])
+    /// ages.retain(where: (_, age) => age >= 18)
+    /// assert(ages.keys == ["ann"])
+    /// ```
+    public mutating fn retain(where keep: (Key, Value) throws -> Bool) rethrows {
+        let refused = try tree.ranks(refusedBy: keep)
+        tree.removeAll(ranks: refused)
+    }
+
     /// Removes the key, and gives the value it had, if any.
     @discardable
     public mutating fn remove(_ key: Key) -> Value? {
         return tree.remove(key)
+    }
+
+    /// The entry at a position, taken out, in O(log n); one not an entry's
+    /// traps.
+    ///
+    /// ```sable
+    /// var d = SortedDictionary([(1, "a"), (3, "c")])
+    /// assert(d.remove(at: d.index(forKey: 3)!).value == "c" && d.count == 1)
+    /// ```
+    @discardable
+    public mutating fn remove(at position: SortedIndex) -> (key: Key, value: Value) {
+        let (key, value) = tree.remove(rank: position.rank)
+        return (key: key, value: value)
     }
 
     /// Removes every entry.
@@ -190,6 +414,34 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         return (key: found, value: value)
     }
 
+    /// The entry of the greatest key below the key, or none.
+    ///
+    /// ```sable
+    /// let d = SortedDictionary([(1, "a"), (3, "c"), (5, "e")])
+    /// assert(d.entry(before: 3)!.key == 1 && d.entry(after: 3)!.key == 5)
+    /// assert(d.entry(before: 1) == none)
+    /// ```
+    public fn entry(before key: Key) -> (key: Key, value: Value)? {
+        let rank = tree.rank(of: key, orEqual: false)
+        if rank == 0 {
+            return none
+        }
+
+        let (found, value) = tree.entry(rank: rank - 1)
+        return (key: found, value: value)
+    }
+
+    /// The entry of the least key above the key, or none.
+    public fn entry(after key: Key) -> (key: Key, value: Value)? {
+        let rank = tree.rank(of: key, orEqual: true)
+        if rank == tree.count {
+            return none
+        }
+
+        let (found, value) = tree.entry(rank: rank)
+        return (key: found, value: value)
+    }
+
     /// The entries whose keys are in the range, in order.
     ///
     /// ```sable
@@ -201,27 +453,71 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
     /// assert(keys == [3, 5])
     /// ```
     public fn range(_ keys: Range<Key>) -> SortedDictionaryRange<Key, Value> {
-        return SortedDictionaryRange { tree: tree, lower: keys.lowerBound, lowerIncluded: true, upper: keys.upperBound, upperIncluded: false }
+        return slice(keys.lowerBound, keys.upperBound, included: false)
     }
 
     /// The entries whose keys are in the range, both ends included.
     public fn range(_ keys: ClosedRange<Key>) -> SortedDictionaryRange<Key, Value> {
-        return SortedDictionaryRange { tree: tree, lower: keys.lowerBound, lowerIncluded: true, upper: keys.upperBound, upperIncluded: true }
+        return slice(keys.lowerBound, keys.upperBound, included: true)
     }
 
     /// The entries whose keys are not below the bound.
     public fn range(_ keys: PartialRangeFrom<Key>) -> SortedDictionaryRange<Key, Value> {
-        return SortedDictionaryRange { tree: tree, lower: keys.lowerBound, lowerIncluded: true, upper: none, upperIncluded: false }
+        return slice(keys.lowerBound, none, included: false)
     }
 
     /// The entries whose keys are below the bound.
     public fn range(_ keys: PartialRangeUpTo<Key>) -> SortedDictionaryRange<Key, Value> {
-        return SortedDictionaryRange { tree: tree, lower: none, lowerIncluded: true, upper: keys.upperBound, upperIncluded: false }
+        return slice(none, keys.upperBound, included: false)
     }
 
     /// The entries whose keys are not above the bound.
     public fn range(_ keys: PartialRangeThrough<Key>) -> SortedDictionaryRange<Key, Value> {
-        return SortedDictionaryRange { tree: tree, lower: none, lowerIncluded: true, upper: keys.upperBound, upperIncluded: true }
+        return slice(none, keys.upperBound, included: true)
+    }
+
+    /// The entries from the one bound to the other, by their ranks.
+    fn slice(_ lower: Key?, _ upper: Key?, included: Bool) -> SortedDictionaryRange<Key, Value> {
+        let (low, high) = tree.ranks(from: lower, to: upper, included: included)
+        return SortedDictionaryRange { tree: tree, low: low, high: high }
+    }
+
+    mutating fn removeAll(_ lower: Key?, _ upper: Key?, included: Bool) {
+        let (low, high) = tree.ranks(from: lower, to: upper, included: included)
+        tree.removeAll(from: low, to: high)
+    }
+
+    /// Removes the entries whose keys are in the range.
+    /// Few are taken out one by one, each in O(log n); of many, the rest are
+    /// made into a tree again, in linear time.
+    ///
+    /// ```sable
+    /// var hits = SortedDictionary([(1, "a"), (3, "b"), (5, "c"), (7, "d")])
+    /// hits.removeAll(in: ..<5)
+    /// assert(hits.keys == [5, 7])
+    /// ```
+    public mutating fn removeAll(in keys: Range<Key>) {
+        removeAll(keys.lowerBound, keys.upperBound, included: false)
+    }
+
+    /// Removes the entries whose keys are in the range, both ends included.
+    public mutating fn removeAll(in keys: ClosedRange<Key>) {
+        removeAll(keys.lowerBound, keys.upperBound, included: true)
+    }
+
+    /// Removes the entries whose keys are not below the bound.
+    public mutating fn removeAll(in keys: PartialRangeFrom<Key>) {
+        removeAll(keys.lowerBound, none, included: false)
+    }
+
+    /// Removes the entries whose keys are below the bound.
+    public mutating fn removeAll(in keys: PartialRangeUpTo<Key>) {
+        removeAll(none, keys.upperBound, included: false)
+    }
+
+    /// Removes the entries whose keys are not above the bound.
+    public mutating fn removeAll(in keys: PartialRangeThrough<Key>) {
+        removeAll(none, keys.upperBound, included: true)
     }
 
     /// The entries from the key on taken out, as a dictionary of their own
@@ -237,6 +533,11 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         var lowValues: Value[] = []
         var highKeys: Key[] = []
         var highValues: Value[] = []
+        let low = tree.rank(of: key, orEqual: false)
+        lowKeys.reserveCapacity(low)
+        lowValues.reserveCapacity(low)
+        highKeys.reserveCapacity(count - low)
+        highValues.reserveCapacity(count - low)
         for entry in self {
             if entry.key.sortsBefore(key) {
                 lowKeys.append(entry.key)
@@ -259,6 +560,9 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
     public mutating fn append<S: Sequence>(contentsOf pairs: S) throws(S.Failure) where S.Element == (Key, Value) {
         var keys: Key[] = []
         var values: Value[] = []
+        let expected = pairs.underestimatedCount
+        keys.reserveCapacity(expected)
+        values.reserveCapacity(expected)
         var ordered = true
         for try (key, value) in pairs {
             if !keys.isEmpty && !keys[keys.count - 1].sortsBefore(key) {
@@ -276,6 +580,8 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         if ordered && (tree.count == 0 || last!.key.sortsBefore(keys[0])) && keys.count >= tree.count {
             var allKeys: Key[] = []
             var allValues: Value[] = []
+            allKeys.reserveCapacity(count + keys.count)
+            allValues.reserveCapacity(count + keys.count)
             for entry in self {
                 allKeys.append(entry.key)
                 allValues.append(entry.value)
@@ -303,6 +609,7 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
     public var keys: Key[] {
         get {
             var all: Key[] = []
+            all.reserveCapacity(count)
             for entry in self {
                 all.append(entry.key)
             }
@@ -315,6 +622,7 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
     public var values: Value[] {
         get {
             var all: Value[] = []
+            all.reserveCapacity(count)
             for entry in self {
                 all.append(entry.value)
             }
@@ -325,11 +633,11 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
 
     /// The entries in the order of their keys.
     public fn makeIterator() -> SortedDictionaryIterator<Key, Value> {
-        return SortedDictionaryIterator { cursor: BTreeCursor(tree, from: none, included: true, to: none, included: false) }
+        return SortedDictionaryIterator { cursor: BTreeCursor(tree, from: 0, to: tree.count) }
     }
 }
 
-extension SortedDictionary: BidirectionalCollection {
+extension SortedDictionary: BidirectionalCollection, FromSequence<(Key, Value)> {
     public alias Index = SortedIndex
 
     public var startIndex: SortedIndex => SortedIndex { rank: 0 }
@@ -383,6 +691,17 @@ extension SortedDictionary: Equatable where Value: Equatable {
     }
 }
 
+extension SortedDictionary: Hashable where Key: Hashable, Value: Hashable {
+    /// Feeds how many entries there are and each, in order, to the hasher.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(count)
+        for (key, value) in self {
+            hasher.combine(key)
+            hasher.combine(value)
+        }
+    }
+}
+
 extension SortedDictionary: Debug {
     public fn debugDescription() -> String {
         if isEmpty {
@@ -412,18 +731,59 @@ public struct SortedDictionaryIterator<Key: Comparable, Value>: Iterator {
 }
 
 /// The entries of a SortedDictionary whose keys are in a range, in order:
-/// what `range(_:)` gives.
-public struct SortedDictionaryRange<Key: Comparable, Value>: Sequence {
+/// what `range(_:)` gives. Its positions are the dictionary's own, and
+/// how many it has, its ends and going backwards need no walk of it.
+///
+/// ```sable
+/// let log = SortedDictionary([(1, "a"), (3, "b"), (5, "c"), (7, "d")])
+/// let before = log.range(..<6)
+/// assert(before.count == 3 && before.last!.value == "c")
+/// for (_, line) in before.reversed() {
+///     assert(line == "c")
+///     break
+/// }
+/// ```
+public struct SortedDictionaryRange<Key: Comparable, Value>: BidirectionalCollection {
     public alias Element = (key: Key, value: Value)
     public alias Iter = SortedDictionaryIterator<Key, Value>
+    public alias Index = SortedIndex
 
     let tree: BTree<Key, Value>
-    let lower: Key?
-    let lowerIncluded: Bool
-    let upper: Key?
-    let upperIncluded: Bool
+
+    // The ranks of the first and of the one after the last.
+    let low: Int
+    let high: Int
+
+    /// How many there are.
+    public var count: Int => high - low
+
+    public var startIndex: SortedIndex => SortedIndex { rank: low }
+
+    public var endIndex: SortedIndex => SortedIndex { rank: high }
+
+    /// The entry at a position, found in O(log n); one not of the range's
+    /// traps.
+    public subscript(position: SortedIndex) -> (key: Key, value: Value) {
+        get {
+            precondition(position.rank >= low && position.rank < high, "index out of range")
+            let (key, value) = tree.entry(rank: position.rank)
+            return (key: key, value: value)
+        }
+    }
+
+    public fn index(after position: SortedIndex) -> SortedIndex {
+        return SortedIndex { rank: position.rank + 1 }
+    }
+
+    public fn index(before position: SortedIndex) -> SortedIndex {
+        return SortedIndex { rank: position.rank - 1 }
+    }
+
+    public fn index(_ position: SortedIndex, offsetBy distance: Int) -> SortedIndex {
+        return SortedIndex { rank: position.rank + distance }
+    }
 
     public fn makeIterator() -> SortedDictionaryIterator<Key, Value> {
-        return SortedDictionaryIterator { cursor: BTreeCursor(tree, from: lower, included: lowerIncluded, to: upper, included: upperIncluded) }
+        return SortedDictionaryIterator { cursor: BTreeCursor(tree, from: low, to: high) }
     }
 }

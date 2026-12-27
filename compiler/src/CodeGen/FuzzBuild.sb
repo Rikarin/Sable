@@ -136,6 +136,50 @@ public struct FuzzBuild {
 
         """
 
+    /// What a fuzz build on Windows is linked with for its narrow strings to
+    /// be UTF-8: libFuzzer's 'main' and the replay build's take the names of
+    /// their inputs, and open them, in the process's code page, where a name
+    /// may not be (#6367). It is a resource file ('.res') that holds the
+    /// program's manifest, which gives it the code page (Windows 10 from 1903
+    /// on; an older one ignores it).
+    public static fn windowsManifest() -> U8[] {
+        let manifest = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+              <application xmlns="urn:schemas-microsoft-com:asm.v3">
+                <windowsSettings>
+                  <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+                </windowsSettings>
+              </application>
+            </assembly>
+
+            """.utf8Bytes()
+
+        // A resource file starts with an empty resource, of type and name 0;
+        // a program's manifest is of type 24 (RT_MANIFEST) and named 1.
+        var file = FuzzBuild.resourceHeader(0, type: 0, name: 0)
+        file.append(contentsOf: FuzzBuild.resourceHeader(manifest.count, type: 24, name: 1))
+        file.append(contentsOf: manifest)
+        while file.count % 4 != 0 {
+            file.append(0)
+        }
+
+        return file
+    }
+
+    /// The header of a resource of so many bytes, its type and its name given
+    /// as numbers: RESOURCEHEADER, its version, language and flags 0.
+    static fn resourceHeader(_ size: Int, type: U16, name: U16) -> U8[] {
+        var header = U32(size).littleEndianBytes()
+        header.append(contentsOf: (32 as U32).littleEndianBytes())
+        for number in [0xffff, type, 0xffff, name] as U16[] {
+            header.append(contentsOf: number.littleEndianBytes())
+        }
+
+        header.append(contentsOf: U8[](repeating: 0, count: 16))
+        return header
+    }
+
     /// ASan as a target runs under it: without its leak check (the runtime
     /// has its own), and with less memory of its own than it keeps by
     /// default (#939). A process runs input after input, and ASan holds
@@ -237,8 +281,9 @@ public struct FuzzBuild {
 
     /// The whole command line after clang's name: the harness's object,
     /// the runtime and the shim, built for this machine into 'output', with
-    /// what the package's build scripts add to the link. FuzzBuild.Arguments.
-    public static fn arguments(_ harness: String, _ runtime: String, _ shim: String, _ output: String, _ engine: FuzzEngine, _ host: NativeTarget, link: String[] = [], mutates: Bool = false, chosen: Int? = none) -> String[] {
+    /// what the package's build scripts add to the link. 'manifest': the
+    /// file of 'windowsManifest', on Windows. FuzzBuild.Arguments.
+    public static fn arguments(_ harness: String, _ runtime: String, _ shim: String, _ output: String, _ engine: FuzzEngine, _ host: NativeTarget, manifest: String? = none, link: String[] = [], mutates: Bool = false, chosen: Int? = none) -> String[] {
         var arguments = FuzzBuild.targetFlags(host)
         arguments.append(contentsOf: FuzzBuild.flags(engine, mutates: mutates, chosen: chosen))
         arguments.append(contentsOf: [harness, runtime, shim, "-o", output])
@@ -255,6 +300,10 @@ public struct FuzzBuild {
         // which registers each, finds two of different types at one address.
         if host.platform == .Windows {
             arguments.append("-Wl,-opt:noicf")
+        }
+
+        if let resources = manifest {
+            arguments.append(resources)
         }
 
         arguments.append(contentsOf: link)
@@ -308,7 +357,7 @@ public struct FuzzBuild {
     /// 'link' names, whose names stay the same when a build script writes
     /// them again (PackageGraph.linkInputs, #2373).
     public static fn key(_ identity: String, _ engine: FuzzEngine, _ link: String[], _ linkInputs: String) -> String {
-        let text = "sable-fuzz-5\n\(NativeObjects.compilerIdentity)\n\(LlvmLibrary.identity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(linkInputs)\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(identity)"
+        let text = "sable-fuzz-6\n\(NativeObjects.compilerIdentity)\n\(LlvmLibrary.identity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(linkInputs)\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(identity)"
         return "\(HashAlgorithm.Sha256.digest(of: text.utf8Bytes()))"
     }
 
@@ -339,10 +388,15 @@ public struct FuzzBuild {
         // line on Windows holds: clang reads their names from a file.
         let listed = Path.join(root, "objects.rsp")
         let shim = Path.join(root, "fuzz.c")
+        let manifest = host.platform == .Windows ? Path.join(root, "fuzz.res") : none
         var runtime = ""
         do {
             runtime = try NativeBuild.writeRuntime(Path.join(root, "runtime"))
             try File.write(shim, FuzzBuild.shim)
+            if let resources = manifest {
+                try File.writeBytes(resources, FuzzBuild.windowsManifest())
+            }
+
             try File.write(listed, objects.map({ "\"\($0.replacing("\\", with: "\\\\"))\"\n" }).joined())
             try Directory.create(Path.directory(NativeBuild.fullPath(output)), recursive: true)
             if chosen == none && File.exists(keyFile) {
@@ -352,7 +406,7 @@ public struct FuzzBuild {
             return NativeBuildResult(false, "\(error)")
         }
 
-        guard let (exitCode, text) = NativeBuild.run(NativeBuild.compilerPath, FuzzBuild.arguments("@" + listed, runtime, shim, output, engine, host, link: link, mutates: mutates, chosen: chosen)) else {
+        guard let (exitCode, text) = NativeBuild.run(NativeBuild.compilerPath, FuzzBuild.arguments("@" + listed, runtime, shim, output, engine, host, manifest: manifest, link: link, mutates: mutates, chosen: chosen)) else {
             return NativeBuildResult(false, "could not start \(NativeBuild.compilerPath)")
         }
 

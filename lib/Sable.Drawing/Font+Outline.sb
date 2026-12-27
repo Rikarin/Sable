@@ -126,8 +126,8 @@ extension Font {
             let first = p.count
             let firstEnd = p.ends.count
             try collectSimple(start, end, contours, &p)
-            if !coordinates.isEmpty {
-                vary(glyph, first, firstEnd, &p)
+            if instance != none {
+                try vary(glyph, first, firstEnd, depth, &p)
             }
 
             return
@@ -138,8 +138,8 @@ extension Font {
         // A variable font moves each component's offset, as gvar has one
         // point for each.
         var moves: (F32[], F32[])? = none
-        if !coordinates.isEmpty {
-            moves = componentDeltas(glyph, start, end)
+        if instance != none {
+            moves = try componentDeltas(glyph, start, end, depth, &p)
         }
 
         var component = 0
@@ -257,9 +257,22 @@ extension Font {
     }
 
     /// Moves the simple glyph's points, from `first` on, by gvar's deltas
-    /// at the font's coordinates.
-    fn vary(_ glyph: Int, _ first: Int, _ firstEnd: Int, _ p: inout GlyphPoints) {
+    /// at the font's coordinates. A component's are kept, for the next time
+    /// the composite has it.
+    fn vary(_ glyph: Int, _ first: Int, _ firstEnd: Int, _ depth: Int, _ p: inout GlyphPoints) throws(FontError) {
         let n = p.count - first
+        if depth > 0, let (dx, dy) = p.varied[glyph] {
+            if dx.count >= n {
+                for i in 0..<n {
+                    p.xs[first + i] += dx[i]
+                    p.ys[first + i] += dy[i]
+                }
+            }
+
+            return
+        }
+
+        try p.countVaried(gvarTuples(glyph) * (n + 4))
         p.relativeEnds.removeAll(keepingCapacity: true)
         for k in firstEnd..<p.ends.count {
             p.relativeEnds.append(p.ends[k] - first)
@@ -267,7 +280,12 @@ extension Font {
 
         let xs = p.xs[first..<p.count].toArray()
         let ys = p.ys[first..<p.count].toArray()
-        if !glyphDeltas(glyph, n + 4, xs, ys, p.relativeEnds, &p.dx, &p.dy) {
+        let varies = glyphDeltas(glyph, n + 4, xs, ys, p.relativeEnds, &p.dx, &p.dy)
+        if depth > 0 {
+            p.varied[glyph] = varies ? (p.dx, p.dy) : ([], [])
+        }
+
+        if !varies {
             return
         }
 
@@ -279,7 +297,11 @@ extension Font {
 
     /// The deltas of the composite glyph's component offsets, one per
     /// component: none where gvar varies it not.
-    fn componentDeltas(_ glyph: Int, _ start: Int, _ end: Int) -> (F32[], F32[])? {
+    fn componentDeltas(_ glyph: Int, _ start: Int, _ end: Int, _ depth: Int, _ p: inout GlyphPoints) throws(FontError) -> (F32[], F32[])? {
+        if depth > 0, let kept = p.varied[glyph] {
+            return kept.0.isEmpty ? none : kept
+        }
+
         var count = 0
         var at = start + 10
         while at + 4 <= end && count < 1024 {
@@ -296,7 +318,13 @@ extension Font {
         var dy: F32[] = []
         let noPoints: F32[] = []
         let noEnds: Int[] = []
-        if !glyphDeltas(glyph, count + 4, noPoints, noPoints, noEnds, &dx, &dy) {
+        try p.countVaried(gvarTuples(glyph) * (count + 4))
+        let varies = glyphDeltas(glyph, count + 4, noPoints, noPoints, noEnds, &dx, &dy)
+        if depth > 0 {
+            p.varied[glyph] = varies ? (dx, dy) : ([], [])
+        }
+
+        if !varies {
             return none
         }
 
@@ -394,6 +422,11 @@ extension Font {
 /// no points to be stopped by.
 let maximumComponents: Int = 4096
 
+/// The most points that gvar's tuples may move in one glyph, each point
+/// counted again for each tuple: components may all name one glyph's 4,095
+/// of them. A glyph of 500 points and 50 tuples has 25,000.
+let maximumVariedPoints: Int = 1 << 24
+
 /// A glyph's points as they are collected, and where its contours end.
 struct GlyphPoints {
     var xs: F32[] = []
@@ -415,10 +448,25 @@ struct GlyphPoints {
     var dy: F32[] = []
     var relativeEnds: Int[] = []
 
+    /// The deltas of the components varied so far, by glyph: empty for one
+    /// that does not vary.
+    var varied: [Int: (F32[], F32[])] = [:]
+
+    /// How many points gvar's tuples have moved so far.
+    var pointsVaried: Int = 0
+
     /// A CFF glyph's machine, in place of the points.
     var charString: CharStringRun = CharStringRun()
 
     var count: Int => xs.count
+
+    /// Counts `n` more points moved by gvar's tuples.
+    mutating fn countVaried(_ n: Int) throws(FontError) {
+        pointsVaried += n
+        if pointsVaried > maximumVariedPoints {
+            throw .Corrupt("a glyph whose variations move more than \(maximumVariedPoints) points")
+        }
+    }
 
     mutating fn clear() {
         xs.removeAll(keepingCapacity: true)
@@ -426,6 +474,8 @@ struct GlyphPoints {
         on.removeAll(keepingCapacity: true)
         ends.removeAll(keepingCapacity: true)
         components = 0
+        varied.removeAll()
+        pointsVaried = 0
     }
 }
 

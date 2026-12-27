@@ -54,6 +54,36 @@ final class AccessMarker: SilValue {
     public override var type: SilType => .unit
 }
 
+/// Among a call's borrows: storage the call is given, to change or to read,
+/// or a closure given to it uses through a reference it captured. Where one
+/// is reached by a reference nobody knows the place of, the two are compared
+/// as the call begins (FunctionLowering.keepApart, #6315).
+final class CallPlace: SilValue {
+    /// Where it is, asked for just before the call.
+    let address: () -> SilValue?
+
+    let modify: Bool
+
+    /// Reached by a reference that may be to anything.
+    let isElsewhere: Bool
+
+    let inClosure: Bool
+
+    init(_ address: @escaping () -> SilValue?, modify: Bool, isElsewhere: Bool = false, inClosure: Bool = false) {
+        self.address = address
+        self.modify = modify
+        self.isElsewhere = isElsewhere
+        self.inClosure = inClosure
+        super.init()
+    }
+
+    /// Whether this and another are to be compared: one is changed, and one
+    /// is where the paths of the call do not say.
+    fn mayMeet(_ other: CallPlace) -> Bool => (modify || other.modify) && (isElsewhere || other.isElsewhere) && !(inClosure && other.inClosure)
+
+    public override var type: SilType => .unit
+}
+
 /// A storage path: a variable, then the fields and elements inside it. A
 /// value's own self, in its mutating members and the closures inside them,
 /// is the root '.SelfKey'.
@@ -129,18 +159,22 @@ struct CallAccess {
 /// a mutating member of the member's self, each as the path it names: one
 /// that changes 'count' may run while 'items' changes, as in Swift.
 final class ClosureAccessWalk {
-    let closure: BoundClosure
+    let code: FunctionSymbol
     var found: (path: AccessPath, modify: Bool)[] = []
 
-    init(_ closure: BoundClosure) {
-        self.closure = closure
+    /// What it uses through references that are around it, 'r.name' of a
+    /// 'let r = &pair': where that is, which the path does not say.
+    var referred: (place: BoundExpression, modify: Bool)[] = []
+
+    init(_ code: FunctionSymbol) {
+        self.code = code
     }
 
     /// Whether a symbol is declared in the closure.
     fn isInside(_ symbol: Symbol) -> Bool {
         var container = symbol.containingSymbol
         while let at = container {
-            if at === closure.symbol {
+            if at === code {
                 return true
             }
 
@@ -159,6 +193,9 @@ final class ClosureAccessWalk {
 
             if isAround {
                 found.append((path: path, modify: modify))
+                if let through = ClosureAccessWalk.referred(place) {
+                    referred.append((place: through.place, modify: modify && through.isWhole))
+                }
             }
 
             indices(place)
@@ -186,6 +223,68 @@ final class ClosureAccessWalk {
         }
     }
 
+    /// The reference a path goes through, 'r' of 'r.names[0]', nearest its
+    /// end; none for a path through none.
+    static fn referenceOn(_ path: BoundExpression) -> BoundExpression? {
+        if path.type is ReferenceTypeSymbol, !(path is BoundConversion), !(path is BoundUnaryOperator) {
+            return path
+        }
+
+        if let conversion = path as? BoundConversion {
+            return ClosureAccessWalk.referenceOn(conversion.operand)
+        }
+
+        if let unary = path as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return ClosureAccessWalk.referenceOn(unary.operand)
+        }
+
+        if let access = path as? BoundFieldAccess, !access.field.isComputed, !access.writesObject {
+            return access.receiver.flatMap({ ClosureAccessWalk.referenceOn($0) })
+        }
+
+        if let element = path as? BoundTupleElementAccess {
+            return ClosureAccessWalk.referenceOn(element.receiver)
+        }
+
+        return none
+    }
+
+    /// The part of a path that is in the storage a reference on it refers
+    /// to: all of 'r.name', the 'r.names' of 'r.names[0]', which changing
+    /// the element changes too. Not 'whole' where the rest is in an object,
+    /// which is a place of its own. None for a path through no reference.
+    static fn referred(_ path: BoundExpression) -> (place: BoundExpression, isWhole: Bool)? {
+        if path.type is ReferenceTypeSymbol, path is BoundLocalAccess || path is BoundParameterAccess || path is BoundFieldAccess || path is BoundTupleElementAccess {
+            return (place: path, isWhole: true)
+        }
+
+        if let conversion = path as? BoundConversion {
+            return ClosureAccessWalk.referred(conversion.operand)
+        }
+
+        if let unary = path as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return ClosureAccessWalk.referred(unary.operand)
+        }
+
+        if let access = path as? BoundFieldAccess, let receiver = access.receiver {
+            guard let around = ClosureAccessWalk.referred(receiver) else {
+                return none
+            }
+
+            return access.writesObject ? (place: around.place, isWhole: false) : around.place === receiver || around.place === FunctionLowering.unconverted(receiver) ? (place: path, isWhole: around.isWhole) : around
+        }
+
+        if let element = path as? BoundTupleElementAccess {
+            return ClosureAccessWalk.referred(element.receiver)
+        }
+
+        if let index = path as? BoundIndexAccess {
+            return ClosureAccessWalk.referred(index.receiver).map({ (place: $0.place, isWhole: $0.isWhole && !index.writesObject) })
+        }
+
+        return none
+    }
+
     /// What the subscripts along a path read: 'items[count]'.
     fn indices(_ place: BoundExpression) {
         if let conversion = place as? BoundConversion {
@@ -206,7 +305,13 @@ final class ClosureAccessWalk {
 
     fn visit(_ node: BoundNode) {
         if let assignment = node as? BoundAssignment {
+            // 'r = &other' changes the variable, not what it refers to.
+            let before = referred.count
             place(assignment.target, true)
+            if assignment.value.type is ReferenceTypeSymbol {
+                referred.removeLast(referred.count - before)
+            }
+
             visit(assignment.value)
             return
         }
@@ -273,6 +378,7 @@ extension FunctionLowering {
         // which must not change — grow, be replaced — while it is lent.
         let lender = HeldStorage.lender(address)
         let place = lender ?? address
+        borrows.append(CallPlace({ place }, modify: modify))
         if SharedStorage.contains(place) {
             borrows.append(AccessMarker(place, modify || address is BuiltinInst))
         }
@@ -289,7 +395,16 @@ extension FunctionLowering {
     /// Begins the call's accesses, once every argument is evaluated: an
     /// argument after an inout one may read the same storage ('f(&box.n,
     /// box.n)'), and that read comes before the call.
-    fn beginAccesses(_ borrows: SilValue[]) {
+    fn beginAccesses(_ borrows: SilValue[], of call: SyntaxNode? = none) {
+        // Before any place is emptied for the call (HeldStorage).
+        var places = borrows.compactMap({ $0 as? CallPlace })
+        if !closurePlaces.isEmpty, let at = call {
+            places.append(contentsOf: closurePlaces.filter({ $0.call == at }).map({ $0.place }))
+            closurePlaces.removeAll(where: { $0.call == at })
+        }
+
+        keepApart(places)
+
         for borrow in borrows {
             if let step = borrow as? DeferredStep, !step.done {
                 step.done = true
@@ -302,6 +417,96 @@ extension FunctionLowering {
                 marker.begun = true
             }
         }
+    }
+
+    /// Before a call: a trap where a reference it is given, or one a closure
+    /// it is given captured, is to storage that the call, or the closure,
+    /// changes meanwhile. Where the reference came from cannot be told here,
+    /// and it is no copy, so the two are compared, in every build.
+    fn keepApart(_ places: CallPlace[]) {
+        for i in 0..<places.count {
+            for j in 0..<i where places[i].mayMeet(places[j]) {
+                guard let first = places[j].address(), let second = places[i].address(), first !== second, let one = first.type as? AddressType, let other = second.type as? AddressType,
+                    SharedStorage.mayHold(one.pointee, other.pointee) || SharedStorage.mayHold(other.pointee, one.pointee) else {
+                    continue
+                }
+
+                _ = emit(BuiltinInst(SharedStorage.apart, .unit, [first, second]))
+            }
+        }
+    }
+
+    /// Whether where a reference is to is known here, so that the paths of a
+    /// call say what it overlaps: made of a place that no other code reaches
+    /// ('isShared'), a parameter, which the caller answers for, what a
+    /// 'mutating' member gave, which holds its root (RootChecker), or a 'let'
+    /// of one. Not what another call gave, or a field, an optional or a
+    /// 'var' held (#6315).
+    fn isKnown(_ reference: BoundExpression) -> Bool {
+        if let base = ClosureAccessWalk.referenceOn(reference), base !== reference {
+            return isKnown(base)
+        }
+
+        if reference is BoundParameterAccess || reference is BoundSelfAccess {
+            return true
+        }
+
+        if let local = reference as? BoundLocalAccess {
+            return generator.references[local.local].map({ $0.isKnown }) ?? false
+        }
+
+        if let call = reference as? BoundCall {
+            return call.function.isMutating
+        }
+
+        if let conversion = reference as? BoundConversion, conversion.conversionKind == .Reference {
+            return FunctionLowering.pathOf(conversion.operand) != none && !isShared(conversion.operand)
+        }
+
+        if let unary = reference as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return FunctionLowering.pathOf(unary.operand) != none && !isShared(unary.operand)
+        }
+
+        return false
+    }
+
+    /// Notes what a 'let' reference is made of.
+    fn noteReference(_ local: LocalSymbol, _ made: BoundExpression) {
+        if !local.isMutable, sub(local.type) is ReferenceTypeSymbol {
+            generator.references[local] = (made: made, isKnown: isKnown(made))
+        }
+    }
+
+    /// A path from a 'let' reference as one from what it refers to: 'xs' for
+    /// the 'r' of 'let r = &xs'.
+    fn resolved(_ path: AccessPath) -> AccessPath {
+        var at = path
+        while case .Of(let symbol) = at.root, let local = symbol as? LocalSymbol, let reference = generator.references[local], let origin = FunctionLowering.pathOf(reference.made), origin.root != at.root {
+            var steps = origin.steps
+            steps.append(contentsOf: at.steps)
+            at = AccessPath(origin.root, steps, at.text, objectAt: at.objectAt.map({ $0 + origin.steps.count }) ?? origin.objectAt)
+        }
+
+        return at
+    }
+
+    /// The function a call is given whose code is here: a closure written in
+    /// the call ('isWritten'), or a 'let' of one, or a local function.
+    fn codeOf(_ argument: BoundExpression) -> (symbol: FunctionSymbol, body: BoundBlock, isWritten: Bool)? {
+        let given = FunctionLowering.unconverted(argument)
+        if let closure = given as? BoundClosure {
+            return closure.wrapped.flatMap({ self.codeOf($0) }) ?? (symbol: closure.symbol, body: closure.body, isWritten: true)
+        }
+
+        if let local = given as? BoundLocalAccess, let closure = generator.closures[local.local] {
+            return codeOf(closure).map({ (symbol: $0.symbol, body: $0.body, isWritten: false) })
+        }
+
+        if let reference = given as? BoundFunctionReference, reference.receiver == none, let node = generator.localFunctionNodes[reference.function], let body = node.body {
+            return (symbol: reference.function, body: body, isWritten: false)
+        }
+
+        return none
     }
 
     static fn pathOf(_ expression: BoundExpression) -> AccessPath? {
@@ -404,7 +609,7 @@ extension FunctionLowering {
             i += 1
         }
 
-        closureAccesses(call.arguments, &accesses)
+        closureAccesses(call.arguments, of: call.syntax, &accesses)
         reportOverlap(accesses, call.syntax, lends: lends)
     }
 
@@ -431,11 +636,11 @@ extension FunctionLowering {
             }
         }
 
-        closureAccesses(call.arguments, &accesses)
+        closureAccesses(call.arguments, of: call.syntax, &accesses)
 
         // '{ (a: inout Int) in n += a }(&n)': the one called is written here.
-        if let called = FunctionLowering.unconverted(call.callee) as? BoundClosure {
-            closureAccesses(called, "the closure called", &accesses)
+        if let called = codeOf(call.callee) {
+            closureAccesses(called, call.callee.syntax, of: call.syntax, "the closure called", &accesses)
         }
 
         reportOverlap(accesses, call.syntax, lends: lends)
@@ -444,30 +649,57 @@ extension FunctionLowering {
     /// The accesses of the closures written into a call, which may run
     /// during it, and reach a variable the call has inout:
     /// 'withWrite(&m) { m = 99 }'.
-    fn closureAccesses(_ arguments: BoundExpression[], _ accesses: inout CallAccess[]) {
+    fn closureAccesses(_ arguments: BoundExpression[], of call: SyntaxNode, _ accesses: inout CallAccess[]) {
         for i in 0..<arguments.count {
-            if let closure = FunctionLowering.unconverted(arguments[i]) as? BoundClosure {
-                closureAccesses(closure, "argument \(i + 1) is a closure that", &accesses)
+            if let code = codeOf(arguments[i]) {
+                closureAccesses(code, arguments[i].syntax, of: call, "argument \(i + 1) is a closure that", &accesses)
             }
         }
     }
 
-    fn closureAccesses(_ closure: BoundClosure, _ which: String, _ accesses: inout CallAccess[]) {
-        let walk = ClosureAccessWalk(closure)
-        walk.visit(closure.body)
+    /// Of one that is not written in the call, only what it uses through a
+    /// reference: a variable it captures is where it is checked as it runs.
+    fn closureAccesses(_ code: (symbol: FunctionSymbol, body: BoundBlock, isWritten: Bool), _ syntax: SyntaxNode, of call: SyntaxNode, _ which: String, _ accesses: inout CallAccess[]) {
+        let walk = ClosureAccessWalk(code.symbol)
+        walk.visit(code.body)
+        for (place, modify) in walk.referred {
+            if let base = ClosureAccessWalk.referenceOn(place), !isKnown(base) {
+                closurePlaces.append((call: call, place: CallPlace({ self.referredTo(place) }, modify: modify, isElsewhere: true, inClosure: true)))
+            }
+        }
 
         // What it changes first: that says more than that it reads it too.
         for changes in [true, false] {
-            for access in walk.found where access.modify == changes {
-                accesses.append(CallAccess(path: access.path, modify: changes, what: "\(which) \(changes ? "changes" : "reads") it", inClosure: true, syntax: closure.syntax))
+            for access in walk.found where access.modify == changes && (code.isWritten || resolved(access.path).root != access.path.root) {
+                accesses.append(CallAccess(path: access.path, modify: changes, what: "\(which) \(changes ? "changes" : "reads") it", inClosure: true, syntax: syntax))
             }
         }
+    }
+
+    /// Where a place a closure uses through a reference is, seen from here.
+    fn referredTo(_ place: BoundExpression) -> SilValue? {
+        if place.type is ReferenceTypeSymbol {
+            return expression(place)
+        }
+
+        var borrows: SilValue[] = []
+        let found = address(place, &borrows)
+        endAll(borrows)
+        return found
     }
 
     /// Reports the first two accesses that overlap, one of them a change.
     /// Those of closures come after the call's own, which alone they are
     /// held to.
-    fn reportOverlap(_ accesses: CallAccess[], _ syntax: SyntaxNode, lends: Bool) {
+    ///
+    /// One through a 'let r = &xs' is of 'xs' (#6315).
+    fn reportOverlap(_ written: CallAccess[], _ syntax: SyntaxNode, lends: Bool) {
+        let accesses = written.map({ access in
+            let path = self.resolved(access.path)
+            let through = path.root == access.path.root ? "" : ", through a reference to it"
+            return CallAccess(path: path, modify: access.modify, what: access.what + through, inClosure: access.inClosure, syntax: access.syntax)
+        })
+
         let own = accesses.firstIndex(where: { $0.inClosure }) ?? accesses.count
         var j = 1
         while j < accesses.count && own > 0 {

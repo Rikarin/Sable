@@ -233,7 +233,29 @@ extension FunctionLowering {
             return calledThroughYield(expression, call, yielding)
         }
 
+        if let yielded = expression as? BoundIndirectCall, let given = yieldedOn(yielded) {
+            return given.value
+        }
+
         return discarded(expression)
+    }
+
+    /// 'yield &map[k]' in a 'modify', of a place that itself is what a
+    /// yielding 'modify' gives, or part of it: that one is called, and yields
+    /// to what this one's caller does, so that the value is changed where it
+    /// is, not read by 'get' and stored back by 'set' (#6438). Given the
+    /// whole of it, it is handed the caller's closure itself.
+    fn yieldedOn(_ call: BoundIndirectCall) -> ExpressionCase? {
+        guard genericMetadata.isEmpty, call.arguments.count == 1, let callee = call.callee as? BoundParameterAccess, callee.parameter.name == SemanticModel.yieldParameterName,
+            let found = yieldedFrom(call.arguments[0]) else {
+            return none
+        }
+
+        if call.arguments[0] === found.subscripted {
+            return ExpressionCase(modifying(call, found.subscripted, found.modify, callee))
+        }
+
+        return ExpressionCase(assignThroughYield(call, YieldingAssignment(found.subscripted, found.modify, [], [callee])))
     }
 
     /// A mutating call whose value is used, 'let x = d[k]!.removeLast()',
@@ -837,14 +859,18 @@ extension FunctionLowering {
             change = BoundKeptValue(assignment, local, core.void)
         }
 
-        let body = BoundYieldBody(assignment.syntax, closureType, change, parts)
+        return modifying(assignment, subscripted, parts.modify, BoundYieldBody(assignment.syntax, closureType, change, parts))
+    }
+
+    /// The call of the 'modify', given what is done with the value.
+    fn modifying(_ statement: BoundExpression, _ subscripted: BoundIndexAccess, _ modify: FunctionSymbol, _ body: BoundExpression) -> SilValue? {
         var arguments: BoundExpression[] = []
         for index in subscripted.indices {
             arguments.append(index)
         }
 
         arguments.append(body)
-        let call = BoundCall(assignment.syntax, subscripted.receiver, parts.modify, arguments, type: core.void, crosses: subscripted.crosses)
+        let call = BoundCall(statement.syntax, subscripted.receiver, modify, arguments, type: core.void, crosses: subscripted.crosses)
         call.substitution = subscripted.substitution
         return expression(call) == none ? none : UnitValue.instance
     }

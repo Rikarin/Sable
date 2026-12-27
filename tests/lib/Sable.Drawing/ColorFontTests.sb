@@ -587,3 +587,161 @@ fn aSweepsAnglesAreHalfTurnsLessOne(_ glyph: Int, _ from: F32, _ to: F32) {
     let angles = gradient.stops.map { $0.offset * 360 }.filter { $0 > 0 && $0 < 360 }
     expect(!angles.isEmpty && angles.allSatisfy { $0 >= from - 0.1 && $0 <= to + 0.1 }, "\(angles)")
 }
+
+/// The font of test glyphs with a COLR of its own: glyph 1 is `layers`
+/// layers of one gradient, a linear one or a sweep from and to the angles
+/// (180 degrees of a half turn on, in 16384ths) repeated or else reflected,
+/// of a color line of the stops (their offsets, in 16384ths, and their
+/// alphas alike).
+fn sharedLine(_ stops: (Int, Int)[], layers: Int, sweep: (Int, Int)? = none, repeated: Bool = true) -> Font {
+    // The header, the base glyphs, their paint, and the layers' offsets.
+    var colr = U8[](repeating: 0, count: 34 + 10 + 6 + 4 + 4 * layers)
+    put16(&colr, 0, 1)
+    put32(&colr, 14, 34)
+    put32(&colr, 18, 50)
+    put32(&colr, 34, 1)
+    put16(&colr, 38, 1)
+    put32(&colr, 40, 10)
+    colr[44] = 1
+    colr[45] = U8(layers)
+    put32(&colr, 50, layers)
+    for k in 0..<layers {
+        put32(&colr, 54 + 4 * k, colr.count - 50)
+    }
+
+    // The paint, its color line 20 bytes on.
+    var paint = U8[](repeating: 0, count: 23 + 6 * stops.count)
+    paint[0] = sweep != none ? 8 : 4
+    paint[3] = 20
+    if let (from, to) = sweep {
+        put16(&paint, 8, from & 0xFFFF)
+        put16(&paint, 10, to & 0xFFFF)
+        paint[20] = repeated ? 1 : 2
+    } else {
+        put16(&paint, 8, 1000)
+    }
+
+    put16(&paint, 21, stops.count)
+    for (k, (offset, alpha)) in stops.enumerated() {
+        put16(&paint, 23 + 6 * k, offset)
+        put16(&paint, 25 + 6 * k, 0xFFFF)
+        put16(&paint, 27 + 6 * k, alpha)
+    }
+
+    colr.append(contentsOf: paint)
+    var bytes = bytesOf("test_glyphs-glyf_colr_1.ttf")
+    while bytes.count % 4 != 0 {
+        bytes.append(0)
+    }
+
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        if bytes.readU32(at: at, endian: .Big) == 0x434F_4C52 {
+            put32(&bytes, at + 8, bytes.count)
+            put32(&bytes, at + 12, colr.count)
+        }
+    }
+
+    bytes.append(contentsOf: colr)
+    return try! Font(bytes)
+}
+
+@test(arguments: [(0, 180, true, [0, 0.25, 0.75, 1]), (180, 0, true, [1, 0.75, 0.25, 0]), (0, 90, true, [0, 0.5, 0.5, 1]), (0, 360, true, [0, 0.125, 0.875, 1]), (360, 0, true, [1, 0.875, 0.125, 0]), (0, 180, false, [0, 0.25, 0.25, 0]), (180, 0, false, [1, 0.75, 0.75, 1]), (0, 120, false, [0, 0.375, 0.625, 1])])
+fn aSweepsColorsRunToTheEndsOfTheTurn(_ from: Int, _ to: Int, _ repeated: Bool, _ alphas: F32[]) {
+    // From an alpha of 0 to 1; the colors just after 0 degrees, at 45 and
+    // 315, and just before 360, counter-clockwise with y up.
+    fn angle(_ degrees: Int) -> Int => (degrees - 180) * 16384 / 180
+    let font = sharedLine([(0, 0), (16384, 16384)], layers: 1, sweep: (angle(from), angle(to)), repeated: repeated)
+    var found: ConicGradient? = none
+    for p in flattened(paintOf(font, 1)) {
+        if case .Fill(.Conic(let g)) = p {
+            found = g
+        }
+    }
+
+    let gradient = require(found)
+    for (k, y) in ([0.5, 1000, -1000, -0.5] as F32[]).enumerated() {
+        let alpha = gradient.color(at: PointF(x: 1000, y: y)).a
+        expect((alpha - alphas[k]).abs() < 0.01, "\(alpha) at \(y), not \(alphas[k])")
+    }
+}
+
+@test
+fn colorStopsCountTowardsAGlyphsPaints() {
+    let stops = (0..<300).map { ($0, 16384) }
+    let error = FontError.Corrupt("a COLR glyph of more than 65,536 paints and color stops")
+    expect(flattened(paintOf(sharedLine(stops, layers: 200), 1)).count == 201)
+    expectThrows(error) { _ = try sharedLine(stops, layers: 255).colorPaint(of: GlyphID(1)) }
+    // A sweep's line repeated round the turn is made of as many again.
+    expect(flattened(paintOf(sharedLine((0..<100).map { ($0 * 100, 16384) }, layers: 1, sweep: (0, 64)), 1)).count == 2)
+    expectThrows(error) { _ = try sharedLine((0..<1000).map { ($0 * 16, 16384) }, layers: 1, sweep: (0, 64)).colorPaint(of: GlyphID(1)) }
+}
+
+@test
+fn colorStopsAreInTheOrderOfTheirOffsets() {
+    // Those of one offset stay as the font has them.
+    let font = sharedLine([(16384, 0), (8192, 16384), (8192, 4096), (0, 8192), (8192, 8192)], layers: 1)
+    var stops: GradientStop[] = []
+    for p in flattened(paintOf(font, 1)) {
+        if case .Fill(.Linear(let g)) = p {
+            stops = g.stops
+        }
+    }
+
+    expect(stops.map { $0.offset } == [0, 0.5, 0.5, 0.5, 1])
+    expect(stops.map { $0.color.a } == [0.5, 1, 0.25, 0.5, 0])
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aCompositeGlyphCostsWhatItsSizeDoesNotTheCanvass() {
+    let font = testGlyphs()
+    var costs: Int[] = []
+    for side in [32, 1024] {
+        var canvas = Canvas(width: side, height: side, background: .white)
+        costs.append(effort {
+            let glyph = ShapedGlyph(glyph: GlyphID(84), cluster: 0, xAdvance: 1000)
+            canvas.drawGlyphs([glyph], at: PointF(x: 8, y: 24), font: font, size: 16, color: .black)
+        })
+
+        expect(canvas.clip == none && canvas.transform == .identity)
+    }
+
+    expect(costs[1] < costs[0] * 8, "\(costs)")
+}
+
+@test(arguments: ["noto_handwriting-glyf_colr_1.ttf", "noto_handwriting-sbix.ttf", "noto_handwriting-picosvgz.ttf"])
+fn aRunsColorGlyphsAreDrawnInTheirColors(_ name: String) {
+    let font = load(name)
+    let text = "\u{270D}"
+    var byText = Canvas(width: 40, height: 40, background: .white)
+    byText.drawText(text, at: PointF(x: 2, y: 30), font: font, size: 24, color: .black)
+    let wanted = byText.image
+    let isInked = wanted.pixels.contains { $0.r != $0.g }
+    require(isInked)
+
+    var byRun = Canvas(width: 40, height: 40, background: .white)
+    byRun.drawGlyphs(GlyphRun(text: text, glyphs: OpenTypeShaper().shape(text, font: font), font: font, size: 24, origin: PointF(x: 2, y: 30)), with: .Solid(.black))
+    expect(byRun.image == wanted)
+
+    var options = SvgRenderOptions()
+    options.fonts = { _ in font }
+    let document = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><text x='2' y='30' font-size='24' font-family='any'>\(text)</text></svg>")
+    var bySvg = Canvas(width: 40, height: 40, background: .white)
+    document.render(into: &bySvg, options: options)
+    expect(pixelsApart(bySvg.image, wanted) == 0)
+}
+
+@test
+fn aRunsForegroundIsItsPaint() {
+    // A gradient has no one color: the foreground is black then, and the
+    // glyphs of outlines alone are the gradient's.
+    let font = load("noto_handwriting-glyf_colr_1.ttf")
+    let glyphs = [0, 7].map { ShapedGlyph(glyph: GlyphID(U16($0)), cluster: 0, xAdvance: 1024) }.toArray()
+    var canvas = Canvas(width: 60, height: 28, background: .white)
+    let green = GradientStop(0, .rgba(0, 1, 0))
+    canvas.drawGlyphs(GlyphRun(text: "", glyphs: glyphs, font: font, size: 24, origin: PointF(x: 2, y: 25)), with: .Linear(LinearGradient(from: .zero, to: PointF(x: 60, y: 0), stops: [green, green])))
+    let image = canvas.image
+    let isGreen = image.pixels.contains { $0.g > 200 && $0.r < 60 && $0.b < 60 }
+    let hasColors = image.pixels.contains { $0.r > 200 && $0.g < 220 && $0.b < 120 }
+    expect(isGreen && hasColors)
+}

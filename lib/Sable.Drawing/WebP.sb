@@ -15,10 +15,12 @@ module Sable.Drawing
 /// its ICC profile (ICCP) is kept, and `ImageInfo.read` gives both. XMP and
 /// chunks not known are passed over.
 ///
-/// `encode` writes VP8L: subtract-green and the predictor transform,
-/// backward references found through a hash chain, and a color cache, so
-/// that `decode` reads back each pixel exactly; or, of a quality, VP8, its
-/// alpha in ALPH.
+/// `encode` writes VP8L: a palette (color indexing) where the image has few
+/// colors, or else subtract-green and the predictor transform where they
+/// make it smaller; backward references found through a hash chain; a color
+/// cache; and prefix codes for each part of the rows that is unlike the
+/// rest, so that `decode` reads back each pixel exactly. Or, of a quality,
+/// VP8, its alpha in ALPH.
 ///
 /// ```sable
 /// let img = Image<Rgba8>(width: 16, height: 8) { x, y in Rgba8(r: U8(x * 16), g: U8(y * 32), b: 77, a: U8(255 - x)) }
@@ -73,7 +75,9 @@ public struct WebP {
     ///
     /// A lossy image is of one key frame, its macroblocks' modes chosen for
     /// the least distortion and rate together, and smaller for a lower
-    /// quality: at 100, of the finest quantizer, it is still lossy. An
+    /// quality: at 100, of the finest quantizer, it is still lossy. A wholly
+    /// transparent pixel, which nobody sees, comes back as some color near
+    /// the visible ones by it; written losslessly it keeps its own. An
     /// image VP8 cannot hold, 16384 wide or high, or too large for its
     /// modes to fit VP8's first partition (of more than about 14000 by
     /// 14000), is written losslessly.
@@ -90,22 +94,24 @@ public struct WebP {
     /// ```
     public static fn encode<P: Pixel>(_ image: Image<P>, quality: Int? = none, iccProfile: U8[:] = []) -> U8[] {
         precondition(image.width >= 1 && image.height >= 1 && image.width <= 16384 && image.height <= 16384, "a WebP of \(image.width) by \(image.height)")
-        let argb = webpArgb(image)
+        var argb = webpArgb(image, image.bounds)
         if let q = quality {
             if let frame = vp8Encode(argb, image.width, image.height, q) {
                 return lossy(frame, argb, image.width, image.height, iccProfile)
             }
         }
 
-        let stream = vp8lEncode(argb, image.width, image.height)
-        var output = ByteBuffer(endian: .Little)
-        output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+        var alpha = false
         if !iccProfile.isEmpty {
-            var alpha = false
             for p in argb {
                 alpha = alpha || p >> 24 != 255
             }
+        }
 
+        let stream = vp8lEncode(&argb, image.width, image.height)
+        var output = ByteBuffer(endian: .Little)
+        output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+        if !iccProfile.isEmpty {
             writeVp8x(&output, image.width, image.height, (alpha ? 0x10 : 0) | 0x20)
             writeRiffChunk(&output, [0x49, 0x43, 0x43, 0x50], iccProfile)
         }
@@ -139,7 +145,7 @@ public struct WebP {
                 green[i] = 0xFF00_0000 | (argb[i] >> 24) << 8
             }
 
-            let stream = vp8lEncode(green, width, height)
+            let stream = vp8lEncode(&green, width, height)
             var alph: U8[] = [1]
             alph.append(contentsOf: stream[5..<stream.count])
             writeRiffChunk(&output, [0x41, 0x4C, 0x50, 0x48], alph)
@@ -149,8 +155,9 @@ public struct WebP {
         return finishRiff(&output)
     }
 
-    /// The animation in lossless WebP: each frame the whole canvas, not
-    /// blended, its delay to the millisecond, and looped as `loopCount`
+    /// The animation in lossless WebP: the first frame the whole canvas, each
+    /// later one the rectangle in which it differs from the one before it,
+    /// not blended, its delay to the millisecond, and looped as `loopCount`
     /// says, to 65535 times.
     public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>) -> U8[] {
         precondition(!animation.frames.isEmpty, "an animation of no frames")
@@ -162,16 +169,31 @@ public struct WebP {
         writeVp8x(&output, width, height, 0x10 | 0x02)
         let loops = animation.loopCount > 65535 ? 65535 : (animation.loopCount < 0 ? 0 : animation.loopCount)
         writeRiffChunk(&output, [0x41, 0x4E, 0x49, 0x4D], [0, 0, 0, 0, U8(loops & 0xFF), U8(loops >> 8)])
-        for frame in animation.frames {
+        var before = animation.frames[0].image.unpremultiplied()
+        for (index, frame) in animation.frames.enumerated() {
             precondition(frame.image.width == width && frame.image.height == height, "frames of \(frame.image.width) by \(frame.image.height) and \(width) by \(height)")
-            let stream = vp8lEncode(webpArgb(frame.image), width, height)
+            let image = frame.image.unpremultiplied()
+            var spot = image.bounds
+            if index > 0 {
+                // From an even column and row, as ANMF has their halves.
+                let part = changed(before, image)
+                let (x, y) = (part.x & ~1, part.y & ~1)
+                spot = Rect(x: x, y: y, width: part.x + part.width - x, height: part.y + part.height - y)
+            }
+
+            before = image
+            var argb = webpArgb(image, spot)
+            let stream = vp8lEncode(&argb, spot.width, spot.height)
             let ms = (frame.delay * 1000).rounded()
             let duration = ms < 0 ? 0 : (ms > 16777215 ? 16777215 : Int(ms))
-            var body: U8[] = [0, 0, 0, 0, 0, 0]
-            appendU24(&body, width - 1)
-            appendU24(&body, height - 1)
+            var body: U8[] = []
+            appendU24(&body, spot.x / 2)
+            appendU24(&body, spot.y / 2)
+            appendU24(&body, spot.width - 1)
+            appendU24(&body, spot.height - 1)
             appendU24(&body, duration)
-            // Not blended, and not disposed of: each frame covers the canvas.
+            // Not blended, and not disposed of: left as it is, and the next
+            // put in the place of what is there.
             body.append(0x02)
             body.append(contentsOf: [0x56, 0x50, 0x38, 0x4C])
             appendU32(&body, stream.count)
@@ -222,15 +244,15 @@ fn finishRiff(_ output: inout ByteBuffer) -> U8[] {
     return bytes
 }
 
-/// The image's pixels as VP8L's ARGB words, straight.
-fn webpArgb<P: Pixel>(_ image: Image<P>) -> U32[] {
+/// The pixels of a part of the image as VP8L's ARGB words, straight.
+fn webpArgb<P: Pixel>(_ image: Image<P>, _ part: Rect) -> U32[] {
     let source = image.unpremultiplied()
-    var argb = U32[](repeating: 0, count: source.width * source.height)
-    for y in 0..<source.height {
-        let row = source.row(y)
-        let base = y * source.width
-        for x in 0..<row.count {
-            let c = row[x].rgba8
+    var argb = U32[](repeating: 0, count: part.width * part.height)
+    for y in 0..<part.height {
+        let row = source.row(part.y + y)
+        let base = y * part.width
+        for x in 0..<part.width {
+            let c = row[part.x + x].rgba8
             argb[base + x] = U32(c.a) << 24 | U32(c.r) << 16 | U32(c.g) << 8 | U32(c.b)
         }
     }

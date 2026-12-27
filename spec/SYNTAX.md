@@ -1527,6 +1527,13 @@ parameters in scope as they are in its own declaration: `extension Outer.Inner
 where T: Equatable` is of those whose `T` is. Arguments after its name are of
 its own parameters alone.
 
+Constrained extensions may each give a method or a computed property of one
+name, `var word: String` of `extension Box where T == Int` and of `extension Box
+where T == String`: a use means the one whose condition the type meets, and of
+several it meets the one that asks more; where neither does it is ambiguous
+(S3008). Two properties of one name under the same condition, or one beside a
+property that has none, are S2000.
+
 ### What a file sees of them
 
 A member an extension gives a type is seen in a file where the extension is in
@@ -1671,7 +1678,10 @@ run measured in the other stride, and `xs.bytes` is
 `xs.reinterpreted(as: U8.self)`. It is a slice like any other, kept and
 passed on as one, which holds the buffer. The run's bytes must be a whole
 number of `T`s and start, in their buffer, at a multiple of `T`'s stride,
-or the view traps — an array's first element always does.
+or the view traps — an array's first element always does. Bytes that are
+not aligned for a `T`, as an inline array's or a string's may not be, are
+copied to be seen; those of C's memory (`withForeignArray`,
+`init(adopting:)`) trap.
 
 ```sable
 struct Vector3 { var x: F32; var y: F32; var z: F32 }   // 12 bytes, no padding
@@ -1972,6 +1982,10 @@ subscript(key: Key) -> Value? {
     }
 }
 ```
+
+What it yields may be what another such subscript gives, or a part of it:
+`modify { yield &map[key] }` lends the value where `map` keeps it, and copies
+nothing.
 
 It yields once, as a statement of its body — not in a branch or a loop —
 and does not `return` (S3669). A compound assignment goes through it
@@ -2770,7 +2784,12 @@ be a `var`). A `mutating` member is called by the same rule: `c?.bump()`,
 `box?.items[0].bump()` and `p?.pair.0.bump()` change what the chain reaches
 where an assignment there would (S3041 where it would not). A chain is no
 `inout` argument: the call has one place to write, and a chain may reach none,
-so it is unwrapped first (`&p!.x`). Used as a value, the assignment is what was stored, wrapped:
+so it is unwrapped first (`&p!.x`). A `!` after a `?.` unwraps what the whole
+chain gives: `v?.p!.n` traps where `v` is none, and is a value read, not a
+place, so `v?.p!.n += 3` and `v?.items!.append(3)` are refused (S3010, S3041).
+Write `v?.p?.n += 3`, which does nothing where there is no value, or
+`v!.p!.n += 3`, which traps. What an object holds is changed through one as
+through any reference to it: `v?.object!.n = 1`. Used as a value, the assignment is what was stored, wrapped:
 none when nothing was.
 
 ```sable
@@ -3106,10 +3125,11 @@ attempt {
 
 The first trailing closure, written without a label, goes to the next
 parameter the arguments in parentheses left, labeled or not, passing over
-one with a default whose type is no function (Swift's forward scan):
+one with a default whose type is neither a function nor made from a closure
+(`FromExpression`, §21.2) (Swift's forward scan):
 `text.replacing(pattern) { match in … }` for `replacing(_ pattern:, with
 replacement:)`, and `scaled(3) { … }` for `scaled(_ x: Int, scale: Int = 2,
-by f: …)`. It passes over one with a default that does take a function, too,
+by f: …)`. It passes over one with a default that does take a closure, too,
 where the next parameter without a default takes one and would be left with
 nothing (SE-0286): `act("a") { … }` for `act(_ name: String, when: (() ->
 Bool)? = none, _ run: () -> Void)` is `run`. A variadic parameter, whose
@@ -3581,6 +3601,12 @@ awaited as the scope ends.
   which must be Sendable; a local function brings what it uses, and what the
   local functions it calls do, by the rules of a closure's captures. In an
   `unsafe` block the programmer vouches for what is shared.
+- In an `unsafe` block of an async closure, an assignment to an actor's state,
+  plain or compound, still runs on the actor, its read and its write
+  together, however the place is reached: `self.s.x += 1`, `self.o!.x += 1`,
+  `self.t.0.x += 1`, `self.xs[0] += 1`. A call of a `mutating` member
+  (`self.s.bump()`) does not: it runs where the task is, and is what the
+  programmer vouches for. Call a method of the actor's instead.
 - `@Sendable` is part of the function type, as `@escaping` is: `let g = start`
   has the type `(@escaping @Sendable () -> Void) -> Task<Void>`, a call of `g`
   checks its closure as a call of `start` does, and neither is a value of the
@@ -3717,6 +3743,12 @@ rebound along a list, to references that read, would be refused. `r.toOwned()`
 of any reference is what it refers to, copied into a value of its own; a
 value that holds references holds them still, rooted where they were, so
 returning one out of its region is refused as the reference would be.
+
+`region frame = pool { … }` makes a region for the block in the memory of
+`pool`, which is lent to it: as the block ends, what `frame` allocated is
+destroyed and `pool` is where it was. Until then `pool.alloc(…)` is refused
+(S3061), and an allocation in the same region by another name, a struct's
+field or a function that has it traps, in a release build too.
 
 A region is a value of the type `Region`, passed on (`in: arena`) and put in a
 struct, a tuple, an optional or an array as any other; what holds one, and what
@@ -4116,7 +4148,9 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@extern("c")` alone takes the C name to be the function's, and
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
-body (S3223). No two `@export`s of a program give one name, and none gives a
+body (S3223). C calls an `@export` function on whatever thread it is on, so one
+of the main actor's is an `unsafe fn` (S3223): that says that C calls it on the
+main thread alone, which nothing checks. No two `@export`s of a program give one name, and none gives a
 name of Sable's runtime or, in a program rather than a library, `main`
 (S3223). What crosses is passed by value and must be something C has the
 same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,

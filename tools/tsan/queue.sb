@@ -6,7 +6,8 @@ import Sable.Concurrency
 // (tools/tsan/run.sh): producers and consumers on threads of the program's
 // own and on the pool's workers, a peeker beside them, segments frozen,
 // appended and retired through the runtime's epochs as the queue grows and
-// drains, and queues let go with values left in them.
+// drains, and queues let go with values left in them. Then batches put in, runs
+// of them taken, the whole queue drained and copied, all at once.
 
 @immutable
 final class Counted {
@@ -19,6 +20,56 @@ final class Counted {
     }
 
     deinit { gone.add(1) }
+}
+
+fn batches(_ gone: Atomic<Int>) -> Int {
+    let queue = ConcurrentQueue<Counted>()
+    let finished = Atomic(0)
+    let producers = (0..<3).map { p in
+        Thread.spawn {
+            for b in 0..<3000 {
+                queue.enqueue(contentsOf: (0..<7).map { Counted(p * 21000 + b * 7 + $0, gone) }.toArray())
+            }
+
+            finished.add(1)
+        }
+    }
+
+    let consumers = (0..<3).map { c in
+        Thread.spawn {
+            var count = 0
+            var turn = c
+            while finished.load() < 3 || !queue.isEmpty {
+                count += turn % 50 == 0 ? queue.drain().count : queue.dequeue(upTo: turn % 13).count
+                turn += 1
+            }
+
+            return count
+        }
+    }
+
+    let copier = Thread.spawn {
+        var seen = 0
+        while finished.load() < 3 {
+            for value in queue {
+                seen += value.number >= 0 ? 1 : 0
+            }
+        }
+
+        return seen
+    }
+
+    for producer in producers {
+        producer.join()
+    }
+
+    var taken = 0
+    for consumer in consumers {
+        taken += consumer.join()
+    }
+
+    copier.join()
+    return taken
 }
 
 @main
@@ -95,5 +146,8 @@ fn main() async {
     }
 
     print("\(gone.load()) of \(3 * made) let go, \(sum > 0)")
+    let batched = Atomic(0)
+    print("\(batches(batched)) taken in runs, \(batched.load()) let go")
+    precondition(batched.load() == 63000, "a value of a batch was lost or let go twice")
     precondition(gone.load() == 3 * made, "a value was lost or let go twice")
 }

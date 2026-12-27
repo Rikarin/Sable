@@ -21,7 +21,7 @@ font's values as HarfBuzz does). Given --remove-default-ignorables, the
 default ignorables the shaper draws as the space without an advance are
 deleted as hb-shape deletes them. A case is skipped, with the reason, when
 it needs what the tiers have not: a script of tier 3 not shaped yet
-(Indic, Hangul jamo...), variations, AAT tables, a
+(Ethiopic...), variations, AAT tables, a
 cluster level other than 0, context before or after the text, a font
 collection, or a glyph name of CFF's standard strings; or when its file is
 in its suite's DISABLED list, which HarfBuzz does not run either. A CFF font's case
@@ -293,6 +293,8 @@ def tier_one(code):
         return True
     if 0x2E80 <= code <= 0x30FF or 0x3190 <= code <= 0x9FFF or 0xA640 <= code <= 0xA69F or 0xA700 <= code <= 0xA7FF:
         return True
+    if 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F or 0xA960 <= code <= 0xA97F or 0xAC00 <= code <= 0xD7FF:
+        return True
     if 0xAB30 <= code <= 0xAB6F or 0xF900 <= code <= 0xFB06 or 0xFE00 <= code <= 0xFE0F or 0xFE20 <= code <= 0xFE6F:
         return True
     if 0xFF00 <= code <= 0xFFEF or 0xFFF0 <= code <= 0xFFFF:
@@ -303,8 +305,8 @@ def tier_one(code):
 
 
 def features_of(text):
-    """hb-shape's --features as tag=0/1 words; Skip for ranges and values
-    other than on and off."""
+    """hb-shape's --features as tag=value words; Skip for ranges, which are
+    of clusters it counts as it is told."""
     words = []
     for item in text.split(","):
         item = item.strip()
@@ -318,9 +320,11 @@ def features_of(text):
             item = item[1:]
         if "=" in item:
             item, v = item.split("=", 1)
-            if v not in ("0", "1", "on", "off", "true", "false"):
-                raise Skip("a feature value other than on or off")
-            value = 1 if v in ("1", "on", "true") else 0
+            value = {"on": 1, "true": 1, "off": 0, "false": 0}.get(v)
+            if value is None:
+                if not v.isdigit():
+                    raise Skip("a feature value that is no number")
+                value = int(v)
         words.append(f"{item[:4]}={value}")
     return ",".join(words)
 
@@ -385,8 +389,6 @@ def read_case(font_path, options, codes):
     for c in codes:
         if not tier_one(c):
             raise Skip("a script of a later tier")
-        if 0x1100 <= c <= 0x11FF or 0x3130 <= c <= 0x318F or 0xA960 <= c <= 0xA97F or 0xD7B0 <= c <= 0xD7FF:
-            raise Skip("Hangul jamo (the Hangul shaper)")
     return want, features, script, language, direction
 
 

@@ -192,9 +192,14 @@ struct LayoutTable: Sendable {
     let data: LayoutBytes
     let extensionType: Int
 
-    init(_ data: LayoutBytes, extensionType: Int) {
+    /// Where the table with other features' tables for some of the list's
+    /// is, for a variable font at its coordinates: 0 for none.
+    let substitutions: Int
+
+    init(_ data: LayoutBytes, extensionType: Int, substitutions: Int = 0) {
         self.data = data
         self.extensionType = extensionType
+        self.substitutions = substitutions
     }
 
     var scriptList: Int => data.u16(4)
@@ -202,6 +207,33 @@ struct LayoutTable: Sendable {
     var lookupList: Int => data.u16(8)
 
     var lookupCount: Int => data.u16(lookupList)
+
+    /// The table of the feature of the index in the list: the one its
+    /// variation puts in its place, where one does.
+    fn feature(_ index: Int) -> Int {
+        if substitutions != 0 {
+            // Sorted by the feature's index.
+            var low = 0
+            var high = data.u16(substitutions + 4)
+            while low < high {
+                let mid = (low + high) / 2
+                let r = substitutions + 6 + 6 * mid
+                let found = data.u16(r)
+                if found == index {
+                    return substitutions + data.u32(r + 2)
+                }
+
+                if found < index {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+        }
+
+        let list = featureList
+        return list + data.u16(list + 6 + 6 * index)
+    }
 
     /// The lookup of the index: no subtables where there is none.
     fn lookup(_ index: Int) -> LayoutLookup {
@@ -327,15 +359,18 @@ struct LayoutTable: Sendable {
             return tags
         }
 
+        var seen: [U32: Bool] = [:]
         let list = featureList
         let requiredIndex = data.u16(system + 2)
         if requiredIndex != 0xFFFF {
             tags.append(U32(data.u32(list + 2 + 6 * requiredIndex)))
+            seen[tags[0]] = true
         }
 
         for k in 0..<data.u16(system + 4) {
             let tag = U32(data.u32(list + 2 + 6 * data.u16(system + 6 + 2 * k)))
-            if !tags.contains(element: tag) {
+            if seen[tag] == none {
+                seen[tag] = true
                 tags.append(tag)
             }
         }
@@ -389,10 +424,10 @@ struct LayoutTable: Sendable {
                 continue
             }
 
-            let feature = list + data.u16(r + 4)
+            let feature = self.feature(k)
             for n in 0..<data.u16(feature + 2) {
                 let lookup = data.u16(feature + 4 + 2 * n)
-                if lookup < lookups && !result.contains(element: lookup) {
+                if lookup < lookups {
                     result.append(lookup)
                 }
             }
@@ -400,15 +435,22 @@ struct LayoutTable: Sendable {
             break
         }
 
-        result.sort()
+        sortOnce(&result)
         return result
     }
 
     /// The indices of the lookups of the language system's features whose
     /// tags are wanted (and of its required feature, unless
-    /// `includingRequired` is false), sorted and each once: the order they are applied in.
-    fn lookups(_ system: Int, _ wanted: U32[:], includingRequired: Bool = true) -> Int[] {
+    /// `includingRequired` is false), sorted and each once: the order they
+    /// are applied in. A quarter of what is read for them, and some for
+    /// finding the script and the system, is taken from `work`; none left,
+    /// there are none.
+    fn lookups(_ system: Int, _ wanted: U32[:], includingRequired: Bool = true, _ work: inout Int) -> Int[] {
         var result: Int[] = []
+        if work <= 0 {
+            return result
+        }
+
         if system == 0 {
             return result
         }
@@ -420,6 +462,7 @@ struct LayoutTable: Sendable {
         let requiredIndex = data.u16(system + 2)
         let count = data.u16(system + 4)
         let first = includingRequired ? -1 : 0
+        var read = count
         for k in first..<count {
             let index = k < 0 ? requiredIndex : data.u16(system + 6 + 2 * k)
             if index == 0xFFFF || index >= features {
@@ -433,18 +476,87 @@ struct LayoutTable: Sendable {
             }
 
             taken.append(tag)
-            let feature = list + data.u16(r + 4)
-            for n in 0..<data.u16(feature + 2) {
+            let feature = substitutions == 0 ? list + data.u16(r + 4) : self.feature(index)
+            let named = data.u16(feature + 2)
+            read += named
+            for n in 0..<named {
                 let lookup = data.u16(feature + 4 + 2 * n)
-                if lookup < lookups && !result.contains(element: lookup) {
+                if lookup < lookups {
                     result.append(lookup)
                 }
             }
+
+            // After each feature, so that no more is held than there are
+            // lookups and one feature names.
+            sortOnce(&result)
         }
 
-        result.sort()
+        work -= read / 4 + (features + data.u16(scriptList)) / 64
         return result
     }
+}
+
+/// The most conditions of a table's feature variations that are looked at:
+/// their sets may share them.
+let maximumFeatureConditions: Int = 1 << 16
+
+/// The offset of the feature table substitution of the GSUB or GPOS table's
+/// first feature variation whose conditions the coordinates (none for each
+/// axis at its default) meet: 0 where none does, or there is none.
+fn chosenSubstitutions(_ data: LayoutBytes, _ coordinates: FontCoordinate[:]) -> Int {
+    let variations = data.u16(0) == 1 && data.u16(2) >= 1 ? data.u32(10) : 0
+    if variations == 0 || data.u16(variations) != 1 {
+        return 0
+    }
+
+    var left = maximumFeatureConditions
+    for k in 0..<data.u32(variations + 4) {
+        let record = variations + 8 + 8 * k
+        if record + 8 > data.length {
+            break
+        }
+
+        // A record without a set of conditions is met.
+        let conditions = data.u32(record)
+        let count = conditions == 0 ? 0 : data.u16(variations + conditions)
+        left -= 1 + count
+        if left < 0 {
+            break
+        }
+
+        var met = true
+        for n in 0..<count {
+            let condition = variations + conditions + data.u32(variations + conditions + 2 + 4 * n)
+            let axis = data.u16(condition + 2)
+            let at = axis < coordinates.count ? Int((coordinates[axis].normalized * 16384).rounded()) : 0
+            if data.u16(condition) != 1 || at < data.i16(condition + 4) || at > data.i16(condition + 6) {
+                met = false
+                break
+            }
+        }
+
+        if met {
+            let offset = data.u32(record + 4)
+            return offset == 0 || data.u16(variations + offset) != 1 ? 0 : variations + offset
+        }
+    }
+
+    return 0
+}
+
+/// The indices sorted, each once: a feature may name 65,535, more than are
+/// looked for one by one.
+fn sortOnce(_ indices: inout Int[]) {
+    indices.sort()
+    var kept = 0
+    for k in 0..<indices.count {
+        if kept == 0 || indices[kept - 1] != indices[k] {
+            indices[kept] = indices[k]
+            kept += 1
+        }
+    }
+
+    indices.removeLast(indices.count - kept)
 }
 
 /// GDEF: the glyphs' classes (base, ligature, mark, component), the
@@ -455,11 +567,16 @@ struct GlyphDefinitions: Sendable {
     let markClasses: Int
     let markSets: Int
 
+    /// The offset of the item variation store, of version 1.3 on: 0 for
+    /// none.
+    let variationStore: Int
+
     init(_ data: LayoutBytes) {
         self.data = data
         classes = data.u16(4)
         markClasses = data.u16(10)
         markSets = data.u16(2) >= 2 && data.u16(0) == 1 ? data.u16(12) : 0
+        variationStore = data.u16(2) >= 3 && data.u16(0) == 1 ? data.u32(14) : 0
     }
 
     var hasClasses: Bool => classes != 0
@@ -514,8 +631,10 @@ public struct OpenTypeLayout: Sendable {
             }
         }
 
-        gsub = LayoutTable(gsubData, extensionType: 7)
-        gpos = LayoutTable(gposData, extensionType: 9)
+        let substituting = gsubData.u16(2) == 0 ? 0 : chosenSubstitutions(gsubData, font.coordinates)
+        let positioning = gposData.u16(2) == 0 ? 0 : chosenSubstitutions(gposData, font.coordinates)
+        gsub = LayoutTable(gsubData, extensionType: 7, substitutions: substituting)
+        gpos = LayoutTable(gposData, extensionType: 9, substitutions: positioning)
         gdef = GlyphDefinitions(gdefData)
     }
 
@@ -543,8 +662,13 @@ public struct OpenTypeLayout: Sendable {
     public fn features(script: String, language: String? = none) -> Feature[] {
         let languageTags = language == none ? [] : [layoutTag(language!)]
         var tags = gsub.featureTags(gsub.languageSystem(gsub.script(layoutTag(script)), languageTags))
+        var seen: [U32: Bool] = [:]
+        for t in tags {
+            seen[t] = true
+        }
+
         for t in gpos.featureTags(gpos.languageSystem(gpos.script(layoutTag(script)), languageTags)) {
-            if !tags.contains(element: t) {
+            if seen[t] == none {
                 tags.append(t)
             }
         }

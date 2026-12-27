@@ -583,3 +583,60 @@ fn anEncoderOfMemoryUsedBeforeMakesTheSameBytes() throws {
         assert(try decompressInPieces(&reader, wrapped, seed: 4) == bytes, "zlib with a dictionary, \(length) bytes")
     }
 }
+
+/// Bits written from the lowest of each byte up, as deflate has them.
+struct Bits {
+    var bytes: U8[] = []
+    var count = 0
+
+    mutating fn write(_ bit: Int) {
+        if count % 8 == 0 {
+            bytes.append(0)
+        }
+
+        bytes[count / 8] = bytes[count / 8] | (bit << (count % 8)) as U8
+        count += 1
+    }
+
+    /// A number, its lowest bit first.
+    mutating fn number(_ value: Int, _ bits: Int) {
+        for i in 0..<bits {
+            write((value >> i) & 1)
+        }
+    }
+
+    /// A Huffman code, its highest bit first.
+    mutating fn code(_ value: Int, _ bits: Int) {
+        for i in 0..<bits {
+            write((value >> (bits - 1 - i)) & 1)
+        }
+    }
+}
+
+// Deflate64's length code 285 has 16 bits after it, where deflate's is 258.
+@test
+fn aDecoderReadsDeflate64OrDeflateAsItIsTold() throws {
+    var stream = Bits()
+    stream.number(1, 1) // the last block
+    stream.number(1, 2) // of the fixed codes
+    stream.code(0x30 + 0x61, 8) // 'a'
+    stream.code(0xC0 + 285 - 280, 8)
+    stream.number(5_000 - 3, 16) // 5,000 more
+    stream.code(0, 5) // from one byte back
+    stream.code(0, 7) // the end
+
+    let wide = DeflateDecoder(isDeflate64: true)
+    var bytes = ByteBuffer()
+    expect((try wide.decompress(stream.bytes, into: &bytes)).status == .Finished && wide.isFinished)
+    expect(bytes.bytes == U8[](repeating: 0x61, count: 5_001))
+
+    let limited = DeflateDecoder(isDeflate64: true, limits: DecompressionLimits(maximumLength: 5_000))
+    var refused = ByteBuffer()
+    expectThrows(CompressionError.self) { _ = try limited.decompress(stream.bytes, into: &refused) }
+
+    let text = "deflate, deflate, deflate".utf8.toArray()
+    let narrow = DeflateDecoder(isDeflate64: false)
+    var plain = ByteBuffer()
+    try narrow.decompress(Deflate.compress(text), into: &plain)
+    expect(narrow.isFinished && plain.bytes == text)
+}

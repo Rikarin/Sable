@@ -4,6 +4,7 @@ examples and the COSE Working Group's examples, written from their data.
 
     python3 -I tools/conformance/jose/run.py fetch <data>
     python3 -I tools/conformance/jose/run.py write <data> [--check]
+    python3 -I tools/conformance/jose/run.py wycheproof <data/wycheproof>
 
 fetch downloads into <data> (a new, empty directory) the JSON files of the
 ietf-jose/cookbook and cose-wg/Examples repositories at the commits COOKBOOK
@@ -23,6 +24,11 @@ recipient is such is left out, one with others is written with those.
 Not read at all: the directories of what the library does not have —
 countersignatures (countersign, countersign1), ECDH and HKDF recipients
 (ecdh-*, hkdf-*, X25519-tests), hash-based signatures (hashsig).
+
+wycheproof asks the library of Wycheproof's JWS, JWE and JWK vectors
+(json_web_*_test.json), by answer.sb beside this: a valid token gives what it
+says, an invalid one nothing, with the group's private key and its public one
+if it has one, every algorithm but "none" allowed.
 """
 
 import base64
@@ -31,13 +37,18 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import urllib.request
 import zipfile
 
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import common  # noqa: E402
+
 COOKBOOK = ("ietf-jose/cookbook", "13692b68bfc18b99557a5b1ed311fd5077bfff04")
 COSE = ("cose-wg/Examples", "53c9d634333bb4f529d78f5980fffa2667ee2c12")
-TESTS = pathlib.Path(__file__).resolve().parents[3] / "tests" / "lib" / "Sable.Crypto.Jose"
+TESTS = HERE.parents[2] / "tests" / "lib" / "Sable.Crypto.Jose"
 
 COSE_DIRECTORIES = [
     "sign1-tests", "mac0-tests", "encrypted-tests", "sign-tests", "mac-tests", "enveloped-tests", "ecdsa-examples",
@@ -303,13 +314,69 @@ def write(data, check):
     return 1 if differs else 0
 
 
+def unasked(group, key, test, token):
+    """Why a vector is not asked: what it wants is not what the RFCs, or the
+    others, want. None of one that is."""
+    if group["comment"] in ("jws_mixedSymmetryKeyset", "jws_duplicate_kid"):
+        return "of a set of keys RFC 7517 allows: a MAC's beside a signature's, or two of one 'kid'"
+    if test["result"] != "valid":
+        same = any(other["result"] == "valid" and other.get("jws") == token for other in group["tests"])
+        return "marked invalid, and byte for byte the one marked valid" if same and "jws" in test else None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]*", token):
+        return "marked valid, with a character that is not Base64url's (RFC 7515 §2)"
+    if "keys" in key:
+        return None
+    header = json.loads(base64.urlsafe_b64decode(token.split(".")[0] + "=="))
+    if "jws" in test and key.get("alg", header["alg"]) != header["alg"]:
+        return "of a key whose 'alg' is another than the token's"
+    if "jws" in test and "verify" not in key.get("key_ops", ["verify"]):
+        return "of a private key whose 'key_ops' does not have 'verify'; its public key is asked"
+    return None
+
+
+def wycheproof(data):
+    tally, asked = common.Tally(), []
+    files = sorted(data.rglob("testvectors_v1/json_web_*_test.json"))
+    if not files:
+        sys.exit(f"no testvectors_v1/json_web_*_test.json in {data}")
+    for file in files:
+        for group in load(file)["testGroups"]:
+            for test in group["tests"]:
+                for which in ("private", "public"):
+                    # A JWE is not opened by a public key.
+                    if which not in group or which == "public" and "jwe" in test:
+                        continue
+                    kind = "jwe" if "jwe" in test else "jws"
+                    # Three are the JSON serialization, which a reader of the
+                    # compact one refuses.
+                    token = test[kind] if isinstance(test[kind], str) else compact(test[kind])
+                    reason = unasked(group, group[which], test, token)
+                    if reason:
+                        tally.skip(f"{group['type']}, {which} key", reason)
+                        continue
+                    line = " ".join([kind, compact(group[which]).encode().hex(), token.encode().hex() or "-"])
+                    asked.append((group, which, test, line))
+    answers = common.ask(common.build(HERE / "answer.sb"), [line for *_, line in asked])
+    for (group, which, test, _), answer in zip(asked, answers):
+        refused = answer.startswith("error")
+        if test["result"] == "valid":
+            # A JWE's plaintext is given; a JWS's payload is in it.
+            passed = not refused and (test.get("pt") is None or answer == (test["pt"] or "-"))
+        else:
+            passed = refused
+        tally.check(f"{group['type']}, {which} key", passed, f"{group['comment']} {test['tcId']}: {test['result']}: {test['comment']} {test['flags']}: answered {answer[:200]}")
+    tally.finish()
+
+
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("fetch", "write"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("fetch", "write", "wycheproof"):
         sys.exit(__doc__)
     data = pathlib.Path(sys.argv[2])
     if sys.argv[1] == "fetch":
         fetch(data)
         return 0
+    if sys.argv[1] == "wycheproof":
+        return wycheproof(data)
     return write(data, "--check" in sys.argv[3:])
 
 

@@ -179,7 +179,6 @@ extension FunctionEmitter {
 
             case "array_append_raw" => {
                 let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-                siteForRuntime()
                 callRuntime(builtin, "sable_array_append_raw", [given(0), arrayMetadataOf(arrayType), address(1), given(2)])
             }
 
@@ -417,6 +416,13 @@ extension FunctionEmitter {
             }
             case HeldStorage.back => builder.call("sable_lent_back", .void, [lentRecord(builtin.operands[0])])
 
+            // What a call changes, and what a reference beside it is to.
+            case SharedStorage.apart => {
+                if !FunctionEmitter.isNothing(builtin.operands[0]) && !FunctionEmitter.isNothing(builtin.operands[1]) {
+                    builder.call("sable_storage_apart", .void, [given(0), storageSize(builtin.operands[0]), given(1), storageSize(builtin.operands[1]), site])
+                }
+            }
+
             // Exclusivity markers: kept in checked builds, gone in the others.
             case let marker where marker.hasPrefix("access_") => {
                 if FunctionEmitter.isNothing(builtin.operands[0]) {
@@ -521,7 +527,9 @@ extension FunctionEmitter {
             case "object_kept" => define(builtin, builder.load(.pointer, given(0), facts: LoadFacts.reference))
             case "ref_is_unique" => {
                 if let address = builtin.operands[0].type as? AddressType, let arrayType = address.pointee as? ArrayType {
-                    define(builtin, refIsUniqueArray(given(0), arrayType))
+                    define(builtin, refIsUniqueArray(given(0), arrayType, lent: false))
+                } else if let view = FunctionEmitter.viewAt(builtin.operands[0]) {
+                    define(builtin, refIsUniqueArray(given(0), ArrayType(view.element), lent: true))
                 } else {
                     define(builtin, refIsUnique(builtin.operands[0]))
                 }
@@ -589,12 +597,10 @@ extension FunctionEmitter {
 
             case "string_count_range" => callRuntime(builtin, "sable_string_count_range", [given(0), given(1), given(2)])
             case "string_at" => {
-                siteForRuntime()
                 callRuntime(builtin, "sable_string_at", [given(0), given(1)])
             }
 
             case "string_slice" => {
-                siteForRuntime()
                 callRuntime(builtin, "sable_string_slice", [given(0), given(1), given(2)])
             }
 
@@ -661,9 +667,17 @@ extension FunctionEmitter {
 
     /// Calls one of the runtime's functions as C does: a Bool it is given,
     /// or gives, is extended, and so is an integer of less than 32 bits,
-    /// which the runtime takes no signed one of.
+    /// which the runtime takes no signed one of. One that may trap at the
+    /// place of the call (RuntimeTraps) is told it, the runtime's
+    /// 'sable_trap_site'. 'copying': the element of the array given to one
+    /// that traps only as it copies elements that are @noncopy.
     @discardable
-    fn callRuntime(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[], as name: LlvmName = .Next) -> LlvmValue {
+    fn callRuntime(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[], copying: SilType? = none, as name: LlvmName = .Next) -> LlvmValue {
+        let traps = LlvmEmitter.runtimeTraps(function)
+        if traps == .AtCaller || traps == .Copying && (copying.map { SilGen.isMoveOnly($0) } ?? true) {
+            builder.store(site, builder.named("sable_trap_site"))
+        }
+
         var parameters: LlvmAttribute[][] = []
         for i in 0..<arguments.count {
             if builder.type(of: arguments[i]).isNarrow {
@@ -798,7 +812,7 @@ extension FunctionEmitter {
         let either = builder.binary(.Or, own, lent)
         branchIfSole(either, builder.partAddress(held, RuntimeRecord.objectHeader, [1]), done, copy, false)
         builder.start(copy)
-        callRuntime("sable_slice_make_unique", .void, [slot, metadata])
+        callRuntime("sable_slice_make_unique", .void, [slot, metadata], copying: type.element)
         builder.branch(done)
         builder.start(done)
         return runAddress(builder.load(LlvmEmitter.llvmType(type), slot), type)
@@ -995,8 +1009,9 @@ extension FunctionEmitter {
     /// it: the empty array, which has none, is. An immortal one is not, as
     /// its count is never 1; nor is one of another kind than the array's own,
     /// a mapped file's bytes, which are read and never the array's to write
-    /// (makeUnique).
-    fn refIsUniqueArray(_ slot: LlvmValue, _ arrayType: ArrayType) -> LlvmValue {
+    /// (makeUnique). Of a slice in a place, whose buffer comes first in it,
+    /// elements 'lent' from the frame are as good (changedRunAddress).
+    fn refIsUniqueArray(_ slot: LlvmValue, _ arrayType: ArrayType, lent: Bool) -> LlvmValue {
         let builder = self.builder
         let metadata = arrayMetadataOf(arrayType)
         let empty = builder.block("unique.empty")
@@ -1009,7 +1024,12 @@ extension FunctionEmitter {
         builder.start(check)
         let strong = builder.load(.i32, builder.partAddress(array, RuntimeRecord.objectHeader, [1]), align: 4, ordering: .Acquire)
         let type = builder.load(.pointer, builder.partAddress(array, RuntimeRecord.objectHeader, [0]), facts: LoadFacts.header)
-        let sole = builder.binary(.And, builder.compare(.Equal, strong, builder.integer(.i32, 1)), builder.compare(.Equal, type, metadata))
+        var own = builder.compare(.Equal, type, metadata)
+        if lent {
+            own = builder.binary(.Or, own, builder.compare(.Equal, type, builder.named("sable_lent_array_metadata")))
+        }
+
+        let sole = builder.binary(.And, builder.compare(.Equal, strong, builder.integer(.i32, 1)), own)
         builder.branch(done)
         builder.start(done)
         return builder.phi(.i1, [(value: builder.boolean(true), from: empty), (value: sole, from: check)])

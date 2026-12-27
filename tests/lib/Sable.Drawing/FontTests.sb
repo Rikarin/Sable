@@ -932,3 +932,151 @@ fn compositesOfManyEmptyCompositesEnd() {
     expect((try! font.subset([GlyphID(1)])).data.count < 10000)
     expect(try! nestedComposites(2).outline(of: GlyphID(1)) == Path2D())
 }
+
+/// The variable test font, its glyph 1 a composite of so many of its glyph
+/// 2, an empty one that gvar gives 4,095 tuples.
+fn manyVaried(_ components: Int) -> Font {
+    let base = try! File.readBytes(fontDirectory + "SableTestVar.ttf")
+    let glyphs = variableFont().glyphCount
+    var glyf: U8[] = []
+    put16(&glyf, [0xFFFF, 0, 0, 0, 0])
+    for k in 0..<components {
+        put16(&glyf, [k + 1 < components ? 0x22 : 2, 2, 0])
+    }
+
+    let one = glyf.count
+    put16(&glyf, [0, 0, 0, 0, 0, 0])
+    var loca: U8[] = []
+    for g in 0...glyphs {
+        put32(&loca, g < 2 ? 0 : (g == 2 ? one : glyf.count))
+    }
+
+    var head: U8[] = []
+    for k in 0..<Int(base.readU16(at: 4, endian: .Big)) {
+        if base.readU32(at: 12 + 16 * k, endian: .Big) == 0x6865_6164 {
+            let from = Int(base.readU32(at: 20 + 16 * k, endian: .Big))
+            head = base[from..<from + 54].toArray()
+        }
+    }
+
+    // Long offsets in loca.
+    head[51] = 1
+    var data: U8[] = []
+    put16(&data, [4095, 4 + 4 * 4095])
+    for _ in 0..<4095 {
+        put16(&data, [2, 0])
+    }
+
+    // No deltas along x, none along y: of its four phantom points.
+    for _ in 0..<4095 {
+        put16(&data, [0x8383])
+    }
+
+    var gvar: U8[] = []
+    put16(&gvar, [1, 0, 2, 1])
+    put32(&gvar, 20 + 4 * (glyphs + 1))
+    put16(&gvar, [glyphs, 1])
+    put32(&gvar, 24 + 4 * (glyphs + 1))
+    for g in 0...glyphs {
+        put32(&gvar, g < 3 ? 0 : data.count)
+    }
+
+    put16(&gvar, [0x4000, 0])
+    gvar.append(contentsOf: data)
+    return try! Font(withTables(base, [(0x676C_7966, glyf), (0x6C6F_6361, loca), (0x6865_6164, head), (0x6776_6172, gvar)]))
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aGlyphsDeltasAreFoundOnceForAllItsComponents() {
+    let few = manyVaried(32).varied([("wght", 900)])
+    let many = manyVaried(1024).varied([("wght", 900)])
+    expect(try! many.outline(of: GlyphID(1)).isEmpty)
+    let short = effort { _ = try! few.outline(of: GlyphID(1)) }
+    let long = effort { _ = try! many.outline(of: GlyphID(1)) }
+    expect(long < 8 * short, "\(short) for 32, \(long) for 1024")
+}
+
+/// The variable test font, its advances varied by one region of so many
+/// axes, which their deltas, each 1, name 65,535 times.
+fn oneRegionAgainAndAgain(_ axes: Int) -> Font {
+    var hvar: U8[] = []
+    put16(&hvar, [1, 0])
+    put32(&hvar, 20)
+    for _ in 0..<3 {
+        put32(&hvar, 0)
+    }
+
+    put16(&hvar, [1])
+    put32(&hvar, 12)
+    put16(&hvar, [1])
+    put32(&hvar, 16 + 6 * axes)
+    put16(&hvar, [axes, 1])
+    for _ in 0..<3 * axes {
+        put16(&hvar, [0])
+    }
+
+    put16(&hvar, [1, 0, 65535])
+    for _ in 0..<65535 {
+        put16(&hvar, [0])
+    }
+
+    for _ in 0..<65535 {
+        hvar.append(1)
+    }
+
+    return try! Font(withTables(try! File.readBytes(fontDirectory + "SableTestVar.ttf"), [(0x4856_4152, hvar)]))
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aRegionsScalarIsFoundOnceForAllItsDeltas() {
+    let few = oneRegionAgainAndAgain(20).varied([("wght", 900)])
+    let many = oneRegionAgainAndAgain(2000).varied([("wght", 900)])
+    // A region of no axis's is met everywhere.
+    assertEqual(few.advance(of: GlyphID(0)), variableFont().advance(of: GlyphID(0)) + 65535)
+    assertEqual(many.advance(of: GlyphID(0)), few.advance(of: GlyphID(0)))
+    let short = effort { _ = few.advance(of: GlyphID(0)) }
+    let long = effort { _ = many.advance(of: GlyphID(0)) }
+    expect(long < 8 * short, "\(short) for 20 axes, \(long) for 2000")
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn anAdvancesRegionsAreGoneThroughOnce() {
+    // HVAR of one item with a delta for each of the regions, of that many
+    // axes: what an advance takes is as many steps, whatever the axes.
+    var costs: Int[] = []
+    for axes in [1, 200] {
+        let count = 2000
+        var hvar: U8[] = []
+        put16(&hvar, [1, 0])
+        for v in [20, 0, 0, 0] {
+            put32(&hvar, v)
+        }
+
+        put16(&hvar, [1])
+        put32(&hvar, 12)
+        put16(&hvar, [1])
+        put32(&hvar, 16 + 6 * axes * count)
+        put16(&hvar, [axes, count])
+        for _ in 0..<count {
+            // Each axis's peak is 0, which is within any region.
+            put16(&hvar, Int[](repeating: 0, count: 3 * axes))
+        }
+
+        put16(&hvar, [1, 0, count])
+        for k in 0..<count {
+            put16(&hvar, [k])
+        }
+
+        hvar.append(contentsOf: U8[](repeating: 1, count: count))
+        let plain = try! Font(withTables(try! File.readBytes(drawingData("fonts/SableTestVar.ttf")), [(0x4856_4152, hvar)]))
+        let font = plain.varied([("wght", 900)])
+        assertEqual(font.advance(of: GlyphID(0)), plain.advance(of: GlyphID(0)) + count)
+        costs.append(effort {
+            for _ in 0..<10 {
+                _ = font.advance(of: GlyphID(0))
+            }
+        })
+    }
+
+    expect(costs[1] < 4 * costs[0], "\(costs)")
+}

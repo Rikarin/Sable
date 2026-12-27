@@ -1010,3 +1010,80 @@ fn small(data: U8[]) {
         fatalError("the C side gives 1")
     }
 }
+//=== inputs-with-a-name-that-is-not-ascii-are-replayed-on-windows
+//@ steps
+//@ requires: os:windows libfuzzer clang
+//@ timeout: 900
+// #6367: the fuzz program took its arguments in the ANSI code page. 'cc' is
+// clang without its libFuzzer, so that the replay build is made; a program
+// of '--harness-out' has that build's 'main' too.
+$ {python} -I replay.py {sable}
+//--- replay.py
+import os
+import subprocess
+import sys
+
+sys.stdout.reconfigure(encoding="utf-8")
+sable = sys.argv[1]
+real = os.environ.get("CC") or "clang"
+for name in ("名", "ü"):
+    os.mkdir(name)
+    for file, text in (("good", b"abc"), ("traps", b"xbc")):
+        with open(f"{name}/{file}", "wb") as out:
+            out.write(text)
+
+subprocess.run([real, "cc.c", "-o", "cc.exe"], check=True)
+for engine, cc in (("libFuzzer", real), ("replay", os.path.abspath("cc.exe"))):
+    environment = dict(os.environ, CC=cc, REAL_CC=real)
+    for name in ("名", "ü"):
+        print(f"{engine}:")
+        done = subprocess.run([sable, "fuzz", "t.sb", "--replay", f"{name}/good", f"{name}/traps"], env=environment, capture_output=True, text=True, encoding="utf-8")
+        print("\n".join(line for line in done.stdout.splitlines() if "input" in line or name in line) or done.stderr)
+
+subprocess.run([sable, "fuzz", "t.sb", "first", "--harness-out", "kept.exe"], capture_output=True, check=True)
+for name in ("名", "ü"):
+    done = subprocess.run([os.path.abspath("kept.exe"), f"{name}/good"], capture_output=True, text=True, encoding="utf-8")
+    print(done.returncode, done.stderr.strip())
+//--- cc.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include <windows.h>
+
+int main(void) {
+    static wchar_t line[40000], real[2000];
+    const wchar_t *rest = GetCommandLineW();
+    if (wcsstr(rest, L"-fsanitize=fuzzer")) {
+        return 1;
+    }
+
+    /* What follows this program's own name, quoted or not. */
+    wchar_t end = *rest == L'"' ? L'"' : L' ';
+    rest = wcschr(rest + 1, end);
+    rest = rest ? rest + (end == L'"') : L"";
+    GetEnvironmentVariableW(L"REAL_CC", real, 2000);
+    swprintf(line, 40000, L"\"%ls\"%ls", real, rest);
+    STARTUPINFOW start = {sizeof start};
+    PROCESS_INFORMATION made;
+    if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &made)) {
+        return 1;
+    }
+
+    WaitForSingleObject(made.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(made.hProcess, &code);
+    return (int)code;
+}
+//--- t.sb
+module T
+
+@fuzz
+fn first(_ data: U8[:]) {
+    if data.count > 0 && data[0] == 120 {
+        fatalError("found x")
+    }
+}
+
+@main
+fn main() {
+}

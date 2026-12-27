@@ -134,6 +134,26 @@ struct GenerationInput {
     /// 'generatorStepLimit', or the default (docs/08 §8.5).
     var stepLimit: Int = SourceGenerators.stepLimit
 
+    /// The steps a declaration may take beside them, for the inputs a
+    /// generator is given with it: one that reads a document has as much to
+    /// do as the document is long.
+    var inputSteps: Int {
+        get {
+            var bytes = 0
+            for file in inputs {
+                bytes += file.text.utf8Count
+            }
+
+            for dependency in dependencyInputs {
+                for file in dependency.files {
+                    bytes += file.text.utf8Count
+                }
+            }
+
+            return bytes > SourceGenerators.mostSteps / SourceGenerators.stepsOfByte ? SourceGenerators.mostSteps : bytes * SourceGenerators.stepsOfByte
+        }
+    }
+
     /// Whether its runs are kept on disk and taken from there (GeneratorRuns):
     /// a build's are; the editor's, whose files change as they are typed,
     /// are kept for the process alone. The standard library's are always.
@@ -256,6 +276,9 @@ struct SourceGenerators {
     /// manifest says 'generatorStepLimit': far more than most need.
     static let stepLimit: Int = 50_000_000
 
+    /// The steps it may take beside for each byte of its inputs.
+    static let stepsOfByte: Int = 100
+
     /// The memory a run of generators, or a build script, may take: both are
     /// a dependency's as well as the user's own (#3085).
     static var memoryLimit: Int => 1024 * 1024 * 1024
@@ -329,6 +352,9 @@ struct SourceGenerators {
             }
         }
 
+        // The files written so far, each by its generator and its name in
+        // lower case.
+        var names: Dictionary<String, (run: GeneratorRun, name: String)> = [:]
         for generatorSet in sets {
             var group: GeneratorRun[] = []
             for request in requests {
@@ -354,7 +380,7 @@ struct SourceGenerators {
                 }
 
                 let running = BuildTimings.start(input.timings)
-                outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, &diagnostics)
+                outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, input.inputSteps, &diagnostics)
                 BuildTimings.end(input.timings, "generate: run", running)
                 if keep {
                     for i in 0..<group.count {
@@ -365,7 +391,6 @@ struct SourceGenerators {
                 }
             }
 
-            var names: Dictionary<String, GeneratorRun> = [:]
             for i in 0..<group.count {
                 if let output = outputs[i] {
                     generated.append(contentsOf: SourceGenerators.collect(input, group[i], output, &names, modules, &diagnostics))
@@ -907,30 +932,23 @@ struct SourceGenerators {
         return moduleName.name == SourceGenerators.libraryModule && named.name == name
     }
 
-    /// Nothing a generator names may read, write or wait, nor talk to the
-    /// compiler for itself.
+    /// Nothing a generator names may read, write or wait, nor differ from
+    /// one machine or run to another (CompileTimeRules.usesOfMachine), nor
+    /// talk to the compiler for itself.
     static fn checkEffects(_ compilation: Compilation, _ tree: SourceFile, _ diagnostics: inout PlacedDiagnostic[]) {
+        for (span, name, why) in CompileTimeRules.usesOfMachine(compilation, tree) {
+            diagnostics.append((diagnostic: SourceGenerators.rule(span, why.map({ "a generator cannot use '\(name)', \($0): it must give the same output on every machine (docs/08 §8.5)" })
+                ?? "a generator cannot use '\(name)': it may not read, write or wait, so that it gives the same output on every machine (docs/08 §8.5)"), tree: tree))
+        }
+
         let model = compilation.getSemanticModel(tree)
-        var reported = Set<Int>()
         for node in tree.root.descendantNodes() {
-            if IdentifierNameSyntax.cast(node) == none && MemberAccessExpressionSyntax.cast(node) == none {
+            guard let name = IdentifierNameSyntax.cast(node)?.identifier.name, name == "readGeneratorRequest" || name == "writeGeneratorOutput",
+                let symbol = model.getSymbolOf(node) as? FunctionSymbol, let owner = symbol.containingSymbol as? ModuleSymbol, owner.name == SourceGenerators.libraryModule else {
                 continue
             }
 
-            guard let symbol = model.getSymbolOf(node) else {
-                continue
-            }
-
-            var found = ManifestEvaluator.effectOf(symbol)
-            if found == none, symbol is FunctionSymbol, symbol.name == "readGeneratorRequest" || symbol.name == "writeGeneratorOutput",
-                let owner = symbol.containingSymbol as? ModuleSymbol, owner.name == SourceGenerators.libraryModule {
-                found = symbol.name
-            }
-
-            if let used = found, !reported.contains(node.span.start) {
-                reported.insert(node.span.start)
-                diagnostics.append((diagnostic: SourceGenerators.rule(node.span, "a generator cannot use '\(used)': it may not read, write or wait, so that it gives the same output on every machine (docs/08 §8.5)"), tree: tree))
-            }
+            diagnostics.append((diagnostic: SourceGenerators.rule(node.span, "a generator cannot use '\(name)': it may not read, write or wait, so that it gives the same output on every machine (docs/08 §8.5)"), tree: tree))
         }
     }
 
@@ -939,9 +957,12 @@ struct SourceGenerators {
     // ---- Running ------------------------------------------------------------
 
     /// Each request's output: from the cache, or from running the program
-    /// over those it does not have, all in one run. A request whose run
-    /// traps is reported, and the run goes on from the one after it.
-    static fn execute(_ compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[], _ stepLimit: Int, _ diagnostics: inout PlacedDiagnostic[]) -> RunOutput?[] {
+    /// over those it does not have, all in one run, each held to its own
+    /// limit of steps, whatever others are run with it (#4310). A request
+    /// whose run traps is reported, and the run goes on from the one after it.
+    static fn execute(_ compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[], _ stepLimit: Int, _ inputSteps: Int, _ diagnostics: inout PlacedDiagnostic[]) -> RunOutput?[] {
+        // No more than a run may take, so that nothing below is past an Int.
+        let limit = stepLimit > SourceGenerators.mostSteps - inputSteps ? SourceGenerators.mostSteps : stepLimit + inputSteps
         var outputs: RunOutput?[] = []
         var pending: Int[] = []
         for i in 0..<requests.count {
@@ -956,19 +977,23 @@ struct SourceGenerators {
         SourceGenerators.ran.add(pending.count)
         while !pending.isEmpty {
             let input = TextBuilder()
-            var steps = 0
+            var steps: Int[] = []
             for i in 0..<pending.count {
                 let request = requests[pending[i]]
                 input.append("R\(SourceGenerators.fieldSeparator)\(request.generator.name)\(SourceGenerators.fieldSeparator)\(i)\(SourceGenerators.fieldSeparator)\(request.input)")
                 // As many steps for each declaration given, up to the most a run may take.
                 let each = request.items.count > 1 ? request.items.count : 1
-                steps = stepLimit > (SourceGenerators.mostSteps - steps) / each ? SourceGenerators.mostSteps : steps + stepLimit * each
+                steps.append(limit > SourceGenerators.mostSteps / each ? SourceGenerators.mostSteps : limit * each)
             }
 
             let given = input.build()
             let (trap, text) = compiled.gate.withLock({ (_: inout Int) in
                 SourceGenerators.executions.add(1)
-                let interpreter = SilInterpreter(silModule, steps, memoryLimit: SourceGenerators.memoryLimit)
+                let interpreter = SilInterpreter(silModule, steps[0], memoryLimit: SourceGenerators.memoryLimit)
+                interpreter.allowances = (start: "R\(SourceGenerators.fieldSeparator)", steps: steps)
+                // What no name in a generator told: the runtime calls themselves.
+                interpreter.isCompileTime = true
+                interpreter.readsInput = true
                 interpreter.input = given
                 var trapped: String? = none
                 do {
@@ -1008,7 +1033,9 @@ struct SourceGenerators {
             let said = reason == "memory limit reached"
                 ? "the generator '\(request.generator.name)' took more than \(SourceGenerators.memoryLimit / (1024 * 1024)) MB of memory for \(request.subject), and was stopped (docs/08 §8.5)"
                 : reason.contains("step limit")
-                ? "the generator '\(request.generator.name)' ran \(SourceGenerators.grouped(steps)) steps for \(request.subject), its limit, and was stopped: a run may take \(SourceGenerators.grouped(stepLimit)) steps for each declaration it is given; if it does not loop forever, raise that with 'generatorStepLimit:' in the package's manifest (docs/08 §8.5)"
+                ? "the generator '\(request.generator.name)' ran \(SourceGenerators.grouped(steps[failed])) steps for \(request.subject), its limit, and was stopped: a run may take \(SourceGenerators.grouped(stepLimit)) steps for each declaration it is given\(inputSteps > 0 ? ", and \(SourceGenerators.stepsOfByte) for each byte of its package's 'generatorInputs'" : ""); if it does not loop forever, raise that with 'generatorStepLimit:' in the package's manifest (docs/08 §8.5)"
+                : reason.hasPrefix(SilInterpreter.askedSystem)
+                ? "the generator '\(request.generator.name)' \(reason) for \(request.subject): a generator must give the same output on every machine (docs/08 §8.5)"
                 : "the generator '\(request.generator.name)' trapped on \(request.subject): \(reason)"
             let (tree, span) = SourceGenerators.defaultPlace(request)
             diagnostics.append((diagnostic: .error(.ERR_GeneratorFailed, span, said), tree: tree))
@@ -1142,7 +1169,7 @@ struct SourceGenerators {
         _ input: GenerationInput,
         _ request: GeneratorRun,
         _ output: RunOutput,
-        _ names: inout Dictionary<String, GeneratorRun>,
+        _ names: inout Dictionary<String, (run: GeneratorRun, name: String)>,
         _ modules: Set<String>,
         _ diagnostics: inout PlacedDiagnostic[]
     ) -> GeneratedFile[] {
@@ -1161,15 +1188,19 @@ struct SourceGenerators {
         for (name, moduleName, text) in output.files {
             index += 1
             var invalid: String? = none
+            // Where a file system takes 'Up.sb' for 'up.sb', they are one.
+            let key = "\(generator)\u{1f}\(name)".lowercased()
             if let problem = SourceGenerators.fileNameProblem(name) {
                 invalid = "a file called '\(name)': \(problem)"
-            } else if let first = names["\(generator)\u{1f}\(name)"] {
-                invalid = "'\(name)' for \(first.subject) already, in package '\(input.packageName)': each file it writes needs a name of its own, such as one with the type's name in it"
+            } else if let first = names[key] {
+                invalid = first.name == name && first.run.generator.name == generator
+                    ? "'\(name)' for \(first.run.subject) already, in package '\(input.packageName)': each file it writes needs a name of its own, such as one with the type's name in it"
+                    : "'\(generator)/\(name)', and '\(first.run.generator.name)/\(first.name)' for \(first.run.subject) already, in package '\(input.packageName)': two names that differ only in case are one file on Windows and macOS"
             } else if home == none {
                 invalid = "'\(name)' for a package with no file that declares a module: there is no module to put it in"
             }
 
-            let parsed = ParsedFile.parse(text, ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch()))
+            let parsed = ParsedFile.parse(text, home?.tree.options ?? ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch()))
             if invalid == none, let unit = CompilationUnitSyntax.cast(SourceFile(name, parsed).root), unit.moduleName != none {
                 invalid = "a 'module' line in '\(name)': the compiler puts the file in a module itself; to choose it, say 'inModule:'"
             }
@@ -1183,7 +1214,7 @@ struct SourceGenerators {
                 continue
             }
 
-            names["\(generator)\u{1f}\(name)"] = request
+            names[key] = (run: request, name: name)
             // In a module of the package's choosing, it goes beside the first
             // declaration there is in that module: a binary's, with the binary.
             let beside = moduleName.isEmpty ? home! : SourceGenerators.homeIn(input, request, moduleName) ?? home!
@@ -1228,6 +1259,13 @@ struct SourceGenerators {
         return none
     }
 
+    /// The characters no file's name may have on Windows, beside the
+    /// separators and the control characters.
+    static let barredFromNames: Char[] = ['<', '>', ':', '"', '|', '?', '*']
+
+    /// The names Windows keeps for devices, whatever suffix they are given.
+    static let devices: String[] = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"]
+
     static fn fileNameProblem(_ name: String) -> String? {
         if name.isEmpty {
             return "a file needs a name"
@@ -1245,6 +1283,18 @@ struct SourceGenerators {
             if c.codePoint < 0x20 || (c.codePoint >= 0x7F && c.codePoint < 0xA0) {
                 return "a name cannot have control characters in it"
             }
+
+            // Windows's rules, on every system: a generator that works on one
+            // works on all.
+            if SourceGenerators.barredFromNames.contains(c) {
+                return "Windows allows no '\(c)' in a file's name"
+            }
+        }
+
+        // A device whatever follows its first '.': 'con.sb', 'con.x.sb'.
+        let device = (name.split(".", omittingEmpty: false)[0]).trimmed().uppercased()
+        if SourceGenerators.devices.contains(device) {
+            return "'\(device)' names a device on Windows, not a file"
         }
 
         return none

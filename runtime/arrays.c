@@ -425,7 +425,6 @@ typedef struct RegionArray {
     SableArray array;
     SableRegion *region;
     struct RegionArray *older, *newer; // the region's list of them
-    int64_t depth;                     // how many nested blocks of the region were open when it was made
 } RegionArray;
 
 static void share_copy(SableArray *copy, const SableArray *array);
@@ -461,12 +460,9 @@ static void region_array_move_out(RegionArray *held) {
     array->elements = own;
 }
 
-// Those made in the blocks being closed are the newest: a block's arrays
-// are made after its encloser's, and those of a block closed before it have
-// left already.
-static void region_arrays_leave(SableRegion *region, int64_t depth) {
+static void region_arrays_leave(SableRegion *region) {
     bool moved = false;
-    while (region->arrays != NULL && region->arrays->depth > depth) {
+    while (region->arrays != NULL) {
         RegionArray *held = region->arrays;
         region_array_move_out(held);
         region_array_forget(held);
@@ -476,6 +472,25 @@ static void region_arrays_leave(SableRegion *region, int64_t depth) {
     // Before the region's memory goes.
     if (__builtin_expect(moved && tracking, 0)) {
         walks_passed();
+    }
+}
+
+// A block's arrays made its pool's, whose memory they are in from now on.
+static void region_arrays_give(SableRegion *region, SableRegion *to) {
+    RegionArray *last = NULL;
+    for (RegionArray *held = region->arrays; held != NULL; held = held->older) {
+        held->region = to;
+        last = held;
+    }
+
+    if (last != NULL) {
+        last->older = to->arrays;
+        if (to->arrays != NULL) {
+            to->arrays->newer = last;
+        }
+
+        to->arrays = region->arrays;
+        region->arrays = NULL;
     }
 }
 
@@ -500,7 +515,7 @@ static int64_t region_size(int64_t size) {
 
 // Room for 'size' bytes of elements in the region: none for none.
 static char *region_elements(SableRegion *region, int64_t size) {
-    char *elements = size == 0 ? NULL : sable_region_alloc(region, region_size(size), NULL);
+    char *elements = size == 0 ? NULL : sable_region_alloc(region, region_size(size), NULL, NULL);
     if (__builtin_expect(tracking && elements != NULL, 0)) {
         memset(elements, 0, (size_t)size); // as buffer_alloc_observed's
     }
@@ -513,7 +528,6 @@ static SableArray *region_array_make(SableRegion *region, const SableMetadata *t
     RegionArray *held = sable_alloc(type, (int64_t)sizeof(RegionArray));
     held->array.header.flags |= SABLE_REGION_ELEMENTS;
     held->region = region;
-    held->depth = region->mark_count;
     held->older = region->arrays;
     if (held->older != NULL) {
         held->older->newer = held;
@@ -576,15 +590,15 @@ static bool region_grow_in_place(SableRegion *region, char *at, int64_t old, int
 
 // A region array's elements given room for 'size' bytes, keeping the first
 // 'old': where it is, when it is the last thing in the region and there is
-// room after it; else a new block of the region, the old one left to it; or, in a nested
-// block opened since the array was made, the heap's, as the block gives
+// room after it; else a new block of the region, the old one left to it; or,
+// while the region is lent to a nested block, the heap's, as the block gives
 // back its memory before the array goes.
 static char *region_array_grow(SableArray *array, int64_t old, int64_t size) {
     RegionArray *held = (RegionArray *)array;
     SableRegion *region = held->region;
     int64_t kept = old < size ? old : size;
     char *grown;
-    if (region->mark_count != held->depth) {
+    if (region->lent != NULL) {
         grown = buffer_alloc(size);
         region_array_forget(held);
     } else if (region_grow_in_place(region, array->elements, old, region_size(size))) {
@@ -1349,6 +1363,32 @@ SableArray *sable_array_of_slice(SableArray *buffer, int64_t start, int64_t coun
     copy->elements = buffer_alloc(count * size);
     elements_copy(type, copy->elements, buffer->elements + start * size, count);
 
+    return copy;
+}
+
+// The run of a slice whose elements' bytes are to be seen as another type's,
+// for which they are not aligned where they are: in a buffer of its own,
+// aligned for any. What is in the frame (an inline array lent), a text's
+// bytes and a small block of the heap may be so; a slice is a value, and one
+// written is stored back. C's memory is refused: what is written through the
+// view is to be written there.
+SableArray *sable_slice_aligned(SableArray *buffer, int64_t start, int64_t count, const SableMetadata *type) {
+    if (is_foreign(buffer) && !((ForeignArray *)buffer)->owned) {
+        trap_here("a slice of C's memory reinterpreted as a type it is not aligned for");
+    }
+
+    // A block of a multiple of 16 bytes is aligned to 16.
+    int64_t size = type->element_size;
+    int64_t capacity = count;
+    while (capacity * size % 16 != 0) {
+        capacity++;
+    }
+
+    SableArray *copy = array_alloc(type);
+    copy->capacity = capacity;
+    copy->count = count;
+    copy->elements = buffer_alloc(capacity * size);
+    memcpy(copy->elements, buffer->elements + start * size, (size_t)(count * size));
     return copy;
 }
 

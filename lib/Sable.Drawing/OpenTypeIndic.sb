@@ -133,21 +133,21 @@ struct IndicPlan {
     }
 
     /// Whether a lookup of `lookups` would substitute the `count` glyphs
-    /// `a`, `b` and `c`.
-    fn substitutes(_ lookups: LayoutLookup[:], _ count: Int, _ a: Int, _ b: Int, _ c: Int = 0) -> Bool {
+    /// `a`, `b` and `c`, each rule asked taken from `work`.
+    fn substitutes(_ lookups: LayoutLookup[:], _ count: Int, _ a: Int, _ b: Int, _ work: inout Int, _ c: Int = 0) -> Bool {
         guard let t = table else { return false }
-        return wouldSubstitute(t.data, lookups, IndicSequence(count: count, a: a, b: b, c: c), zeroContext: zeroContext)
+        return wouldSubstitute(t.data, lookups, IndicSequence(count: count, a: a, b: b, c: c), zeroContext: zeroContext, &work)
     }
 
     /// The position the font gives the consonant: below the base where
     /// `blwf` or `vatu` makes a form of it and a virama (in either order),
     /// after it where `pstf` or `pref` does, else the base's.
-    fn consonantPosition(_ consonant: Int) -> Int {
-        if substitutes(blwf, 2, virama, consonant) || substitutes(blwf, 2, consonant, virama) || substitutes(vatu, 2, virama, consonant) || substitutes(vatu, 2, consonant, virama) {
+    fn consonantPosition(_ consonant: Int, _ work: inout Int) -> Int {
+        if substitutes(blwf, 2, virama, consonant, &work) || substitutes(blwf, 2, consonant, virama, &work) || substitutes(vatu, 2, virama, consonant, &work) || substitutes(vatu, 2, consonant, virama, &work) {
             return positionBelowC
         }
 
-        if substitutes(pstf, 2, virama, consonant) || substitutes(pstf, 2, consonant, virama) || substitutes(pref, 2, virama, consonant) || substitutes(pref, 2, consonant, virama) {
+        if substitutes(pstf, 2, virama, consonant, &work) || substitutes(pstf, 2, consonant, virama, &work) || substitutes(pref, 2, virama, consonant, &work) || substitutes(pref, 2, consonant, virama, &work) {
             return positionPostC
         }
 
@@ -171,14 +171,21 @@ struct IndicSequence {
 /// single, multiple, alternate or reverse chained substitution of the one
 /// glyph, a ligature of them all, or a context rule whose input is them
 /// (and, `zeroContext`, a chained one of no backtrack and no lookahead).
-fn wouldSubstitute(_ data: LayoutBytes, _ lookups: LayoutLookup[:], _ glyphs: IndicSequence, zeroContext: Bool) -> Bool {
+/// Each subtable and rule asked is taken from `work`; none left, it would
+/// not.
+fn wouldSubstitute(_ data: LayoutBytes, _ lookups: LayoutLookup[:], _ glyphs: IndicSequence, zeroContext: Bool, _ work: inout Int) -> Bool {
     if glyphs.count == 0 {
         return false
     }
 
     for lookup in lookups {
         for s in lookup.subtables {
-            if subtableWouldSubstitute(data, lookup.type, s, glyphs, zeroContext) {
+            work -= 1
+            if work <= 0 {
+                return false
+            }
+
+            if subtableWouldSubstitute(data, lookup.type, s, glyphs, zeroContext, &work) {
                 return true
             }
         }
@@ -187,7 +194,7 @@ fn wouldSubstitute(_ data: LayoutBytes, _ lookups: LayoutLookup[:], _ glyphs: In
     return false
 }
 
-fn subtableWouldSubstitute(_ data: LayoutBytes, _ type: Int, _ s: Int, _ glyphs: IndicSequence, _ zeroContext: Bool) -> Bool {
+fn subtableWouldSubstitute(_ data: LayoutBytes, _ type: Int, _ s: Int, _ glyphs: IndicSequence, _ zeroContext: Bool, _ work: inout Int) -> Bool {
     let count = glyphs.count
     let format = data.u16(s)
     if type == 1 || type == 2 || type == 3 || type == 8 {
@@ -202,6 +209,11 @@ fn subtableWouldSubstitute(_ data: LayoutBytes, _ type: Int, _ s: Int, _ glyphs:
 
         let set = s + data.u16(s + 6 + 2 * covered)
         for r in 0..<data.u16(set) {
+            work -= 1
+            if work <= 0 {
+                return false
+            }
+
             let ligature = set + data.u16(set + 2 + 2 * r)
             if data.u16(ligature + 2) == count && sequenceMatches(data, glyphs, ligature + 4, 0, 0, 0) {
                 return true
@@ -256,6 +268,11 @@ fn subtableWouldSubstitute(_ data: LayoutBytes, _ type: Int, _ s: Int, _ glyphs:
     let ruleSet = s + data.u16(setsAt + 2 + 2 * chosen)
     let mode = format == 2 ? 1 : 0
     for r in 0..<data.u16(ruleSet) {
+        work -= 1
+        if work <= 0 {
+            return false
+        }
+
         let rule = ruleSet + data.u16(ruleSet + 2 + 2 * r)
         if type == 5 {
             if data.u16(rule) == count && sequenceMatches(data, glyphs, rule + 4, mode, 0, classDef) {
@@ -334,11 +351,11 @@ fn moveGlyphForward(_ glyphs: inout LayoutGlyph[], from: Int, to: Int) {
 /// The Indic shaper's first reordering: each consonant's position asked of
 /// the font, the broken syllables given dotted circles, and each syllable
 /// but a symbol's and another script's reordered.
-fn reorderIndic(_ glyphs: inout LayoutGlyph[], _ plan: IndicPlan, broken: Bool, _ font: Font) {
+fn reorderIndic(_ glyphs: inout LayoutGlyph[], _ plan: IndicPlan, broken: Bool, _ font: Font, _ work: inout Int) {
     if plan.virama != 0 {
         for i in 0..<glyphs.count {
             if glyphs[i].position == positionBaseC {
-                glyphs[i].position = plan.consonantPosition(glyphs[i].glyph)
+                glyphs[i].position = plan.consonantPosition(glyphs[i].glyph, &work)
             }
         }
     }
@@ -353,14 +370,14 @@ fn reorderIndic(_ glyphs: inout LayoutGlyph[], _ plan: IndicPlan, broken: Bool, 
         let end = syllableEnd(glyphs, start)
         let kind = glyphs[start].syllable & 0xF
         if kind == 0 || kind == 1 || kind == 2 || kind == 4 {
-            reorderIndicSyllable(&glyphs, plan, start, end)
+            reorderIndicSyllable(&glyphs, plan, start, end, &work)
         }
 
         start = end
     }
 }
 
-fn reorderIndicSyllable(_ glyphs: inout LayoutGlyph[], _ plan: IndicPlan, _ start: Int, _ end: Int) {
+fn reorderIndicSyllable(_ glyphs: inout LayoutGlyph[], _ plan: IndicPlan, _ start: Int, _ end: Int, _ work: inout Int) {
     if plan.script == kannadaTag && start + 3 <= end && isIndicOneOf(glyphs[start], 1 << 15) && isIndicOneOf(glyphs[start + 1], 1 << 4) && isIndicOneOf(glyphs[start + 2], 1 << 6) {
         // Kannada's Ra, halant and zero width joiner is a Ra and halant
         // after the joiner.
@@ -375,7 +392,7 @@ fn reorderIndicSyllable(_ glyphs: inout LayoutGlyph[], _ plan: IndicPlan, _ star
     var hasReph = false
     var limit = start
     if plan.hasRepha && start + 3 <= end && ((plan.rephMode == 0 && !isIndicJoiner(glyphs[start + 2])) || (plan.rephMode == 1 && glyphs[start + 2].category == categoryJoiner)) {
-        if plan.substitutes(plan.rphf, 2, glyphs[start].glyph, glyphs[start + 1].glyph) || (plan.rephMode == 1 && plan.substitutes(plan.rphf, 3, glyphs[start].glyph, glyphs[start + 1].glyph, glyphs[start + 2].glyph)) {
+        if plan.substitutes(plan.rphf, 2, glyphs[start].glyph, glyphs[start + 1].glyph, &work) || (plan.rephMode == 1 && plan.substitutes(plan.rphf, 3, glyphs[start].glyph, glyphs[start + 1].glyph, &work, glyphs[start + 2].glyph)) {
             limit += 2
             while limit < end && isIndicJoiner(glyphs[limit]) {
                 limit += 1
@@ -633,7 +650,7 @@ fn reorderIndicSyllable(_ glyphs: inout LayoutGlyph[], _ plan: IndicPlan, _ star
         // The first pair after the base that `pref` substitutes.
         i = base + 1
         while i + 1 < end {
-            if plan.substitutes(plan.pref, 2, glyphs[i].glyph, glyphs[i + 1].glyph) {
+            if plan.substitutes(plan.pref, 2, glyphs[i].glyph, glyphs[i + 1].glyph, &work) {
                 glyphs[i].mask |= indicPref
                 glyphs[i + 1].mask |= indicPref
                 break

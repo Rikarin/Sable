@@ -237,6 +237,53 @@ fn data(_ rows: U8[]) -> U8[] => chunk("IDAT", Zlib.compress(rows))
 
 fn iend() -> U8[] => chunk("IEND", [])
 
+/// The chunk with its CRC one bit off.
+fn damaged(_ chunk: U8[]) -> U8[] {
+    var bytes = chunk
+    bytes[bytes.count - 1] ^= 1
+    return bytes
+}
+
+@test
+fn pngPassesOverWhatIsNotItsPixels() throws(ImageError) {
+    let row = data([0, 7])
+    let gray = Rgba8(r: 7, g: 7, b: 7)
+    let long = Zlib.compress(U8[](repeating: 0, count: 200000))
+    let half = Zlib.compress([0, 7])
+    var followed = half
+    followed.append(0)
+    let read = [
+        // One byte more in the stream, very many, and one after its end.
+        (png([ihdr(1, 1), data([0, 7, 7]), iend()]), gray),
+        (png([ihdr(1, 1), chunk("IDAT", long), iend()]), Rgba8(r: 0, g: 0, b: 0)),
+        (png([ihdr(1, 1), chunk("IDAT", followed), iend()]), gray),
+        (png([ihdr(1, 1), chunk("IDAT", half), chunk("IDAT", [0]), iend()]), gray),
+        // Ancillary chunks of a wrong CRC, known and unknown.
+        (png([ihdr(1, 1), damaged(chunk("tEXt", [0x61, 0, 0x62])), row, iend()]), gray),
+        (png([ihdr(1, 1), damaged(chunk("tRNS", [0, 7])), row, damaged(chunk("quUx", [])), iend()]), gray),
+        // Transparency that does not fit.
+        (png([ihdr(1, 1), chunk("tRNS", [1]), row, iend()]), gray),
+        (png([ihdr(1, 1, color: 2), chunk("tRNS", [1]), data([0, 1, 2, 3]), iend()]), Rgba8(r: 1, g: 2, b: 3)),
+        (png([ihdr(1, 1, color: 6), chunk("tRNS", [1]), data([0, 1, 2, 3, 4]), iend()]), Rgba8(r: 1, g: 2, b: 3, a: 4)),
+        (png([ihdr(1, 1, color: 3), chunk("PLTE", [1, 2, 3]), chunk("tRNS", [1, 2]), data([0, 0]), iend()]), Rgba8(r: 1, g: 2, b: 3)),
+    ]
+    for (index, (bytes, pixel)) in read.enumerated() {
+        expect((try Png.decode(bytes) as Image<Rgba8>)[0, 0] == pixel, "the file \(index)")
+    }
+}
+
+@test
+fn pngsOfDamagedPixelsAreRefusedWhateverFollows() {
+    // The stream's checksum is wrong, though the chunk's CRC is right: with
+    // the row alone, with a byte more in the stream, and with one after it.
+    for (rows, after) in [([0, 7], []), ([0, 7, 7], []), ([0, 7], [0])] as (U8[], U8[])[] {
+        var stream = Zlib.compress(rows)
+        stream[stream.count - 1] ^= 1
+        stream.append(contentsOf: after)
+        expectThrows(ImageError.self) { _ = try Png.decode(png([ihdr(1, 1), chunk("IDAT", stream), iend()])) as Image<Rgba8> }
+    }
+}
+
 @test
 fn pngRefusesBrokenStructure() {
     let row = data([0, 7])
@@ -255,14 +302,14 @@ fn pngRefusesBrokenStructure() {
         (png([chunk("IHDR", [0, 0, 0, 1]), row, iend()]), .Corrupt("an IHDR of 4 bytes")),
         (png([ihdr(1, 1), chunk("PLTE", [1, 2, 3]), row, iend()]), .Corrupt("a palette of 3 bytes")),
         (png([ihdr(1, 1, color: 3), chunk("PLTE", [1, 2]), row, iend()]), .Corrupt("a palette of 2 bytes")),
-        (png([ihdr(1, 1, color: 3), chunk("PLTE", [1, 2, 3]), chunk("tRNS", [1, 2]), row, iend()]), .Corrupt("2 alphas for a palette of 1")),
-        (png([ihdr(1, 1), chunk("tRNS", [1]), row, iend()]), .Corrupt("a gray tRNS of 1 bytes")),
-        (png([ihdr(1, 1, color: 2), chunk("tRNS", [1]), row, iend()]), .Corrupt("an RGB tRNS of 1 bytes")),
-        (png([ihdr(1, 1, color: 6), chunk("tRNS", [1]), row, iend()]), .Corrupt("tRNS in an image with alpha")),
         (png([ihdr(1, 1), chunk("CgBI", []), row, iend()]), .Unsupported("the critical chunk CgBI")),
         (png([ihdr(1, 1), data([5, 7]), iend()]), .Corrupt("a row of filter 5")),
         (png([ihdr(1, 1), data([0]), iend()]), .Truncated),
-        (png([ihdr(1, 1), data([0, 7, 7, 7]), iend()]), .Corrupt("more data than the image holds")),
+        (png([damaged(ihdr(1, 1)), row, iend()]), .Corrupt("the CRC of chunk IHDR")),
+        (png([ihdr(1, 1, color: 3), damaged(chunk("PLTE", [1, 2, 3])), row, iend()]), .Corrupt("the CRC of chunk PLTE")),
+        (png([ihdr(1, 1), damaged(row), iend()]), .Corrupt("the CRC of chunk IDAT")),
+        (png([ihdr(1, 1), row, damaged(iend())]), .Corrupt("the CRC of chunk IEND")),
+        (png([damaged(chunk("tEXt", [0x61, 0])), ihdr(1, 1), row, iend()]), .Corrupt("tEXt before IHDR")),
         (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0x63]), iend()]), .Truncated),
         (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0xFF, 0xFF]), iend()]), .Corrupt("the data is corrupt: a block of no known type")),
         (png([ihdr(2, 1, color: 3), chunk("PLTE", [1, 2, 3]), data([0, 0, 1]), iend()]), .Corrupt("color 1 of a palette of 1")),
@@ -393,6 +440,18 @@ fn bmpReadsRunLengths() throws(ImageError) {
 }
 
 @test
+fn bmpsRunLengthsTakeNoMoreThanThePixelsAskedFor() {
+    // Of the 262,144 bytes the limit is asked of, not four times as many
+    // again for the colors.
+    let bytes = bitmap(512, 512, 8, compression: 1, palette: gray4, rows: [3, 2, 0, 1])
+    let limits = ImageLimits(maximumBytes: 512 * 512)
+    var image: Image<L8>? = none
+    let made = bytesMade { image = try? Bmp.decode(bytes, limits: limits) }
+    expect(image?[2, 511] == L8(value: 2) && image?[3, 511] == L8(value: 0))
+    expect(made < 2 * 512 * 512, "\(made) bytes")
+}
+
+@test
 fn bmpRefusesWhatItCannotRead() {
     let cases: (U8[], ImageError)[] = [
         ([0x42], .UnknownFormat),
@@ -439,12 +498,48 @@ fn formatsAreDetectedNamedAndSaved() throws {
     expect(expectThrows(ImageError.self) { try img.save(dir.path.appending("no/such/dir.png")) } != none)
 }
 
+@test(arguments: [(ImageFormat.Ico, 256), (.Cur, 256), (.WebP, 16384), (.Jpeg, 65535), (.Gif, 65535)])
+fn anImageLargerThanItsFormatHoldsIsNotSaved(_ format: ImageFormat, _ most: Int) throws {
+    assertEqual(format.maximumSide, most)
+    expect(format.holds(Size(width: most, height: 1)) && format.holds(Size(width: 1, height: most)))
+    expect(!format.holds(Size(width: most + 1, height: 1)) && !format.holds(Size(width: 1, height: most + 1)))
+    let dir = try Temp.directory()
+    let path = dir.path.appending("a.\(format.fileExtension)")
+    let wide = Image(width: most + 1, height: 1, fill: L8(value: 7))
+    expectThrows(ImageError.TooLarge(width: most + 1, height: 1)) { try wide.save(path) }
+    let high = Image(width: 1, height: most + 1, fill: L8(value: 7))
+    expectThrows(ImageError.TooLarge(width: 1, height: most + 1)) { try high.save(path) }
+    expect(expectThrows(ImageError.self) { _ = try Image<L8>.load(path) } != none, "a file was left")
+    if format != .WebP {
+        let held = Image(width: 1, height: most, fill: L8(value: 7))
+        try held.save(path)
+        assertEqual(try Image<L8>.load(path).size, held.size)
+    }
+}
+
+@test(arguments: [(0, 0), (0, 3), (3, 0)])
+fn anEmptyImageIsSavedOnlyWhereItCanBeRead(_ width: Int, _ height: Int) throws {
+    let empty = Image(width: width, height: height, fill: Rgb8(r: 1, g: 2, b: 3))
+    let dir = try Temp.directory()
+    for format in [ImageFormat.Png, .Bmp, .Jpeg, .WebP, .Ico, .Cur, .Tiff] {
+        expect(!format.holds(empty.size))
+        expectThrows(ImageError.Unsupported("an image of \(width) by \(height) as \(format)")) { try empty.save(dir.path.appending("a"), format: format) }
+    }
+
+    for format in [ImageFormat.Qoi, .Gif] {
+        expect(format.holds(empty.size))
+        let path = dir.path.appending("b.\(format.fileExtension)")
+        try empty.save(path)
+        assertEqual(try Image<Rgb8>.load(path).size, empty.size)
+    }
+}
+
 @test
 fn errorsSayWhatWentWrong() {
     assertEqual(ImageError.Corrupt("x").description(), "the image is corrupt: x")
     assertEqual(ImageError.Truncated.description(), "the image ends before its data does")
     assertEqual(ImageError.Unsupported("y").description(), "the image needs what is not supported: y")
-    assertEqual(ImageError.TooLarge(width: 1, height: 2).description(), "an image of 1 by 2 is more than the limits allow")
+    assertEqual(ImageError.TooLarge(width: 1, height: 2).description(), "an image of 1 by 2 is more than the limits or the format allow")
     assertEqual(ImageError.Io("z").description(), "the file could not be used: z")
     assertEqual(ImageError.UnknownFormat.description(), "the bytes are of no image format known")
 }

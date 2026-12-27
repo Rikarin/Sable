@@ -15,7 +15,9 @@ import Sable.Transactions
 /// too long, or older than its lifetime, closed as the pool comes upon it;
 /// one that comes back broken, closed, or with a transaction or rows still
 /// open, dropped; `drain()` closes it and waits for every connection to
-/// come back. How it pools them is its `PoolOptions`, or, where it is given
+/// come back. Where all are lent and none comes back within the options'
+/// wait timeout (15 seconds, unless they say another), what waits for one
+/// throws. How it pools them is its `PoolOptions`, or, where it is given
 /// none, what the connection string says of it (`Max Pool Size=10`,
 /// `Pooling=false`). Time is the clock's, so a test passes a `TestClock`.
 ///
@@ -105,7 +107,8 @@ public final class DataSource: StatementRunner {
         let enlisted = EnlistedConnections()
         self.enlisted = enlisted
         pool = AsyncPool(
-            maximumCount: options.maximumCount, minimumCount: options.minimumCount, idleTimeout: options.idleTimeout, maximumLifetime: options.maximumLifetime, clock: clock,
+            maximumCount: options.maximumCount, minimumCount: options.minimumCount, idleTimeout: options.idleTimeout, maximumLifetime: options.maximumLifetime,
+            waitTimeout: options.waitTimeout, clock: clock,
             create: {
                 let connection = try await Connection.open(driver, connectionString)
                 connection.keeper = enlisted
@@ -145,7 +148,9 @@ public final class DataSource: StatementRunner {
     /// enlisted in it, if there is one; or else an idle one, or one opened
     /// now if there is room, or else the first to come back. Throws what
     /// opening one throws, `CancellationError` if the task is canceled while
-    /// it waits, and `PoolClosedError` once the data source is closed.
+    /// it waits, a `DataError` of kind `.Connection` if none came back within
+    /// the options' `waitTimeout`, and `PoolClosedError` once the data source
+    /// is closed.
     ///
     /// ```sable
     /// let source = DataSource(driver: TestDriver(), connectionString: ConnectionString(), options: PoolOptions(maximumCount: 1))
@@ -160,7 +165,11 @@ public final class DataSource: StatementRunner {
         }
 
         observe()
-        return ConnectionLease(try await pool.rent(), enlisted)
+        do {
+            return ConnectionLease(try await pool.rent(), enlisted)
+        } catch let error as PoolExhaustedError {
+            throw DataError(.Connection, "all \(error.maximumCount) connections of the pool are lent, and none came back in \(error.waited): one may never be given back, or Maximum Pool Size or Timeout is too low")
+        }
     }
 
     fn observe() {

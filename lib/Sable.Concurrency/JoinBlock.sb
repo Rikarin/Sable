@@ -38,19 +38,28 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
     /// A block pairing its targets' items, each holding at most so many
     /// (none: as many as come), as many pairs as that held not yet taken.
     public init(capacity: Int? = none) {
-        let outlet = BlockOutlet<(A, B)>(capacity, toEvery: false)
+        // Nobody takes its pairs: the task stops, whatever it waits for.
+        let running = Mutex<Task<Void>?>(none)
+        let outlet = BlockOutlet<(A, B)>(capacity, toEvery: false, onAbandon: { running.withLock { $0 }?.cancel() })
         self.outlet = outlet
-        let pairing = JoinPairing(outlet)
+        let pairing = JoinPairing(outlet, running)
         self.pairing = pairing
-        taker = OutletTaker(outlet, ends: { pairing.abandon() })
-        first = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
-        second = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
+        taker = OutletTaker(outlet)
+        first = BufferBlock(pairedIn: capacity, faulted: { pairing.stop($0) })
         // Not the targets themselves, which complete as they are let go of.
         let first = self.first.items
+        // With the second over there are no more pairs, though the task below
+        // wait for a first: it finds that one ended, or looks itself.
+        second = BufferBlock(pairedIn: capacity, faulted: { pairing.stop($0) }, completed: { outlet in
+            if outlet.isOver {
+                first.complete()
+            }
+        })
+
         let second = self.second.items
         let task = Task.detached {
             do {
-                while true {
+                while !second.outlet.isOver {
                     guard let a = try await first.outlet.receive() else {
                         break
                     }
@@ -107,7 +116,8 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
     public var failure: (any Error)? => pairing.status.failure
 
     /// Waits until the block has paired all it can and its pairs are
-    /// taken; throws what it faulted with.
+    /// taken; throws what it faulted with, and `CancellationError` if the
+    /// task is canceled as it waits: the block goes on.
     public fn completion() async throws {
         try await pairing.status.completion(outlet.drained)
     }
@@ -118,7 +128,7 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
         where Target.Input == (A, B), Target: Sendable {
         let (first, second, pairing) = (self.first.items, self.second.items, self.pairing)
         let options = DataflowLinkOptions { propagateCompletion: propagateCompletion, maxMessages: maxMessages }
-        outlet.link(DataflowLink(target, options, accepts), taker: taker, fault: { error in
+        outlet.link(DataflowLink(target, options, accepts), fault: { error in
             if pairing.stop(error) {
                 first.fault(error)
                 second.fault(error)
@@ -147,10 +157,10 @@ final class JoinPairing<Pair: Sendable> {
     let status: BlockStatus
     let task: Mutex<Task<Void>?>
 
-    init(_ outlet: BlockOutlet<Pair>) {
+    init(_ outlet: BlockOutlet<Pair>, _ task: Mutex<Task<Void>?>) {
         self.outlet = outlet
         status = BlockStatus()
-        task = Mutex(none)
+        self.task = task
     }
 
     // Whether it was this that stopped it.
@@ -163,11 +173,6 @@ final class JoinPairing<Pair: Sendable> {
         outlet.finish(error)
         task.withLock { $0 }?.cancel()
         return true
-    }
-
-    // Nobody takes its pairs: the task stops, whatever it waits for.
-    fn abandon() {
-        task.withLock { $0 }?.cancel()
     }
 
     // The task is done, and let go: it holds the targets, which hold this.

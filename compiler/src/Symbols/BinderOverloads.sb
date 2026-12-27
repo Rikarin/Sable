@@ -714,6 +714,16 @@ extension Binder {
         return Binder.isDottedName(access.expression.node)
     }
 
+    /// An argument that is a generic call bound as a question, which waits
+    /// for its parameter ('bindArgument').
+    fn isOpenArgument(_ argument: BoundExpression) -> Bool {
+        guard !openCalls.isEmpty, let syntax = ExpressionSyntax.cast(argument.syntax) else {
+            return false
+        }
+
+        return isOpenCall(syntax) && TypeSubstitution.containsError(argument.type)
+    }
+
     /// An argument whose error type only stands in until a candidate types
     /// it: a closure not bound yet, or a tuple whose only errors are
     /// 'none's and '[]'s, as in '("a", none)'. It is no error of its own.
@@ -1773,7 +1783,33 @@ extension Binder {
         return named.typeArguments.isEmpty && !named.typeParameters.isEmpty
     }
 
+    /// A generic call whose arguments leave open what it gives,
+    /// '[1].collect()', where 'wanted' is wanted: bound again with that, it
+    /// costs a literal's typing, and an optional's wrapping where that is
+    /// wanted.
+    fn classifyOpenCall(_ syntax: ExpressionSyntax, _ wanted: TypeSymbol) -> ConversionKind? {
+        let node = syntax.node
+        let alone = bound[node] as? BoundExpression
+        let before = diagnosticBag.suppressedErrors
+        let again = speculate(syntax, wanted)
+        let failed = diagnosticBag.suppressedErrors != before
+        diagnosticBag.suppressedErrors = before
+        if let own = alone {
+            bound[node] = own
+        }
+
+        if failed || again.hasError || TypeSubstitution.containsError(again.type) || conversions.classify(again.type, wanted, false) == none {
+            return none
+        }
+
+        return wanted is OptionalTypeSymbol ? .OptionalWrap : .LiteralTyping
+    }
+
     fn classifyPart(_ written: ExpressionSyntax, _ wanted: TypeSymbol) -> ConversionKind? {
+        if isOpenCall(written) {
+            return classifyOpenCall(written, wanted)
+        }
+
         let syntax = Binder.unparenthesized(written)
         let node = syntax.node
         let target = Binder.expand(wanted)
@@ -2189,7 +2225,7 @@ extension Binder {
         // '[]' not bound yet stands in with an error type, and is no error.
         var argumentError = false
         for argument in arguments {
-            if TypeSubstitution.containsError(argument.type) && !Binder.waitsForItsType(argument) {
+            if TypeSubstitution.containsError(argument.type) && !Binder.waitsForItsType(argument) && !isOpenArgument(argument) {
                 argumentError = true
             }
         }
@@ -2601,7 +2637,21 @@ extension Binder {
                 return reject(lentMisfit("\(what) \(i + first)", arguments[i], wanted, "'\(parameter.name)'"))
             }
 
+            // A generic call that waits for this parameter to say what it
+            // gives: where it cannot give that, this is chosen only when
+            // nothing else fits, and the call then says why.
+            let isOpen = isOpenArgument(arguments[i])
+            if isOpen && (Binder.mentionsUnsettled(wanted, candidate.typeParameters, substitution) || Binder.mentionsUnsettled(wanted, ownerTypeParameters, substitution)) {
+                continue
+            }
+
             let byContext = classifyByContext(arguments[i], wanted)
+            if isOpen && byContext == none {
+                cost += Binder.misshapenArgumentCost
+                noneMisfit = noneMisfit ?? "\(what) \(i + first) is a call that cannot give what '\(parameter.name)' takes, '\(wanted.toDisplayString())'"
+                continue
+            }
+
             // '[ShaderStage.Vertex, .Fragment]' is the flags of the enum its
             // elements are of, and of no other.
             if byContext == none, let flagsSyntax = ExpressionSyntax.cast(arguments[i].syntax), isFlagsLiteral(flagsSyntax, wanted) {
@@ -3006,7 +3056,8 @@ extension Binder {
             return Binder.resemblesFunction(optional.underlyingType)
         }
 
-        return false
+        // One made from a closure ('FromExpression') takes one as well.
+        return Binder.functionOf(type) != none
     }
 
     /// Whether a type still names a parameter of the type a bare call
@@ -3067,6 +3118,10 @@ extension Binder {
     /// parameter's type.
     fn takesParameterType(_ syntax: ExpressionSyntax) -> Bool {
         let node = syntax.node
+        if isOpenCall(syntax) {
+            return true
+        }
+
         if LiteralExpressionSyntax.cast(node) != none {
             return false
         }

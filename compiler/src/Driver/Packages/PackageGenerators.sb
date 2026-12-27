@@ -2,7 +2,8 @@ module Main
 
 // src/Sable.Driver/Packages/PackageGenerators.cs: runs the generators a
 // package can see over its files (docs/08 §8.2), and writes what they
-// produce under 'target/generated/', where the build compiles it from.
+// produce under 'target/generated/', where a person or an editor reads it:
+// the build compiles the text it has in memory ('texts').
 //
 // Each package's generators run after its dependencies' (GeneratorEngine,
 // the C#'s Engine), so that its types resolve against their files and what
@@ -183,6 +184,25 @@ struct PackageGenerators {
     /// diagnostics LibraryGenerators.format maps by them.
     static let mapped: Mutex<Dictionary<String, SourceMapping[]>> = Mutex([:])
 
+    /// The text of each file this process's generators wrote, by its full
+    /// path: what is compiled. The files are for people and editors to read:
+    /// another command, of another profile or a language server, writes its
+    /// own there meanwhile, and takes away what it did not write (#3078).
+    static let texts: Mutex<Dictionary<String, String>> = Mutex([:])
+
+    /// The text of a file this process's generators wrote; none for another.
+    static fn textOf(_ path: String) -> String? {
+        if !path.contains(PackageGenerators.generatedName) {
+            return none
+        }
+
+        return PackageGenerators.texts.withLock({ $0.isEmpty ? none : $0[BuildScripts.systemSeparators(NativeBuild.fullPath(path))] })
+    }
+
+    /// Whether a source file of a package is there: on the disk, or written
+    /// by this process's generators.
+    static fn hasSource(_ path: String) -> Bool => PackageGenerators.textOf(path) != none || File.exists(path)
+
     /// The mappings of a generated file, by its path as a build names it.
     static fn mappingsOf(_ path: String) -> SourceMapping[] {
         let full = BuildScripts.systemSeparators(NativeBuild.fullPath(path))
@@ -230,9 +250,10 @@ struct PackageGenerators {
     /// A file of a package as PackageBuilder.parse gives it, but parsed only once
     /// something reads its nodes: a build whose generators' output is kept
     /// by its front key parses only the files that changed (GeneratorFrontKey).
-    static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimize: Bool) -> SourceFile {
+    /// 'forScript' as optionsFor's.
+    static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimize: Bool, forScript: Bool = false) -> SourceFile {
         let name = PackageGenerators.fileName(graph, pkg, path)
-        let options = PackageGenerators.optionsFor(graph, pkg, optimize)
+        let options = PackageGenerators.optionsFor(graph, pkg, optimize, forScript: forScript)
         let within = graph.embedsWithin(pkg, path)
         if let read = graph.reads {
             return read.file(name, options, pkg, path, embedsWithin: within)
@@ -247,12 +268,18 @@ struct PackageGenerators {
     static fn deferred(_ name: String, _ text: String, _ options: ParseOptions, _ pkg: ResolvedPackage, _ path: String, embedsWithin: PathBounds?) -> SourceFile =>
         SourceFile(deferred: name, text, options, packageName: pkg.name, workspace: pkg.ownWorkspace, directory: Path.directory(path), embedsWithin: embedsWithin)
 
-    /// How a package's files are parsed: for this machine, 'DEBUG' or
-    /// 'RELEASE', its features, and the attributes of the generators it can
-    /// see.
-    static fn optionsFor(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ optimize: Bool) -> ParseOptions {
-        let target = NativeTarget.host
+    /// How a package's files are parsed: for what the graph builds, whose
+    /// generators are given the code it compiles (#3075), or, 'forScript',
+    /// for this machine, which a build script runs on; 'DEBUG' or 'RELEASE',
+    /// its features, and the attributes of the generators it can see.
+    static fn optionsFor(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ optimize: Bool, forScript: Bool = false) -> ParseOptions {
+        let on = forScript ? none : graph.builds
+        let target = on ?? NativeTarget.host
         var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([optimize ? "RELEASE" : "DEBUG"]), features: Set(pkg.features))
+        if on != none {
+            options.minimumOs = target.minimumOs
+        }
+
         let (types, members) = PackageGenerators.attributesFor(graph, pkg)
         options.generatorAttributes = Set(types)
         options.generatorMemberAttributes = Set(members)
@@ -382,8 +409,13 @@ struct PackageGenerators {
         return inputs
     }
 
-    /// Where a package's generated files go: 'target/generated/<package>/'.
-    static fn generatedDirectory(_ workspace: Workspace, _ packageName: String) -> String => Path.join(Path.join(workspace.targetDirectory, PackageGenerators.generatedName), packageName)
+    /// Where a package's generated files go: 'target/generated/<package>/',
+    /// or those written for build scripts' libraries, under their 'place'. A
+    /// '/' in the name is '~', as in the tools' directories, so that no
+    /// package's is inside another's: 'org/name' in that of 'org', whose
+    /// build took its files away.
+    static fn generatedDirectory(_ workspace: Workspace, _ packageName: String, in place: String = PackageGenerators.generatedName) -> String =>
+        Path.join(Path.join(workspace.targetDirectory, place), packageName.replacing("/", with: "~"))
 
     static let generatedName: String = "generated"
 
@@ -399,7 +431,7 @@ struct PackageGenerators {
         let closure = graph.buildClosure(pkg.name)
         let engine = GeneratorEngine(graph, pkg.name, dev: false, { pkg in
             // Not what its own script wrote, over which no generator runs.
-            pkg.pkg.librarySources().map({ GeneratorPackageFile(tree: PackageGenerators.deferred(graph, pkg, $0, false), path: $0, isLibrary: true) })
+            pkg.pkg.librarySources().map({ GeneratorPackageFile(tree: PackageGenerators.deferred(graph, pkg, $0, false, forScript: true), path: $0, isLibrary: true) })
         }, { _ in false })
 
         // Without generators, nothing is asked of its runs: no key is made.
@@ -428,7 +460,7 @@ struct PackageGenerators {
                 written.insert(NativeBuild.fullPath(path))
             }
 
-            PackageGenerators.removeStale(Path.join(Path.join(graph.workspace.targetDirectory, engine.place), each.name), written)
+            PackageGenerators.removeStale(PackageGenerators.generatedDirectory(graph.workspace, each.name, in: engine.place), written)
         }
 
         var visible: GeneratorSet[] = []
@@ -465,14 +497,23 @@ struct PackageGenerators {
     }
 
     /// Writes the file only when its text changed, so that what reads its
-    /// time sees a change only when there is one.
-    static fn write(_ path: String, _ text: String) {
+    /// time sees a change only when there is one; and in one step, so that
+    /// nothing reads half of it. Why it could not be written, with its path;
+    /// none where it is there.
+    @discardable
+    static fn write(_ path: String, _ text: String) -> String? {
+        PackageGenerators.texts.withLock({ $0[BuildScripts.systemSeparators(NativeBuild.fullPath(path))] = text })
         if File.exists(path), let known = try? File.read(path), known == text {
-            return
+            return none
         }
 
-        _ = try? Directory.create(Path.directory(path), recursive: true)
-        _ = try? File.write(path, text)
+        do {
+            _ = try Directory.create(Path.directory(path), recursive: true)
+            try File.replaceContents(path, text, sync: false)
+            return none
+        } catch {
+            return "error: cannot write a generated file: \(error.description())"
+        }
     }
 
     /// Takes away what the generators wrote before and did not write this
@@ -753,10 +794,13 @@ final class GeneratorEngine {
             }
         }
 
-        let directory = Path.join(Path.join(graph.workspace.targetDirectory, place), name)
+        let directory = PackageGenerators.generatedDirectory(graph.workspace, name, in: place)
         for file in result.files {
             let path = Path.join(Path.join(directory, file.generator), file.fileName)
-            PackageGenerators.write(path, file.text)
+            if let problem = PackageGenerators.write(path, file.text) {
+                problems.append(problem)
+            }
+
             written.append((file: file, path: path))
             let tree = PackageGenerators.generatedTree(path, file, embedsWithin: graph.embedsWithin(pkg, path), inputs: pkg.pkg.directory)
             generatedTrees.append(tree)

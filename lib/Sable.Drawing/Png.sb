@@ -6,13 +6,23 @@ import Sable.Text
 
 /// Portable Network Graphics (W3C PNG, third edition; RFC 2083). It reads
 /// every color type at every bit depth the format allows, with a palette's
-/// or a color key's transparency (tRNS), and Adam7 interlacing, checking
-/// each chunk's CRC. An APNG reads as its default image with `decode`, and
+/// or a color key's transparency (tRNS), and Adam7 interlacing. An APNG reads as its default image with `decode`, and
 /// as its frames with `decodeAnimation`. `ImageInfo.read` gives its color
 /// chunks (iCCP's profile, sRGB, gAMA, cHRM) and its layout (`PngInfo`),
 /// and `imageData` its compressed rows as they are. It writes 8 bits a
 /// channel, or 16 for pixels of more, gray or color, with alpha where the
 /// pixels have it, each row with the filter that suits it best.
+///
+/// What the pixels are made of is held to its checks: a wrong CRC in a
+/// critical chunk (IHDR, PLTE, IDAT, IEND), an unknown critical chunk, a
+/// missing row, a wrong filter or a wrong checksum of the image data is an
+/// error. What is beside them is passed over where it is faulty, as libpng
+/// does: an ancillary chunk (tRNS and the color chunks among them) with a
+/// wrong CRC or a malformed content is taken as not there, and what follows
+/// the last row, in the zlib stream or after it, is ignored. The stream's
+/// checksum is still checked where it ends within 64 KiB of the last row.
+/// An animation is refused for a fault in any of its own chunks, though not
+/// its default image.
 ///
 /// ```sable
 /// let img = Image<Rgba8>(width: 4, height: 4) { x, y in Rgba8(r: U8(x * 60), g: U8(y * 60), b: 128, a: U8(255 - x)) }
@@ -783,7 +793,9 @@ struct PngHeader {
 
             let kind = bytes[at + 4..<at + 8]
             let data = bytes[at + 8..<at + 8 + length]
-            if Crc32.hash(bytes[at + 4..<at + 8 + length]) != readU32BigEndian(bytes, at + 8 + length) {
+            let intact = Crc32.hash(bytes[at + 4..<at + 8 + length]) == readU32BigEndian(bytes, at + 8 + length)
+            // An ancillary chunk, its first letter lower case, is passed over.
+            if !intact && (kind[0] & 0x20) == 0 {
                 throw .Corrupt("the CRC of chunk \(chunkName(kind))")
             }
 
@@ -791,6 +803,15 @@ struct PngHeader {
             let name = chunkName(kind)
             if first && name != "IHDR" {
                 throw .Corrupt("\(name) before IHDR")
+            }
+
+            if !intact {
+                if name == "acTL" || name == "fcTL" || name == "fdAT" {
+                    header.sawAnimationControl = header.sawAnimationControl || name == "acTL"
+                    header.fail("the CRC of chunk \(name)")
+                }
+
+                continue
             }
 
             match name {
@@ -810,7 +831,7 @@ struct PngHeader {
                         header.palette.append(Rgba8(r: data[i * 3], g: data[i * 3 + 1], b: data[i * 3 + 2], a: 255))
                     }
                 }
-                case "tRNS" => try header.readTransparency(data)
+                case "tRNS" => header.readTransparency(data)
                 case "iCCP" => header.readIcc(data, at - 4 - length, seenData || !header.palette.isEmpty)
                 case "sRGB" => {
                     if data.count == 1 && data[0] <= 3 && header.renderingIntent == none && !seenData && header.palette.isEmpty {
@@ -1043,32 +1064,17 @@ struct PngHeader {
         try limits.check(width: width, height: height, bytesPerPixel: pixelSize)
     }
 
-    mutating fn readTransparency(_ data: U8[:]) throws(ImageError) {
-        match colorType {
-            case 0 => {
-                if data.count != 2 {
-                    throw .Corrupt("a gray tRNS of \(data.count) bytes")
-                }
-
-                key = [readU16BigEndian(data, 0)]
+    /// tRNS, passed over where it does not fit the image: of a wrong length,
+    /// or in an image that has alpha.
+    mutating fn readTransparency(_ data: U8[:]) {
+        if colorType == 0 && data.count == 2 {
+            key = [readU16BigEndian(data, 0)]
+        } else if colorType == 2 && data.count == 6 {
+            key = [readU16BigEndian(data, 0), readU16BigEndian(data, 2), readU16BigEndian(data, 4)]
+        } else if colorType == 3 && data.count <= palette.count {
+            for i in 0..<data.count {
+                palette[i].a = data[i]
             }
-            case 2 => {
-                if data.count != 6 {
-                    throw .Corrupt("an RGB tRNS of \(data.count) bytes")
-                }
-
-                key = [readU16BigEndian(data, 0), readU16BigEndian(data, 2), readU16BigEndian(data, 4)]
-            }
-            case 3 => {
-                if data.count > palette.count {
-                    throw .Corrupt("\(data.count) alphas for a palette of \(palette.count)")
-                }
-
-                for i in 0..<data.count {
-                    palette[i].a = data[i]
-                }
-            }
-            case _ => throw .Corrupt("tRNS in an image with alpha")
         }
     }
 
@@ -1090,7 +1096,7 @@ struct PngHeader {
     var filterStride: Int => (channels * depth + 7) / 8
 
     /// The data decompressed: as much as every pass's rows need, and no
-    /// more, which bounds a bomb.
+    /// more, which bounds a bomb. What follows them is ignored.
     fn inflate(_ bytes: U8[:], _ data: Range<Int>[], limits: ImageLimits) throws(ImageError) -> U8[] {
         var expected = 0
         for pass in 0..<(interlaced ? 7 : 1) {
@@ -1108,19 +1114,26 @@ struct PngHeader {
 
         var raw = ByteBuffer()
         raw.reserveCapacity(expected)
+        var joined = ByteBuffer()
+        if data.count != 1 {
+            for range in data {
+                joined.write(bytes: bytes[range])
+            }
+        }
+
         do {
             let limit = DecompressionLimits(maximumLength: expected)
             if data.count == 1 {
                 try Zlib.decompress(bytes[data[0]], into: &raw, limits: limit)
             } else {
-                var joined = ByteBuffer()
-                for range in data {
-                    joined.write(bytes: bytes[range])
-                }
-
                 try Zlib.decompress(joined.bytes, into: &raw, limits: limit)
             }
         } catch {
+            // Every row may be there, and something after them.
+            if let rows = rowsAlone(data.count == 1 ? bytes[data[0]] : joined.bytes, expected) {
+                return rows
+            }
+
             throw match error {
                 case .Truncated     => .Truncated
                 case .LimitExceeded => .Corrupt("more data than the image holds")
@@ -1133,6 +1146,33 @@ struct PngHeader {
         }
 
         return raw.takeBytes()
+    }
+
+    /// The first so many bytes of a stream that goes on after them, or has
+    /// bytes after its end; none where they are not all there, or the stream
+    /// ends soon after them with a wrong checksum.
+    fn rowsAlone(_ stream: U8[:], _ expected: Int) -> U8[]? {
+        let decoder = ZlibDecoder()
+        var rows = ByteBuffer()
+        rows.reserveCapacity(expected)
+        do {
+            let step = try decoder.decompress(stream, into: &rows, limit: expected)
+            if rows.count < expected {
+                return none
+            }
+
+            if step.status != .Finished {
+                var surplus = ByteBuffer()
+                let rest = try decoder.decompress(stream[step.consumed...], into: &surplus, limit: 65536)
+                if rest.status != .Finished && surplus.count < 65536 {
+                    return none
+                }
+            }
+        } catch {
+            return none
+        }
+
+        return rows.takeBytes()
     }
 
     /// A sample of so many bits, the index'th of the row.

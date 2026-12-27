@@ -754,6 +754,12 @@ typedef struct Worker {
 static Turns main_turns; // the main thread's, with no pool
 static Worker *workers;
 static int worker_count = -1;        // -1 until the pool is started
+
+// The pool's workers: any thread may ask while another starts the pool.
+static inline int workers_running(void) {
+    return __atomic_load_n(&worker_count, __ATOMIC_ACQUIRE);
+}
+
 static _Thread_local Worker *current_worker;
 
 // Tasks made ready on the program's own thread while there is a pool: the
@@ -944,7 +950,7 @@ static void wake_reactor(void) {
 static void wake_main(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     // With no pool, the main thread may be the one in the reactor.
-    if (worker_count <= 0) {
+    if (workers_running() <= 0) {
         wake_reactor();
     }
 
@@ -1032,7 +1038,7 @@ static bool any_queued(void) {
         return true;
     }
 
-    for (int i = 0; i < worker_count; i++) {
+    for (int i = 0; i < workers_running(); i++) {
         if (own_queued(&workers[i]) > 0) {
             return true;
         }
@@ -1063,7 +1069,7 @@ static bool must_look(void) {
     }
 
     bool lone = false;
-    for (int i = 0; i < worker_count; i++) {
+    for (int i = 0; i < workers_running(); i++) {
         int64_t count = own_queued(&workers[i]);
         if (count > 1) {
             return true;
@@ -1165,7 +1171,7 @@ static void note_none(Worker *self) {
 // pool, the main thread.
 // Looked at after the task is queued, and a fence.
 static void wake_worker_fenced(void) {
-    if (worker_count <= 0) {
+    if (workers_running() <= 0) {
         wake_main();
         return;
     }
@@ -1275,7 +1281,7 @@ static SableTask *inject_take(int band, Worker *self) {
     spin_lock(&hot.inject_lock);
     SableTask *task = hot.inject_head[band];
     if (task != NULL) {
-        int64_t most = self != NULL ? hot.inject_count[band] / worker_count : 0;
+        int64_t most = self != NULL ? hot.inject_count[band] / workers_running() : 0;
         if (self != NULL && self->quick && most < QUICK_LEFT) {
             most = QUICK_LEFT;
         }
@@ -1403,7 +1409,7 @@ static void schedule_at(SableTask *task, bool behind, bool counted) {
     int band = band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED));
     if (current_worker != NULL && !behind) {
         deque_push(&current_worker->queues[band], task);
-    } else if (on_main_thread && !behind && worker_count > 0) {
+    } else if (on_main_thread && !behind && workers_running() > 0) {
         // Before it is there: a worker may take it at once.
         if (!counted) {
             active_begin();
@@ -1594,8 +1600,8 @@ static SableTask *find_work(Worker *self, bool patient) {
             }
         }
 
-        for (int i = 1; task == NULL && self != NULL && i < worker_count; i++) {
-            Deque *queue = &workers[(self->index + i) % worker_count].queues[band];
+        for (int i = 1; task == NULL && self != NULL && i < workers_running(); i++) {
+            Deque *queue = &workers[(self->index + i) % workers_running()].queues[band];
             if (patient || deque_count(queue) > 1) {
                 task = deque_take(queue);
                 if (task != NULL) {
@@ -1723,7 +1729,7 @@ static bool sleepers_add(SableTask *task) {
 static void sleep_sooner(void) {
     wake_timekeepers();
     leave_time();
-    if (worker_count <= 0) {
+    if (workers_running() <= 0) {
         mutex_lock(&park_lock);
         condition_broadcast(&main_condition);
         mutex_unlock(&park_lock);
@@ -2470,7 +2476,7 @@ static void executor_hold(SableExecutor *executor, SableTask *task) {
 // one waiting, it is tried again for a moment: a call to an actor is often
 // over before a task could be put to wait for it and woken.
 static bool executor_try_take(SableExecutor *executor, SableTask *task) {
-    for (int turn = 0; worker_count > 1 && turn < 4 && __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED) == EXECUTOR_HELD; turn++) {
+    for (int turn = 0; workers_running() > 1 && turn < 4 && __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED) == EXECUTOR_HELD; turn++) {
         for (int i = 0; i < (4 << turn); i++) {
             spin_pause();
         }
@@ -3498,7 +3504,7 @@ static void worker_main(void *argument) {
             // While tasks run, one worker watches; while none does, all park.
             // Not one that must be told first of a socket.
             int32_t unwatched = 0;
-            watches = worker_count > 1 && !none_active(__atomic_load_n(&hot.active, __ATOMIC_SEQ_CST))
+            watches = workers_running() > 1 && !none_active(__atomic_load_n(&hot.active, __ATOMIC_SEQ_CST))
                       && (__atomic_load_n(&hot.polling, __ATOMIC_SEQ_CST) != POLLING_NONE
                           || (__atomic_load_n(&waits.io_waiting, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&waits.background_waiting, __ATOMIC_SEQ_CST) == 0))
                       && __atomic_compare_exchange_n(&hot.watched, &unwatched, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
@@ -3609,7 +3615,7 @@ static void pool_start_once(void) {
     if (__builtin_expect(__atomic_load_n(&worker_count, __ATOMIC_ACQUIRE) < 0, 0)) {
         static SpinLock starting;
         spin_lock(&starting);
-        if (worker_count < 0) {
+        if (workers_running() < 0) {
             pool_start();
         }
 
@@ -3849,7 +3855,7 @@ bool sable_actor_hop(void *actor) {
         here = task->local->here;
     } else if (actor == NULL) {
         // Off the main thread, unless no other thread runs tasks.
-        here = !on_main_thread || worker_count <= 0 || task == &main_task;
+        here = !on_main_thread || workers_running() <= 0 || task == &main_task;
     } else if (actor == MAIN_ACTOR) {
         here = on_main_thread;
     } else if (executor_try_take(executor_of(actor), task)) {
@@ -4748,7 +4754,7 @@ void sable_tasks_drain(void) {
 }
 
 static void drain(void) {
-    if (worker_count < 0 && !__atomic_load_n(&threads_started, __ATOMIC_ACQUIRE)) {
+    if (workers_running() < 0 && !__atomic_load_n(&threads_started, __ATOMIC_ACQUIRE)) {
         return;
     }
 
@@ -5239,7 +5245,7 @@ int64_t sable_task_statistic(int64_t which) {
 static void report_tasks(void) {
     fprintf(stderr, "sable: tasks %lld, %lld at most at once, %lld dropped, %lld bytes each, %d workers, %lld actor holders escalated\n",
         (long long)thread_sum(offsetof(SableThread, tasks_spawned)), (long long)tasks_most, (long long)tasks_dropped, (long long)sizeof(SableTask),
-        worker_count < 0 ? 0 : worker_count, (long long)actor_escalations);
+        workers_running() < 0 ? 0 : workers_running(), (long long)actor_escalations);
     fprintf(stderr, "sable: wakes %lld of workers, %lld of the reactor, %lld of the main thread; %lld watches\n",
         (long long)worker_wakes, (long long)reactor_wakes, (long long)main_wakes, (long long)worker_watches);
     fprintf(stderr, "sable: locks found held %lld, slept for %lld\n", (long long)locks_contended, (long long)locks_slept);

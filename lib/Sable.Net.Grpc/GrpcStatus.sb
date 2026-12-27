@@ -22,13 +22,33 @@ public struct GrpcStatus: Error {
     public var message: String
 
     /// A `google.rpc.Status` in protobuf's binary format, if the server
-    /// sent one; `richDetails` reads it.
+    /// sent one; `detail` and `richDetails` read it.
     public var details: U8[]
 
     public init(_ code: GrpcStatusCode, _ message: String = "", details: U8[] = []) {
         self.code = code
         self.message = message
         self.details = details
+    }
+
+    /// One that says more: the messages, `GrpcDetails`' or the program's own,
+    /// are sent in a `google.rpc.Status` of the same code and message.
+    ///
+    /// ```sable
+    /// import Sable.Serialize.Protobuf
+    ///
+    /// var why = GrpcDetails.ErrorInfo()
+    /// why.reason = "STOCKOUT"
+    /// why.domain = "shop.example"
+    /// let status = GrpcStatus(.resourceExhausted, "none left", packing: [ProtoAny(packing: why)])
+    /// assert(status.detail(GrpcDetails.ErrorInfo.self)!.reason == "STOCKOUT")
+    /// ```
+    public init(_ code: GrpcStatusCode, _ message: String, packing details: ProtoAny[]) {
+        var status = GrpcDetails.Status()
+        status.code = .truncating(code.rawValue)
+        status.message = message
+        status.details = details
+        self.init(code, message, details: status.serializedBytes())
     }
 
     /// The status the trailer fields (or a trailers-only response's header
@@ -65,49 +85,43 @@ public struct GrpcStatus: Error {
         return message.isEmpty ? code.name : "\(code.name): \(message)"
     }
 
-    /// The details' messages, each a `google.protobuf.Any`: its type's URL
-    /// ("type.googleapis.com/google.rpc.ErrorInfo") and its bytes. None if
-    /// the details are not a `google.rpc.Status`.
+    /// The details' messages, each of a type its URL names, as it is packed;
+    /// `detail` reads one. None if the details are not a `google.rpc.Status`.
     ///
     /// ```sable
-    /// var entry = ProtoWriter()
-    /// entry.writeString(1, "type.googleapis.com/google.rpc.ErrorInfo")
-    /// entry.writeBytes(2, [0x0A, 0x01, 0x78])
-    /// var status = ProtoWriter()
-    /// status.writeInt32(1, 5)
-    /// status.writeBytes(3, entry.bytes)
-    /// let details = GrpcStatus(.notFound, details: status.bytes).richDetails()
-    /// assert(details.count == 1 && details[0].0 == "type.googleapis.com/google.rpc.ErrorInfo")
+    /// import Sable.Serialize.Protobuf
+    ///
+    /// var user = GrpcDetails.ResourceInfo()
+    /// user.resourceName = "users/7"
+    /// let details = GrpcStatus(.notFound, "no user 7", packing: [ProtoAny(packing: user)]).richDetails()
+    /// assert(details.count == 1 && details[0].typeName == "google.rpc.ResourceInfo")
     /// ```
-    public fn richDetails() -> (String, U8[])[] {
-        var found: (String, U8[])[] = []
-        var reader = ProtoReader(details)
-        do {
-            while let tag = try reader.next() {
-                if tag.field == 3 && tag.wire == .LengthDelimited {
-                    var entry = try reader.readMessage()
-                    var url = ""
-                    var value: U8[] = []
-                    while let inner = try entry.next() {
-                        if inner.field == 1 && inner.wire == .LengthDelimited {
-                            url = try entry.readString()
-                        } else if inner.field == 2 && inner.wire == .LengthDelimited {
-                            value = try entry.readBytes()
-                        } else {
-                            try entry.skip()
-                        }
-                    }
+    public fn richDetails() -> ProtoAny[] {
+        return (try? GrpcDetails.Status.parse(details))?.details ?? []
+    }
 
-                    found.append((url, value))
-                } else {
-                    try reader.skip()
-                }
+    /// The first of the details' messages that is of the type, one of
+    /// `GrpcDetails` or a message of the program's own; none if there is
+    /// none, or its bytes are not such a message.
+    ///
+    /// ```sable
+    /// import Sable.Serialize.Protobuf
+    /// import Sable.Time
+    ///
+    /// var wait = GrpcDetails.RetryInfo()
+    /// wait.retryDelay = ProtoDuration(.seconds(3))
+    /// let status = GrpcStatus(.unavailable, "busy", packing: [ProtoAny(packing: wait)])
+    /// assert(status.detail(GrpcDetails.RetryInfo.self)?.retryDelay?.duration == .seconds(3))
+    /// assert(status.detail(GrpcDetails.ErrorInfo.self) == none)
+    /// ```
+    public fn detail<M: ProtoCodable>(_ type: M.Type) -> M? {
+        for packed in richDetails() {
+            if packed.typeName == M.protoDescriptor.fullName {
+                return try? M.parse(packed.value)
             }
-        } catch {
-            return []
         }
 
-        return found
+        return none
     }
 
     /// The message as `grpc-message` carries it: percent-encoded, but for

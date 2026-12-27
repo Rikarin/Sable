@@ -686,3 +686,42 @@ fn openSslReadsSignersAddedAndTimestamped() throws {
     let verified = try Process.run("openssl", ["cms", "-verify", "-binary", "-inform", "DER", "-in", "\(directory.path)/signed.der", "-content", "\(directory.path)/content", "-CAfile", "\(directory.path)/root.crt"])
     expect(verified.succeeded && verified.output.utf8Bytes() == content)
 }
+
+// Whoever has one of two messages of one SHA-1 digest signed has the other
+// signed: the content's digest by it, or what is signed, each as it is
+// written, RSA's and EC's key identifiers standing for the digest's hash.
+@test(arguments: [
+    (true, HashAlgorithm.Sha1, ObjectIdentifier([1, 2, 840, 113549, 1, 1, 1]), SignatureAlgorithm.RsaPkcs1(.Sha1)),
+    (true, .Sha1, ObjectIdentifier([1, 2, 840, 113549, 1, 1, 5]), .RsaPkcs1(.Sha1)),
+    (true, .Sha256, ObjectIdentifier([1, 2, 840, 113549, 1, 1, 5]), .RsaPkcs1(.Sha1)),
+    (true, .Sha1, ObjectIdentifier([1, 2, 840, 113549, 1, 1, 11]), .RsaPkcs1(.Sha256)),
+    (false, .Sha1, ObjectIdentifier([1, 2, 840, 10045, 2, 1]), .Ecdsa(.Sha1)),
+    (false, .Sha1, ObjectIdentifier([1, 2, 840, 10045, 4, 1]), .Ecdsa(.Sha1)),
+])
+fn sha1IsTakenOnlyWhereItIsAskedFor(_ isRsa: Bool, _ hash: HashAlgorithm, _ identifier: ObjectIdentifier, _ algorithm: SignatureAlgorithm) throws {
+    let certificate = isRsa ? rsaCertificate : ecCertificate
+    let digest = hash.digest(of: content).bytes
+    let each: (U8[])[] = [try attributesOf(digest, dataType), []]
+    for attributes in each {
+        let signed = attributes.isEmpty ? content : attributes
+        let by: HashAlgorithm = algorithm == .RsaPkcs1(.Sha256) ? .Sha256 : .Sha1
+        let signature = match (rsaKey, ecKey) {
+            case (.Rsa(let rsa), .P256(let ec)) => isRsa ? rsa.sign(signed, padding: .Pkcs1(by)) : ec.sign(signed, hash: by).der
+            default                             => U8[]()
+        }
+
+        let der = try signedMessage(
+            content, dataType, signature, certificate, hash: hash == .Sha1 ? sha1Identifier : sha256Identifier, algorithm: identifier, attributes: attributes
+        )
+        let message = try CmsSignedData.parse(der: der)
+        expect(message.signers[0].signatureAlgorithm == algorithm)
+        let error = CertificateError.Unsupported(reason: "a signature by SHA-1, which is not taken unless it is asked for")
+        expectThrows(error) { _ = try message.verify() }
+        expect(try message.verify(allowsSha1: true) == [certificate])
+        expectThrows { _ = try message.verify(content: [1], allowsSha1: true) }
+        if !attributes.isEmpty {
+            expectThrows(error) { _ = try message.verify(digest: digest, hash: hash) }
+            expect(try message.verify(digest: digest, hash: hash, allowsSha1: true) == [certificate])
+        }
+    }
+}

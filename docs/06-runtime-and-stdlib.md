@@ -7023,7 +7023,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   `verify(digest:hash:)`), and verifies by issuer and
   serial or by key identifier; `addingSigner` signs a message once more, and
   `addingTimestamp` puts a timestamp of a signature into it, where
-  `CmsSigner.timestamp` has it. It encrypts by AES-GCM (AuthEnvelopedData,
+  `CmsSigner.timestamp` has it. A signature by SHA-1, the content's digest or
+  its own, is refused unless the caller asks for it (`allowsSha1:`), and so is
+  a timestamp of a digest by it. It encrypts by AES-GCM (AuthEnvelopedData,
   RFC 5083), or by AES-CBC for a receiver that asks it
   (`contentEncryption:`), and says of a message read which it is
   (`isAuthenticated`), to RSA (OAEP or

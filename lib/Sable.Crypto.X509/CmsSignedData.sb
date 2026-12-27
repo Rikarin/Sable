@@ -386,6 +386,13 @@ public struct CmsSignedData: Sendable {
     /// such attributes, with a content's type and digest among them, is an
     /// error too where it is signed without.
     ///
+    /// SHA-1 is Unsupported, as the content's digest and as the signature's,
+    /// however it is written: whoever can have one message signed can find
+    /// two of one SHA-1 digest, and have the signature of the other. For
+    /// messages from when it was in use, `allowsSha1` takes it; there is then
+    /// to be another reason to believe that the message is that old, such as a
+    /// timestamp by a better hash.
+    ///
     /// ```sable
     /// let key = EcdsaPrivateKey<P384>.generate().anyKey
     /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).selfSigned(with: key)
@@ -393,20 +400,20 @@ public struct CmsSignedData: Sendable {
     /// assert(message.signers[0].digestAlgorithm == .Sha384 && message.signers[0].signatureAlgorithm == .Ecdsa(.Sha384))
     /// assert((try! message.verify()) == [certificate])
     /// ```
-    public fn verify(content given: U8[]? = none, certificates extra: Certificate[:] = []) throws(CertificateError) -> Certificate[] {
+    public fn verify(content given: U8[]? = none, certificates extra: Certificate[:] = [], allowsSha1: Bool = false) throws(CertificateError) -> Certificate[] {
         guard let content = given ?? content else {
             throw .Invalid(reason: "a detached signature, and no content to check it with")
         }
 
-        return try verifyEach(extra) { (signer, certificate) throws(CertificateError) in try signer.check(content, contentType, certificate) }
+        return try verifyEach(extra, allowsSha1) { (signer, certificate) throws(CertificateError) in try signer.check(content, contentType, certificate) }
     }
 
     /// The same of content that is not at hand, but its digest by a hash,
     /// which has to be the one each signer has it by (`digestAlgorithm`). A
     /// signer without signed attributes signs the content, not a digest, and
-    /// is an error.
-    public fn verify(digest: U8[:], hash: HashAlgorithm, certificates extra: Certificate[:] = []) throws(CertificateError) -> Certificate[] {
-        return try verifyEach(extra) { (signer, certificate) throws(CertificateError) in
+    /// is an error. SHA-1 is Unsupported unless `allowsSha1`.
+    public fn verify(digest: U8[:], hash: HashAlgorithm, certificates extra: Certificate[:] = [], allowsSha1: Bool = false) throws(CertificateError) -> Certificate[] {
+        return try verifyEach(extra, allowsSha1) { (signer, certificate) throws(CertificateError) in
             if signer.digestAlgorithm != hash {
                 throw .Invalid(reason: "a digest by \(hash), where a signer's is by \(signer.digestAlgorithm)")
             }
@@ -419,7 +426,7 @@ public struct CmsSignedData: Sendable {
         }
     }
 
-    fn verifyEach(_ extra: Certificate[:], _ check: (CmsSigner, Certificate) throws(CertificateError) -> Void) throws(CertificateError) -> Certificate[] {
+    fn verifyEach(_ extra: Certificate[:], _ allowsSha1: Bool, _ check: (CmsSigner, Certificate) throws(CertificateError) -> Void) throws(CertificateError) -> Certificate[] {
         if signers.isEmpty {
             throw .Invalid(reason: "a CMS SignedData of no signer")
         }
@@ -428,6 +435,10 @@ public struct CmsSignedData: Sendable {
         all.append(contentsOf: extra)
         var found: Certificate[] = []
         for signer in signers {
+            if signer.usesSha1 && !allowsSha1 {
+                throw .Unsupported(reason: "a signature by SHA-1, which is not taken unless it is asked for")
+            }
+
             guard let certificate = signer.identifier.find(all) else {
                 throw .UnknownIssuer(issuer: signer.identifier.description)
             }
@@ -517,11 +528,16 @@ public struct CmsSigner: Sendable {
 
         var algorithm = try SignatureAlgorithm(reading: &info)
         // RSA's and EC's key identifiers, which some write, with the
-        // digest's hash.
-        if algorithm == .Unknown(CmsIdentifiers.rsaEncryption) {
-            algorithm = .RsaPkcs1(digestAlgorithm)
-        } else if algorithm == .Unknown(CmsIdentifiers.ecPublicKey) {
-            algorithm = .Ecdsa(digestAlgorithm)
+        // digest's hash; and those of SHA-1, which certificates are not read
+        // with.
+        if case .Unknown(let named) = algorithm {
+            match named {
+                case CmsIdentifiers.rsaEncryption => algorithm = .RsaPkcs1(digestAlgorithm)
+                case CmsIdentifiers.ecPublicKey   => algorithm = .Ecdsa(digestAlgorithm)
+                case CmsIdentifiers.rsaOfSha1     => algorithm = .RsaPkcs1(.Sha1)
+                case CmsIdentifiers.ecdsaOfSha1   => algorithm = .Ecdsa(.Sha1)
+                default                           => { }
+            }
         }
 
         signatureAlgorithm = algorithm
@@ -538,6 +554,9 @@ public struct CmsSigner: Sendable {
         signedBytes = bytes
         self.certificate = identifier.find(certificates)
     }
+
+    /// Whether the content's digest, or what is signed, is by SHA-1.
+    var usesSha1: Bool => digestAlgorithm == .Sha1 || signatureAlgorithm == .RsaPkcs1(.Sha1) || signatureAlgorithm == .Ecdsa(.Sha1)
 
     /// Whether the content is what a signer with signed attributes signs: a
     /// SET of them, the content's type and digest among them, which RFC 5652
@@ -680,6 +699,8 @@ struct CmsIdentifiers {
     static let microsoftTimestamp: ObjectIdentifier = ObjectIdentifier([1, 3, 6, 1, 4, 1, 311, 3, 3, 1])
     static let rsaEncryption: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 1, 1])
     static let ecPublicKey: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 10045, 2, 1])
+    static let rsaOfSha1: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 1, 5])
+    static let ecdsaOfSha1: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 10045, 4, 1])
     static let sha1: ObjectIdentifier = ObjectIdentifier([1, 3, 14, 3, 2, 26])
 
     /// A hash's AlgorithmIdentifier.

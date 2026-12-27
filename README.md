@@ -326,3 +326,9 @@ compiler's overview, and issue #1 tracks the standard library.
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md)
 explains how the repository is laid out, how to build and test the compiler,
 and the tools that help when working on it.
+
+## License
+
+Sable is licensed under the [Apache License 2.0](LICENSE). Test data from
+other projects keeps its own license, which lies beside it, as in
+[tests/lib/Sable.Drawing/shaping](tests/lib/Sable.Drawing/shaping/).

@@ -3725,6 +3725,12 @@ of any reference is what it refers to, copied into a value of its own; a
 value that holds references holds them still, rooted where they were, so
 returning one out of its region is refused as the reference would be.
 
+`region frame = pool { … }` makes a region for the block in the memory of
+`pool`, which is lent to it: as the block ends, what `frame` allocated is
+destroyed and `pool` is where it was. Until then `pool.alloc(…)` is refused
+(S3061), and an allocation in the same region by another name, a struct's
+field or a function that has it traps, in a release build too.
+
 A region is a value of the type `Region`, passed on (`in: arena`) and put in a
 struct, a tuple, an optional or an array as any other; what holds one, and what
 is allocated through it, is held to the region as a reference into it is

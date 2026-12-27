@@ -84,13 +84,6 @@ typedef struct SableCleanup {
     void (*destroy)(void *value);
 } SableCleanup;
 
-// Where a 'region frame = pool' block began: what it gives back as it ends.
-typedef struct SableRegionMark {
-    SableChunk *chunk;
-    size_t used;
-    int64_t cleanup_count, guard_count;
-} SableRegionMark;
-
 // With SABLE_CHECK_REGIONS set, a region checks how its memory is used
 // (docs/02 §2.1): each value is followed by guard bytes, looked at when the
 // value is given back, and what is given back — by a reset, the end of a
@@ -111,9 +104,7 @@ typedef struct SableRegion {
     SableChunk *chunk;
     SableCleanup *cleanups;
     int64_t cleanup_count, cleanup_capacity;
-    SableRegionMark *marks;
-    int64_t mark_count, mark_capacity;
-    bool checking;
+    bool checking, ended; // 'ended': the block it was made for has
     int emptying; // how many of region_destroy_from are running
     SableRegionGuard *guards;
     int64_t guard_count, guard_capacity;
@@ -121,12 +112,75 @@ typedef struct SableRegion {
     // region arrays), linked newest first: one leaves the list as it goes,
     // and those still held as their memory is given back are moved out.
     struct RegionArray *arrays;
+    // 'region frame = pool { … }': the block has a region of its own, which
+    // bumps on in the pool's chunk from where the pool was ('base'), and in
+    // chunks of its own after it. The pool has no chunk meanwhile, so that an
+    // allocation in it, by whatever name or field it is reached, comes to the
+    // slow path, which finds it lent and traps: what it allocated would go
+    // with the block, and the references into it stay. That costs the fast
+    // path nothing.
+    struct SableRegion *lent; // to this one, whose block is running; not counted
+    struct SableRegion *from; // the pool it was lent by, kept while the block runs
+    SableChunk *base;
+    size_t base_used;
+    struct SableRegion *spare; // the last block's, kept for the next
+    // Among those begun in a call whose panics are caught (region_loans).
+    struct SableRegion *older_loan, *newer_loan;
+    struct SableRegion **loans;
 } SableRegion;
 
-// Defined with the arrays (arrays.c): the region arrays made with more than
-// 'depth' nested blocks open (all, for -1), still held as their memory is
-// given back, moved to the heap.
-static void region_arrays_leave(SableRegion *region, int64_t depth);
+// Defined with the arrays (arrays.c): the region arrays still held as their
+// memory is given back, moved to the heap; and those of a block that a caught
+// panic left, made its pool's.
+static void region_arrays_leave(SableRegion *region);
+static void region_arrays_give(SableRegion *region, SableRegion *to);
+
+// The blocks' regions begun in the innermost call whose panics are caught
+// (sable_panic_catch), newest first: a caught panic runs no block's end, so
+// their pools are given back what was lent then. The list is the thread's
+// that catches; a block of a task may end on another, hence the lock.
+static _Thread_local SableRegion **region_loans;
+static SpinLock region_loans_lock;
+
+static void region_loan_note(SableRegion *frame) {
+    if (__builtin_expect(region_loans == NULL, 1)) {
+        return;
+    }
+
+    spin_lock(&region_loans_lock);
+    frame->loans = region_loans;
+    frame->older_loan = *region_loans;
+    frame->newer_loan = NULL;
+    if (frame->older_loan != NULL) {
+        frame->older_loan->newer_loan = frame;
+    }
+
+    *region_loans = frame;
+    spin_unlock(&region_loans_lock);
+}
+
+static void region_loan_forget(SableRegion *frame) {
+    if (__builtin_expect(__atomic_load_n(&frame->loans, __ATOMIC_RELAXED) == NULL, 1)) {
+        return;
+    }
+
+    spin_lock(&region_loans_lock);
+    if (frame->loans != NULL) {
+        if (frame->newer_loan != NULL) {
+            frame->newer_loan->older_loan = frame->older_loan;
+        } else {
+            *frame->loans = frame->older_loan;
+        }
+
+        if (frame->older_loan != NULL) {
+            frame->older_loan->newer_loan = frame->newer_loan;
+        }
+
+        __atomic_store_n(&frame->loans, NULL, __ATOMIC_RELAXED);
+    }
+
+    spin_unlock(&region_loans_lock);
+}
 
 // A chunk of at least 'capacity' bytes, zero: the thread's spare, if it is
 // as large — the last region's newest, kept as it went, so that a region
@@ -201,16 +255,23 @@ static void region_destroy_from(SableRegion *region, int64_t count) {
     region->emptying--;
 }
 
+void sable_region_end(void *pointer);
+
 static void sable_region_destroy(void *pointer) {
     SableRegion *region = pointer;
+    // A block's, let go of by a frame that never came to the block's end.
+    if (region->from != NULL) {
+        sable_region_end(region);
+    }
+
     region_destroy_from(region, 0);
-    region_arrays_leave(region, -1);
+    region_arrays_leave(region);
     if (region->checking) {
         region_check_guards(region, 0);
     }
 
+    sable_release(region->spare);
     free(region->cleanups);
-    free(region->marks);
     free(region->guards);
     for (SableChunk *chunk = region->chunk; chunk != NULL;) {
         SableChunk *next = chunk->next;
@@ -236,13 +297,27 @@ void *sable_region_create(void) {
     return region;
 }
 
+// Traps where the region is lent to a block's, or was a block's that ended:
+// at 'site', the place in the source, which the caller gives as an argument
+// since a thread's variable written at each allocation would cost more.
+static void region_check_open(const SableRegion *region, const char *site) {
+    if (region->lent != NULL) {
+        sable_trap_at("a region is used while a block has it lent ('region frame = pool'): allocate through the block's region, whose allocations end with the block", site);
+    }
+
+    if (region->ended) {
+        sable_trap_at("a region is used after the block it was made for ended", site);
+    }
+}
+
 // Room for a value of 'size' bytes, aligned to 16; with a destroy, it is
 // destroyed when the region goes. The memory is zero: empty, until stored.
-void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *value)) {
+void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *value), const char *site) {
     SableRegion *region = pointer;
     size_t rounded = ((size_t)size + (region->checking ? REGION_GUARD_SIZE : 0) + 15) & ~(size_t)15;
     SableChunk *chunk = region->chunk;
     if (chunk == NULL || chunk->used + rounded > chunk->size) {
+        region_check_open(region, site);
         // Twice the value at least: what grows where it is (a region
         // array's elements, arrays.c) then has room to, once.
         size_t capacity = chunk == NULL ? 4096 : chunk->size * 2;
@@ -288,16 +363,15 @@ void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *valu
     return value;
 }
 
-// Destroys what was allocated since cleanup 'count', last first, moves the
-// arrays made deeper than 'depth' and still held out of its memory, and
-// frees the chunks begun since 'chunk', bumping back to 'used' in it.
-// Checking, the guards put since 'guards' are looked at first, and what is
-// given back is poisoned rather than zeroed.
-static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used, int64_t count, int64_t guards, int64_t depth) {
-    region_destroy_from(region, count);
-    region_arrays_leave(region, depth);
+// Destroys what was allocated in it, last first, moves the arrays still held
+// out of its memory, and frees its chunks but 'chunk' and those before that,
+// bumping back to 'used' in it. Checking, the guards are looked at first, and
+// what is given back is poisoned rather than zeroed.
+static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used) {
+    region_destroy_from(region, 0);
+    region_arrays_leave(region);
     if (region->checking) {
-        region_check_guards(region, guards);
+        region_check_guards(region, 0);
     }
 
     while (region->chunk != chunk) {
@@ -313,9 +387,11 @@ static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used, 
 }
 
 // 'arena.reset()': everything in it destroyed; the newest chunk kept, empty,
-// for what comes next — a frame's worth of churn in one store.
-void sable_region_reset(void *pointer) {
+// for what comes next — a frame's worth of churn in one store. A block's
+// region goes back to where the block began.
+void sable_region_reset(void *pointer, const char *site) {
     SableRegion *region = pointer;
+    region_check_open(region, site);
     if (region->emptying > 0) {
         sable_trap("a region is reset by a 'deinit' of what is in it, run as that is destroyed");
     }
@@ -323,43 +399,111 @@ void sable_region_reset(void *pointer) {
     // First, as a 'deinit' may allocate, and begin a chunk.
     region_destroy_from(region, 0);
     SableChunk *newest = region->chunk;
-    region_back_to(region, newest, 0, 0, 0, -1);
-    if (newest != NULL) {
-        for (SableChunk *older = newest->next; older != NULL;) {
+    region_back_to(region, newest, newest == region->base ? region->base_used : 0);
+    if (newest != region->base) {
+        for (SableChunk *older = newest->next; older != region->base;) {
             SableChunk *next = older->next;
             chunk_give_back(region, older);
             older = next;
         }
 
-        newest->next = NULL;
+        newest->next = region->base;
     }
 
-    region->mark_count = 0;
+    // The pool's own chunk, before a newer one that is kept.
+    if (region->base != NULL && newest != region->base) {
+        SableChunk *base = region->base;
+        memset(base->bytes + region->base_used, region->checking ? REGION_POISON : 0, base->used - region->base_used);
+        base->used = region->base_used;
+    }
 }
 
-void sable_region_push(void *pointer) {
+// 'region frame = pool': the region the block allocates in, the pool lent to
+// it until 'sable_region_end'.
+void *sable_region_lend(void *pointer, const char *site) {
     SableRegion *region = pointer;
-    if (region->mark_count == region->mark_capacity) {
-        region->mark_capacity = region->mark_capacity < 4 ? 4 : region->mark_capacity * 2;
-        region->marks = realloc(region->marks, (size_t)region->mark_capacity * sizeof(SableRegionMark));
-        if (region->marks == NULL) {
-            sable_trap("out of memory");
-        }
+    region_check_open(region, site);
+    SableRegion *frame = region->spare;
+    region->spare = NULL;
+    if (frame != NULL && strong_count(&frame->header) != 1) {
+        // Kept past its block by something, for which it has ended.
+        sable_release(frame);
+        frame = NULL;
     }
 
-    region->marks[region->mark_count++] = (SableRegionMark){
-        region->chunk, region->chunk == NULL ? 0 : region->chunk->used, region->cleanup_count, region->guard_count,
-    };
+    if (frame == NULL) {
+        frame = sable_region_create();
+    }
+
+    frame->ended = false;
+    sable_retain(region);
+    frame->from = region;
+    frame->chunk = frame->base = region->chunk;
+    frame->base_used = region->chunk == NULL ? 0 : region->chunk->used;
+    region->chunk = NULL;
+    region->lent = frame;
+    region_loan_note(frame);
+    return frame;
 }
 
-void sable_region_pop(void *pointer) {
-    SableRegion *region = pointer;
-    if (region->mark_count == 0) {
+// The frame's memory and its pool are apart again: what the pool is given to
+// go on in is 'chunk'.
+static void region_part(SableRegion *frame, SableChunk *chunk) {
+    SableRegion *region = frame->from;
+    region_loan_forget(frame);
+    frame->from = NULL;
+    frame->chunk = frame->base = NULL;
+    frame->base_used = 0;
+    frame->ended = true;
+    region->chunk = chunk;
+    region->lent = NULL;
+}
+
+// The end of a 'region frame = pool' block: what it allocated is destroyed,
+// its memory given back, and the pool is where it was.
+void sable_region_end(void *pointer) {
+    SableRegion *frame = pointer;
+    if (frame->from == NULL) {
         return;
     }
 
-    SableRegionMark mark = region->marks[--region->mark_count];
-    region_back_to(region, mark.chunk, mark.used, mark.cleanup_count, mark.guard_count, region->mark_count);
+    // One in it that never came to its end.
+    if (frame->lent != NULL) {
+        sable_region_end(frame->lent);
+    }
+
+    SableRegion *region = frame->from;
+    region_back_to(frame, frame->base, frame->base_used);
+    region_part(frame, frame->base);
+    // Once nothing but the block's variable holds it.
+    if (region->spare == NULL && strong_count(&frame->header) == 1) {
+        sable_retain(frame);
+        region->spare = frame;
+    }
+
+    sable_release(region);
+}
+
+// A call whose panics are caught returned, or was left by one ('caught'):
+// the pools lent in it are the program's again, with what the blocks put in
+// them, which is leaked as all that the frames dropped held is. 'loans' is
+// the call's list, 'outer' the one around it.
+static void region_loans_close(SableRegion **loans, SableRegion **outer, bool caught) {
+    region_loans = outer;
+    while (*loans != NULL) {
+        SableRegion *frame = *loans;
+        if (!caught) {
+            region_loan_forget(frame);
+            continue;
+        }
+
+        SableRegion *region = frame->from;
+        region_arrays_give(frame, region);
+        region_part(frame, frame->chunk);
+        frame->cleanup_count = 0;
+        frame->guard_count = 0;
+        sable_release(region);
+    }
 }
 
 // ---- Unowned references --------------------------------------------------

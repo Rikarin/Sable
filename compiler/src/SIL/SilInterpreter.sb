@@ -519,6 +519,10 @@ public final class SilInterpreter {
     /// last: the slot it is in, or the array itself, and the place.
     var lentOut: (note: SilValue, value: AnyValue, place: StorageReference, view: Bool)[] = []
 
+    /// The regions of the 'region frame = pool' blocks running, newest last:
+    /// a caught panic gives back what was lent in what it left.
+    var regionsLent: RegionObject[] = []
+
     /// The accesses in progress (docs/02 §2.3) of what runs now: a task's
     /// are its own, and wait with it (step), as a thread's are its own.
     var accesses: InterpretedAccess[] = []
@@ -914,17 +918,34 @@ final class WeakEntry {
 }
 
 /// A region: the cells allocated in it, released in reverse when it goes.
+/// A 'region frame = pool' block has one of its own, as natively.
 final class RegionObject: Counted {
     var cells: RegionCell[] = []
 
     /// How many are destroying what is in it: a reset, or a block's end.
     var emptying: Int = 0
 
-    /// Where each 'region frame = pool' block in progress began.
-    var marks: Int[] = []
+    /// 'region frame = pool { … }': the pool the block's region was lent by,
+    /// kept while the block runs, and in the pool, that one.
+    var from: RegionObject? = none
+    weak var lent: RegionObject? = none
+
+    /// A block's, which has ended.
+    var ended: Bool = false
 
     init() {
         super.init()
+    }
+
+    /// Traps where it is lent to a block's region, or was one that ended.
+    fn checkOpen() throws(SilTrap) {
+        if lent != none {
+            throw SilTrap("a region is used while a block has it lent ('region frame = pool'): allocate through the block's region, whose allocations end with the block")
+        }
+
+        if ended {
+            throw SilTrap("a region is used after the block it was made for ended")
+        }
     }
 }
 
@@ -1508,7 +1529,8 @@ extension SilInterpreter {
         } else if let regionObject = counted as? RegionObject {
             // A region destroys what was allocated in it, last first.
             // Its cells keep it, to say it is gone; it keeps them no longer.
-            try empty(regionObject, 0, depth)
+            try endRegion(regionObject, depth)
+            try empty(regionObject, depth)
         }
 
         if counted.strong != 1 {
@@ -3100,11 +3122,12 @@ extension SilInterpreter {
 
             case .RegionCreate => return allocate(RegionObject())
 
-            case .RegionReset, .RegionPop => return try regionResetBuiltin(name, operands, depth)
+            case .RegionReset => return try regionResetBuiltin(operands, depth)
 
-            case .RegionPush => {
-                let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
-                regionObject.marks.append(regionObject.cells.count)
+            case .RegionLend => return try regionLendBuiltin(operands)
+
+            case .RegionEnd => {
+                try endRegion(try SilInterpreter.alive(operands[0]! as! RegionObject), depth)
                 return none
             }
 

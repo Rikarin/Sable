@@ -724,7 +724,11 @@ node kept across a reset does not. `region frame = pool { … }` is a nested
 region in the same memory: the block allocates through `frame`, `pool` is
 lent to it meanwhile (a direct use is an error), and as the block ends
 what it took is given back — destroyed, its chunks freed, the bump pointer
-restored. `r.toOwned()` copies what a reference refers to out into a
+restored. `frame` is a region of its own that bumps on in `pool`'s chunk,
+which `pool` is without meanwhile: an allocation in `pool` by another name, a
+field or a function called takes the path for a full chunk, finds the region
+lent and traps, in release builds too, with nothing added to the path every
+other allocation takes (#6354). `r.toOwned()` copies what a reference refers to out into a
 value of its own (`OwnedCopy` in the binder); what `alloc` gives writes,
 so a growable array or any container is held in a region —
 `let tokens = arena.alloc(Token[]())`, appended to, passed `inout`,
@@ -740,7 +744,7 @@ release destroys its elements as any array's does. A copy of it is
 copy-on-write as any array's: written to while shared, the copy is a heap
 array; still held as the region ends, resets or a nested block ends (a
 `toOwned()` copy, a slice), its elements are moved to the heap first. One
-grown inside a nested block opened after it was made, or shared with
+grown inside a nested block its region is lent to, or shared with
 another thread, moves to the heap too. A region keeps the newest chunk it
 ends with, zeroed, as its thread's spare for the next region (up to 1 MiB).
 An array assigned anew in a region's memory (`tokens = []`, `removeAll()`)

@@ -405,6 +405,9 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     point.globals = globals_making;
     point.handlers = handlers_running;
     point.lent = lent_places;
+    point.regions = NULL;
+    point.regions_outer = region_loans;
+    region_loans = &point.regions;
     point.trap_site = sable_trap_site;
     point.images = images_held();
     point.registering_image = registering_image;
@@ -414,6 +417,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
         panic_catches = &point;
         code(context);
         panic_catches = point.previous;
+        region_loans_close(&point.regions, point.regions_outer, false);
         return NULL;
     }
 
@@ -434,6 +438,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
         }
     }
 
+    region_loans_close(&point.regions, point.regions_outer, true);
     describing_as_it_was(point.describing, point.described_once);
 
     // Out of a plugin's start, or its globals' deinit.
@@ -459,6 +464,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     panic_catches = &point;
     code(context);
     panic_catches = point.previous;
+    region_loans_close(&point.regions, point.regions_outer, false);
     return NULL;
 #endif
 }

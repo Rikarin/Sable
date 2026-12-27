@@ -3741,14 +3741,16 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   list, a separated list's separator with it). Each view has a `with<Slot>`.
   `replacing(nodes:)`, `replacing(tokens:)`, `replacing(trivia:)`,
   `inserting(_:before:)`/`after:` and `removing(_:keeping:)` make many changes
-  in one rebuild. A `SyntaxAnnotation` on a green node survives rewrites,
-  edits and reuse; `tracking` marks nodes and `currentNode(of:)` finds one
-  again in a later tree. `SyntaxReference` is a tree and a path of slots that
-  finds its node on demand.
+  in one rebuild, in the trees of structured trivia too. A `SyntaxAnnotation`
+  on a green node survives rewrites, edits and reuse; `tracking` marks nodes
+  and `currentNode(of:)` finds one again in a later tree, by the tree it was
+  tracked in and its place there. `SyntaxReference` is a tree and a path of
+  slots that finds its node on demand.
 - **Trivia.** `GreenNode.trivia(_:structure:)` is trivia with a tree of its
   own (a doc comment, a directive), and `trivia(_:_:elastic:)` white space a
   formatter may replace: `normalizingWhitespace` lays a tree out as a
-  `SyntaxLayout` says, or only its elastic gaps.
+  `SyntaxLayout` says, or only its elastic gaps; a node inside a tree is kept
+  apart from the tokens around it, whose trivia stays.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,
   each labeled value a slot, `@category("...")` the categories it is in. For

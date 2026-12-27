@@ -273,6 +273,83 @@ fn onlyElasticTriviaIsLaidOutWhenAsked() {
     expect(x.isEquivalent(to: plain))
 }
 
+@test
+fn aNodeLaidOutStaysApartFromWhatIsAroundIt() {
+    // 'print x;' with each token's space after it, or before it.
+    let root = CalcParser.parse("x  =  1  ;print  y  ;z  =  2;").root
+    let statements = require(root.childNode(0)).childNodes
+    // Kept apart by the space before 'y', which is the node's.
+    let y = require(statements[1].childNode(1))
+    assertEqual(y.normalizingWhitespace(CalcLayout()).root.fullText, "x  =  1  ;print y  ;z  =  2;")
+    // By a line on both sides, which was not there.
+    assertEqual(statements[1].normalizingWhitespace(CalcLayout()).root.fullText, "x  =  1  ;\n    print y;\nz  =  2;")
+    let after = SyntaxNode(trailing(root).green)
+    let same = require(require(after.childNode(0)).childNode(1)?.childNode(1))
+    assertEqual(same.fullText, "y  ")
+    // By the space after 'print', which is not the node's; ';' is after it.
+    assertEqual(same.normalizingWhitespace(CalcLayout()).root.fullText, "x  =  1  ;print  y;z  =  2;")
+    // The first in the text, and the last.
+    assertEqual(statements[0].normalizingWhitespace(CalcLayout()).root.fullText, "x = 1;\n    print  y  ;z  =  2;")
+    assertEqual(statements[2].normalizingWhitespace(CalcLayout()).root.fullText, "x  =  1  ;print  y  ;\nz = 2;")
+}
+
+@test
+fn aNodeOfATreeWithNoWhiteSpaceIsLaidOutInIt() {
+    let print = PrintSyntax.make(value: ReferenceSyntax.make(name: word("y")))
+    let root = SyntaxNode(ProgramSyntax.make(statements: .list([print, print])))
+    let y = require(root.descendantNodes().first(where: { $0.kind == CalcKind.Reference.raw }))
+    assertEqual(root.fullText, "printy;printy;")
+    assertEqual(y.normalizingWhitespace(CalcLayout()).root.fullText, "print y;printy;")
+    // Of elastic trivia alone, where the gap at its end has some.
+    let elastic = GreenNode.trivia(CalcKind.Space.raw, "", elastic: true)
+    let made = root.replacing(tokens: [require(root.firstToken)], with: { (_, token) in token.withTrivia(leading: [], trailing: [elastic]) })
+    let inner = require(made.descendantNodes().first(where: { $0.kind == CalcKind.Reference.raw }))
+    assertEqual(inner.normalizingWhitespace(CalcLayout(), elasticOnly: true).root.fullText, "print y;printy;")
+    assertEqual(y.normalizingWhitespace(CalcLayout(), elasticOnly: true).root.fullText, "printy;printy;")
+}
+
+@test
+fn aCommentAtTheEdgeOfANodeKeepsItsLine() {
+    // '# c' after the '1', which runs to the line's end.
+    let root = trailing(CalcParser.parse("x = 1 # c\n+ 2;").root)
+    let one = require(root.descendantNodes().first(where: { $0.text == "1" }))
+    assertEqual(one.fullText, "1 # c\n")
+    let made = one.normalizingWhitespace(CalcLayout()).root
+    assertEqual(made.fullText, "x = 1 # c\n+ 2;")
+    // And before the node, in trivia that is not its own.
+    let two = require(CalcParser.parse("x = 1 + # c\n 2;").root.descendantNodes().first(where: { $0.text == "2" }))
+    assertEqual(two.normalizingWhitespace(CalcLayout()).root.fullText, "x = 1 + # c\n2;")
+}
+
+// The tree with all trivia after the tokens but what is before the first.
+fn trailing(_ root: SyntaxNode) -> SyntaxNode {
+    return root.replacing(tokens: root.descendantTokens().toArray(), with: { (old, token) in
+        token.withTrivia(leading: old.previous == none ? token.leadingTrivia : [], trailing: old.next?.green.leadingTrivia ?? [])
+    })
+}
+
+@test
+fn layingOutAnyNodeKeepsTheProgram() {
+    let layouts = Gen.number(in: 0...1000).zip(Gen.number(in: 0...1))
+    // Of texts that have errors, too, and tokens that are missing.
+    let texts = Gen.oneOf([CalcText.statements(), CalcText.pieces()])
+    forAll(texts, layouts, cases: 500) { statements, pick in
+        let parsed = CalcParser.parse(statements.joined(separator: "")).root
+        let root = pick.1 == 0 ? parsed : trailing(parsed)
+        let nodes = root.descendantNodesAndSelf().filter({ $0.green.width > 0 }).toArray()
+        if nodes.isEmpty {
+            return
+        }
+
+        let node = nodes[pick.0 % nodes.count]
+        let once = node.normalizingWhitespace(CalcLayout())
+        let text = once.root.fullText
+        let again = CalcParser.parse(text).root
+        require(again.green.isEquivalent(to: parsed.green, ignoringTrivia: true), "'\(node.fullText)' of '\(root.fullText)' gives '\(text)'")
+        assertEqual(once.normalizingWhitespace(CalcLayout()).root.fullText, text)
+    }
+}
+
 // A layout of the defaults: a space between every two tokens, comments
 // that do not end their line, and no indentation.
 struct Plain: SyntaxLayout {

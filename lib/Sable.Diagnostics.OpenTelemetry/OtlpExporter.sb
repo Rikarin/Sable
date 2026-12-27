@@ -25,8 +25,10 @@ import Sable.Time
 ///
 /// A span exporter for a `BatchSpanProcessor`, a metric exporter for a
 /// `MetricReader`, and a log sink for a `LoggerFactory`: each export only
-/// encodes and queues, and the queue is sent on a task of the exporter's
-/// own. It never waits: what finds the queue full is dropped, and counted
+/// encodes and queues, and what is queued is sent on a task of the
+/// exporter's own. Spans, metrics and log records have a queue and a task
+/// each, so that one whose endpoint fails holds up none of the others. An
+/// export never waits: what finds its queue full is dropped, and counted
 /// (`dropped`). Log records are held until there are `maxLogBatchSize` of
 /// them, or for so long at most with `exportPeriodically`, which
 /// `OpenTelemetry` calls and an exporter used alone needs. `forceFlush` waits for what is queued to be sent, and
@@ -88,7 +90,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     public let logLimits: LogRecordLimits
 
     let pipeline: any HttpHandler
-    let queue: Channel<OtlpDelivery>
+
+    // Each signal's (0 traces, 1 metrics, 2 logs), and the task that sends
+    // what is in them, a task of its own for each.
+    let queues: Channel<OtlpDelivery>[]
     let counts: OtlpCounts
     let worker: Task<Void>
 
@@ -103,7 +108,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// An exporter to the collector at the endpoint, sending through the
     /// pipeline (a connection of its own unless given one: a test gives a
     /// `FakeHttpHandler`), each request within the timeout, at most
-    /// 'maxQueueSize' requests waiting to be sent; after a failure sent
+    /// 'maxQueueSize' requests of each signal waiting to be sent; after a failure sent
     /// again as 'retry' (HTTP) or 'grpcRetry' says, by default up to 5
     /// times, 1, 2, 4 and 8 seconds apart at most (`RetryDecision.BackOff`).
     /// The timeout holds for a request and all its attempts: one whose next
@@ -136,7 +141,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.logLimits = logLimits
         start = Runtime.wallClockNanoseconds()
         deltas = MetricDeltas(start: start)
-        let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize)
+        let queues = (0..<3).map { _ in Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize) }.toArray()
         let counts = OtlpCounts()
         let client = HttpClient(RetryHandler(pipeline, clock: clock, within: timeout, random: random, policy: retry), timeout: timeout, clock: clock)
         let began = clock.now()
@@ -151,46 +156,52 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         flushedWithin = { limit in
-            (try? await withTimeout(limit, clock: clock) { await OtlpExporter.flushed(queue) }) ?? false
+            (try? await withTimeout(limit, clock: clock) { await OtlpExporter.flushed(queues) }) ?? false
         }
 
         self.pipeline = pipeline
-        self.queue = queue
+        self.queues = queues
         self.counts = counts
         worker = Task.detached {
             await Instrumentation.suppressed {
-                var fails = false
-                for await delivery in queue {
-                    // A shutdown's time is over.
-                    if Task.isCanceled {
-                        delivery.giveUp(counts)
-                        continue
-                    }
+                await withTaskGroup(of: Void.self) { group in
+                    for queue in queues {
+                        group.spawn {
+                            var fails = false
+                            for await delivery in queue {
+                                // A shutdown's time is over.
+                                if Task.isCanceled {
+                                    delivery.giveUp(counts)
+                                    continue
+                                }
 
-                    // Main has returned, and the collector did not take the one
-                    // before: a program is not kept for each of those queued
-                    // meanwhile to fail in turn.
-                    if fails && ProgramEnd.hasBegun {
-                        delivery.giveUp(counts)
-                        fails = !queue.isEmpty
-                        continue
-                    }
+                                // Main has returned, and the collector did not take the
+                                // one before: a program is not kept for each of those
+                                // queued meanwhile to fail in turn.
+                                if fails && ProgramEnd.hasBegun {
+                                    delivery.giveUp(counts)
+                                    fails = !queue.isEmpty
+                                    continue
+                                }
 
-                    match delivery {
-                        case .Send(let url, let body, let items, let answer) => {
-                            let came = await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol)
-                            fails = came.isUnsent
-                            counts.add(came, items)
-                            answer?.send(came)
-                        }
-                        case .Call(let signal, let body, let items, let answer) => {
-                            let came = await calls.deliver(signal, body, items)
-                            fails = came.isUnsent
-                            counts.add(came, items)
-                            answer?.send(came)
-                        }
-                        case .Flush(let done) => {
-                            done.send(true)
+                                match delivery {
+                                    case .Send(let url, let body, let items, let answer) => {
+                                        let came = await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol)
+                                        fails = came.isUnsent
+                                        counts.add(came, items)
+                                        answer?.send(came)
+                                    }
+                                    case .Call(let signal, let body, let items, let answer) => {
+                                        let came = await calls.deliver(signal, body, items)
+                                        fails = came.isUnsent
+                                        counts.add(came, items)
+                                        answer?.send(came)
+                                    }
+                                    case .Flush(let done) => {
+                                        done.send(true)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -200,10 +211,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
     }
 
-    // One let go of sends what it has and ends its task.
+    // One let go of sends what it has and ends its tasks.
     deinit {
         flush()
-        queue.close()
+        close()
     }
 
     /// The same, its timeouts and the waits between its attempts measured
@@ -373,7 +384,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         let least = Duration.milliseconds(1)
         let pause = interval < least ? least : interval
         return Task.detached {
-            while !self.queue.isClosed && !Task.isCanceled {
+            while !self.queues[2].isClosed && !Task.isCanceled {
                 try? await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: pause) }
                 self.flush()
             }
@@ -414,7 +425,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     public fn forceFlush(timeout: Duration? = Duration.seconds(30)) async -> Bool {
         flush()
         guard let limit = timeout else {
-            return await OtlpExporter.flushed(queue)
+            return await OtlpExporter.flushed(queues)
         }
 
         return await flushedWithin(limit)
@@ -442,7 +453,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
             let batch = records[first..<(first + count)].toArray()
             let answer = Oneshot<OtlpAnswer>()
             let body = Otlp.logs(batch, resource: resource, observed: Runtime.wallClockNanoseconds(), limits: logLimits)
-            if await queue.send(delivery(2, body, count, answer)) != .Sent {
+            if await queues[2].send(delivery(2, body, count, answer)) != .Sent {
                 answer.send(.Unsent(OtlpExporter.isShutDown))
             }
 
@@ -461,16 +472,33 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     // Whether all that is queued now was sent, or given up on. A full queue
     // is waited for, so that what is queued is never taken for sent.
-    static fn flushed(_ queue: Channel<OtlpDelivery>) async -> Bool {
-        let done = Oneshot<Bool>()
-        if await queue.send(.Flush(done)) != .Sent {
-            return false
+    static fn flushed(_ queues: Channel<OtlpDelivery>[]) async -> Bool {
+        var sent: Oneshot<Bool>[] = []
+        for queue in queues {
+            let done = Oneshot<Bool>()
+            if await queue.send(.Flush(done)) != .Sent {
+                return false
+            }
+
+            sent.append(done)
         }
 
-        return (await done.receive()) ?? false
+        var all = true
+        for done in sent {
+            all = ((await done.receive()) ?? false) && all
+        }
+
+        return all
     }
 
-    /// Everything given so far sent, the exporter's task ended, and its
+    // Nothing more taken: what is queued is still sent.
+    fn close() {
+        for queue in queues {
+            queue.close()
+        }
+    }
+
+    /// Everything given so far sent, the exporter's tasks ended, and its
     /// connections closed: what is given after is dropped. Once the timeout
     /// passes, what is left is given up on, and counted as `failed`; with
     /// none, all of it is tried.
@@ -483,7 +511,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// ```
     public fn shutdown(timeout: Duration? = Duration.seconds(30)) async {
         flush()
-        queue.close()
+        close()
         if let limit = timeout {
             // On a task of its own: in one canceled, the time is as long.
             if !(await Task.detached { await self.endedWithin(limit) }.value) {
@@ -492,8 +520,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         await worker.value
-        while let left = queue.tryReceive() {
-            left.giveUp(counts)
+        for queue in queues {
+            while let left = queue.tryReceive() {
+                left.giveUp(counts)
+            }
         }
 
         if let connections = pipeline as? HttpClientHandler {
@@ -509,7 +539,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     // A signal's request (0 traces, 1 metrics, 2 logs) queued to be sent.
     fn enqueue(_ signal: Int, _ body: U8[], _ items: Int) {
-        if queue.trySend(delivery(signal, body, items, none)) != .Sent {
+        if queues[signal].trySend(delivery(signal, body, items, none)) != .Sent {
             counts.dropped.add(items)
         }
     }
@@ -633,7 +663,7 @@ extension OtlpExporter {
     }
 }
 
-// What the exporter's task is given: a request to send, its URL, its body
+// What an exporter's queue holds: a request to send, its URL, its body
 // and how many items it holds; a gRPC call of a signal's service with the
 // request's bytes; or a flush, told once what came before has been sent.
 union OtlpDelivery: Sendable {

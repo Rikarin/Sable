@@ -51,7 +51,10 @@ fn eachSignalGoesToItsPath() async {
     let exporter = OtlpExporter(endpoint: "http://collector:4318/", resource: resource, pipeline: fake)
     expect(exporter.endpoint == "http://collector:4318")
     exporter.export([span("a"), span("b")])
+    // One after another: nothing says which of the signals is sent first.
+    await exporter.forceFlush()
     exporter.export([counter(3.0)])
+    await exporter.forceFlush()
     exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: []))
     exporter.export([] as SpanRecord[])
     exporter.export([] as MetricData[])
@@ -217,8 +220,11 @@ fn aCollectorOnLoopbackIsSentEverySignal() async throws {
     var headers = HttpHeaders()
     headers.set("x-api-key", "secret")
     let exporter = OtlpExporter(endpoint: collector.endpoint, headers: headers, compression: .Gzip, resource: resource, pipeline: directHandler(), retry: quickly)
+    // One after another, so that they share a connection.
     exporter.export([span("GET /orders")])
+    await exporter.forceFlush()
     exporter.export([counter(7.0)])
+    await exporter.forceFlush()
     exporter.write(LogRecord(level: .Error, name: "orders", message: "failed", fields: [field("order", 9)]))
     await exporter.shutdown()
     await serving.value
@@ -252,6 +258,7 @@ fn sendSaysWhatCameOfItsRecords() async {
     fake.respond(.badRequest)
     let exporter = OtlpExporter(resource: resource, maxQueueSize: 1, maxLogBatchSize: 2, pipeline: fake, retry: { _, _, _ in .Stop }, clock: TestClock())
     exporter.export([span("a")])
+    await exporter.forceFlush()
     let sent = await exporter.send(records(5))
     expect(sent.unsent == [2, 3] && sent.refused == 2 && sent.reason == "the collector rejected them", "\(sent)")
     expect(exporter.exported == 1 && exporter.failed == 5 && exporter.dropped == 0)
@@ -330,6 +337,48 @@ fn attemptsOwnDelaysStopAtTheTimeoutToo() async throws {
     expect((await sending.value).reason == "503 from http://localhost:4318/v1/logs")
     expect(fake.requests.count == 4)
     await exporter.shutdown(timeout: none)
+}
+
+// The logs' endpoint is unwell: its requests wait to be sent again, on a
+// clock that stands still, and fill the queue of one. The spans and the
+// metrics are sent meanwhile, none dropped (#3994).
+@test
+fn aSignalThatFailsHoldsUpNoOther() async throws {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    let arrived = Channel<String>(capacity: 16)
+    fake.respond(always: true) { request in
+        let path = request.url.path
+        if path == "/v1/logs" {
+            return HttpResponse(.serviceUnavailable)
+        }
+
+        arrived.trySend(path)
+        return HttpResponse(.ok)
+    }
+
+    let exporter = OtlpExporter(resource: resource, maxQueueSize: 1, maxLogBatchSize: 1, pipeline: fake, clock: clock)
+    exporter.write(records(1)[0])
+    // The request's timeout and the wait before the next attempt.
+    try await clock.waitForSleepers(2)
+    for record in records(3) {
+        exporter.write(record)
+    }
+
+    expect(exporter.dropped == 2)
+    for i in 0..<3 {
+        exporter.export([span("s\(i)")])
+        expect(await arrived.receive() == "/v1/traces")
+        exporter.export([counter(F64(i))])
+        expect(await arrived.receive() == "/v1/metrics")
+    }
+
+    // What is left of the logs is given up on as the time is over.
+    let ending = Task.spawn { await exporter.shutdown(timeout: .seconds(1)) }
+    try await clock.waitForSleepers(3)
+    await clock.advance(by: .seconds(1))
+    await ending.value
+    expect(exporter.exported == 6 && exporter.dropped == 2 && exporter.failed == 2, "\(exporter.exported) \(exporter.dropped) \(exporter.failed)")
 }
 
 // Drawn from 0.5 to 1 s, 1 to 2 and 2 to 4, by the numbers given.

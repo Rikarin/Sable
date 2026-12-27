@@ -3118,7 +3118,13 @@ what it does: an integer's `+`, `-` and `*` trap if any lane overflows
 divisor in any lane, a shift on a count outside the width, as the scalar
 operators do; a float's follow IEEE 754, and `rounded()` goes from a half
 away from zero in a lane as it does alone (Rust's rule; .NET's `Round` goes
-to even, which is `roundedToNearestOrEven()` of both). Natively each is the vector
+to even, which is `roundedToNearestOrEven()` of both). What a number has a
+vector has too, by the same name and in each lane: `rotatedLeft(by:)`,
+`popCount`, `leadingZeroCount`, `byteSwapped`, `multipliedHigh(by:)`,
+`copySign` (`SIMD+Bits.sb`), written over the builtins there are, from which
+LLVM makes the machine's rotation or count; and an operator, a comparison or
+`min` takes a number for one side, which stands for every lane
+(`SIMD+Scalars.sb`). Natively each is the vector
 instruction or intrinsic, the overflow of a checked one reduced to one
 trap; the interpreter computes each lane with the scalar builtin, so the
 two agree by construction. The rest move lanes (`swizzled`, `concat`,

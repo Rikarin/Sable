@@ -1,0 +1,116 @@
+module SIMDNumbersTests
+
+// #3227: what a vector does with one number, and by the number's own names,
+// is what the number does, in every lane.
+
+import Sable.Testing
+
+// A type's edges and two values between, four times over: a lane is not
+// taken for its neighbor.
+fn lanesOf<T: SIMDScalar & FixedWidthInteger>(_ type: T.Type) -> SIMD<T, 8> {
+    return SIMD([T.min, T.max, T.zero, T.one, ~T.zero, T.truncating(0x5A), T.truncating(0x1234_5678_9ABC_DEF1), T.truncating(0x40)])
+}
+
+fn expectLanesAsNumbers<T: SIMDScalar & FixedWidthInteger>(_ type: T.Type) {
+    let v = lanesOf(type)
+    let shifted = v.swizzled(SIMD<Int, 8>([3, 5, 0, 7, 1, 2, 4, 6]))
+    for i in 0..<8 {
+        let x = v[i]
+        let note = "\(type) \(x)"
+        expect(v.popCount[i] == T.truncating(x.popCount), note)
+        expect(v.leadingZeroCount[i] == T.truncating(x.leadingZeroCount), note)
+        expect(v.trailingZeroCount[i] == T.truncating(x.trailingZeroCount), note)
+        expect(v.byteSwapped[i] == x.byteSwapped, note)
+        expect(v.multipliedHigh(by: shifted)[i] == x.multipliedHigh(by: shifted[i]), note)
+        for count in [0, 1, 3, T.bitWidth - 1, T.bitWidth, T.bitWidth + 5, -1, -9, .min, .max] {
+            expect(v.rotatedLeft(by: count)[i] == x.rotatedLeft(by: count), "\(note) left by \(count)")
+            expect(v.rotatedRight(by: count)[i] == x.rotatedRight(by: count), "\(note) right by \(count)")
+        }
+    }
+
+    var product = T.one
+    let odd = v | T.one
+    for i in 0..<8 {
+        product = product &* odd[i]
+    }
+
+    expect(odd.reduceMul() == product, "\(type)")
+}
+
+@test
+fn aLanesBitsAreTheNumbers() {
+    expectLanesAsNumbers(I8.self)
+    expectLanesAsNumbers(U8.self)
+    expectLanesAsNumbers(I16.self)
+    expectLanesAsNumbers(U16.self)
+    expectLanesAsNumbers(I32.self)
+    expectLanesAsNumbers(U32.self)
+    expectLanesAsNumbers(I64.self)
+    expectLanesAsNumbers(U64.self)
+    expectLanesAsNumbers(Int.self)
+    expectLanesAsNumbers(UInt.self)
+}
+
+@test
+fn anIntegerIsOnEitherSideOfAnOperator() {
+    let u = SIMD<U32, 3>([1, 6, 0xFFFF_FFFF])
+    assertEqual(2 + SIMD<U32, 2>([1, 2]), SIMD([3, 4]))
+    assertEqual(9 - SIMD<U32, 2>([1, 2]), SIMD([8, 7]))
+    assertEqual(13 / SIMD<U32, 2>([2, 5]), SIMD([6, 2]))
+    assertEqual(u % 4, SIMD([1, 2, 3]))
+    assertEqual(20 % u, SIMD([0, 2, 20]))
+    assertEqual(u &+ 1, SIMD([2, 7, 0]))
+    assertEqual(1 &+ u, SIMD([2, 7, 0]))
+    assertEqual(u &- 2, SIMD([0xFFFF_FFFF, 4, 0xFFFF_FFFD]))
+    assertEqual(2 &- u, SIMD([1, 0xFFFF_FFFC, 3]))
+    assertEqual(u &* 3, SIMD([3, 18, 0xFFFF_FFFD]))
+    assertEqual(3 &* u, SIMD([3, 18, 0xFFFF_FFFD]))
+    assertEqual(u & 5, SIMD([1, 4, 5]))
+    assertEqual(5 & u, SIMD([1, 4, 5]))
+    assertEqual(u | 8, SIMD([9, 14, 0xFFFF_FFFF]))
+    assertEqual(8 | u, SIMD([9, 14, 0xFFFF_FFFF]))
+    assertEqual(u ^ 1, SIMD([0, 7, 0xFFFF_FFFE]))
+    assertEqual(1 ^ u, SIMD([0, 7, 0xFFFF_FFFE]))
+    assertEqual(u << 4, SIMD([16, 96, 0xFFFF_FFF0]))
+    assertEqual(u >> 1, SIMD([0, 3, 0x7FFF_FFFF]))
+    assertEqual(SIMD<I32, 2>([-8, 8]) >> 2, SIMD([-2, 2]))
+}
+
+@test
+fn aVectorIsComparedWithANumber() {
+    let v = SIMD<F32, 4>([1, 2, 3, 2])
+    assertEqual(v.lanesEqual(2).bits, 0b1010)
+    assertEqual(v.lanesNotEqual(2).bits, 0b0101)
+    assertEqual(v.lanesLess(than: 2).bits, 0b0001)
+    assertEqual(v.lanesLessOrEqual(to: 2).bits, 0b1011)
+    assertEqual(v.lanesGreater(than: 2).bits, 0b0100)
+    assertEqual(v.lanesGreaterOrEqual(to: 2).bits, 0b1110)
+    assertEqual(v.min(2), SIMD([1, 2, 2, 2]))
+    assertEqual(v.max(2), SIMD([2, 2, 3, 2]))
+    assertEqual(v.minimum(2), SIMD([1, 2, 2, 2]))
+    assertEqual(v.maximum(2), SIMD([2, 2, 3, 2]))
+    expect(v.maximum(.nan).isNaN.allTrue)
+    assertEqual(v.clamped(lower: 1.5, upper: 2.5), SIMD([1.5, 2, 2.5, 2]))
+    assertEqual(4 - v, SIMD([3, 2, 1, 2]))
+    assertEqual(1 + v, SIMD([2, 3, 4, 3]))
+    assertEqual(6 / v, SIMD([6, 3, 2, 3]))
+}
+
+@test
+fn aFloatsSignAndNaNAreALanes() {
+    let v = SIMD<F64, 4>([1, -2, .nan, -0.0])
+    assertEqual(v.isNaN, SIMDMask([false, false, true, false]))
+    let signed = v.copySign(SIMD([-1, 1, 1, 1]))
+    expect(signed[0] == -1 && signed[1] == 2 && signed[2].isNaN)
+    expect(1 / signed[3] == .infinity)
+    expect(1 / v.copySign(-1)[3] == -.infinity)
+    // Pairwise: (1e200 * 1e200) alone would be infinite.
+    assertEqual(SIMD<F64, 4>([1e200, 1e200, 1e-200, 1e-200]).reduceMul(), 1.0)
+    assertEqual(SIMD<F32, 3>([2, 3, 4]).reduceMul(), 24)
+    assertEqual(SIMD<F32, 2>([2, 3]).reduceMul(), 6)
+}
+
+@test(traps: "shift out of range")
+fn aShiftByTheWidthTraps() {
+    _ = blackBox(SIMD<U32, 4>(repeating: 1) << blackBox(32 as U32))
+}

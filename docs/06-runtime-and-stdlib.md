@@ -5864,6 +5864,17 @@ renews its key by itself once it has sealed `maxRecordsPerKey` records
 (2^24, within the 2^24.5 RFC 8446 §5.5 lets AES-GCM), and when the program
 calls `updateKeys`, which may ask the other end to renew its own.
 
+What a client keeps to itself, whatever a server or the environment says:
+a redirect does not leave TLS (from https or wss to http it is not
+followed); `HTTP_PROXY` is not read in a CGI program, which has
+`GATEWAY_INTERFACE` or `REQUEST_METHOD` set, as a request's `Proxy` field
+would name it there ("httpoxy"; on Windows, where names have no case,
+`http_proxy` neither); a `CookieJar` keeps a cookie named `__Secure-…` or
+`__Host-…` only where it is set as the name promises (RFC 6265bis), and none
+for a public suffix, its final dot written or not; the debug text of an
+`HttpProxy` has `***` for its password, and a logged `Location` no user or
+password, however its authority is written (`https:\\user:password@host` too).
+
 What #604 asked for that is not here, and why:
 
 - **The system's proxy settings** on Windows and macOS. A program takes

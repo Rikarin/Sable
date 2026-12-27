@@ -3074,7 +3074,7 @@ A spec is text, not tokens, in this form, each part optional:
 |---|---|
 | `align` | `<` left, `^` center, `>` right (default: a number right, text left); a `fill` scalar before it pads (default a space) |
 | `sign` | `+` every number signed, `-` only negative ones (default), a space where `+` would be |
-| `#` | an integer's radix prefix (`0x`, `0o`, `0b`); a float's trailing zeros kept by `g` |
+| `#` | an integer's radix prefix (`0x`, `0o`, `0b`); for a float, what `g` leaves out: the zeros at the end, and the point though no digit follows it (`"\(1329.875:#.4g)"` is `1330.`, `"\(2.5:#.4g)"` is `2.500`); the other kinds are the same with it as without |
 | `0` | a number padded with zeros after its sign, to the width |
 | `width` | the least number of scalars written |
 | `,` `_` | a separator between each three digits of a number's whole part (each four in another radix, for `_`) |

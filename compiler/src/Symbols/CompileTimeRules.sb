@@ -312,10 +312,28 @@ struct CompileTimeWalker {
         return declaration.span.start < span.start || declaration.span.end > span.end
     }
 
+    /// Whether a function is one of the body the block is in, declared
+    /// outside the block: it may read what the body has when it runs, and is
+    /// no more there than a local is.
+    fn isOutside(_ function: FunctionSymbol) -> Bool => function.containingSymbol is FunctionSymbol && outside(function.declaringSyntax)
+
     mutating fn visit(_ node: BoundNode) {
+        // One in a 'const fn' sees no more of that than of another function.
+        if block == none, let nested = node as? BoundScopedBlock, nested.scopeKind == .Comptime {
+            var walker = CompileTimeWalker("a 'comptime' block", nested.syntax.span)
+            walker.visit(nested.body)
+            diagnostics.append(contentsOf: walker.diagnostics)
+            return
+        }
+
         if let used = CompileTimeWalker.usedBy(node), let why = CompileTimeRules.variesOf(used) {
             let name = (used as? FunctionSymbol)?.functionKind == .Initializer ? used.containingSymbol?.name ?? used.name : used.name
             report(node.syntax, "\(what) runs at compile time, so it cannot use '\(name)', \(why)")
+        } else if let call = node as? BoundCall, isOutside(call.function) {
+            let called = InvocationExpressionSyntax.cast(call.syntax)?.expression.node ?? call.syntax
+            report(called, "\(what) runs before the function does, so it cannot see '\(call.function.name)'")
+        } else if let reference = node as? BoundFunctionReference, isOutside(reference.function) {
+            report(reference.syntax, "\(what) runs before the function does, so it cannot see '\(reference.function.name)'")
         } else if let call = node as? BoundCall, !CompileTimeRules.mayCall(call.function) {
             if let effectName = CompileTimeRules.effectOf(call.function) {
                 report(call.syntax, "\(what) runs at compile time, so it cannot use '\(effectName)', which reads, writes or waits")

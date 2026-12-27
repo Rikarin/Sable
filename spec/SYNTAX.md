@@ -3910,7 +3910,8 @@ computing one — overflow, division by zero, a loop past the step limit — is
 an error at compile time (S3201 for arithmetic, S3221 otherwise), and so is reaching `compileError("...")`
 (S3222). A `comptime` block, at the top level or in a body, runs once, while
 compiling, and leaves no code; one in a body cannot see the function's
-parameters or locals. `Platform.os`, `Platform.arch` and
+parameters or locals, nor call a function declared there outside the block
+(S3220). That holds in the body of a `const fn` too. `Platform.os`, `Platform.arch` and
 `Platform.pointerWidth` are the target's, as constants.
 
 A constant may depend on a type parameter: a `static const` of a generic type

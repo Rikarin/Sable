@@ -2315,7 +2315,8 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     thumbprints), JsonWebSignature (RFC 7515, every form),
                     JsonWebEncryption (RFC 7516: RSA1_5, RSA-OAEP, dir,
                     AES and AES-GCM key wrap, ECDH-ES, PBES2; AES-GCM and
-                    AES-CBC-HMAC), JsonWebToken, JwtClaims and
+                    AES-CBC-HMAC; for one key, or one content for several,
+                    `encrypt(_:for:encryption:)`), JsonWebToken, JwtClaims and
                     JwtValidator (RFC 7519, RFC 8725's checks);
                     OpenIdConfiguration (OpenID Connect Discovery 1.0,
                     the issuer checked) and JsonWebKeySetCache (an

@@ -59,7 +59,11 @@ used, as Apple changes its data and its license is not Unicode's.
 `tools/parent-locales.py` writes `ParentLocaleTables.sb`, the CLDR's parent
 locales (`Locale.parent`: "es-MX" falls back to "es-419"), from the CLDR's own
 `supplementalData.xml` of the same release, which it downloads (or reads from
-a directory given) as data and never runs.
+a directory given) as data and never runs. The script a region writes a
+language in where it is not the language's own (`Locale.likelyScript`:
+"zh-TW" is written in "Hant", so its parent is "zh-Hant") is what the locales'
+own data says, so it is known for the languages of `LOCALES` alone: "pa-PK"
+still falls back to "pa".
 
 The data is under the Unicode License V3, which allows copying it as long as
 its notice goes with it. Both generated files begin with the notice, and they

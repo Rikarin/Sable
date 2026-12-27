@@ -5682,7 +5682,11 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   and those it falls back to, by the CLDR's parent locales
   (`Locale.parent`, ICU's fallback): `es-MX`, `es-419`, `es`; `en-AU`,
   `en-001`, `en`; a script not the language's own falls back to the
-  default, not to the language (`zh-Hant-TW`, `zh-Hant`). A message no
+  default, not to the language (`zh-Hant-TW`, `zh-Hant`), and so does a
+  region that is written in such a script (`zh-TW`, `zh-Hant`). Tags that
+  mean one locale are one: resources named `zh-Hans` are found for `zh` and
+  `zh-CN` (`Locale.likelyScript`), after those of the tag as it is
+  written. A message no
   locale has is its name, and `LocalizedString.resourceNotFound` says so,
   as in .NET.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty

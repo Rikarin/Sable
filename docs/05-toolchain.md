@@ -61,6 +61,21 @@ module `Main`. A file holding only `print("hello")` is a program `sable run`
 runs. Statements at the top level of any other file, or of a library, are
 refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 
+**`sable interpret file.sb`** runs a program without making machine code of
+it, in the interpreter that computes constants and runs manifests and build
+scripts. It has files with their locks and mappings, drives, sockets, other
+programs and the list of the machine's processes, and gives what the native
+program gives. What it has not (`LackedCalls`,
+compiler/src/SIL/SilInterpreterAlone.sb, #4304), the library's functions
+throw as they do on a system without it: `OsPipe` and `Fifo`,
+`Console.redirectOutput`, `TerminalRestoration`, `Sable.IO.Ipc`,
+`Sable.IO.Ports`, `Sable.Audio`, raw sockets, `Ping`, a host's name by its
+address, `NetworkChange`, `NetworkStatistics`, a signal to a process that is no
+child of the program's or to a group, `Process.open`, `SecretStore` and
+plugins. A program that lends C an array's memory or is lent it
+(`withForeignArray`, DLPack), or starts another in a terminal of its own, ends
+with a message that says to build it.
+
 Every command also takes, before or after its name: `-q` (no status lines),
 `-v` (also what a build is doing, step by step, the commands run, and why a
 build fell back to the whole program: "What a build is doing" below; `-vv`,

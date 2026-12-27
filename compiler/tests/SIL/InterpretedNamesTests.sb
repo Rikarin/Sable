@@ -1,0 +1,85 @@
+module Main
+
+// The '@builtin' names of the library against what the interpreter answers
+// (#4304). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+/// The files under the directory whose names start and end so.
+fn sources(_ directory: String, _ start: String) throws -> String[] {
+    var found: String[] = []
+    for name in try Directory.list(directory) {
+        let path = "\(directory)/\(name)"
+        if Directory.exists(path) {
+            if name != "target" {
+                found.append(contentsOf: try sources(path, start))
+            }
+        } else if name.hasPrefix(start) && name.hasSuffix(".sb") {
+            found.append(path)
+        }
+    }
+
+    return found
+}
+
+/// Whether the interpreter's sources name a call it answers: whole, by what
+/// comes after 'local_', or by the operation BuiltinOperation gives it.
+fn isAnswered(_ name: String, by interpreter: String, _ operations: String) -> Bool {
+    for literal in ["\"\(name)\"", "\"sable_\(name)\""] {
+        if interpreter.contains(literal) {
+            return true
+        }
+
+        if let at = operations.firstRange(of: "(\(literal), ") {
+            let operation = operations[at.upperBound...].prefix(while: { $0 != ')' }).toString()
+            return interpreter.contains(operation)
+        }
+    }
+
+    if name.hasPrefix("local_") {
+        return interpreter.contains("\"\(name.trimmingPrefix("local_"))\"")
+    }
+
+    // A condition signaled wakes no one: nothing waits while the program runs.
+    return name == "condition_signal" || name == "condition_broadcast"
+}
+
+/// Of every '@builtin' but those of a type (their names end in it) and the
+/// vectors', which families of the compiler's make.
+@test
+fn everyRuntimeCallOfTheLibraryIsKnownToTheInterpreter() throws {
+    var interpreter = ""
+    for path in try sources("compiler/src/SIL", "SilInterpreter") {
+        interpreter += try File.read(path)
+    }
+
+    let operations = try File.read("compiler/src/SIL/BuiltinOperation.sb")
+    var missing: String[] = []
+    var seen = 0
+    for path in try sources("lib", "") {
+        for line in try File.readLines(path) {
+            let text = line.trimmed()
+            if !text.hasPrefix("@builtin(\"") {
+                continue
+            }
+
+            let name = text.trimmingPrefix("@builtin(\"").prefix(while: { $0 != '"' }).toString()
+            if name.hasPrefix("simd_") || name.contains(where: { $0.isUppercase }) {
+                continue
+            }
+
+            seen += 1
+            if !isAnswered(name, by: interpreter, operations) {
+                missing.append("\(name) (\(path))")
+            }
+        }
+    }
+
+    expect(seen > 300)
+    expect(missing.isEmpty, "run these in SilInterpreterAlone.sb, or list them in its LackedCalls: \(missing)")
+}

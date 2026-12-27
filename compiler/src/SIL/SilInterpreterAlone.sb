@@ -1,0 +1,398 @@
+module Compiler.SIL
+
+// The runtime's functions that the library calls by name alone (a
+// '@builtin' no table of the compiler has, #751), and those of
+// SilBuiltins.runtimeCallKinds the interpreter does not have (#4304). What
+// the interpreter has of its own to run them with, it runs: files locked,
+// mapped from an offset and read by requests, drives, attributes, the
+// processes there are. The others are listed with how the runtime itself
+// says that a system has no such thing, so that the library's function
+// throws what it does there. compiler/tests/SIL/InterpretedNamesTests.sb
+// holds every '@builtin' of lib/ to be in one or the other.
+
+import Sable.Collections
+import Sable.Interop
+import Sable.Text
+
+/// How a call the interpreter does not have is answered.
+union LackedAnswer {
+    /// This number, and Unsupported as a file's error.
+    File(Int)
+
+    /// This number, or false, and Unsupported as the system's error, which a
+    /// socket's and IPC's are.
+    System(Int)
+    SystemRefused
+
+    /// This number, and Unsupported as the error of starting a program.
+    Process(Int)
+
+    /// This number, which says it alone.
+    Number(Int)
+
+    /// False, or nothing: of something there is none of, as it was refused.
+    Refused
+    Nothing
+
+    /// A trap: the library's function throws nothing.
+    Traps
+}
+
+struct LackedCalls {
+    static let byName: [String: LackedAnswer] = [
+        // Sable.IO.
+        "io_redirect": .File(0),
+        "io_restore": .Refused,
+        "terminal_note_open": .Number(0),
+        "terminal_note_write": .Refused,
+        "terminal_note_is": .Refused,
+        "terminal_note_close": .Nothing,
+        "ipc_pipe": .SystemRefused,
+        "ipc_fifo_make": .SystemRefused,
+        "ipc_fifo_open": .System(0),
+        "ipc_handle_close": .Nothing,
+        // Sable.IO.Ipc.
+        "ipc_directory": .System(-1),
+        "ipc_local_listen": .System(0),
+        "ipc_local_share": .SystemRefused,
+        "ipc_local_accept": .System(-1),
+        "ipc_local_writer": .System(0),
+        "ipc_local_connect": .System(0),
+        "ipc_local_peer": .System(-1),
+        "ipc_shared_open": .System(-1),
+        "ipc_shared_remove": .SystemRefused,
+        "ipc_semaphore_open": .System(-1),
+        "ipc_semaphore_try": .System(-1),
+        "ipc_semaphore_release": .SystemRefused,
+        "ipc_semaphore_close": .Nothing,
+        "ipc_semaphore_remove": .SystemRefused,
+        "ipc_lock": .System(-2),
+        // Sable.IO.Ports.
+        "ipc_serial_open": .SystemRefused,
+        "ipc_serial_configure": .System(-1),
+        "ipc_serial_lines": .System(-1),
+        "ipc_serial_set_line": .System(-1),
+        "ipc_serial_break": .System(-1),
+        "ipc_serial_discard": .System(-1),
+        "ipc_serial_queued": .System(-1),
+        "ipc_serial_names": .Number(0),
+        "ipc_serial_events_open": .System(0),
+        "ipc_serial_events_source": .System(0),
+        "ipc_serial_events_take": .System(-1),
+        "ipc_serial_events_close": .Nothing,
+        // Sable.Net.
+        "net_raw": .System(0),
+        "net_icmp_error": .System(-1),
+        "net_ping": .SystemRefused,
+        "net_changes_open": .System(0),
+        "net_changes_event": .System(0),
+        "net_changes_drain": .Nothing,
+        "net_changes_close": .Nothing,
+        "net_connections": .System(-1),
+        "net_connection": .System(0),
+        "net_counters": .SystemRefused,
+        "net_resolve_name": .System(0),
+        "net_resolved_name": .System(-1),
+        // Sable.Process: a process that is no child of the program's is seen,
+        // not ended.
+        "process_end": .Number(0),
+        "process_signal_id": .Number(3),
+        "process_signal_group": .Number(3),
+        "process_open": .Process(6),
+        // Sable.Crypto and Sable.Crypto.X509.
+        "keystore_save": .Number(-1),
+        "keystore_load": .Number(-1),
+        "keystore_delete": .Number(-1),
+        "keystore_accounts": .Number(-1),
+        "keystore_certificates": .Number(0),
+        "bus_user": .Number(-1),
+        "bus_connect": .Number(-1),
+        "bus_transfer": .Number(-1),
+        "bus_close": .Nothing,
+        // Sable.Testing: what is left alive is counted by the interpreter.
+        "leaks_exit_status": .Nothing,
+        // Sable.Audio: of a stream, and none is opened.
+        "audio_output_write": .Traps,
+        "audio_output_queued": .Traps,
+        "audio_output_played": .Traps,
+        "audio_output_drain": .Traps,
+        "audio_output_close": .Traps,
+        "audio_input_read": .Traps,
+        "audio_input_available": .Traps,
+        "audio_input_dropped": .Traps,
+        "audio_input_wait": .Traps,
+        "audio_running": .Traps,
+        // Memory that C lends, or is lent.
+        "array_foreign": .Traps,
+        "array_foreign_end": .Traps,
+        "dlpack_export": .Traps,
+        "dlpack_is_own": .Traps,
+        "dlpack_delete": .Traps,
+        // A page's JavaScript, which only a WebAssembly program is in.
+        "page_open": .Traps,
+        "page_state": .Traps,
+        "page_count": .Traps,
+        "page_close": .Traps
+    ]
+}
+
+// The runtime's own, which this program has: addresses as integers.
+@extern("c", "sable_file_lock")
+fn lockFile(_ file: Int, _ start: Int, _ length: Int, _ how: Int) -> Int
+
+@extern("c", "sable_fs_set_attributes")
+unsafe fn setAttributes(_ path: Int, _ length: Int, _ attributes: Int) -> Bool
+
+@extern("c", "sable_fs_space")
+unsafe fn spaceOf(_ path: Int, _ length: Int, _ numbers: Int, _ text: Int, _ capacity: Int) -> Int
+
+@extern("c", "sable_fs_drives")
+unsafe fn drives(_ text: Int, _ capacity: Int) -> Int
+
+@extern("c", "sable_process_list")
+fn listProcesses(_ id: Int) -> Int
+
+@extern("c", "sable_process_list_take")
+unsafe fn takeProcesses(_ buffer: Int)
+
+@extern("c", "sable_process_mark")
+fn markOfProcess(_ id: Int) -> Int
+
+extension SilInterpreter {
+    /// A call the interpreter does not have, answered as LackedCalls says.
+    fn lacked(_ name: String) throws(SilTrap) -> AnyValue {
+        match LackedCalls.byName[name] ?? .Traps {
+            case .File(let result) => {
+                fileError = 11
+                fileErrorCode = 0
+                return result
+            }
+            case .System(let result) => {
+                failedAs(10)
+                return result
+            }
+            case .SystemRefused => {
+                failedAs(10)
+                return false
+            }
+            case .Process(let result) => {
+                processError = 6
+                processErrorCode = 0
+                return result
+            }
+            case .Number(let result) => return result
+            case .Refused            => return false
+            case .Nothing            => return none
+            case .Traps              => throw SilTrap("'sable_\(name)' is the runtime's, which the interpreter does not have; build the program to run it")
+        }
+    }
+
+    /// A runtime function's call that no table of the compiler has, by its
+    /// name without 'sable_'.
+    fn alone(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        match name {
+            case "file_lock" => {
+                fileErrorCode = 0
+                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                    return notOpen(name)
+                }
+
+                return noted(lockFile(file.native, SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2]), SilInterpreter.integer(operands[3])))
+            }
+
+            case "file_map_range" => {
+                fileError = 0
+                fileErrorCode = 0
+                let offset = SilInterpreter.integer(operands[2])
+                let length = SilInterpreter.integer(operands[3])
+                var made: HeapArray? = none
+                if let file = openFiles[SilInterpreter.integer(operands[1])] {
+                    made = try mapped(file, offset, length, SilInterpreter.integer(operands[4]))
+                } else {
+                    _ = notOpen(name)
+                }
+
+                // The cell, which nothing was written to, takes the array.
+                let type = ArrayType(.u8)
+                let size = TypeLayout.size(type)
+                let (block, at) = try rawAccess(SilInterpreter.integer(operands[0]), type, size, true)
+                try forget(block, at, size)
+                block.hold(type, made ?? allocate(HeapArray(type, [])), at)
+                return made != none || (length == 0 && offset >= 0 && fileError == 0)
+            }
+
+            // Read or written at once, so that there is no request to wait
+            // for: what it came to is kept until the library asks.
+            case "file_request" => {
+                fileRequests += 1
+                fileRequested[fileRequests] = try requested(operands)
+                return fileRequests
+            }
+
+            case "file_request_event" => return 0
+
+            case "file_request_end" => {
+                fileErrorCode = 0
+                guard let done = fileRequested.remove(SilInterpreter.integer(operands[0])) else {
+                    fileError = 6
+                    return -1
+                }
+
+                fileError = done.error
+                fileErrorCode = done.code
+                return done.count
+            }
+
+            case "fs_set_attributes" => {
+                let path = try rawPath(operands[0], operands[1], .Write)
+                let attributes = SilInterpreter.integer(operands[2])
+                return noted(path.withPointer { at in
+                    unsafe {
+                        setAttributes(at.address, path.count, attributes)
+                    }
+                })
+            }
+
+            case "fs_space" => {
+                let path = try rawPath(operands[0], operands[1], .Read)
+                var numbers = Int[](repeating: 0, count: 4)
+                var text = U8[](repeating: 0, count: SilInterpreter.integer(operands[4]))
+                let room = text.count
+                let needed = noted(path.withPointer { at in
+                    numbers.withMutablePointer { into in
+                        text.withMutablePointer { letters in
+                            unsafe {
+                                spaceOf(at.address, path.count, into.address, letters.address, room)
+                            }
+                        }
+                    }
+                })
+
+                if needed >= 0 {
+                    for i in 0..<4 {
+                        try writeRawInt(SilInterpreter.integer(operands[2]) + i * 8, numbers[i])
+                    }
+
+                    if needed <= room {
+                        try writeRawBytes(SilInterpreter.integer(operands[3]), text[..<needed])
+                    }
+                }
+
+                return needed
+            }
+
+            case "fs_drives" => {
+                // Whose spaces it may not ask for: it lists none.
+                if sandbox != none {
+                    fileError = 11
+                    return -1
+                }
+
+                var text = U8[](repeating: 0, count: SilInterpreter.integer(operands[1]))
+                let room = text.count
+                let needed = noted(text.withMutablePointer { letters in
+                    unsafe {
+                        drives(letters.address, room)
+                    }
+                })
+
+                if needed >= 0 && needed <= room {
+                    try writeRawBytes(SilInterpreter.integer(operands[0]), text[..<needed])
+                }
+
+                return needed
+            }
+
+            // A build script sees none of the machine's processes.
+            case "process_list", "process_mark" where sandbox != none => return -1
+
+            case "process_list" => {
+                listedProcesses = listProcesses(SilInterpreter.integer(operands[0]))
+                return listedProcesses
+            }
+
+            case "process_list_take" => {
+                var bytes = U8[](repeating: 0, count: listedProcesses.max(other: 0))
+                listedProcesses = 0
+                bytes.withMutablePointer { start in
+                    unsafe {
+                        takeProcesses(start.address)
+                    }
+                }
+
+                try writeRawBytes(SilInterpreter.integer(operands[0]), bytes[0...])
+                return none
+            }
+
+            case "process_mark" => return markOfProcess(SilInterpreter.integer(operands[0]))
+
+            default => return try lacked(name)
+        }
+    }
+
+    /// The path of so many bytes at an address of the program's, once the
+    /// sandbox, if there is one, allows it.
+    fn rawPath(_ address: AnyValue, _ count: AnyValue, _ access: SilAccess) throws(SilTrap) -> U8[] {
+        let length = SilInterpreter.integer(count)
+        if length == 0 {
+            return []
+        }
+
+        let (block, at) = try rawRange(SilInterpreter.integer(address), length)
+        let bytes = SilInterpreter.bytesIn(block.bytes, at, at + length)
+        return sandbox == none ? bytes : try checked(.fromUtf8Lossy(bytes), access).utf8Bytes()
+    }
+
+    /// Bytes written at an address of the program's.
+    fn writeRawBytes(_ address: Int, _ bytes: U8[:]) throws(SilTrap) {
+        if bytes.isEmpty {
+            return
+        }
+
+        let (block, at) = try rawRange(address, bytes.count)
+        try forget(block, at, bytes.count)
+        block.copyIn(bytes.toArray(), at)
+        block.fillWritten(at, bytes.count, true)
+    }
+
+    /// What a request (file, address, count, offset, whether it writes) came
+    /// to: how many bytes it read or wrote, or -1, and the file's error.
+    fn requested(_ operands: AnyValue[]) throws(SilTrap) -> (count: Int, error: Int, code: Int) {
+        let address = SilInterpreter.integer(operands[1])
+        let count = SilInterpreter.integer(operands[2])
+        let offset = SilInterpreter.integer(operands[3])
+        fileError = 0
+        fileErrorCode = 0
+        let handle = SilInterpreter.integer(operands[0])
+        let writes = SilInterpreter.integer(operands[4]) != 0
+        var given: U8[] = []
+        if writes && count > 0 {
+            let (block, at) = try rawRange(address, count)
+            given = SilInterpreter.bytesIn(block.bytes, at, at + count)
+        }
+
+        if writes && (handle == 1 || handle == 2) {
+            (handle == 1 ? output : errorOutput).append(bytes: given)
+            return (count: count, error: 0, code: 0)
+        }
+
+        if !writes && handle == 0 {
+            let read = readInput(count)
+            try writeRawBytes(address, read[0...])
+            return (count: read.count, error: 0, code: 0)
+        }
+
+        guard let file = openFiles[handle] else {
+            return (count: -1, error: 6, code: 0)
+        }
+
+        if writes {
+            let written = noted(Runtime.fileWrite(file.native, given[0...], file.appending ? -1 : offset))
+            return (count: written, error: fileError, code: fileErrorCode)
+        }
+
+        let bytes = noted(Runtime.fileRead(file.native, count, offset))
+        try writeRawBytes(address, bytes[0...])
+        return (count: fileError != 0 ? -1 : bytes.count, error: fileError, code: fileErrorCode)
+    }
+}

@@ -287,3 +287,37 @@ fn aDelayTheGeneratorSaidIsNoStepOfTheJitters() async {
     assertEqual(all[2], options.retryDelay(attempt: 2, after: failed, random: { 0.5 }))
     expect(all[2] > .seconds(2) && all[2] < .milliseconds(2100), "\(all[2])")
 }
+
+// #4130: the outcome was let go and no one told of it.
+@test
+fn aRetryIsToldOfBeforeItsWaitAndItsValueIsDiscarded() async {
+    let clock = TestClock()
+    let told = Mutex<String[]>([])
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addRetry(RetryOptions(maxRetryAttempts: 3, delay: .seconds(2), backoff: .Linear, shouldHandle: { $0.ok != 200 }, onRetry: { attempt, outcome, delay in
+            let what = outcome.ok.map { "\($0)" } ?? "\(outcome.error!)"
+            told.withLock { $0.append("\(attempt): \(what), \(delay)") }
+        }))
+        .onDiscard { value in
+            told.withLock { $0.append("discarded \(value)") }
+        }
+        .build()
+
+    let calls = Atomic(0)
+    let value = Task.spawn {
+        try! await pipeline.execute {
+            let call = calls.add(1)
+            if call == 1 {
+                throw Broken.Down
+            }
+
+            return call == 0 ? 503 : 200
+        }
+    }
+
+    await clock.advance(by: .seconds(1))
+    assertEqual(told.withLock { $0 }, ["0: 503, 2s", "discarded 503"])
+    await clock.advance(by: .seconds(5))
+    assertEqual(await value.value, 200)
+    assertEqual(told.withLock { $0 }, ["0: 503, 2s", "discarded 503", "1: Broken.Down, 4s"])
+}

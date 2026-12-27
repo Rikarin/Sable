@@ -67,6 +67,7 @@ fn eventsAreAddedToTheCurrentSpan() async {
     assertEqual(spans.count, 1)
     assertEqual(spans[0].events.map { $0.name }, ["OnFallback"])
     expect(spans[0].events[0].attributes.contains(KeyValue("pipeline.name", "traced")))
+    expect(spans[0].events[0].attributes.contains(KeyValue("error.type", "ResilienceSupport.Broken")), "\(spans[0].events[0].attributes)")
 }
 
 @test
@@ -74,4 +75,43 @@ fn anEventSaysWhatItIs() {
     let event = ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry", attempt: 2, duration: .seconds(4))
     assertEqual(event, ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry", attempt: 2, duration: .seconds(4)))
     expect(event != ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry"))
+}
+
+// #4130: an event did not say why.
+@test
+fn anEventHasTheErrorThatCausedIt() async {
+    fn reasons(_ build: (ResiliencePipelineBuilder<Int>) -> ResiliencePipelineBuilder<Int>, _ body: @escaping @Sendable async () throws -> Int) async -> String[] {
+        let events = EventLog()
+        let pipeline = build(ResiliencePipelineBuilder(clock: TestClock())).onEvent { events.add($0) }.build()
+        _ = await pipeline.executeOutcome(body)
+        return events.all.map { event in
+            event.error.map { "\(event.name): \($0)" } ?? event.name
+        }
+    }
+
+    let numbers = Atomic(0)
+    let retried = await reasons({ $0.addRetry(RetryOptions(maxRetryAttempts: 2, delay: .zero)) }) {
+        throw Bad(numbers.add(1))
+    }
+
+    assertEqual(retried, ["OnRetry: Bad(number: 0)", "OnRetry: Bad(number: 1)"])
+    let value = await reasons({ $0.addRetry(RetryOptions(maxRetryAttempts: 1, delay: .zero, shouldHandle: { $0.ok == 0 })) }) { 0 }
+    assertEqual(value, ["OnRetry"])
+    let replaced = await reasons({ $0.addFallback({ _failed in 0 }) }) {
+        throw Bad(7)
+    }
+
+    assertEqual(replaced, ["OnFallback: Bad(number: 7)"])
+    let hedged = await reasons({ $0.addHedging(HedgingOptions(maxHedgedAttempts: 1, delay: none)) }) {
+        throw Bad(8)
+    }
+
+    assertEqual(hedged, ["OnHedging: Bad(number: 8)"])
+}
+
+@test
+fn eventsAreEqualWhateverTheirErrors() {
+    let one = ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry", error: Bad(1))
+    assertEqual(one, ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry"))
+    expect((one.error as? Bad) == Bad(1))
 }

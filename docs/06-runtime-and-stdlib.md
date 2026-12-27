@@ -5777,7 +5777,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   Polly's decorrelated jitter. Events have Polly's names (`OnRetry`,
   `OnCircuitOpened`…) and go to the builder's listener, to the current
   span as span events, and to its meter as `resilience.strategy.events`
-  and `resilience.pipeline.duration`.
+  and `resilience.pipeline.duration`. One that an error caused has it
+  (`event.error`; the span's event its type, as `error.type`), and
+  `RetryOptions`'s `onRetry` is given the whole outcome, a value too.
 - **The strategies' errors** are the library's where it has one:
   `TimeoutError` (Sable.Concurrency) for a timeout; `CircuitBreakerError`
   and `RateLimiterRejectedError` are this module's.

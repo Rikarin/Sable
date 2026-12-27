@@ -217,6 +217,57 @@ fn vectorTotal<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T
     return sum.value
 }
 
+/// The first least or greatest element of F32s or F64s by '<', a run at a
+/// time: what 'extreme' gives, so a NaN where the first element is one, and
+/// else no other NaN.
+@inline(always)
+fn vectorExtreme<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>, _ _zero: SIMD<T, N>, greatest: Bool) -> T {
+    if view.count == 0 {
+        preconditionFailure("the least or greatest of no elements")
+    }
+
+    let first = view.storage[view.offset]
+    if first.isNaN {
+        return first
+    }
+
+    // Each lane is the best of what it has seen and the first: never a NaN.
+    var lanes = SIMD<T, N>(repeating: first)
+    var best = first
+    var runs = Runs(view.shape, view.strides, view.offset)
+    while runs.next() {
+        var i = 0
+        if runs.aStep == 1 {
+            while i + N <= runs.length {
+                let next = SIMD<T, N>.load(from: view.storage, at: runs.a + i)
+                lanes = .select(greatest ? lanes.lanesLess(than: next) : next.lanesLess(than: lanes), next, lanes)
+                i += N
+            }
+        }
+
+        var at = runs.a + i * runs.aStep
+        while i < runs.length {
+            let x = view.storage[at]
+            if greatest ? best < x : x < best {
+                best = x
+            }
+
+            at += runs.aStep
+            i += 1
+        }
+    }
+
+    for i in 0..<N {
+        let x = lanes[i]
+        if greatest ? best < x : x < best {
+            best = x
+        }
+    }
+
+    // 0 and -0 are equal: the first of them, which the lanes do not tell.
+    return best == T.zero ? view.first(equalTo: best) : best
+}
+
 /// The sum of a run, from zero.
 fn runSum<T: Numeric>(_ storage: T[:], _ start: Int, _ step: Int, _ count: Int) -> T {
     var total = T.zero
@@ -306,17 +357,17 @@ extension TensorView where T: FloatingPoint {
 
 extension TensorView where T: Comparable {
     /// The least element, by '<': traps for none.
-    public fn min() -> T => storage[self.extremeOffset(greatest: false)]
+    public fn min() -> T => self.extreme(greatest: false).value
 
     /// The greatest element, by '<': traps for none.
-    public fn max() -> T => storage[self.extremeOffset(greatest: true)]
+    public fn max() -> T => self.extreme(greatest: true).value
 
     /// The place, row-major, of the first greatest element: NumPy's flat
     /// `argmax`. Traps for none.
-    public fn argmax() -> Int => self.extremePlace(greatest: true)
+    public fn argmax() -> Int => self.extreme(greatest: true).place
 
     /// The place, row-major, of the first least element. Traps for none.
-    public fn argmin() -> Int => self.extremePlace(greatest: false)
+    public fn argmin() -> Int => self.extreme(greatest: false).place
 
     /// The least elements along the axis.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<T> {
@@ -344,28 +395,56 @@ extension TensorView where T: Comparable {
         return self.reduced(axis: axis, keepingDimension: keepingDimension) { runExtreme($0, $1, $2, $3, greatest: false) }
     }
 
-    fn extremePlace(greatest: Bool) -> Int {
-        let offsets = self.offsets()
-        if offsets.isEmpty {
+    // The first least or greatest element, and its place in row-major order.
+    fn extreme(greatest: Bool) -> (value: T, place: Int) {
+        if count == 0 {
             preconditionFailure("the least or greatest of no elements")
         }
 
+        var best = storage[offset]
         var place = 0
-        var i = 1
-        while i < offsets.count {
-            let x = storage[offsets[i]]
-            let best = storage[offsets[place]]
-            if greatest ? best < x : x < best {
-                place = i
+        var passed = 0
+        var runs = Runs(shape, strides, offset)
+        while runs.next() {
+            var at = runs.a
+            var i = 0
+            while i < runs.length {
+                let x = storage[at]
+                if greatest ? best < x : x < best {
+                    best = x
+                    place = passed + i
+                }
+
+                at += runs.aStep
+                i += 1
             }
 
-            i += 1
+            passed += runs.length
         }
 
-        return place
+        return (best, place)
     }
+}
 
-    fn extremeOffset(greatest: Bool) -> Int => self.offsets()[self.extremePlace(greatest: greatest)]
+extension TensorView where T: Equatable {
+    // The first element that is equal to one that the view has.
+    fn first(equalTo wanted: T) -> T {
+        var runs = Runs(shape, strides, offset)
+        while runs.next() {
+            var at = runs.a
+            var i = 0
+            while i < runs.length {
+                if storage[at] == wanted {
+                    return storage[at]
+                }
+
+                at += runs.aStep
+                i += 1
+            }
+        }
+
+        return wanted
+    }
 }
 
 extension TensorView where T: ElementaryFunctions {
@@ -471,6 +550,12 @@ extension Tensor where T: ElementaryFunctions {
 }
 
 extension TensorView where T == F32 {
+    /// The least element, by '<' and by vectors: traps for none.
+    public fn min() -> F32 => vectorExtreme(self, SIMD<F32, f32Step>(), greatest: false)
+
+    /// The greatest element, by '<' and by vectors: traps for none.
+    public fn max() -> F32 => vectorExtreme(self, SIMD<F32, f32Step>(), greatest: true)
+
     /// The sum of every element, by vectors: added in lanes, a block at a
     /// time, so not always the left-to-right sum, and with an error that does
     /// not grow with the number of elements.
@@ -491,6 +576,12 @@ extension TensorView where T == F32 {
 }
 
 extension TensorView where T == F64 {
+    /// The least element, by '<' and by vectors: traps for none.
+    public fn min() -> F64 => vectorExtreme(self, SIMD<F64, f64Step>(), greatest: false)
+
+    /// The greatest element, by '<' and by vectors: traps for none.
+    public fn max() -> F64 => vectorExtreme(self, SIMD<F64, f64Step>(), greatest: true)
+
     /// The sum of every element, by vectors.
     public fn sum() -> F64 => vectorTotal(self, SIMD<F64, f64Step>())
 
@@ -509,6 +600,12 @@ extension TensorView where T == F64 {
 }
 
 extension Tensor where T == F32 {
+    /// The least element, by '<' and by vectors: traps for none.
+    public fn min() -> F32 => vectorExtreme(self.view, SIMD<F32, f32Step>(), greatest: false)
+
+    /// The greatest element, by '<' and by vectors: traps for none.
+    public fn max() -> F32 => vectorExtreme(self.view, SIMD<F32, f32Step>(), greatest: true)
+
     /// The sum of every element, by vectors.
     ///
     /// ```sable
@@ -529,6 +626,12 @@ extension Tensor where T == F32 {
 }
 
 extension Tensor where T == F64 {
+    /// The least element, by '<' and by vectors: traps for none.
+    public fn min() -> F64 => vectorExtreme(self.view, SIMD<F64, f64Step>(), greatest: false)
+
+    /// The greatest element, by '<' and by vectors: traps for none.
+    public fn max() -> F64 => vectorExtreme(self.view, SIMD<F64, f64Step>(), greatest: true)
+
     /// The sum of every element, by vectors.
     public fn sum() -> F64 => vectorTotal(self.view, SIMD<F64, f64Step>())
 

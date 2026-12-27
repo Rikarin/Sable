@@ -26,18 +26,24 @@ final class TargetTypes {
 
     let names: Set<String>
 
+    /// The aliases of those names.
+    let aliased: AliasSymbol[]
+
+    /// The names in what those aliases stand for on this target, once asked.
+    var standsFor: Set<String>? = none
+
     /// Where the branches of each file's '#if's are.
     var conditional: Dictionary<SyntaxNode, TextSpan[]> = [:]
 
     init(_ compilation: Compilation) {
-        var aliases: AliasDeclarationSyntax[] = []
+        var aliases: (declared: AliasDeclarationSyntax, symbol: AliasSymbol)[] = []
         for unit in compilation.modules {
             TargetTypes.addAliases(unit.members, unit.name == TargetTypes.interop, &aliases)
         }
 
         var regions: Dictionary<SyntaxNode, TextSpan[]> = [:]
         var found = Set<String>()
-        for declared in aliases {
+        for (declared, _) in aliases {
             if TargetTypes.isConditional(declared.node, &regions) {
                 found.insert(declared.identifier.name)
             }
@@ -47,7 +53,7 @@ final class TargetTypes {
         var changed = !found.isEmpty
         while changed {
             changed = false
-            for declared in aliases {
+            for (declared, _) in aliases {
                 if !found.contains(declared.identifier.name) && TargetTypes.names(declared.type.node, found) {
                     found.insert(declared.identifier.name)
                     changed = true
@@ -56,10 +62,11 @@ final class TargetTypes {
         }
 
         names = found
+        aliased = aliases.filter({ found.contains($0.declared.identifier.name) }).map { $0.symbol }
         conditional = regions
     }
 
-    static fn addAliases(_ members: Symbol[], _ parses: Bool, _ aliases: inout AliasDeclarationSyntax[]) {
+    static fn addAliases(_ members: Symbol[], _ parses: Bool, _ aliases: inout (declared: AliasDeclarationSyntax, symbol: AliasSymbol)[]) {
         for member in members {
             if member.source != none && !parses {
                 continue
@@ -67,8 +74,8 @@ final class TargetTypes {
 
             if let type = member as? NamedTypeSymbol {
                 TargetTypes.addAliases(type.members, parses, &aliases)
-            } else if member is AliasSymbol, let node = member.declaringSyntax.first, let declared = AliasDeclarationSyntax.cast(node) {
-                aliases.append(declared)
+            } else if let named = member as? AliasSymbol, let node = member.declaringSyntax.first, let declared = AliasDeclarationSyntax.cast(node) {
+                aliases.append((declared: declared, symbol: named))
             }
         }
     }
@@ -76,6 +83,39 @@ final class TargetTypes {
     /// Whether a type, or another node, names one of the types anywhere in
     /// it: 'CLong', 'RawPtr<CLong>', 'CLong[]', '(CLong) -> ()'.
     fn named(in node: SyntaxNode) -> Bool => TargetTypes.names(node, names)
+
+    /// Whether a type is, or has in it, one that such an alias stands for
+    /// here: on Windows an 'I32' may be a 'CLong', and an 'Int' is none.
+    fn mayBe(_ type: TypeSymbol) -> Bool {
+        if standsFor == none {
+            var words = Set<String>()
+            for named in aliased {
+                words.formUnion(TargetTypes.wordsOf(named.type))
+            }
+
+            standsFor = words
+        }
+
+        return TargetTypes.wordsOf(type).contains(where: { standsFor?.contains($0) ?? false })
+    }
+
+    /// The names a type is written with.
+    private static fn wordsOf(_ type: TypeSymbol) -> Set<String> {
+        var words = Set<String>()
+        var word = TextBuilder()
+        for c in type.toDisplayString() + " " {
+            if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' {
+                word.append(c)
+                continue
+            }
+
+            words.insert(word.build())
+            word = TextBuilder()
+        }
+
+        words.remove("")
+        return words
+    }
 
     static fn names(_ node: SyntaxNode, _ names: Set<String>) -> Bool =>
         !names.isEmpty && node.descendantTokens().contains(where: { $0.kind == SableKind.IdentifierToken.raw && names.contains($0.text) })
@@ -137,7 +177,7 @@ final class TargetTypes {
 /// is an Int as any other, so this goes by what its parts' declarations say.
 ///
 /// Where that cannot be told - a closure's parameter with no type written -
-/// it does if its type is one that such an alias is somewhere: the question
+/// it does if its type is one that such an alias stands for: the question
 /// is whether to say that something is useless, and not saying it is safe.
 struct TargetDependence {
     let types: TargetTypes
@@ -158,13 +198,28 @@ struct TargetDependence {
     }
 
     mutating fn of(_ node: BoundNode) -> Bool {
-        if types.names.isEmpty || node is BoundLiteral {
+        if types.names.isEmpty {
             return false
+        }
+
+        // 'let f = { (_ n: Int) -> CLong in 3 }' gives what is written
+        // there.
+        if node is BoundLiteral {
+            return types.named(in: node.syntax)
+        }
+
+        if node is BoundClosure && types.named(in: node.syntax) {
+            return true
         }
 
         if let conversion = node as? BoundConversion {
             if let cast = CastExpressionSyntax.cast(conversion.syntax) {
                 return types.named(in: cast.type.node)
+            }
+
+            // 'CLong(0)': a literal, converted.
+            if let callee = TargetDependence.callee(conversion.syntax), types.named(in: callee) {
+                return true
             }
 
             return of(conversion.operand)
@@ -179,7 +234,7 @@ struct TargetDependence {
                 return types.named(in: parameter.type.node)
             }
 
-            return mayBe(access.type)
+            return types.mayBe(access.type)
         }
 
         if let access = node as? BoundFieldAccess {
@@ -202,6 +257,19 @@ struct TargetDependence {
             }
 
             return !call.type.equals(call.function.returnType) && anyOf(call.children)
+        }
+
+        // A subscript and an operator are declared with what they give.
+        if let access = node as? BoundIndexAccess, let function = access.subscriptFunction, declares(function) {
+            return true
+        }
+
+        if let binary = node as? BoundBinaryOperator, let function = binary.method, declares(function) {
+            return true
+        }
+
+        if let unary = node as? BoundUnaryOperator, let function = unary.method, declares(function) {
+            return true
         }
 
         return anyOf(node.children)
@@ -255,7 +323,7 @@ struct TargetDependence {
             }
 
             if let loop = ForStatementSyntax.cast(node) {
-                return ofValue(loop.sequence.node, local.type)
+                return ofValue(loop.sequence.node, local.type) || iterated(loop.sequence.node)
             }
 
             if StatementSyntax.cast(node) != none || ExpressionSyntax.cast(node) != none {
@@ -265,12 +333,34 @@ struct TargetDependence {
             at = node.parent
         }
 
-        return mayBe(local.type)
+        return types.mayBe(local.type)
+    }
+
+    /// Whether the iterator of a sequence is declared to give such a type.
+    private mutating fn iterated(_ sequence: SyntaxNode) -> Bool {
+        guard var type = (bound(sequence) as? BoundExpression)?.type as? NamedTypeSymbol else {
+            return false
+        }
+
+        for member in type.members(named: "makeIterator") {
+            if let function = member as? FunctionSymbol, let iterator = function.returnType as? NamedTypeSymbol {
+                type = iterator
+                break
+            }
+        }
+
+        for member in type.members(named: "next") {
+            if declares(member) {
+                return true
+            }
+        }
+
+        return false
     }
 
     private mutating fn ofValue(_ syntax: SyntaxNode, _ type: TypeSymbol) -> Bool {
         guard let value = bound(syntax) else {
-            return types.named(in: syntax) || mayBe(type)
+            return types.named(in: syntax) || types.mayBe(type)
         }
 
         return of(value)
@@ -303,25 +393,5 @@ struct TargetDependence {
         }
 
         return found
-    }
-
-    /// Whether a type is, or has in it, one that C's types are somewhere.
-    private fn mayBe(_ type: TypeSymbol) -> Bool {
-        var word = TextBuilder()
-        for c in type.toDisplayString() + " " {
-            if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' {
-                word.append(c)
-                continue
-            }
-
-            match word.build() {
-                case "Int", "UInt", "I8", "U8", "U16", "I32", "U32" => return true
-                default                                             => { }
-            }
-
-            word = TextBuilder()
-        }
-
-        return false
     }
 }

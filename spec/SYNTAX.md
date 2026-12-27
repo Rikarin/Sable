@@ -3118,10 +3118,11 @@ attempt {
 
 The first trailing closure, written without a label, goes to the next
 parameter the arguments in parentheses left, labeled or not, passing over
-one with a default whose type is no function (Swift's forward scan):
+one with a default whose type is neither a function nor made from a closure
+(`FromExpression`, §21.2) (Swift's forward scan):
 `text.replacing(pattern) { match in … }` for `replacing(_ pattern:, with
 replacement:)`, and `scaled(3) { … }` for `scaled(_ x: Int, scale: Int = 2,
-by f: …)`. It passes over one with a default that does take a function, too,
+by f: …)`. It passes over one with a default that does take a closure, too,
 where the next parameter without a default takes one and would be left with
 nothing (SE-0286): `act("a") { … }` for `act(_ name: String, when: (() ->
 Bool)? = none, _ run: () -> Void)` is `run`. A variadic parameter, whose

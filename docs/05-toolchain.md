@@ -4942,6 +4942,18 @@ while a later one needs it, and is not kept from one command to the next: a
 dependency whose answer is read from `target/check/` is bound again by a
 member that is not.
 
+**The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
+each linted file, what the lints that look at one file by itself said
+(`LintsRecord`), under the hash of its text and of what every file of the
+program declares (their text without the bodies nothing outside them depends
+on, as a source generator's key has it). After a change of a body, those
+lints run over its file alone; the ones that ask what other files write
+(`Lint.readsOtherFiles`: `unused_private`, `unused_internal`, `unused_import`
+and `union_without_payload`) run over all. A change of a declaration, of a
+lint's level or of the compiler runs every lint over every file.
+`--timings` counts the files linted and those whose lints were kept. The
+bodies are bound and lowered as before.
+
 ---
 
 ### When the SIL is verified

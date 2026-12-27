@@ -1,0 +1,226 @@
+module ReentrantChangeTests
+
+import Sable.Collections
+import Sable.Testing
+
+// A collection an object holds, or that is one, changed from inside the
+// change of one of its own values (#6439): the right entries, or a trap, but
+// none lost without a word.
+
+struct Notes {
+    var lines: Int[] = []
+
+    mutating fn note(_ first: () -> Void) {
+        first()
+        lines.append(1)
+    }
+
+    mutating fn note(_ d: OrderedDictionary<String, Notes>, _ how: String) {
+        change(d, how, Notes())
+        lines.append(1)
+    }
+}
+
+extension Int {
+    mutating fn count(_ d: OrderedDictionary<String, Int>, _ how: String) {
+        change(d, how, 9)
+        self += 1
+    }
+}
+
+let changes = ["adds", "sets", "sets itself", "changes another", "removes another", "removes itself", "removes all", "closes up", "makes room"]
+
+fn change<Value>(_ d: OrderedDictionary<String, Value>, _ how: String, _ value: Value) {
+    match how {
+        case "adds" => {
+            (0..<100).forEach { d["k\($0)"] = value }
+        }
+        case "sets"        => { d["b"] = value }
+        case "sets itself" => { d["a"] = value }
+        case "changes another" => {
+            d.modify("b") { $0 = value }
+        }
+        case "removes another" => { d["b"] = none }
+        case "removes itself"  => { d.remove("a") }
+        case "removes all"     => { d.removeAll() }
+        case "closes up" => {
+            d.retain(where: { key, value in key != "b" })
+        }
+        default => { d.reserveCapacity(1000) }
+    }
+}
+
+/// A dictionary a test looks at after the panic. The change is made to a
+/// local of the function's own: what others may reach, `d[k]!.note(d)` reads,
+/// changes and sets again.
+final class Kept<Value> {
+    var d: OrderedDictionary<String, Value>
+
+    init(_ d: OrderedDictionary<String, Value>) {
+        self.d = d
+    }
+}
+
+fn note(_ kept: Kept<Notes>, _ way: Int, _ how: String) {
+    let d = kept.d
+    match way {
+        case 0 => { d["a"]!.note(d, how) }
+        case 1 => { d["a", default: Notes()].note(d, how) }
+        default => {
+            d.modify("a") { $0.note(d, how) }
+        }
+    }
+}
+
+fn count(_ kept: Kept<Int>, _ way: Int, _ how: String) {
+    let d = kept.d
+    match way {
+        case 0 => { d["a"]!.count(d, how) }
+        case 1 => { d["a", default: 0].count(d, how) }
+        default => {
+            d.modify("a") { $0.count(d, how) }
+        }
+    }
+}
+
+fn expectOverlap(line: Int = #line, _ body: () -> Void) {
+    let said = Runtime.catchPanic(body)
+    expect(said.first?.contains("overlapping accesses") ?? false, "line \(line): \(said)")
+}
+
+@test(arguments: changes, leaks: "a caught panic leaks what its calls held")
+fn anOrderedDictionaryChangedFromInsideAChangeOfItTraps(_ how: String) {
+    for way in 0..<3 {
+        let d = OrderedDictionary([("z", Notes()), ("a", Notes()), ("b", Notes())])
+        let kept = Kept(d)
+        expectOverlap { note(kept, way, how) }
+
+        // What the panic interrupted is gone; the rest is what the change inside made of it.
+        let left = d.keys
+        expect(left.count == d.count)
+        for (i, key) in left.enumerated() {
+            expect(d.index(of: key) == i && d.key(at: i) == key)
+        }
+
+        expect(left.contains("z") == (how != "removes all"))
+        expect(left.contains("a") == (how == "sets itself"))
+        expect(left.contains("b") == (how != "removes all" && how != "removes another" && how != "closes up"))
+        d["a"] = Notes()
+        d["a"]!.note({ })
+        expect(d["a"]!.lines == [1])
+    }
+}
+
+/// Numbers are lent as copies: the dictionary has no hole meanwhile.
+@test(arguments: changes, leaks: "a caught panic leaks what its calls held")
+fn anOrderedDictionaryOfNumbersChangedFromInsideAChangeOfItTraps(_ how: String) {
+    for way in 0..<3 {
+        let d = OrderedDictionary([("z", 1), ("a", 2), ("b", 3)])
+        let kept = Kept(d)
+        expectOverlap { count(kept, way, how) }
+
+        for (i, key) in d.keys.enumerated() {
+            expect(d.index(of: key) == i && d.key(at: i) == key)
+        }
+
+        d["a"] = 1
+        d["a"]! += 1
+        expect(d["a"] == 2)
+    }
+}
+
+/// What says which entries to keep, or their order, may not change them.
+@test(leaks: "a caught panic leaks what its calls held")
+fn anOrderedDictionaryChangedByWhatItAsksTraps() {
+    let d = OrderedDictionary([("z", 1), ("a", 2), ("b", 3)])
+    expectOverlap {
+        d.retain(where: { key, value in
+            d.remove("z")
+            return value != 2
+        })
+    }
+
+    expect(d.keys == ["a", "b"])
+    expectOverlap {
+        d.sort(by: { a, b in
+            d["c"] = 0
+            return b.0 < a.0
+        })
+    }
+
+    expect(d.keys == ["a", "b", "c"])
+}
+
+/// A function that keeps what it works out calls itself for the rest.
+@test
+fn whatOrInsertWithCallsMayAddKeys() {
+    let known = OrderedDictionary<Int, Int>()
+    fn sum(_ n: Int) -> Int {
+        return n == 0 ? 0 : known.orInsertWith(n) { n + sum(n - 1) }
+    }
+
+    expect(sum(40) == 820)
+    expect(known.count == 40 && known.keys == (1...40).toArray())
+    expect((1...40).allSatisfy({ known[$0] == $0 * ($0 + 1) / 2 }))
+    expect(known.orInsertWith(50) { known.orInsert(50, 7) + 1 } == 7)
+    expect(known.count == 41)
+}
+
+final class Owner { }
+
+final class Collections {
+    let deque: Deque<Notes> = Deque([Notes(), Notes()])
+    var small = SmallVec<Notes, 4>()
+    var sorted: SortedDictionary<Int, Notes> = SortedDictionary()
+    var weakly = WeakKeyDictionary<Owner, Notes>()
+    let owners: Owner[] = (0..<102).map { _ in Owner() }
+
+    init() {
+        small.append(Notes())
+        small.append(Notes())
+        sorted[1000] = Notes()
+        sorted[1001] = Notes()
+        weakly[owners[100]] = Notes()
+        weakly[owners[101]] = Notes()
+    }
+
+    fn addSmall() {
+        for _ in 0..<100 {
+            small.append(Notes())
+        }
+    }
+
+    fn addSorted() {
+        for i in 0..<100 {
+            sorted[i] = Notes()
+        }
+    }
+
+    fn addWeak() {
+        for i in 0..<100 {
+            weakly[owners[i]] = Notes()
+        }
+    }
+}
+
+/// These are read, and set once changed: at the position, or of the key.
+/// Changed by the closure itself, one that is a field is refused (S3062).
+@test
+fn theOthersHaveWhatWasAddedAndTheChange() {
+    let c = Collections()
+    c.deque[0].note({ (0..<100).forEach { _ in c.deque.append(Notes()) } })
+    expect(c.deque.count == 102 && c.deque[0].lines == [1])
+    expect(c.deque.filter({ !$0.lines.isEmpty }).count == 1)
+
+    c.small[0].note({ c.addSmall() })
+    expect(c.small.count == 102 && c.small[0].lines == [1])
+    expect(c.small.filter({ !$0.lines.isEmpty }).count == 1)
+
+    c.sorted[1000]!.note({ c.addSorted() })
+    expect(c.sorted.count == 102 && c.sorted[1000]!.lines == [1])
+    expect((0..<100).allSatisfy({ c.sorted[$0] != none }) && c.sorted[1001] != none)
+
+    c.weakly[c.owners[100]]!.note({ c.addWeak() })
+    expect(c.weakly.count == 102 && c.weakly[c.owners[100]]!.lines == [1])
+    expect(c.owners.allSatisfy({ c.weakly[$0] != none }))
+}

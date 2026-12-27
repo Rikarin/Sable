@@ -7,7 +7,8 @@ for every scalar it shapes, from the Unicode Character Database.
 <ucd> is a directory of the UCD's files (tools/unicode by default, where
 tools/unicode-tables.py reads them; neither is committed): UnicodeData.txt,
 IndicSyllabicCategory.txt, IndicPositionalCategory.txt, Blocks.txt,
-Scripts.txt, ArabicShaping.txt and DerivedCoreProperties.txt, with
+Scripts.txt, PropertyValueAliases.txt, ArabicShaping.txt and
+DerivedCoreProperties.txt, with
 Microsoft's IndicSyllabicCategory-Additional.txt and
 IndicPositionalCategory-Additional.txt (HarfBuzz's src/ms-use/, MIT) for the
 Universal Shaping Engine's categories, and its IndicShapingInvalidCluster.txt
@@ -46,6 +47,9 @@ for each state of the next state for each category, two digits each (0
 none; the start is 1), and <name>Kinds, a digit for each state: the kind of
 syllable it ends, plus one (0 none). tools/shaping/grammars.py says what the
 kinds are.
+
+isRightToLeftScript is a match of the OpenType tags of the scripts whose
+letters are written right to left: the first of Bidi_Class R or AL.
 
 vowelConstraints is each sequence of IndicShapingInvalidCluster.txt, sorted
 by its first scalar and then by its length: its length and its scalars.
@@ -178,6 +182,45 @@ def vowel_constraints(ucd):
     )
 
 
+# The scripts of an OpenType tag other than their ISO 15924 code in lower
+# case, as Sable.Text's oldOpenTypeTag has them, of those right to left.
+OPENTYPE_TAGS = {"Nkoo": "nko "}
+
+
+def right_to_left_scripts(ucd):
+    """isRightToLeftScript, a function of the scripts' OpenType tags."""
+    names = {}
+    for fields in data_lines(os.path.join(ucd, "PropertyValueAliases.txt")):
+        if fields[0] == "sc":
+            names[fields[2]] = fields[1]
+    letters = {}
+    for fields in data_lines(os.path.join(ucd, "UnicodeData.txt")):
+        # The ends of a range (", First>" and ", Last>") tell its script's.
+        if fields[2].startswith("L"):
+            letters[int(fields[0], 16)] = fields[4]
+    found = {}
+    for fields in data_lines(os.path.join(ucd, "Scripts.txt")):
+        first, _, last = fields[0].partition("..")
+        for code in range(int(first, 16), int(last or first, 16) + 1):
+            if code in letters:
+                found.setdefault(names[fields[1]], letters[code])
+    tags = sorted(OPENTYPE_TAGS.get(name, name.lower()) for name, bidi in found.items() if bidi in ("R", "AL"))
+    lines = []
+    for at in range(0, len(tags), 8):
+        row = tags[at:at + 8]
+        lines.append(", ".join(f"0x{int.from_bytes(tag.encode('ascii'), 'big'):08X}" for tag in row))
+    return (
+        "/// Whether the letters of the script of the OpenType tag are written right\n"
+        "/// to left (Bidi_Class R or AL): " + tags[0] + " to " + tags[-1] + ", in the order of their tags.\n"
+        "fn isRightToLeftScript(_ script: U32) -> Bool {\n"
+        "    return match script {\n"
+        "        case " + ",\n            ".join(lines) + " => true\n"
+        "        case _ => false\n"
+        "    }\n"
+        "}\n"
+    )
+
+
 def main():
     ucd = sys.argv[1] if len(sys.argv) > 1 else "tools/unicode"
     values = general_categories(ucd)
@@ -197,6 +240,7 @@ def main():
         f.write(header + staged_table("shaping", values) + "\n" + staged_table("syllabic", syllabic))
         for name in ("khmer", "myanmar", "indic", "use"):
             f.write("\n" + machine_tables(name))
+        f.write("\n" + right_to_left_scripts(ucd))
         f.write("\n" + vowel_constraints(ucd))
     print(f"wrote {OUTPUT}: {os.path.getsize(OUTPUT)} bytes")
 

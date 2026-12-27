@@ -181,7 +181,7 @@ not the compiler's symbols:
 | `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure`, `isEscaping` and `isSendable`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |
 | `isAsync`, `throws` | A function's effects |
-| `imports` | The imports of the file it is in |
+| `imports` | The imports of the file it is in, each as written after `import`, on one line and without comments: `Sable.Text as Words`, `Sable.Collections.{Deque as Line}` |
 | `file` | That file's name, for messages |
 | `location` | Where it is, for messages (§8.4) |
 

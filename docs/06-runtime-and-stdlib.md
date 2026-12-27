@@ -1584,8 +1584,12 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     (UTF-8 sixteen bytes a step) and transcoded a chunk at
                     a time (OperationStatus, Utf8Decoder, Utf16Decoder);
                     normalization
-                    (NFC, NFD, NFKC, NFKD); grapheme clusters, words and
+                    (NFC, NFD, NFKC, NFKD); grapheme clusters, from either
+                    end (graphemes.reversed(), graphemeStart(before:)),
+                    words and
                     sentences (UAX #29) and line breaks (UAX #14), each
+                    found as it is asked for, of a String or a piece of
+                    one, and
                     passing the UCD's conformance tests, from tables
                     tools/unicode-tables.py generates (Unicode 16);
                     formatting, Regex (Rust's and RE2's syntax, Unicode

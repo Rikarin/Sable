@@ -6,10 +6,17 @@ module Sable.Text
 // (people joined by U+200D) is one, a Hangul syllable written as its jamo is
 // one, and "\r\n" is one. The rules are Unicode 16's, the properties from
 // UnicodeTextTables.sb.
+//
+// They are found from either end. Forwards, a cluster is read with a state
+// of what is before each scalar in it. Backwards, each boundary is asked
+// for by itself: the two scalars beside it say nearly always, and where
+// they do not (a consonant after a virama, an emoji after a ZWJ, a flag),
+// what is before them is read as far as the rule looks.
 
-extension String {
+extension StringProtocol {
     /// The extended grapheme clusters, each as a Substring of the string:
-    /// the user-perceived characters.
+    /// the user-perceived characters. `graphemes.reversed()` gives them
+    /// from the last.
     ///
     /// ```sable
     /// var clusters: String[] = []
@@ -18,7 +25,7 @@ extension String {
     /// }
     /// assert(clusters == ["e\u{301}", "🇨🇿", "!"])
     /// ```
-    public var graphemes: GraphemeView => GraphemeView { text: self }
+    public var graphemes: GraphemeView => GraphemeView { text: self.asSubstring }
 
     /// How many extended grapheme clusters there are: the length a reader
     /// sees.
@@ -29,10 +36,13 @@ extension String {
     /// ```
     public var graphemeCount: Int {
         get {
+            let piece = self.asSubstring
+            let text = piece.base
+            let end = piece.endIndex.utf8Offset
             var clusters = 0
-            var offset = 0
-            while offset < self.utf8Count {
-                offset = clusterEnd(self, offset)
+            var offset = piece.startIndex.utf8Offset
+            while offset < end {
+                offset = clusterEnd(text, offset, end)
                 clusters = clusters + 1
             }
 
@@ -43,7 +53,53 @@ extension String {
     /// Where the grapheme cluster that starts at the index ends: the index
     /// of the next one, or the end.
     public fn graphemeEnd(from index: String.Index) -> String.Index {
-        return String.Index(utf8Offset: clusterEnd(self, index.utf8Offset))
+        let piece = self.asSubstring
+        precondition(index >= piece.startIndex && index < piece.endIndex, "no grapheme cluster starts outside the text")
+        return String.Index(utf8Offset: clusterEnd(piece.base, index.utf8Offset, piece.endIndex.utf8Offset))
+    }
+
+    /// Where the grapheme cluster before the index starts, or the one the
+    /// index is within: the last boundary before it, or the start. What
+    /// the left arrow and Backspace ask. Only what is by the index is
+    /// read, but for a run of flags, whose regional indicators pair off
+    /// from the first.
+    ///
+    /// ```sable
+    /// let text = "ne\u{301}🇨🇿"
+    /// let flag = text.graphemeStart(before: text.endIndex)
+    /// assert(text[flag...] == "🇨🇿")
+    /// assert(text[text.graphemeStart(before: flag)..<flag] == "e\u{301}")
+    /// assert(text.graphemeStart(before: text.startIndex) == text.startIndex)
+    /// ```
+    public fn graphemeStart(before index: String.Index) -> String.Index {
+        let piece = self.asSubstring
+        precondition(index >= piece.startIndex && index <= piece.endIndex, "no grapheme cluster ends outside the text")
+        var indicators = -1
+        return String.Index(utf8Offset: clusterStart(piece.base, piece.startIndex.utf8Offset, index.utf8Offset, &indicators))
+    }
+
+    /// Whether no grapheme cluster goes on across the index: where a cursor
+    /// may stand. The start and the end are such places, and the inside
+    /// of a scalar is none.
+    ///
+    /// ```sable
+    /// let text = "e\u{301}x"
+    /// assert(!text.isGraphemeBoundary(String.Index(utf8Offset: 1)))
+    /// assert(text.isGraphemeBoundary(String.Index(utf8Offset: 3)))
+    /// ```
+    public fn isGraphemeBoundary(_ index: String.Index) -> Bool {
+        let piece = self.asSubstring
+        precondition(index >= piece.startIndex && index <= piece.endIndex, "no grapheme cluster ends outside the text")
+        if index == piece.startIndex || index == piece.endIndex {
+            return true
+        }
+
+        if (piece.base.utf8[index.utf8Offset] & 0xC0) == 0x80 {
+            return false
+        }
+
+        var indicators = -1
+        return breaksAt(piece.base, piece.startIndex.utf8Offset, index.utf8Offset, &indicators)
     }
 
     /// The last place before the index, not before 'low', where a cluster
@@ -73,31 +129,81 @@ extension String {
     }
 }
 
-/// A string's extended grapheme clusters: `String.graphemes`.
+/// A text's extended grapheme clusters: `StringProtocol.graphemes`.
 public struct GraphemeView: Sequence {
     public alias Element = Substring
     public alias Iter = GraphemeIterator
 
-    let text: String
+    let text: Substring
 
     public fn makeIterator() -> GraphemeIterator {
-        return GraphemeIterator { text: text, offset: 0 }
+        return GraphemeIterator { text: text.base, offset: text.startIndex.utf8Offset, end: text.endIndex.utf8Offset }
+    }
+
+    /// The clusters from the last to the first, each read as it is asked
+    /// for, with nothing allocated.
+    ///
+    /// ```sable
+    /// var turned = ""
+    /// for cluster in "e\u{301}🇨🇿!".graphemes.reversed() {
+    ///     turned += cluster
+    /// }
+    /// assert(turned == "!🇨🇿e\u{301}")
+    /// ```
+    public fn reversed() -> ReversedGraphemeView {
+        return ReversedGraphemeView { text: text }
     }
 }
 
-/// Gives a string's grapheme clusters from the first.
+/// Gives a text's grapheme clusters from the first.
 public struct GraphemeIterator: Iterator {
     let text: String
     var offset: Int
+    let end: Int
 
     public mutating fn next() -> Substring? {
-        if offset >= text.utf8Count {
+        if offset >= end {
             return none
         }
 
-        let end = clusterEnd(text, offset)
-        let cluster = text[String.Index(utf8Offset: offset)..<String.Index(utf8Offset: end)]
-        offset = end
+        let next = clusterEnd(text, offset, end)
+        let cluster = text[String.Index(utf8Offset: offset)..<String.Index(utf8Offset: next)]
+        offset = next
+        return cluster
+    }
+}
+
+/// A text's extended grapheme clusters, the last first:
+/// `GraphemeView.reversed()`.
+public struct ReversedGraphemeView: Sequence {
+    public alias Element = Substring
+    public alias Iter = ReversedGraphemeIterator
+
+    let text: Substring
+
+    public fn makeIterator() -> ReversedGraphemeIterator {
+        return ReversedGraphemeIterator { text: text.base, start: text.startIndex.utf8Offset, offset: text.endIndex.utf8Offset }
+    }
+}
+
+/// Gives a text's grapheme clusters from the last.
+public struct ReversedGraphemeIterator: Iterator {
+    let text: String
+    let start: Int
+    var offset: Int
+
+    // How many regional indicators in a row end at the offset, where that
+    // is known, so that a run of flags is counted once.
+    var indicators: Int = -1
+
+    public mutating fn next() -> Substring? {
+        if offset <= start {
+            return none
+        }
+
+        let previous = clusterStart(text, start, offset, &indicators)
+        let cluster = text[String.Index(utf8Offset: previous)..<String.Index(utf8Offset: offset)]
+        offset = previous
         return cluster
     }
 }
@@ -141,9 +247,14 @@ struct GraphemeState {
     }
 }
 
-/// Where the cluster that starts at the byte offset ends.
-fn clusterEnd(_ text: String, _ start: Int) -> Int {
-    let end = text.utf8Count
+/// Where the cluster that starts at the byte offset ends, in the text up to
+/// 'end'.
+fn clusterEnd(_ text: String, _ start: Int, _ end: Int) -> Int {
+    let byte = text.utf8[start]
+    if byte < 0x80 && byte != 0x0D && (start + 1 == end || text.utf8[start + 1] < 0x80) {
+        return start + 1 // ASCII, before ASCII.
+    }
+
     var index = String.Index(utf8Offset: start)
     var previous = graphemeBreakOf(text[index].codePoint)
     var state = GraphemeState()
@@ -213,4 +324,76 @@ fn graphemeBreaks(_ before: Int, _ after: Int, _ state: GraphemeState) -> Bool {
     }
 
     return true // GB999
+}
+
+/// The last boundary before the byte offset 'index' in the text from
+/// 'start', which is where that begins at the least. 'indicators' is how
+/// many regional indicators in a row end at the offset, -1 where that is
+/// not known, and then of the boundary.
+fn clusterStart(_ text: String, _ start: Int, _ index: Int, _ indicators: inout Int) -> Int {
+    var offset = index
+    while offset > start {
+        offset = text.index(before: String.Index(utf8Offset: offset)).utf8Offset
+        indicators = indicators > 0 ? indicators - 1 : -1
+        if offset > start && breaksAt(text, start, offset, &indicators) {
+            break
+        }
+    }
+
+    return offset
+}
+
+/// Whether the rules break at the byte offset, which has a scalar on either
+/// side in the text from 'start'. 'indicators' as clusterStart has it.
+fn breaksAt(_ text: String, _ start: Int, _ offset: Int, _ indicators: inout Int) -> Bool {
+    let byte = text.utf8[offset]
+    if byte < 0x80 && text.utf8[offset - 1] < 0x80 {
+        return byte != 0x0A || text.utf8[offset - 1] != 0x0D // ASCII, after ASCII.
+    }
+
+    var before = text.index(before: String.Index(utf8Offset: offset))
+    let left = graphemeBreakOf(text[before].codePoint)
+    let right = graphemeBreakOf(text[String.Index(utf8Offset: offset)].codePoint)
+    var state = GraphemeState()
+    if right / 32 == indicConjunctConsonant {
+        // GB9c: a consonant, and marks among which is a linker.
+        var kind = left / 32
+        var linked = false
+        while before.utf8Offset > start && (kind == indicConjunctExtend || kind == indicConjunctLinker) {
+            linked = linked || kind == indicConjunctLinker
+            before = text.index(before: before)
+            kind = graphemeBreakOf(text[before].codePoint) / 32
+        }
+
+        state.conjunct = linked && kind == indicConjunctConsonant ? 2 : 0
+    } else if (right / 16) % 2 == 1 && left % 16 == graphemeBreakZWJ {
+        // GB11: an emoji, marks on it, and the ZWJ.
+        var value = left
+        while before.utf8Offset > start {
+            before = text.index(before: before)
+            value = graphemeBreakOf(text[before].codePoint)
+            if value % 16 != graphemeBreakExtend || (value / 16) % 2 == 1 {
+                break
+            }
+        }
+
+        state.emoji = (value / 16) % 2 == 1 ? 2 : 0
+    } else if left % 16 == graphemeBreakRegionalIndicator && right % 16 == graphemeBreakRegionalIndicator {
+        // GB12, GB13: they pair off from the first of the run.
+        if indicators <= 0 {
+            indicators = 1
+            while before.utf8Offset > start {
+                before = text.index(before: before)
+                if graphemeBreakOf(text[before].codePoint) % 16 != graphemeBreakRegionalIndicator {
+                    break
+                }
+
+                indicators += 1
+            }
+        }
+
+        state.indicators = indicators
+    }
+
+    return graphemeBreaks(left, right, state)
 }

@@ -412,6 +412,209 @@ fn regionalIndicatorsPairOffOverWhatIsIgnored() {
     expect(flags.titlecased() == flags)
 }
 
+// ---- From the end ---------------------------------------------------------------
+
+@test
+fn graphemeClustersFromTheEndAgreeWithGraphemeBreakTest() throws {
+    let cases = try breakCases("GraphemeBreakTest.txt")
+    expect(cases.count > 700, "the file is read")
+    assertEqual(check(cases, { pieces($0.graphemes.reversed()).reversed().toArray() }), "")
+    for testCase in cases {
+        // Each index of a scalar: a boundary where a piece begins or the text
+        // ends, and the last of them before it.
+        let text = testCase.text
+        var boundaries = [0]
+        for piece in testCase.pieces {
+            boundaries.append(boundaries.last! + piece.utf8Count)
+        }
+
+        var index = text.startIndex
+        while true {
+            let offset = index.utf8Offset
+            expect(text.isGraphemeBoundary(index) == boundaries.contains(offset), testCase.line)
+            let before = boundaries.last(where: { $0 < offset }) ?? 0
+            expect(text.graphemeStart(before: index).utf8Offset == before, testCase.line)
+            if index == text.endIndex {
+                break
+            }
+
+            index = text.index(after: index)
+        }
+    }
+}
+
+/// What clusters, words, sentences and lines are made of, by itself and
+/// joined to what is beside it.
+let textParts: Gen<String> = Gen.element(of: [
+    "a", "b", "Z", "é", "e\u{301}", "\u{301}", "\u{308}", "\r", "\n", "\r\n", "\u{85}", "\t", " ", "  ", ".", ",", "'", "\"", "?", "!", ")", "(", "-", "_",
+    "1", "23", "3.5", "日", "語", "カ", "ｶ\u{FF9E}", "ß", "Σ", "ς", "ǆ", "ﬁ", "한", "\u{1112}", "\u{1161}", "\u{11AB}",
+    "\u{1F1E8}", "\u{1F1FF}", "🇨🇿", "😀", "👩", "\u{200D}", "👩\u{200D}👧", "🏽", "❤", "\u{FE0F}", "\u{20E3}",
+    "\u{915}", "\u{94D}", "\u{937}", "\u{93F}", "\u{93C}", "\u{600}", "\u{E19}", "\u{E49}", "\u{E33}", "א", "\u{5B4}", "\u{AD}", "\u{200B}", "\u{2028}",
+] as String[]).array(count: 0...12).map { $0.joined() }
+
+@test
+fn clustersAreTheSameFromEitherEnd() {
+    forAll(textParts, cases: 1500) { text in
+        let forwards = pieces(text.graphemes)
+        expect(pieces(text.graphemes.reversed()).reversed().toArray() == forwards, text.debugDescription())
+        expect(forwards.joined() == text)
+        var end = text.endIndex
+        for cluster in forwards.reversed() {
+            let start = text.graphemeStart(before: end)
+            expect(end.utf8Offset - start.utf8Offset == cluster.utf8Count && text.isGraphemeBoundary(start))
+            expect(text.graphemeEnd(from: start) == end)
+            end = start
+        }
+    }
+}
+
+@test
+fn theClusterBeforeAnIndexIsFoundWithoutReadingTheText() {
+    // 30,000 of them, each at the end of half a megabyte: read from the
+    // start, this would not end.
+    let text = "Plain words, e\u{301}te\u{301}, 世界, क्षि 👩\u{200D}👧\r\n".repeated(10000)
+    var end = text.endIndex
+    var boundaries = 0
+    assertNoAllocations {
+        for _ in 0..<30000 {
+            boundaries += text.isGraphemeBoundary(end) ? 1 : 0
+            end = text.graphemeStart(before: end)
+        }
+    }
+
+    expect(boundaries == 30000 && end.utf8Offset < text.utf8Count - 30000)
+    // A long run of flags is counted once by the view, not once a flag.
+    let flags = "🇨🇿".repeated(50000) + "\u{1F1E8}"
+    var count = 0
+    assertNoAllocations {
+        for _ in flags.graphemes.reversed() {
+            count += 1
+        }
+    }
+
+    expect(count == 50001 && flags.graphemeCount == 50001)
+    // And one cluster of a hundred thousand marks once.
+    expect(("a" + "\u{94D}".repeated(100000) + "\u{915}").graphemeStart(before: String.Index(utf8Offset: 300001)).utf8Offset == 0)
+}
+
+@test
+fn anIndexInsideAScalarOrAtAnEnd() {
+    let text = "日e\u{301}"
+    expect(!text.isGraphemeBoundary(String.Index(utf8Offset: 1)) && !text.isGraphemeBoundary(String.Index(utf8Offset: 5)))
+    expect(text.graphemeStart(before: text.startIndex) == text.startIndex)
+    expect("".isGraphemeBoundary("".startIndex) && "".graphemeStart(before: "".endIndex).utf8Offset == 0)
+    expect(pieces("".graphemes.reversed()) == [])
+}
+
+@test(traps: "no grapheme cluster ends outside the text")
+fn anIndexOutsideThePieceTraps() {
+    let text = "abc"
+    _ = text[text.index(after: text.startIndex)...].graphemeStart(before: text.startIndex)
+}
+
+@test(traps: "no grapheme cluster starts outside the text")
+fn noClusterStartsAtTheEnd() {
+    _ = "abc".graphemeEnd(from: "abc".endIndex)
+}
+
+// ---- Pieces of a text --------------------------------------------------------------
+
+/// Whether a piece in the middle of a text has what its copy has.
+fn expectSameAsItsCopy(_ before: String, _ middle: String, _ after: String) {
+    let whole = before + middle + after
+    let start = before.utf8Count
+    let piece = whole[String.Index(utf8Offset: start)..<String.Index(utf8Offset: start + middle.utf8Count)]
+    let shown = "\(before.debugDescription()) \(middle.debugDescription()) \(after.debugDescription())"
+    expect(pieces(piece.graphemes) == pieces(middle.graphemes), shown)
+    expect(pieces(piece.graphemes.reversed()) == pieces(middle.graphemes.reversed()), shown)
+    expect(piece.graphemeCount == middle.graphemeCount, shown)
+    expect(pieces(piece.words) == pieces(middle.words), shown)
+    expect(pieces(piece.sentences) == pieces(middle.sentences), shown)
+    for options in [LineBreakOptions(), LineBreakOptions(strictness: .Loose, wordBreak: .BreakAll, chineseOrJapanese: true)] {
+        expect(piece.lineBreaks(options).map({ "\($0.index.utf8Offset - start)\($0.isMandatory)" }) == middle.lineBreaks(options).map({ "\($0.index.utf8Offset)\($0.isMandatory)" }), shown)
+    }
+
+    if !middle.isEmpty {
+        expect(piece.graphemeEnd(from: piece.startIndex).utf8Offset - start == middle.graphemeEnd(from: middle.startIndex).utf8Offset, shown)
+        expect(piece.graphemeStart(before: piece.endIndex).utf8Offset - start == middle.graphemeStart(before: middle.endIndex).utf8Offset, shown)
+    }
+
+    expect(piece.isGraphemeBoundary(piece.startIndex) && piece.isGraphemeBoundary(piece.endIndex), shown)
+    for wide in [false, true] {
+        expect(piece.columnWidth(ambiguousWide: wide) == middle.columnWidth(ambiguousWide: wide), shown)
+        for width in [0, 1, 3, 40] {
+            expect(piece.truncated(toColumns: width, ellipsis: "…", ambiguousWide: wide) == middle.truncated(toColumns: width, ellipsis: "…", ambiguousWide: wide), shown)
+            expect(piece.paddedStart(toColumns: width, with: '.', ambiguousWide: wide) == middle.paddedStart(toColumns: width, with: '.', ambiguousWide: wide), shown)
+            expect(piece.paddedEnd(toColumns: width, ambiguousWide: wide) == middle.paddedEnd(toColumns: width, ambiguousWide: wide), shown)
+        }
+    }
+
+    for form in [.NFC, .NFD, .NFKC, .NFKD] as NormalizationForm[] {
+        expect(piece.normalized(form) == middle.normalized(form), shown)
+        expect(piece.isNormalized(form) == middle.isNormalized(form), shown)
+    }
+
+    expect(piece.titlecased() == middle.titlecased(), shown)
+    expect(piece.utf8Bytes() == middle.utf8Bytes() && piece.utf16Units() == middle.utf16Units() && piece.utf32Units() == middle.utf32Units(), shown)
+    expect(piece.utf16Count == middle.utf16Count && piece.latin1Bytes() == middle.latin1Bytes() && piece.asciiBytes() == middle.asciiBytes(), shown)
+}
+
+@test(arguments: [
+    // The piece's first and last clusters would go on into what is beside it.
+    ("\r", "\n", "\u{301}"), ("🇨", "🇿", "🇨"), ("👩\u{200D}", "👧", "\u{200D}👩"), ("a", "\u{301}b", "\u{301}"), ("\u{915}\u{94D}", "\u{937}", "\u{93F}"),
+    // So would its words, sentences and lines.
+    ("can", "'t sto", "p"), ("3", ".14 is a. b", "c"), ("One.", " two", ". Three"), ("$", "100", "%"),
+    // And what composes; and columns: a keycap, a kana's mark, SARA AM.
+    ("x", "e", "\u{301}"), ("e", "\u{301}\u{323}", "\u{301}"), ("\u{1100}", "\u{1161}", "\u{11A8}"), ("a", "12345671", "\u{FE0F}\u{20E3}"), ("ab", "ｶ", "\u{FF9E}"), ("", "น้", "ำ"),
+    ("caf\u{E9}", "plain ascii text", "caf\u{E9}"), ("a", "", "b"),
+] as (String, String, String)[])
+fn aPieceIsAsItsCopy(_ before: String, _ middle: String, _ after: String) {
+    expectSameAsItsCopy(before, middle, after)
+}
+
+@test
+fn aPieceOfAnyTextIsAsItsCopy() {
+    forAll(textParts, textParts, textParts, cases: 400) { before, middle, after in
+        expectSameAsItsCopy(before, middle, after)
+    }
+}
+
+@test
+fn aPieceIsReadWithoutACopy() {
+    let text = "\u{301}The quick, brown fox. 日本語 e\u{301} 🇨🇿 3.5! And \u{301}"
+    let piece = text[text.index(after: text.startIndex)..<text.index(before: text.endIndex)]
+    var count = 0
+    assertNoAllocations {
+        count = piece.graphemeCount + piece.columnWidth() + piece.utf16Count
+        for cluster in piece.graphemes {
+            count += cluster.columnWidth()
+        }
+
+        for word in piece.words {
+            count += word.graphemeCount
+        }
+
+        for sentence in piece.sentences {
+            count += sentence.columnWidth()
+        }
+
+        for _ in piece.lineBreaks {
+            count += 1
+        }
+
+        count += piece.isNormalized(.NFD) ? 1 : 0
+    }
+
+    expect(count > 0)
+
+    // What makes text or bytes makes them once, as of a String.
+    let plain = "plain words".asSubstring[...String.Index(utf8Offset: 4)]
+    expect(allocations(during: () => { _ = plain.utf8Bytes() }) == 1)
+    expect(allocations(during: () => { _ = plain.normalized(.NFC) }) == 1)
+    expect(allocations(during: () => { _ = plain.paddedEnd(toColumns: 12) }) == 1)
+    expect(allocations(during: () => { _ = plain.truncated(toColumns: 3, ellipsis: "…") }) == 1)
+}
+
 // ---- As it is asked for ------------------------------------------------------------
 
 @test

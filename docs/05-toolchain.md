@@ -1009,8 +1009,10 @@ ignored. (The leak check is the runtime's, not ASan's.)
 
 *Saved inputs are tests.* `sable test` runs every input `sable fuzz` kept, and
 the seeds, once: each failure of a target is a test, `Module.target(crash-…)`,
-and its corpus one more, `Module.target(corpus)`, the smallest first and no
-longer than 20 seconds (2,000 inputs, 4 MB). A target with none has no test.
+whatever its size, and its corpus one more, `Module.target(corpus)`, the
+smallest first and no longer than 20 seconds (2,000 inputs, 4 MB). What of a
+corpus is more than that is left out, which `sable test` says, with the command
+that runs it all (`sable fuzz <target> --replay`). A target with none has no test.
 They are tagged `fuzz`, and `--coverage` counts what they run.
 
 *One instrumentation or two.* `sable test --coverage` counts in SIL, before

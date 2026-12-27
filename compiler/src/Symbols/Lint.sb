@@ -291,7 +291,113 @@ final class NameIndex {
     /// (LaterModules).
     var written: Set<String> = Set()
 
+    /// The places of each name asked about, by what they name.
+    var sorted: Dictionary<String, NamedPlaces> = [:]
+
     init() { }
+
+    /// The places of a name, by what they name: one for the name, whichever
+    /// of its declarations asks.
+    fn named(_ name: String) -> NamedPlaces {
+        if let known = sorted[name] {
+            return known
+        }
+
+        let made = NamedPlaces(places[name] ?? [])
+        sorted[name] = made
+        return made
+    }
+}
+
+/// The places of one name by the symbol each names, so that a declaration
+/// looks only at its own: with each looking at all, a module of many types
+/// with a member of one name took the square of their number (#3080). What
+/// a place names is asked in turn, only until the declaration asking has
+/// what it looks for.
+final class NamedPlaces {
+    let places: NamePlace[]
+
+    /// How many of the places were asked what they name.
+    var asked = 0
+
+    /// How many places its declarations looked at, all together.
+    var looked = 0
+
+    /// Those of them by what they name (keyOf): the node that declares it,
+    /// or itself where nothing does.
+    var byDeclaration: Dictionary<SyntaxNode, NamePlace[]> = [:]
+    var bySymbol: Dictionary<Symbol, NamePlace[]> = [:]
+
+    /// The places that are taken as a use by how they are written, of any
+    /// declaration of the name ('if let x'), of a field ('case { x }', a
+    /// type's argument) or of a type ('Pair { first: 1 }').
+    var ofAny: NamePlace[] = []
+    var ofField: NamePlace[] = []
+    var ofType: NamePlace[] = []
+
+    init(_ places: NamePlace[]) {
+        self.places = places
+        for place in places {
+            if UnusedDeclarations.bindsShorthand(place.token) {
+                ofAny.append(place)
+            }
+
+            if UnusedDeclarations.readsField(place.token) || UnusedDeclarations.inTypeArguments(place.token) {
+                ofField.append(place)
+            }
+
+            if UnusedDeclarations.namesRecord(place.token) {
+                ofType.append(place)
+            }
+        }
+    }
+
+    /// Whether a place taken as a use of a symbol of its kind, whatever it
+    /// names, is one 'counts' does.
+    fn isUnasked(_ symbol: Symbol, _ counts: (NamePlace) -> Bool) -> Bool =>
+        ofAny.contains(where: counts) || symbol is FieldSymbol && ofField.contains(where: counts) || symbol is NamedTypeSymbol && ofType.contains(where: counts)
+
+    /// Gives 'visit' each place that names the symbol (SemanticModel.sameSymbol)
+    /// until it says it has enough.
+    fn each(_ symbol: Symbol, _ compilation: Compilation, _ visit: (NamePlace) -> Bool) {
+        let (declaration, own) = NamedPlaces.keyOf(symbol)
+        for place in declaration.map({ byDeclaration[$0] ?? [] }) ?? bySymbol[own] ?? [] {
+            looked += 1
+            if SemanticModel.sameSymbol(place.symbol(compilation), symbol) && visit(place) {
+                return
+            }
+        }
+
+        while asked < places.count {
+            let place = places[asked]
+            asked += 1
+            looked += 1
+            guard let named = place.symbol(compilation) else {
+                continue
+            }
+
+            let (declared, key) = NamedPlaces.keyOf(named)
+            if let node = declared {
+                byDeclaration[node, default: []].append(place)
+            } else {
+                bySymbol[key, default: []].append(place)
+            }
+
+            if SemanticModel.sameSymbol(named, symbol) && visit(place) {
+                return
+            }
+        }
+    }
+
+    /// What symbols that are the same (SemanticModel.sameSymbol) have alike.
+    static fn keyOf(_ symbol: Symbol) -> (declaration: SyntaxNode?, symbol: Symbol) {
+        var own = symbol
+        if let type = symbol as? NamedTypeSymbol {
+            own = type.originalDefinition
+        }
+
+        return (declaration: own.declarations.first, symbol: own)
+    }
 }
 
 /// A place a name is written, and what it names there, asked of the model

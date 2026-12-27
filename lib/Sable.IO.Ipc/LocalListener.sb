@@ -59,19 +59,32 @@ public final class LocalListener: Sendable {
 
     // Says to the clients whether it listens still.
     let presence: LocalPresence
+    #else
+    // The name, held for as long as it listens by it.
+    let claim: SocketClaim
     #endif
 
-    init(name: String, path place: String, access: LocalAccess, messages: Bool, unix: UnixListener?, instance: Int) {
-        #if os(windows)
+    #if os(windows)
+    init(name: String, path place: String, access: LocalAccess, messages: Bool, instance: Int) {
         presence = LocalPresence(name, access)
-        #endif
         self.name = name
         self.place = place
         self.access = access
         self.messages = messages
-        self.unix = unix
+        self.unix = none
         self.instance = Atomic(instance)
     }
+    #else
+    init(name: String, path place: String, access: LocalAccess, unix: UnixListener, claim: SocketClaim) {
+        self.claim = claim
+        self.name = name
+        self.place = place
+        self.access = access
+        self.messages = false
+        self.unix = unix
+        self.instance = Atomic(0)
+    }
+    #endif
 
     deinit {
         close()
@@ -91,24 +104,50 @@ public final class LocalListener: Sendable {
             throw .lastSystemError(name)
         }
 
-        return LocalListener(name: name, path: "\\\\.\\pipe\\\(name)", access: access, messages: messages, unix: none, instance: handle)
+        return LocalListener(name: name, path: "\\\\.\\pipe\\\(name)", access: access, messages: messages, instance: handle)
         #else
         if messages {
             throw .Unsupported(what: "a local stream of messages")
         }
 
+        // Of several that bind at once one has the claim; and with it, no
+        // other program of this user listens at the path, nor is about to.
         let path = try LocalListener.socketPath(name, access)
-        var listener: UnixListener? = none
+        guard let claim = try SocketClaim.take(name, isShared: access.isShared) else {
+            throw .AddressInUse(address: name)
+        }
+
+        let listener = try LocalListener.listen(name, path)
         do {
-            listener = try .bind(path)
+            try LocalListener.share(path, access)
+        } catch {
+            try? File.remove(path)
+            listener.close()
+            throw error
+        }
+
+        return LocalListener(name: name, path: path, access: access, unix: listener, claim: claim)
+        #endif
+    }
+
+    #if !os(windows)
+    // Listening at the path, its name claimed. A socket there is one left by
+    // a server that ended, or, in the directory of every user, may be another
+    // user's server's.
+    static fn listen(_ name: String, _ path: String) throws(IoError) -> UnixListener {
+        do {
+            return try .bind(path)
         } catch .AddressInUse(_) {
             if !LocalListener.isLeftOver(path) {
                 throw .AddressInUse(address: name)
             }
 
-            listener = try .bind(path, replacing: true)
+            return try .bind(path, replacing: true)
         }
+    }
 
+    // Who else may connect let in.
+    static fn share(_ path: String, _ access: LocalAccess) throws(IoError) {
         match access {
             case .CurrentUserOnly => { }
             case .Group(let group) => {
@@ -121,20 +160,15 @@ public final class LocalListener: Sendable {
                 }
 
                 if !shared {
-                    let error = IoError.lastSystemError(group)
-                    listener!.close()
-                    try? File.remove(path)
-                    throw error
+                    throw .lastSystemError(group)
                 }
             }
             case .AnyUser => {
                 try File.setPermissions(path, FilePermissions(mode: 0o666))
             }
         }
-
-        return LocalListener(name: name, path: path, access: access, messages: false, unix: listener, instance: 0)
-        #endif
     }
+    #endif
 
     #if os(windows)
     // An instance of the named pipe, to accept the next client by; 0 failing.
@@ -252,10 +286,12 @@ public final class LocalListener: Sendable {
         #else
         if let listener = unix {
             if instance.exchange(-1) == 0 {
+                // The socket goes first: until the claim is let go of,
+                // what is at the path is this listener's.
                 try? File.remove(path)
+                listener.close()
+                claim.release()
             }
-
-            listener.close()
         }
         #endif
     }
@@ -300,5 +336,58 @@ unsafe fn localPresence(_ name: Int, _ length: Int, _ flags: Int, _ group: Int, 
 
 @extern("c", "sable_ipc_local_absent")
 fn localAbsent(_ presence: Int)
+
+#endif
+
+#if !os(windows)
+
+// A socket's name held by one listener among this user's programs: a lock on
+// a file, which goes with the process however it ends. The file is in the
+// user's own directory for a socket every user reaches too, where no one else
+// can make it first.
+@immutable
+final class SocketClaim: Sendable {
+    let path: String
+    let held: NamedMutexGuard
+
+    init(_ path: String, _ held: NamedMutexGuard) {
+        self.path = path
+        self.held = held
+    }
+
+    deinit {
+        release()
+    }
+
+    // The name's claim, or none while another has it. No lock of a
+    // `NamedMutex` nor any socket has such a file.
+    static fn take(_ name: String, isShared: Bool) throws(IoError) -> SocketClaim? {
+        let path = "\(try localDirectory(anyUser: false))/\(name).\(isShared ? "shared" : "own")-socket"
+        let handle = withBytes(path) { at, count in
+            unsafe {
+                return lockTry(at.address, count)
+            }
+        }
+
+        if handle == -1 {
+            return none
+        }
+
+        if handle < 0 {
+            throw .lastSystemError(path)
+        }
+
+        return SocketClaim(path, NamedMutexGuard(handle: handle))
+    }
+
+    // The file is removed while it is locked: who has opened it meanwhile
+    // finds it gone once they have its lock, and makes another (`lockTry`).
+    fn release() {
+        if held.isHeld {
+            try? File.remove(path)
+            held.unlock()
+        }
+    }
+}
 
 #endif

@@ -4935,8 +4935,12 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   `$XDG_RUNTIME_DIR`, which a session has and the same user's cron job or
   service has not), or `/tmp`, writable by all, for `.AnyUser`, or
   `/tmp` with the file the group's and 0660 for `.Group(name:)`; a socket
-  left by a server that ended is taken over (connecting to it is refused),
-  and the listener removes its file. A server for this user alone lets go of
+  left by a server that ended is taken over, and the listener removes its
+  file. The name is this user's one listener's by a lock (`flock`) on
+  `<name>.own-socket`, or `<name>.shared-socket` of one others may connect
+  to, in the user's own directory, held from before the socket is bound until
+  it is removed; so of several that bind at once one has it, and the others
+  AddressInUse. A server for this user alone lets go of
   a peer of another uid; a client asking so connects only to a server of its
   own uid (SO_PEERCRED, getpeereid). On Windows a named pipe
   `\\.\pipe\<name>`: duplex and overlapped, its first instance made with

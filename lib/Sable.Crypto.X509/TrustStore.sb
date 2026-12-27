@@ -35,11 +35,14 @@ public struct TrustStore: Sendable {
     // The last time of issue that counts under a certificate, by its place.
     let lastIssues: [Int: UtcDateTime]
 
+    // Asked for what the store does not have (`asking`).
+    let ask: MoreRoots?
+
     public init(_ certificates: Certificate[:]) {
         self.init(certificates, lastIssues: [:])
     }
 
-    init(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String? = none, distrusted: Certificate[] = []) {
+    init(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String? = none, distrusted: Certificate[] = [], ask: MoreRoots? = none) {
         var bySubject: [DistinguishedName: Int[]] = [:]
         var i = 0
         while i < certificates.count {
@@ -54,13 +57,14 @@ public struct TrustStore: Sendable {
         self.lastIssues = lastIssues
         self.whyEmpty = certificates.isEmpty ? whyEmpty : none
         self.distrusted = distrusted
+        self.ask = ask
     }
 
     /// A store of the certificates but for those distrusted, each of the
     /// rest with its limit.
-    static fn sifted(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String?, distrusted: Certificate[]) -> TrustStore {
+    static fn sifted(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String?, distrusted: Certificate[], ask: MoreRoots? = none) -> TrustStore {
         if distrusted.isEmpty {
-            return TrustStore(certificates, lastIssues: lastIssues, whyEmpty: whyEmpty)
+            return TrustStore(certificates, lastIssues: lastIssues, whyEmpty: whyEmpty, ask: ask)
         }
 
         var kept: Certificate[] = []
@@ -75,7 +79,7 @@ public struct TrustStore: Sendable {
             }
         }
 
-        return TrustStore(kept, lastIssues: limits, whyEmpty: whyEmpty ?? "every certificate of the store is distrusted", distrusted: distrusted)
+        return TrustStore(kept, lastIssues: limits, whyEmpty: whyEmpty ?? "every certificate of the store is distrusted", distrusted: distrusted, ask: ask)
     }
 
     /// Whether one of them is the certificate, by what its issuer signed: a
@@ -103,7 +107,45 @@ public struct TrustStore: Sendable {
     public fn adding(_ more: Certificate[:]) -> TrustStore {
         var all = certificates
         all.append(contentsOf: more)
-        return .sifted(all, lastIssues: lastIssues, whyEmpty: whyEmpty, distrusted: distrusted)
+        return .sifted(all, lastIssues: lastIssues, whyEmpty: whyEmpty, distrusted: distrusted, ask: ask)
+    }
+
+    /// The store that is asked for more where it does not have the issuer a
+    /// path ends at: a `CertificateVerifier` calls 'ask' with the
+    /// certificate and those that came with it, and looks once more with
+    /// what it gives beside what the store has, its limits and what it
+    /// distrusts too; none where there is no more. `system()` asks Windows
+    /// so. What it gives is trusted as the store's own is, and is not kept.
+    /// It is called where the path is verified, which waits for it.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    /// let leaf = try! CertificateBuilder(subject: DistinguishedName([]), host: "test.example").issued(to: key.publicKey, by: root, signingKey: key)
+    /// let store = TrustStore([]).asking { _ in TrustStore([root]) }
+    /// assert((try! CertificateVerifier(roots: store).verify(leaf)) == [leaf, root])
+    /// ```
+    public fn asking(_ ask: @escaping @Sendable (Certificate[]) -> TrustStore?) -> TrustStore {
+        return TrustStore(certificates, lastIssues: lastIssues, whyEmpty: whyEmpty, distrusted: distrusted, ask: MoreRoots(ask))
+    }
+
+    /// What the store gives with what it is asked for besides; none where
+    /// that is nothing, or it asks nobody.
+    fn joined(for certificates: Certificate[]) -> TrustStore? {
+        guard let more = ask?.find?(certificates), !(more.certificates.isEmpty && more.distrusted.isEmpty) else {
+            return none
+        }
+
+        var all = self.certificates
+        var limits = lastIssues
+        for (place, last) in more.lastIssues {
+            limits[all.count + place] = last
+        }
+
+        all.append(contentsOf: more.certificates)
+        var refused = distrusted
+        refused.append(contentsOf: more.distrusted)
+        return .sifted(all, lastIssues: limits, whyEmpty: whyEmpty, distrusted: refused)
     }
 
     /// The store with certificates that must not be trusted, as Windows'
@@ -127,7 +169,7 @@ public struct TrustStore: Sendable {
             }
         }
 
-        return .sifted(self.certificates, lastIssues: lastIssues, whyEmpty: whyEmpty, distrusted: all)
+        return .sifted(self.certificates, lastIssues: lastIssues, whyEmpty: whyEmpty, distrusted: all, ask: ask)
     }
 
     /// Whether the certificate is one of those distrusted.
@@ -158,7 +200,7 @@ public struct TrustStore: Sendable {
             }
         }
 
-        return TrustStore(certificates, lastIssues: limits, whyEmpty: whyEmpty, distrusted: distrusted)
+        return TrustStore(certificates, lastIssues: limits, whyEmpty: whyEmpty, distrusted: distrusted, ask: ask)
     }
 
     /// Until when a certificate must have been issued to count under this

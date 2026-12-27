@@ -6959,7 +6959,14 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   signature can be written another way. A store of one's own names some with
   `distrusting`. Windows also has Microsoft's list of distrusted
   certificates, by their hashes (`DisallowedCertEncodedCtl` in the registry,
-  downloaded by the system): it is not read. Both libraries are loaded when
+  downloaded by the system): it is not read. The ROOT store lacks the roots
+  Windows trusts and has not used yet, as Windows fetches each the first
+  time it is asked about a chain that ends there. So where a path ends at an
+  issuer the store does not have, Windows is asked (`CertGetCertificateChain`,
+  given what the server sent; it may ask Microsoft, and the caller's thread
+  waits), and the path is looked for once more with the root it names, if it
+  trusts one; everything else is checked here as before. `TrustStore.asking`
+  is that for a store of one's own. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system. A

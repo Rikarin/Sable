@@ -17,6 +17,14 @@ extension TrustStore {
     /// trusted for one host, one application or another such limit only is
     /// not one of the roots.
     ///
+    /// Windows keeps only the roots it has used in its ROOT store, and
+    /// fetches another of those it trusts as something is found to need it:
+    /// the store alone lacks them. So a `CertificateVerifier` that ends at an
+    /// issuer the store does not have asks Windows for the root
+    /// (`CertGetCertificateChain`, with the certificates it was given), and
+    /// looks once more if there is one (`asking`). Nothing else is taken of
+    /// what Windows finds.
+    ///
     /// What the system says must not be trusted (`TrustStore.system(_:)`'s
     /// `.Distrusted`) is `distrusted` in the store, so that a path with such a
     /// certificate anywhere in it is refused: on Windows what the Disallowed
@@ -115,9 +123,12 @@ extension TrustStore {
             return none
         }
 
-        let found = NativeTrust.read(address)
-        return .sifted(
-            found.trusted, lastIssues: found.lastIssues, whyEmpty: "the system's store has no certificate that is trusted", distrusted: found.distrusted)
+        let store = NativeTrust.store(address)
+        #if os(windows)
+        return store.asking { NativeTrust.ask($0) }
+        #else
+        return store
+        #endif
     }
 }
 
@@ -142,6 +153,34 @@ struct NativeTrust {
 
     @builtin("trust_free")
     unsafe static fn free(_ address: Int)
+
+    /// The store of the block at the address, which is freed.
+    static fn store(_ address: Int) -> TrustStore {
+        let found = NativeTrust.read(address)
+        return .sifted(
+            found.trusted, lastIssues: found.lastIssues, whyEmpty: "the system's store has no certificate that is trusted", distrusted: found.distrusted)
+    }
+
+    #if os(windows)
+    /// The root that Windows ends the certificates' chain in, the first of
+    /// them a server's; none where it trusts none.
+    static fn ask(_ certificates: Certificate[]) -> TrustStore? {
+        var sent: U8[] = []
+        for each in certificates {
+            sent.append(contentsOf: U32(each.der.count).littleEndianBytes())
+            sent.append(contentsOf: each.der)
+        }
+
+        let length = sent.count
+        let address = sent.withPointer { at in
+            unsafe {
+                return askForRoot(at.address, length)
+            }
+        }
+
+        return address == 0 ? none : NativeTrust.store(address)
+    }
+    #endif
 
     /// The certificates of the block at the address, which is freed: what the
     /// system says of each decided here.
@@ -220,3 +259,8 @@ let trustFiles: String[] = [
     "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/tls/cacert.pem", "/etc/ssl/cert.pem",
 ]
+
+#if os(windows)
+@extern("c", "sable_trust_ask")
+unsafe fn askForRoot(_ certificates: Int, _ length: Int) -> Int
+#endif

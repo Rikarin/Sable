@@ -12,7 +12,9 @@
 // stopped getting faster; and the samples. It prints 'check', what was
 // computed; 'sample', each one's iterations, and its nanoseconds by the clock
 // and of processor time (this process's, and those of the processes it waited
-// for); and 'allocated', the bytes an iteration allocates. Without --measure,
+// for); and 'allocated', the bytes an iteration allocates; or 'unsupported' and
+// why, alone, where Setup throws PlatformNotSupportedException, as this system's
+// .NET has not what the port measures. Without --measure,
 // it runs the benchmark once and prints what it computed: for the whole
 // process's time. Integer arithmetic is checked, as Sable's is.
 
@@ -44,7 +46,16 @@ if (type is null || benchmark is null) {
 }
 
 var setup = type.GetMethod("Setup");
-var run = setup is not null ? (Func<string>)setup.Invoke(null, benchmark.Arguments)! : type.GetMethod("Run")!.CreateDelegate<Func<string>>();
+Func<string> run;
+try {
+    run = setup is not null
+        ? (Func<string>)setup.Invoke(null, BindingFlags.DoNotWrapExceptions, null, benchmark.Arguments, null)!
+        : type.GetMethod("Run")!.CreateDelegate<Func<string>>();
+} catch (PlatformNotSupportedException error) when (args.Contains("--measure")) {
+    Console.WriteLine($"unsupported\t{error.Message.ReplaceLineEndings(" ")}");
+    return 0;
+}
+
 if (args.Contains("--measure")) {
     Measure();
 } else {

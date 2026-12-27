@@ -9,7 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 // against the same bare server, of System.Net.Quic (MsQuic: in Windows
 // itself, libmsquic on Linux, none on macOS), the server's certificate of
 // P-256, self-signed and pinned by the client. Where QuicListener.IsSupported
-// is false the port throws, and has no row. It listens on IPv6 loopback:
+// is false the port throws, and is left out. It listens on IPv6 loopback:
 // on IPv4 loopback, MsQuic on Windows 11 refused HttpClient's connection (an
 // ALPN error by "localhost", a timeout by 127.0.0.1).
 #pragma warning disable CA1416 // QuicListener.IsSupported is checked.

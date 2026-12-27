@@ -88,7 +88,7 @@ which do what the harness does and print their samples for `compare.py`.
 | column | |
 |:--|:--|
 | benchmark | the folder's name, and the case's arguments |
-| Sable, .NET, Rust, C, Go | processor time an operation, with its unit, three digits; the fastest in bold; `—` without a port; what went wrong, where it did |
+| Sable, .NET, Rust, C, Go | processor time an operation, with its unit, three digits; the fastest in bold; `—` without a port, or where the system has not what the port measures (a line under the tables says so); what went wrong, where it did |
 | vs .NET, vs Rust, vs C, vs Go | Sable's time over the other's |
 
 `### Memory: Standard library` and `### Memory: Programs` have the bytes an operation

@@ -4129,7 +4129,9 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@extern("c")` alone takes the C name to be the function's, and
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
-body (S3223). No two `@export`s of a program give one name, and none gives a
+body (S3223). C calls an `@export` function on whatever thread it is on, so one
+of the main actor's is an `unsafe fn` (S3223): that says that C calls it on the
+main thread alone, which nothing checks. No two `@export`s of a program give one name, and none gives a
 name of Sable's runtime or, in a program rather than a library, `main`
 (S3223). What crosses is passed by value and must be something C has the
 same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,

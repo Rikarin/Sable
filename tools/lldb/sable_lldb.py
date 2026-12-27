@@ -3476,6 +3476,13 @@ class Tasks(object):
         return _word(self.process, task + self.parent), False
 
 
+def _unboxed(child):
+    """A variable that a closure captured to change it is in a box: what that holds; any other as it is."""
+    if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
+        return _object_body(child).GetChildMemberWithName("value")
+    return child
+
+
 class AsyncCall(object):
     """A call to an async function that is not finished: its function, where it is, and its variables."""
 
@@ -3546,13 +3553,20 @@ class AsyncCall(object):
             name, _, states = (child.GetName() or "").partition("@")
             if name.startswith("$") or states and not (self.states and all(str(k) in states.split(",") for k in self.states)):
                 continue
-            # One a closure captures is in a box.
-            if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
-                child = _object_body(child).GetChildMemberWithName("value")
-            elif (child.GetType().GetCanonicalType().GetName() or "").endswith("$indirect"):
+            child = _unboxed(child)
+            if (child.GetType().GetCanonicalType().GetName() or "").endswith("$indirect"):
                 child = self._indirect(child)
             if child is not None and child.IsValid():
                 named[name] = child.Clone(name)
+        # What a closure captured, where the closure's context has it: a local of the same name hides it.
+        captures = self.value.GetChildMemberWithName("$captures")
+        if captures.IsValid() and captures.GetValueAsUnsigned(0) != 0:
+            captured = captures.Dereference()
+            for i in range(captured.GetNumChildren()):
+                child = _unboxed(captured.GetChildAtIndex(i))
+                name = captured.GetChildAtIndex(i).GetName() or ""
+                if name not in named and child.IsValid():
+                    named[name] = child.Clone(name)
         return list(named.values())
 
     def _indirect(self, child):

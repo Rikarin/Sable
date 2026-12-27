@@ -155,8 +155,9 @@ public struct WebP {
         return finishRiff(&output)
     }
 
-    /// The animation in lossless WebP: each frame the whole canvas, not
-    /// blended, its delay to the millisecond, and looped as `loopCount`
+    /// The animation in lossless WebP: the first frame the whole canvas, each
+    /// later one the rectangle in which it differs from the one before it,
+    /// not blended, its delay to the millisecond, and looped as `loopCount`
     /// says, to 65535 times.
     public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>) -> U8[] {
         precondition(!animation.frames.isEmpty, "an animation of no frames")
@@ -168,17 +169,31 @@ public struct WebP {
         writeVp8x(&output, width, height, 0x10 | 0x02)
         let loops = animation.loopCount > 65535 ? 65535 : (animation.loopCount < 0 ? 0 : animation.loopCount)
         writeRiffChunk(&output, [0x41, 0x4E, 0x49, 0x4D], [0, 0, 0, 0, U8(loops & 0xFF), U8(loops >> 8)])
-        for frame in animation.frames {
+        var before = animation.frames[0].image.unpremultiplied()
+        for (index, frame) in animation.frames.enumerated() {
             precondition(frame.image.width == width && frame.image.height == height, "frames of \(frame.image.width) by \(frame.image.height) and \(width) by \(height)")
-            var argb = webpArgb(frame.image, frame.image.bounds)
-            let stream = vp8lEncode(&argb, width, height)
+            let image = frame.image.unpremultiplied()
+            var spot = image.bounds
+            if index > 0 {
+                // From an even column and row, as ANMF has their halves.
+                let part = changed(before, image)
+                let (x, y) = (part.x & ~1, part.y & ~1)
+                spot = Rect(x: x, y: y, width: part.x + part.width - x, height: part.y + part.height - y)
+            }
+
+            before = image
+            var argb = webpArgb(image, spot)
+            let stream = vp8lEncode(&argb, spot.width, spot.height)
             let ms = (frame.delay * 1000).rounded()
             let duration = ms < 0 ? 0 : (ms > 16777215 ? 16777215 : Int(ms))
-            var body: U8[] = [0, 0, 0, 0, 0, 0]
-            appendU24(&body, width - 1)
-            appendU24(&body, height - 1)
+            var body: U8[] = []
+            appendU24(&body, spot.x / 2)
+            appendU24(&body, spot.y / 2)
+            appendU24(&body, spot.width - 1)
+            appendU24(&body, spot.height - 1)
             appendU24(&body, duration)
-            // Not blended, and not disposed of: each frame covers the canvas.
+            // Not blended, and not disposed of: left as it is, and the next
+            // put in the place of what is there.
             body.append(0x02)
             body.append(contentsOf: [0x56, 0x50, 0x38, 0x4C])
             appendU32(&body, stream.count)

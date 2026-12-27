@@ -20,6 +20,9 @@ import Sable.Time
 union StreamEvent: Sendable {
     Headers(HttpHeaders, Bool)
     Data(U8[], Bool)
+
+    /// Small frames of DATA, none of them the last.
+    Joined(Http2JoinedData)
 }
 
 /// The events of a stream, in the order they came.
@@ -27,8 +30,9 @@ union StreamEvent: Sendable {
 final class StreamEvents {
     let channel = ThrowingChannel<StreamEvent, HttpError>()
 
-    /// Whether the stream was reset, and its DATA is let go of.
-    let failed = Atomic<Bool>(false)
+    /// How many events of DATA were read, and 'letGo' besides once the
+    /// stream was reset, and its DATA is let go of.
+    let taken = Atomic<Int>(0)
 }
 
 /// A stream of the connection, as the reading task and the senders see it.
@@ -45,6 +49,9 @@ struct StreamState {
     /// Bytes of padding that came and are not yet credited to its window:
     /// the reader of its body, who credits the data, does not see them.
     var padding: Int = 0
+
+    /// How many events of its DATA were queued.
+    var queued: Int = 0
 
     /// Whether its final header fields have come: fields after are trailers.
     var hasHeaders: Bool = false
@@ -69,6 +76,7 @@ struct StreamState {
 /// What the connection's tasks share.
 struct Http2State {
     var streams: Dictionary<Int, StreamState> = Dictionary()
+    var joined: Http2JoinedStreams = Http2JoinedStreams()
     var nextStreamId: Int = 1
     var sendWindow: Int = 65535
     var peer: Http2Settings = Http2Settings()
@@ -187,6 +195,7 @@ struct Http2State {
     /// The stream over, and room for another.
     mutating fn forget(_ streamId: Int, _ now: @Sendable () -> Duration) {
         streams[streamId] = none
+        joined.forget(streamId)
         if streams.isEmpty {
             idleSince = now()
         }
@@ -402,6 +411,7 @@ final class Http2ClientConnection {
             let live = all.streams
             let watcher = all.watcher
             all.streams = Dictionary()
+            all.joined = Http2JoinedStreams()
             all.watcher = none
             all.wake()
             all.giveRoom()
@@ -646,14 +656,26 @@ final class Http2ClientConnection {
     /// of and credited, as 'discard' may have what came before it.
     fn next(_ events: StreamEvents) async throws(HttpError) -> StreamEvent? {
         while let event = try await events.channel.receive() {
-            if case .Data(let bytes, _) = event {
-                if events.failed.load() {
+            match event {
+                case .Headers(_, _) => {
+                    return event
+                }
+                case .Data(let bytes, _) => {
+                    if events.taken.add(1) < Http2JoinedStreams.letGo {
+                        return event
+                    }
+
                     credit(none, streamUsed: 0, bytes.count)
-                    continue
+                }
+                case .Joined(let joined) => {
+                    let bytes = joined.take()
+                    if events.taken.add(1) < Http2JoinedStreams.letGo {
+                        return .Data(bytes, false)
+                    }
+
+                    credit(none, streamUsed: 0, bytes.count)
                 }
             }
-
-            return event
         }
 
         return none
@@ -669,16 +691,16 @@ final class Http2ClientConnection {
         if error == none {
             events.channel.close()
         } else {
-            events.failed.store(true)
+            events.taken.bitwiseOr(Http2JoinedStreams.letGo)
         }
 
         var count = 0
         var heads: StreamEvent[] = []
         while let event = events.channel.tryReceive() {
-            if case .Data(let bytes, _) = event {
-                count += bytes.count
-            } else {
-                heads.append(event)
+            match event {
+                case .Data(let bytes, _) => count += bytes.count
+                case .Joined(let joined) => count += joined.take().count
+                case .Headers(_, _)      => heads.append(event)
             }
         }
 
@@ -1064,7 +1086,7 @@ final class Http2ClientConnection {
 
                     return (status, kept, end)
                 }
-                case .Data(_, _) => {
+                case .Data(_, _), .Joined(_) => {
                     await reset(streamId, .protocolError)
                     throw .InvalidResponse("DATA came before the response's header fields")
                 }
@@ -1316,19 +1338,19 @@ final class Http2ClientConnection {
         // What the server sends past a window this end gave is not kept: it
         // ends the connection, or the stream (RFC 9113 §6.9).
         let padding = frame.payload.count - bytes.count
-        let (stream, overrun, opening) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (StreamState?, Bool, Int) in
+        let (stream, overrun, opening, isQueued) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (StreamState?, Bool, Int, Bool) in
             all.receiveWindow -= frame.payload.count
             if all.receiveWindow < 0 {
                 throw .Protocol(.flowControlError, "DATA past the connection's window")
             }
 
             guard var found = all.streams[frame.streamId], !found.isAnswered else {
-                return (none, false, 0)
+                return (none, false, 0, false)
             }
 
             found.receiveWindow -= frame.payload.count
             if found.receiveWindow < 0 {
-                return (found, true, 0)
+                return (found, true, 0, false)
             }
 
             // A quarter of the window at a time: with the half the reader
@@ -1340,13 +1362,32 @@ final class Http2ClientConnection {
                 found.padding = 0
             }
 
+            var isQueued = false
             if end {
                 all.endReceiving(frame.streamId, found, now)
             } else {
+                if !bytes.isEmpty && !all.joined.mayJoin(queued: found.queued) {
+                    found.queued += 1
+                } else if !bytes.isEmpty {
+                    match all.joined.queue(bytes, of: frame.streamId, queued: found.queued, read: found.events.taken.load()) {
+                        case .AsItCame => {
+                            found.queued += 1
+                        }
+                        case .Joined(let joined) => {
+                            found.queued += 1
+                            // Closed, its bytes are credited below.
+                            isQueued = found.events.channel.trySend(.Joined(joined)) != .Closed
+                        }
+                        case .WithTheLast => {
+                            isQueued = true
+                        }
+                    }
+                }
+
                 all.streams[frame.streamId] = found
             }
 
-            return (found, false, opening)
+            return (found, false, opening, isQueued)
         }
 
         if overrun {
@@ -1359,7 +1400,7 @@ final class Http2ClientConnection {
         if let live = stream {
             // A frame of nothing takes nothing of the window: there may be
             // any number, and none is kept.
-            if end || !bytes.isEmpty {
+            if end || !bytes.isEmpty && !isQueued {
                 if case .Closed = live.events.channel.trySend(.Data(bytes, end)) {
                     // Let go of meanwhile.
                     credit(none, streamUsed: 0, bytes.count)
@@ -1497,6 +1538,7 @@ final class Http2ClientConnection {
                     }
 
                     all.streams[id] = none
+                    all.joined.forget(id)
                 }
             }
 
@@ -1666,6 +1708,8 @@ final class Http2BodyStream: AsyncReader {
                         used = 0
                     }
                 }
+                // 'next' gives their bytes as DATA.
+                case .Joined(_) => { }
                 case .Headers(let fields, _) => {
                     try checkLength(true)
                     trailers.headers = fields

@@ -579,6 +579,55 @@ fn aStreamLetGoGivesItsUnreadDataBack(_ how: String) async {
     await running.stop()
 }
 
+/// DATA frames of a byte each, `counting(count)`'s, in one write.
+fn bytesApart(_ id: Int, _ count: Int) -> U8[] {
+    var bytes: U8[] = []
+    for byte in counting(count) {
+        bytes.append(contentsOf: Http2Frame(.data, streamId: id, payload: [byte]).encoded())
+    }
+
+    return bytes
+}
+
+// #5025: what is kept of a body nobody has read yet is bounded by its
+// window, not by how many frames it came in: they are read a few at once.
+@test(arguments: ["read", "reset"])
+fn framesOfAByteAreJoinedUntilTheyAreRead(_ how: String) async {
+    var options = HttpServerOptions()
+    options.limits.http2ConnectionWindow = 65535
+    options.limits.http2StreamWindow = 65535
+    let gate = Gate()
+    let running = await start(options) { request in
+        await gate.pass()
+        var (all, reads) = (U8[](), 0)
+        while let part = try? await request.body.read(upTo: 65536), !part.isEmpty {
+            all.append(contentsOf: part)
+            reads += 1
+        }
+
+        return text(all == counting(65535) && reads < 1100 ? "ok" : "\(all.count) bytes in \(reads) reads")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    await gate.waitedAt()
+    await raw.send(bytes: bytesApart(1, 65535))
+    await raw.send(Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0]))
+    expect(await raw.next(.ping) != none)
+    if how == "reset" {
+        await raw.send(.rstStream(1, .cancel))
+        expect(await credited(raw, 65535))
+        gate.open()
+    } else {
+        await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1))
+        gate.open()
+        expect(String.fromUtf8Lossy((await raw.next(.data))?.payload ?? []) == "ok")
+    }
+
+    raw.close()
+    await running.stop()
+}
+
 // A reset lets go of what is queued of a body, whose end may have come: a
 // handler that reads on is told so, and does not take the part it has for
 // the whole.

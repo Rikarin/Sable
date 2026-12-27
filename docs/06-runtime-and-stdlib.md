@@ -6091,7 +6091,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   request is answered by a task of its own, its frames written under a
   lock with HPACK's table. Flow control both ways: what is sent waits for
   the client's windows, what is received is credited back as the handler
-  reads it. Faults are answered as RFC 9113 §5.4 says — a stream's by
+  reads it. What waits to be read is bounded by the window however it was cut
+  into frames: past 1024 frames of a stream, one of less than 1 KiB is put
+  behind the one before it, 16 KiB at most, here and in the client. Faults are answered as RFC 9113 §5.4 says — a stream's by
   RST_STREAM, the connection's by GOAWAY — for what h2spec sends: frames
   of the wrong size or stream, idle and closed streams, header blocks
   broken off, malformed requests (§8.3), windows past 2^31-1. Streams past

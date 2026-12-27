@@ -5264,6 +5264,11 @@ the declarations but cannot read, write or run anything.
   alone; a name it writes counts as a use of whatever the others declare by
   that name. The language server lints the same files by the same rule
   (`PackageLints`), so an editor and CI report the same.
+- `sable check` checks the library by itself too, where something is built of
+  it by itself: it has a root file, the package has no executable, or another
+  package depends on it. The files beside an executable's entry that are none
+  of that are only ever built with the executable, and what they say without
+  it is not said (#3186).
 - A source file, a manifest or a lock file that is there and cannot be read
   is an error in every command, `cannot read '<file>': <reason>`, and never
   taken as empty (#3181). `sable fmt` says so of a folder too, and formats

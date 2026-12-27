@@ -1,0 +1,121 @@
+module DepthTests
+
+// Trees deeper than calls nest, as the chain that '1 + 1 + 1 + ...' is parsed
+// to by a loop: read, compared, searched and edited, over Calc.
+
+import CalcSyntax
+import Sable.Syntax
+import Sable.Testing
+
+let depth = 200000
+
+// '1 + 1 + ...', each sum the left of the next, its first number as given.
+fn chain(_ first: GreenNode) -> GreenNode {
+    let space = GreenNode.trivia(CalcKind.Space.raw, " ")
+    let one = LiteralSyntax.make(value: .token(CalcKind.Number.raw, "1", leading: [space]))
+    let plus = GreenNode.token(CalcKind.Plus.raw, "+", leading: [space])
+    var tree = LiteralSyntax.make(value: first)
+    for _ in 0..<depth {
+        tree = BinarySyntax.make(left: tree, op: plus, right: one)
+    }
+
+    return tree
+}
+
+fn number(_ text: String, _ space: String = "", _ diagnostics: SyntaxDiagnostic[] = []) -> GreenNode {
+    return .token(CalcKind.Number.raw, text, leading: [.trivia(CalcKind.Space.raw, space)], diagnostics: diagnostics)
+}
+
+@test
+fn aDeepTreeIsReadAndCompared() {
+    let tree = chain(number("7", "\t\t"))
+    let text = tree.fullText
+    assertEqual(text.utf8Count, 3 + depth * 4)
+    expect(text.hasPrefix("\t\t7 + 1 + 1") && text.hasSuffix(" + 1"))
+    assertEqual(tree.leadingWidth, 2)
+    assertEqual(tree.trailingWidth, 0)
+    assertEqual(require(tree.firstToken).text, "7")
+    assertEqual(require(tree.lastToken).text, "1")
+    expect(tree.isEquivalent(to: chain(number("7", "\t\t"))))
+    expect(tree.isEquivalent(to: chain(number("7")), ignoringTrivia: true))
+    expect(tree.isEquivalent(to: chain(number("7")), topLevel: { _, _ in false }))
+    // What differs is at the bottom.
+    let other = chain(number("8", "\t\t"))
+    expect(!tree.isEquivalent(to: other) && !tree.isEquivalent(to: other, ignoringTrivia: true) && !tree.isEquivalent(to: other, topLevel: { _, _ in false }))
+}
+
+struct Counter: CalcVisitor {
+    var sums: Int = 0
+
+    mutating fn visit(_ node: BinarySyntax) -> Bool {
+        sums += 1
+        return true
+    }
+}
+
+@test
+fn aDeepTreeIsSearched() {
+    let expected = SyntaxDiagnostic(CalcDiagnostics.notAToken, TextSpan(start: 2, length: 1))
+    let root = SyntaxNode(chain(number("7", "\t\t", [expected])))
+    let first = require(root.firstToken)
+    assertEqual(first.text, "7")
+    assertEqual(require(root.lastToken).span, TextSpan(start: 2 + depth * 4, length: 1))
+    assertEqual(root.diagnostics, [expected])
+    assertEqual(root.descendantTokens().toArray().count, 1 + depth * 2)
+    var counter = Counter()
+    counter.walk(root)
+    assertEqual(counter.sums, depth)
+    let deepest = require(first.parent)
+    expect(deepest.root == root && root != deepest)
+    expect(require(root.token(at: 2)) == first)
+}
+
+@test
+fn aDeepTreeIsEdited() {
+    let root = SyntaxNode(chain(number("7", "\t\t")))
+    let first = require(root.firstToken)
+    let deepest = require(first.parent)
+    let made = root.replacing(tokens: [first], with: { (_, token) in number("8") })
+    expect(made.green.isEquivalent(to: chain(number("8"))))
+    expect(root.replacing(nodes: [deepest], with: { (_, _) in LiteralSyntax.make(value: number("8")) }).green.isEquivalent(to: made.green))
+    let alone = deepest.replacing(with: LiteralSyntax.make(value: number("8")))
+    assertEqual(alone.text, "8")
+    expect(alone.root.green.isEquivalent(to: made.green))
+    let tracked = root.tracking([deepest])
+    assertEqual(require(tracked.currentNode(of: deepest)).text, "7")
+    // What two such trees differ in.
+    let old = SyntaxTree(root.fullText, root.green)
+    let new = SyntaxTree(made.fullText, made.green)
+    assertEqual(new.changes(since: old), [TextChange(TextSpan(start: 0, length: 3), "8")])
+}
+
+struct Close: SyntaxLayout {
+    var spaceKind: U16 => CalcKind.Space.raw
+    var lineBreakKind: U16 => CalcKind.Space.raw
+
+    fn isWhitespace(_ kind: U16) -> Bool {
+        return kind == CalcKind.Space.raw
+    }
+
+    fn spacing(between previous: SyntaxToken, and next: SyntaxToken) -> SyntaxSpacing {
+        return .Tight
+    }
+}
+
+@test
+fn aDeepTreeIsLaidOut() {
+    let made = SyntaxNode(chain(number("7"))).normalizingWhitespace(Close())
+    assertEqual(made.green.width, 1 + depth * 2)
+}
+
+@test
+fn aSmallTreeIsComparedAndSearchedWithNoArray() {
+    let tree = CalcParser.parse("x = 1 + f(2, 3) * 4;").root.green
+    let same = CalcParser.parse("x = 1 + f(2, 3) * 4;").root.green
+    var alike = false
+    let made = allocations(during: {
+        alike = tree.isEquivalent(to: same) && tree.isEquivalent(to: same, ignoringTrivia: true) && tree.leadingWidth == 0 && tree.firstToken != none
+    })
+    expect(alike)
+    assertEqual(made, 0)
+}

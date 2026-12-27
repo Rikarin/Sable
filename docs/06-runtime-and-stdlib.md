@@ -6777,6 +6777,14 @@ table is indexed by a secret anywhere.
   a PHC string strictly — one spelling of each number, the parameters in
   their order, a salt of at least 8 bytes and a hash of at least 16 — and
   refuses one that asks for more memory or work than the caller's limits.
+- **A critical header** (`crit`, of JOSE by name and of COSE by label) is
+  refused, read or written, unless the caller names it: `understood:` of
+  `parse`, `sign`, `encrypt` and `authenticate`, and
+  `JwtValidator.understood`. COSE's common labels, 1 to 7, need no naming,
+  nor does `b64` of a JWS (RFC 7797): where it is false the payload is signed
+  as it is, detached, or as the text it is in a form that has it; a JWT has
+  none. A `crit` that is no list, names one twice or names what is not there
+  is malformed.
 - **What a JWE asks for** (`JsonWebEncryption`) is held to a limit before it
   is done, since whoever sends it need not know the key (RFC 8725 §3.6):
   PBES2's `p2c` is a whole number from 1000 to 1,000,000

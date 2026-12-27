@@ -2,6 +2,7 @@ module Sable.Crypto.Jose
 
 import Sable.Crypto
 import Sable.Serialize.Json
+import Sable.Text
 
 /// One signature of a JWS: its headers, the protected one as it was
 /// written, and the signature's bytes.
@@ -22,7 +23,10 @@ public struct JwsSignature {
     /// covers only the protected one's: anyone can have added the others.
     public var header: JoseHeader => try! protectedHeader.joined(unprotectedHeader, "a JWS")
 
-    init(encodedHeader: String, unprotectedHeader: JoseHeader?, signature: U8[]) throws(JoseError) {
+    // Whether the payload is signed in Base64url (RFC 7797).
+    let isPayloadEncoded: Bool
+
+    init(encodedHeader: String, unprotectedHeader: JoseHeader?, signature: U8[], understood: String[:]) throws(JoseError) {
         self.encodedHeader = encodedHeader
         self.unprotectedHeader = unprotectedHeader
         self.signature = signature
@@ -40,11 +44,19 @@ public struct JwsSignature {
             throw .Malformed(reason: "a JWS signature without 'alg'")
         }
 
-        try protectedHeader.checkCritical(understood: [])
-
-        if unprotectedHeader?.contains("crit") == true {
-            throw .Malformed(reason: "'crit' is in a JWS's unprotected header")
+        if protectedHeader.contains("crit") {
+            var all = understood.toArray()
+            all.append("b64")
+            try protectedHeader.checkCritical(understood: all)
         }
+
+        for name in ["crit", "b64"] {
+            if unprotectedHeader?.contains(name) == true {
+                throw .Malformed(reason: "'\(name)' is in a JWS's unprotected header")
+            }
+        }
+
+        isPayloadEncoded = try protectedHeader.checkPayloadEncoding()
     }
 
     /// The algorithm its header names.
@@ -63,6 +75,21 @@ public struct JwsSignature {
 /// let verified = try! read.verify(with: key, algorithms: [.Hs256])
 /// assert(verified.protectedHeader.algorithm == "HS256" && read.payload == "hello".utf8.toArray())
 /// ```
+///
+/// A header that 'crit' says must be understood is taken where the caller
+/// names it (`understood:`), and only there. The library understands 'b64'
+/// itself (RFC 7797): where it is false, the payload is signed as it is and
+/// not in Base64url, which is for one that is detached.
+///
+/// ```sable
+/// let key = JsonWebKey(.random(byteCount: 32))
+/// let header = try! JoseHeader.parse(json: "{\"b64\":false,\"crit\":[\"b64\"]}")
+/// var jws = JsonWebSignature(payload: [1, 2, 3])
+/// try! jws.sign(with: key, algorithm: .Hs256, protectedHeader: header)
+/// let text = try! jws.compact(detached: true)
+/// assert(text.contains(".."))
+/// try! JsonWebSignature.parse(compact: text, detachedPayload: [1, 2, 3]).verify(with: key, algorithms: [.Hs256])
+/// ```
 public struct JsonWebSignature {
     /// What is signed.
     public let payload: U8[]
@@ -70,36 +97,41 @@ public struct JsonWebSignature {
     /// The signatures, in order.
     public var signatures: JwsSignature[]
 
-    /// The payload in Base64url, as it was written.
-    let encodedPayload: String
+    /// The payload in Base64url, as it was written; none of one that was
+    /// written as it is.
+    let writtenPayload: String?
+
+    var encodedPayload: String => writtenPayload ?? Base64Url.encode(payload)
 
     /// A JWS of the payload, which is yet to be signed.
     public init(payload: U8[:]) {
         self.payload = payload.toArray()
-        encodedPayload = Base64Url.encode(payload)
+        writtenPayload = Base64Url.encode(payload)
         signatures = []
     }
 
-    init(payload: U8[], encodedPayload: String, signatures: JwsSignature[]) {
+    init(payload: U8[], writtenPayload: String?, signatures: JwsSignature[]) {
         self.payload = payload
-        self.encodedPayload = encodedPayload
+        self.writtenPayload = writtenPayload
         self.signatures = signatures
     }
 
     /// The JWS of the compact form: three parts of Base64url, the payload
-    /// empty if it is detached (RFC 7515 Appendix F) and given.
-    public static fn parse(compact: String, detachedPayload: U8[]? = none) throws(JoseError) -> JsonWebSignature {
+    /// empty if it is detached (RFC 7515 Appendix F) and given. The names
+    /// are of the critical headers the caller understands, and looks at.
+    public static fn parse(compact: String, detachedPayload: U8[]? = none, understood: String[:] = []) throws(JoseError) -> JsonWebSignature {
         let parts = compact.split(separator: '.')
         if parts.count != 3 {
             throw .Malformed(reason: "a JWS in compact form has three parts, not \(parts.count)")
         }
 
-        let signature = try JwsSignature(encodedHeader: parts[0], unprotectedHeader: none, signature: try Base64Url.decode(parts[2], "the signature of a JWS"))
+        let signature = try JwsSignature(encodedHeader: parts[0], unprotectedHeader: none, signature: try Base64Url.decode(parts[2], "the signature of a JWS"), understood: understood)
         return try .of(parts[1], detachedPayload, [signature])
     }
 
     /// The JWS of either JSON form (RFC 7515 §7.2), general or flattened.
-    public static fn parse(json: String, detachedPayload: U8[]? = none) throws(JoseError) -> JsonWebSignature {
+    /// The names are of the critical headers the caller understands.
+    public static fn parse(json: String, detachedPayload: U8[]? = none, understood: String[:] = []) throws(JoseError) -> JsonWebSignature {
         let value = try Base64Url.parseObject(text: json, "a JWS")
         let what = "a JWS"
         var signatures: JwsSignature[] = []
@@ -109,20 +141,20 @@ public struct JsonWebSignature {
             }
 
             for item in list.items ?? [] {
-                signatures.append(try JsonWebSignature.signature(item))
+                signatures.append(try JsonWebSignature.signature(item, understood))
             }
 
             if signatures.isEmpty {
                 throw .Malformed(reason: "a JWS without signatures")
             }
         } else {
-            signatures.append(try JsonWebSignature.signature(value))
+            signatures.append(try JsonWebSignature.signature(value, understood))
         }
 
         return try .of(try Base64Url.textMember(value, "payload", what) ?? "", detachedPayload, signatures)
     }
 
-    static fn signature(_ value: JsonValue) throws(JoseError) -> JwsSignature {
+    static fn signature(_ value: JsonValue, _ understood: String[:]) throws(JoseError) -> JwsSignature {
         let what = "a JWS signature"
         guard let signature = try Base64Url.bytesMember(value, "signature", what) else {
             throw .Malformed(reason: "a JWS signature without 'signature'")
@@ -137,25 +169,35 @@ public struct JsonWebSignature {
             }
         }
 
-        return try JwsSignature(encodedHeader: try Base64Url.textMember(value, "protected", what) ?? "", unprotectedHeader: header, signature: signature)
+        return try JwsSignature(encodedHeader: try Base64Url.textMember(value, "protected", what) ?? "", unprotectedHeader: header, signature: signature, understood: understood)
     }
 
-    static fn of(_ encodedPayload: String, _ detached: U8[]?, _ signatures: JwsSignature[]) throws(JoseError) -> JsonWebSignature {
+    static fn of(_ written: String, _ detached: U8[]?, _ signatures: JwsSignature[]) throws(JoseError) -> JsonWebSignature {
+        let isEncoded = signatures[0].isPayloadEncoded
+        if signatures.contains(where: { $0.isPayloadEncoded != isEncoded }) {
+            throw .Malformed(reason: "a JWS whose signatures differ in 'b64'")
+        }
+
         if let detached {
-            if !encodedPayload.isEmpty {
+            if !written.isEmpty {
                 throw .Malformed(reason: "a JWS whose payload is given though it is not detached")
             }
 
-            return JsonWebSignature(payload: detached.toArray(), encodedPayload: Base64Url.encode(detached), signatures: signatures)
+            return JsonWebSignature(payload: detached, writtenPayload: isEncoded ? Base64Url.encode(detached) : none, signatures: signatures)
         }
 
-        return JsonWebSignature(payload: try Base64Url.decode(encodedPayload, "the payload of a JWS"), encodedPayload: encodedPayload, signatures: signatures)
+        if !isEncoded {
+            return JsonWebSignature(payload: written.utf8.toArray(), writtenPayload: none, signatures: signatures)
+        }
+
+        return JsonWebSignature(payload: try Base64Url.decode(written, "the payload of a JWS"), writtenPayload: written, signatures: signatures)
     }
 
     /// Signs the payload with the key, by the algorithm, adding a
     /// signature. The protected header gets 'alg' first if neither header
-    /// has it; it may not name another.
-    public mutating fn sign(with key: JsonWebKey, algorithm: JwsAlgorithm, protectedHeader: JoseHeader = JoseHeader(), unprotectedHeader: JoseHeader? = none) throws(JoseError) {
+    /// has it; it may not name another. A header that is critical ('crit')
+    /// must be one the caller says it understands, but for 'b64'.
+    public mutating fn sign(with key: JsonWebKey, algorithm: JwsAlgorithm, protectedHeader: JoseHeader = JoseHeader(), unprotectedHeader: JoseHeader? = none, understood: String[:] = []) throws(JoseError) {
         if algorithm == .Unsecured {
             throw .Unsupported(reason: "a JWS is not signed with 'none'")
         }
@@ -173,8 +215,13 @@ public struct JsonWebSignature {
         }
 
         let encodedHeader = header.members.isEmpty ? "" : Base64Url.encode(text: header.json)
-        let signature = try algorithm.sign(JsonWebSignature.input(encodedHeader, encodedPayload), with: key)
-        signatures.append(try JwsSignature(encodedHeader: encodedHeader, unprotectedHeader: unprotectedHeader, signature: signature))
+        let isEncoded = try header.checkPayloadEncoding()
+        if let first = signatures.first, first.isPayloadEncoded != isEncoded {
+            throw .Malformed(reason: "a JWS whose signatures differ in 'b64'")
+        }
+
+        let signature = try algorithm.sign(input(encodedHeader, isEncoded), with: key)
+        signatures.append(try JwsSignature(encodedHeader: encodedHeader, unprotectedHeader: unprotectedHeader, signature: signature, understood: understood))
     }
 
     /// The JWS of a payload not signed ("none", RFC 7515 Appendix A.5),
@@ -188,12 +235,41 @@ public struct JsonWebSignature {
         }
 
         var jws = JsonWebSignature(payload: payload)
-        jws.signatures.append(try! JwsSignature(encodedHeader: Base64Url.encode(text: JoseHeader(members: members).json), unprotectedHeader: none, signature: []))
+        jws.signatures.append(try! JwsSignature(encodedHeader: Base64Url.encode(text: JoseHeader(members: members).json), unprotectedHeader: none, signature: [], understood: []))
         return jws
     }
 
-    static fn input(_ encodedHeader: String, _ encodedPayload: String) -> U8[] {
-        return (encodedHeader + "." + encodedPayload).utf8.toArray()
+    /// What is signed: the header, and the payload in Base64url or as it is.
+    fn input(_ encodedHeader: String, _ isEncoded: Bool) -> U8[] {
+        if isEncoded {
+            return (encodedHeader + "." + encodedPayload).utf8.toArray()
+        }
+
+        var input: U8[] = []
+        input.reserveCapacity(encodedHeader.utf8Count + 1 + payload.count)
+        input.append(utf8: encodedHeader)
+        input.append(0x2E)
+        input.append(contentsOf: payload)
+        return input
+    }
+
+    /// The payload as a form that has it writes it: of 'b64' false as the
+    /// text it is, which it must be.
+    fn attachedPayload(isCompact: Bool) throws(JoseError) -> String {
+        if signatures.first?.isPayloadEncoded != false {
+            return encodedPayload
+        }
+
+        // RFC 7797 §5.2: what is printed, without the dot that ends it.
+        if isCompact && payload.contains(where: { $0 < 0x20 || $0 > 0x7E || $0 == 0x2E }) {
+            throw .Unsupported(reason: "a JWS in compact form whose payload, which 'b64' leaves as it is, is not printable ASCII without '.': it can be detached")
+        }
+
+        guard let text = try? String.fromUtf8(payload) else {
+            throw .Unsupported(reason: "a JWS whose payload, which 'b64' leaves as it is, is not text: it can be detached")
+        }
+
+        return text
     }
 
     /// The JWS in compact form, which has one signature and no unprotected
@@ -204,7 +280,7 @@ public struct JsonWebSignature {
         }
 
         let one = signatures[0]
-        return one.encodedHeader + "." + (detached ? "" : encodedPayload) + "." + Base64Url.encode(one.signature)
+        return one.encodedHeader + "." + (detached ? "" : try attachedPayload(isCompact: true)) + "." + Base64Url.encode(one.signature)
     }
 
     /// The JWS in the general JSON form, or the flattened one if it has
@@ -213,7 +289,7 @@ public struct JsonWebSignature {
     public fn json(flattened: Bool = false, detached: Bool = false) throws(JoseError) -> String {
         var members: Member[] = []
         if !detached {
-            members.append(Member("payload", .Text(value: encodedPayload)))
+            members.append(Member("payload", .Text(value: try attachedPayload(isCompact: false))))
         }
 
         if flattened {
@@ -303,7 +379,7 @@ public struct JsonWebSignature {
                 continue
             }
 
-            let input = JsonWebSignature.input(one.encodedHeader, encodedPayload)
+            let input = input(one.encodedHeader, one.isPayloadEncoded)
             let candidates = choosing ? keys.candidates(header) : keys.keys
             if candidates.isEmpty {
                 refused = refused ?? .UnsuitableKey(reason: "no key of id '\(header.keyId ?? "")'")

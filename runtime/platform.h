@@ -158,10 +158,11 @@ static void each_thread_frames(void (*told)(void **frames, int count));
 
 // ---- Memory --------------------------------------------------------------
 
-// 'size' bytes of zeroed memory straight from the system, starting at a
-// multiple of 'size' (a power of two, a multiple of the page); NULL when
-// there is none. unmap_slab gives it back to the system.
-static void *map_slab(size_t size);
+// As many slabs as '*count' says, one after another, each of 'size' bytes (a
+// power of two) and aligned to it, zeroed; '*count' is then how many there are,
+// one where the system cannot take back a part of what it gave. NULL when there
+// is no memory. unmap_slab gives one back to the system.
+static void *map_slabs(size_t size, int *count);
 static void unmap_slab(void *slab, size_t size);
 
 // 'size' bytes from the C library's heap, starting at a multiple of

@@ -619,7 +619,8 @@ static void platform_start(void) {
 // taking the aligned part of it — which another thread may take first, so
 // it is tried again. (Every slab once went that way: threads that all
 // wanted slabs at once took each other's holes until one gave up.)
-static void *map_slab(size_t size) {
+static void *map_slabs(size_t size, int *count) {
+    *count = 1; // VirtualFree gives back all that one call gave, or nothing
     if (size <= 64 * 1024) {
         return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     }

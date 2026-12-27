@@ -24,7 +24,9 @@
 // times the processor time of eight processes, their blocks mixed). A block
 // given back by another thread goes on a list of the slab's of its own,
 // under its class's lock, which the owner takes whole as it runs out. A
-// thread holds the lock for a few instructions a slab, never to walk blocks.
+// thread holds the lock for a few instructions a slab, never to walk blocks,
+// nor to ask the system for a slab or give it one: the threads that make
+// objects of one size would all wait for that call (#1850).
 //
 // A slab counts the blocks it has out: when that reaches zero and no thread
 // owns it, it is given back, unless it is the only one its class has room in
@@ -239,15 +241,20 @@ static void slab_unlist(Slab *slab, unsigned class) {
 // a program that makes and drops many objects a round at a time would
 // otherwise have the system map, and fault in, its slabs afresh each round.
 // Past SPARE_SLABS an empty slab goes back to the system.
-enum { SPARE_SLABS = 128 };
+//
+// The system is asked for one slab at a time at first, then for an eighth of
+// those held, up to MAPPED_SLABS (1 MiB): threads that all build up objects
+// wait for each other in the system otherwise, whose lock of the address space
+// each call takes (#1850). Those over are spares.
+enum { SPARE_SLABS = 128, MAPPED_SLABS = 16 };
 static Slab *spare_slabs;
 static int64_t spare_count;
 static _Alignas(128) SpinLock spare_slabs_lock;
 
 static bool spare_let_go(void);
 
-// A slab carving from its start, owned by no thread and on no list: its
-// class's lock held.
+// A slab carving from its start, owned by no thread and on no list. No lock is
+// held: it may call the system, and the first write to the slab faults.
 __attribute__((noinline)) static Slab *slab_new(void) {
     spin_lock(&spare_slabs_lock);
     Slab *slab = spare_slabs;
@@ -258,17 +265,35 @@ __attribute__((noinline)) static Slab *slab_new(void) {
 
     spin_unlock(&spare_slabs_lock);
     if (slab == NULL) {
+        int64_t eighth = __atomic_load_n(&slabs_held, __ATOMIC_RELAXED) / 8;
+        int count;
         do {
-            slab = map_slab(SLAB_SIZE);
+            count = eighth < 1 ? 1 : eighth > MAPPED_SLABS ? MAPPED_SLABS : (int)eighth;
+            slab = map_slabs(SLAB_SIZE, &count);
         } while (slab == NULL && spare_let_go());
         if (slab == NULL) {
             sable_trap("out of memory");
         }
 
-        // Counted across the classes, each under its own lock.
-        int64_t held = __atomic_add_fetch(&slabs_held, 1, __ATOMIC_RELAXED);
+        // Counted by the threads at once.
+        int64_t held = __atomic_add_fetch(&slabs_held, count, __ATOMIC_RELAXED);
         int64_t most = __atomic_load_n(&slabs_most, __ATOMIC_RELAXED);
         while (held > most && !__atomic_compare_exchange_n(&slabs_most, &most, held, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        }
+
+        if (count > 1) {
+            // Linked before the lock is taken: each write is a page's first.
+            Slab *first = (Slab *)((char *)slab + SLAB_SIZE), *last = first;
+            for (int i = 2; i < count; i++) {
+                last->next = (Slab *)((char *)last + SLAB_SIZE);
+                last = last->next;
+            }
+
+            spin_lock(&spare_slabs_lock);
+            last->next = spare_slabs;
+            spare_slabs = first;
+            spare_count += count - 1;
+            spin_unlock(&spare_slabs_lock);
         }
     }
 
@@ -281,45 +306,52 @@ __attribute__((noinline)) static Slab *slab_new(void) {
     return slab;
 }
 
-// An empty slab: kept as a spare, or back to the system when there are
-// spares enough. Seldom come to, so kept out of the loops that give back.
-__attribute__((noinline)) static void slab_retire(Slab *slab) {
+// Empty slabs, each holding the next: kept as spares, or back to the system
+// when there are spares enough. No lock is held. Seldom come to, so kept out
+// of the loops that give back.
+__attribute__((noinline)) static void slabs_retire(Slab *empty) {
     spin_lock(&spare_slabs_lock);
-    bool kept = spare_count < SPARE_SLABS;
-    if (kept) {
-        slab->next = spare_slabs;
-        spare_slabs = slab;
+    while (empty != NULL && spare_count < SPARE_SLABS) {
+        Slab *next = empty->next;
+        empty->next = spare_slabs;
+        spare_slabs = empty;
         spare_count++;
+        empty = next;
     }
 
     spin_unlock(&spare_slabs_lock);
-    if (!kept) {
-        unmap_slab(slab, SLAB_SIZE);
+    while (empty != NULL) {
+        Slab *next = empty->next;
+        unmap_slab(empty, SLAB_SIZE);
         __atomic_fetch_sub(&slabs_held, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&slabs_returned, 1, __ATOMIC_RELAXED);
+        empty = next;
     }
 }
 
 // A slab no thread owns, whose blocks have come back or that has been let
-// go of: given back if it is empty and its class has room in another, else
-// on its class's list if it has room. Its class's lock held.
-static void slab_settle(Slab *slab, unsigned class) {
+// go of: if it is empty and its class has room in another it is no thread's
+// and on no list, and goes to 'empty', for slabs_retire once the lock is let
+// go of; else it is on its class's list if it has room. Its class's lock held.
+static void slab_settle(Slab *slab, unsigned class, Slab **empty) {
     bool alone = slab->listed ? slab->next == NULL && slab->previous == NULL : classes[class].with_room == NULL;
     if (__atomic_load_n(&slab->live, __ATOMIC_RELAXED) == 0 && !alone) {
         if (slab->listed) {
             slab_unlist(slab, class);
         }
 
-        slab_retire(slab);
+        slab->next = *empty;
+        *empty = slab;
     } else if (!slab->listed
                && (slab->free != NULL || slab->returned != NULL || (char *)slab + SLAB_SIZE - slab->carved >= small_sizes[class])) {
         slab_list(slab, class);
     }
 }
 
-// The slab a thread's cache of the class takes blocks from: the one it took
-// before let go of, and another taken, with room. Its class's lock held.
-static Slab *slab_take(BlockCache *cache, unsigned class) {
+// The slab a thread's cache of the class took blocks from let go of, and
+// another of the class's with room taken; none where there is no such slab.
+// Its class's lock held.
+static Slab *slab_take(BlockCache *cache, unsigned class, Slab **empty) {
     Slab **own = cache_slab(cache, class);
     Slab *old = *own;
     if (old != NULL) {
@@ -327,18 +359,16 @@ static Slab *slab_take(BlockCache *cache, unsigned class) {
         *own = NULL;
         // It has no room — it is let go of as it runs out — until its blocks
         // come back, which then settle it.
-        slab_settle(old, class);
+        slab_settle(old, class, empty);
     }
 
     Slab *slab = classes[class].with_room;
     if (slab != NULL) {
         slab_unlist(slab, class);
-    } else {
-        slab = slab_new();
+        __atomic_store_n(&slab->owner, cache, __ATOMIC_RELAXED);
+        *own = slab;
     }
 
-    __atomic_store_n(&slab->owner, cache, __ATOMIC_RELAXED);
-    *own = slab;
     return slab;
 }
 
@@ -369,19 +399,28 @@ __attribute__((noinline)) static void cache_fill(BlockCache *cache, unsigned cla
     Slab *slab = *cache_slab(cache, class);
     while (wanted > 0) {
         if (slab == NULL || (slab->free == NULL && (char *)slab + SLAB_SIZE - slab->carved < size)) {
+            Slab *empty = NULL;
             spin_lock(&classes[class].lock);
-            if (slab != NULL && slab->returned != NULL) {
+            if (slab == NULL || slab->returned == NULL) {
+                slab = slab_take(cache, class, &empty);
+            }
+
+            if (slab != NULL && slab->free == NULL) {
                 slab->free = slab->returned;
                 slab->returned = NULL;
-            } else {
-                slab = slab_take(cache, class);
-                if (slab->free == NULL) {
-                    slab->free = slab->returned;
-                    slab->returned = NULL;
-                }
             }
 
             spin_unlock(&classes[class].lock);
+            if (empty != NULL) {
+                slabs_retire(empty);
+            }
+
+            if (slab == NULL) {
+                // One no other thread has seen, so it takes no lock to own.
+                slab = slab_new();
+                __atomic_store_n(&slab->owner, cache, __ATOMIC_RELAXED);
+                *cache_slab(cache, class) = slab;
+            }
         }
 
         // Those given back, each in the order it is in, then those never
@@ -462,6 +501,7 @@ static void blocks_to_slabs(BlockCache *cache, void *block, unsigned class) {
             continue;
         }
 
+        Slab *empty = NULL;
         spin_lock(&classes[class].lock);
         for (int i = 0; i < count; i++) {
             Slab *slab = runs[i].slab;
@@ -469,11 +509,14 @@ static void blocks_to_slabs(BlockCache *cache, void *block, unsigned class) {
             slab->returned = runs[i].first;
             __atomic_fetch_sub(&slab->live, runs[i].count, __ATOMIC_RELAXED);
             if (__atomic_load_n(&slab->owner, __ATOMIC_RELAXED) == NULL) {
-                slab_settle(slab, class);
+                slab_settle(slab, class, &empty);
             }
         }
 
         spin_unlock(&classes[class].lock);
+        if (empty != NULL) {
+            slabs_retire(empty);
+        }
     }
 }
 
@@ -535,11 +578,15 @@ static void cache_flush(SableThread *thread) {
 
         Slab *slab = thread->owned[class];
         if (slab != NULL) {
+            Slab *empty = NULL;
             spin_lock(&classes[class].lock);
             __atomic_store_n(&slab->owner, NULL, __ATOMIC_RELAXED);
             thread->owned[class] = NULL;
-            slab_settle(slab, class);
+            slab_settle(slab, class, &empty);
             spin_unlock(&classes[class].lock);
+            if (empty != NULL) {
+                slabs_retire(empty);
+            }
         }
     }
 }

@@ -252,6 +252,13 @@ each. `mutex-threads` took 0.28 with one thread, 0.32 with 8 and 0.55 with
 where before a thread owned the slabs it takes blocks from (#1250) it took
 0.54, 0.97 and 1.20.
 
+Nor may a thread call the system with a size class's lock held (#1850):
+`alloc-live`'s eight threads, each building up 32 MB of objects of one size,
+took 125 ms on Windows where those of eight sizes took 76, and take 70 as
+those do. On Linux they wait in the system, for its lock of the address
+space, so slabs are mapped up to sixteen at a time there: eight threads of
+128 MB each, of one size, went from 970 ms to 340.
+
 Other numbers change when a thread sleeps, and so which of a lock's sleeps
 and wakes meet: `tools/bench/rw-lock-churn.sb` makes RwLocks one after
 another with readers sleeping for writers, and fails a run that hangs. Run it

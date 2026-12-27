@@ -990,10 +990,11 @@ static void platform_start(void) {
 
 // ---- Memory ----------------------------------------------------------------
 
-// The system's mapping is aligned to a page, not to the slab: twice the size
-// is mapped, and what lies outside the aligned slab within it unmapped.
-static void *map_slab(size_t size) {
-    char *mapped = mmap(NULL, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+// The system's mapping is aligned to a page, not to a slab: a slab more is
+// mapped, and what lies outside the aligned ones within it unmapped.
+static void *map_slabs(size_t size, int *count) {
+    size_t room = size * (size_t)*count;
+    char *mapped = mmap(NULL, room + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped == MAP_FAILED) {
         return NULL;
     }
@@ -1005,7 +1006,7 @@ static void *map_slab(size_t size) {
     }
 
     if (size - before > 0) {
-        munmap((char *)start + size, size - before);
+        munmap((char *)start + room, size - before);
     }
 
     return (void *)start;

@@ -98,7 +98,8 @@ static void platform_start(void) {
 
 // From the C library's heap, aligned to its size: linear memory grows and
 // never shrinks, so there is nothing to map or give back but to it.
-static void *map_slab(size_t size) {
+static void *map_slabs(size_t size, int *count) {
+    *count = 1;
     void *slab = aligned_alloc(size, size);
     if (slab != NULL) {
         memset(slab, 0, size);

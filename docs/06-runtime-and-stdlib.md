@@ -4993,7 +4993,9 @@ that commits across every resource enlisted in it, or across none.
   `ISinglePhaseNotification` in one protocol: `prepare` votes `Prepared`
   or `ReadOnly`, or throws to roll back; then `commit`, `rollback` or
   `inDoubt`, which cannot fail, and are told shielded from the task's
-  cancellation, as a unit's undos run. `commitSinglePhase` (by default prepare,
+  cancellation, as a unit's undos run. They are rolled back the last
+  enlisted first, so two units of work in one transaction are undone in
+  that order too. `commitSinglePhase` (by default prepare,
   then commit) is asked of a resource alone, and of the one durable
   resource after the volatile ones have prepared, so a transaction of one
   database is that database's own transaction (#117's connections enlist

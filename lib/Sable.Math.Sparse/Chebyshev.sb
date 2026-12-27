@@ -119,7 +119,7 @@ public final class Chebyshev: Preconditioning {
         let threshold = tolerance.threshold(forRightHandSideNorm: norm(right))
         recording = recordingHistory
         history = []
-        let ran = iterate(right, &solution, iterations, tolerance.isSet, threshold, degree, grain)
+        let ran = iterate(right, &solution, iterations, false, tolerance.isSet, threshold, degree, grain)
         recording = false
         residualOf(matrix, right, solution, &product, &r, degree, grain)
         let met = tolerance.isSet && norm(r) <= threshold
@@ -131,7 +131,7 @@ public final class Chebyshev: Preconditioning {
     public fn smooth(_ right: F64[:], _ solution: inout F64[:], sweeps: Int, degree: Int = 0, grain: Int = 0) {
         checkBudget(sweeps, degree, grain)
         precondition(right.count == matrix.rowCount && solution.count == matrix.rowCount, "vectors of \(right.count) and \(solution.count) for \(matrix.rowCount) rows")
-        _ = iterate(right, &solution, sweeps, false, 0, degree, grain)
+        _ = iterate(right, &solution, sweeps, false, false, 0, degree, grain)
     }
 
     /// The polynomial preconditioner: `steps` steps from 0 toward `A⁻¹r`.
@@ -141,24 +141,26 @@ public final class Chebyshev: Preconditioning {
             x[i] = 0
         }
 
-        _ = iterate(residual, &x, steps, false, 0, 1, 0)
+        _ = iterate(residual, &x, steps, true, false, 0, 1, 0)
         for i in 0..<result.count {
             result[i] = x[i]
         }
     }
 
-    // The three-term recurrence (Saad, Algorithm 12.1), preconditioned.
-    fn iterate(_ right: F64[:], _ solution: inout F64[:], _ count: Int, _ checking: Bool, _ threshold: F64, _ degree: Int, _ grain: Int) -> Int {
+    // The three-term recurrence (Saad, Algorithm 12.1), preconditioned, from
+    // what the solution holds, or from 0, of which no product is taken.
+    fn iterate(_ right: F64[:], _ solution: inout F64[:], _ count: Int, _ fromZero: Bool, _ checking: Bool, _ threshold: F64, _ degree: Int, _ grain: Int) -> Int {
         let n = matrix.rowCount
-        if n == 0 {
+        if n == 0 || (count == 0 && !recording) {
             return 0
         }
 
         let theta = (upper + lower) / 2
         let delta = (upper - lower) / 2
-        matrix.multiply(solution, into: &product, degree: degree, grain: grain)
-        for i in 0..<n {
-            r[i] = right[i] - product[i]
+        if fromZero {
+            copy(right, into: &r)
+        } else {
+            residualOf(matrix, right, solution, &product, &r, degree, grain)
         }
 
         preconditioned(preconditioner, r, &z)
@@ -183,9 +185,20 @@ public final class Chebyshev: Preconditioning {
                 solution[i] = solution[i] + d[i]
             }
 
+            // What is left is for the next step, and the residual for the
+            // history too.
+            ran += 1
+            if ran == count && !recording {
+                break
+            }
+
             matrix.multiply(d, into: &product, degree: degree, grain: grain)
             for i in 0..<n {
                 r[i] = r[i] - product[i]
+            }
+
+            if ran == count {
+                break
             }
 
             preconditioned(preconditioner, r, &z)
@@ -203,8 +216,6 @@ public final class Chebyshev: Preconditioning {
                     d[i] = z[i] / theta
                 }
             }
-
-            ran += 1
         }
 
         if recording && ran == count {

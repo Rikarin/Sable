@@ -272,3 +272,90 @@ struct Opposite: Preconditioning {
 fn aPreconditionerThatIsNotDefiniteHasNoBounds() {
     expect(Lanczos.bounds(of: poisson(3), preconditioner: Opposite(), steps: 4) == (lower: 0.0, upper: 0.0))
 }
+
+/// How often an operator and a preconditioner were applied.
+final class Applied: Preconditioning {
+    var products = 0
+    var preconditioned = 0
+    let inverses: F64[]
+
+    init(_ inverses: F64[]) {
+        self.inverses = inverses
+    }
+
+    fn apply(_ residual: F64[:], into result: inout F64[:]) {
+        preconditioned += 1
+        for i in 0..<result.count {
+            result[i] = residual[i] * inverses[i]
+        }
+    }
+}
+
+/// `steps` steps of the recurrence (Saad, Algorithm 12.1) as it is written,
+/// each with all of its products.
+fn chebyshevByDefinition(_ a: SparseMatrix<F64>, _ inverses: F64[], _ right: F64[], _ start: F64[], _ lower: F64, _ upper: F64, _ steps: Int) -> F64[] {
+    let n = right.count
+    let (theta, delta) = ((upper + lower) / 2, (upper - lower) / 2)
+    var x = start
+    var product = F64[](repeating: 0, count: n)
+    a.multiply(x, into: &product)
+    var r = (0..<n).map { right[$0] - product[$0] }
+    var d = (0..<n).map { r[$0] * inverses[$0] / theta }
+    let sigma = theta / delta
+    var rho = 1 / sigma
+    for _ in 0..<steps {
+        a.multiply(d, into: &product)
+        for i in 0..<n {
+            x[i] = x[i] + d[i]
+            r[i] = r[i] - product[i]
+        }
+
+        let next = 1 / (2 * sigma - rho)
+        for i in 0..<n {
+            d[i] = next * rho * d[i] + 2 * next / delta * (r[i] * inverses[i])
+        }
+
+        rho = next
+    }
+
+    return x
+}
+
+// #4096: a product of a start of 0, and one for a step never taken.
+@test(arguments: [1, 2, 4, 7])
+fn aChebyshevStepTakesOneProduct(_ steps: Int) {
+    let a = SparseMatrix<F64>(rows: 4, columns: 4, dense: [4, -1, 0, 0, -1, 5, -1, 0, 0, -1, 6, -1, 0, 0, -1, 7])
+    let inverses = [0.25, 0.2, 1.0 / 6, 1.0 / 7]
+    let counter = Applied(inverses)
+    let counting = MatrixFreeOperator(rowCount: 4, columnCount: 4) { (x, y) in
+        counter.products += 1
+        a.multiply(x, into: &y)
+    }
+
+    let chebyshev = Chebyshev(counting, lower: 0.5, upper: 1.5, preconditioner: counter, steps: steps)
+    let right = [1.0, -2, 3, 0.7]
+    var z = F64[](repeating: 9, count: 4)
+    chebyshev.apply(right, into: &z)
+    expect(counter.products == steps - 1 && counter.preconditioned == steps, "\(counter.products) products and \(counter.preconditioned) of the preconditioner")
+    expect(z == chebyshevByDefinition(a, inverses, right, [0, 0, 0, 0], 0.5, 1.5, steps))
+
+    counter.products = 0
+    let start = [0.3, 0.1, -0.4, 2]
+    var x = start
+    chebyshev.smooth(right, &x, sweeps: steps)
+    expect(counter.products == steps, "\(counter.products) products")
+    expect(x == chebyshevByDefinition(a, inverses, right, start, 0.5, 1.5, steps))
+    chebyshev.smooth(right, &x, sweeps: 0)
+    expect(counter.products == steps)
+
+    // The report's residual, and a history's last, take one more.
+    x = start
+    counter.products = 0
+    let report = chebyshev.solve(right, &x, iterations: steps)
+    expect(counter.products == steps + 1 && report.iterations == steps)
+    expect(x == chebyshevByDefinition(a, inverses, right, start, 0.5, 1.5, steps))
+    x = start
+    let recorded = chebyshev.solve(right, &x, iterations: steps, recordingHistory: true)
+    expect(recorded.residualHistory.count == steps + 1 && recorded.residual == report.residual)
+    expect((recorded.residualHistory[steps] - report.residual).abs() < 1e-14)
+}

@@ -32,7 +32,7 @@ const opFail = 11
 
 // The backtracker's own.
 const opBackref = 12 // what group x matched (z: 1 ignoring case), then y
-const opLookAround = 13 // the body at x (z: 1 behind, 2 negated), then y
+const opLookAround = 13 // the body at x (z: `packedLookAround`), then y
 const opAtomic = 14 // the body at x, its first match only, then y
 const opSubMatch = 15 // the end of a lookaround's or an atomic group's body
 
@@ -254,7 +254,7 @@ final class RegexProgram {
                 ys[at] = count
             }
             case .LookAround(let inner, let behind, let negated) => {
-                let at = add(opLookAround, count + 1, -1, (behind ? 1 : 0) | (negated ? 2 : 0))
+                let at = add(opLookAround, count + 1, -1, packedLookAround(inner, behind, negated))
                 try emit(inner)
                 add(opSubMatch, 0, 0, 0)
                 ys[at] = count
@@ -555,6 +555,79 @@ fn lookHolds(_ kind: Int, _ before: Int, _ after: Int) -> Bool {
 
     let boundary = (before >= 0 && isWordCharacter(before)) != (after >= 0 && isWordCharacter(after))
     return kind == lookWordBoundary ? boundary : !boundary
+}
+
+/// What a lookaround is: 1 when it looks behind, 2 when it is negated, and,
+/// for one that looks behind, the least number of characters its body can be,
+/// from bit 2, and from bit 32 the greatest and one more, 0 when there is none.
+fn packedLookAround(_ body: RegexNode, _ behind: Bool, _ negated: Bool) -> Int {
+    let kind = (behind ? 1 : 0) | (negated ? 2 : 0)
+    if !behind {
+        return kind
+    }
+
+    let (least, greatest) = lengths(body)
+    return kind | least << 2 | (greatest + 1) << 32
+}
+
+/// No text is so many characters long that a lookbehind is run in.
+const regexLengthLimit = 1 << 29
+
+/// The least and the greatest number of characters the node can match: the
+/// greatest is -1 where there is none, or it is past the limit.
+fn lengths(_ node: RegexNode) -> (Int, Int) {
+    return match node {
+        case .Empty                                  => (0, 0)
+        case .Literal(_)                             => (1, 1)
+        case .Set(_)                                 => (1, 1)
+        case .AnyChar                                => (1, 1)
+        case .AnyButNewline                          => (1, 1)
+        case .Look(_)                                => (0, 0)
+        case .Group(let inner, _)                    => lengths(inner)
+        case .Concat(let items)                      => lengthsInARow(items)
+        case .Alternate(let items)                   => lengthsOfOne(items)
+        case .Repeat(let inner, let min, let max, _) => lengthsRepeated(lengths(inner), min, max)
+        case .Atomic(let inner)                      => lengths(inner)
+        case .LookAround(_, _, _)                    => (0, 0)
+        case .Backref(_, _, _, _)                    => (0, -1)
+    }
+}
+
+fn withinLimit(_ length: Int) -> Int {
+    return length > regexLengthLimit ? regexLengthLimit : length
+}
+
+fn lengthsInARow(_ items: RegexNode[]) -> (Int, Int) {
+    var least = 0
+    var greatest = 0
+    for item in items {
+        let (low, high) = lengths(item)
+        least = withinLimit(least + low)
+        greatest = greatest < 0 || high < 0 || greatest + high > regexLengthLimit ? -1 : greatest + high
+    }
+
+    return (least, greatest)
+}
+
+fn lengthsOfOne(_ items: RegexNode[]) -> (Int, Int) {
+    var (least, greatest) = lengths(items[0])
+    for item in items[1...] {
+        let (low, high) = lengths(item)
+        least = low < least ? low : least
+        greatest = greatest < 0 || high < 0 ? -1 : high > greatest ? high : greatest
+    }
+
+    return (least, greatest)
+}
+
+// A count is 100,000 at most, so no product is past an Int.
+fn lengthsRepeated(_ body: (Int, Int), _ fewest: Int, _ most: Int) -> (Int, Int) {
+    let least = withinLimit(body.0 * fewest)
+    if body.1 == 0 {
+        return (least, 0)
+    }
+
+    return (least, most < 0 || body.1 < 0 || body.1 * most > regexLengthLimit ? -1 : body.1 * most)
 }
 
 /// Whether the node can match the empty string.

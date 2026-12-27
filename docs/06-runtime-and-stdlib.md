@@ -5080,7 +5080,8 @@ the query layer, `sable-db`, which no driver is part of.
   `DriverConnection` (runs a `Statement`, prepares, begins, commits and
   rolls back, savepoints, two-phase commit, `cancel()`, `ping()`,
   `reset()`, `close()`), `DriverResult` (columns, then rows of `DataValue`s one at a
-  time, then the count changed) and `DriverStatement` (a prepared one).
+  time, waited for by `next()` or, where the driver has read them already,
+  given at once by `nextRead()`, then the count changed) and `DriverStatement` (a prepared one).
   A program uses the library's classes over them, `Connection`,
   `DataTransaction`, `PreparedStatement`, `RowStream` and `DataSource`,
   which keep the state each driver would otherwise keep again: whether
@@ -5226,7 +5227,7 @@ drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
 | Provider factory, by name | `NpgsqlFactory` | `SqliteFactory` | `MySqlConnectorFactory` | `SqlClientFactory` | `DataDrivers.register`, `named` |
 | Server version | `PostgresVersion` | `ServerVersion` | `ServerVersion` | `ServerVersion` | `serverVersion` |
 | Non-query, rows affected | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `execute(_:)` → `DriverResult.rowsAffected` |
-| Reader, streamed | `NpgsqlDataReader` | `SqliteDataReader` (`sqlite3_step`) | `MySqlDataReader` | `SqlDataReader` | `DriverResult.next()` |
+| Reader, streamed | `NpgsqlDataReader` | `SqliteDataReader` (`sqlite3_step`) | `MySqlDataReader` | `SqlDataReader` | `DriverResult.next()`, `nextRead()` |
 | Column names and types | `GetName`, `GetDataTypeName` | the same | the same | the same | `DriverResult.columns` (`Column`) |
 | Positional parameters | `$1` | `?`, `?1` | `?` | (none) | `Parameter(_:)` |
 | Named parameters | `@p` (rewritten) | `@p`, `:p`, `$p` | `@p` | `@p` | `Parameter(_:_:)` |

@@ -12,6 +12,7 @@ import DataSupport
 import Sable.Concurrency
 import Sable.Data
 import Sable.Testing
+import Sable.Transactions
 
 let slow = "SELECT pg_sleep(10)"
 
@@ -333,4 +334,38 @@ fn aCancellationAsTheRowsAreWaitedForStopsTheStatementOnce(_ how: String) async 
     expect(await running.value == "ok")
     let waited = how == "next" ? "next" : "close"
     expect(driver.log == ["begin", "SELECT n", waited, "cancel", "rollback"])
+}
+
+// #6513: a row that the driver has read already is not given to a task that
+// was canceled since the one before it.
+@test(arguments: [false, true])
+fn aCancellationIsSeenBetweenTwoRowsTheDriverHasRead(inTransaction: Bool) async throws {
+    let driver = MessagesDriver()
+    let begun = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let running = Task.spawn {
+        await outcome {
+            let connection = try await Connection.open(driver, ConnectionString())
+            let read: async () throws -> Void = {
+                let rows = try await connection.query("SELECT n")
+                _ = try await rows.next()
+                begun.succeed(true)
+                _ = await gate.value()
+                _ = try await rows.next()
+            }
+
+            if inTransaction {
+                try await Transaction.scope { try await read() }
+            } else {
+                try await read()
+            }
+        }
+    }
+
+    _ = await begun.value()
+    running.cancel()
+    gate.succeed(true)
+    expect(await running.value == "canceled")
+    let expected = inTransaction ? ["begin", "SELECT n", "next", "cancel", "close", "rollback"] : ["SELECT n", "next", "cancel"]
+    expect(driver.log == expected)
 }

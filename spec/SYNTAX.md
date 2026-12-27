@@ -819,6 +819,16 @@ says them for itself, as each of a generic function's overloads does: beside
 `init(item: T)` and `init(_ all: T[])` in `Cell<T>`, `Cell([true])` is the
 second and a `Cell<Bool>`, and `Cell(item: [true])` a `Cell<Bool[]>`.
 
+In a generic type, and in an extension of it, its bare name before `.` or `(`
+is the type with its own type arguments: in `Queue<E>`, `Queue.made(1)` is
+`Queue<E>.made(1)`, also where an `E?` is wanted of it. It is another instance
+where an argument says what a parameter is, `Box(transform(value))`, and where
+what the call gives would else not be what is wanted: the `Box<U>` of
+`fn map<U>(...) -> Box<U> => Box.empty()`. To call another's member where
+neither says so, write its type arguments: `Queue<E?>.made(1)`. A parameter
+that only a literal or a closure given settles is the wanted result's first, as
+anywhere: `Queue.build { first }`, where an `E?` is wanted, is of a `Queue<E?>`.
+
 An overloaded function taken as a value is chosen by the same rules, among
 those of the type wanted, as a call with arguments of that type and no labels:
 `let v: (Int) -> String = g` is `g(_ x: Int)` before `g<T>(_ x: T)`. Where

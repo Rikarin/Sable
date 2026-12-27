@@ -1101,6 +1101,10 @@ extension Binder {
             }
         }
 
+        if let expected = expectedType {
+            inferAsHere(function, arguments, slots, expected, outer, inferrable, &map)
+        }
+
         if let expected = expectedType, Binder.anyUnsettled(inferrable, map) {
             inferFromContext(outer.apply(function.returnType), expected, outer, inferrable, &map)
         }
@@ -1530,6 +1534,54 @@ extension Binder {
         }
 
         return false
+    }
+
+    /// In a generic type, its bare name is the type with its own type
+    /// arguments, wherever that gives what is wanted: 'Q.made(1)' in 'Q<E>'
+    /// is 'Q<E>.made(1)' where an 'E?' is wanted too, and not
+    /// 'Q<E?>.made(1)' (#6353). A parameter an argument may still settle, as
+    /// the literal in 'Box(5)' does, is left to it; so is one of a result that
+    /// is of another instance: the 'Box<U>' that 'map' returns. An extension's
+    /// 'where T == Int' says T first.
+    fn inferAsHere(
+        _ function: FunctionSymbol,
+        _ arguments: BoundExpression[],
+        _ slots: Int[],
+        _ expected: TypeSymbol,
+        _ outer: TypeSubstitution,
+        _ inferrable: TypeParameterSymbol[],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        guard let first = ownerTypeParameters.first, isInScope(first) else {
+            return
+        }
+
+        // What is wanted says nothing of a parameter the result has not.
+        let returned = outer.apply(function.returnType)
+        if !ownerTypeParameters.contains(where: { map[$0] == none && TypeSubstitution.mentions(returned, $0) }) {
+            return
+        }
+
+        var here = map
+        Binder.inferFromSameTypeRequirements(function, outer, inferrable, &here)
+        for parameter in ownerTypeParameters where here[parameter] == none {
+            for i in 0..<arguments.count {
+                if i < slots.count && slots[i] < function.parameters.count && TypeSubstitution.mentions(outer.apply(function.parameters[slots[i]].type), parameter) {
+                    return
+                }
+            }
+
+            here[parameter] = parameter
+        }
+
+        // The function's own parameters, in what it gives, are the context's.
+        var whole = here
+        inferFromContext(returned, expected, outer, inferrable, &whole)
+        let known = Binder.combine(outer, TypeSubstitution(whole))
+        if conversions.hasImplicitConversion(known.apply(function.returnType), expected),
+            Binder.requirementsInferredFrom(function).allSatisfy({ known.apply($0.left).equals(known.apply($0.right)) }) {
+            map = here
+        }
     }
 
     /// What the type the context wants back says of the parameters the

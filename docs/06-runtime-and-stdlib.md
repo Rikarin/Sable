@@ -1594,7 +1594,10 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     start, a PikeVM for its groups — linear in the text;
                     a backtracker on request, for back references and
                     lookaround; a Pattern, so String's searches take one;
-                    RegexSet),
+                    RegexSet; a turn of a
+                    repeat that matches
+                    nothing ends it, as in
+                    Perl),
                     TextBuilder (a UTF-8 buffer and chunks: characters and
                     integers encoded in place, edits that cut one chunk,
                     replace in one vectorized pass; at parity with .NET's

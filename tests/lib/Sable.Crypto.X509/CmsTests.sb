@@ -121,9 +121,12 @@ fn whatIsNoMessageIsRefused() throws {
     ("enveloped-ec", [false, true]),
     ("enveloped-ec-sha256kdf", [false, true]),
     ("enveloped-both-keyid", [true, true]),
+    ("enveloped-rsa-gcm", [true, false]),
+    ("enveloped-ec-gcm", [false, true]),
 ])
 fn openSslsEnvelopedMessagesAreDecrypted(_ name: String, _ isFor: Bool[]) throws {
     let message = try CmsEnvelopedData.parse(der: bytes("cms/\(name).der"))
+    expect(message.isAuthenticated == name.hasSuffix("gcm"))
     expect(try CmsEnvelopedData.parse(pem: message.pem).der == message.der)
     for (i, (key, certificate)) in [(rsaKey, rsaCertificate), (ecKey, ecCertificate)].enumerated() {
         if isFor[i] {
@@ -135,14 +138,15 @@ fn openSslsEnvelopedMessagesAreDecrypted(_ name: String, _ isFor: Bool[]) throws
     }
 }
 
-@test(arguments: [16, 24, 32])
-fn theLibrarysMessagesAreDecrypted(_ keyByteCount: Int) throws {
+@test(arguments: [16, 24, 32], [CmsContentEncryption.AesGcm, .AesCbc])
+fn theLibrarysMessagesAreDecrypted(_ keyByteCount: Int, _ encryption: CmsContentEncryption) throws {
     let p384 = EcdsaPrivateKey<P384>.generate().anyKey
     let p521 = EcdsaPrivateKey<P521>.generate().anyKey
     let first = try CertificateBuilder(subject: DistinguishedName(commonName: "P-384")).selfSigned(with: p384)
     let second = try CertificateBuilder(subject: DistinguishedName(commonName: "P-521")).selfSigned(with: p521)
     for padding in [RsaEncryptionPadding.Pkcs1, .Oaep(.Sha1), .Oaep(.Sha512)] {
-        let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate, ecCertificate, first, second], keyByteCount: keyByteCount, rsaPadding: padding)
+        let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate, ecCertificate, first, second], keyByteCount: keyByteCount, rsaPadding: padding, contentEncryption: encryption)
+        expect(message.isAuthenticated == (encryption == .AesGcm))
         expect(try message.decrypt(with: rsaKey) == content)
         expect(try message.decrypt(with: ecKey, certificate: ecCertificate) == content)
         expect(try message.decrypt(with: p384) == content)
@@ -152,10 +156,116 @@ fn theLibrarysMessagesAreDecrypted(_ keyByteCount: Int) throws {
         }
     }
 
-    let onlyRsa = try CmsEnvelopedData.encrypt([], to: [rsaCertificate], keyByteCount: keyByteCount)
+    let onlyRsa = try CmsEnvelopedData.encrypt([], to: [rsaCertificate], keyByteCount: keyByteCount, contentEncryption: encryption)
     expect(try onlyRsa.decrypt(with: rsaKey) == [])
     expectThrows { _ = try onlyRsa.decrypt(with: ecKey) }
     expectThrows { _ = try onlyRsa.decrypt(with: rsaKey, certificate: ecCertificate) }
+}
+
+// Each byte of an authenticated message's content, nonce, key and tag
+// changed is noticed, with the one error for all, and with no certificate
+// given too.
+@test
+fn aChangedMessageIsRefusedWhereItIsAuthenticated() throws {
+    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate, ecCertificate], keyByteCount: 16)
+    let end = message.der.count
+    let start = end - content.count - 40
+    var i = start
+    while i < end {
+        var der = message.der
+        der[i] ^= 1
+        if let changed = try? CmsEnvelopedData.parse(der: der) {
+            expect((try? changed.decrypt(with: rsaKey)) == none, "\(i)")
+        }
+
+        i += 1
+    }
+
+    var der = message.der
+    der[end - 1] ^= 1
+    for key in [rsaKey, ecKey] {
+        expectThrows(CertificateError.Invalid(reason: "no recipient of the message is this key's, or the message is not whole")) {
+            _ = try CmsEnvelopedData.parse(der: der).decrypt(with: key)
+        }
+    }
+
+    // The tag is of another type.
+    der = message.der
+    require(der[end - 18] == 0x04 && der[end - 17] == 0x10)
+    der[end - 18] = 0x05
+    expectThrows { _ = try CmsEnvelopedData.parse(der: der) }
+}
+
+// RFC 5083 §2.1: attributes that are authenticated are what the tag is of
+// beside the content, with the tag of a SET, and those that are not are
+// after it.
+@test
+fn authenticatedAttributesAreOfTheTag() throws {
+    let key = SymmetricKey.random(byteCount: 32)
+    let recipient = match try rsaCertificate.publicKey() {
+        case .Rsa(let own) => own
+        default            => fatalError("an RSA certificate")
+    }
+
+    let attributes = AsnWriter(rules: .Der)
+    try attributes.beginSetOf()
+    try attributes.beginSequence()
+    try attributes.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 3]))
+    try attributes.beginSetOf()
+    try attributes.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 7, 1]))
+    try attributes.endSetOf()
+    try attributes.endSequence()
+    try attributes.endSetOf()
+    let authenticated = try attributes.bytes()
+    let box = try AesGcm(key: key, tagByteCount: 12).seal(content, associatedData: authenticated)
+    var tagged = authenticated
+    tagged[0] = 0xA1
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 1, 23]))
+    try writer.beginExplicit(.context(0))
+    try writer.beginSequence()
+    try writer.writeInt(0)
+    try writer.beginSetOf()
+    try writer.beginSequence()
+    try writer.writeInt(0)
+    try writer.beginSequence()
+    try writer.writeEncoded(rsaCertificate.issuer.der)
+    try writer.writeIntegerBytes(rsaCertificate.serialNumber)
+    try writer.endSequence()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 1, 1]))
+    try writer.writeNull()
+    try writer.endSequence()
+    try writer.writeOctetString(try recipient.encrypt(key.bytes(), padding: .Pkcs1))
+    try writer.endSequence()
+    try writer.endSetOf()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 7, 1]))
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 46]))
+    try writer.beginSequence()
+    // A tag of 12 bytes is not said.
+    try writer.writeOctetString(box.nonce)
+    try writer.endSequence()
+    try writer.endSequence()
+    try writer.writeOctetString(box.ciphertext, tag: .context(0))
+    try writer.endSequence()
+    try writer.writeEncoded(tagged)
+    try writer.writeOctetString(box.tag)
+    var unauthenticated = tagged
+    unauthenticated[0] = 0xA2
+    try writer.writeEncoded(unauthenticated)
+    try writer.endSequence()
+    try writer.endExplicit()
+    try writer.endSequence()
+    var der = try writer.bytes()
+    expect(try CmsEnvelopedData.parse(der: der).decrypt(with: rsaKey) == content)
+
+    // The last byte of the attributes, before the tag's four.
+    der[der.count - unauthenticated.count - 14 - 1] ^= 1
+    let changed = try CmsEnvelopedData.parse(der: der)
+    expectThrows { _ = try changed.decrypt(with: rsaKey) }
 }
 
 // RFC 5753 agrees on any curve; brainpool's are the ones Germany's e-mail
@@ -196,11 +306,13 @@ fn openSslReadsTheLibrarysMessages() throws {
     try File.write(keyFile, ecKey.pem())
     try File.write(certificateFile, ecCertificate.pem)
     try File.writeBytes(signed, try CmsSignedData.sign(content, key: rsaKey, certificate: rsaCertificate).der)
-    try File.writeBytes(enveloped, try CmsEnvelopedData.encrypt(content, to: [ecCertificate]).der)
     let verified = try Process.run("openssl", ["cms", "-verify", "-binary", "-inform", "DER", "-in", signed, "-CAfile", roots])
     expect(verified.succeeded && verified.output.utf8Bytes() == content)
-    let decrypted = try Process.run("openssl", ["cms", "-decrypt", "-binary", "-inform", "DER", "-in", enveloped, "-recip", certificateFile, "-inkey", keyFile])
-    expect(decrypted.succeeded && decrypted.output.utf8Bytes() == content)
+    for encryption in [CmsContentEncryption.AesGcm, .AesCbc] {
+        try File.writeBytes(enveloped, try CmsEnvelopedData.encrypt(content, to: [ecCertificate], contentEncryption: encryption).der)
+        let decrypted = try Process.run("openssl", ["cms", "-decrypt", "-binary", "-inform", "DER", "-in", enveloped, "-recip", certificateFile, "-inkey", keyFile])
+        expect(decrypted.succeeded && decrypted.output.utf8Bytes() == content, "\(encryption:?)")
+    }
 }
 
 // A message to many RSA recipients, this key's last: no other's key, which
@@ -214,7 +326,7 @@ fn aWrongRecipientDoesNotStopDecryption() throws {
     var certificates = Certificate[](repeating: otherCertificate, count: 40)
     certificates.append(rsaCertificate)
     for _ in 0..<30 {
-        let message = try CmsEnvelopedData.encrypt(content, to: certificates, keyByteCount: 16, rsaPadding: .Pkcs1)
+        let message = try CmsEnvelopedData.encrypt(content, to: certificates, keyByteCount: 16, rsaPadding: .Pkcs1, contentEncryption: .AesCbc)
         expect(try message.decrypt(with: rsaKey) == content)
         expect(try message.decrypt(with: rsaKey, certificate: rsaCertificate) == content)
     }
@@ -225,7 +337,7 @@ fn aWrongRecipientDoesNotStopDecryption() throws {
 // reads as the same garbage each time it is sent.
 @test
 fn aWrongPaddingIsRejectedImplicitly() throws {
-    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate], rsaPadding: .Pkcs1)
+    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate], rsaPadding: .Pkcs1, contentEncryption: .AesCbc)
     var der = message.der
     var at = 0
     while at + 4 < der.count && !(der[at] == 0x04 && der[at + 1] == 0x82 && der[at + 2] == 0x01 && der[at + 3] == 0x00) {
@@ -254,7 +366,7 @@ fn aWrongPaddingIsRejectedImplicitly() throws {
 // wrong; that none of 4000 does by chance is less than one in 10^13.
 @test
 fn aRecipientNamedTwiceTellsNothingOfItsPadding() throws {
-    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate, rsaCertificate], rsaPadding: .Pkcs1)
+    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate, rsaCertificate], rsaPadding: .Pkcs1, contentEncryption: .AesCbc)
     expect(try message.decrypt(with: rsaKey, certificate: rsaCertificate) == content)
     var der = message.der
     var damaged = 0

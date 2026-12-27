@@ -7002,7 +7002,10 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   written by the same type.
 - **CMS** (`CmsSignedData`, `CmsEnvelopedData`, RFC 5652) signs with
   signed attributes, attached or detached, and verifies by issuer and
-  serial or by key identifier; it encrypts AES-CBC content to RSA (OAEP or
+  serial or by key identifier; it encrypts by AES-GCM (AuthEnvelopedData,
+  RFC 5083), or by AES-CBC for a receiver that asks it
+  (`contentEncryption:`), and says of a message read which it is
+  (`isAuthenticated`), to RSA (OAEP or
   PKCS #1 v1.5) and to the short curves (ECDH, X9.63, AES key wrap), and
   decrypts what `openssl cms` writes, a wrong RSA padding giving a
   random key (RFC 3218) wherever a certificate says which recipients are the

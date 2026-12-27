@@ -4,13 +4,15 @@ import Sable.Crypto
 import Sable.Serialize.Asn1
 
 /// A CMS EnvelopedData (RFC 5652), PKCS #7's encrypted message: S/MIME's.
-/// The content is encrypted by AES-CBC under a key of its own, which is
+/// The content is encrypted by AES under a key of its own, which is
 /// encrypted to each recipient's certificate: by RSA (OAEP, or PKCS #1 v1.5
 /// as OpenSSL writes unless told), or agreed by ECDH with a key made for the
 /// message and wrapped by AES (RFC 5753), as OpenSSL does for an EC key.
 ///
-/// Nothing says who sent it, nor that it was not changed on the way: sign
-/// it too, or check what it holds.
+/// It is written with AES-GCM, as an AuthEnvelopedData (RFC 5083), so that a
+/// message changed on the way is refused; the older kind, of AES-CBC, says
+/// nothing of that (`isAuthenticated`). Neither says who sent it: sign it
+/// too, or check what it holds.
 ///
 /// ```sable
 /// import Sable.Text
@@ -29,6 +31,24 @@ public struct CmsEnvelopedData: Sendable {
     let contentAlgorithm: ObjectIdentifier
     let iv: U8[]
     let ciphertext: U8[]
+
+    // An AuthEnvelopedData's: the tag, and the attributes it is of too, as
+    // they are authenticated.
+    let tag: U8[]
+    let authenticatedAttributes: U8[]
+
+    /// Whether a change of the content on the way is noticed: it is encrypted
+    /// by AES-GCM, not by AES-CBC. A receiver whose senders all write the
+    /// first is to refuse a message of the second, as whoever can change
+    /// one on the way chooses its kind too.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Recipient")).selfSigned(with: key)
+    /// assert((try! CmsEnvelopedData.encrypt([1], to: [certificate])).isAuthenticated)
+    /// assert(!(try! CmsEnvelopedData.encrypt([1], to: [certificate], contentEncryption: .AesCbc)).isAuthenticated)
+    /// ```
+    public let isAuthenticated: Bool
 
     /// The message encoded in DER or BER. A recipient of a kind the library
     /// has not (a password's, a key's known to both) is passed over.
@@ -58,8 +78,10 @@ public struct CmsEnvelopedData: Sendable {
         var reader = AsnReader(der, rules: .Ber)
         var info = try reader.readSequence()
         try reader.finish()
-        if try info.readObjectIdentifier() != CmsIdentifiers.envelopedData {
-            throw .Malformed(at: 0, reason: "a ContentInfo of another kind than EnvelopedData")
+        let kind = try info.readObjectIdentifier()
+        let isAuthenticated = kind == CmsIdentifiers.authEnvelopedData
+        if !isAuthenticated && kind != CmsIdentifiers.envelopedData {
+            throw .Malformed(at: 0, reason: "a ContentInfo of another kind than EnvelopedData and AuthEnvelopedData")
         }
 
         var explicit = try info.readExplicit(.context(0))
@@ -82,8 +104,18 @@ public struct CmsEnvelopedData: Sendable {
         var algorithm = try encrypted.readSequence()
         let contentAlgorithm = try algorithm.readObjectIdentifier()
         var iv: U8[] = []
+        var tagCount = 12
         if algorithm.isNext(.octetString) {
             iv = (try algorithm.readOctetString()).toArray()
+        } else if isAuthenticated && algorithm.isNext(.sequence) {
+            // GCMParameters (RFC 5084 §3.2).
+            var parameters = try algorithm.readSequence()
+            iv = (try parameters.readOctetString()).toArray()
+            if !parameters.isAtEnd {
+                tagCount = try parameters.readInt()
+            }
+
+            try parameters.finish()
         }
 
         var ciphertext: U8[] = []
@@ -91,12 +123,38 @@ public struct CmsEnvelopedData: Sendable {
             ciphertext = (try encrypted.readOctetString(tag: .context(0))).toArray()
         }
 
-        return CmsEnvelopedData(der: der.toArray(), recipients: recipients, contentAlgorithm: contentAlgorithm, iv: iv, ciphertext: ciphertext)
+        var tag: U8[] = []
+        var attributes: U8[] = []
+        if isAuthenticated {
+            if enveloped.isNext(.context(1)) {
+                // What is authenticated is the attributes with the tag of a SET.
+                attributes = (try enveloped.readEncoded()).toArray()
+                attributes[0] = 0x31
+            }
+
+            tag = (try enveloped.readOctetString()).toArray()
+            if tag.count != tagCount {
+                throw .Malformed(at: 0, reason: "an authentication tag of \(tag.count) bytes, said to be of \(tagCount)")
+            }
+        }
+
+        return CmsEnvelopedData(
+            der: der.toArray(),
+            recipients: recipients,
+            contentAlgorithm: contentAlgorithm,
+            iv: iv,
+            ciphertext: ciphertext,
+            tag: tag,
+            authenticatedAttributes: attributes,
+            isAuthenticated: isAuthenticated
+        )
     }
 
     /// The content encrypted to each certificate's key: RSA's by the
     /// padding, a curve's by ECDH with X9.63's derivation of SHA-256.
-    /// The content's key is AES's of so many bytes: 16, 24 or 32.
+    /// The content's key is AES's of so many bytes: 16, 24 or 32. It is
+    /// encrypted by AES-GCM, unless AES-CBC is asked for, for a receiver of
+    /// before S/MIME 4.0.
     /// `Unsupported` for an RSA padding that is not read here: OAEP is by
     /// SHA-1 or SHA-2 (256, 384 or 512), one hash for both, with no label.
     ///
@@ -113,7 +171,8 @@ public struct CmsEnvelopedData: Sendable {
         _ content: U8[:],
         to certificates: Certificate[:],
         keyByteCount: Int = 32,
-        rsaPadding: RsaEncryptionPadding = .Oaep(.Sha256)
+        rsaPadding: RsaEncryptionPadding = .Oaep(.Sha256),
+        contentEncryption: CmsContentEncryption = .AesGcm
     ) throws(CertificateError) -> CmsEnvelopedData {
         if keyByteCount != 16 && keyByteCount != 24 && keyByteCount != 32 {
             throw .Unsupported(reason: "AES of a key of \(keyByteCount) bytes")
@@ -132,9 +191,23 @@ public struct CmsEnvelopedData: Sendable {
             hasAgreement = hasAgreement || made.1
         }
 
-        let iv = SecureRandom.bytes(16)
-        let ciphertext = try! Hazmat.AesCbc(key: key).encrypt(content, iv: iv)
-        let der = try! CmsEnvelopedData.write(infos, hasAgreement, keyByteCount, iv, ciphertext)
+        var iv: U8[] = []
+        var ciphertext: U8[] = []
+        var tag: U8[]? = none
+        match contentEncryption {
+            case .AesGcm => {
+                let box = try! AesGcm(key: key).seal(content)
+                iv = box.nonce
+                ciphertext = box.ciphertext
+                tag = box.tag
+            }
+            case .AesCbc => {
+                iv = SecureRandom.bytes(16)
+                ciphertext = try! Hazmat.AesCbc(key: key).encrypt(content, iv: iv)
+            }
+        }
+
+        let der = try! CmsEnvelopedData.write(infos, hasAgreement, keyByteCount, iv, ciphertext, tag)
         return try! .read(der)
     }
 
@@ -142,14 +215,21 @@ public struct CmsEnvelopedData: Sendable {
         ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 2]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 22]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 42]),
     ]
 
-    static fn write(_ infos: U8[][:], _ hasAgreement: Bool, _ keyByteCount: Int, _ iv: U8[:], _ ciphertext: U8[:]) throws(AsnError) -> U8[] {
+    // RFC 5084's.
+    static let aesGcm: ObjectIdentifier[] = [
+        ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 6]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 26]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 46]),
+    ]
+
+    /// The message of a ciphertext: by AES-GCM where it has a tag.
+    static fn write(_ infos: U8[][:], _ hasAgreement: Bool, _ keyByteCount: Int, _ iv: U8[:], _ ciphertext: U8[:], _ tag: U8[]?) throws(AsnError) -> U8[] {
         let writer = AsnWriter(rules: .Der)
         try writer.beginSequence()
-        try writer.writeObjectIdentifier(CmsIdentifiers.envelopedData)
+        try writer.writeObjectIdentifier(tag == none ? CmsIdentifiers.envelopedData : CmsIdentifiers.authEnvelopedData)
         try writer.beginExplicit(.context(0))
         try writer.beginSequence()
-        // 2 where a recipient is not of version 0, as an agreement's is not.
-        try writer.writeInt(hasAgreement ? 2 : 0)
+        // 2 where a recipient is not of version 0, as an agreement's is not;
+        // an AuthEnvelopedData's is 0 whatever they are.
+        try writer.writeInt(hasAgreement && tag == none ? 2 : 0)
         try writer.beginSetOf()
         for info in infos {
             try writer.writeEncoded(info)
@@ -159,11 +239,24 @@ public struct CmsEnvelopedData: Sendable {
         try writer.beginSequence()
         try writer.writeObjectIdentifier(CmsIdentifiers.data)
         try writer.beginSequence()
-        try writer.writeObjectIdentifier(aesCbc[keyByteCount / 8 - 2])
-        try writer.writeOctetString(iv)
+        if let tag {
+            try writer.writeObjectIdentifier(aesGcm[keyByteCount / 8 - 2])
+            try writer.beginSequence()
+            try writer.writeOctetString(iv)
+            try writer.writeInt(tag.count)
+            try writer.endSequence()
+        } else {
+            try writer.writeObjectIdentifier(aesCbc[keyByteCount / 8 - 2])
+            try writer.writeOctetString(iv)
+        }
+
         try writer.endSequence()
         try writer.writeOctetString(ciphertext, tag: .context(0))
         try writer.endSequence()
+        if let tag {
+            try writer.writeOctetString(tag)
+        }
+
         try writer.endSequence()
         try writer.endExplicit()
         try writer.endSequence()
@@ -179,21 +272,14 @@ public struct CmsEnvelopedData: Sendable {
     /// and with more than one RSA recipient to try, which of them is the
     /// key's can be told only by their padding, and so whether a padding was
     /// right is then told by whether the content is read (see below). With
-    /// it, nothing tells that, however many recipients it names.
+    /// it, nothing tells that, however many recipients it names. A message
+    /// that is authenticated tells nothing of it either way.
     public fn decrypt(with key: PrivateKey, certificate: Certificate? = none) throws(CertificateError) -> U8[] {
-        var keyCount = 0
-        var i = 0
-        while i < 3 {
-            if contentAlgorithm == CmsEnvelopedData.aesCbc[i] {
-                keyCount = 16 + 8 * i
-            }
-
-            i += 1
-        }
-
-        if keyCount == 0 {
+        guard let index = (isAuthenticated ? CmsEnvelopedData.aesGcm : CmsEnvelopedData.aesCbc).firstIndex(of: contentAlgorithm) else {
             throw .Unsupported(reason: "a CMS EnvelopedData of content encrypted by \(contentAlgorithm)")
         }
+
+        let keyCount = 16 + 8 * index
 
         // What a caller who makes messages may learn (RFC 3218 §2.3,
         // RFC 8017 §7.1.2 and §7.2.2): neither the error nor whether there
@@ -224,7 +310,11 @@ public struct CmsEnvelopedData: Sendable {
         // learns whether one's padding was right only by its content's
         // being read, one time in 256, the cost OpenSSL documents for
         // CMS_decrypt without a certificate. The certificate closes it.
-        let rejectsImplicitly = certificate != none || recipients.count(where: { $0.padding != none }) == 1
+        //
+        // No made key passes for a message that is authenticated: its tag is
+        // wrong under any but the sender's, so each recipient is dealt with
+        // in the first way there.
+        let rejectsImplicitly = isAuthenticated || certificate != none || recipients.count(where: { $0.padding != none }) == 1
 
         for recipient in recipients {
             if !recipient.isNamed(by: certificate) {
@@ -235,13 +325,45 @@ public struct CmsEnvelopedData: Sendable {
                 continue
             }
 
-            if let plain = try? Hazmat.AesCbc(key: contentKey).decrypt(ciphertext, iv: iv) {
+            if let plain = opened(with: contentKey) {
                 return plain
             }
         }
 
         throw .Invalid(reason: "no recipient of the message is this key's, or the message is not whole")
     }
+
+    /// The content under its key, or none where it is not of it.
+    fn opened(with key: SymmetricKey) -> U8[]? {
+        if !isAuthenticated {
+            return try? Hazmat.AesCbc(key: key).decrypt(ciphertext, iv: iv)
+        }
+
+        guard let cipher = try? AesGcm(key: key, tagByteCount: tag.count, nonceByteCount: iv.count) else {
+            return none
+        }
+
+        return try? cipher.open(ciphertext, nonce: iv, tag: tag, associatedData: authenticatedAttributes)
+    }
+}
+
+/// What a CMS message's content is encrypted by.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Recipient")).selfSigned(with: key)
+/// let message = try! CmsEnvelopedData.encrypt([1, 2], to: [certificate], contentEncryption: .AesCbc)
+/// assert((try! message.decrypt(with: key)) == [1, 2])
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum CmsContentEncryption: Sendable {
+    /// AES-GCM, in an AuthEnvelopedData (RFC 5083, RFC 5084): a change of the
+    /// content is noticed.
+    AesGcm
+
+    /// AES-CBC, in an EnvelopedData, which every receiver reads: a change of
+    /// the content is not noticed.
+    AesCbc
 }
 
 /// A recipient of an EnvelopedData that the library has: one the content's

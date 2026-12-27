@@ -9,6 +9,7 @@ module Compiler.Symbols
 //         LogMessage(.Info, "Order {id} shipped in {elapsed:.1}ms").log(log, id, elapsed)
 //     }
 //
+// or, of more values than a 'log' overload takes, '.log(log, values: [id, …])',
 // with '.redacting("name")' for each placeholder whose value is
 // '@sensitive'. A 'LogMessage' made of a literal by hand is checked in
 // BinderBuiltins.sb (CheckLogTemplate).
@@ -36,7 +37,8 @@ extension Compilation {
 }
 
 extension Binder {
-    /// The most values a 'LogMessage.log' overload takes.
+    /// The most values a 'LogMessage.log' overload takes one by one: more go
+    /// to it in an array.
     static var maxLoggedValues: Int => 4
 
     /// The '@logMessage' written on a function, if one is.
@@ -155,11 +157,6 @@ extension Binder {
             failed = true
         }
 
-        if values.count > Binder.maxLoggedValues {
-            error(.ERR_LogTemplate, templateSyntax.node.span, "the log template \"\(text)\" has \(values.count) placeholders: a '@logMessage' template has at most \(Binder.maxLoggedValues), the values 'LogMessage.log' takes")
-            failed = true
-        }
-
         if failed {
             return none
         }
@@ -193,8 +190,21 @@ extension Binder {
         }
 
         var logArguments: BoundExpression[] = [BoundParameterAccess(at, logger)]
-        logArguments.append(contentsOf: values)
-        let log = callLogMember(attribute, message, "log", logArguments)
+        var labels: String?[] = [none]
+        if values.count > Binder.maxLoggedValues {
+            guard let formattable = compilation.coreProtocol("Formattable") else {
+                return none
+            }
+
+            let any = ExistentialTypeSymbol(formattable)
+            logArguments.append(BoundArray(templateSyntax.node, ArrayTypeSymbol(any, .Grow), values.map { convert($0, any, templateSyntax.node) }.toArray()))
+            labels.append("values")
+        } else {
+            logArguments.append(contentsOf: values)
+            labels.append(contentsOf: String?[](repeating: none, count: values.count))
+        }
+
+        let log = callLogMember(attribute, message, "log", logArguments, labels)
         let enabled = callLogMember(attribute, BoundParameterAccess(at, logger), "isEnabled", [bindLevel(level.expression, levelType)])
         return BoundBlock(at, [], [
             BoundIf(at, enabled, BoundBlock(at, [], [BoundExpressionStatement(at, log)]), none),
@@ -208,7 +218,7 @@ extension Binder {
 
     /// A call of an instance method the compiler names, for a '@logMessage'
     /// function's body.
-    fn callLogMember(_ at: AttributeSyntax, _ receiver: BoundExpression, _ name: String, _ arguments: BoundExpression[]) -> BoundExpression {
+    fn callLogMember(_ at: AttributeSyntax, _ receiver: BoundExpression, _ name: String, _ arguments: BoundExpression[], _ given: String?[]? = none) -> BoundExpression {
         var candidates: FunctionSymbol[] = []
         let found = lookupMemberOfKind(receiver.type, name, instance: true)
         if let lookup = found {
@@ -226,11 +236,7 @@ extension Binder {
 
         let group = BoundFunctionGroup(at.node, receiver, candidates)
         group.substitution = lookup.substitution
-        var labels: String?[] = []
-        for _ in arguments {
-            labels.append(none)
-        }
-
+        let labels = given ?? String?[](repeating: none, count: arguments.count)
         return bindCallToGroup(at.node, group, arguments, labels, [], none)
     }
 }

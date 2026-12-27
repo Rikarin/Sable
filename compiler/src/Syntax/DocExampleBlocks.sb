@@ -7,104 +7,192 @@ module Compiler.Syntax
 // the info string says after 'sable' is the example's: the systems it is
 // for, and when it is skipped (DocExamples, #665).
 
+import Sable.Syntax
 import Sable.Text
+
+/// A line of a doc comment.
+public struct DocLine {
+    /// The file's line it is on, from 1.
+    public let line: Int
+
+    /// How many bytes of that line come before its text: the indentation,
+    /// the comment's marker and the space after it.
+    public let prefix: Int
+
+    /// What the line says, without the marker.
+    public let text: String
+}
+
+/// A doc comment of a file: a run of '///' or of '//!' lines, or a
+/// '/** */'.
+public struct DocComment {
+    public let lines: DocLine[]
+
+    /// Whether it is '//!', the module's.
+    public let isModule: Bool
+
+    /// Where it ends in the file.
+    public let end: Int
+}
 
 /// The examples of doc comments.
 public struct DocExampleBlocks {
-    /// Every example's code in a file's text, in order. DocExampleBlocks.In.
-    public static fn codes(in text: String) -> String[] {
-        var lines: String[] = []
-        for line in text.split("\n", maxSplits: .max, omittingEmpty: false) {
-            lines.append(String(line))
+    /// The doc comments of a file, in order: those the lexer read as such,
+    /// so nothing in a string or in code no branch takes.
+    public static fn comments(of root: SyntaxNode) -> DocComment[] {
+        let text = root.fullText
+        if !text.contains("///") && !text.contains("//!") && !text.contains("/**") {
+            return []
         }
 
-        var found: String[] = []
-        var i = 0
-        while i < lines.count {
-            if !DocExampleBlocks.isDocLine(lines[i]) {
-                i += 1
+        let file = SourceLines(text)
+        var found: DocComment[] = []
+        var run: DocLine[] = []
+        var isModule = false
+        var end = 0
+        for trivia in root.descendantTrivia() {
+            let ofModule = trivia.kind == SableKind.ModuleDocCommentTrivia.raw
+            if !ofModule && trivia.kind != SableKind.DocCommentTrivia.raw {
                 continue
             }
 
-            let start = i
-            while i < lines.count && DocExampleBlocks.isDocLine(lines[i]) {
-                i += 1
+            let start = file.linePosition(trivia.span.start).line
+            let column = trivia.span.start - file.lineStart(start - 1)
+            let isBlock = trivia.text.hasPrefix("/*")
+            if !run.isEmpty && (isBlock || ofModule != isModule || start != run[run.count - 1].line + 1) {
+                found.append(DocComment(lines: run, isModule: isModule, end: end))
+                run = []
             }
 
-            for (_, code) in DocExampleBlocks.within(lines, start, i) {
+            if isBlock {
+                found.append(DocComment(lines: DocExampleBlocks.blockLines(trivia.text, start, column), isModule: false, end: trivia.span.end))
+                continue
+            }
+
+            run.append(DocExampleBlocks.line(start, trivia.text, column, 3))
+            isModule = ofModule
+            end = trivia.span.end
+        }
+
+        if !run.isEmpty {
+            found.append(DocComment(lines: run, isModule: isModule, end: end))
+        }
+
+        return found
+    }
+
+    /// How many bytes of the line an offset of a file is on come before the
+    /// doc comment's text there; none where no doc comment is.
+    public static fn prefixLength(_ root: SyntaxNode, at offset: Int) -> Int? {
+        guard let trivia = root.trivia(at: offset) else {
+            return none
+        }
+
+        let lines = SourceLines(root.fullText)
+        let start = lines.linePosition(trivia.span.start).line
+        let column = trivia.span.start - lines.lineStart(start - 1)
+        if trivia.kind == SableKind.DocCommentTrivia.raw && trivia.text.hasPrefix("/*") {
+            let at = lines.linePosition(offset).line
+            return DocExampleBlocks.blockLines(trivia.text, start, column).first(where: { $0.line == at })?.prefix
+        }
+
+        if trivia.kind != SableKind.DocCommentTrivia.raw && trivia.kind != SableKind.ModuleDocCommentTrivia.raw {
+            return none
+        }
+
+        return DocExampleBlocks.line(start, trivia.text, column, 3).prefix
+    }
+
+    /// A line whose text starts after the marker, of that length at the
+    /// start of 'written', and one space; 'column' bytes of the file's line
+    /// come before 'written'.
+    static fn line(_ number: Int, _ written: String, _ column: Int, _ marker: Int) -> DocLine {
+        let isSpaced = written.utf8Count > marker && written.utf8[marker] == 0x20
+        let start = isSpaced ? marker + 1 : marker
+        return DocLine(line: number, prefix: column + start, text: Lexer.slice(written, start, written.utf8Count))
+    }
+
+    /// The lines of a '/** */', which starts on a line and at a column of
+    /// it. A '*' that every line after the first begins with is the
+    /// comment's, not the text's.
+    static fn blockLines(_ comment: String, _ first: Int, _ column: Int) -> DocLine[] {
+        let closed = comment.hasSuffix("*/") && comment.utf8Count >= 5
+        let inner = Lexer.slice(comment, 0, comment.utf8Count - (closed ? 2 : 0))
+        var written: String[] = []
+        for line in inner.split("\n", maxSplits: .max, omittingEmpty: false) {
+            written.append(line.trimmedEnd(where: { $0 == '\r' }))
+        }
+
+        let isStarred = written.count > 1 && !written.dropFirst(1).contains(where: { line in
+            let text = line.trimmed()
+            return !text.isEmpty && !text.hasPrefix("*")
+        })
+
+        var lines: DocLine[] = []
+        for (i, line) in written.enumerated() {
+            let indented = line.utf8Count - line.trimmedStart().utf8Count
+            if i == 0 {
+                lines.append(DocExampleBlocks.line(first, line, column, 3))
+            } else if isStarred && indented < line.utf8Count {
+                lines.append(DocExampleBlocks.line(first + i, line, 0, indented + 1))
+            } else {
+                lines.append(DocLine(line: first + i, prefix: 0, text: line))
+            }
+        }
+
+        return lines
+    }
+
+    /// Every example's code in a file, in order.
+    public static fn codes(in root: SyntaxNode) -> String[] {
+        var found: String[] = []
+        for comment in DocExampleBlocks.comments(of: root) {
+            for (_, code, _) in DocExampleBlocks.examples(comment) {
                 found.append(code)
             }
-
-            i += 1
         }
 
         return found
     }
 
-    /// A line of a '///' doc comment.
-    public static fn isDocLine(_ line: String) -> Bool {
-        let text = line.trimmedStart()
-        return text.hasPrefix("///") && !text.hasPrefix("////")
-    }
-
-    /// The examples among the doc lines from start to end: the line each
-    /// one's code starts on, from 1, and the code.
-    public static fn within(_ lines: String[], _ start: Int, _ end: Int) -> (Int, String)[] {
-        var found: (Int, String)[] = []
-        for (line, code, _) in DocExampleBlocks.examples(lines, start, end) {
-            found.append((line, code))
-        }
-
-        return found
-    }
-
-    /// 'within', with what each one's info string says after 'sable'
+    /// The examples of a doc comment: the line each one's code starts on,
+    /// from 1, the code, and what its info string says after 'sable'
     /// ('```sable os(macos, linux)': ' os(macos, linux)').
-    public static fn examples(_ lines: String[], _ start: Int, _ end: Int) -> (Int, String, String)[] {
-        var found: (Int, String, String)[] = []
-        var i = start
-        while i < end {
-            let text = DocExampleBlocks.content(lines[i]).trimmed()
+    public static fn examples(_ comment: DocComment) -> (line: Int, code: String, info: String)[] {
+        var found: (line: Int, code: String, info: String)[] = []
+        let lines = comment.lines
+        var i = 0
+        while i < lines.count {
+            let text = lines[i].text.trimmed()
             if !text.hasPrefix("```") {
                 i += 1
                 continue
             }
 
+            let written = String(text.dropFirst(3)).trimmed()
             var info: String[] = []
-            for word in String(text.dropFirst(3)).trimmed().split(separator: ' ') {
+            for word in written.split(separator: ' ') {
                 if !word.isEmpty {
                     info.append(String(word))
                 }
             }
 
-            let wanted = !info.isEmpty && info[0] == "sable" && !info.contains("ignore")
-            let said = String(String(text.dropFirst(3)).trimmed().dropFirst(5))
             let code = TextBuilder()
-            let first = i + 1
+            let first = lines[i].line + 1
             i += 1
-            while i < end && !DocExampleBlocks.content(lines[i]).trimmed().hasPrefix("```") {
-                code.append(DocExampleBlocks.content(lines[i]))
+            while i < lines.count && !lines[i].text.trimmed().hasPrefix("```") {
+                code.append(lines[i].text)
                 code.append("\n")
                 i += 1
             }
 
-            if wanted {
-                found.append((first + 1, code.build(), said))
+            if !info.isEmpty && info[0] == "sable" && !info.contains("ignore") {
+                found.append((line: first, code: code.build(), info: String(written.dropFirst(5))))
             }
 
             i += 1
         }
 
         return found
-    }
-
-    /// A doc line without its '///' and the one space after it.
-    static fn content(_ line: String) -> String {
-        var text = String(line.trimmedStart().dropFirst(3))
-        while text.hasSuffix("\r") {
-            text = String(text.dropLast(1))
-        }
-
-        return text.hasPrefix(" ") ? String(text.dropFirst(1)) : text
     }
 }

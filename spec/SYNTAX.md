@@ -4325,8 +4325,8 @@ where the code holds one), `*emphasis*`, `**strong**`, `[text](url)`, and `\`
 before a sign that is meant as it is. A link leads to an `http`, `https` or
 `mailto` URL or a place beside the page; one that leads elsewhere, HTML, and
 whatever else Markdown has are shown as they are typed.
-Fenced `sable` blocks inside doc comments are extracted, compiled and executed
-as tests. The info string after `sable` may say what an example needs, as a
+Fenced `sable` blocks inside doc comments, `///`, `/** */` and `//!`, are
+extracted, compiled and executed as tests. The info string after `sable` may say what an example needs, as a
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and
 `!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
 condition, "why")` (or `skip: "why"`) skips it where the condition holds when

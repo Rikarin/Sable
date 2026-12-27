@@ -1598,6 +1598,14 @@ the root (`sable test -p core -p cli` tests both, in turn). The commands of
 one member (`run`, `debug`, `repl`, `bench`, `doc`, `add`, `remove`,
 `publish`, `tool`) take `-p` once, as any option of one value (§5.1).
 
+`--locked` goes with every command that resolves a package's dependencies
+(#4265): one whose `sable.lock` would change fails and leaves the file as it
+is. So `sable test --locked`, `bench`, `fuzz`, `doc`, `lint`, `publish`,
+`vendor`, `outdated`, `tool run`, `tool list` and `install --path` as `build`,
+in a CI or where the lock file is under review. `add`, `remove` and `update`,
+which are there to change it, take none, and neither do files named by
+themselves, which have no lock file.
+
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add

@@ -3116,7 +3116,9 @@ lane — `simd_add` on `@simd(I32, 4)` is `add_I32` four times — and means
 what it does: an integer's `+`, `-` and `*` trap if any lane overflows
 (`&+`, `&-`, `&*` and `saturatingAdd` do not), a division traps on a zero
 divisor in any lane, a shift on a count outside the width, as the scalar
-operators do; a float's follow IEEE 754. Natively each is the vector
+operators do; a float's follow IEEE 754, and `rounded()` goes from a half
+away from zero in a lane as it does alone (Rust's rule; .NET's `Round` goes
+to even, which is `roundedToNearestOrEven()` of both). Natively each is the vector
 instruction or intrinsic, the overflow of a checked one reduced to one
 trap; the interpreter computes each lane with the scalar builtin, so the
 two agree by construction. The rest move lanes (`swizzled`, `concat`,

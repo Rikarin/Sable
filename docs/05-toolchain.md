@@ -96,6 +96,15 @@ and exit status 2; not with the help itself, which is longer than a screen
 (#2895). So are options that do not go together, rather than one of them being
 dropped (#2892).
 
+**An option that takes one value is given once** (#4264). A second value is
+refused, whichever the command, with both named: `'--bin' takes one value, and
+was given 'a' and 'b'`. Neither the first nor the last of them is taken in
+silence. Those a later value is meant to override are few, so that an alias or
+a script can be added to: `--color`, `--message-format`, `-j` and `-O`. An
+option that adds up (`-p` where a command goes over members, `--features`,
+`--filter`, `--allow`) is given as often as wanted, as each command's help
+says.
+
 **A program run for an editor** (#1175). With `--message-format json`,
 `sable run` writes the object `{"type":"run","executable":<path>,
 "arguments":[...]}` on standard output as the program starts: every line
@@ -1587,8 +1596,7 @@ instead:
 take each member named, in the order named, as they take every member at
 the root (`sable test -p core -p cli` tests both, in turn). The commands of
 one member (`run`, `debug`, `repl`, `bench`, `doc`, `add`, `remove`,
-`publish`, `tool`) take `-p` once: a second is an error that says so, never
-the last one alone.
+`publish`, `tool`) take `-p` once, as any option of one value (§5.1).
 
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where

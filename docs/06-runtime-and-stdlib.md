@@ -6788,7 +6788,7 @@ table is indexed by a secret anywhere.
   refuses one that asks for more memory or work than the caller's limits.
 - **A critical header** (`crit`, of JOSE by name and of COSE by label) is
   refused, read or written, unless the caller names it: `understood:` of
-  `parse`, `sign`, `encrypt` and `authenticate`, and
+  `parse`, `sign`, `unsecured`, `encrypt` and `authenticate`, and
   `JwtValidator.understood`. COSE's common labels, 1 to 7, need no naming,
   nor does `b64` of a JWS (RFC 7797): where it is false the payload is signed
   as it is, detached, or as the text it is in a form that has it; a JWT has

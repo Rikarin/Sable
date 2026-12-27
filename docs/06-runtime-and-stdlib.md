@@ -2751,20 +2751,27 @@ it moves to the heap. Inline arrays' elements are where the value is (docs/02
 (`benchmarks/library/small-vec`). There is no `List`, `Stack`, `ArrayVec` or
 `InlineArray` type: the arrays are them (#1168).
 
-- **Layout.** An array of entries (key, value, the key's full hash) in the
-  order keys were added, none where one was removed, and beside it an index:
-  a power of two of `I32` slots, at most half of them used, each empty (-1),
-  left by a removal (-2), or the entry's position with bits of its hash above
-  it, as many as the position leaves of 31: four bytes a slot, so that the
-  index of a large dictionary is in cache twice as often. A probe starts where the hash's bottom bits say and moves
-  one slot at a time, comparing the stored hash bits before any key —
+- **Layout.** An array of entries (key, value), a removed one leaving a hole
+  that the next key added fills, and beside it one array of 32-bit words: a
+  power of two of slots, at most half of them used, each empty (-1) or an
+  entry's position with bits of its hash above it, as many as the position
+  leaves of 31, then each entry's hash, or for a hole which one is filled
+  after it. Four bytes a slot, so that the index of a large dictionary is in
+  cache twice as often. A probe starts where the hash's bottom bits say and
+  moves one slot at a time, comparing the stored hash bits before any key —
   SwissTable's metadata filter, without its SIMD groups: at most half full,
-  a probe looks at a slot and a half on average. Growing drops removed entries and rebuilds the index from
-  the stored hashes; no key is hashed twice.
-- **Order.** Iteration is in insertion order, and the language guarantees
-  it: removing a key keeps the others' order, setting an existing key keeps
-  its place, and a key removed and added again goes last. It does not depend
-  on hashes, so a native program and the interpreter agree whatever the seed.
+  a probe looks at a slot and a half on average. A removal leaves no mark in
+  the slots, and removing and adding keys allocates nothing. Growing rebuilds
+  the slots from the stored hashes; no key is hashed twice.
+  `lib/Sable.Core/Dictionary.sb` says it whole.
+- **Order.** Iteration is in the order the keys were added, and the language
+  guarantees it, as long as none is removed; setting an existing key keeps
+  its place. Removing a key keeps the others' order, but a key added after
+  that takes the place of the one removed last, as .NET's `Dictionary` does:
+  an order kept whatever is removed (`OrderedDictionary`, `OrderedSet`) costs
+  either a removal in linear time or holes that adding keys would have to
+  clear out again and again. The order does not depend on hashes, so a native
+  program and the interpreter agree whatever the seed.
 - **Value semantics.** A dictionary is a value; its arrays are shared until
   one copy changes (copy on write), as an array's elements are.
 - **Hashing.** `Hashable` is `fn hash(into hasher: inout Hasher)`, which
@@ -2838,7 +2845,7 @@ name.
 
 | Type | What it gives |
 |---|---|
-| `Set` | distinct values by hash, in the order they were added |
+| `Set` | distinct values by hash, in the order they were added as long as none is removed |
 | `Deque` | adding and taking at both ends in constant time: a queue, at either end |
 | `PriorityQueue` | the least element out first, or, of elements of any type, the first by a closure or a `Comparator`; `Prioritized` for a priority that is not in the element |
 | `SortedSet`, `SortedDictionary` | keys in their order: ranks, the next above or below, ranges that are collections and can be counted and removed (B-trees), and the operations of `Set` and `Dictionary` |

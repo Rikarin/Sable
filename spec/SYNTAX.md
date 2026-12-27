@@ -324,6 +324,7 @@ T[:]                // slice view
                     // (the '?' of 'T?[]' and 'T?[:]' touches its type:
                     // 'c ? [] : a' is a conditional)
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
+                    // as long as nothing is removed (docs/06 §6.4)
 (A, B, C)           // tuple
 (label: A, b: B)    // labeled tuple
 (A, B) -> C         // function type

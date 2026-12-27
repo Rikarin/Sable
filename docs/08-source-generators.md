@@ -341,7 +341,8 @@ checked the same way:
   without a seed, and no `Platform`: the machine that runs a generator is not
   the one its output is for. What hashes without a name for it, a
   dictionary's keys, does so with one seed while compiling, and a dictionary
-  and a set are gone through in the order they were filled. A runtime call
+  and a set are gone through in an order that is the same every time (that
+  of insertion, as long as nothing is removed). A runtime call
   that would ask the system for anything stops the run (S3231).
 - **No conditional compilation.** No `#if` in a generator file. Code that
   depends on the platform belongs in the generated output, behind its own

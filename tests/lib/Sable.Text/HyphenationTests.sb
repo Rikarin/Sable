@@ -6,6 +6,7 @@ module HyphenationTests
 // of hyph-en-us.pat.txt, every piece of the word looked up) gives with the
 // same patterns and exceptions, TeX's hyphenmins (2 and 3) applied.
 
+import Sable.IO
 import Sable.Testing
 import Sable.Text
 
@@ -179,4 +180,135 @@ fn everyBreakIsBetweenScalarsWithinTheLimits() {
 
         expect(english.parts(of: word, leastBefore: before, leastAfter: after).joined() == word)
     }
+}
+
+/// A table of the library's source, as its file has it.
+fn table(_ name: String) -> String {
+    var up = ""
+    let path = "lib/Sable.Text/HyphenationPatterns.sb"
+    while up.count < 24 && !File.exists(up + path) {
+        up = up + "../"
+    }
+
+    let source = try! File.read(up + path)
+    let after = source.splitOnce("const \(name) = \"\"\"")!.1
+    return after.toString().splitOnce("\"\"\"")!.0.toString()
+}
+
+// #3282: from the patterns' own text, in the order the table has them and
+// in the opposite one.
+@test
+fn aHyphenatorIsMadeOfPatterns() {
+    let patterns = table("hyphenationEnUsPatterns")
+    let exceptions = table("hyphenationEnUsExceptions")
+    let made = try! Hyphenator(language: "en-US", patterns: patterns, exceptions: exceptions)
+    var words = patterns.splitWhitespace().map({ $0.toString() }).toArray()
+    words.reverse()
+    let reversed = try! Hyphenator(language: "en-US", patterns: words.joined(separator: "\r\n"), exceptions: exceptions.uppercased())
+    expect(made.leastBefore == 2 && made.leastAfter == 3 && made.language == "en-US")
+    var tried = 0
+    for text in ["hyphenation", "project", "projects", "table", "associates", "democrat", "coöperation", "Incomprehensibilities", "cat"] {
+        assertEqual(made.breaks(in: text), english.breaks(in: text), text)
+        assertEqual(reversed.breaks(in: text), english.breaks(in: text), text)
+        tried += 1
+    }
+
+    // The letters of every pattern, and each two of them that follow.
+    var last = ""
+    for word in words {
+        let letters = String(word.filter({ !$0.isAsciiDigit && $0 != '.' }).toArray())
+        for text in [letters, last + letters] {
+            if made.breaks(in: text) != english.breaks(in: text) || reversed.breaks(in: text) != english.breaks(in: text) {
+                fail(text)
+            }
+        }
+
+        last = letters
+        tried += 2
+    }
+
+    expect(tried > 9000)
+}
+
+// Patterns of one letter, as Italian's are, letters beyond ASCII, and none
+// at all.
+@test
+fn patternsOfAnyLettersAreTaken() {
+    let toy = try! Hyphenator(language: "x-toy", patterns: "1č 1n .o4n\n é1ł  2x.", leastBefore: 1, leastAfter: 1)
+    assertEqual(toy.parts(of: "ačana"), ["a", "ča", "na"])
+    assertEqual(toy.parts(of: "AČANA"), ["A", "ČA", "NA"])
+    assertEqual(toy.parts(of: "ona"), ["ona"])
+    assertEqual(toy.parts(of: "ono"), ["ono"])
+    assertEqual(toy.parts(of: "éłn"), ["é", "ł", "n"])
+    // A letter no pattern has beside one that has a pattern of its own.
+    assertEqual(toy.parts(of: "qnqčq"), ["q", "nq", "čq"])
+    let bare = try! Hyphenator(language: "x-none", patterns: "", exceptions: "ba-na-na")
+    assertEqual(bare.parts(of: "banana"), ["ba", "nana"])
+    assertEqual(bare.parts(of: "bandana"), ["bandana"])
+}
+
+@test
+fn wordsOfOnesOwnAreAdded() {
+    var words: String[] = []
+    for i in 0..<500 {
+        words.append("Wort" + String.fromChar(Char.fromCodePoint(0x61 + i / 26)!) + "-" + String.fromChar(Char.fromCodePoint(0x61 + i % 26)!) + "ende")
+    }
+
+    words.append("Sa-ble")
+    words.append("GitHub")
+    words.append("pro-ject")
+    words.append("übergrö-ße")
+    let own = try! english.adding(exceptions: words)
+    assertEqual(own.parts(of: "sable", leastAfter: 3), ["sa", "ble"])
+    assertEqual(own.parts(of: "GitHub"), ["GitHub"])
+    assertEqual(own.parts(of: "übergröße"), ["übergröße"])
+    assertEqual(own.parts(of: "projects"), ["projects"])
+    assertEqual(own.parts(of: "project"), ["pro", "ject"])
+    for word in words[..<500] {
+        assertEqual(own.parts(of: word.replacing("-", with: "")).joined(separator: "-"), word)
+    }
+
+    // The words it is made of are as they were, and so are the others.
+    assertEqual(english.parts(of: "project"), ["project"])
+    for word in ["hyphenation", "table", "wort"] {
+        assertEqual(own.parts(of: word), english.parts(of: word))
+    }
+
+    // The last said of a word is what is so.
+    let again = try! own.adding(exceptions: ["project", "gi-thub", "git-hub"])
+    assertEqual(again.parts(of: "project"), ["project"])
+    assertEqual(again.parts(of: "github"), ["git", "hub"])
+    expect(allocations(during: () => { _ = own.breaks(in: "github") }) == 0)
+}
+
+@test(arguments: [
+    ("a1b 12c", "12c", 4), ("a1b\n\n  5", "5", 7), (".", ".", 0), ("é1b a.b", "a.b", 5), ("a1b \\patterns{", "\\patterns{", 4), ("% a", "%", 0), ("a1b. ..", "..", 5),
+])
+fn aPatternThatIsNoneIsSaidWithItsPlace(_ patterns: String, _ wrong: String, _ at: Int) {
+    expectThrows(HyphenationError.InvalidPattern(wrong, at: at)) { _ = try Hyphenator(language: "x", patterns: patterns) }
+}
+
+@test
+fn whatElseIsWrongIsSaid() {
+    for (word, place) in [("-", 3), ("b--c", 3), ("b-", 3), ("-b", 3), ("b1", 3), ("b.c", 3)] {
+        expectThrows(HyphenationError.InvalidException(word, at: place)) { _ = try Hyphenator(language: "x", patterns: "", exceptions: "aa \(word)") }
+    }
+
+    for word in ["", "two words", "a-", "x\n"] {
+        expectThrows(HyphenationError.InvalidException(word, at: 1)) { _ = try english.adding(exceptions: ["fine", word]) }
+    }
+
+    var many = ""
+    for code in 0x4E00..<0x4E00 + 254 {
+        many = many + "1" + String.fromChar(Char.fromCodePoint(code)!) + " "
+    }
+
+    expectThrows(HyphenationError.TooManyLetters(254)) { _ = try Hyphenator(language: "x", patterns: many) }
+    // One fewer may be.
+    let most = try! Hyphenator(language: "x", patterns: many[..<^3].toString(), leastBefore: 1, leastAfter: 1)
+    assertEqual(most.parts(of: "\u{4E00}\u{4E01}\u{4EFC}"), ["\u{4E00}", "\u{4E01}", "\u{4EFC}"])
+    assertEqual(HyphenationError.InvalidPattern("12c", at: 4).description(), "'12c' at 4 is no hyphenation pattern")
+    assertEqual(HyphenationError.InvalidException("a--b", at: 1).description(), "'a--b' at 1 is no hyphenated word")
+    assertEqual(HyphenationError.TooManyLetters(254).description(), "the patterns are of 254 letters, more than 253")
+    assertEqual(HyphenationError.TooLong(1_048_576).description(), "the patterns are 1048576 bytes, more than 1048575")
 }

@@ -497,3 +497,213 @@ fn anArrayWhoseViewWasReplacedHasWhatItWasGiven() {
     expect(panicked { grows(&holder.items) })
     expect(holder.items == [6, 7, 9])
 }
+
+/// Whether the body panicked, whatever it said.
+fn stopped(_ body: () -> Void) -> Bool {
+    do {
+        try Task.catchingPanic { body() }
+        return false
+    } catch {
+        return true
+    }
+}
+
+/// A value that holds more than its bits, so that a change of its number by
+/// way of `d[key]!` takes it out of its entry until the change is done.
+@derive(Equatable)
+struct Row {
+    var number: Int
+    var list: Int[]
+}
+
+/// A row that one more is too much for.
+fn full(_ key: Int) -> Row => Row { number: Int.max, list: [key] }
+
+final class Rows {
+    var all: [Int: Row] = [:]
+}
+
+// #6356: the entry was a hole that the table still counted, and whatever met
+// it read what had been moved out.
+@test(leaks: "a caught panic leaks what its calls held", arguments: [1, 2, 3, 40])
+fn aDictionaryLosesAnEntryWhoseChangePanics(_ count: Int) {
+    for key in 0..<count {
+        let rows = Rows()
+        for i in 0..<count {
+            rows.all[i] = full(i)
+        }
+
+        let others = (0..<count).filter { $0 != key }
+        expect(stopped { rows.all[key]!.number += 1 })
+        expect(rows.all.count == count - 1 && rows.all.isEmpty == others.isEmpty)
+        expect(rows.all[key] == none && !rows.all.contains(key))
+        expect(rows.all.keys == others && rows.all.values == others.map { full($0) })
+        expect(rows.all.map { $0.0 } == others && rows.all.first?.0 == others.first)
+        expect(others.allSatisfy { rows.all[$0] == full($0) })
+        expect(rows.all == Dictionary(uniqueKeysWithValues: others.map { ($0, full($0)) }))
+        expect(rows.all.mapValues { $0.list }.count == count - 1)
+
+        // It is a key as new as any other.
+        expect(rows.all.remove(key) == none)
+        rows.all[key] = Row { number: 1, list: [] }
+        rows.all[key]!.number += 1
+        expect(rows.all[key]!.number == 2 && rows.all.count == count)
+        rows.all[key] = none
+        expect(rows.all.keys == others)
+    }
+}
+
+// No panic leaves what the next would add to without end: the table is built
+// again as it fills, and what is left is found all along.
+@test(leaks: "a caught panic leaks what its calls held")
+fn aDictionaryIsWholeAfterManyPanics() {
+    let rows = Rows()
+    var model: Int[] = (0..<20).toArray()
+    for i in model {
+        rows.all[i] = full(i)
+    }
+
+    for turn in 0..<500 {
+        let key = model[(turn &* 7) % model.count]
+        expect(stopped { rows.all[key]!.number += 1 })
+        model.removeAll(where: { $0 == key })
+        if turn % 3 != 0 || model.count < 9 {
+            rows.all[1000 + turn] = full(1000 + turn)
+            model.append(1000 + turn)
+        }
+
+        if turn % 5 == 0 && model.count > 5 {
+            let gone = model[turn % model.count]
+            expect(rows.all.remove(gone) == full(gone))
+            model.removeAll(where: { $0 == gone })
+        }
+
+        rows.all[model[0]]!.number -= 1
+        rows.all[model[0]]!.number += 1
+        expect(rows.all.count == model.count && rows.all[key] == none)
+        expect(model.allSatisfy { rows.all[$0] == full($0) })
+        expect(rows.all.keys.sorted() == model.sorted())
+    }
+}
+
+final class Counts {
+    var all: [String: Int] = ["a": 1, "b": Int.max, "c": 3]
+    let ordered: OrderedDictionary<String, Int> = OrderedDictionary([("a", 1), ("b", Int.max), ("c", 3)])
+}
+
+// A number is changed as a copy of it, so that it is what it was.
+@test(leaks: "a caught panic leaks what its calls held")
+fn aNumberWhoseChangePanicsIsAsItWas() {
+    let counts = Counts()
+    expect(stopped { counts.all["b"]! += 1 })
+    expect(stopped { counts.all["b", default: 0] += 1 })
+    expect(counts.all.count == 3 && counts.all["b"] == Int.max && counts.all.keys == ["a", "b", "c"])
+    expect(stopped { counts.ordered["b"]! += 1 })
+    expect(stopped { counts.ordered["b", default: 0] += 1 })
+    expect(counts.ordered.keys == ["a", "b", "c"] && counts.ordered.values == [1, Int.max, 3])
+}
+
+// The order is closed up over the one lost, whatever is asked first.
+@test(leaks: "a caught panic leaks what its calls held", arguments: [0, 1, 2, 3, 4, 5, 6])
+fn anOrderedDictionaryLosesAnEntryWhoseChangePanics(_ next: Int) {
+    for isDefault in [false, true] {
+        for at in 0..<3 {
+            let names = ["a", "b", "c"]
+            let lists = OrderedDictionary(names.map { ($0, full(1)) })
+            expect(stopped {
+                if isDefault {
+                    lists[names[at], default: full(2)].number += 1
+                } else {
+                    lists[names[at]]!.number += 1
+                }
+            })
+
+            var others = names.filter { $0 != names[at] }
+            expect(lists.count == 2 && lists[names[at]] == none)
+            match next {
+                case 0 => { expect(lists.key(at: 1) == others[1] && lists.value(at: 1) == full(1)) }
+                case 1 => { expect(lists.index(of: others[1]) == 1) }
+                case 2 => {
+                    lists["z"] = full(1)
+                    others.append("z")
+                }
+                case 3 => {
+                    lists[names[at], default: full(2)].number -= 1
+                    others.append(names[at])
+                }
+                case 4 => {
+                    lists.swapAt(0, 1)
+                    others.swapAt(0, 1)
+                }
+                case 5 => {
+                    expect(lists.remove(others[0]) == full(1))
+                    others.remove(at: 0)
+                }
+                case _ => {
+                    expect(lists == OrderedDictionary(others.map { ($0, full(1)) }))
+                }
+            }
+
+            expect(lists.keys == others && lists.map { $0.0 } == others)
+            expect((0..<others.count).allSatisfy { lists.key(at: $0) == others[$0] && lists.index(of: others[$0]) == $0 })
+        }
+    }
+}
+
+fn change(_ row: inout Row) {
+    row.list.append(5)
+    row.number += 1
+}
+
+final class Places {
+    var dictionary: [Int: Row] = [1: Row { number: Int.max, list: [1] }, 2: Row { number: 2, list: [2] }]
+    var array: Row[] = [Row { number: Int.max, list: [1] }, Row { number: 2, list: [2] }]
+    var optional: Row? = Row { number: Int.max, list: [1] }
+    var deque: Deque<Row> = Deque([Row { number: Int.max, list: [1] }, Row { number: 2, list: [2] }])
+    var small: SmallVec<Row, 2> = SmallVec([Row { number: Int.max, list: [1] }, Row { number: 2, list: [2] }])
+    var sorted: SortedDictionary<Int, Row> = SortedDictionary([(1, Row { number: Int.max, list: [1] }), (2, Row { number: 2, list: [2] })])
+    var slab: SlabPool<Row> = SlabPool()
+}
+
+// Changed where they are, or as a copy that is stored after: as many as
+// before, each one that can be read.
+@test(leaks: "a caught panic leaks what its calls held")
+fn whatIsChangedWhereItIsStaysAfterAPanic() {
+    let rows = Places()
+    let handle = rows.slab.insert(Row { number: Int.max, list: [1] })
+    expect(stopped { rows.dictionary.modify(1) { change(&$0) } })
+    expect(rows.dictionary.count == 2 && rows.dictionary[1]!.list == [1, 5])
+    expect(stopped { rows.dictionary[1, default: Row { number: 0, list: [] }].number += 1 })
+    expect(rows.dictionary.count == 2 && rows.dictionary[1]!.number == Int.max && rows.dictionary[2]!.list == [2])
+    expect(stopped { change(&rows.array[0]) })
+    expect(rows.array.count == 2 && rows.array[0].list == [1, 5] && rows.array[1].list == [2])
+    expect(stopped { change(&rows.optional!) })
+    expect(rows.optional!.list == [1, 5])
+    expect(stopped { rows.deque[0].number += 1 })
+    expect(rows.deque.count == 2 && rows.deque[0].list == [1] && rows.deque[1].list == [2])
+    expect(stopped { rows.small[0].number += 1 })
+    expect(rows.small.count == 2 && rows.small[0].list == [1] && rows.small[1].list == [2])
+    expect(stopped { rows.sorted[1]!.number += 1 })
+    expect(rows.sorted.count == 2 && rows.sorted[1]!.list == [1] && rows.sorted[2]!.list == [2])
+    expect(stopped { rows.slab[handle].number += 1 })
+    expect(rows.slab.count == 1 && rows.slab.remove(handle)!.list == [1] && rows.slab.count == 0)
+}
+
+enum ChangeError: Error {
+    Refused
+}
+
+// A throw comes back through the function, and loses nothing.
+@test
+fn aChangeThatThrowsKeepsWhatItMade() {
+    let rows = Rows()
+    rows.all = [1: full(1), 2: full(2)]
+    expectThrows(ChangeError.self) {
+        try rows.all.modify(1) { (row: inout Row) in
+            row.list.append(5)
+            throw ChangeError.Refused
+        }
+    }
+
+    expect(rows.all.count == 2 && rows.all[1]!.list == [1, 5])
+}

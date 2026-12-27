@@ -68,9 +68,10 @@ struct DictionaryEntry<Key, Value> {
 /// bits a slot holds before it compares keys — SwissTable's idea, without
 /// its SIMD groups — so that a miss rarely looks at the entries at all. A
 /// removed key's slot is filled by those after it that were kept from it,
-/// so that no mark is left to probe past. The entries are given room for
-/// half as many as the slots when the index grows, and never grow by
-/// themselves: removing and adding keys allocates nothing.
+/// so that no mark is left to probe past, but by a panic caught in the
+/// change of a value (`lend`). The entries are given room for half as many
+/// as the slots when the index grows, and never grow by themselves: removing
+/// and adding keys allocates nothing.
 public struct Dictionary<Key: Hashable, Value>: Sequence {
     var entries: DictionaryEntry<Key, Value>[] = []
 
@@ -281,16 +282,23 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         modify {
             // One probe: the key's value, or the slot it would be added in;
             // then what the caller left is stored there, added, or removed.
-            // The value is taken out of its entry, which is a hole while the
-            // caller has it, so that the caller changes it alone: a copy
-            // would share its buffer with the entry's, and copy it again to
-            // change it (`d[k]!.append(x)`, #826).
+            // The entry is taken out while the caller has its value, so that
+            // the caller changes it alone: a copy would share its buffer
+            // with the entry's, and copy it again to change it
+            // (`d[k]!.append(x)`, #826). The table is whole without it: a
+            // panic in the change, caught, never comes back here (#6356).
+            // A value that is its bits shares nothing: the caller changes a
+            // copy, and the entry stays as it is until then.
             let hash = Dictionary.hashOf(key)
             let found = place(key, hash)
             var value: Value? = none
             var stored: Key? = none
-            if found >= 0 {
-                let entry = entries.take(at: found)
+            let index = found >> 32
+            let at = found & 4294967295
+            if found >= 0 && Dictionary.lendsCopies {
+                value = entries[index].value
+            } else if found >= 0 {
+                let entry = lend(index, at)
                 stored = move entry.key
                 value = move entry.value
             }
@@ -300,16 +308,25 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
                 case .Some(let changed) => {
                     match move stored {
                         case .Some(let kept) => {
-                            entries[found] = DictionaryEntry { key: move kept, value: move changed }
+                            entries[index] = DictionaryEntry { key: move kept, value: move changed }
+                            giveBack(index, at, hash)
                         }
                         case .None => {
-                            _ = add(-1 &- found, key, move changed, hash)
+                            if found >= 0 {
+                                entries[index].value = move changed
+                            } else {
+                                _ = add(-1 &- found, key, move changed, hash)
+                            }
                         }
                     }
                 }
                 case .None => {
                     if found >= 0 {
-                        _ = removeEntry(slotOf(found, hash))
+                        if !Dictionary.lendsCopies {
+                            giveBack(index, at, hash)
+                        }
+
+                        _ = removeEntry(found)
                     }
                 }
             }
@@ -337,10 +354,8 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         }
         modify {
             let hash = Dictionary.hashOf(key)
-            var index = place(key, hash)
-            if index < 0 {
-                index = add(-1 &- index, key, fallback, hash)
-            }
+            let found = place(key, hash)
+            let index = found >= 0 ? found >> 32 : add(-1 &- found, key, fallback, hash)
 
             return &entries[index].value
         }
@@ -358,8 +373,8 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let hash = Dictionary.hashOf(key)
         let found = place(key, hash)
         if found >= 0 {
-            let old = entries[found].value
-            entries[found].value = value
+            let old = entries[found >> 32].value
+            entries[found >> 32].value = value
             return old
         }
 
@@ -373,7 +388,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let hash = Dictionary.hashOf(key)
         let found = place(key, hash)
         if found >= 0 {
-            entries[found].value = value
+            entries[found >> 32].value = value
             return
         }
 
@@ -448,6 +463,38 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         return entries.take(at: index)
     }
 
+    /// Whether a value is its bits, a copy of which is changed in the place
+    /// of the value itself: known where the dictionary is specialized.
+    static var lendsCopies: Bool {
+        get {
+            let type: Type = Value.self
+            return type.isTrivial
+        }
+    }
+
+    /// The entry at the position, which the slot says, taken out for its
+    /// value to be changed, and put back by `giveBack`. Until then the table
+    /// is one without it, and is that for good where a panic in the change is
+    /// caught. The slot is marked with its top bit, and the bit under it
+    /// clear, as no key's is, so that nothing after it has to move. The hole
+    /// is not one to be filled, so there are never more marks than holes,
+    /// and both go when the table is built again.
+    mutating fn lend(_ index: Int, _ at: Int) -> DictionaryEntry<Key, Value> {
+        table[at] = (index | -2147483648) unchecked as I32
+        // The first entry's says from where on the first left is: 'front'.
+        table[slotCount &+ index] = index == 0 ? 1 : 0
+        tally = tally &- 1
+        return entries.take(at: index)
+    }
+
+    /// The position that `lend` took the entry from one that holds one again:
+    /// which the caller puts there.
+    mutating fn giveBack(_ index: Int, _ at: Int, _ hash: Int) {
+        table[at] = ((Dictionary.tagOf(hash) & (-1 ^ indexMask)) | index) unchecked as I32
+        table[slotCount &+ index] = hash unchecked as I32
+        tally = tally &+ 1
+    }
+
     /// The first position from this one on that holds an entry, or the count.
     fn liveFrom(_ offset: Int) -> Int {
         let base = slotCount
@@ -460,7 +507,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     }
 
     /// The position of the first entry, or the count: where the first one's
-    /// is a hole, which its word says.
+    /// is a hole, its word says from where on to look (`lend`).
     var front: Int {
         get {
             if entries.isEmpty {
@@ -468,7 +515,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
             }
 
             let word = table[slotCount]
-            return Dictionary.holds(word) ? 0 : Int(word)
+            return Dictionary.holds(word) ? 0 : liveFrom(Int(word))
         }
     }
 
@@ -531,7 +578,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let hash = Dictionary.hashOf(key)
         let found = place(key, hash)
         if found >= 0 {
-            return entries[found].value
+            return entries[found >> 32].value
         }
 
         _ = add(-1 &- found, key, value, hash)
@@ -545,7 +592,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let hash = Dictionary.hashOf(key)
         let found = place(key, hash)
         if found >= 0 {
-            return entries[found].value
+            return entries[found >> 32].value
         }
 
         let value = try make()
@@ -581,10 +628,8 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// fallback if it had no value: `counts.modify(word, default: 0) { $0 += 1 }`.
     public mutating fn modify(_ key: Key, default fallback: Value, _ change: (inout Value) throws -> Void) rethrows {
         let hash = Dictionary.hashOf(key)
-        var index = place(key, hash)
-        if index < 0 {
-            index = add(-1 &- index, key, fallback, hash)
-        }
+        let found = place(key, hash)
+        let index = found >= 0 ? found >> 32 : add(-1 &- found, key, fallback, hash)
 
         try changeValue(index, change)
     }
@@ -917,9 +962,8 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         }
     }
 
-    /// What `find` gives for the entry at the position, of the hash, found
-    /// by its position, not its key: the entry may be a hole, its value
-    /// taken out (the key's `modify`).
+    /// The slot of the entry at the position, of the hash, found by its
+    /// position, not its key, which is not compared.
     fn slotOf(_ index: Int, _ hash: Int) -> Int {
         let mask = slotCount &- 1
         let indexMask = mask >> 1
@@ -928,14 +972,15 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
             at = (at &+ 1) & mask
         }
 
-        return (index << 32) | at
+        return at
     }
 
-    /// The position of the key's entry, or, when it has none, the empty
-    /// slot it would be added in as -1 less it, a negative number: the one
-    /// probe of whatever sets a key. A key that is not there makes the table
-    /// big enough for one more entry first, if it is not, so the slot given
-    /// is still the one to fill; one that is there grows nothing.
+    /// The key's slot and its entry's position as `find` gives them, or,
+    /// when it has none, the empty slot it would be added in as -1 less it,
+    /// a negative number: the one probe of whatever sets a key. A key that is
+    /// not there makes the table big enough for one more entry first, if it
+    /// is not, so the slot given is still the one to fill; one that is there
+    /// grows nothing.
     mutating fn place(_ key: Key, _ hash: Int) -> Int {
         let size = slotCount
         if size == 0 {
@@ -958,7 +1003,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
             }
 
             if (slot & tagMask) == tag && entries[slot & indexMask].key == key {
-                return slot & indexMask
+                return ((slot & indexMask) << 32) | at
             }
 
             at = (at &+ 1) & mask
@@ -1030,7 +1075,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
             return
         }
 
-        entries[found].value = try combine(entries[found].value, entry.value)
+        entries[found >> 32].value = try combine(entries[found >> 32].value, entry.value)
     }
 
     /// Room for the next entry, when there is no hole to fill: the table

@@ -47,34 +47,36 @@ public final class OrderedDictionary<Key: Hashable, Value> {
         get => map[key]
         set {
             if let value = newValue {
-                map.updateValue(value, forKey: key)
+                updateValue(value, forKey: key)
             } else {
                 remove(key)
             }
         }
         modify {
             // The value is taken out while the caller has it, so that it is
-            // changed where it is, not copied.
+            // changed where it is, not copied; but a copy of one that is its
+            // bits, as a Dictionary's `modify` does.
+            whole()
             let at = map.order(of: key)
             var stored: Key? = none
+            var place = 0
             var value: Value? = none
             if at >= 0 {
-                let (held, old) = map.takeOut(at: at)
-                stored = move held
-                value = move old
+                value = map.lendValue(at: at, &stored, &place)
             }
 
             yield &value
             match move value {
                 case .Some(let changed) => {
-                    match move stored {
-                        case .Some(let held) => { map.putBack(move held, move changed, at: at) }
-                        case .None           => { map.updateValue(move changed, forKey: key) }
+                    if at >= 0 {
+                        map.putBack(move stored, move changed, place, at: at)
+                    } else {
+                        map.updateValue(move changed, forKey: key)
                     }
                 }
                 case .None => {
                     if at >= 0 {
-                        map.dropTaken(at: at)
+                        map.dropLent(at: at)
                     }
                 }
             }
@@ -94,14 +96,25 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     public subscript(key: Key, default fallback: Value) -> Value {
         get => map[key] ?? fallback
         set {
-            map.updateValue(newValue, forKey: key)
+            updateValue(newValue, forKey: key)
         }
         modify {
+            whole()
             let at = map.order(of: key, default: fallback)
-            let (held, old) = map.takeOut(at: at)
-            var value = move old
+            var stored: Key? = none
+            var place = 0
+            var value = map.lendValue(at: at, &stored, &place)
             yield &value
-            map.putBack(move held, move value, at: at)
+            map.putBack(move stored, move value, place, at: at)
+        }
+    }
+
+    // A value being changed as a caught panic came is gone, with its key
+    // (docs/06, "Panics"): the order closed up over it, before anything is
+    // done by position or a key is added.
+    fn whole() {
+        if map.hasHoles {
+            map.closeHoles()
         }
     }
 
@@ -112,6 +125,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
 
     /// Where the key is in the order, or none.
     public fn index(of key: Key) -> Int? {
+        whole()
         let at = map.order(of: key)
         return at < 0 ? none : at
     }
@@ -120,6 +134,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// keeps its place. The value it replaced, or none when the key is new.
     @discardable
     public fn updateValue(_ value: Value, forKey key: Key) -> Value? {
+        whole()
         return map.updateValue(value, forKey: key)
     }
 
@@ -133,6 +148,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// ```
     @discardable
     public fn updateValue(_ value: Value, at position: Int) -> Value {
+        whole()
         return map.replaceValue(at: position, with: value)
     }
 
@@ -153,18 +169,21 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// Changes the key's value where it is, the key first added at the end
     /// with the fallback if it is new.
     public fn modify(_ key: Key, default fallback: Value, _ change: (inout Value) throws -> Void) rethrows {
+        whole()
         try map.modify(key, default: fallback, change)
     }
 
     /// The key's value, the key first added at the end with this one if it
     /// is new.
     public fn orInsert(_ key: Key, _ value: Value) -> Value {
+        whole()
         return map.orInsert(key, value)
     }
 
     /// The key's value, the key first added at the end with what `make`
     /// gives if it is new: `make` is called only then.
     public fn orInsertWith(_ key: Key, _ make: () throws -> Value) rethrows -> Value {
+        whole()
         return try map.orInsertWith(key, make)
     }
 
@@ -172,17 +191,20 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// if it was not there.
     @discardable
     public fn remove(_ key: Key) -> Value? {
+        whole()
         let at = map.order(of: key)
         return at < 0 ? none : map.closeUp(at: at).1
     }
 
     /// The key at 'position' in the order; traps outside 0..<count.
     public fn key(at position: Int) -> Key {
+        whole()
         return map.orderedKey(at: position)
     }
 
     /// The value at 'position' in the order; traps outside 0..<count.
     public fn value(at position: Int) -> Value {
+        whole()
         return map.orderedValue(at: position)
     }
 
@@ -196,6 +218,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// assert(ages.keys == ["bo", "ann"] && ages.index(of: "ann") == 1)
     /// ```
     public fn retain(where keep: (Key, Value) throws -> Bool) rethrows {
+        whole()
         try map.retainInOrder(where: keep)
     }
 
@@ -222,6 +245,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// ```
     @discardable
     public fn insert(_ value: Value, forKey key: Key, at position: Int) -> Bool {
+        whole()
         if map.contains(key) {
             return false
         }
@@ -245,12 +269,14 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// ```
     @discardable
     public fn remove(at position: Int) -> (Key, Value) {
+        whole()
         return map.closeUp(at: position)
     }
 
     /// The entries at the two positions exchanged; traps, with nothing
     /// changed, where either is outside 0..<count.
     public fn swapAt(_ i: Int, _ j: Int) {
+        whole()
         precondition(index: i, inBounds: map.count)
         precondition(index: j, inBounds: map.count)
         if i == j {
@@ -269,6 +295,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// assert(ordered.keys == ["a", "b"])
     /// ```
     public fn sort(by before: ((Key, Value), (Key, Value)) -> Bool) {
+        whole()
         var order = (0..<map.count).toArray()
         let held = map
         order.sort(by: (a, b) => before((held.orderedKey(at: a), held.orderedValue(at: a)), (held.orderedKey(at: b), held.orderedValue(at: b))))
@@ -342,7 +369,10 @@ extension OrderedDictionary: RandomAccessCollection, FromSequence<(Key, Value)> 
     /// assert(adult.position == 1)
     /// ```
     public subscript(position: OrderedIndex) -> (Key, Value) {
-        get => (map.orderedKey(at: position.position), map.orderedValue(at: position.position))
+        get {
+            whole()
+            return (map.orderedKey(at: position.position), map.orderedValue(at: position.position))
+        }
     }
 
     /// The first entry's position: 0.

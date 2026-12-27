@@ -3,7 +3,8 @@ module Sable.Core
 // What an OrderedDictionary is made of: a dictionary none of whose entries
 // has been removed but by these, so that it has no holes and each entry's
 // place in the array of them is its position in the order, which the slots
-// say.
+// say. A panic caught in the change of a value may leave one ('hasHoles'),
+// closed before anything else is done by position or a key is added.
 
 extension Dictionary {
     /// Where the key's entry is, or -1.
@@ -99,25 +100,54 @@ extension Dictionary {
     package mutating fn order(of key: Key, default fallback: Value) -> Int {
         let hash = Dictionary.hashOf(key)
         let found = place(key, hash)
-        return found >= 0 ? found : add(-1 &- found, key, fallback, hash)
+        return found >= 0 ? found >> 32 : add(-1 &- found, key, fallback, hash)
     }
 
-    /// The entry at the position moved out, to be changed by who then holds
-    /// it alone, and given to 'putBack' or 'dropTaken' before anything else
-    /// is done with the dictionary.
-    package mutating fn takeOut(at index: Int) -> (Key, Value) {
-        let entry = entries.take(at: index)
-        return (move entry.key, move entry.value)
+    /// The value at the position, to be changed by who then holds it alone,
+    /// and given to 'putBack' or 'dropLent': moved out with its key, whose
+    /// slot and hash are in 'place', and the dictionary one without them
+    /// until then (#6356); or a copy, of one that is its bits.
+    package mutating fn lendValue(at index: Int, _ key: inout Key?, _ place: inout Int) -> Value {
+        if Dictionary.lendsCopies {
+            return entries[index].value
+        }
+
+        let hash = Dictionary.widen(table[slotCount &+ index])
+        let at = slotOf(index, hash)
+        let entry = lend(index, at)
+        key = move entry.key
+        place = (at << 32) | hash
+        return move entry.value
     }
 
-    /// An entry that 'takeOut' gave, where it was.
-    package mutating fn putBack(_ key: consuming Key, _ value: consuming Value, at index: Int) {
-        entries[index] = DictionaryEntry { key: move key, value: move value }
+    /// A value that 'lendValue' gave, where it was.
+    package mutating fn putBack(_ key: consuming Key?, _ value: consuming Value, _ place: Int, at index: Int) {
+        match move key {
+            case .Some(let held) => {
+                entries[index] = DictionaryEntry { key: move held, value: move value }
+                giveBack(index, place >> 32, place & 4294967295)
+            }
+            case .None => {
+                entries[index].value = move value
+            }
+        }
     }
 
-    /// The entry at the position, which 'takeOut' gave, no longer one.
-    package mutating fn dropTaken(at index: Int) {
-        _ = removeEntry((index << 32) | slot(ofEntry: index))
+    /// The entry at the position, whose value 'lendValue' gave, gone.
+    package mutating fn dropLent(at index: Int) {
+        if Dictionary.lendsCopies {
+            _ = closeUp(at: index)
+        } else {
+            closeHoles()
+        }
+    }
+
+    /// Whether a position has no entry: one whose value 'lendValue' gave and
+    /// that never came back, as a panic was caught.
+    package var hasHoles: Bool => live != entries.count
+
+    /// The entries moved up over the holes.
+    package mutating fn closeHoles() {
         rebuild(slotCount)
     }
 

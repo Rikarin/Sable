@@ -7711,6 +7711,25 @@ never reads what it was moved from (#3131):
   outside refers to C's memory, as the call's end did not come. The function
   is `unsafe`, and its body is not to panic into a `catchingPanic` around it.
 
+A collection is whole after a caught panic in the change of one of its
+elements: it counts, finds and iterates what it has, and takes more. What
+became of the element is one rule (#6356):
+
+- A value that had to be taken out for the change is gone, with its key. That
+  is a value of a `Dictionary` or an `OrderedDictionary` that holds a
+  reference, one of whose fields is changed by way of `d[key]!` (`d[key]!.n +=
+  1`), and of an `OrderedDictionary` by way of `d[key, default: x]` as well.
+  An `OrderedDictionary`'s other entries keep their order.
+- Any other is still there, holding what it did before, or what the change had
+  made of it by then: a value that is its bits (`counts[key]! += 1`), the
+  element of an array, a `Deque`, a `SmallVec` or a `SlabPool`, an optional's
+  value, and what a `modify` closure is given.
+
+A `Tensor` whose elements were lent (`withMutableView`) keeps its shape and
+has no elements: reading one traps. A closure that throws comes back through
+the function that called it, so nothing is lost, and what it had changed is
+changed.
+
 ## 6.7 Concurrency runtime
 
 - **Cooperative thread pool** sized to the core count, with work stealing:

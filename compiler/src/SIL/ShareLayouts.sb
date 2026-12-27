@@ -135,6 +135,11 @@ final class LayoutSharing {
     /// they call, shared too: no class of theirs is another's.
     var same = Set<String>()
 
+    /// How many instructions redirecting the calls looked at or wrote,
+    /// those its uses were found from left out: one walk of a function
+    /// (compiler/tests/SIL/PassWorkTests.sb).
+    var work = 0
+
     init(_ silModule: SilModule) {
         self.silModule = silModule
     }
@@ -375,59 +380,70 @@ final class LayoutSharing {
     }
 
     /// The calls of shared copies in a function, made calls of the kept
-    /// ones; a reference nothing uses any more goes.
+    /// ones; a reference nothing uses any more goes. The uses are found once
+    /// for all of them, and each block with one is written once (#6431).
     fn redirectCalls(_ function: SilFunction) {
-        var calls: SilInstruction[] = []
+        var found: Uses? = none
+        var gone = Set<SilInstruction>()
+        var references = Set<SilInstruction>()
         for block in function.blocks {
-            for instruction in block.instructions {
-                if let apply = instruction as? ApplyInst, let reference = apply.callee as? FunctionRefInst, moved.contains(reference.function) {
-                    calls.append(apply)
-                } else if let tryApply = instruction as? TryApplyInst, let reference = tryApply.callee as? FunctionRefInst, moved.contains(reference.function) {
-                    calls.append(tryApply)
-                }
-            }
-        }
-
-        if calls.isEmpty {
-            return
-        }
-
-        var references: FunctionRefInst[] = []
-        for call in calls {
-            let reference = call.operands[0] as! FunctionRefInst
-            guard let keptOne = silModule.find(kept(reference.function)) else {
+            work += block.instructions.count
+            if !block.instructions.contains(where: { sharedCallee($0) != none }) {
                 continue
             }
 
-            if LayoutSharing.redirect(function, call, keptOne) && !references.contains(where: { $0 === reference }) {
-                references.append(reference)
+            let uses = found ?? Uses(function)
+            found = uses
+            var written: SilInstruction[] = []
+            written.reserveCapacity(block.instructions.count)
+            for instruction in block.instructions {
+                if let reference = sharedCallee(instruction), let keptOne = silModule.find(kept(reference.function)),
+                    let made = LayoutSharing.redirected(instruction, keptOne, block, uses) {
+                    work += made.count
+                    written.append(contentsOf: made)
+                    gone.insert(instruction)
+                    references.insert(reference)
+                } else {
+                    written.append(instruction)
+                }
             }
+
+            block.instructions = written
         }
 
-        if references.isEmpty {
+        guard let uses = found else {
             return
         }
 
-        let uses = Uses(function)
-        for reference in references {
-            if uses.of(reference).isEmpty, let block = reference.block {
-                SilEdit.remove(block, reference)
-            }
+        let unused = references.filter({ uses.of($0).allSatisfy({ gone.contains($0) }) })
+        for block in Set(unused.map({ $0.block! })) {
+            work += block.instructions.count
+            block.instructions.removeAll(where: { unused.contains($0) })
         }
     }
 
-    /// The call, of a copy shared, made a call of the copy kept: true
-    /// where it was. A 'try_apply' whose result is of another class is
-    /// left to call the copy shared, which then calls the kept one.
-    static fn redirect(_ function: SilFunction, _ call: SilInstruction, _ keptOne: SilFunction) -> Bool {
-        guard let block = call.block else {
-            return false
+    /// The reference a call of a shared copy calls; none of anything else.
+    fn sharedCallee(_ instruction: SilInstruction) -> FunctionRefInst? {
+        if !(instruction is ApplyInst || instruction is TryApplyInst) {
+            return none
         }
 
+        guard let reference = instruction.operands[0] as? FunctionRefInst, moved.contains(reference.function) else {
+            return none
+        }
+
+        return reference
+    }
+
+    /// What takes the place of the call, of a copy shared: a call of the
+    /// copy kept, whose result what used the call's then uses. None for a
+    /// 'try_apply' whose result is of another class, which is left to call
+    /// the copy shared, which then calls the kept one.
+    static fn redirected(_ call: SilInstruction, _ keptOne: SilFunction, _ block: SilBlock, _ uses: Uses) -> SilInstruction[]? {
         let location = call.location
         let target = keptOne.type
         if let tryApply = call as? TryApplyInst, tryApply.resultType != target.result {
-            return false
+            return none
         }
 
         let reference = SilEdit.placed(FunctionRefInst(keptOne.name, target), block, location)
@@ -441,20 +457,15 @@ final class LayoutSharing {
             arguments.append(LayoutSharing.passed(argument, target.parameters[i - 1], target.isOwned(i - 1), block, location, &before))
         }
 
-        let at = SilEdit.indexOf(block.instructions, call)
+        var result: SilValue? = none
         if let apply = call as? ApplyInst {
             let made = SilEdit.placed(ApplyInst(reference, target.result, arguments), block, location)
             made.lent = apply.lent
             made.outs = apply.outs
             made.inlinedSite = apply.inlinedSite
             before.append(made)
-            var result: SilValue = made
-            if apply.hasResult && apply.type != target.result {
-                result = LayoutSharing.seenAs(made, apply.type, block, location, &before)
-            }
-
             if apply.hasResult {
-                Uses.replace(function, apply, result)
+                result = apply.type == target.result ? made : LayoutSharing.seenAs(made, apply.type, block, location, &before)
             }
         } else if let tryApply = call as? TryApplyInst {
             let made = SilEdit.placed(TryApplyInst(reference, tryApply.resultType, arguments, tryApply.normal, tryApply.error), block, location)
@@ -464,14 +475,19 @@ final class LayoutSharing {
             before.append(made)
         }
 
-        block.instructions.remove(at: at)
-        var k = at
-        for instruction in before {
-            block.instructions.insert(instruction, at: k)
-            k += 1
+        // Of two calls, either may be gone over first, as a loop's blocks are:
+        // the new ones use what the old ones did, until that is redirected too.
+        for made in before {
+            for operand in LiveUses.distinctOperands(made) {
+                uses.add(made, operand)
+            }
         }
 
-        return true
+        if let given = result {
+            uses.redirect(call, given)
+        }
+
+        return before
     }
 
     /// An argument as a parameter of the type takes it: itself where the

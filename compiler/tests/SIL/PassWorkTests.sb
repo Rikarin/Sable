@@ -1242,3 +1242,64 @@ fn viewsMadeForAReadGoInWorkThatGrowsWithThem() {
 
     expect(work[0] > 25 && work[1] < 5 * work[0], "\(work)")
 }
+
+/// A function, 'f', that passes an object on through 'n' calls of a copy for
+/// its class, each given what the last gave; the copy for another class, 'B',
+/// is alike. In one block, or each call in a block of its own, the blocks
+/// listed last to first: a call's result is then used before it is come to.
+fn passedOn(_ n: Int, _ backwards: Bool) -> SilModule {
+    var text = "sil_class A { n: $Int }\n\nsil_class B { n: $Int }\n\n"
+    for name in ["A", "B"] {
+        text += "sil @same$of$\(name) : $(\(name)) -> \(name) {\nbb0(%0 : $\(name)):\n  %1 = copy_value %0\n  return %1\n}\n\n"
+    }
+
+    text += "sil @f : $(B) -> B {\nbb0(%0 : $B):\n  %1 = function_ref @same$of$B : $(B) -> B\n"
+    if !backwards {
+        for i in 0..<n {
+            text += "  %\(i + 2) = apply %1(%\(i == 0 ? 0 : i + 1)) : $B\n"
+        }
+
+        for i in 0..<(n - 1) {
+            text += "  destroy_value %\(i + 2)\n"
+        }
+
+        return passInput(text + "  return %\(n + 1)\n}\n")
+    }
+
+    text += "  br bb\(n)\n"
+    for i in 1...n {
+        text += "bb\(i):\n  %\(n - i + 2) = apply %1(%\(i == n ? 0 : n - i + 1)) : $B\n"
+        text += i > 1 ? "  br bb\(i - 1)\n" : "  br bb\(n + 1)\n"
+    }
+
+    text += "bb\(n + 1):\n"
+    for i in 0..<(n - 1) {
+        text += "  destroy_value %\(i + 2)\n"
+    }
+
+    return passInput(text + "  return %\(n + 1)\n}\n")
+}
+
+// Each call had its block searched and the function gone over: 4,000 took 5.5 s (#6431).
+@test(arguments: [false, true])
+fn callsOfASharedCopyAreRedirectedInWorkThatGrowsWithThem(_ backwards: Bool) {
+    var work: Int[] = []
+    for n in [25, 100] {
+        let silModule = passedOn(n, backwards)
+        let sharing = LayoutSharing(silModule)
+        sharing.share("same$of$B", "same$of$A", true)
+        sharing.moved.insert("same$of$B")
+        let function = require(silModule.find("f"))
+        sharing.redirectCalls(function)
+        expect(SilVerifier.verify(function, silModule).isEmpty)
+        let calls = function.blocks.flatMap({ $0.instructions }).filter({ $0 is ApplyInst })
+        expect(calls.count == n && calls.allSatisfy({ ($0.operands[0] as! FunctionRefInst).function == "same$of$A" }))
+        expect(!function.blocks.contains(where: { b in
+            b.instructions.contains(where: { ($0 as? FunctionRefInst)?.function == "same$of$B" })
+        }))
+
+        work.append(sharing.work)
+    }
+
+    expect(work[0] > 25 && work[1] < 5 * work[0], "\(work)")
+}

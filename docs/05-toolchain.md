@@ -5131,6 +5131,10 @@ The split is the point of §5.2: what a package *is* stays evaluable data,
 and what it *does* before compiling is a sandboxed program with its powers
 written down.
 
+A command runs the scripts of the members it is asked for and of what they
+depend on, for `sable build` without their dev-dependencies: another member's
+script that does not compile does not stop `sable build -p` of this one.
+
 A build script that wants more than it declared fails rather than being
 silently permitted. `cargo` not having this is a known supply-chain weakness and
 there is no reason to repeat it.

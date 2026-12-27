@@ -22,6 +22,13 @@ import Sable.Text
 /// `blws`, `psts`, `haln`), each applied within a syllable: a vowel written
 /// before its consonant moved before it, a reph after the base.
 ///
+/// Korean is shaped as HarfBuzz's Hangul shaper does: a syllable written in
+/// conjoining jamo is drawn by the precomposed one's glyph where the font has
+/// it, and one the font lacks by its jamo where it has those. Jamo that stay
+/// apart (Old Hangul's always) are one cluster and have `ljmo`, `vjmo` and
+/// `tjmo`, a tone mark is drawn before its syllable, and `calt` is off unless
+/// `features` turns it on.
+///
 /// The text is cut into runs of one script as UAX #24 has them
 /// (`String.scriptRuns`: Common and Inherited characters in the run around
 /// them, a closing bracket in its opener's). Each run is shaped with the
@@ -354,10 +361,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 if s != lastScript {
                     lastScript = s
                     let tag = s.openTypeTag
-                    ownShaper = shaperOf(tag) != defaultShaper || nativeDirection(tag) == 2
+                    let shaper = shaperOf(tag)
+                    ownShaper = (shaper != defaultShaper && shaper != hangulShaper) || nativeDirection(tag) == 2
                 }
 
-                if ownShaper || c.canonicalCombiningClass != 0 {
+                if ownShaper || (s == .Hangul && needsHangulShaper(code, font)) || c.canonicalCombiningClass != 0 {
                     return none
                 }
             }
@@ -708,8 +716,14 @@ public struct OpenTypeShaper: Shaper, Sendable {
             ]
         }
 
-        if shaper != arabicShaper {
+        if shaper != arabicShaper && shaper != hangulShaper {
             first.append(contentsOf: ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "*"])
+            return [first]
+        }
+
+        if shaper == hangulShaper {
+            // No `calt`, in which fonts apply all of the jamo's lookups.
+            first.append(contentsOf: ["ljmo", "vjmo", "tjmo", "ccmp", "locl", "rlig", "clig", "liga", "rclt", "*"])
             return [first]
         }
 
@@ -901,8 +915,8 @@ public struct OpenTypeShaper: Shaper, Sendable {
             // Thai is drawn by the private-use glyphs of older fonts where
             // the font's GSUB has no Thai.
             let thaiFallback = shaper == thaiShaper && scriptTag == 0x74686169 && !(l.hasSubstitutions && l.gsub.hasScript(scriptTag))
-            let fractions = prepare(&engine.glyphs, shaper, gposMarks, needs, backward, thaiFallback, gdef, font)
-            let staged = numbered || rightToLeft || shaper == arabicShaper || fractions || isSyllabic(shaper)
+            let masked = prepare(&engine.glyphs, shaper, gposMarks, needs, backward, thaiFallback, gdef, font)
+            let staged = numbered || rightToLeft || shaper == arabicShaper || masked || isSyllabic(shaper)
             if l.hasSubstitutions {
                 let system = l.gsub.languageSystem(l.gsub.script(layoutScript(l.gsub, scriptTag)), languageTags)
                 engine.applyLookups(l.gsub.lookups(system, wanted(["rvrn"], others: false), &engine.work))
@@ -961,7 +975,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
                         }
                     }
                 } else {
-                    var lookups = l.gsub.lookups(system, wanted(vertical ? ["ccmp", "locl", "rlig", "rand", "vert"] : ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]), includingRequired: false, &engine.work)
+                    // Hangul has no `calt`.
+                    let across = shaper == hangulShaper ? ["ccmp", "locl", "rlig", "clig", "liga", "rclt", "ltra", "ltrm", "rand"] : ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]
+                    var lookups = l.gsub.lookups(system, wanted(vertical ? ["ccmp", "locl", "rlig", "rand", "vert"] : across), includingRequired: false, &engine.work)
                     if vertical {
                         searchVertical(l.gsub, system, &lookups)
                     }
@@ -1036,7 +1052,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             engine.kernPairs(font, numbered ? setting(layoutTag("kern")) : none)
         }
 
-        if !isSyllabic(shaper) {
+        if !isSyllabic(shaper) && shaper != hangulShaper {
             zeroMarks(&engine, positioning, backward)
         } else if layout == none && (shaper == myanmarShaper || shaper == universalShaper) {
             zeroMarks(&engine, false, backward)
@@ -1346,6 +1362,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
         }
 
+        let apart = shaper == hangulShaper && shapeJamo(&glyphs, gdef, font)
         if (needs & 8) != 0 && font.variationsAt != 0 {
             variationSequences(&glyphs, gdef, font)
         }
@@ -1375,7 +1392,8 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
         }
 
-        return (needs & 4) != 0 && markFractions(&glyphs, backward)
+        let fractions = (needs & 4) != 0 && markFractions(&glyphs, backward)
+        return fractions || apart
     }
 
     /// Each scalar followed by a variation selector drawn by the glyph the
@@ -1578,6 +1596,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     glyphs[k].hidden = false
                 }
             }
+        }
+
+        // Hangul's syllables were composed before, and nothing else is.
+        if shaper == hangulShaper {
+            return
         }
 
         // Each mark composed with its base where the font has the

@@ -551,7 +551,7 @@ without a shell, asks `shapeanswer.sb` to shape the case with
 from the script, and writes its glyphs as hb-shape does (names from `post`,
 clusters as code point indices, offsets and advances at the font size) to
 compare. What the shaper does not do is skipped with its reason: scripts of
-no tier (Hangul's jamo, Ethiopic...), variations, AAT,
+no tier (Ethiopic...), variations, AAT,
 cluster levels 1 to 3, context before or after the text, ranges of
 features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavored copy, its
 outlines left out (shaping reads none), but down the page (`--direction`

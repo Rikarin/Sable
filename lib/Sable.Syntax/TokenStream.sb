@@ -101,6 +101,12 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     var changesMade: Int = 0
     let triviaKind: (LexedToken<Kind>, Bool) -> U16?
 
+    // The run of trivia found last, whole at its start: a parser that skips
+    // token after token asks for the start of an ever longer one. Empty where
+    // none is kept.
+    var runStart: Int = 0
+    var runEnd: Int = 0
+
     /// A stream of a lexer's tokens, which end with the end of the text (a
     /// token not trivia, of no width). `triviaKind` says what kind of the
     /// tree's trivia a token is, given whether it was skipped, or none for
@@ -206,12 +212,14 @@ public final class TokenStream<Kind: Equatable & Sendable> {
             let at = change.index
             guard let whole = change.whole else {
                 skipped[at] = false
+                forgetRun(from: at)
                 continue
             }
 
             tokens[at] = LexedToken(whole, tokens[at].text + tokens[at + 1].text, tokens[at].position, isTrivia: tokens[at].isTrivia)
             tokens.remove(at: at + 1)
             skipped.remove(at: at + 1)
+            forgetRun(from: at)
             if reachIndex > at {
                 reachIndex -= 1
             }
@@ -246,6 +254,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     fn markSkipped(_ at: Int) {
         if !skipped[at] {
             skipped[at] = true
+            forgetRun(from: at)
             note(at, whole: none)
         }
     }
@@ -279,6 +288,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
         // An empty range replaced: an insertion.
         tokens.replaceSubrange(next..<next, with: [LexedToken(second, tail, token.position + width, isTrivia: token.isTrivia)])
         skipped.replaceSubrange(next..<next, with: [false])
+        forgetRun(from: index)
     }
 
     // ---- The tree's tokens ------------------------------------------------
@@ -312,12 +322,43 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     // The index of the first of the run of tokens just before that index
     // that the tree has as trivia.
     fn triviaStart(of position: Int) -> Int {
+        if position >= runStart && position < runEnd {
+            return runStart
+        }
+
         var first = position
-        while first > 0 && triviaKind(tokens[first - 1], skipped[first - 1]) != none {
+        while first > 0 {
+            if first == runEnd {
+                first = runStart
+                break
+            }
+
+            if triviaKind(tokens[first - 1], skipped[first - 1]) == none {
+                break
+            }
+
             first -= 1
         }
 
+        runStart = first
+        runEnd = position
         return first
+    }
+
+    // The token at that index is another, or trivia where it was not, or the
+    // other way round, and those after it may have moved: what is kept of the
+    // run is what is before it.
+    fn forgetRun(from at: Int) {
+        if at >= runEnd {
+            return
+        }
+
+        if at < runStart {
+            runStart = 0
+            runEnd = 0
+        } else {
+            runEnd = at
+        }
     }
 
     // The first token at that index or after it that the parser sees: the

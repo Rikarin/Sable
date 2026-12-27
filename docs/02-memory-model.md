@@ -399,7 +399,9 @@ meanwhile, `s = .Closed` in the arm, once no name that is lent part of the old
 one is used after it (S3062).
 `move t.0` takes one element, and the others stay usable. `t.0.n` and
 `look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
-A class and a closure share theirs, so it is lent out of them and never taken.
+A class and a closure share theirs, so it is lent out of them and never taken:
+an optional field gives its value away with `file.take()`, which leaves none
+there, or `file.replace(with: other)`.
 An `any P` may be copied, and what it holds with it, so a `@noncopy` value
 cannot be one, nor an `any Error`; a `some P` can have it. A test only borrows:
 `f is any P` and `f is P` answer whether `f`'s type conforms, and `f` keeps its

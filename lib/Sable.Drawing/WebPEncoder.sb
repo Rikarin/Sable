@@ -143,6 +143,12 @@ struct WebPCensus {
         // Of each value: alpha, red, green and blue; red and blue less
         // green; and the same six of each pixel less the one before.
         var seen = Int[](repeating: 0, count: 12 * 256)
+        // How many times a row of one of the predictor's blocks had a pixel
+        // counted, where the last such row of a block ends, and where its row
+        // of the image starts.
+        var spans = 0
+        var spanEnd = 0
+        var start = 0
         var last: U32 = 0
         var slot = 0
         for i in 0..<argb.count {
@@ -180,6 +186,15 @@ struct WebPCensus {
                 uses[Int(places[slot])] += 1
             }
 
+            if i >= spanEnd {
+                while i - start >= width {
+                    start += width
+                }
+
+                spans += 1
+                spanEnd = start + (((i - start) | 15) + 1).min(width)
+            }
+
             let g = Int(p >> 8 & 0xFF)
             let r = Int(p >> 16 & 0xFF)
             let b = Int(p & 0xFF)
@@ -210,8 +225,9 @@ struct WebPCensus {
         for choice in 0..<4 {
             let of = choice >= 2 ? 6 : 0
             let green = (choice & 1) == 1
-            // A block's mode is some 3 bits.
-            let modes = choice >= 2 ? argb.count / 256 * 3 * 256 : 0
+            // The mode of a block of 16 rows is some 3 bits; where a backward
+            // reference is of the block, it is as the one before.
+            let modes = choice >= 2 ? spans / 16 * 3 * 256 : 0
             let cost = bits[of] + bits[of + 2] + (green ? bits[of + 4] + bits[of + 5] : bits[of + 1] + bits[of + 3]) + modes
             if cost < best {
                 best = cost
@@ -287,6 +303,8 @@ fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) 
 
     var costs = Int[](repeating: 0, count: 1024)
     for by in 0..<rows {
+        // What a pixel takes at the least.
+        var least = 0
         for channel in 0..<4 {
             var total = 0
             for k in 0..<256 {
@@ -294,9 +312,14 @@ fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) 
             }
 
             let all = log2In256ths(total)
+            var fewest = Int.max
             for k in 0..<256 {
-                costs[channel << 8 | k] = all - log2In256ths(counts[channel << 8 | k])
+                let cost = all - log2In256ths(counts[channel << 8 | k])
+                costs[channel << 8 | k] = cost
+                fewest = fewest.min(cost)
             }
+
+            least += fewest
         }
 
         let yEnd = ((by + 1) << bits).min(height)
@@ -305,12 +328,23 @@ fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) 
             let xEnd = ((bx + 1) << bits).min(width)
             var bestMode = 1
             var bestCost = Int.max
+            let floor = least * (yEnd - (by << bits).max(1)) * (xEnd - xStart)
             for mode in 0..<14 {
+                // None is better than the best there can be.
+                if bestCost <= floor {
+                    break
+                }
+
                 var cost = 0
                 for y in (by << bits).max(1)..<yEnd {
                     for at in y * width + xStart..<y * width + xEnd {
                         let d = subtractPixels(pixels[at], predict(mode, pixels, at, width))
                         cost += costs[Int(d & 0xFF)] + costs[256 | Int(d >> 8 & 0xFF)] + costs[512 | Int(d >> 16 & 0xFF)] + costs[768 | Int(d >> 24)]
+                    }
+
+                    // No row makes it less.
+                    if cost >= bestCost {
+                        break
                     }
                 }
 

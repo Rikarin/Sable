@@ -1599,7 +1599,9 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     nothing ends it, as in
                     Perl),
                     TextBuilder (a UTF-8 buffer and chunks: characters and
-                    integers encoded in place, edits that cut one chunk,
+                    integers encoded in place, a part of a text or a
+                    character repeated copied in; the end read and cut
+                    where it is, edits that write a few KB around them,
                     replace in one vectorized pass; at parity with .NET's
                     StringBuilder); Base64 (standard and URL-safe, padded
                     or not, streamed by Base64Encoder/Base64Decoder),

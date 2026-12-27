@@ -15,7 +15,7 @@ sable build [--release] [--target] compile
 sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
-sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
+sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --harness-out
 sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
@@ -238,6 +238,14 @@ The snippet for a project's `AGENTS.md`:
   under `fixes`, the edits that answer it.
 ```
 
+**`--json` and files** (#4266). `--json` is a flag: the command's answer, on
+standard output, as JSON. It never takes the word after it: `sable test --json
+alpha` runs the test `alpha`. A report written to a file besides what is
+printed names it after `=`, `--json=<path>`, of `sable test`, `bench` and
+`doc`, the three that write one. `-` is no file: `--json=-`, `--csv -`,
+`--markdown -`, `--junit -` and the like are refused, as only `--json` alone
+writes to standard output.
+
 **JSON messages** (#1176). With `--message-format json`, every line a
 command writes on standard output is one JSON object (or, for a command
 given `--json` whose answer is one document, that document on one line:
@@ -245,7 +253,7 @@ given `--json` whose answer is one document, that document on one line:
 given), and every line it would write to standard error is one too, on
 standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
-events, as `--json -` does (below); `dump`, `interpret`, `lsp` and
+events, as `--json` does (below); `dump`, `interpret`, `lsp` and
 `debug` write what is theirs, as their help says, and `repl` as "A session for
 an editor" below. Each line is there for its reader as it is written, on a pipe
 too. The tool of a package run by its name (`sable <name>`) is built as any
@@ -516,7 +524,7 @@ Sable.CommandLine's `ProgressBar` (#711). What is written meanwhile goes
 above it, a failed test's report as soon as it fails, and a test run's
 summary is followed by its five slowest tests. It is erased before the
 `Finished` line. With `-q`, `--color never`, `NO_COLOR`, `TERM=dumb`, `CI`
-set, `--message-format json` or `--json -`, or standard error not a
+set, `--message-format json` or `--json`, or standard error not a
 terminal, none is drawn and the output is what it is without it.
 
 `sable check`, `sable build` and `sable test` also take `--deny-warnings`
@@ -617,7 +625,7 @@ test files checks the bodies of, and compiles, only what those tests reach: a
 helper, a fixture or an extension comes along from whichever file it is in.
 The result says so: `test result: ok. 164 passed; 0 failed; 52636 filtered
 out, 52636 of them not built` (`notBuilt` in the JSON `ended` event and the
-last line of `--list --json -`). What a filter selects is what it would of the
+last line of `--list --json`). What a filter selects is what it would of the
 whole harness:
 
 - A test whose name, tags or file rule it out is left. One that a filter may
@@ -636,11 +644,11 @@ whole harness:
   the whole harness is up to date already, it is run, and nothing is built.
 
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
-Visual Studio's TRX, for a CI to show; `--json <path>` as JSON, an object a line
+Visual Studio's TRX, for a CI to show; `--json=<path>` as JSON, an object a line
 (`event` is `run`, `started`, `finished` or `ended`; a `finished` has `name`,
 `location`, `outcome` (`passed`, `failed`, `skipped` or `unfinished`), `duration`
 in seconds, and `message`, `output`, `errors`, `reason`, `attempts` and
-`attachments` where there is any). `--json -` prints
+`attachments` where there is any). `--json` alone prints
 that as the run goes, in place of its text, and with `--list` the tests there
 are, a JSON object each: `name`, `file`, `line`, `suite` and `tags`, and
 `collection`, `traps`, `timeout` (nanoseconds), `retries`, `explicit`, `skip`,
@@ -790,7 +798,8 @@ programs beside it (`<harness>.apart/<name>`, with `--harness-out` too), and a
 job or a commit compared with is built the same way. `--emit`, which prints
 what is in one program, is not given with it.
 
-`--markdown`, `--csv` and `--json` write the results; `--history <path>` adds
+`--markdown <path>`, `--csv <path>` and `--json=<path>` write the results, and
+`--json` alone the run as it goes ("JSON messages" in §5.1); `--history <path>` adds
 a row for each to a tab-separated file: the date and time of the run (UTC,
 ISO 8601: `2026-12-18T09:05:03Z`), the commit (with `+` for uncommitted
 changes), the benchmark, its median in nanoseconds an operation with every
@@ -963,7 +972,7 @@ inputs), `failures`, `passing` (the inputs that failed once and pass now),
 null for one not run since it was kept), `file`, `line` and `column` where the
 report names a place, `inputs` (their paths), `smallest`, `bytes` (its size)
 and `replay` (the words of the command that runs it again). `--list --json` is
-`name`, `file` and `line` of each target. `--json -` on a run prints its events
+`name`, `file` and `line` of each target. `--json` on a run prints its events
 in place of its text, as `sable test`'s does (libFuzzer's own lines go to
 standard error still): `run` (`count` targets); then for each, `started` (the
 members of `running` and `directory`), `progress` every two seconds,
@@ -1586,7 +1595,7 @@ instead:
   tests failed. `--doc` runs each member's own doc examples, not its
   dependencies'; `--coverage` counts each member's own files, says each member's share as it goes, and
   writes one LCOV (and Cobertura) file of the whole, as `--junit`, `--trx`
-  and `--json <path>` write one file of every member's tests.
+  and `--json=<path>` write one file of every member's tests.
 - `sable bench` and `sable fuzz` are of one package: at the root of several
   they say which there are. `sable bench -p <member>` names one; `sable fuzz`
   is run in the member's directory.

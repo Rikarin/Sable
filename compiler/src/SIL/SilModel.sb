@@ -776,6 +776,12 @@ public final class SilModule {
     /// threads of a pass over each function share.
     let deinits: Mutex<Dictionary<String, Bool>> = Mutex([:])
 
+    /// The subclasses of each class, once asked for ('subclasses').
+    let inheriting: Mutex<Dictionary<ClassType, ClassType[]>?> = Mutex(none)
+
+    /// How many types were looked at to find them (compiler/tests/SIL/PassWorkTests.sb).
+    var heirsWork = 0
+
     /// The classes a weak or unowned reference anywhere in the module
     /// refers to, once found ('mayBeHeldWeakly', 'findWeakReferents'):
     /// found under the lock, then read without it once 'weakKnown' says so.
@@ -976,6 +982,7 @@ public final class SilModule {
         ownedTypes.own(type as NominalType)
         types.append(type as NominalType)
         typesByName[type.name] = type as NominalType
+        inheriting.withLock({ $0 = none })
         return type
     }
 
@@ -984,6 +991,7 @@ public final class SilModule {
     public fn borrowType(_ type: NominalType) {
         types.append(type)
         typesByName[type.name] = type
+        inheriting.withLock({ $0 = none })
     }
 
     /// The C#'s List.Remove: the first type equal to it (by name, as types
@@ -994,6 +1002,36 @@ public final class SilModule {
         }
 
         typesByName.remove(type.name)
+        inheriting.withLock({ $0 = none })
+    }
+
+    /// The module's classes under this one, in the order of its types: found
+    /// for all of its classes at once, and again only after a type was added
+    /// or removed (#6375). For the passes: a class's superclass is
+    /// known by then.
+    fn subclasses(of classType: ClassType) -> ClassType[] {
+        return inheriting.withLock({ (held: inout Dictionary<ClassType, ClassType[]>?) in
+            if let known = held {
+                return unsafe { known[classType] ?? [] }
+            }
+
+            var made: Dictionary<ClassType, ClassType[]> = [:]
+            for t in types {
+                heirsWork += 1
+                if let c = t as? ClassType {
+                    var at = c.superclass
+                    while let above = at {
+                        heirsWork += 1
+                        made[above, default: []].append(c)
+                        at = above.superclass
+                    }
+                }
+            }
+
+            let found = made[classType] ?? []
+            held = unsafe { made }
+            return unsafe { found }
+        })
     }
 
     public fn find(_ name: String) -> SilFunction? => byName[name]

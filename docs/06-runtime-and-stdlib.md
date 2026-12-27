@@ -4772,7 +4772,13 @@ a reference-counted runtime (#244):
   (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
   and Linux, a suspension on Windows), keeps their addresses with the one time
   the round was taken at, and names each
-  once as the trace takes them. A sample weighs the time to the next round,
+  once as the trace takes them. A thread that was blocked in the system, by
+  its state there (`thread_info` on macOS, `/proc` on Linux), and one that serves the tool
+  (the endpoint's, the one that takes the samples) are kept as waiting; on
+  Windows, where no cheap call says the first, `sable diag` tells it by the
+  name of the call the stack is in. A walk that begins with the link register, as macOS's does on
+  ARM, has it taken out where it is no caller or the caller's frame
+  follows (`without_link`, #6473). A sample weighs the time to the next round,
   whatever was asked for: a round is late by what taking it costs. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
   it leaves what it gave until then written, and the trace says it exited.

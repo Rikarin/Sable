@@ -19,22 +19,24 @@ import Sable.Text
 import Sable.Time
 
 /// The samples of a trace's answer: each named frame, and each sample's
-/// time and frames, the innermost first. TraceSamples.
+/// time and frames, the innermost first, and whether the program says that
+/// the thread waited, or is none of its own. TraceSamples.
 struct DiagTraceSamples {
     var frames: [String: String] = [:]
-    var samples: (microseconds: Int, frames: String[])[] = []
+    var samples: (microseconds: Int, frames: String[], waits: Bool)[] = []
 
     /// The calls a thread blocks in, waiting: a sample whose innermost
     /// frames are in one is of a thread that does nothing. Windows has two
     /// names for each of its system calls, 'Nt…' and 'Zw…', and gives
-    /// either (#3044): here it is 'Nt…'.
+    /// either (#3044): here it is 'Nt…'. macOS has names of the same calls
+    /// with an underscore or two before them: here there is none.
     static let waits: String[] = [
-        "pthread_cond_wait", "pthread_cond_timedwait", "__psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "clock_nanosleep", "__ulock_wait",
+        "pthread_cond_wait", "pthread_cond_timedwait", "psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "clock_nanosleep", "ulock_wait",
         "sem_wait", "read +", "recv", "SleepConditionVariable", "WaitForSingleObject", "WaitForMultipleObjects", "NtWait",
         "NtDelayExecution", "ConnectNamedPipe", "ReadFile", "NtReadFile", "GetQueuedCompletionStatus", "NtRemoveIoCompletion",
     ]
 
-    /// The "frame" and "sample" lines of a "trace-stop" answer
+    /// The "frame", "sample" and "waiting" lines of a "trace-stop" answer
     /// (runtime/diagnostics.c's samples_write).
     static fn parse(_ answer: String) -> DiagTraceSamples {
         var read = DiagTraceSamples()
@@ -46,37 +48,30 @@ struct DiagTraceSamples {
             let parts = line.split("\t", maxSplits: .max, omittingEmpty: false).map { String($0) }
             if parts.count == 3 && parts[0] == "frame" {
                 read.frames[parts[1]] = parts[2]
-            } else if parts.count >= 3 && parts[0] == "sample", let time = DiagCommand.parseDigits(parts[1]) {
+            } else if parts.count >= 3 && (parts[0] == "sample" || parts[0] == "waiting"), let time = DiagCommand.parseDigits(parts[1]) {
                 var frames: String[] = []
                 for i in 2..<parts.count {
                     frames.append(parts[i])
                 }
 
-                read.samples.append((microseconds: time, frames: frames))
+                read.samples.append((microseconds: time, frames: frames, waits: parts[0] == "waiting"))
             }
         }
 
         return read
     }
 
-    /// Whether a sample is of a thread waiting: one of its three innermost
-    /// frames is a call that blocks.
-    fn isWaiting(_ sample: (microseconds: Int, frames: String[])) -> Bool {
-        var i = 0
-        while i < sample.frames.count && i < 3 {
-            if let named = frames[sample.frames[i]] {
-                let name = named.hasPrefix("Zw") ? "Nt" + String(named.dropFirst(2)) : named
-                for wait in DiagTraceSamples.waits {
-                    if name.hasPrefix(wait) {
-                        return true
-                    }
-                }
-            }
+    /// Whether a sample is of a thread waiting: the program says so, or one
+    /// of its three innermost frames is a call that blocks.
+    fn isWaiting(_ sample: (microseconds: Int, frames: String[], waits: Bool)) -> Bool {
+        return sample.waits || sample.frames.prefix(3).contains { DiagTraceSamples.blocks(frames[$0] ?? "") }
+    }
 
-            i += 1
-        }
-
-        return false
+    /// Whether a frame so named is a call that blocks.
+    static fn blocks(_ named: String) -> Bool {
+        let bare = String(named.drop { $0 == '_' })
+        let name = bare.hasPrefix("Zw") ? "Nt" + String(bare.dropFirst(2)) : bare
+        return DiagTraceSamples.waits.contains { name.hasPrefix($0) }
     }
 
     /// The times samples were taken at, one for all the threads', in order.
@@ -124,7 +119,7 @@ struct DiagTraceSamples {
     /// weighing the time it stands for; those of threads waiting left out
     /// unless 'waiting'.
     fn speedscope(_ pid: Int, _ interval: Int, _ waiting: Bool) -> String {
-        var kept: (microseconds: Int, frames: String[])[] = []
+        var kept: (microseconds: Int, frames: String[], waits: Bool)[] = []
         for sample in samples {
             if waiting || !isWaiting(sample) {
                 kept.append(sample)

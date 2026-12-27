@@ -488,7 +488,30 @@ static int copied_frames(StoppedThread *stopped, void **frames, int capacity) {
     return count;
 }
 
-static void each_thread_frames(void (*told)(void **frames, int count)) {
+// The threads that serve a tool: the endpoint's, and what a trace starts.
+static LONG tool_threads[4];
+
+static void serves_tool(bool serves) {
+    LONG own = (LONG)GetCurrentThreadId();
+    for (size_t i = 0; i < sizeof tool_threads / sizeof tool_threads[0]; i++) {
+        LONG before = serves ? 0 : own;
+        if (InterlockedCompareExchange((volatile LONG *)&tool_threads[i], serves ? own : 0, before) == before) {
+            return;
+        }
+    }
+}
+
+static bool is_tool_thread(DWORD thread) {
+    for (size_t i = 0; i < sizeof tool_threads / sizeof tool_threads[0]; i++) {
+        if (InterlockedCompareExchange((volatile LONG *)&tool_threads[i], 0, 0) == (LONG)thread) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
     HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (threads == INVALID_HANDLE_VALUE) {
         return;
@@ -513,7 +536,7 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
             int count = copy_stopped(thread, stopped) ? copied_frames(stopped, frames, BACKTRACE_DEPTH) : 0;
             CloseHandle(thread);
             if (count > 0) {
-                told(frames, count);
+                told(frames, count, is_tool_thread(entry.th32ThreadID));
             }
         }
     }

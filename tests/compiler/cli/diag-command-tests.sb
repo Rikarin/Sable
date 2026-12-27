@@ -329,3 +329,71 @@ fn main() async throws {
     loader.join()
     print("\(told) \(try await ask("trace-stop").contains("RtlUserThreadStart"))")
 }
+//=== a-trace-is-of-the-program-and-not-of-its-idle-threads
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #6473: the pool's workers with nothing to do and the thread that answers
+// the tool are none of what a program does, and most of the samples were
+// theirs. A thread just woken is one that runs, so a trace is taken again
+// until it is of the program's own code alone; its function that computes is
+// called by 'work' each time, once.
+sable build busy.sb -g -o busy | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./busy
+wait program ^busy$
+until ^the program's alone -- $ {python} -I sample.py {sable} {program.pid}
+$ {python} -I sample.py {sable} {program.pid} --all-threads
+kill program
+//--- busy.sb
+module Busy
+
+import Sable.Concurrency
+import Sable.IO
+
+@inline(never)
+fn churn(_ seed: Int) -> Int {
+    var x = seed
+    for i in 0..<10_000 {
+        x = (x &* 6364136223846793005 &+ i) ^ (x >> 7)
+    }
+
+    return x
+}
+
+@inline(never)
+fn work(_ seed: Int) -> Int {
+    return churn(seed) ^ 1
+}
+
+@main
+fn main() async {
+    let sleeper = Task.spawn { _ = try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+    print("busy")
+    try! Console.flush()
+    var total = 0
+    _ = sleeper
+    while true {
+        total = total ^ work(total)
+    }
+}
+//--- sample.py
+import json, subprocess, sys
+
+sable, pid, more = sys.argv[1], sys.argv[2], sys.argv[3:]
+done = subprocess.run([sable, "diag", "trace", pid, "--duration", "0.3", "--sample-every", "5", "-o", "trace.json", "--samples", "samples.json", *more],
+                      capture_output=True, text=True)
+if done.returncode != 0:
+    sys.exit(done.stderr)
+with open("samples.json", encoding="utf-8") as f:
+    scope = json.load(f)
+frames = [frame["name"].split(" ")[0] for frame in scope["shared"]["frames"]]
+stacks = [[frames[frame] for frame in stack] for stack in scope["profiles"][0]["samples"]]
+own = [stack for stack in stacks if any("Busy." in name for name in stack)]
+called = all([name.split(".")[-1] for name in stack if name.endswith((".work", ".churn"))] in (["work", "churn"], ["work"], []) for stack in own)
+if more:
+    print("others too:", len(stacks) > len(own))
+elif own and len(own) == len(stacks):
+    print("the program's alone, each caller once:", called)
+else:
+    print(f"{len(own)} of {len(stacks)} samples are the program's")

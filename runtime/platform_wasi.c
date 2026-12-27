@@ -69,8 +69,12 @@ static bool copy_if_mapped(void *to, const void *from, size_t size) {
     return true;
 }
 
-static void each_thread_frames(void (*told)(void **frames, int count)) {
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
     (void)told;
+}
+
+__attribute__((unused)) static void serves_tool(bool serves) {
+    (void)serves;
 }
 
 _Noreturn static void stop_at_once(int status) {

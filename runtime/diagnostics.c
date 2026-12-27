@@ -136,6 +136,27 @@ void sable_diagnostics_event(const SableString *fields) {
     free(line.bytes);
 }
 
+// without_link, for the tests: the frames as the digits of a hexadecimal
+// number, the innermost first, and those that are left.
+int64_t sable_diagnostics_frames_for_tests(int64_t digits, int64_t link, bool within) {
+    void *frames[16];
+    int count = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        uintptr_t digit = (uintptr_t)((uint64_t)digits >> shift) & 15;
+        if (digit != 0 || count > 0) {
+            frames[count++] = (void *)digit;
+        }
+    }
+
+    count = without_link(frames, count, (const void *)(uintptr_t)link, within);
+    int64_t left = 0;
+    for (int i = 0; i < count; i++) {
+        left = left * 16 + (int64_t)(uintptr_t)frames[i];
+    }
+
+    return left;
+}
+
 #if SABLE_RUNTIME_STANDARD
 // ---- Samples ---------------------------------------------------------------
 
@@ -143,7 +164,9 @@ void sable_diagnostics_event(const SableString *fields) {
 // its own takes the frames of every other thread every so often
 // (each_thread_frames, as the watchdog does) and keeps them as addresses:
 // "sample", the time in microseconds, and the frames, the innermost first,
-// in hexadecimal, tab-separated. They are named once each as the trace
+// in hexadecimal, tab-separated; "waiting" in place of "sample" for a thread
+// that was blocked in the system, or is the runtime's own for the tool
+// (each_thread_frames). They are named once each as the trace
 // stops ("frame", the address, its name). Every thread is sampled, waiting
 // or not: what each is in, by the clock.
 //
@@ -162,10 +185,10 @@ static int64_t trace_taken;            // when what was kept was last taken: 0 f
 
 static int64_t trace_round;            // when the samples being taken were, in microseconds
 
-static void sample_told(void **frames, int count) {
+static void sample_told(void **frames, int count, bool waits) {
     char text[40];
     Buffer line = { 0 };
-    snprintf(text, sizeof text, "sample\t%lld", (long long)trace_round);
+    snprintf(text, sizeof text, "%s\t%lld", waits ? "waiting" : "sample", (long long)trace_round);
     buffer_text(&line, text);
     for (int i = 0; i < count; i++) {
         snprintf(text, sizeof text, "\t%llx", (unsigned long long)(uintptr_t)frames[i]);
@@ -197,6 +220,7 @@ static void trace_forget(void) {
 
 static void trace_run(void *argument) {
     (void)argument;
+    serves_tool(true);
     int64_t next = 0; // the next sample's time
     mutex_lock(&trace_mutex);
     while (__atomic_load_n(&events_on, __ATOMIC_ACQUIRE)) {
@@ -229,6 +253,7 @@ static void trace_run(void *argument) {
         mutex_lock(&trace_mutex);
     }
 
+    serves_tool(false);
     trace_watched = false;
     condition_broadcast(&trace_changed);
     mutex_unlock(&trace_mutex);
@@ -353,13 +378,14 @@ static void samples_write(Buffer *out, Buffer taken) {
 // ---- Threads ---------------------------------------------------------------
 
 // Every thread's frames but the endpoint's, named: "thread" and its number
-// among them, then a "frame" line for each, the innermost first.
+// among them, and "waiting" after it for one that is (each_thread_frames),
+// then a "frame" line for each, the innermost first.
 static Buffer *threads_out;
 static int threads_told;
 
-static void thread_told(void **frames, int count) {
+static void thread_told(void **frames, int count, bool waits) {
     char line[48];
-    snprintf(line, sizeof line, "thread\t%d\n", threads_told++);
+    snprintf(line, sizeof line, "thread\t%d%s\n", threads_told++, waits ? "\twaiting" : "");
     buffer_text(threads_out, line);
     for (int i = 0; i < count; i++) {
         char name[600];
@@ -540,6 +566,7 @@ static void diagnostics_answer(intptr_t connection) {
 // is out of descriptors, it is tried again after a while, longer each time.
 static void diagnostics_serve(void *argument) {
     (void)argument;
+    serves_tool(true);
     const int64_t least = 1000000, most = 1000000000;
     int64_t pause = least;
     for (;;) {

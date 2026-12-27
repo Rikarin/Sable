@@ -708,6 +708,9 @@ static bool copy_if_mapped(void *to, const void *from, size_t size) {
 // its threads to stop by it). One at a time, each given a while to answer.
 static void *told_frames[BACKTRACE_DEPTH + 2];
 static void *told_at; // where it was: a function with no frame of its own is in no walk of them
+#if defined(__APPLE__) && defined(__aarch64__)
+static void *told_link; // what the link register held, which the walk begins with
+#endif
 static int told_count;
 static int told_state; // 0 unasked, 1 asked, 2 answered
 
@@ -720,6 +723,7 @@ static void tell_frames(int number, siginfo_t *info, void *pointer) {
         told_count = backtrace(told_frames, BACKTRACE_DEPTH + 2);
 #if defined(__APPLE__) && defined(__aarch64__)
         told_at = (void *)__darwin_arm_thread_state64_get_pc(context->uc_mcontext->__ss);
+        told_link = (void *)__darwin_arm_thread_state64_get_lr(context->uc_mcontext->__ss);
 #elif defined(__APPLE__) && defined(__x86_64__)
         told_at = (void *)context->uc_mcontext->__ss.__rip;
 #elif defined(__linux__) && defined(__aarch64__)
@@ -736,11 +740,29 @@ static void tell_frames(int number, siginfo_t *info, void *pointer) {
     errno = error;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+// Whether both are in one function, neither being the start of the next.
+static bool in_one_function(const void *a, const void *b) {
+    Dl_info of_a, of_b;
+    if (dladdr(a, &of_a) == 0 || dladdr(b, &of_b) == 0 || of_a.dli_fbase != of_b.dli_fbase) {
+        return false;
+    }
+
+    const void *start = function_start_in((const struct mach_header_64 *)of_a.dli_fbase, a);
+    if (start == NULL) {
+        start = _Unwind_FindEnclosingFunction((void *)a);
+        return start != NULL && start == _Unwind_FindEnclosingFunction((void *)b);
+    }
+
+    return start == function_start_in((const struct mach_header_64 *)of_b.dli_fbase, b);
+}
+#endif
+
 // What the thread asked answers, told on: where it was in place of the
 // handler's own frame and the one the system calls a handler by, unless it
 // follows those by itself. (A frame is an address after a call: name_frame
 // looks a byte back.)
-static void tell_thread(void (*told)(void **frames, int count)) {
+static void tell_thread(void (*told)(void **frames, int count, bool waits), bool waits) {
     for (int tries = 0; tries < 200; tries++) {
         if (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == 2) {
             void **frames = told_frames + 2;
@@ -750,12 +772,18 @@ static void tell_thread(void (*told)(void **frames, int count)) {
                 count = count < BACKTRACE_DEPTH ? count + 1 : count;
             }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+            // The return address, less one, is in the call it is after.
+            bool within = count > 1 && frames[1] == told_link && (count == 2 || frames[2] != told_link)
+                && in_one_function(told_at, (const char *)told_link - 1);
+            count = without_link(frames, count, told_link, within);
+#endif
             if (told_at != NULL) {
                 *frames = (char *)told_at + 1;
             }
 
             if (count > 0) {
-                told(frames, count);
+                told(frames, count, waits);
             }
 
             break;
@@ -767,7 +795,55 @@ static void tell_thread(void (*told)(void **frames, int count)) {
     __atomic_store_n(&told_state, 0, __ATOMIC_RELEASE);
 }
 
-static void each_thread_frames(void (*told)(void **frames, int count)) {
+// The threads that serve a tool, by the system's name for each (its id on
+// Linux, the pthread_t on macOS): the endpoint's, and what a trace starts.
+static uintptr_t tool_threads[4];
+
+static void serves_tool(bool serves) {
+#if defined(__APPLE__)
+    uintptr_t own = (uintptr_t)pthread_self();
+#else
+    uintptr_t own = (uintptr_t)syscall(SYS_gettid);
+#endif
+    for (size_t i = 0; i < sizeof tool_threads / sizeof tool_threads[0]; i++) {
+        uintptr_t before = serves ? 0 : own;
+        if (__atomic_compare_exchange_n(&tool_threads[i], &before, serves ? own : 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
+
+static bool is_tool_thread(uintptr_t thread) {
+    for (size_t i = 0; i < sizeof tool_threads / sizeof tool_threads[0]; i++) {
+        if (__atomic_load_n(&tool_threads[i], __ATOMIC_ACQUIRE) == thread) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+#if !defined(__APPLE__)
+// Whether a thread is blocked in the system, asked before it is sent the
+// signal that wakes it: its state in /proc, after its name, which may hold
+// any character, a ')' too.
+static bool thread_waits(const char *id) {
+    char path[64], text[256];
+    snprintf(path, sizeof path, "/proc/self/task/%.20s/stat", id);
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0) {
+        return false;
+    }
+
+    ssize_t count = read(file, text, sizeof text - 1);
+    close(file);
+    text[count > 0 ? count : 0] = '\0';
+    const char *end = strrchr(text, ')');
+    return end != NULL && end[1] == ' ' && (end[2] == 'S' || end[2] == 'D');
+}
+#endif
+
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
     struct sigaction action, before;
     memset(&action, 0, sizeof action);
     action.sa_sigaction = tell_frames;
@@ -787,9 +863,15 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
         for (mach_msg_type_number_t i = 0; i < count; i++) {
             pthread_t thread = pthread_from_mach_thread_np(threads[i]);
             if (thread != NULL && !pthread_equal(thread, pthread_self())) {
+                // Asked before the signal, which wakes it.
+                thread_basic_info_data_t state;
+                mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT;
+                bool waits = is_tool_thread((uintptr_t)thread)
+                    || (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&state, &size) == KERN_SUCCESS
+                        && (state.run_state == TH_STATE_WAITING || state.run_state == TH_STATE_UNINTERRUPTIBLE));
                 __atomic_store_n(&told_state, 1, __ATOMIC_RELEASE);
                 if (pthread_kill(thread, SIGURG) == 0) {
-                    tell_thread(told);
+                    tell_thread(told, waits);
                 }
             }
 
@@ -806,9 +888,10 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
         while ((entry = readdir(threads)) != NULL) {
             long id = strtol(entry->d_name, NULL, 10);
             if (id > 0 && id != own) {
+                bool waits = is_tool_thread((uintptr_t)id) || thread_waits(entry->d_name);
                 __atomic_store_n(&told_state, 1, __ATOMIC_RELEASE);
                 if (syscall(SYS_tgkill, (long)getpid(), id, (long)SIGURG) == 0) {
-                    tell_thread(told);
+                    tell_thread(told, waits);
                 }
             }
         }

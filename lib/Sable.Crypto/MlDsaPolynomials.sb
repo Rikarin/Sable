@@ -4,16 +4,19 @@ module Sable.Crypto
 // coefficients modulo q = 8380417, each an I32 at an address, 1024 bytes a
 // polynomial. Products are in Montgomery's form, R = 2^32, and reduced as the
 // reference implementation of CRYSTALS-Dilithium does; nothing branches on, or
-// is indexed by, a coefficient.
-
-/// The modulus.
-let mlDsaQ: I32 = 8380417
+// is indexed by, a coefficient. As ML-KEM's, the loops are over whole vectors
+// or are left to the compiler to make so, and their addresses are unchecked.
 
 /// The bytes of a polynomial.
 let mlDsaPolynomialBytes = 1024
 
-/// ζ^BitRev8(i) · R mod q for i below 256, ζ = 1753, centered: the NTT's factors.
-let mlDsaZetas: I32[] = mlDsaMakeZetas()
+/// ζ^BitRev8(i) · R mod q for i below 256, ζ = 1753, centered: the NTT's
+/// factors, each an I32 at an address.
+let mlDsaZetas: Int = constantTable(mlDsaMakeZetas().map { $0 unchecked as U32 })
+
+/// The same negated, from the last to the first, as the inverse transform
+/// takes them.
+let mlDsaInverseZetas: Int = constantTable(U32[](mlDsaMakeZetas().reversed().map { (0 &- $0) unchecked as U32 }))
 
 fn mlDsaMakeZetas() -> I32[] {
     let q: I64 = 8380417
@@ -42,365 +45,496 @@ fn mlDsaMakeZetas() -> I32[] {
     return zetas
 }
 
-/// a·R⁻¹ mod q, between -q and q, for a between -q·2^31 and q·2^31.
+/// Four products of 64 bits, or what they are made of.
+alias WideLanes = SIMD<I64, 4>
+
+/// The low 32 bits of each lane, with their sign.
 @inline(always)
-fn mlDsaMontgomery(_ a: I64) -> I32 {
-    let t = I64((a &* 58728449) unchecked as I32)
-    return ((a &- t &* 8380417) >> 32) unchecked as I32
+fn mlDsaLow(_ a: WideLanes) -> WideLanes {
+    let bits = WideLanes(repeating: 32)
+    return (a << bits) >> bits
 }
 
-/// a·b·R⁻¹ mod q.
+/// a·R⁻¹ mod q in the lanes' high halves, for a between -q·2^31 and q·2^31.
 @inline(always)
-fn mlDsaMultiply(_ a: I32, _ b: I32) -> I32 {
-    return mlDsaMontgomery(I64(a) &* I64(b))
+fn mlDsaMontgomery(_ a: WideLanes) -> WideLanes {
+    let t = mlDsaLow(a) &* WideLanes(repeating: 58728449)
+    return a &- mlDsaLow(t) &* WideLanes(repeating: 8380417)
+}
+
+/// a·b·R⁻¹ mod q, between -q and q, where the products are between -q·2^31
+/// and q·2^31.
+@inline(always)
+fn mlDsaMultiply(_ a: Lanes8, _ b: Lanes8) -> Lanes8 {
+    #if arch(x86_64)
+    // Of the even lanes and of the odd, as the processor multiplies.
+    let bits = WideLanes(repeating: 32)
+    let evenA = WideLanes.reinterpreting(a)
+    let evenB = WideLanes.reinterpreting(b)
+    let even = mlDsaMontgomery(mlDsaLow(evenA) &* mlDsaLow(evenB))
+    let odd = mlDsaMontgomery((evenA >> bits) &* (evenB >> bits))
+    let high = WideLanes(repeating: 0xFFFFFFFF) << bits
+    return .reinterpreting(((even >> bits) & ~high) | (odd & high))
+    #else
+    let bits = WideLanes(repeating: 32)
+    let low = mlDsaMontgomery(WideLanes.converting(SIMD<I32, 4>.lowHalf(of: a)) &* WideLanes.converting(SIMD<I32, 4>.lowHalf(of: b)))
+    let high = mlDsaMontgomery(WideLanes.converting(SIMD<I32, 4>.highHalf(of: a)) &* WideLanes.converting(SIMD<I32, 4>.highHalf(of: b)))
+    return .concat(SIMD<I32, 4>.converting(low >> bits), SIMD<I32, 4>.converting(high >> bits))
+    #endif
 }
 
 /// a mod q, between -6283009 and 6283007, for a up to 2^31 - 2^22.
 @inline(always)
-fn mlDsaReduce32(_ a: I32) -> I32 {
-    let t = (a &+ (1 << 22)) >> 23
-    return a &- t &* 8380417
+fn mlDsaReduce32(_ a: Lanes8) -> Lanes8 {
+    let t = (a &+ Lanes8(repeating: 1 << 22)) >> Lanes8(repeating: 23)
+    return a &- t &* Lanes8(repeating: 8380417)
 }
 
-/// a + q if a is negative.
+/// All ones in the lanes that are below zero, and zero in the others.
 @inline(always)
-fn mlDsaAddQ(_ a: I32) -> I32 {
-    return a &+ (Native.maskIfNegative(a) & 8380417)
+fn negativeLanes(_ a: Lanes8) -> Lanes8 {
+    return a >> Lanes8(repeating: 31)
 }
 
 /// a mod q, from 0 to q.
 @inline(always)
-fn mlDsaFreeze(_ a: I32) -> I32 {
-    return mlDsaAddQ(mlDsaReduce32(a))
+fn mlDsaFreeze(_ a: Lanes8) -> Lanes8 {
+    let reduced = mlDsaReduce32(a)
+    return reduced &+ (negativeLanes(reduced) & Lanes8(repeating: 8380417))
 }
 
-@inline(always)
-unsafe fn mlDsaLoad(_ poly: Int, _ i: Int) -> I32 {
-    return RawPtr<I32>(address: poly).load(at: i)
-}
-
-@inline(always)
-unsafe fn mlDsaStore(_ poly: Int, _ i: Int, _ value: I32) {
-    RawPtr<I32>(address: poly).store(value, at: i)
-}
-
+/// Each coefficient reduced, as mlDsaReduce32 does.
+@vectorized
 unsafe fn mlDsaReducePolynomial(_ poly: Int) {
-    var i = 0
-    while i < 256 {
-        mlDsaStore(poly, i, mlDsaReduce32(mlDsaLoad(poly, i)))
-        i += 1
+    var at = poly
+    while at < poly &+ 1024 {
+        storeLanes(mlDsaReduce32(loadLanes(at)), at)
+        at = at &+ 32
     }
 }
 
-/// r = a + b.
-unsafe fn mlDsaAdd(_ r: Int, _ a: Int, _ b: Int) {
-    var i = 0
-    while i < 256 {
-        mlDsaStore(r, i, mlDsaLoad(a, i) &+ mlDsaLoad(b, i))
-        i += 1
+/// Each coefficient from 0 to q.
+@vectorized
+unsafe fn mlDsaFreezePolynomial(_ poly: Int) {
+    var at = poly
+    while at < poly &+ 1024 {
+        storeLanes(mlDsaFreeze(loadLanes(at)), at)
+        at = at &+ 32
     }
 }
 
-/// r = a - b.
-unsafe fn mlDsaSubtract(_ r: Int, _ a: Int, _ b: Int) {
+/// r += a.
+@vectorized
+unsafe fn mlDsaAdd(_ r: Int, _ a: Int) {
     var i = 0
-    while i < 256 {
-        mlDsaStore(r, i, mlDsaLoad(a, i) &- mlDsaLoad(b, i))
-        i += 1
+    while i < 1024 {
+        storeLanes(loadLanes(r &+ i) &+ loadLanes(a &+ i), r &+ i)
+        i = i &+ 32
+    }
+}
+
+/// r -= a.
+@vectorized
+unsafe fn mlDsaSubtract(_ r: Int, _ a: Int) {
+    var i = 0
+    while i < 1024 {
+        storeLanes(loadLanes(r &+ i) &- loadLanes(a &+ i), r &+ i)
+        i = i &+ 32
     }
 }
 
 /// The number-theoretic transform in place (Algorithm 41), its output in
 /// bit-reversed order, not reduced.
+@vectorized
 unsafe fn mlDsaNtt(_ poly: Int) {
-    var k = 0
-    var length = 128
-    while length > 0 {
-        var start = 0
-        while start < 256 {
-            k += 1
-            let zeta = mlDsaZetas[k]
-            var j = start
-            while j < start + length {
-                let t = mlDsaMultiply(zeta, mlDsaLoad(poly, j + length))
-                let a = mlDsaLoad(poly, j)
-                mlDsaStore(poly, j + length, a &- t)
-                mlDsaStore(poly, j, a &+ t)
-                j += 1
+    let end = poly &+ 1024
+    var zetas = mlDsaZetas &+ 4
+    var length = 512
+    while length >= 32 {
+        var start = poly
+        while start < end {
+            let zeta = Lanes8(repeating: load32(zetas) unchecked as I32)
+            zetas = zetas &+ 4
+            var at = start
+            while at < start &+ length {
+                let t = mlDsaMultiply(loadLanes(at &+ length), zeta)
+                let a = loadLanes(at)
+                storeLanes(a &- t, at &+ length)
+                storeLanes(a &+ t, at)
+                at = at &+ 32
             }
 
-            start += 2 * length
+            start = start &+ 2 &* length
         }
 
         length >>= 1
     }
+
+    // Of four coefficients, of two and of one, sixteen at a time.
+    var at = poly
+    while at < end {
+        let (a, b) = swapHalves(loadLanes(at), loadLanes(at &+ 32))
+        let t = mlDsaMultiply(b, twoFactors(zetas))
+        let (x, y) = swapHalves(a &+ t, a &- t)
+        storeLanes(x, at)
+        storeLanes(y, at &+ 32)
+        zetas = zetas &+ 8
+        at = at &+ 64
+    }
+
+    at = poly
+    while at < end {
+        let (a, b) = unzipPairs(loadLanes(at), loadLanes(at &+ 32))
+        let t = mlDsaMultiply(b, fourFactors(zetas))
+        let (x, y) = zipPairs(a &+ t, a &- t)
+        storeLanes(x, at)
+        storeLanes(y, at &+ 32)
+        zetas = zetas &+ 16
+        at = at &+ 64
+    }
+
+    at = poly
+    while at < end {
+        let (a, b) = Lanes8.unzip(loadLanes(at), loadLanes(at &+ 32))
+        let t = mlDsaMultiply(b, loadLanes(zetas))
+        let (x, y) = Lanes8.zip(a &+ t, a &- t)
+        storeLanes(x, at)
+        storeLanes(y, at &+ 32)
+        zetas = zetas &+ 32
+        at = at &+ 64
+    }
 }
 
 /// The inverse transform in place (Algorithm 42), times R: of a product of
-/// two transforms, the product itself.
+/// two transforms, reduced, the product itself.
+@vectorized
 unsafe fn mlDsaInverseNtt(_ poly: Int) {
-    var k = 256
-    var length = 1
-    while length < 256 {
-        var start = 0
-        while start < 256 {
-            k -= 1
-            let zeta = 0 &- mlDsaZetas[k]
-            var j = start
-            while j < start + length {
-                let t = mlDsaLoad(poly, j)
-                let u = mlDsaLoad(poly, j + length)
-                mlDsaStore(poly, j, t &+ u)
-                mlDsaStore(poly, j + length, mlDsaMultiply(zeta, t &- u))
-                j += 1
+    let end = poly &+ 1024
+    var zetas = mlDsaInverseZetas
+    var at = poly
+    while at < end {
+        let (a, b) = Lanes8.unzip(loadLanes(at), loadLanes(at &+ 32))
+        let (x, y) = Lanes8.zip(a &+ b, mlDsaMultiply(a &- b, loadLanes(zetas)))
+        storeLanes(x, at)
+        storeLanes(y, at &+ 32)
+        zetas = zetas &+ 32
+        at = at &+ 64
+    }
+
+    at = poly
+    while at < end {
+        let (a, b) = unzipPairs(loadLanes(at), loadLanes(at &+ 32))
+        let (x, y) = zipPairs(a &+ b, mlDsaMultiply(a &- b, fourFactors(zetas)))
+        storeLanes(x, at)
+        storeLanes(y, at &+ 32)
+        zetas = zetas &+ 16
+        at = at &+ 64
+    }
+
+    at = poly
+    while at < end {
+        let (a, b) = swapHalves(loadLanes(at), loadLanes(at &+ 32))
+        let (x, y) = swapHalves(a &+ b, mlDsaMultiply(a &- b, twoFactors(zetas)))
+        storeLanes(x, at)
+        storeLanes(y, at &+ 32)
+        zetas = zetas &+ 8
+        at = at &+ 64
+    }
+
+    var length = 32
+    while length <= 512 {
+        var start = poly
+        while start < end {
+            let zeta = Lanes8(repeating: load32(zetas) unchecked as I32)
+            zetas = zetas &+ 4
+            at = start
+            while at < start &+ length {
+                let a = loadLanes(at)
+                let b = loadLanes(at &+ length)
+                storeLanes(a &+ b, at)
+                storeLanes(mlDsaMultiply(a &- b, zeta), at &+ length)
+                at = at &+ 32
             }
 
-            start += 2 * length
+            start = start &+ 2 &* length
         }
 
         length <<= 1
     }
 
-    var i = 0
-    while i < 256 {
-        mlDsaStore(poly, i, mlDsaMultiply(41978, mlDsaLoad(poly, i)))
-        i += 1
+    at = poly
+    while at < end {
+        storeLanes(mlDsaMultiply(loadLanes(at), Lanes8(repeating: 41978)), at)
+        at = at &+ 32
     }
 }
 
 /// r = a·b, of transforms, times R⁻¹.
+@vectorized
 unsafe fn mlDsaPointwise(_ r: Int, _ a: Int, _ b: Int) {
     var i = 0
-    while i < 256 {
-        mlDsaStore(r, i, mlDsaMultiply(mlDsaLoad(a, i), mlDsaLoad(b, i)))
-        i += 1
+    while i < 1024 {
+        storeLanes(mlDsaMultiply(loadLanes(a &+ i), loadLanes(b &+ i)), r &+ i)
+        i = i &+ 32
     }
 }
 
-/// r = Σ a[i]·b[i] over 'count' transforms, times R⁻¹.
+/// r = Σ a[i]·b[i] over 'count' transforms, eight at most, times R⁻¹ and
+/// reduced.
+@vectorized
 unsafe fn mlDsaDot(_ r: Int, _ a: Int, _ b: Int, count: Int) {
     var i = 0
-    while i < 256 {
-        var sum: I64 = 0
-        var j = 0
-        while j < count {
-            sum = sum &+ I64(mlDsaMultiply(mlDsaLoad(a + j * mlDsaPolynomialBytes, i), mlDsaLoad(b + j * mlDsaPolynomialBytes, i)))
-            j += 1
+    while i < 1024 {
+        var sum = Lanes8(repeating: 0)
+        var at = i
+        while at < i &+ 1024 &* count {
+            sum = sum &+ mlDsaMultiply(loadLanes(a &+ at), loadLanes(b &+ at))
+            at = at &+ 1024
         }
 
-        mlDsaStore(r, i, mlDsaReduce32(sum unchecked as I32))
-        i += 1
+        storeLanes(mlDsaReduce32(sum), r &+ i)
+        i = i &+ 32
     }
 }
 
 /// Whether a coefficient is at least the bound in absolute value, its
 /// polynomials reduced: all ones if one is, and zero if none, by no branch.
+@vectorized
 unsafe fn mlDsaExceeds(_ poly: Int, count: Int, bound: I32) -> I32 {
-    var over: I32 = 0
-    var i = 0
-    while i < 256 * count {
-        let a = mlDsaLoad(poly, i)
-        over = over | (bound &- 1 &- a) | (bound &- 1 &+ a)
-        i += 1
+    let most = Lanes8(repeating: bound &- 1)
+    var over = Lanes8(repeating: 0)
+    var at = poly
+    while at < poly &+ 1024 &* count {
+        let a = loadLanes(at)
+        over = over | (most &- a) | (most &+ a)
+        at = at &+ 32
     }
 
-    return Native.maskIfNegative(over)
+    return Native.maskIfNegative(over.reduceOr())
 }
 
-/// A transform sampled from SHAKE128(ρ ‖ s ‖ r) (Algorithm 30), whose
-/// coefficients are below q: what is read and refused is of ρ, public.
-unsafe fn mlDsaSampleNtt(_ poly: Int, _ rho: U8[:], _ s: Int, _ r: Int) {
-    var shake = Shake128()
-    shake.update(rho)
-    shake.update([s unchecked as U8, r unchecked as U8])
-    var reader = shake.reader()
-    var count = 0
-    while count < 256 {
-        let block = reader.read(count: 168)
-        var i = 0
-        while i < 168 && count < 256 {
-            let value = I32(block[i]) | (I32(block[i + 1]) << 8) | ((I32(block[i + 2]) & 0x7F) << 16)
-            if value < mlDsaQ {
-                mlDsaStore(poly, count, value)
-                count += 1
-            }
-
-            i += 3
-        }
+/// Coefficients below q of a block of SHAKE128's output at an address, 168
+/// bytes, added to a transform that has so many (Algorithm 30), until it has
+/// 256: how many it has then. What is read and refused is of ρ, public.
+unsafe fn mlDsaAccept(_ poly: Int, _ block: Int, _ held: Int) -> Int {
+    // One refused is written over.
+    var count = held
+    var at = block
+    while at < block &+ 168 && count < 256 {
+        let value = (load32(at) unchecked as I32) & 0x7FFFFF
+        storeCoefficient(poly, count, value)
+        count = count &- (Native.maskIfNegative(value &- 8380417) unchecked as Int)
+        at = at &+ 3
     }
+
+    return count
 }
 
 /// A polynomial of coefficients from -η to η, from SHAKE256(ρ′ ‖ n)
-/// (Algorithm 31). Which half-bytes are refused shows in the time taken;
-/// those taken do not, as FIPS 204 allows.
-unsafe fn mlDsaSampleBounded(_ poly: Int, _ seed: U8[:], _ n: Int, eta: Int) {
-    var shake = Shake256()
-    shake.update(seed)
-    shake.update([n unchecked as U8, (n >> 8) unchecked as U8])
-    var reader = shake.reader()
+/// (Algorithm 31), ρ′ 64 bytes at an address. Which half-bytes are refused
+/// shows in the time taken; those taken do not, as FIPS 204 allows.
+/// 'sponge' has room for a WorkSponge.
+unsafe fn mlDsaSampleBounded(_ poly: Int, _ seed: Int, _ n: Int, eta: Int, sponge: Int) {
+    var shake = WorkSponge(at: sponge, rate: 136)
+    shake.absorb(seed, count: 64)
+    shake.absorb(byte: n unchecked as U8)
+    shake.absorb(byte: (n >> 8) unchecked as U8)
+    shake.finish(suffix: 0x1F)
+    let most: I32 = eta == 2 ? 15 : 9
     var count = 0
-    while count < 256 {
-        var block = reader.read(count: 136)
+    while true {
         var i = 0
-        while i < 136 && count < 256 {
-            let low = I32(block[i] & 15)
-            let high = I32(block[i] >> 4)
-            if eta == 2 {
-                if low < 15 {
-                    mlDsaStore(poly, count, 2 &- (low &- ((low &* 205) >> 10) &* 5))
-                    count += 1
-                }
-
-                if high < 15 && count < 256 {
-                    mlDsaStore(poly, count, 2 &- (high &- ((high &* 205) >> 10) &* 5))
-                    count += 1
-                }
-            } else {
-                if low < 9 {
-                    mlDsaStore(poly, count, 4 &- low)
-                    count += 1
-                }
-
-                if high < 9 && count < 256 {
-                    mlDsaStore(poly, count, 4 &- high)
-                    count += 1
-                }
-            }
-
-            i += 1
+        while i < 272 && count < 256 {
+            let half = I32((load8(sponge &+ (i >> 1)) >> (i % 2 == 0 ? 0 : 4)) & 15)
+            let value = eta == 2 ? 2 &- (half &- ((half &* 205) >> 10) &* 5) : 4 &- half
+            storeCoefficient(poly, count, value)
+            count = count &- (Native.maskIfNegative(half &- most) unchecked as Int)
+            i = i &+ 1
         }
 
-        block.zeroSecurely()
+        if count == 256 {
+            return
+        }
+
+        shake.next()
     }
 }
 
-/// The challenge of c̃ (Algorithm 29): τ coefficients ±1, the rest 0. c̃ is
-/// a signature's, public.
-unsafe fn mlDsaSampleInBall(_ poly: Int, _ commitment: U8[:], tau: Int) {
+/// The challenge of c̃ (Algorithm 29), so many bytes at an address: τ
+/// coefficients ±1, the rest 0. c̃ is a signature's, public. 'sponge' has
+/// room for a WorkSponge.
+unsafe fn mlDsaSampleInBall(_ poly: Int, _ commitment: Int, count: Int, tau: Int, sponge: Int) {
     Native.zero(poly, mlDsaPolynomialBytes)
-    var shake = Shake256()
-    shake.update(commitment)
-    var reader = shake.reader()
-    var block = reader.read(count: 136)
-    var signs = block.readU64(at: 0, endian: .Little)
+    var shake = WorkSponge(at: sponge, rate: 136)
+    shake.absorb(commitment, count: count)
+    shake.finish(suffix: 0x1F)
+    var signs = load64(sponge)
     var at = 8
     var i = 256 - tau
     while i < 256 {
         var j = 0
         while true {
             if at == 136 {
-                block = reader.read(count: 136)
+                shake.next()
                 at = 0
             }
 
-            j = Int(block[at])
+            j = Int(load8(sponge &+ at))
             at += 1
             if j <= i {
                 break
             }
         }
 
-        mlDsaStore(poly, i, mlDsaLoad(poly, j))
-        mlDsaStore(poly, j, 1 &- 2 &* I32(signs & 1))
+        storeCoefficient(poly, i, loadCoefficient(poly, j))
+        storeCoefficient(poly, j, 1 &- 2 &* I32(signs & 1))
         signs >>= 1
         i += 1
     }
 }
 
-/// Power2Round (Algorithm 35) of each coefficient from 0 to q: t1 into
-/// 'high' and t0 into 'low'.
-unsafe fn mlDsaPower2Round(_ high: Int, _ low: Int, _ poly: Int) {
+/// Power2Round (Algorithm 35) of each coefficient, from 0 to q: t1 in its
+/// place and t0 into 'low'.
+@vectorized
+unsafe fn mlDsaPower2Round(_ poly: Int, _ low: Int) {
+    let bits = Lanes8(repeating: 13)
     var i = 0
-    while i < 256 {
-        let a = mlDsaLoad(poly, i)
-        let a1 = (a &+ (1 << 12) &- 1) >> 13
-        mlDsaStore(high, i, a1)
-        mlDsaStore(low, i, a &- (a1 << 13))
-        i += 1
+    while i < 1024 {
+        let a = loadLanes(poly &+ i)
+        let a1 = (a &+ Lanes8(repeating: 4095)) >> bits
+        storeLanes(a1, poly &+ i)
+        storeLanes(a &- (a1 << bits), low &+ i)
+        i = i &+ 32
     }
 }
 
-/// Decompose (Algorithm 36) of a coefficient from 0 to q, for 2γ₂ of
+/// Decompose (Algorithm 36) of coefficients from 0 to q, for 2γ₂ of
 /// (q - 1)/16 or (q - 1)/44: r1 and r0.
 @inline(always)
-fn mlDsaDecompose(_ a: I32, gamma2: I32) -> (I32, I32) {
-    var a1 = (a &+ 127) >> 7
+fn mlDsaDecompose(_ a: Lanes8, gamma2: I32) -> (Lanes8, Lanes8) {
+    let t = (a &+ Lanes8(repeating: 127)) >> Lanes8(repeating: 7)
+    var a1 = Lanes8(repeating: 0)
     if gamma2 == 261888 {
-        a1 = ((a1 &* 1025 &+ (1 << 21)) >> 22) & 15
+        a1 = ((t &* Lanes8(repeating: 1025) &+ Lanes8(repeating: 1 << 21)) >> Lanes8(repeating: 22)) & Lanes8(repeating: 15)
     } else {
-        a1 = (a1 &* 11275 &+ (1 << 23)) >> 24
-        a1 = a1 ^ (Native.maskIfNegative(43 &- a1) & a1)
+        a1 = (t &* Lanes8(repeating: 11275) &+ Lanes8(repeating: 1 << 23)) >> Lanes8(repeating: 24)
+        a1 = a1 & ~negativeLanes(Lanes8(repeating: 43) &- a1)
     }
 
-    var a0 = a &- a1 &* 2 &* gamma2
-    a0 = a0 &- (Native.maskIfNegative(4190208 &- a0) & 8380417)
-    return (a1, a0)
+    let a0 = a &- a1 &* Lanes8(repeating: 2 &* gamma2)
+    return (a1, a0 &- (negativeLanes(Lanes8(repeating: 4190208) &- a0) & Lanes8(repeating: 8380417)))
 }
 
-/// UseHint (Algorithm 40) of a coefficient from 0 to q: a hint is a
-/// signature's, public.
-@inline(always)
-fn mlDsaUseHint(_ a: I32, _ hint: Bool, gamma2: I32) -> I32 {
-    let (a1, a0) = mlDsaDecompose(a, gamma2: gamma2)
-    if !hint {
-        return a1
+/// Decompose of each coefficient of so many polynomials, from 0 to q.
+@vectorized
+unsafe fn mlDsaDecomposeAll(_ high: Int, _ low: Int, _ poly: Int, count: Int, gamma2: I32) {
+    var i = 0
+    while i < 1024 &* count {
+        let (a1, a0) = mlDsaDecompose(loadLanes(poly &+ i), gamma2: gamma2)
+        storeLanes(a1, high &+ i)
+        storeLanes(a0, low &+ i)
+        i = i &+ 32
+    }
+}
+
+/// The hints (MakeHint, Algorithm 39) of so many polynomials, 0 or 1, of
+/// w₀ - c·s₂, to which c·t₀ is added, and w₁: how many are 1, by no branch.
+@vectorized
+unsafe fn mlDsaMakeHints(_ hints: Int, _ low: Int, _ product: Int, _ high: Int, count: Int, gamma2: I32) -> I32 {
+    let bound = Lanes8(repeating: gamma2)
+    let zero = Lanes8(repeating: 0)
+    var ones = zero
+    var i = 0
+    while i < 1024 &* count {
+        let a0 = loadLanes(low &+ i) &+ loadLanes(product &+ i)
+        let a1 = loadLanes(high &+ i)
+
+        // Above γ₂, below -γ₂, or -γ₂ itself where w₁ is not zero.
+        let raised = a0 &+ bound
+        let atBound = ~(raised | (zero &- raised))
+        let nonzero = a1 | (zero &- a1)
+        let hint = negativeLanes((bound &- a0) | raised | (atBound & nonzero)) & Lanes8(repeating: 1)
+        storeLanes(hint, hints &+ i)
+        ones = ones &+ hint
+        i = i &+ 32
     }
 
-    if gamma2 == 261888 {
-        return a0 > 0 ? (a1 &+ 1) & 15 : (a1 &- 1) & 15
-    }
+    return ones.reduceAdd()
+}
 
-    if a0 > 0 {
-        return a1 == 43 ? 0 : a1 &+ 1
-    }
+/// UseHint (Algorithm 40) of each coefficient, any mod q, in its place.
+@vectorized
+unsafe fn mlDsaUseHints(_ poly: Int, _ hints: Int, gamma2: I32) {
+    let zero = Lanes8(repeating: 0)
+    var i = 0
+    while i < 1024 {
+        let (a1, a0) = mlDsaDecompose(mlDsaFreeze(loadLanes(poly &+ i)), gamma2: gamma2)
 
-    return a1 == 0 ? 43 : a1 &- 1
+        // One more where r0 is above zero and one less where it is not, of
+        // a hint, modulo 16 or 44.
+        let step = loadLanes(hints &+ i) &* (negativeLanes(zero &- a0) | Lanes8(repeating: 1))
+        let next = a1 &- step
+        if gamma2 == 261888 {
+            storeLanes(next & Lanes8(repeating: 15), poly &+ i)
+        } else {
+            let wrapped = next &+ (negativeLanes(next) & Lanes8(repeating: 44))
+            storeLanes(wrapped & negativeLanes(wrapped &- Lanes8(repeating: 44)), poly &+ i)
+        }
+
+        i = i &+ 32
+    }
 }
 
 /// The coefficients c, each as b + s·c in so many bits, packed, the lowest
 /// first: BitPack (Algorithm 17) with s of -1, SimpleBitPack (Algorithm 16)
-/// with b of 0 and s of 1.
-unsafe fn mlDsaPack(_ poly: Int, _ b: I32, _ s: I32, bits: Int, into bytes: inout U8[]) {
+/// with b of 0 and s of 1; 32 bytes for each bit, at an address.
+unsafe fn mlDsaPack(_ poly: Int, _ b: I32, _ s: I32, bits: Int, to bytes: Int) {
+    let width = bits unchecked as U64
+    let mask: U64 = (1 << width) &- 1
     var buffer: U64 = 0
     var used: U64 = 0
+    var at = bytes
     var i = 0
     while i < 256 {
-        buffer = buffer | ((U64((b &+ s &* mlDsaLoad(poly, i)) unchecked as U32) & ((1 << U64(bits)) &- 1)) << used)
-        used += U64(bits)
-        while used >= 8 {
-            bytes.append(buffer unchecked as U8)
-            buffer >>= 8
-            used -= 8
+        buffer = buffer | ((U64((b &+ s &* loadCoefficient(poly, i)) unchecked as U32) & mask) << used)
+        used = used &+ width
+        if used >= 32 {
+            store32(buffer unchecked as U32, at)
+            at = at &+ 4
+            buffer >>= 32
+            used = used &- 32
         }
 
-        i += 1
+        i = i &+ 1
     }
 }
 
-/// The polynomial packed at an offset as mlDsaPack packs it, each
+/// The polynomial packed at an address as mlDsaPack packs it, each
 /// coefficient s·(v - b) of its bits' value v (BitUnpack, Algorithm 19, and
 /// SimpleBitUnpack, Algorithm 18); a mask of all ones if a value was over
 /// 'most', by no branch.
-unsafe fn mlDsaUnpack(_ poly: Int, _ bytes: U8[:], at start: Int, _ b: I32, _ s: I32, bits: Int, most: I32) -> I32 {
+@discardable
+unsafe fn mlDsaUnpack(_ poly: Int, _ bytes: Int, _ b: I32, _ s: I32, bits: Int, most: I32) -> I32 {
+    let width = bits unchecked as U64
+    let mask: U64 = (1 << width) &- 1
     var buffer: U64 = 0
     var held: U64 = 0
-    var at = start
-    let mask: U64 = (1 << U64(bits)) &- 1
+    var at = bytes
     var over: I32 = 0
     var i = 0
     while i < 256 {
-        while held < U64(bits) {
-            buffer = buffer | (U64(bytes[at]) << held)
-            at += 1
-            held += 8
+        if held < width {
+            buffer = buffer | (U64(load32(at)) << held)
+            at = at &+ 4
+            held = held &+ 32
         }
 
         let value = (buffer & mask) unchecked as I32
-        buffer >>= U64(bits)
-        held -= U64(bits)
+        buffer >>= width
+        held = held &- width
         over = over | (most &- value)
-        mlDsaStore(poly, i, s &* (value &- b))
-        i += 1
+        storeCoefficient(poly, i, s &* (value &- b))
+        i = i &+ 1
     }
 
     return Native.maskIfNegative(over)

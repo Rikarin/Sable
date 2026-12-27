@@ -6631,7 +6631,10 @@ of ChaCha20's and Poly1305's, follow `SABLE_PORTABLE` (`1` none, `avx2` no
 `Aes512` and no AVX-512). BLAKE3 hashes whole chunks,
 their parents and the blocks of its output 4, 8 or 16 side by side
 (`Blake3Lanes.sb`), as wide as the `@vectorized` build is, the chunks where
-the message has them; less than four chunks are done a block at a time. Of the
+the message has them; less than four chunks are done a block at a time. ML-KEM's and
+ML-DSA's transforms are done eight coefficients at a time (`Lanes8`), and
+their matrices, most of the work, are sampled from four SHAKE128s side by side
+with AVX2 or AVX-512 (`LatticeSampling.sb`). Of the
 rest, MD5, BLAKE2b, Argon2id and scrypt are portable only.
 
 AES and its modes are Sable's (`AesInstructions.sb`), by the processor's
@@ -6728,12 +6731,13 @@ table is indexed by a secret anywhere.
   division, and those of `multiplyBase`, `power`, `invert` and the ladder are
   on loop counters, limb counts, allocations and reference counts. It is to be
   looked at again when the barrier or the fields change: `objdump -d` on a
-  program that signs shows it. ML-KEM and ML-DSA were read too, for x86-64
-  (and ML-KEM's encryption for arm64), at `-O2`, `-O3` and `-Os`: what they
-  do to coefficients, to the message's bits and to the hints of a signature
-  not yet given out has no conditional move, no bit test and no branch. The
-  masks there are `Native.maskIfNegative`'s, which hides the number as well as
-  its mask: of `x >> 31` alone, or `0 - bit`, LLVM made a choice. What does
+  program that signs shows it. ML-KEM and ML-DSA were read too, for x86-64 at `-O2`, each
+  build of a `@vectorized` function: what they do to coefficients, to the
+  message's bits and to the hints of a signature not yet given out has no
+  conditional move, no bit test and no branch but on loop counters. It is done
+  in vectors of eight coefficients, whose masks are shifts; where it is of one
+  number, the masks are `Native.maskIfNegative`'s, which hides the number as
+  well as its mask: of `x >> 31` alone, or `0 - bit`, LLVM made a choice. What does
   branch is sampling by rejection, as FIPS 203 and 204 have it, on what is
   thrown away, and writing the hints of a signature that is given out.
 - **ECDSA's nonces** are RFC 6979's with 32 random bytes added (§3.6): neither

@@ -592,9 +592,15 @@ each part once, and an access begins after all of it:
    index out of range trap here, once the arguments are evaluated.
 3. The call runs, and the accesses end.
 
+A subscript that is read is such a call, and its base a value: in `items[f()]`
+`items` is read before `f` is called. Where `f` adds to that array, or stores in
+it, the element is that of the array as it was, and the index of the one just
+added traps. `let i = f()` on a line before reads the new one.
+
 An assignment is the same: the target's objects and indices, the right side,
 then the place, which is stored to. A compound one reads the place after the
-right side as well.
+right side as well. So `items[f()] = x` and `items[f()] += 1`, whose target is a
+place, find the element in the array that `f` leaves.
 
 A place reached through `?.` is asked for its value before anything after the
 `?.` is evaluated: `o?.give(f())` and `d[k]?.append(f())` do not call `f` where

@@ -5,6 +5,7 @@ module TestFailuresTests
 // explicit fail, and are run by those that see how. Run with
 //     tools/stdlib-coverage.sh Sable.Testing
 
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Testing
 
@@ -91,6 +92,10 @@ async fn fails(_held: Held) throws {
             await forAll { (n: Int) in
                 await Task.yield()
                 expect(n < 10)
+            }
+        case "cancellation":
+            forAll(cases: 5) { (_n: Int) in
+                throw CancellationError()
             }
         case "after a property":
             forAll(cases: 5) { (n: Int) in expect(n == n) }
@@ -259,4 +264,49 @@ fn aPropertyLeavesThePanicHook() {
     }
 
     expect(ended == none || ended.errors.contains("<own hook: on purpose>"))
+}
+
+// A body ended by the cancellation of the task it runs in says nothing of its
+// values: the property ends with it (#4155).
+@test
+async fn aCanceledPropertyHasNoCounterexample() {
+    let reached = AsyncSemaphore(permits: 0)
+    let ran = Atomic(0)
+    let task = Task.spawn {
+        await forAll(cases: 10) { (_n: U8) in
+            if ran.add(1) == 2 {
+                reached.release()
+                try await Task.sleep(nanoseconds: .max)
+            }
+        }
+    }
+
+    try! await reached.acquire()
+    task.cancel()
+    await task.value
+    expect(ran.load() == 3 && TestContext.current.failureCount == 0)
+}
+
+// Nor does one that waits for nothing, and one that throws the error with
+// no task canceled fails as with any other.
+@test
+async fn aCancellationErrorIsAFailureWhereNothingWasCanceled() {
+    let ran = Atomic(0)
+    let task = Task.spawn {
+        while !Task.isCanceled {
+            await Task.yield()
+        }
+
+        forAll(cases: 10) { (_n: U8) in
+            ran.add(1)
+            try Task.checkCancellation()
+        }
+    }
+
+    task.cancel()
+    await task.value
+    expect(ran.load() == 1 && TestContext.current.failureCount == 0)
+    if let lines = lines(of: "fails", "cancellation") {
+        expect(lines.contains("helper saw 1, failures 1"), "\(lines)")
+    }
 }

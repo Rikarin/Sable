@@ -1,5 +1,6 @@
 module Sable.Testing
 
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Text
 
@@ -18,7 +19,9 @@ import Sable.Text
 //
 // A body fails by an expectation it does not meet, by throwing, by trapping,
 // or, given 'maxHeapGrowth', by leaving the heap grown by more bytes than
-// that. A trap ends the process: the test run again, in a process for each
+// that. One that throws `CancellationError` as the task it runs in has been
+// canceled, as a test's is once its time is up, says nothing of its values:
+// the property ends with it. A trap ends the process: the test run again, in a process for each
 // case, finds the simplest that traps.
 
 /// Fails the test unless the body holds of arbitrary values of its type,
@@ -166,6 +169,9 @@ final class PropertyRun {
     var failedBefore: Int
     var isDone: Bool
 
+    // Whether a case ended as the test's own task was canceled.
+    var isCanceled: Bool
+
     // Whether this process was started for one case of it.
     let isReplay: Bool
 
@@ -193,6 +199,7 @@ final class PropertyRun {
         steps = 0
         failedBefore = 0
         isDone = false
+        isCanceled = false
         isReplay = TestState.role.hasPrefix("property:\(number):")
         hookBefore = none
         askedBefore = 0
@@ -263,7 +270,12 @@ final class PropertyRun {
         return choices
     }
 
-    fn threw(_ error: String) {
+    fn threw(_ error: any Error) {
+        if Task.isCanceled && error is CancellationError {
+            isCanceled = true
+            return
+        }
+
         say("the body threw an error: \(error) (\(file):\(line))")
     }
 
@@ -279,7 +291,7 @@ final class PropertyRun {
 
             limitGrowth(try Heap.watch(body), limit)
         } catch {
-            threw("\(error)")
+            threw(error)
         }
     }
 
@@ -294,7 +306,7 @@ final class PropertyRun {
 
             limitGrowth(try await Heap.watch(body), limit)
         } catch {
-            threw("\(error)")
+            threw(error)
         }
     }
 
@@ -321,6 +333,13 @@ final class PropertyRun {
     // 'retry' does, the simplest that does; in processes, with none.
     fn endCase(_ choices: Choices, retry: ((U64[]) -> Choices)?) {
         let failures = TestState.failed.load() - failedBefore
+        if isCanceled && failures == 0 && !isReplay {
+            isDone = true
+            TestFailures.drop(since: askedBefore)
+            Runtime.writeError("forAll (\(file):\(line)) ended after \(ran) of \(cases) cases: the task it ran in was canceled\n")
+            return
+        }
+
         if isReplay {
             if failures > 0 && !choices.isRejected {
                 mark(choices)
@@ -361,6 +380,10 @@ final class PropertyRun {
         }
 
         let shrinker = Shrinker(drawn(choices), tries: 10000, improved: improved) { script in
+            if self.isCanceled {
+                return none
+            }
+
             let again = retry(script)
             let failed = TestState.failed.load() > self.failedBefore && !again.isRejected
             TestState.failed.store(self.failedBefore)
@@ -370,7 +393,15 @@ final class PropertyRun {
 
         shrinker.run()
         // Run once more for its arguments, and then to say what fails of it.
-        _ = retry(shrinker.best)
+        if !isCanceled {
+            _ = retry(shrinker.best)
+        }
+
+        if isCanceled {
+            report(simplestSeen, steps)
+            return
+        }
+
         let failedAgain = TestState.failed.load() > failedBefore
         TestState.failed.store(failedBefore)
         TestFailures.drop(since: askedBefore)

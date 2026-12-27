@@ -22,15 +22,8 @@ public struct PluralRules {
     /// The locale's rules for how many there are, or (`ordinal`) for which
     /// one of them it is.
     public init(_ locale: Locale, ordinal: Bool = false) {
-        var rules: PluralRule[] = []
-        for text in locale.data.text(ordinal ? "ordinals" : "plurals").split(';') {
-            if let (name, condition) = text.splitOnce(':') {
-                rules.append(PluralRule(PluralCategory.of(name)!, condition))
-            }
-        }
-
         self.locale = locale
-        self.rules = rules
+        self.rules = pluralRules(locale.data, ordinal ? "ordinals" : "plurals")
     }
 
     /// The categories the language has, `Other` last.
@@ -61,20 +54,46 @@ public struct PluralRules {
     /// assert(english.category(1, format: oneDecimal) == .Other)
     /// ```
     public fn category<T: LocalizableNumber>(_ value: T, format: NumberFormat = .decimal) -> PluralCategory {
-        let parts = NumberParts(NumberFormatter(format, locale: locale).plainText(value))
-        if !parts.isFinite {
-            return .Other
-        }
-
-        let operands = PluralOperands(parts)
-        for rule in rules {
-            if rule.holds(operands) {
-                return rule.category
+        let formatter = NumberFormatter(format, locale: locale)
+        if formatter.countsDigits {
+            // A compact number is all it stands for, and says its power.
+            let (rounded, _, power) = formatter.roundedParts(value)
+            if !rounded.isFinite {
+                return .Other
             }
+
+            var whole = PlainDigits(rounded)
+            whole.scale -= power
+            let written = power == 0 ? rounded : whole.parts(minimumFraction: 0)
+            return pluralCategory(rules, PluralOperands(written, power: power))
         }
 
-        return .Other
+        let parts = NumberParts(formatter.plainText(value))
+        return parts.isFinite ? pluralCategory(rules, PluralOperands(parts)) : .Other
     }
+}
+
+/// The rules of a field of the record, "plurals" or "ordinals".
+fn pluralRules(_ data: LocaleData, _ field: String) -> PluralRule[] {
+    var rules: PluralRule[] = []
+    for text in data.text(field).split(';') {
+        if let (name, condition) = text.splitOnce(':') {
+            rules.append(PluralRule(PluralCategory.of(name)!, condition))
+        }
+    }
+
+    return rules
+}
+
+/// The category of the first rule that holds of the number.
+fn pluralCategory(_ rules: PluralRule[], _ operands: PluralOperands) -> PluralCategory {
+    for rule in rules {
+        if rule.holds(operands) {
+            return rule.category
+        }
+    }
+
+    return .Other
 }
 
 /// What a number is, to plural rules (UTS #35 part 3, §5.1.1).
@@ -90,13 +109,17 @@ struct PluralOperands {
     let t: Int
     let w: Int
 
-    init(_ parts: NumberParts) {
+    /// The power of ten a compact number is written with, 6 for "1.2M".
+    let power: Int
+
+    init(_ parts: NumberParts, power: Int = 0) {
         let trimmed = parts.fraction.trimmedEnd(where: { $0 == '0' })
         self.i = lastDigits(parts.whole)
         self.f = lastDigits(parts.fraction)
         self.v = parts.fraction.count
         self.t = lastDigits(trimmed)
         self.w = trimmed.count
+        self.power = power
     }
 }
 
@@ -175,14 +198,14 @@ struct PluralRelation {
 
     fn holds(_ operands: PluralOperands) -> Bool {
         // 'n' with a fraction is no whole number, so in no range. 'c' and
-        // 'e', compact notation's exponent, are 0: there is none here.
+        // 'e' are compact notation's power.
         var value = match operand {
             case 'i', 'n' => operands.i
             case 'f'      => operands.f
             case 't'      => operands.t
             case 'v'      => operands.v
             case 'w'      => operands.w
-            case _        => 0
+            case _        => operands.power
         }
 
         if modulus > 0 {

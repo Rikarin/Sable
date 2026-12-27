@@ -109,6 +109,22 @@ each region's currency now: the first in currencyData.json's list without
 an end that is tender. Every name is checked after as Locale+Names.sb finds
 it.
 
+--compact writes lib/Sable.Globalization/CompactTables.sb alone, from the same
+JSON (cldr-core and cldr-numbers-full): for LocaleTables.sb's locales and
+the root, how compact notation writes a number, a compact<Tag> record,
+indexed as LocaleTables.sb's are by compactRecord, with a line each for
+short words ('short'), long ones ('wide') and money ('money', the short
+ones, the only ones the CLDR has). A line has '<power of ten>:pattern', '|'
+between them, from a thousand on; a power that is not there goes on from
+the one before with a digit more ("0K", "00K"), and "0" is a number written
+as it is. A pattern is that of the plural category 'other', and after a ';'
+each that differs, 'few=pattern', '1=pattern' being that of just 1; one
+without a 0 is written without the number ("mille"). A line
+is written only where the locale's parents (recordChain) do not have it the
+same, and every line is checked after. The CLDR's patterns for a currency
+of letters ('-alt-alphaNextToNumber') are left out: the library puts the
+space there itself.
+
 What is left out: Han orders other than the root's (pinyin, stroke, JIS,
 Hanja), whose tailorings are tens of thousands of characters; search
 collations; time zone names; the calendars' quarters, weeks and relative and
@@ -647,6 +663,91 @@ def write_names(base):
     open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
     print(path, os.path.getsize(path), len(languages), len(regions), len(scripts), len(currencies))
 
+
+# ---- Compact notation, from the CLDR's JSON ----------------------------------
+
+def compact_line(formats):
+    """A line of a compact record, of the CLDR's '1000-count-one' patterns."""
+    powers = {}
+    for key, pattern in formats.items():
+        if "-alt-" in key:
+            continue
+        number, category = key.split("-count-")
+        assert not set(pattern) & set("|;:=\n"), pattern
+        powers.setdefault(len(number) - 1, {})[category] = pattern
+    assert sorted(powers) == list(range(3, max(powers) + 1)), powers
+    steps, before = [], None
+    for power, forms in sorted(powers.items()):
+        forms = {c: p for c, p in forms.items() if c == "other" or p != forms["other"]}
+        # The zeros are as many for each: one number is written, or, for a
+        # word that says it is one of them ("mille"), none.
+        assert {p.count("0") for p in forms.values()} - {0} == {forms["other"].count("0")}, forms
+        assert forms["other"] != "0" or len(forms) == 1, forms
+        plain = forms["other"] == "0"
+        if before is None or forms != (before if plain else {c: re.sub("0+", lambda m: m.group() + "0", p) for c, p in before.items()}):
+            steps.append(f"{power}:" + ";".join([forms["other"]] + [f"{c}={p}" for c, p in forms.items() if c != "other"]))
+        before = forms
+    return "|".join(steps)
+
+
+def write_compact(base):
+    """CompactTables.sb, from the CLDR's JSON at base (as write_calendars
+    reads it)."""
+    lib = os.path.join(ROOT, "lib/Sable.Globalization")
+    tables = open(os.path.join(lib, "LocaleTables.sb"), encoding="utf-8").read()
+    tags = re.search(r'const localeTags = """\n([^"]*)"""', tables).group(1).split()
+    parents_text = open(os.path.join(lib, "ParentLocaleTables.sb"), encoding="utf-8").read()
+    parents = dict(re.findall(r"^    (\S+)=(\S+)$", re.search(r'const parentLocales = """\n(.*?)"""', parents_text, re.S).group(1), re.M))
+
+    def chain_of(tag):
+        chain, at = [], tag
+        while at != "und":
+            if at in tags:
+                chain.append(at)
+            at = parents.get(at) or (at.rsplit("-", 1)[0] if "-" in at else "und")
+        return chain + ["und"]
+
+    wanted = {}
+    for tag in tags + ["und"]:
+        numbers = read_json(base, "cldr-numbers-full", "main", tag, "numbers.json")["main"][tag]["numbers"]
+        decimal = numbers["decimalFormats-numberSystem-latn"]
+        for key, found in numbers.items():
+            if key.startswith("decimalFormats-"):
+                # The library has one for all numbering systems.
+                assert all(found[w]["decimalFormat"] == decimal[w]["decimalFormat"] for w in ("short", "long")), (tag, key)
+        wanted[tag] = {"short": compact_line(decimal["short"]["decimalFormat"]),
+                       "wide": compact_line(decimal["long"]["decimalFormat"]),
+                       "money": compact_line(numbers["currencyFormats-numberSystem-latn"]["short"]["standard"])}
+
+    emitted = {}
+    runtime = lambda tag, key: next((emitted[t][key] for t in chain_of(tag) if key in emitted.get(t, {})), None)
+    for tag in sorted(wanted, key=lambda t: len(chain_of(t))):
+        emitted[tag] = {}
+        emitted[tag] = {k: line for k, line in wanted[tag].items() if runtime(tag, k) != line}
+    for tag, lines in wanted.items():
+        assert all(runtime(tag, k) == line for k, line in lines.items()), tag
+
+    version = read_json(base, "cldr-core", "package.json")["version"]
+    notice = open(os.path.join(base, "LICENSE"), encoding="utf-8").read()
+    out = [f"module Sable.Globalization\n\n// Generated by tools/locale-tables.py --compact from CLDR {version}'s JSON; do\n"
+           "// not edit. The script says how these tables are laid out, and how to\n"
+           "// regenerate them. The data is under the Unicode License, whose notice goes\n// with it:\n//\n"
+           + "".join(("// " + l).rstrip() + "\n" for l in notice.strip().split("\n")) + "\n"]
+    var = lambda tag: "compact" + "".join(p.capitalize() for p in tag.split("-"))
+    out.append("/// The compact notation's record of the locale record at a place: the\n"
+               "/// root's at 'localeRecordCount'.\nfn compactRecord(at index: Int) -> String {\n")
+    out.append(matched([(i, var(t)) for i, t in enumerate(tags) if emitted[t]], "index", f'index < {len(tags)} ? "" : {var("und")}'))
+    for tag in tags + ["und"]:
+        if emitted[tag]:
+            out.append(block(var(tag), [f"{k}={line}" for k, line in emitted[tag].items()]) + "\n")
+    path = os.path.join(lib, "CompactTables.sb")
+    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    print(path, os.path.getsize(path))
+
+
+if "--compact" in sys.argv:
+    write_compact(sys.argv[sys.argv.index("--compact") + 1])
+    sys.exit(0)
 
 if "--cldr" in sys.argv:
     write_calendars(sys.argv[sys.argv.index("--cldr") + 1])

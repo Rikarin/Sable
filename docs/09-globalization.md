@@ -101,6 +101,14 @@ Node's `Intl.DisplayNames` (ICU 78, CLDR 48) for 2,100 names of locales,
 regions and currencies in every locale, 7 differ, each where CLDR 49 changed
 the name.
 
+`tools/locale-tables.py --compact <dir>` writes `CompactTables.sb` from the
+same JSON: the words of compact notation, "K" and "million", by plural
+category, for numbers and for money. It is 21 KB of literals and their
+notice. `NumberNotation.compact(_:)` holds the function that finds them and
+nothing else names it, so a program that formats a number and asks for no
+compact one has none of them: it is 0.5 KB bigger for all the options of
+§9.3, and 43 KB more once it asks for one (Windows, -O2).
+
 `tools/locale-tests.mjs` writes what Node's `Intl` — the same ICU, by another
 way than the tables — makes of 8,500 cases, to `tests/lib/Sable.Globalization/data/`,
 and the tests hold the library to it: 4,200 numbers (and read back), 2,000
@@ -125,6 +133,14 @@ as a space, which the tests allow for. The UCA's own conformance files
   hands it to the type's own `parse`. It is lenient about which space or
   minus is typed and strict about where separators are: German `"1.5"` is an
   error, not 15.
+- **How many digits, and how large a number**: `NumberFormat` has the fewest
+  and most digits after the point or, instead, significant ones, a
+  `RoundingRule`, and a `notation`: `.compact()` writes "1.2M" and
+  `.compact(.Wide)` "1.2 million", with the plural form of what is written.
+  A rule other than ties to even, significant digits and compact notation
+  round the digits the number is written with, as ICU does, so that 1.005 is
+  1.01 where a half goes away from zero; the default rounds a float's exact
+  value. Units of measure and currencies by name are not there yet (#4030).
 - **Dates and times**: full, long, medium, short, CLDR patterns and
   skeletons (`DateTimeFormatter(skeleton:locale:)`: UTS #35's matching, as
   ICU's DateTimePatternGenerator does it, with the fields' lengths adjusted

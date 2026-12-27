@@ -37,6 +37,12 @@ public struct NumberFormatter {
     let minimumFraction: Int
     let maximumFraction: Int
 
+    /// Whether the digits are rounded here, and not by the number's type: by
+    /// a rule of the format's, to significant digits, or in compact notation,
+    /// whose patterns these are.
+    let countsDigits: Bool
+    let compact: CompactPatterns?
+
     /// What goes before a finite number and after it, and a negative one.
     let positive: (String, String)
     let negative: (String, String)
@@ -62,9 +68,13 @@ public struct NumberFormatter {
         let currency = money ? currencyText(code, format.currencyDisplay, locale.data) : ""
         var least = numbers.patterns[which].minimumFraction
         var most = numbers.patterns[which].maximumFraction
+        let compact = which == 2 || format.notation.width == none ? none : format.notation.find(locale.data, format.notation.width!, money)
         if which == 2 {
             least = 0
             most = 3
+        } else if compact != none {
+            least = 0
+            most = 0
         } else if money {
             least = (listed(currencyDigits, code) ?? "2").toInt() ?? 2
             most = least
@@ -92,6 +102,8 @@ public struct NumberFormatter {
         self.currency = currency
         self.minimumFraction = least
         self.maximumFraction = most
+        self.compact = compact
+        self.countsDigits = compact != none || format.rounding != .ToNearestOrEven || format.minimumSignificantDigits != none || format.maximumSignificantDigits != none
         if !money && format.sign == .Negative {
             self.positive = numbers.positives[which]
             self.negative = numbers.negatives[which]
@@ -104,6 +116,10 @@ public struct NumberFormatter {
 
     /// The number as the locale writes it.
     public fn format<T: LocalizableNumber>(_ value: T) -> String {
+        if countsDigits {
+            return counted(value)
+        }
+
         if numbers.digits[0] == '0' && numberFormat.kind != .Scientific {
             let shift = numberFormat.kind == .Percent ? 2 : 0
             if let (scaled, places) = value.scaled(places: maximumFraction + shift) {
@@ -125,6 +141,96 @@ public struct NumberFormatter {
         }
 
         return localized(plainText(value))
+    }
+
+    /// The number whose digits are rounded here, as the locale writes it.
+    @inline(never)
+    fn counted<T: LocalizableNumber>(_ value: T) -> String {
+        let (parts, step, _) = roundedParts(value)
+        guard let patterns = compact, let taken = step, let form = patterns.form(taken, parts) else {
+            return localized(parts.text)
+        }
+
+        let number = form.hasNumber ? body(parts) : ""
+        if which >= 3 {
+            // Money's have the currency in them.
+            let (leading, trailing) = NumberSigns(numberFormat.sign, numbers, currency: currency, form.pattern).affixes(negative: parts.negative, isNaN: false, isFinite: true)
+            return leading + number + trailing
+        }
+
+        let (before, after) = NumberSigns(.Negative, numbers, currency: "", form.pattern).affixes(negative: false, isNaN: false, isFinite: true)
+        let (leading, trailing) = parts.negative ? negative : positive
+        return leading + before + number + after + trailing
+    }
+
+    /// The number's digits rounded by the format's rule, divided by what a
+    /// compact notation's step divides by, that step where it is one with a
+    /// word, and the power of ten it is divided by.
+    fn roundedParts<T: LocalizableNumber>(_ value: T) -> (NumberParts, CompactStep?, Int) {
+        let plain = NumberParts(value.plainDigits(places: none, percent: numberFormat.kind == .Percent))
+        if !plain.isFinite {
+            return (plain, none, 0)
+        }
+
+        var number = PlainDigits(plain)
+        if which == 2 {
+            // The digits of the mantissa, which rounding may make ten.
+            let magnitude = number.magnitude
+            number.scale += magnitude
+            round(&number)
+            let carried = number.magnitude
+            number.scale += carried
+            var parts = number.parts(minimumFraction: leastFraction(number))
+            parts.power = magnitude + carried
+            return (parts, none, 0)
+        }
+
+        guard let patterns = compact, let (taken, shift) = patterns.step(number.magnitude).map({ ($0, $0.shift) }) else {
+            // 999.9 may become a thousand, and has a step then.
+            round(&number)
+            if let step = compact?.step(number.magnitude), step.other != none {
+                number.scale += step.shift
+                return (number.parts(minimumFraction: leastFraction(number)), step, step.shift)
+            }
+
+            return (number.parts(minimumFraction: leastFraction(number)), none, 0)
+        }
+
+        let magnitude = number.magnitude
+        number.scale += shift
+        round(&number)
+        var step = taken
+        if number.magnitude + shift > magnitude, !number.digits.isEmpty {
+            // It has become a power of ten more.
+            step = patterns.step(magnitude + 1)!
+            number.scale += step.shift - shift
+        }
+
+        return (number.parts(minimumFraction: leastFraction(number)), step.other == none ? none : step, step.shift)
+    }
+
+    /// Rounds the number to the digits the format writes.
+    fn round(_ number: inout PlainDigits) {
+        var places = maximumFraction
+        if let most = numberFormat.maximumSignificantDigits {
+            places = most - 1 - number.magnitude
+        } else if numberFormat.minimumSignificantDigits != none {
+            return
+        } else if compact != none && numberFormat.maximumFractionDigits == none && numberFormat.minimumFractionDigits == none {
+            places = number.magnitude < 1 ? 1 - number.magnitude : 0
+        }
+
+        number.round(places: places, numberFormat.rounding)
+    }
+
+    /// The fewest digits the format writes after the point of the number.
+    fn leastFraction(_ number: PlainDigits) -> Int {
+        if let fewest = numberFormat.minimumSignificantDigits {
+            let places = fewest - 1 - number.magnitude
+            return places > 0 ? places : 0
+        }
+
+        return numberFormat.maximumSignificantDigits == none ? minimumFraction : 0
     }
 
     /// The whole number divided by a power of ten as the locale writes it, in
@@ -226,28 +332,38 @@ public struct NumberFormatter {
     /// Plain digits as the locale writes them, every one of them.
     fn localized(_ text: String) -> String {
         let parts = NumberParts(text)
-        var body = ""
-        if parts.isFinite {
-            body = grouped(parts.whole.paddedStart(toWidth: numberFormat.minimumIntegerDigits, with: '0'))
-            if !parts.fraction.isEmpty {
-                body += decimal + inDigits(parts.fraction)
-            }
+        let (leading, trailing) = parts.isFinite ? (parts.negative ? negative : positive) : NumberSigns(numberFormat.sign, numbers, currency: currency, numbers.patterns[which]).affixes(negative: parts.negative, isNaN: parts.isNaN, isFinite: false)
+        return leading + body(parts) + trailing
+    }
 
-            if let power = parts.power {
-                body += numbers.exponent + (power < 0 ? numbers.minus + inDigits("\(0 - power)") : inDigits("\(power)"))
-            }
-        } else {
-            body = parts.isNaN ? numbers.notANumber : numbers.infinity
+    /// The digits as the locale writes them, without a sign or what else goes
+    /// around them.
+    fn body(_ parts: NumberParts) -> String {
+        if !parts.isFinite {
+            return parts.isNaN ? numbers.notANumber : numbers.infinity
         }
 
-        let (leading, trailing) = parts.isFinite ? (parts.negative ? negative : positive) : NumberSigns(numberFormat.sign, numbers, currency: currency, numbers.patterns[which]).affixes(negative: parts.negative, isNaN: parts.isNaN, isFinite: false)
-        return leading + body + trailing
+        var text = grouped(parts.whole.paddedStart(toWidth: numberFormat.minimumIntegerDigits, with: '0'))
+        if !parts.fraction.isEmpty {
+            text += decimal + inDigits(parts.fraction)
+        }
+
+        if let power = parts.power {
+            text += numbers.exponent + (power < 0 ? numbers.minus + inDigits("\(0 - power)") : inDigits("\(power)"))
+        }
+
+        return text
     }
 
     /// The whole digits in the locale's digits and groups.
     fn grouped(_ whole: String) -> String {
         let primary = primaryGroup
-        let least = numberFormat.grouping == .Always ? 1 : numbers.minimumGrouping
+        var least = numberFormat.grouping == .Always ? 1 : numbers.minimumGrouping
+        if compact != none && numberFormat.grouping == .Automatic && least < 2 {
+            // "1000T", as ICU has it.
+            least = 2
+        }
+
         if numberFormat.grouping == .Never || primary == 0 || whole.count < primary + least {
             return inDigits(whole)
         }

@@ -1188,9 +1188,11 @@ these it met (`2` also says each instance a unit makes).
   (the SIMD scalars), so the library's archive has them all (**prepared**
   instances, `SilUnitInfo.Prepared`, listed in its interface), and a program
   makes none.
-- *Move-only types* (`~Copyable` parameters, `@noncopy`): a value is never
-  where two owners could read it, which the convention — the caller keeps
-  what it passes — is made of.
+- *Move-only types* (`@noncopy`): a value is never where two owners could read
+  it, which the convention — the caller keeps what it passes — is made of. A
+  `~Copyable` parameter does not stand in the way: `Box<T: ~Copyable>` is laid
+  out and its members compiled once for the types that can be copied, which are
+  all that arrive there.
 - *A type with a layout or a deinit of its own rules*: a struct with a
   deinit, `@packed`, `@align`, `@inline_layout`, a union with an `indirect`
   case.

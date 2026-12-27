@@ -133,6 +133,10 @@ conformance is of. The checker and the code generator ask one rule
   the caller still has the value, and destroys it. (An initializer owns what it
   is given either way.) An override's parameters are
   `inout`, `out` and `consuming` exactly where the base's are (S3065);
+- it is `consuming` where the requirement is not only for a type that can be
+  copied, whose copy it takes. A member that only borrows `self` meets a
+  `consuming` requirement of any type: a call through the protocol takes the
+  value all the same, and ends it after;
 - a closure parameter of it is `@escaping` or `@Sendable` only where the
   requirement's is, and so for an override (S3210). A property that can be set
   through the protocol is not met by a `@Sendable` one;
@@ -651,6 +655,12 @@ beside `extension Box where T: ~Copyable`), a call on a copyable element
 takes the second, which asks more of it, and a call on a move-only one the
 first, written for it.
 
+An extension that asks something of the parameter and does not say `~Copyable` is
+for copyable types alone, so its members use the parameter as one: in
+`extension Box where T: Hashable`, a `T` may be copied, put in a `Set<T>` and
+given to any generic function, and a `Box<File>` has none of them, whatever `File`
+conforms to. `extension Box where T: Hashable, T: ~Copyable` is for both.
+
 ### Types as values
 
 `T.self` is the type `T` as a value, of the metatype `T.Type`, whose one
@@ -969,7 +979,10 @@ The subtyping relation is deliberately small:
 Function variance applies each rule above to the parts: a parameter the
 other way round from the result, and a function type inside another by the
 same rule, so `(() -> Animal) -> ()` is a `(() -> Dog) -> ()` but not the
-reverse. An `inout` parameter is invariant. It composes with the effects:
+reverse. An `inout` parameter is invariant. A `(File) -> Int` is a
+`(consuming File) -> Int`, which ends the file after the call, and the other way
+round where the parameter's type can be copied, which it then is.
+It composes with the effects:
 a `(Animal) throws(E) -> Dog` is an `async (Dog) throws -> Animal?`. A
 function that throws an error of any other type is not one, even where the
 error wanted is `From` it, nor is one with a bare `throws` where `throws(E)`

@@ -642,6 +642,15 @@ apply { (v: inout Int) in v += 1 }   // 2
 apply { $0 *= 7 }                     // 7: '$0' is inout as the type says
 ```
 
+Or `consuming`, where the function takes the value from its caller, as a declared
+one does: a `@noncopy` value given to it is dead after the call.
+
+```sable
+fn end(_ file: consuming File, with close: (consuming File) -> Int) -> Int => close(file)
+end(file) { $0.close() }              // '$0' is the closure's own
+end(other) { (f: consuming File) in f.close() }
+```
+
 ### Lazily evaluated parameters
 
 `@autoclosure` on a parameter of type `() -> T` lets the call write a `T`:
@@ -904,6 +913,11 @@ members on their own lines need no separator. The same holds for union and
 enum cases.
 
 - `mutating` is required on methods that modify `self`.
+- `consuming` marks a method that takes the value it is called on, as a
+  `consuming` parameter takes its argument: `consuming fn close()`. The value ends
+  with the method unless it is moved on, and a `@noncopy` one may not be used
+  after the call ([docs/02 §2.3](../docs/02-memory-model.md)). It stands alone:
+  not with `mutating` or `static`, and not in a class or an actor (S1016).
 - Structs get a memberwise initializer unless they declare their own `init`.
   One whose fields all have initial values, or that has none, is made with
   `S()`, and so meets a protocol's `init()`. It takes each stored field by its

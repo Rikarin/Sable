@@ -441,11 +441,12 @@ while the loop or its element is used after, is an error (S3062), and one in an
 object is held as any place lent is ("Exclusivity" below). `hs.removeAll()`
 and then `break` is allowed.
 
-A function's value only borrows what it is given, whatever it is a value of, so
-a function that keeps a `@noncopy` value it is given, by a `consuming`
-parameter or as an initializer, cannot be one: `let g: (File) -> Int = eat` is
-an error (S3058). Call it where the value is, or give a closure what the value
-is made of.
+A function's value takes what its type says it takes. `(File) -> Int` only
+borrows its file, so a function that keeps the `@noncopy` value it is given, by a
+`consuming` parameter or as an initializer, is none: `let g: (File) -> Int = eat`
+is an error (S3058). `(consuming File) -> Int` takes it from the caller, as `eat`
+does: `let g: (consuming File) -> Int = eat`, which is also the type `eat` has
+where none is written.
 
 Code compiled once for a type known only as the program runs (`use(t)` for a
 `t: Type`) copies its values, so opening a `@noncopy` type traps:
@@ -482,7 +483,32 @@ only lent to its names: they have it once the `where` holds.
 fn consume(h: consuming FileHandle)   // callee takes ownership, caller's binding dies
 fn peek(_ m: Matrix&)                 // the caller's storage, shared, for the call
 fn mutate(v: inout Vec3)              // exclusive mutable access for the call
+fn end(_ f: (consuming FileHandle) -> Int)   // a function that takes ownership
 ```
+
+A method takes the value it is called on where it is `consuming`:
+
+```sable
+@noncopy struct File {
+    let id: Int
+
+    consuming fn close() -> Int => id     // the file ends here
+    consuming fn passed() -> File => self // or goes on
+}
+
+let n = file.close()                      // 'file' is dead from here on
+```
+
+In it, `self` is what a `consuming` parameter is: the method's own, ended when
+the method ends, `deinit` and all, unless it is moved on (`return self`,
+`match move self`, `move self.name` of a copyable struct). A call moves the value
+it is on as an argument is moved, so it may not be used after, on any path
+(S3057), and a value that is only lent, in a field, an array or an ordinary
+parameter, has no such call (S3058). Where the type can be copied the call takes
+a copy, or the value itself where the caller writes `(move x).longer()` or uses
+it no more. `consuming` does not go with `static` or `mutating`, and not on a
+method of a class or an actor, whose object others may hold (S1016). Such a method of a `@noncopy` value is no value itself, `file.close`: a
+function value may be called twice (S3058).
 
 Sable has one reference type, `T&`, and a parameter that refers to its
 argument says so in its type. Whether it may be returned is not written

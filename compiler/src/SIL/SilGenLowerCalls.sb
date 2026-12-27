@@ -530,7 +530,18 @@ extension FunctionLowering {
         let inPlace = unspecialized && lendsInPlace(callee, type, call)
         if SilGen.hasSelf(callee) || superInit {
             var selfArgument: SilValue? = none
-            if type.parameters[0] is AddressType {
+            if !superInit && (callee.isConsuming || call.function.isConsuming), let receiver = call.receiver {
+                // Taken: a value of its own, held until the call, as a
+                // 'consuming' argument is.
+                guard let taken = takenReceiver(receiver, type, unspecialized: unspecialized, &borrows) else {
+                    return none
+                }
+
+                selfArgument = taken
+                if type.isOwned(0) {
+                    ownedArguments.append(taken)
+                }
+            } else if type.parameters[0] is AddressType {
                 if let receiver = call.receiver, !(receiver is BoundSelfAccess) {
                     // Part of what a subscript's 'modify' gives, changed
                     // where it is when the arguments cannot reach it.
@@ -1889,6 +1900,32 @@ extension FunctionLowering {
         return lentIndices
     }
 
+    /// The value a 'consuming' method is called on, taken for the call, as its
+    /// first parameter takes it. A member that meets a 'consuming'
+    /// requirement and only borrows its 'self' is lent the taken value, which
+    /// ends with the call: whatever the member, the caller has it no more.
+    fn takenReceiver(_ receiver: BoundExpression, _ type: FunctionType, unspecialized: Bool, _ borrows: inout SilValue[]) -> SilValue? {
+        let expected = type.parameters[0]
+        if unspecialized && SilType.mentionsOpaque(expected) && type.isOwned(0) {
+            return genericOwnedArgument(receiver, sub(receiver.type), expected).map { hold($0) }
+        }
+
+        guard let value = expression(receiver) else {
+            return none
+        }
+
+        let taken = hold(owned(value))
+        if taken.type.isTrivial || type.isOwned(0) && taken.type == expected {
+            return taken
+        }
+
+        // An array's taken by what the slice's extension declares, or a
+        // member that only borrows it: lent, and let go of after the call.
+        borrows.append(taken)
+        let seen = asSliceReceiver(taken, expected, &borrows)
+        return type.isOwned(0) ? hold(emit(CopyValueInst(seen))) : seen
+    }
+
     /// Of a callee's parameters, those that only lend the closure they are
     /// given: of function type, not '@escaping', declared (one no source
     /// declares is taken to keep it), not the caller's storage, and not
@@ -1898,7 +1935,7 @@ extension FunctionLowering {
         !parameter.isEscaping && !parameter.isCallersStorage && !parameter.isSynthesized && !parameter.isSendable && parameter.type is FunctionTypeSymbol
 
     /// A call through a closure: the closure and the arguments, all
-    /// borrowed for the call.
+    /// borrowed for the call but what a 'consuming' parameter takes.
     fn indirectCall(_ call: BoundIndirectCall) -> SilValue? {
         let around = location
         let locatedBefore = locatedAt
@@ -1930,6 +1967,7 @@ extension FunctionLowering {
         callee = keptForResult(call.callee, callee, thick.signature.result)
 
         var arguments: SilValue[] = []
+        var handed: SilValue[] = []
         var borrows = [callee]
         let functionType = sub(call.callee.type) as? FunctionTypeSymbol
         if let declared = functionType {
@@ -1950,11 +1988,26 @@ extension FunctionLowering {
                 continue
             }
 
+            // A 'consuming' one is handed a value of its own, held until the call.
+            if thick.signature.isOwned(i) {
+                guard let given = expression(argument) else {
+                    return none
+                }
+
+                handed.append(hold(owned(given)))
+                arguments.append(handed[handed.count - 1])
+                continue
+            }
+
             guard let value = lentArgument(argument, thick.signature, &borrows) else {
                 return none
             }
 
             arguments.append(value)
+        }
+
+        for value in handed {
+            _ = unhold(value)
         }
 
         // A function of a type parameter's values, in the generic

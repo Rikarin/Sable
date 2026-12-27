@@ -2266,14 +2266,15 @@ typedef struct SableFunctionInstance {
     int64_t count;                   // -1: of an image let go, never found again
     const SableTypeMetadata **parts; // the parameters, the result, then the error, if it throws
     int64_t thrown;
-    int64_t inouts; // bit i: parameter i is inout
+    int64_t inouts;   // bit i: parameter i is inout
+    int64_t consumed; // bit i: parameter i is consuming
 } SableFunctionInstance;
 
 static SableFunctionInstance *function_instances;
 
 static bool function_matches(const SableFunctionInstance *at, const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown,
-                             int64_t inouts) {
-    if (at->like != like || __atomic_load_n(&at->count, __ATOMIC_RELAXED) != count || at->thrown != thrown || at->inouts != inouts) {
+                             int64_t inouts, int64_t consumed) {
+    if (at->like != like || __atomic_load_n(&at->count, __ATOMIC_RELAXED) != count || at->thrown != thrown || at->inouts != inouts || at->consumed != consumed) {
         return false;
     }
 
@@ -2287,12 +2288,12 @@ static bool function_matches(const SableFunctionInstance *at, const SableTypeMet
 }
 
 // '(A, inout B) throws(E) -> R', as TypeMetadata.functionName writes one.
-static char *function_name(int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts) {
+static char *function_name(int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts, int64_t consumed) {
     const char *result = name_of(parts[count]);
     const char *error = thrown != 0 ? name_of(parts[count + 1]) : "";
     size_t length = strlen(result) + strlen(error) + 24;
     for (int64_t i = 0; i < count; i++) {
-        length += name_length(parts[i]) + 8;
+        length += name_length(parts[i]) + 12;
     }
 
     char *name = malloc(length);
@@ -2308,6 +2309,8 @@ static char *function_name(int64_t count, const SableTypeMetadata *const *parts,
 
         if (i < 64 && (inouts & ((int64_t)1 << i)) != 0) {
             strcat(name, "inout ");
+        } else if (i < 64 && (consumed & ((int64_t)1 << i)) != 0) {
+            strcat(name, "consuming ");
         }
 
         strcat(name, name_of(parts[i]));
@@ -2325,7 +2328,8 @@ static char *function_name(int64_t count, const SableTypeMetadata *const *parts,
     return name;
 }
 
-static SableFunctionInstance *function_make(const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts) {
+static SableFunctionInstance *function_make(const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts,
+                                            int64_t consumed) {
     SableFunctionInstance *made = calloc(1, sizeof *made);
     const SableTypeMetadata **kept = calloc((size_t)(count + 1 + thrown), sizeof *kept);
     if (made == NULL || kept == NULL) {
@@ -2338,8 +2342,9 @@ static SableFunctionInstance *function_make(const SableTypeMetadata *like, int64
     made->parts = kept;
     made->thrown = thrown;
     made->inouts = inouts;
+    made->consumed = consumed;
     made->type.kind = like->kind;
-    sable_set_ref(&made->type.name, function_name(count, parts, thrown, inouts));
+    sable_set_ref(&made->type.name, function_name(count, parts, thrown, inouts, consumed));
     made->type.size = like->size;
     made->type.alignment = like->alignment;
     made->type.stride = like->stride;
@@ -2351,22 +2356,22 @@ static SableFunctionInstance *function_make(const SableTypeMetadata *like, int64
 }
 
 const SableTypeMetadata *sable_function_type(void **cache, const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown,
-                                             int64_t inouts) {
+                                             int64_t inouts, int64_t consumed) {
     SableFunctionInstance *known = __atomic_load_n((SableFunctionInstance **)cache, __ATOMIC_ACQUIRE);
-    if (known != NULL && function_matches(known, like, count, parts, thrown, inouts)) {
+    if (known != NULL && function_matches(known, like, count, parts, thrown, inouts, consumed)) {
         return &known->type;
     }
 
     SableFunctionInstance *found = NULL;
     for (SableFunctionInstance *at = __atomic_load_n(&function_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
-        if (function_matches(at, like, count, parts, thrown, inouts)) {
+        if (function_matches(at, like, count, parts, thrown, inouts, consumed)) {
             found = at;
             break;
         }
     }
 
     if (found == NULL) {
-        found = function_make(like, count, parts, thrown, inouts);
+        found = function_make(like, count, parts, thrown, inouts, consumed);
 
         // Another thread may have made one meanwhile: either serves, and both are kept.
         found->next = __atomic_load_n(&function_instances, __ATOMIC_ACQUIRE);

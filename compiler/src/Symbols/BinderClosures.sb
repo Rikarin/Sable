@@ -246,16 +246,19 @@ extension Binder {
 
             // '(v: inout Int) in' changes the caller's Int where it is; so
             // does a 'v' whose type the context gives as '(inout Int) -> ()'.
-            var inOut = parameterSyntax.modifierToken != none
-            if !inOut && parameterSyntax.type == none, let wanted = expected {
-                inOut = wanted.isInOut(i)
+            // '(f: consuming File) in' has its own value, and so has an 'f'
+            // the context gives as '(consuming File) -> ()', its type written
+            // or not: what the caller gives up is the closure's.
+            var modifier = parameterSyntax.modifierToken.map({ Compilation.translate($0.kind) }) ?? .None
+            if modifier == .None, let wanted = expected, parameterSyntax.type == none || wanted.isConsuming(i) {
+                modifier = wanted.modifier(i)
             }
 
             // '(k: @escaping () -> Int) in' may keep the closure it is given;
             // so may a 'k' whose type the context gives as
             // '(@escaping () -> Int) -> ()'. '@Sendable' is said the same way.
             let parameter = ParameterSymbol(parameterSyntax.identifier.name, none, symbol, parameterSyntax.node, i)
-            parameter.modifier = inOut ? .InOut : .None
+            parameter.modifier = modifier
             if let written = parameterSyntax.type {
                 parameter.isEscaping = TypeBinder.isEscaping(written)
                 parameter.isSendable = Compilation.isWrittenSendable(written)
@@ -291,7 +294,7 @@ extension Binder {
             for i in 0..<wanted.parameterTypes.count {
                 let implicitType = wanted.parameterTypes[i]
                 let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
-                parameter.modifier = wanted.isInOut(i) ? .InOut : .None
+                parameter.modifier = wanted.modifier(i)
                 parameter.isEscaping = wanted.isEscaping(i)
                 parameter.isSendable = wanted.isSendable(i)
                 parameter.typeResolver = { implicitType }
@@ -357,17 +360,20 @@ extension Binder {
 
         var types: TypeSymbol[] = []
         var inOuts: Bool[] = []
+        var consumed: Bool[] = []
         var escaping: Bool[] = []
         var sendable: Bool[] = []
         for parameter in symbol.parameters {
             sendable.append(parameter.isSendable)
             types.append(parameter.type)
             inOuts.append(parameter.modifier == .InOut)
+            consumed.append(parameter.modifier == .Consuming)
             escaping.append(parameter.isEscaping)
         }
 
         let type = FunctionTypeSymbol(types, symbol.returnType, isAsync: symbol.isAsync, thrownType: declaredThrown ?? closureThrows)
         type.inOutParameters = FunctionTypeSymbol.inOutOf(inOuts)
+        type.consumingParameters = FunctionTypeSymbol.inOutOf(consumed)
         type.escapingParameters = FunctionTypeSymbol.escapingOf(escaping, types)
         type.sendableParameters = FunctionTypeSymbol.inOutOf(sendable)
 
@@ -718,6 +724,8 @@ extension Binder {
                 if let outer = lookupLocal("self") as? LocalSymbol {
                     // What '[weak self]' of a closure around it, unwrapped, is.
                     captures.append(BoundCapture(item.node, outer, kind, BoundLocalAccess(item.node, outer, narrowing(of: outer))))
+                } else if let own = consumedSelf(item.node) as? BoundParameterAccess {
+                    captures.append(BoundCapture(item.node, own.parameter, kind, own))
                 } else if let enclosing = enclosingType() {
                     captures.append(BoundCapture(item.node, enclosing, kind, BoundSelfAccess(item.node, Binder.selfTypeOf(enclosing), isMutable: selfIsMutable(enclosing))))
                 }
@@ -1167,7 +1175,7 @@ extension Binder {
                 continue
             }
 
-            if let refusal = Copyability.refusal(parameter, argument, function.name) {
+            if let refusal = Copyability.refusal(parameter, argument, function.name, in: conversions.equivalence) {
                 error(.ERR_NoncopyableTypeArgument, span, refusal)
                 return false
             }
@@ -1229,6 +1237,7 @@ extension Binder {
             conversions.classify(from, wanted, false) != none {
             to = FunctionTypeSymbol(wanted.parameterTypes, wanted.returnType, isAsync: from.isAsync, thrownType: from.thrownType)
             to.inOutParameters = wanted.inOutParameters
+            to.consumingParameters = wanted.consumingParameters
             to.escapingParameters = wanted.escapingParameters
             to.sendableParameters = wanted.sendableParameters
             converts = true
@@ -1256,13 +1265,13 @@ extension Binder {
         var arguments: BoundExpression[] = []
         for i in 0..<to.parameterTypes.count {
             let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
-            parameter.modifier = to.isInOut(i) ? .InOut : .None
+            parameter.modifier = to.modifier(i)
             parameter.isEscaping = to.isEscaping(i)
             parameter.isSendable = to.isSendable(i)
             let parameterType = to.parameterTypes[i]
             parameter.typeResolver = { parameterType }
             parameters.append(parameter)
-            let given = BoundParameterAccess(syntax, parameter)
+            let given = Binder.handedOn(parameter, syntax)
             arguments.append(converts ? convert(given, from.parameterTypes[i], syntax) : given)
         }
 
@@ -1285,6 +1294,13 @@ extension Binder {
         return BoundClosure(syntax, to, symbol, [], BoundBlock(syntax, [], statements))
     }
 
+    /// A parameter of a closure the compiler makes, given to the function it
+    /// calls: one that is 'consuming' is handed on, not copied.
+    public static fn handedOn(_ parameter: ParameterSymbol, _ syntax: SyntaxNode) -> BoundExpression {
+        let given = BoundParameterAccess(syntax, parameter)
+        return parameter.modifier == .Consuming ? BoundUnaryOperator(syntax, parameter.type, .Move, given) : given
+    }
+
     /// A function value where a function type it is a subtype of is wanted
     /// (docs/03 §3.8), when a parameter or the result has to change to get
     /// there: a closure of the wanted type that holds the function, as
@@ -1303,6 +1319,7 @@ extension Binder {
             same = same && from.parameterTypes[i].equals(to.parameterTypes[i])
         }
 
+        same = same && from.consumesAlike(to)
         if same || Binder.convertsFreely(from, to) {
             return none
         }
@@ -1335,13 +1352,13 @@ extension Binder {
         var arguments: BoundExpression[] = []
         for i in 0..<to.parameterTypes.count {
             let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
-            parameter.modifier = to.isInOut(i) ? .InOut : .None
+            parameter.modifier = to.modifier(i)
             parameter.isEscaping = to.isEscaping(i)
             parameter.isSendable = to.isSendable(i)
             let parameterType = to.parameterTypes[i]
             parameter.typeResolver = { parameterType }
             parameters.append(parameter)
-            arguments.append(convert(BoundParameterAccess(syntax, parameter), from.parameterTypes[i], syntax))
+            arguments.append(convert(Binder.handedOn(parameter, syntax), from.parameterTypes[i], syntax))
         }
 
         symbol.parameters = parameters
@@ -1370,7 +1387,7 @@ extension Binder {
     /// pointer either way, and no change of effects: the same closure, with
     /// the type wanted.
     public static fn convertsFreely(_ from: FunctionTypeSymbol, _ to: FunctionTypeSymbol) -> Bool {
-        if from.isAsync != to.isAsync || from.parameterTypes.count != to.parameterTypes.count {
+        if from.isAsync != to.isAsync || from.parameterTypes.count != to.parameterTypes.count || !from.consumesAlike(to) {
             return false
         }
 
@@ -1467,6 +1484,13 @@ extension Binder {
     /// 'throws(Never)' throws nothing (#1709).
     fn takenAs(_ function: FunctionSymbol, _ substitution: TypeSubstitution, _ wanted: FunctionTypeSymbol?) -> FunctionTypeSymbol {
         let type = Binder.ownFunctionType(function, substitution)
+
+        // Its parameters are lent, or taken, as the type wanted says: the
+        // value is made so (SilGen.thunk).
+        if let other = wanted, other.parameterTypes.count == type.parameterTypes.count {
+            type.consumingParameters = other.consumingParameters
+        }
+
         guard let thrown = type.thrownType else {
             return type
         }
@@ -1495,6 +1519,7 @@ extension Binder {
 
         let made = FunctionTypeSymbol(taken, type.returnType, isAsync: type.isAsync, thrownType: leaves)
         made.inOutParameters = type.inOutParameters
+        made.consumingParameters = type.consumingParameters
         made.escapingParameters = type.escapingParameters
         made.sendableParameters = type.sendableParameters
         return made

@@ -937,6 +937,7 @@ public final class Compilation {
     fn declareMember(_ member: SyntaxNode, _ container: Symbol) {
         checkNonisolated(member, container)
         checkAbstract(member, container)
+        checkConsuming(member, container)
         if let declaration = StructDeclarationSyntax.cast(member) {
             declareType(
                 member,
@@ -1327,6 +1328,10 @@ public final class Compilation {
         function.isStatic = Symbol.hasModifier(modifiers, .StaticKeyword)
         function.isAsync = declaration.asyncKeyword != none || Symbol.hasModifier(modifiers, .AsyncKeyword)
         function.isMutating = Symbol.hasModifier(modifiers, .MutatingKeyword)
+        if Symbol.hasModifier(modifiers, .ConsumingKeyword) {
+            function.takeSelf()
+        }
+
         function.isOverride = Symbol.hasModifier(modifiers, .OverrideKeyword)
         function.isOpen = Symbol.hasModifier(modifiers, .OpenKeyword)
         function.isConst = Symbol.hasModifier(modifiers, .ConstKeyword)
@@ -3207,6 +3212,45 @@ public final class Compilation {
         }
 
         return isStatic ? "a static member: it is called on the class named, and no subclass overrides it" : none
+    }
+
+    /// Reports a 'consuming' on what is no method of a value (S1016): only a
+    /// call of one can take the value it is of.
+    fn checkConsuming(_ member: SyntaxNode, _ container: Symbol) {
+        guard let modifiers = Compilation.modifiersOf(member), let modifier = modifiers.toArray().first(where: { $0.kind == SableKind.ConsumingKeyword.raw }) else {
+            return
+        }
+
+        var why: String? = none
+        if FunctionDeclarationSyntax.cast(member) == none {
+            why = "this declaration: it marks a method that takes the value it is called on"
+        } else if Symbol.hasModifier(modifiers, .StaticKeyword) {
+            why = "a static function: it has no 'self' to take"
+        } else if Symbol.hasModifier(modifiers, .MutatingKeyword) {
+            why = "a 'mutating' method: that one gives the value back changed, and this one ends it"
+        } else if !(container is NamedTypeSymbol) && !(container is ExtensionSymbol) {
+            why = "a function of no type: it has no 'self' to take"
+        }
+
+        let tree = currentScope?.tree
+        if let said = why {
+            reportConsuming(modifier, said, tree)
+            return
+        }
+
+        typeBinder.deferLate(about: container, [unowned self] {
+            guard let type = (container as? ExtensionSymbol)?.extendedType.originalDefinition ?? (container as? NamedTypeSymbol), type.isReferenceType || ClassBound.refines(type) else {
+                return
+            }
+
+            self.reportConsuming(modifier, "a method of an object: others may hold it, so no call takes it", tree)
+        })
+    }
+
+    fn reportConsuming(_ modifier: SyntaxToken, _ why: String, _ tree: SourceFile?) {
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, "'consuming' does not apply to \(why)")
+        diagnostic.fixes = [DiagnosticFix("Remove 'consuming'", [TextChange(TextSpan(start: modifier.span.start, length: modifier.fullSpan.end - modifier.span.start), "")])]
+        reportDeclaration(diagnostic, tree)
     }
 
     /// Why a member is no actor's without 'nonisolated' either, or none

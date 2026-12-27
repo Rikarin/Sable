@@ -256,7 +256,7 @@ extension Binder {
                 return BoundError(node)
             }
 
-            return BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
+            return consumedSelf(node) ?? BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
         }
 
         error(.ERR_SelfOutsideType, node.span, "'self' is only available inside a type")
@@ -816,6 +816,12 @@ extension Binder {
                 return noSelfFor(syntax, functions[0], type)
             }
 
+            // So is 'helper(x)' in a 'consuming' method 'self.helper(x)', which
+            // may take it.
+            if receiver == none, containingType != none, functions.allSatisfy({ !$0.isStatic && $0.functionKind == .Ordinary }), let own = consumedSelf(syntax) {
+                receiver = own
+            }
+
             // In a closure, 'helper(x)' is 'self.helper(x)', and captures it.
             if receiver == none, let type = containingType, let closure = containingSymbol as? FunctionSymbol, Binder.isClosureSymbol(closure),
                 functions.allSatisfy({ !$0.isStatic && $0.functionKind == .Ordinary }) {
@@ -1009,11 +1015,30 @@ extension Binder {
         return BoundError(syntax, [superAccess])
     }
 
+    /// 'self' in a 'consuming' method, or in a closure or a local function in
+    /// one: what a 'consuming' parameter is. None anywhere else.
+    fn consumedSelf(_ syntax: SyntaxNode) -> BoundExpression? {
+        var symbol: Symbol? = containingSymbol
+        while let function = symbol, !(function is NamedTypeSymbol || function is ExtensionSymbol) {
+            if let own = (function as? FunctionSymbol)?.consumedSelf {
+                return BoundParameterAccess(syntax, own, narrowing(of: own))
+            }
+
+            symbol = function.containingSymbol
+        }
+
+        return none
+    }
+
     /// The 'self' a member of a type is reached through, its name written
     /// alone: what 'self' written there is, the enclosing type's, whichever
     /// type the member is declared in. A base class's, a protocol's or an
     /// array extension's own Self is not what a closure captures (#1768).
-    fn implicitSelf(_ syntax: SyntaxNode, _ containingType: NamedTypeSymbol) -> BoundSelfAccess {
+    fn implicitSelf(_ syntax: SyntaxNode, _ containingType: NamedTypeSymbol) -> BoundExpression {
+        if let own = consumedSelf(syntax) {
+            return own
+        }
+
         let selfType = enclosingType().map({ ownSelf($0) }) ?? Binder.selfTypeOf(containingType)
         return BoundSelfAccess(syntax, selfType, isMutable: selfIsMutable(containingType))
     }

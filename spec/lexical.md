@@ -137,7 +137,7 @@ with a message that says it is a keyword (S1017).
 Each is reserved because it begins a declaration, a statement, an expression
 or a type (`actor`, `alias`, `module`, `operator`, `region`, `repeat`,
 `using`, `async let`, `async () -> T`, `move x`), or marks a parameter
-(`inout`, `out`, `in`, `consuming`). `public`, `private`, `internal` and
+(`inout`, `out`, `in`, and `consuming`, which marks a method too). `public`, `private`, `internal` and
 `static` are reserved as in Swift.
 
 `sealed` is no keyword: a class with no subclasses is `final`. Written before

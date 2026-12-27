@@ -1098,6 +1098,10 @@ public final class FunctionTypeSymbol: TypeSymbol {
     /// Which parameters are 'inout'; empty when none is.
     public var inOutParameters: Bool[] = []
 
+    /// Which parameters are 'consuming', whose value the function takes from
+    /// its caller; empty when none is.
+    public var consumingParameters: Bool[] = []
+
     /// Which parameters are '@escaping'; empty when none is.
     public var escapingParameters: Bool[] = []
 
@@ -1117,6 +1121,7 @@ public final class FunctionTypeSymbol: TypeSymbol {
     fn throwing(_ thrown: TypeSymbol?) -> FunctionTypeSymbol {
         let made = FunctionTypeSymbol(parameterTypes, returnType, isAsync: isAsync, thrownType: thrown)
         made.inOutParameters = inOutParameters
+        made.consumingParameters = consumingParameters
         made.escapingParameters = escapingParameters
         made.sendableParameters = sendableParameters
         return made
@@ -1146,6 +1151,18 @@ public final class FunctionTypeSymbol: TypeSymbol {
         return index < inOutParameters.count && inOutParameters[index]
     }
 
+    /// Whether parameter 'index' is 'consuming'.
+    public fn isConsuming(_ index: Int) -> Bool {
+        return index < consumingParameters.count && consumingParameters[index]
+    }
+
+    /// How parameter 'index' is passed.
+    public fn modifier(_ index: Int) -> ParameterModifier => isInOut(index) ? .InOut : isConsuming(index) ? .Consuming : .None
+
+    /// Whether 'other' takes its parameters as this does: each lent, or each
+    /// taken from the caller.
+    fn consumesAlike(_ other: FunctionTypeSymbol) -> Bool => (0..<parameterTypes.count).allSatisfy({ self.isConsuming($0) == other.isConsuming($0) })
+
     /// Whether parameter 'index' is '@escaping'.
     public fn isEscaping(_ index: Int) -> Bool {
         return index < escapingParameters.count && escapingParameters[index]
@@ -1156,7 +1173,7 @@ public final class FunctionTypeSymbol: TypeSymbol {
         return index < sendableParameters.count && sendableParameters[index]
     }
 
-    /// Which of these parameters are 'inout', empty when none is.
+    /// Which of these parameters are 'inout', or 'consuming', empty when none is.
     public static fn inOutOf(_ inOut: Bool[]) -> Bool[] {
         for flag in inOut {
             if flag {
@@ -1176,6 +1193,10 @@ public final class FunctionTypeSymbol: TypeSymbol {
 
             if isInOut(i) {
                 text += "inout "
+            }
+
+            if isConsuming(i) {
+                text += "consuming "
             }
 
             if isEscaping(i) {
@@ -1217,7 +1238,7 @@ public final class FunctionTypeSymbol: TypeSymbol {
         }
 
         for i in 0..<parameterTypes.count {
-            if !parameterTypes[i].equals(function.parameterTypes[i]) || isInOut(i) != function.isInOut(i) || isEscaping(i) != function.isEscaping(i) || isSendable(i) != function.isSendable(i) {
+            if !parameterTypes[i].equals(function.parameterTypes[i]) || modifier(i) != function.modifier(i) || isEscaping(i) != function.isEscaping(i) || isSendable(i) != function.isSendable(i) {
                 return false
             }
         }
@@ -1810,8 +1831,10 @@ public struct Copyability {
     /// that allows one, or what holds either, as the lowering has it
     /// (SilGen.isMoveOnly). A class shares what it holds, and a slice only
     /// views it.
-    public static fn isNoncopyable(_ type: TypeSymbol) -> Bool {
-        var walked = HeldTypes()
+    /// 'known' says what is asked of the type parameters where the question
+    /// is, which may make one copyable.
+    public static fn isNoncopyable(_ type: TypeSymbol, in known: TypeEquivalence? = none) -> Bool {
+        var walked = HeldTypes(in: known)
         return Copyability.isNoncopyable(type, &walked)
     }
 
@@ -1821,7 +1844,7 @@ public struct Copyability {
         }
 
         if let parameter = type as? TypeParameterSymbol {
-            return parameter.allowsNoncopyable
+            return parameter.allowsNoncopyable && !(walked.context?.copyable.contains(where: { $0 === parameter }) ?? false)
         }
 
         if let optional = type as? OptionalTypeSymbol {
@@ -1884,8 +1907,8 @@ public struct Copyability {
 
     /// The message for a move-only type given to a parameter that copies,
     /// or none when it may have it (TypeSymbol.cs:698, Refusal).
-    public static fn refusal(_ parameter: TypeParameterSymbol, _ argument: TypeSymbol, _ owner: String) -> String? {
-        if parameter.allowsNoncopyable || !parameter.isDeclared || !Copyability.isNoncopyable(argument) {
+    public static fn refusal(_ parameter: TypeParameterSymbol, _ argument: TypeSymbol, _ owner: String, in known: TypeEquivalence?) -> String? {
+        if parameter.allowsNoncopyable || !parameter.isDeclared || !Copyability.isNoncopyable(argument, in: known) {
             return none
         }
 

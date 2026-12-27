@@ -4515,7 +4515,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   OpenMetrics', and `mapPrometheusScrapingEndpoint()` (Sable.Web) answers a
   scrape with it. Names and labels are by OpenTelemetry's Prometheus
   mapping: a family is written once for all meters, which the labels
-  `otel_scope_name` and `otel_scope_version` tell apart; keys that become
+  `otel_scope_name` and `otel_scope_version` tell apart, and what meters of
+  one name and version have under the same labels is added up; keys that become
   one label have their values joined by `;`; `By/s` is
   `_bytes_per_second`; `_total` is written once.
 - **The library instruments itself** (`Instrumentation`), recording only

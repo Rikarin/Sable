@@ -20,9 +20,11 @@ import Sable.Text
 /// Every sample has its meter's name and version as the labels
 /// 'otel_scope_name' and 'otel_scope_version' (left out where empty), which
 /// tell apart the metrics of one name of two meters: those are one family,
-/// written once, with the first description there is. A metric of another
-/// type than its family's is left out, and so is a second sample of the
-/// same labels, since a scraper may refuse the whole page for either.
+/// written once, with the first description there is. What two metrics have
+/// under the same labels (those of two meters of one name and version) is
+/// added up, and of gauges the first's kept, since a scraper may refuse a
+/// page with a sample twice. It may for a metric of another type than its
+/// family's too, which is left out.
 /// Attributes whose keys become one label have their values joined by ';'.
 ///
 /// ```sable
@@ -331,6 +333,13 @@ struct PrometheusLabel {
     let value: String
 }
 
+// A point of a family, with the labels it is written under.
+struct PrometheusSeries {
+    let labels: String
+    let point: MetricPoint
+    let isInteger: Bool
+}
+
 // The metrics of one name, from whatever meters: written under one HELP,
 // TYPE and UNIT.
 struct PrometheusFamily {
@@ -372,7 +381,17 @@ struct PrometheusFamily {
             text.append("# UNIT \(family) \(unit)\n")
         }
 
-        var written = Set<String>()
+        for each in series() {
+            write(each.point, each.isInteger, each.labels, into: text, openMetrics)
+        }
+    }
+
+    // What is written under each set of labels, in the order of the first of
+    // each: of several, their sum, with the exemplars of all; of gauges, and
+    // of histograms of other buckets, which cannot be added, the first.
+    fn series() -> PrometheusSeries[] {
+        var all: PrometheusSeries[] = []
+        var places: [String: Int] = [:]
         for metric in metrics {
             for point in metric.points {
                 var attributes = point.attributes
@@ -385,11 +404,25 @@ struct PrometheusFamily {
                 }
 
                 let labels = PrometheusText.labels(attributes, isHistogram: type == "histogram")
-                if written.insert(labels) {
-                    write(point, metric.isInteger, labels, into: text, openMetrics)
+                guard let at = places[labels] else {
+                    places[labels] = all.count
+                    all.append(PrometheusSeries { labels: labels, point: point, isInteger: metric.isInteger })
+                    continue
+                }
+
+                let first = all[at].point
+                if let sum = MetricPoints.sum(first.value, point.value) {
+                    var exemplars = first.exemplars
+                    exemplars.append(contentsOf: point.exemplars)
+                    all[at] = PrometheusSeries {
+                        labels: labels, point: MetricPoint { attributes: first.attributes, value: sum, exemplars: exemplars },
+                        isInteger: all[at].isInteger && metric.isInteger,
+                    }
                 }
             }
         }
+
+        return all
     }
 
     fn write(_ point: MetricPoint, _ isInteger: Bool, _ labels: String, into text: TextBuilder, _ openMetrics: Bool) {

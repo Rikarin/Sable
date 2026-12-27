@@ -102,6 +102,36 @@ fn aSetInAnotherOrderIsOneSeries() {
     expect(text == "# TYPE c gauge\nc{a=\"1\",b=\"2\",otel_scope_name=\"m\"} 1\n", text)
 }
 
+// Two meters of one name and version are one scope: what each has counted
+// under the same labels is added up. Of another version, it is a sample of
+// its own (#6500).
+@test
+fn metersOfOneScopeAreAddedUp() {
+    let h = HistogramData { count: 2, sum: 3.0, min: 1.0, max: 2.0, boundaries: [1.0], counts: [1, 1] }
+    let other = HistogramData { count: 1, sum: 9.0, min: 9.0, max: 9.0, boundaries: [5.0], counts: [0, 1] }
+    let text = PrometheusText.format([
+        metric("m", "1", "requests", .Counter, .IntegerSum(2)), metric("m", "1", "requests", .Counter, .IntegerSum(3)),
+        metric("m", "2", "requests", .Counter, .IntegerSum(7)), metric("m", "1", "open", .UpDownCounter, .Sum(1.0)), metric("m", "1", "open", .UpDownCounter, .Sum(-4.0)),
+        metric("m", "", "size", .Histogram, .Histogram(h)), metric("m", "", "size", .Histogram, .Histogram(h)), metric("m", "", "size", .Histogram, .Histogram(other)),
+    ])
+    let requests = "# TYPE requests_total counter\nrequests_total{otel_scope_name=\"m\",otel_scope_version=\"1\"} 5\nrequests_total{otel_scope_name=\"m\",otel_scope_version=\"2\"} 7\n"
+    let size = "# TYPE size histogram\nsize_bucket{otel_scope_name=\"m\",le=\"1\"} 2\nsize_bucket{otel_scope_name=\"m\",le=\"+Inf\"} 4\nsize_sum{otel_scope_name=\"m\"} 6\nsize_count{otel_scope_name=\"m\"} 4\n"
+    expect(text == requests + "# TYPE open gauge\nopen{otel_scope_name=\"m\",otel_scope_version=\"1\"} -3\n" + size, text)
+}
+
+// The same of real meters, as a scrape reads them.
+@test
+fn aScrapeHasTheSumOfMetersOfOneName() {
+    let reader = MetricReader()
+    Meter("prometheus-one").counter("prometheus.one").add(2, [KeyValue("a", 1)])
+    Meter("prometheus-one").counter("prometheus.one").add(3, [KeyValue("a", 1)])
+    Meter("prometheus-two").counter("prometheus.one").add(4, [KeyValue("a", 1)])
+    let metrics = reader.collect().filter { $0.name == "prometheus.one" }
+    let text = PrometheusText.format(metrics)
+    expect(text == "# TYPE prometheus_one_total counter\nprometheus_one_total{a=\"1\",otel_scope_name=\"prometheus-one\"} 5\n"
+        + "prometheus_one_total{a=\"1\",otel_scope_name=\"prometheus-two\"} 4\n", text)
+}
+
 @test
 fn anArrayIsALabelOfItsJson() {
     let text = PrometheusText.format([data("jobs", .Counter, .Sum(3.0), isInteger: true, attributes: [KeyValue("tags", ["a", "b"]), KeyValue("n", [1, 2])])])
@@ -145,7 +175,7 @@ fn aFamilyIsWrittenOnceForAllMeters() {
 }
 
 // A metric whose type conflicts with its family's is dropped (the
-// specification), as is a second sample of the same labels: either makes a
+// specification), as is a second gauge of the same labels: either makes a
 // scrape no exposition at all.
 @test
 fn whatWouldConflictIsLeftOut() {

@@ -18,6 +18,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Syntax
@@ -472,6 +473,20 @@ fn howLongAgoAndForHowLong() throws {
     expect([0, 999, 1000, 1204567].map({ FuzzCommand.grouped($0) }) == ["0", "999", "1,000", "1,204,567"])
 }
 
+/// The clock of a run whose input hangs: its time is up once the program has
+/// said, by making the file, that it hangs, however long that took to come.
+struct UntilHanging: Clock {
+    let file: String
+
+    public fn now() -> Instant => MonotonicClock().now()
+
+    public fn sleep(until deadline: Instant) async throws(CancellationError) {
+        while !File.exists(file) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
 /// '--clean --fixed' (#1003) with the replay build's own 'main', around a
 /// target in C, so that it is tried where no fuzz build is made: what fails
 /// or hangs stays, with one whose minimized copy fails; of the two of one
@@ -481,6 +496,7 @@ fn onlyWhatPassesNowIsCleared() throws {
     try skip(if: !NativeBuild.isAvailable(), "no clang to build the target with")
     try withTemporaryDirectory({ root in
         let source = Path.join(root, "replay.c")
+        let hanging = Path.join(root, "hanging")
         let program = Path.join(root, "replay" + NativeTarget.host.executableSuffix)
         try File.write(source, FuzzBuild.shim + """
             static char given[16];
@@ -490,6 +506,7 @@ fn onlyWhatPassesNowIsCleared() throws {
             void sable_harness_fuzz_run(int64_t target) {
                 given[count] = 0;
                 if (given[0] == 'F' && target == 3) { fprintf(stderr, "fatal error: found it\\n"); exit(134); }
+                if (given[0] == 'H') { fclose(fopen("\(hanging.replacing("\\", with: "/"))", "wb")); }
                 while (given[0] == 'H') { }
             }
 
@@ -511,7 +528,7 @@ fn onlyWhatPassesNowIsCleared() throws {
             try File.write(Path.join(layout.crashes, name), text)
         }
 
-        FuzzCommand.cleanFixed(layout, program, .Replay, 3, ["-timeout=2"])
+        FuzzCommand.cleanFixed(layout, program, .Replay, 3, ["-timeout=2"], clock: UntilHanging(file: hanging))
         expect(fileNames(layout.savedCorpus()) == ["a", "crash-fixed", "crash-fixed-again", "crash-other.min"], "\(layout.savedCorpus())")
         expect(try File.read(Path.join(layout.corpus, "crash-fixed")) == "another")
         expect(try File.read(Path.join(layout.corpus, "crash-fixed-again")) == "fixed")

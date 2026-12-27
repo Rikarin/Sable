@@ -507,6 +507,35 @@ fn aLongEventIsCutToADatagram(_ letter: String, _ template: String) async throws
     server.close()
 }
 
+// The task is canceled as its second event is on its way, which the sink says
+// before it sends it: the third is what is left.
+@test
+fn datagramsStopWhereTheirTaskIsCanceled() async throws {
+    let server = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try server.setReceiveBufferSize(1_000_000)
+    let sink = SyslogSink(server.localAddress, timeout: none)
+    let gate = Oneshot<Bool>()
+    let long = event("long {Body}", at: 0, [LogProperty("Body", .Text("x".repeated(70_000)))])
+    let task = Task.detached { () -> LogSinkError? in
+        _ = await gate.receive()
+        do {
+            try await sink.emit([event("first", at: 0), long, event("third", at: 0)])
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    SelfLog.enable { _ in task.cancel() }
+    gate.send(true)
+    let failure = await task.value
+    SelfLog.disable()
+    expect(failure?.again == [2] && failure?.refused == 0, "\(failure?.description() ?? "no failure")")
+    expect((try String.fromUtf8(try await server.receive().bytes)).hasSuffix(" - first"))
+    expect((try String.fromUtf8(try await server.receive().bytes)).contains(" - long xxx"))
+    server.close()
+}
+
 // Each event is a line of its own, to a file as to the console, whether or
 // not its formatter ends one.
 @test

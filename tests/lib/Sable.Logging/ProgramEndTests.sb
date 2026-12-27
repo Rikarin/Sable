@@ -34,14 +34,66 @@ fn leavesAPipelineOn() {
     Left.pipeline.withLock { $0 = log }
 }
 
+// Opened by a sink that is given its batch as the program ends.
+let ending: Channel<Bool> = Channel(capacity: 1)
+
+struct OpeningSink: LogEventSink {
+    fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
+        ending.close()
+    }
+}
+
+// Takes nothing, and says so once the program ends.
+struct FailingSink: LogEventSink {
+    fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
+        _ = await ending.receive()
+        Runtime.writeError("asked: \(batch[0].message)\n")
+        throw LogSinkError("it is down")
+    }
+}
+
 @test
-fn aProgramThatLeavesAPipelineOnEnds() async {
-    let command = Command(Runtime.executablePath()).arguments(["--run-test", "ProgramEndTests.leavesAPipelineOn"])
+fn leavesAPipelineToADeadServerOn() {
+    var one = LogBatching()
+    one.size = 1
+    one.retries = 0
+    var hourly = LogBatching()
+    hourly.period = .seconds(3600)
+    SelfLog.enableStandardError()
+    let log = LoggerConfiguration().writeTo(FailingSink(), batching: one).writeTo(OpeningSink(), batching: hourly).create()
+    for text in ["first", "second", "third"] {
+        log.info(text)
+    }
+
+    Left.pipeline.withLock { $0 = log }
+}
+
+// This program run for the one test: how it ended; none where it had not, 25 seconds
+// later, and was ended.
+fn ended(_ test: String) async -> Completed? {
+    let command = Command(Runtime.executablePath()).arguments(["--run-test", "ProgramEndTests.\(test)"])
     guard let ended = try? await withTimeout(.seconds(25), { try await command.output(input: "") }) else {
         recordFailure("the program had not ended 25 s after it began")
-        return
+        return none
     }
 
     expect(ended.succeeded, "\(ended.errors)")
-    expect(ended.errors.contains("kept: the last line"), "\(ended.errors)")
+    return ended
+}
+
+@test
+fn aProgramThatLeavesAPipelineOnEnds() async {
+    if let ended = await ended("leavesAPipelineOn") {
+        expect(ended.errors.contains("kept: the last line"), "\(ended.errors)")
+    }
+}
+
+// The sink is asked once as the program ends, not for each batch that waits.
+@test
+fn whatWaitsForADeadServerIsGivenUpAsTheProgramEnds() async {
+    if let ended = await ended("leavesAPipelineToADeadServerOn") {
+        let lines = ended.errors.split("\n")
+        expect(lines.filter { $0.hasPrefix("asked: ") }.map { String($0) } == ["asked: first"], "\(ended.errors)")
+        expect(lines.filter { $0.contains("1 events are given up") }.count == 2, "\(ended.errors)")
+    }
 }

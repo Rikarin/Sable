@@ -389,3 +389,34 @@ fn aTryThatWasCanceledLeavesTheCircuitHalfOpen(_ error: HttpError) async {
     expect((try? await failing.get("https://example.com/"))?.status == .ok)
     assertEqual(control.state, .Closed)
 }
+
+// #4169: the action has the response as it came, and it is let go after.
+@test
+fn aFallbackReadsTheResponseItReplaces() async throws {
+    let closed = Atomic(0)
+    let pipeline = ResiliencePipelineBuilder<HttpResponse>(clock: TestClock())
+        .addFallback({ failed in
+            let why = try await failed.ok!.body.text()
+            expect(closed.load() == 0)
+            if why == "for ever" {
+                throw Broken.Down
+            }
+
+            return HttpResponse(.ok, body: HttpBody(text: "cached, as the server said '\(why)'"))
+        }, shouldHandle: ResiliencePipeline<HttpResponse>.isTransient)
+        .onDiscard { response in
+            closed.add(1)
+            response.body.close()
+        }
+        .build()
+
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable, text: "back at noon")
+    fake.respond(.serviceUnavailable, text: "for ever")
+    let client = HttpClient(ResilienceHandler(fake, pipeline: pipeline))
+    expect(try await client.getText("https://example.com/") == "cached, as the server said 'back at noon'")
+    expect(closed.load() == 1)
+    closed.store(0)
+    await expectThrows(HttpError.self) { _ = try await client.get("https://example.com/") }
+    expect(closed.load() == 1)
+}

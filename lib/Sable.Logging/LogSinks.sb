@@ -97,10 +97,11 @@ public enum RollingInterval: Sendable {
 /// path's name has the interval's time put before its extension
 /// ("logs/app-.log" is "logs/app-20261203.log" each day), and a file that
 /// would grow past the size limit is followed by another, "_001", "_002"…
-/// after the time, numbered on from the highest there is. Of the files of
+/// after the time, numbered on from the highest there is: within a batch as
+/// between two, an event longer than the limit alone in a file. Of the files of
 /// the path, the newest `retain` are kept, and the one being written always.
 ///
-/// No file is renamed, and each batch is one append of whole lines: two
+/// No file is renamed, and what a batch adds to a file is one append of whole lines: two
 /// processes, or two pipelines, may write the same path, each finding the
 /// file to write as it is when it writes.
 ///
@@ -178,6 +179,7 @@ public final class FileEventSink: LogEventSink {
         var key: String? = none
         var second = Int.min
         var current = ""
+        var first = 0
         for i in 0..<batch.count {
             if rolling != .Infinite && batch[i].timestamp.secondsSinceEpoch != second {
                 second = batch[i].timestamp.secondsSinceEpoch
@@ -186,8 +188,9 @@ public final class FileEventSink: LogEventSink {
 
             if let last = key {
                 if last != current {
-                    try written(last, text.build())
+                    try written(last, text.build(), batch, first, i)
                     text.clear()
+                    first = i
                 }
             }
 
@@ -196,15 +199,18 @@ public final class FileEventSink: LogEventSink {
         }
 
         if let last = key {
-            try written(last, text.build())
+            try written(last, text.build(), batch, first, batch.count)
         }
     }
 
-    fn written(_ key: String, _ text: String) throws(LogSinkError) {
+    // The batch's events from 'first' up to 'end', and their text: where a
+    // file cannot be written, those no file has are to be given again.
+    fn written(_ key: String, _ text: String, _ batch: LogEvent[], _ first: Int, _ end: Int) throws(LogSinkError) {
+        var next = first
         do {
-            try write(key, text)
+            try write(key, text, batch, &next, end)
         } catch {
-            throw LogSinkError("\(path): \(error.description())")
+            throw .notTaken("\(path): \(error.description())", from: next, of: batch.count)
         }
     }
 
@@ -224,7 +230,7 @@ public final class FileEventSink: LogEventSink {
         return directory.isEmpty ? name : FilePath(directory).appending(name).systemText
     }
 
-    fn write(_ key: String, _ text: String) throws(IoError) {
+    fn write(_ key: String, _ text: String, _ batch: LogEvent[], _ next: inout Int, _ end: Int) throws(IoError) {
         if !directory.isEmpty && !madeDirectory.load() {
             if !files.directoryExists(directory) {
                 try files.createDirectory(directory, recursive: true)
@@ -259,15 +265,54 @@ public final class FileEventSink: LogEventSink {
             size = sizeOf(target)
         }
 
-        var isNew = size == none
-        if let limit = sizeLimit, let had = size {
-            if had > 0 && had + bytes.count > limit {
-                sequence += 1
-                target = name(key, sequence)
-                isNew = true
-            }
+        var had = size ?? 0
+        guard let limit = sizeLimit, had + bytes.count > limit else {
+            try append(bytes, key, target, sequence, isNew: size == none)
+            next = end
+            return
         }
 
+        // Past the limit somewhere: an event at a time, those that fit in a
+        // file written to it at once.
+        var isNew = size == none
+        var chunk: U8[] = []
+        var at = next
+        while at < end {
+            let line = TextBuilder()
+            formatter.writeLine(batch[at], into: line)
+            let more = line.build().utf8.toArray()
+            if had + chunk.count > 0 && had + chunk.count + more.count > limit {
+                if !chunk.isEmpty {
+                    try append(chunk, key, target, sequence, isNew: isNew)
+                    next = at
+                    chunk = []
+                }
+
+                sequence += 1
+                target = name(key, sequence)
+                size = sizeOf(target)
+                // One another process has begun meanwhile may be full too.
+                while let begun = size, begun > 0 && begun + more.count > limit {
+                    sequence += 1
+                    target = name(key, sequence)
+                    size = sizeOf(target)
+                }
+
+                had = size ?? 0
+                isNew = size == none
+            }
+
+            chunk.append(contentsOf: more)
+            at += 1
+        }
+
+        try append(chunk, key, target, sequence, isNew: isNew)
+        next = end
+    }
+
+    // The bytes added to the period's file of the number, the last written
+    // from now on.
+    fn append(_ bytes: U8[], _ key: String, _ target: String, _ sequence: Int, isNew: Bool) throws(IoError) {
         do {
             try files.appendBytes(target, bytes)
         } catch {
@@ -276,8 +321,8 @@ public final class FileEventSink: LogEventSink {
             throw error
         }
 
-        if sequence != last {
-            latest.withLock { held in
+        latest.withLock { held in
+            if held != key || latestSequence.load() != sequence {
                 held = key
                 latestSequence.store(sequence)
             }

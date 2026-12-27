@@ -247,6 +247,50 @@ fn slotsAreMarkedLiveInWorkThatGrowsWithTheFunction() {
     expect(work[0] > 0 && work[1] < 5 * work[0], "\(work)")
 }
 
+/// The addresses of many slots kept in one variable, as of objects assigned
+/// to it one after another: what the variable holds is followed once, not
+/// for each of them, nor are the blocks they are all live over, as where
+/// each is followed by a check that may trap (#6368).
+@test(arguments: [false, true])
+fn slotsKeptInOneVariableAreMarkedLiveInWorkThatGrowsWithTheirNumber(_ checked: Bool) {
+    var work: Int[] = []
+    for n in [1000, 2000] {
+        let builder = LlvmBuilder(testModule())
+        let given = builder.define("f", .void, [(type: .i1, name: "p0")])
+        let block = builder.block(named: "start")
+        builder.place(block)
+        builder.open(block)
+        let variable = builder.slot(.pointer)
+        for i in 0..<n {
+            let slot = builder.slot(.i64, whereUsed: true)
+            builder.call("fill", .void, [slot])
+            builder.store(slot, variable)
+            let held = builder.load(.pointer, variable)
+            _ = builder.load(.i64, held)
+            if checked {
+                let (traps, goesOn) = (builder.block(named: "traps\(i)"), builder.block(named: "goesOn\(i)"))
+                builder.branch(if: given[0], traps, goesOn)
+                builder.place(traps)
+                builder.open(traps)
+                builder.unreachable()
+                builder.place(goesOn)
+                builder.open(goesOn)
+            }
+        }
+
+        builder.returns()
+        builder.complete()
+        work.append(builder.owner.native.lifetimesWork)
+        let written = printed(builder)
+        expect(count(of: "@llvm.lifetime.start.p0(ptr %", in: written) == n)
+        // The block that returns needs no end: the frame goes with it.
+        expect(count(of: "@llvm.lifetime.end.p0(ptr %", in: written) == (checked ? n : 0))
+    }
+
+    // Twice the slots, twice the work, or a little over.
+    expect(work[0] > 1000 && work[1] < 5 * work[0] / 2, "\(work)")
+}
+
 /// A slot is given no end in a block that traps, which only one leads to and
 /// which leads nowhere: one with many checks had an end for each slot at each
 /// (#1192).

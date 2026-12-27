@@ -225,7 +225,13 @@ struct LintCommand {
         let configuration = member.manifest.lints.configuration.with(levels)
         var found = 0
         var failed = 0
-        let compiled = try PackageLints.visit(graph, member, PackageLints.generated(graph, member), only: named) { (parse, trial) in
+        let generated = PackageLints.generated(graph, member)
+        if !PackageLints.reportGenerated(generated) {
+            Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
+            return none
+        }
+
+        let compiled = try PackageLints.visit(graph, member, generated, only: named) { (parse, trial) in
             guard let (reported, errors) = LintCommand.lint(parse(), configuration, graph.builds, quiet: trial) else {
                 return false
             }
@@ -254,15 +260,21 @@ struct LintCommand {
     /// it and the library it imports ('libraryOfExpanded': the library of
     /// the program with what the generators wrote, as 'sable lint' finds
     /// it, else of the program as written, as 'sable fix' does); its
-    /// errors, each with its file. Compilation.Create with
+    /// errors, each with its file. Where the generators reported an error,
+    /// those are 'reported', and nothing is asked of the program without
+    /// what they would have written (#2849). Compilation.Create with
     /// ParseOptions.Default, for 'target' (the host when none), and
     /// GetAllDiagnosticsByFile.
-    static fn compile(_ program: SourceFile[], libraryOfExpanded: Bool, _ target: NativeTarget? = none) -> (compilation: Compilation, errors: (diagnostic: SableDiagnostic, tree: SourceFile)[]) {
+    static fn compile(_ program: SourceFile[], libraryOfExpanded: Bool, _ target: NativeTarget? = none) -> (compilation: Compilation, errors: (diagnostic: SableDiagnostic, tree: SourceFile)[], reported: String[]) {
         let options = LintCommand.options(target)
-        let (expanded, _, _) = LibraryGenerators.expand(program)
+        let (expanded, reported, _) = LibraryGenerators.expand(program)
         var files = expanded
         files.append(contentsOf: Library.forProgram(libraryOfExpanded ? expanded : program, options))
         let compilation = Compilation(files, options)
+        if !reported.isEmpty {
+            return (compilation: compilation, errors: [], reported: reported)
+        }
+
         var errors: (diagnostic: SableDiagnostic, tree: SourceFile)[] = []
         for (diagnostic, placed) in compilation.getAllDiagnosticsByFile() {
             if diagnostic.severity == .Error, let tree = placed {
@@ -270,21 +282,25 @@ struct LintCommand {
             }
         }
 
-        return (compilation: compilation, errors: errors)
+        return (compilation: compilation, errors: errors, reported: [])
     }
 
     /// Compiles a program and prints the lints of its linted files; none,
     /// having printed the errors but where 'quiet', when it does not
     /// compile.
     static fn lint(_ program: LintProgram, _ configuration: LintConfiguration, _ target: NativeTarget? = none, quiet: Bool = false) -> (Int, Int)? {
-        let (compilation, errors) = LintCommand.compile(program.files, libraryOfExpanded: true, target)
+        let (compilation, errors, reported) = LintCommand.compile(program.files, libraryOfExpanded: true, target)
         if !quiet {
+            for error in reported {
+                Lines.error(error)
+            }
+
             for (error, tree) in errors {
                 Lines.error(LibraryGenerators.format(error, tree, among: compilation.syntaxTrees))
             }
         }
 
-        if !errors.isEmpty {
+        if !errors.isEmpty || !reported.isEmpty {
             return none
         }
 
@@ -487,7 +503,7 @@ struct LintFixer {
                 }
             }
 
-            let (compilation, found) = LintCommand.compile(program.files, libraryOfExpanded: false, target)
+            let (compilation, found, reported) = LintCommand.compile(program.files, libraryOfExpanded: false, target)
             var errors: (diagnostic: SableDiagnostic, tree: SourceFile)[] = []
             for error in found {
                 if !Lints.isCoreLibrary(error.tree) {
@@ -495,11 +511,16 @@ struct LintFixer {
                 }
             }
 
-            if trial && round == 0 && !errors.isEmpty {
+            let isBroken = !errors.isEmpty || !reported.isEmpty
+            if trial && round == 0 && isBroken {
                 return none
             }
 
-            if !errors.isEmpty {
+            if isBroken {
+                for error in reported {
+                    Lines.error(error)
+                }
+
                 var shown = 0
                 for (diagnostic, tree) in errors {
                     if shown == 10 {

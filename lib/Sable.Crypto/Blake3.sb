@@ -65,8 +65,8 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
     /// ```sable
     /// let key = SymmetricKey.random(byteCount: 32)
     /// var code = Blake3(key: key)
-    /// code.update(utf8: "message")
-    /// assert(code.finalize() != Blake3.hash(utf8: "message"))
+    /// code.update([1, 2, 3])
+    /// assert(code.isValid(Blake3.authenticationCode(for: [1, 2, 3], using: key)))
     /// ```
     public init(key: SymmetricKey) {
         precondition(key.byteCount == 32, "a BLAKE3 key has 32 bytes, not \(key.byteCount)")
@@ -76,18 +76,87 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
     }
 
     /// Derives keys for one use: what is hashed is the key material, and
-    /// the output the key. The context says what the key is for; it should
+    /// the output the key, which `deriveKey(from:context:)` does at once with
+    /// a `SymmetricKey` for each. The context says what the key is for; it should
     /// be text of the program's own, unique to the use, and never input.
     ///
     /// ```sable
     /// var derivation = Blake3(derivingKeyFor: "example.com 2026-11-24 session tokens v1")
-    /// derivation.update(SymmetricKey.random(byteCount: 32).bytes())
+    /// derivation.update([1, 2, 3])
     /// assert(derivation.finalize().count == 32)
     /// ```
     public init(derivingKeyFor context: String) {
         var named = Blake3(flags: BLAKE3_DERIVE_KEY_CONTEXT)
         named.update(utf8: context)
         self.init(flags: BLAKE3_DERIVE_KEY_MATERIAL, key: named.finalize().bytes)
+    }
+
+    /// The code of the bytes under a key of 32, at once.
+    ///
+    /// ```sable
+    /// let key = SymmetricKey.random(byteCount: 32)
+    /// let code = Blake3.authenticationCode(for: [1, 2, 3], using: key)
+    /// assert(Blake3.isValid(code, for: [1, 2, 3], using: key))
+    /// assert(!Blake3.isValid(code, for: [1, 2, 4], using: key))
+    /// ```
+    public static fn authenticationCode(for bytes: U8[:], using key: SymmetricKey) -> Digest {
+        var code = Blake3(key: key)
+        code.update(bytes)
+        return code.finalize()
+    }
+
+    /// Whether the code is that of every byte given so far under the key,
+    /// compared in constant time; more can still be given. A code that is cut
+    /// short is not, nor is one of another length.
+    ///
+    /// ```sable
+    /// var code = Blake3(key: .random(byteCount: 32))
+    /// code.update(utf8: "a message")
+    /// assert(code.isValid(code.finalize()))
+    /// assert(!code.isValid(code.finalize().bytes[..<16]))
+    /// ```
+    public fn isValid(_ code: U8[:]) -> Bool {
+        return constantTimeEquals(self.finalize().bytes, code)
+    }
+
+    /// Whether the code is that of every byte given so far, compared in
+    /// constant time.
+    public fn isValid(_ code: Digest) -> Bool {
+        return self.isValid(code.bytes)
+    }
+
+    /// Whether the code is the bytes' under the key, compared in constant
+    /// time. A code that is cut short is not.
+    public static fn isValid(_ code: U8[:], for bytes: U8[:], using key: SymmetricKey) -> Bool {
+        return constantTimeEquals(Blake3.authenticationCode(for: bytes, using: key).bytes, code)
+    }
+
+    /// Whether the code is the bytes' under the key, compared in constant time.
+    public static fn isValid(_ code: Digest, for bytes: U8[:], using key: SymmetricKey) -> Bool {
+        return Blake3.isValid(code.bytes, for: bytes, using: key)
+    }
+
+    /// A key derived from a secret that is a key itself, and not a password,
+    /// for one use, which the context names (`init(derivingKeyFor:)`): both
+    /// are zeroed when the last copy goes, and are in no array.
+    ///
+    /// ```sable
+    /// let master = SymmetricKey.random(byteCount: 32)
+    /// let session = Blake3.deriveKey(from: master, context: "example.com 2026-11-24 session tokens v1")
+    /// assert(session.byteCount == 32)
+    /// assert(session != Blake3.deriveKey(from: master, context: "example.com 2026-11-24 cookies v1"))
+    /// ```
+    public static fn deriveKey(from secret: SymmetricKey, context: String, byteCount: Int = 32) -> SymmetricKey {
+        precondition(byteCount >= 0, "a key of \(byteCount) bytes")
+        var derivation = Blake3(derivingKeyFor: context)
+        let derived = SecretMemory(count: byteCount)
+        unsafe {
+            derivation.update(from: secret.memory.address, count: secret.byteCount)
+            var reader = derivation.output()
+            reader.read(to: derived.address, count: byteCount)
+        }
+
+        return SymmetricKey(memory: derived)
     }
 
     public static var digestByteCount: Int => 32

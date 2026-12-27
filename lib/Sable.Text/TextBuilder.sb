@@ -10,8 +10,10 @@ module Sable.Text
 ///
 /// `chunks` gives the text in the pieces it is held in, .NET's
 /// `GetChunks()`. Changing the text in the middle — insert, remove,
-/// replace, setting a character — joins it first, and costs what the text
-/// does, as .NET's does.
+/// replace, setting a character — writes a few kilobytes around the place
+/// anew, a long piece cut there the first time, and small pieces that come
+/// to lie side by side are joined. The last character is read, and what is
+/// at the end taken off again, in constant time.
 ///
 /// Positions count characters (Unicode scalars), as a String's do. A
 /// TextWriter, so `print(_:to:)`, `write(describing:)` and an interpolated
@@ -34,6 +36,14 @@ public class TextBuilder: TextWriter, Resettable {
     // that becomes a piece when it is full.
     var pieces: String[] = []
     var tail: StringWriter
+
+    // The characters in the pieces: the rest are the tail's.
+    var headScalars: Int = 0
+
+    // The piece last looked in, and how many characters are before it: the
+    // next is likely near.
+    var lastPiece: Int = 0
+    var lastBefore: Int = 0
     var scalars: Int = 0
     var bytes: Int = 0
 
@@ -109,6 +119,7 @@ public class TextBuilder: TextWriter, Resettable {
         } else {
             flush()
             pieces.append(text)
+            headScalars = scalars
         }
     }
 
@@ -267,10 +278,11 @@ public class TextBuilder: TextWriter, Resettable {
         return text
     }
 
-    /// The text in the pieces it is held in, in order: none of them copied.
+    /// The text in the pieces it is held in, in order: none of them copied
+    /// but a small one, joined to the next.
     public var chunks: String[] {
         get {
-            flush()
+            flushJoined()
             return pieces
         }
     }
@@ -307,19 +319,18 @@ public class TextBuilder: TextWriter, Resettable {
     }
 
     /// The character at the position (0 up to the count): to read or
-    /// replace. Found by walking the pieces, not by joining them.
+    /// replace. Found by walking the pieces, not by joining them, from the
+    /// nearest of the text's ends and the place last looked at.
     public subscript(position: Int) -> Char {
         get {
             precondition(position >= 0 && position < scalars, "character \(position) of \(scalars)")
-            flush()
-            var before = 0
-            var i = 0
-            while position >= before + pieces[i].count {
-                before += pieces[i].count
-                i += 1
+            if position >= headScalars {
+                return characterOfTail(at: tailOffset(position - headScalars))
             }
 
-            return pieces[i].at(index: position - before)
+            seek(position)
+            let piece = pieces[lastPiece]
+            return Char.fromCodePoint(scalarAt(piece, byteOffset(piece, position - lastBefore)) & 0x1FFFFF)!
         }
         set {
             precondition(position >= 0 && position < scalars, "character \(position) of \(scalars)")
@@ -329,9 +340,12 @@ public class TextBuilder: TextWriter, Resettable {
 
     // ---- Changing ----------------------------------------------------------
     //
-    // An edit in the middle cuts only the piece it falls in, as .NET's
-    // chunks are cut: what it costs is one piece's length and the count of
-    // pieces, not the text's.
+    // An edit in the tail moves what is after it there. One in the pieces
+    // makes one new piece of what is around it, `editLength` bytes or so to
+    // each side; what is left of a longer piece is cut in halves of halves,
+    // so that edits all over a text cut each byte a few times and no more.
+    // The new piece takes in its neighbors while they are small, so there are
+    // never many more pieces than the text has times that length.
 
     /// The text put before the character at the position (0 up to the count).
     public fn insert(_ text: String, at position: Int) {
@@ -351,33 +365,24 @@ public class TextBuilder: TextWriter, Resettable {
             return
         }
 
-        let first = cut(range.lowerBound)
-        let last = cut(range.upperBound)
-        var kept: String[] = []
-        var i = 0
-        while i < first {
-            kept.append(pieces[i])
-            i += 1
+        if range.lowerBound >= headScalars && text.utf8Count <= editLength {
+            let from = tailOffset(range.lowerBound - headScalars)
+            let to = range.isEmpty ? from : tailOffset(range.upperBound - headScalars)
+            tail.replace(from: from, to: to, with: text)
+            scalars += text.count - range.count
+            bytes += text.utf8Count - (to - from)
+            if tail.count >= 65536 {
+                flush()
+            }
+
+            return
         }
 
-        while i < last {
-            scalars -= pieces[i].count
-            bytes -= pieces[i].utf8Count
-            i += 1
+        if range.upperBound > headScalars || range.lowerBound == headScalars {
+            flushJoined()
         }
 
-        if !text.isEmpty {
-            kept.append(text)
-            scalars += text.count
-            bytes += text.utf8Count
-        }
-
-        while i < pieces.count {
-            kept.append(pieces[i])
-            i += 1
-        }
-
-        pieces = kept
+        edit(range, text)
     }
 
     /// Every occurrence of the text replaced by another, left to right, in
@@ -397,9 +402,43 @@ public class TextBuilder: TextWriter, Resettable {
     /// `Length` set shorter. A count at or past the end changes nothing.
     public fn truncate(to count: Int) {
         precondition(count >= 0, "a text truncated to \(count) characters")
-        if count < scalars {
-            replace(count..<scalars, with: "")
+        if count >= scalars {
+            return
         }
+
+        if count >= headScalars {
+            let end = tailOffset(count - headScalars)
+            bytes -= tail.count - end
+            tail.truncate(to: end)
+            scalars = count
+            return
+        }
+
+        bytes -= tail.count
+        tail.truncate(to: 0)
+        while headScalars > count {
+            let last = pieces.removeLast()
+            headScalars -= last.count
+            bytes -= last.utf8Count
+            if headScalars < count {
+                // The end of what is kept of it is the tail now, from which
+                // more may be taken off.
+                let end = byteOffset(last, count - headScalars)
+                let start = end > 32768 ? boundary(last, end - 32768) : 0
+                if start > 0 {
+                    pieces.append(part(last, 0, start))
+                    headScalars += pieces.last!.count
+                }
+
+                tail.append(utf8: last, from: start, to: end)
+                bytes += end
+                break
+            }
+        }
+
+        scalars = count
+        lastPiece = 0
+        lastBefore = 0
     }
 
     /// Every character taken out; the room for pieces kept.
@@ -408,6 +447,9 @@ public class TextBuilder: TextWriter, Resettable {
         tail.truncate(to: 0)
         scalars = 0
         bytes = 0
+        headScalars = 0
+        lastPiece = 0
+        lastBefore = 0
     }
 
     /// As `clear()`: empty, its room kept, for an object pool to hand on.
@@ -426,46 +468,204 @@ public class TextBuilder: TextWriter, Resettable {
                 pieces.append(tail.finish())
                 tail = .allocate(capacity: room)
             }
+
+            headScalars = scalars
         }
     }
 
-    // A boundary between pieces made at the character position, the piece
-    // it falls in cut in two: the index of the piece that starts there
-    // (the count of pieces at the end).
-    fn cut(_ position: Int) -> Int {
-        flush()
-        var before = 0
-        var i = 0
-        while i < pieces.count {
-            let length = pieces[i].count
-            if position == before {
-                return i
-            }
+    // The same, but a small tail joined to a small piece before it, so that
+    // what makes the tail a piece again and again makes no piece for each.
+    fn flushJoined() {
+        if tail.count == 0 || pieces.isEmpty || tail.count + pieces.last!.utf8Count > editLength {
+            flush()
+            return
+        }
 
-            if position < before + length {
-                let piece = pieces[i]
-                var split: String[] = []
-                var j = 0
-                while j < pieces.count {
-                    if j == i {
-                        split.append(piece.slice(from: 0, to: position - before))
-                        split.append(piece.slice(from: position - before, to: length))
-                    } else {
-                        split.append(pieces[j])
-                    }
+        let last = pieces.last!
+        unsafe {
+            var writer = StringWriter.allocate(capacity: last.utf8Count + tail.count)
+            writer.append(utf8: last, from: 0, to: last.utf8Count)
+            let end = tail.copied()
+            writer.append(utf8: end, from: 0, to: end.utf8Count)
+            pieces[pieces.count - 1] = writer.finish()
+        }
 
-                    j += 1
-                }
+        tail.truncate(to: 0)
+        headScalars = scalars
+    }
 
-                pieces = split
-                return i + 1
-            }
+    // Makes the piece that has the character at the position, one of the
+    // pieces', the last looked in.
+    fn seek(_ position: Int) {
+        var i = lastPiece
+        var before = lastBefore
+        if position < before && position < before - position {
+            i = 0
+            before = 0
+        } else if position > before && headScalars - position < position - before {
+            i = pieces.count
+            before = headScalars
+        }
 
-            before += length
+        while position < before {
+            i -= 1
+            before -= pieces[i].count
+        }
+
+        while position >= before + pieces[i].count {
+            before += pieces[i].count
             i += 1
         }
 
-        return pieces.count
+        lastPiece = i
+        lastBefore = before
+    }
+
+    // The characters in the range, that starts at one of the pieces', and is
+    // within them, replaced by the text.
+    fn edit(_ range: Range<Int>, _ text: String) {
+        seek(range.lowerBound)
+        var first = lastPiece
+        let low = pieces[first]
+        let lowEnd = byteOffset(low, range.lowerBound - lastBefore)
+        var last = first
+        var before = lastBefore
+        var gone = 0
+        while range.upperBound > before + pieces[last].count {
+            before += pieces[last].count
+            gone += pieces[last].utf8Count
+            last += 1
+        }
+
+        let high = pieces[last]
+        let highStart = byteOffset(high, range.upperBound - before)
+        gone += highStart - lowEnd
+
+        // What is far from the place, cut off by halves.
+        var lowStart = 0
+        var made: String[] = []
+        while lowEnd - lowStart > editLength {
+            let middle = boundary(low, lowStart + (lowEnd - lowStart) / 2)
+            made.append(part(low, lowStart, middle))
+            lowStart = middle
+        }
+
+        var highEnd = high.utf8Count
+        var after: String[] = []
+        while highEnd - highStart > editLength {
+            let middle = boundary(high, highEnd - (highEnd - highStart) / 2)
+            after.append(part(high, middle, highEnd))
+            highEnd = middle
+        }
+
+        let length = text.utf8Count
+        if length > editLength {
+            // Kept as it is, shared.
+            if lowEnd > lowStart {
+                made.append(part(low, lowStart, lowEnd))
+            }
+
+            made.append(text)
+            if highEnd > highStart {
+                made.append(part(high, highStart, highEnd))
+            }
+        } else {
+            var total = lowEnd - lowStart + length + highEnd - highStart
+            let around = first..<last + 1
+            while made.isEmpty && first > 0 && total + pieces[first - 1].utf8Count <= editLength {
+                first -= 1
+                total += pieces[first].utf8Count
+                lastBefore -= pieces[first].count
+            }
+
+            while after.isEmpty && last + 1 < pieces.count && total + pieces[last + 1].utf8Count <= editLength {
+                last += 1
+                total += pieces[last].utf8Count
+            }
+
+            if total > 0 {
+                unsafe {
+                    var writer = StringWriter.allocate(capacity: total)
+                    for i in first..<around.lowerBound {
+                        writer.append(utf8: pieces[i], from: 0, to: pieces[i].utf8Count)
+                    }
+
+                    writer.append(utf8: low, from: lowStart, to: lowEnd)
+                    writer.append(utf8: text, from: 0, to: length)
+                    writer.append(utf8: high, from: highStart, to: highEnd)
+                    for i in around.upperBound..<last + 1 {
+                        writer.append(utf8: pieces[i], from: 0, to: pieces[i].utf8Count)
+                    }
+
+                    made.append(writer.finish())
+                }
+            }
+        }
+
+        while !after.isEmpty {
+            made.append(after.removeLast())
+        }
+
+        if made.count == 1 && first == last {
+            pieces[first] = made[0]
+        } else {
+            pieces.replaceSubrange(first..<last + 1, with: made)
+        }
+
+        let more = text.count - range.count
+        scalars += more
+        headScalars += more
+        bytes += length - gone
+        lastPiece = first
+        if first == pieces.count {
+            // Nothing is left there, or after it.
+            lastPiece = 0
+            lastBefore = 0
+        }
+    }
+
+    // Where the tail's character of the number starts, in bytes, counted from
+    // the nearer end.
+    fn tailOffset(_ position: Int) -> Int {
+        let count = scalars - headScalars
+        if tail.count == count {
+            return position
+        }
+
+        if position > count / 2 {
+            var at = tail.count
+            for _ in position..<count {
+                at -= 1
+                while (tail.byte(at: at) & 0xC0) == 0x80 {
+                    at -= 1
+                }
+            }
+
+            return at
+        }
+
+        var at = 0
+        for _ in 0..<position {
+            at += widthOfScalar(tail.byte(at: at))
+        }
+
+        return at
+    }
+
+    // The character that starts at the byte offset of the tail.
+    fn characterOfTail(at offset: Int) -> Char {
+        let first = Int(tail.byte(at: offset))
+        if first < 0x80 {
+            return Char.fromCodePoint(first)!
+        }
+
+        let width = widthOfScalar(tail.byte(at: offset))
+        var code = first & (0x7F >> width)
+        for i in 1..<width {
+            code = code << 6 | Int(tail.byte(at: offset + i)) & 0x3F
+        }
+
+        return Char.fromCodePoint(code)!
     }
 
     // The whole text as one piece.
@@ -491,7 +691,63 @@ public class TextBuilder: TextWriter, Resettable {
                 bytes += part.utf8Count
             }
         }
+
+        headScalars = scalars
+        lastPiece = 0
+        lastBefore = 0
     }
+}
+
+/// How much of a piece, in bytes, an edit writes anew to each side of its place,
+/// and how long neighbors are joined to.
+const editLength = 2048
+
+/// How many bytes the character that starts with the byte takes.
+@inline(always)
+fn widthOfScalar(_ first: U8) -> Int {
+    return first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4
+}
+
+/// Where the text's character of the number starts, in bytes, counted from the
+/// nearer end.
+fn byteOffset(_ text: String, _ position: Int) -> Int {
+    if text.isAscii {
+        return position
+    }
+
+    let bytes = text.utf8
+    let count = text.count
+    if position > count / 2 {
+        var at = text.utf8Count
+        for _ in position..<count {
+            at = boundary(text, at - 1)
+        }
+
+        return at
+    }
+
+    var at = 0
+    for _ in 0..<position {
+        at += widthOfScalar(bytes[at])
+    }
+
+    return at
+}
+
+/// The start of the character that the byte at the offset is of.
+fn boundary(_ text: String, _ offset: Int) -> Int {
+    let bytes = text.utf8
+    var at = offset
+    while (bytes[at] & 0xC0) == 0x80 {
+        at -= 1
+    }
+
+    return at
+}
+
+/// The text's bytes from one offset up to another, which are between characters.
+fn part(_ text: String, _ start: Int, _ end: Int) -> String {
+    return text.piece(String.Index(utf8Offset: start)..<String.Index(utf8Offset: end))
 }
 
 /// Whether the value is of a type whose `format` can reach no builder, so

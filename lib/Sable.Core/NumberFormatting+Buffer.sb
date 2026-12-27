@@ -241,7 +241,7 @@ fn formatInteger(_ magnitude: U128, _ negative: Bool, _ spec: FormatSpec, into b
 }
 
 /// A float under the spec, as formatFloat writes it, from 'mark' on: fixed
-/// at a precision, or, with none, its shortest digits, which the caller has
+/// or in 'e' or 'g' at a precision, or, with none, its shortest digits, which the caller has
 /// appended from 'mark' as NumberText.sb writes them ("-1.5", "1.5e-07") and
 /// which are laid out where they are. False for what else a spec asks for,
 /// which the caller writes from its 'format' in their place. The text is
@@ -249,6 +249,14 @@ fn formatInteger(_ magnitude: U128, _ negative: Bool, _ spec: FormatSpec, into b
 /// frame.
 fn formatFloat(_ value: F64, at mark: Int, _ spec: FormatSpec, into buffer: inout StringWriter) -> Bool {
     let kind = spec.kind
+    if kind == .Exponent || kind == .General || kind == .UpperExponent || kind == .UpperGeneral {
+        if let precision = spec.precision {
+            return formatRounded(value, precision, at: mark, spec, into: &buffer)
+        }
+
+        return false
+    }
+
     let finite = value == value && value - value == 0.0
     if !finite || !(kind == .Automatic || kind == .Fixed) {
         return false
@@ -311,6 +319,62 @@ fn formatFloat(_ value: F64, at mark: Int, _ spec: FormatSpec, into buffer: inou
     }
 
     return false
+}
+
+/// A float in 'e' or 'g' at a precision, from 'mark', the buffer's end, on: as
+/// floatParts writes it, from digits that are rounded as they are worked out.
+/// False, with nothing written, for one that has no digits, for more of them
+/// than an F64 tells apart, and for one that only its exact digits round.
+fn formatRounded(_ value: F64, _ precision: Int, at mark: Int, _ spec: FormatSpec, into buffer: inout StringWriter) -> Bool {
+    let scientific = spec.kind == .Exponent || spec.kind == .UpperExponent
+    let count = scientific ? precision + 1 : precision.max(other: 1)
+    if !value.isFinite || count > 17 {
+        return false
+    }
+
+    let negative = value.isSignMinus
+    var digits: U64 = 0
+    var exponent = 0
+    if value != 0.0 {
+        guard let (rounded, power) = roundedDigits(negative ? 0.0 - value : value, count) else {
+            return false
+        }
+
+        digits = rounded
+        exponent = power + count - 1
+    }
+
+    // The digits before the point, those after it and how many they are.
+    let plain = !scientific && exponent >= -4 && exponent < count
+    var places = plain ? count - 1 - exponent : count - 1
+    var whole: U64 = 0
+    var fraction = digits
+    if !plain || exponent >= 0 {
+        let scale = places == 0 ? 1 : powerOfTen(places)
+        whole = digits / scale
+        fraction = digits % scale
+    }
+
+    if !scientific && !spec.alternate {
+        while places > 0 && fraction % 10 == 0 {
+            fraction = fraction / 10
+            places -= 1
+        }
+    }
+
+    if !plain {
+        let size = exponent < 0 ? 0 - exponent : exponent
+        buffer.append(byte: spec.kind == .UpperExponent || spec.kind == .UpperGeneral ? 0x45 : 0x65)
+        buffer.append(byte: exponent < 0 ? 0x2D : 0x2B)
+        if size < 10 {
+            buffer.append(byte: 0x30)
+        }
+
+        buffer.append(decimal: U64(size))
+    }
+
+    appendLaidOut(&buffer, mark, signByte(negative, spec), "", whole, 10, false, fraction, places, mark, buffer.count - mark, spec)
+    return true
 }
 
 /// Text padded to the spec's width as 'padded' pads it, at the end of the

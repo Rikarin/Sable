@@ -57,9 +57,16 @@ struct ChangeInLocal {
 }
 
 public struct EscapeChecker {
-    public static fn check(_ body: BoundNode, _ function: FunctionSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
-        let walker = EscapeWalker(diagnostics)
-        walker.frames.append(EscapeFrame(owner: function, escapes: false))
+    /// 'owner': the function whose body it is, or the field whose initial
+    /// value; 'given': of a parameter's default, the value and the parameter,
+    /// which it is given to as an argument is.
+    static fn check(_ body: BoundNode, _ owner: Symbol, _ report: BodyReport, given: (value: BoundExpression, parameter: ParameterSymbol)? = none) {
+        let walker = EscapeWalker(report)
+        walker.frames.append(EscapeFrame(owner: owner, escapes: false))
+        if let taken = given, let function = owner as? FunctionSymbol {
+            walker.takes(taken.value, taken.parameter, function)
+        }
+
         walker.visit(body)
         walker.reportChangesInEscapingLocals()
         walker.findLent()
@@ -140,7 +147,7 @@ public struct EscapeChecker {
 }
 
 final class EscapeWalker {
-    let diagnostics: Compiler.Syntax.DiagnosticBag
+    let report: BodyReport
 
     /// The function, then each closure or local function inside it,
     /// innermost last, with whether it escapes.
@@ -200,8 +207,8 @@ final class EscapeWalker {
     /// 'let k = { … }': the closures a 'let' names.
     var namedClosures: (local: LocalSymbol, closure: BoundClosure)[] = []
 
-    init(_ diagnostics: Compiler.Syntax.DiagnosticBag) {
-        self.diagnostics = diagnostics
+    init(_ report: BodyReport) {
+        self.report = report
     }
 
     /// Notes an argument for a parameter that does not escape.
@@ -211,6 +218,22 @@ final class EscapeWalker {
             contained.append(closure)
         } else {
             allowed.append(passedOn)
+        }
+    }
+
+    /// Notes what a function does with an argument: one for a parameter that
+    /// does not escape, and one that may run as a task or be kept.
+    fn takes(_ argument: BoundExpression, _ parameter: ParameterSymbol, _ function: FunctionSymbol) {
+        if !parameter.isVariadic && !parameter.isEscaping && parameter.type is FunctionTypeSymbol && parameter.isDeclared {
+            passed(argument)
+            if parameter.isSendable || EscapeWalker.mayKeepClosures(function) {
+                kept.append(EscapeChecker.unwrapped(argument))
+            }
+        }
+
+        if parameter.isSendable, let closure = EscapeChecker.unwrapped(argument) as? BoundClosure,
+            ScopeChecker.isScopedSpawn(function) || !ScopeChecker.inUnsafe(closure.syntax) {
+            tasks.append(closure)
         }
     }
 
@@ -247,18 +270,7 @@ final class EscapeWalker {
                     selfWritten(call.arguments[i])
                 }
 
-                if !parameter.isVariadic && !parameter.isEscaping && parameter.type is FunctionTypeSymbol && parameter.isDeclared {
-                    passed(call.arguments[i])
-                    if parameter.isSendable || EscapeWalker.mayKeepClosures(call.function) {
-                        kept.append(EscapeChecker.unwrapped(call.arguments[i]))
-                    }
-                }
-
-                if parameter.isSendable, let closure = EscapeChecker.unwrapped(call.arguments[i]) as? BoundClosure,
-                    ScopeChecker.isScopedSpawn(call.function) || !ScopeChecker.inUnsafe(closure.syntax) {
-                    tasks.append(closure)
-                }
-
+                takes(call.arguments[i], parameter, call.function)
                 i += 1
             }
         } else if let indirect = node as? BoundIndirectCall {
@@ -429,7 +441,7 @@ final class EscapeWalker {
             kind = "in"
         }
 
-        diagnostics.error(.ERR_Escapes, access.syntax.span, "'\(parameter.name)' is \(kind), the caller's storage for the length of the call, so a closure cannot capture it; copy it into a local for the closure, and assign the local back to '\(parameter.name)' after if the closure changes it")
+        report.error(.ERR_Escapes, access.syntax, "'\(parameter.name)' is \(kind), the caller's storage for the length of the call, so a closure cannot capture it; copy it into a local for the closure, and assign the local back to '\(parameter.name)' after if the closure changes it")
     }
 
     /// True for a place inside a value's self that a mutating member may
@@ -508,7 +520,7 @@ final class EscapeWalker {
 
         reportedChanges.append((parameter: parameter, within: within))
         let what = within.name.isEmpty ? "a closure that may outlive the call" : "'\(within.name)' may outlive the call as it is used here, so it"
-        diagnostics.error(.ERR_Escapes, at.syntax.span, "\(what) cannot change '\(parameter.name)': an 'inout' parameter is the caller's value only for the length of the call; pass the closure straight to a parameter that is not '@escaping', or change a copy and assign it back")
+        report.error(.ERR_Escapes, at.syntax, "\(what) cannot change '\(parameter.name)': an 'inout' parameter is the caller's value only for the length of the call; pass the closure straight to a parameter that is not '@escaping', or change a copy and assign it back")
     }
 
     /// A local function called, or named as a value: it escapes as a value
@@ -653,9 +665,9 @@ final class EscapeWalker {
         }
 
         if let what = EscapeChecker.withoutPlace(reference.operand) {
-            diagnostics.error(
+            report.error(
                 .ERR_ReferenceNeedsPlace,
-                reference.syntax.span,
+                reference.syntax,
                 "a reference needs something with an address, and \(what): the reference would be to a copy, and what is written through it lost. "
                 + "To fix it: copy the value ('var x = …'), and store it back if it is changed; or refer to what it is stored in"
             )
@@ -715,7 +727,7 @@ final class EscapeWalker {
         }
 
         reportedSelf.append(innermost)
-        diagnostics.error(.ERR_Escapes, at.syntax.span, "a closure that may outlive the call cannot change 'self': the mutating member's 'self' is the caller's value only for the length of the call; pass the closure straight to a parameter that is not '@escaping', or change a copy of 'self' and assign it back")
+        report.error(.ERR_Escapes, at.syntax, "a closure that may outlive the call cannot change 'self': the mutating member's 'self' is the caller's value only for the length of the call; pass the closure straight to a parameter that is not '@escaping', or change a copy of 'self' and assign it back")
     }
 
     fn use(_ access: BoundExpression, _ symbol: Symbol) {
@@ -728,13 +740,13 @@ final class EscapeWalker {
         // may escape.
         if anyEscapesAfter(owner) {
             let fix = symbol is ParameterSymbol ? "mark '\(symbol.name)' '@escaping'" : "mark the parameter it names '@escaping'"
-            diagnostics.error(.ERR_Escapes, access.syntax.span, "'\(symbol.name)' is a closure that is not @escaping, so a closure that may outlive the call cannot capture it; \(fix)")
+            report.error(.ERR_Escapes, access.syntax, "'\(symbol.name)' is a closure that is not @escaping, so a closure that may outlive the call cannot capture it; \(fix)")
             return
         }
 
         if !allowed.contains(where: { $0 === access }) {
             let fix = symbol is ParameterSymbol ? "mark it '@escaping' to store or return it" : "mark the parameter it names '@escaping' to store or return it"
-            diagnostics.error(.ERR_Escapes, access.syntax.span, "'\(symbol.name)' is a closure that is not @escaping, so it can only be called, or passed to a parameter that is not @escaping either; \(fix)")
+            report.error(.ERR_Escapes, access.syntax, "'\(symbol.name)' is a closure that is not @escaping, so it can only be called, or passed to a parameter that is not @escaping either; \(fix)")
         }
     }
 }

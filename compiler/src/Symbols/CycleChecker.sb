@@ -936,14 +936,26 @@ public final class CycleChecker {
     /// class's object, that capture 'self' strongly: assigned to the field or
     /// a part of it, or passed to a method called on it for a parameter that
     /// may keep it.
-    public static fn checkClosures(_ body: BoundNode, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
-        CycleChecker.visitStores(body, diagnostics)
+    static fn checkClosures(_ body: BoundNode, _ report: BodyReport) {
+        CycleChecker.visitStores(body, report)
     }
 
-    static fn visitStores(_ node: BoundNode, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+    /// The closure a lazy property's first read stores in it, as 'checkClosures'
+    /// has one that a body stores.
+    static fn checkLazy(_ value: BoundExpression, _ field: FieldSymbol, _ report: BodyReport) {
+        guard let owner = field.containingSymbol as? NamedTypeSymbol else {
+            return
+        }
+
+        if let stored = CycleChecker.closureField(field, of: owner) {
+            CycleChecker.reportStored(value, stored, report)
+        }
+    }
+
+    static fn visitStores(_ node: BoundNode, _ report: BodyReport) {
         if let assignment = node as? BoundAssignment {
             if let stored = CycleChecker.storedClosureField(assignment.target) {
-                CycleChecker.reportStored(assignment.value, stored, diagnostics)
+                CycleChecker.reportStored(assignment.value, stored, report)
             }
         } else if let call = node as? BoundCall, let receiver = call.receiver {
             if let stored = CycleChecker.storedClosureField(receiver) {
@@ -952,7 +964,7 @@ public final class CycleChecker {
                     // A closure parameter that does not escape only calls it.
                     let parameter = call.function.parameters[i]
                     if parameter.isVariadic || parameter.isEscaping || !(parameter.type is FunctionTypeSymbol) || !parameter.isDeclared {
-                        CycleChecker.reportStored(call.arguments[i], stored, diagnostics)
+                        CycleChecker.reportStored(call.arguments[i], stored, report)
                     }
 
                     i += 1
@@ -961,11 +973,11 @@ public final class CycleChecker {
         }
 
         for child in node.children {
-            CycleChecker.visitStores(child, diagnostics)
+            CycleChecker.visitStores(child, report)
         }
     }
 
-    static fn reportStored(_ stored: BoundExpression, _ place: ClosureField, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+    static fn reportStored(_ stored: BoundExpression, _ place: ClosureField, _ report: BodyReport) {
         var value = stored
         while let conversion = value as? BoundConversion {
             value = conversion.operand
@@ -974,7 +986,7 @@ public final class CycleChecker {
         let choices = CycleChecker.choices(value)
         if !choices.isEmpty {
             for choice in choices {
-                CycleChecker.reportStored(choice, place, diagnostics)
+                CycleChecker.reportStored(choice, place, report)
             }
 
             return
@@ -983,12 +995,12 @@ public final class CycleChecker {
         let owner = place.owner.name
         let field = place.field.name
         if let method = CycleChecker.methodOfSelf(value) {
-            diagnostics.add(.warning(
+            report.add(.warning(
                 .WRN_StrongReferenceCycle,
                 value.syntax.span,
                 "'\(owner)' is in a strong reference cycle (\(owner).\(field) → \(method.name) → \(owner)): the method '\(method.name)', taken as a value, holds 'self', "
                 + "and the two keep one another alive and are never freed; store a closure that calls it and captures '[weak self]' or '[unowned self]', or empty '\(field)' once it has run"
-            ))
+            ), value.syntax)
             return
         }
 
@@ -996,12 +1008,12 @@ public final class CycleChecker {
             return
         }
 
-        diagnostics.add(.warning(
+        report.add(.warning(
             .WRN_StrongReferenceCycle,
             closure.syntax.span,
             "'\(owner)' is in a strong reference cycle (\(owner).\(field) → closure → \(owner)): the closure captures 'self', "
             + "and the two keep one another alive and are never freed; capture '[weak self]' or '[unowned self]', or empty '\(field)' once it has run"
-        ))
+        ), closure.syntax)
     }
 
     /// The values an expression that chooses one may give: the sides of a
@@ -1079,6 +1091,16 @@ public final class CycleChecker {
         return reference.receiver is BoundSelfAccess || reference.receiver is BoundSuperAccess ? reference.function : none
     }
 
+    /// A field of an object, where it keeps a closure it can hold.
+    static fn closureField(_ field: FieldSymbol, of owner: NamedTypeSymbol) -> ClosureField? {
+        var walk = StructWalk()
+        if CycleChecker.isClass(owner) && !field.isStatic && field.referenceKind == .Strong && !CycleChecker.isLetGoOf(field) && CycleChecker.holdsClosure(field.type, &walk) {
+            return ClosureField(owner: owner, field: field)
+        }
+
+        return none
+    }
+
     /// The stored field of a class's 'self' a place is, or is a part of — an
     /// element, or a field of a struct in it — when the field can hold a
     /// closure.
@@ -1105,13 +1127,7 @@ public final class CycleChecker {
                     return none
                 }
 
-                var walk = StructWalk()
-                if CycleChecker.isClass(owner) && !field.isStatic && !field.isComputed && field.referenceKind == .Strong && !CycleChecker.isLetGoOf(field)
-                    && CycleChecker.holdsClosure(field.type, &walk) {
-                    return ClosureField(owner: owner, field: field)
-                }
-
-                return none
+                return field.isComputed ? none : CycleChecker.closureField(field, of: owner)
             }
 
             if receiver.type.isReferenceType || field.isStatic || field.isComputed {

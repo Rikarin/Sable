@@ -30,6 +30,7 @@ in a suffix saying what kind of thing it is:
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    String?         -> String?$some           $some (the String, null for none)
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
                                               cases, values the payload never has); a union or an optional of an enum may be too,
                                               and a union of an empty case, the null, and one that holds a String or an object
@@ -2048,13 +2049,13 @@ def tuple_summary(valobj, internal_dict):
 
 
 def some_summary(valobj, internal_dict):
-    """An optional String from a PDB, 'String?$some': none, or the string."""
+    """An optional String, 'String?$some': none, or the string."""
     held = _raw(valobj).GetChildMemberWithName("$some")
     return "none" if held.GetValueAsUnsigned(0) == 0 else string_summary(held, internal_dict)
 
 
 class SomeProvider(object):
-    """An optional String from a PDB: named 'String?', with no children of its own."""
+    """An optional String: named 'String?', with no children of its own."""
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj

@@ -904,7 +904,7 @@ final class AsyncLowerer {
 
             let slotName = "\(slot.variableName ?? "$slot")$\(frame.fields.count)"
             if silModule.debugged, let at = slot.location {
-                frame.declaredAt[slotName] = at.line
+                frame.declaredAt[slotName] = at
             }
 
             fields[slot] = SilType.isIndirect(slot.elementType) ? frameTail(slotName, slot.elementType) : entry.append(frameField(slotName, slot.elementType))
@@ -953,8 +953,14 @@ final class AsyncLowerer {
         let blocksAfterEntry = function.blocks
         for k in 1..<blocksAfterEntry.count {
             let block = blocksAfterEntry[k]
+            let before = function.blocks.count
+            let suspended = suspensions.count
             if let i = block.instructions.firstIndex(where: { AsyncLowering.isSuspension($0) }) {
                 suspendEach(function, block, i, frameSelf, inAsync: true)
+            }
+
+            if silModule.debugged {
+                AsyncLowerer.follow(function, block, from: before, Set(suspensions[suspended...].map({ $0.suspend })))
             }
         }
 
@@ -1489,6 +1495,24 @@ final class AsyncLowerer {
         return declared <= 0
     }
 
+    /// Puts the blocks that a block was split into, those from an index on,
+    /// after it, and those it suspends in last. A debugger stops for a line at
+    /// the first of its addresses: a 'return' that several paths share comes
+    /// after them in the source's order, and was put before the code that
+    /// follows an 'await', so that a stop on that line found its locals
+    /// destroyed (#6489).
+    static fn follow(_ function: SilFunction, _ block: SilBlock, from before: Int, _ suspends: Set<SilBlock>) {
+        if function.blocks.count == before {
+            return
+        }
+
+        let made = function.blocks[before...].toArray()
+        function.blocks.removeLast(made.count)
+        let at = function.blocks.firstIndex(where: { $0 === block })! + 1
+        function.blocks.insert(contentsOf: made.filter({ !suspends.contains($0) }), at: at)
+        function.blocks.append(contentsOf: made.filter({ suspends.contains($0) }))
+    }
+
     /// A return or a throw: what it gives, in the frame, the state finished, and 'true' returned.
     static fn leave(_ block: SilBlock, _ exit: SilInstruction, _ kept: (value: SilValue, index: Int)?, _ state: Int, _ frameSelf: SilValue) {
         let location = exit.location
@@ -1533,6 +1557,7 @@ final class AsyncLowerer {
             }
 
             work += next - at
+            let index = function.blocks.count
             let after = function.addBlock()
             after.instructions = all[(at + 1)..<next].toArray()
             for moved in after.instructions {
@@ -1540,6 +1565,12 @@ final class AsyncLowerer {
             }
 
             suspend(function, here, all[at], after, frameSelf, inAsync: inAsync)
+            if silModule.debugged && function.blocks[index] === after {
+                // After the wait for it (follow).
+                function.blocks.remove(at: index)
+                function.blocks.append(after)
+            }
+
             here = after
             at = next
         }

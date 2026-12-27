@@ -24,6 +24,7 @@ it is:
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    String?         -> String?$some           $some (the String, null for none)
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
                                               cases, values the payload never has); a union or an optional of an enum may be too,
                                               and a union of an empty case, the null, and one that holds a String or an object
@@ -560,9 +561,17 @@ class StringPrinter(_Printer):
         if text is None:
             address = _unsigned(self.value)
             if address == 0:
-                return "none" if (self.value.type.name or "").endswith("?") else "<null>"
+                return "<null>"
             return "<invalid string at 0x%x>" % address
         return _quote(text)
+
+
+class SomePrinter(_Printer):
+    """An optional String: none, or the string."""
+
+    def to_string(self):
+        held = self.value["$some"]
+        return "none" if _unsigned(held) == 0 else StringPrinter(held).to_string()
 
 
 class CharPrinter(_Printer):
@@ -1431,7 +1440,8 @@ class TuplePrinter(_Printer):
 # By the type's name: a pointer to one of these, an inout parameter, is
 # left alone and shows as an address.
 PRINTERS = [(re.compile(regex), printer) for regex, printer in [
-    (r"^String\??$", StringPrinter),
+    (r"^String$", StringPrinter),
+    (r"\$some$", SomePrinter),
     (r"^SableString \*$", StringPrinter),
     (r"^Char$", CharPrinter),
     (r"^Type$", TypePrinter),

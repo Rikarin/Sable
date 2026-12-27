@@ -240,7 +240,9 @@ always has its binary exponent: `0x1.8p3`, `0x1p-1075`.
 A literal is rounded to its type's nearest value, to zero where that is nearest
 (`1e-400`). One so large that it would round to an infinity is a compile error
 (S3200), as an integer literal that does not fit is: `1e400`, or `1e39` as an
-`F32`. An infinity is written `F64.infinity`.
+`F32`. An infinity is written `F64.infinity`. A hexadecimal one is rounded
+once, however many digits it has, a subnormal as any other: of two values as
+near, the one whose last bit is 0.
 
 ### Character
 

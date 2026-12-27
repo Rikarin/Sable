@@ -872,8 +872,9 @@ public final class Lexer {
         return value
     }
 
-    /// A hexadecimal float, computed as C# does: the digits into a double,
-    /// times two to the exponent less four for each digit after the point.
+    /// A hexadecimal float, rounded once: as many digits as 64 bits hold,
+    /// and whether any after them is not zero, times two to the exponent
+    /// less four for each digit after the point.
     fn parseHexFloat(_ literal: String, _ span: TextSpan) -> F64 {
         let all = Lexer.withoutUnderscores(literal).utf8Bytes()
         var digits: U8[] = []
@@ -919,35 +920,63 @@ public final class Lexer {
         }
 
         let fractionDigits = dot < 0 ? 0 : digits.count - dot
-        var mantissa = 0.0
+        var mantissa: U64 = 0
+        var dropped = 0
+        var sticky = false
         for c in digits {
             if !Lexer.isRadixDigit(c, 16) {
                 report(.ERR_InvalidFloatLiteral, span, "'\(literal)' is not a valid hexadecimal floating-point literal")
                 return 0.0
             }
 
-            mantissa = mantissa * 16.0 + F64(Lexer.hexValue(c))
+            let digit = U64(Lexer.hexValue(c))
+            if mantissa >> 60 == 0 {
+                mantissa = mantissa << 4 | digit
+            } else {
+                dropped += 1
+                sticky = sticky || digit != 0
+            }
         }
 
-        // Zero times an infinity is no number.
-        return mantissa == 0.0 ? 0.0 : mantissa * Lexer.powerOfTwo(exponent - 4 * fractionDigits)
+        return Lexer.nearest(mantissa, exponent: exponent + 4 * (dropped - fractionDigits), sticky: sticky)
     }
 
-    /// Two to the power, exactly, as Math.Pow(2, n) gives it.
-    static fn powerOfTwo(_ n: Int) -> F64 {
-        if n > 1023 {
+    /// The nearest float to a number times two to a power, of two as near
+    /// the even one. 'sticky' says it is a little more than that: by less
+    /// than one of its last place.
+    static fn nearest(_ mantissa: U64, exponent: Int, sticky: Bool) -> F64 {
+        if mantissa == 0 {
+            return 0.0
+        }
+
+        let bits = 64 - Int(mantissa.leadingZeroCount)
+        if exponent + bits - 1 > 1023 {
             return .infinity
         }
 
-        if n >= -1022 {
-            return .fromBits(U64(n + 1023) << 52)
+        // Two to this is the last place of a float this large, no smaller
+        // than the least subnormal one.
+        let place = exponent + bits - 53 > -1074 ? exponent + bits - 53 : -1074
+        let shift = place - exponent
+        if shift > 64 {
+            return 0.0
         }
 
-        if n >= -1074 {
-            return .fromBits(U64(1) << U64(n + 1074))
+        var rounded: U64 = 0
+        if shift <= 0 {
+            rounded = mantissa << U64(-shift)
+        } else {
+            let half = U64(1) << U64(shift - 1)
+            let rest = shift == 64 ? mantissa : mantissa & ((U64(1) << U64(shift)) - 1)
+            rounded = shift == 64 ? 0 : mantissa >> U64(shift)
+            if rest > half || rest == half && (sticky || (rounded & 1) == 1) {
+                rounded += 1
+            }
         }
 
-        return 0.0
+        // The leading bit adds one to the exponent it is kept with, and one
+        // rounded up to two goes on to the next: past the last, infinity.
+        return .fromBits((U64(place + 1074) << 52) + rounded)
     }
 
     // ---- Characters and strings -------------------------------------------

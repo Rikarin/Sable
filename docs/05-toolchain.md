@@ -1331,6 +1331,11 @@ let manifest = Package {
   (`source = "git+<url>?tag=v2.1.0#<commit>"`); a moving branch stays at
   that commit until `sable update <name>`, or until the manifest names
   another reference. A pinned commit already checked out builds offline.
+  Each package of the lock file is held to what sable writes there: a git
+  source ends in a commit's id (40 or 64 hex digits, not a branch, a short
+  commit or a path), a checksum is `sha256:` and 64 hex digits, a name is a
+  package's. Anything else is an error that names the package and the line,
+  before a path is made of it or git is run.
   With `--offline` nothing is fetched, submodules neither: what the cache has
   is used, and what it has not is an error that names the repository. A
   submodule's relative URL (`../data.git`) is taken from the dependency's.

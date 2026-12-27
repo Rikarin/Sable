@@ -87,7 +87,9 @@ public struct OpenTelemetryOptions: Sendable {
     /// system's: the certificates of the collector's authority
     /// (OTEL_EXPORTER_OTLP_CERTIFICATE) and the client's own certificate
     /// and key (OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE, _CLIENT_KEY), PEM
-    /// files (`tls(certificate:clientCertificate:clientKey:)`).
+    /// files (`tls(certificate:clientCertificate:clientKey:)`). None where
+    /// one of those files could not be read, which is among the `problems`:
+    /// the system's authorities are trusted then.
     public var tls: TlsClientOptions? = none
 
     /// Protobuf, JSON or gRPC (OTEL_EXPORTER_OTLP_PROTOCOL).
@@ -143,6 +145,26 @@ public struct OpenTelemetryOptions: Sendable {
     /// the exporter's of requests, so OTEL_BLRP_MAX_QUEUE_SIZE is not read.
     public var maxLogBatchSize: Int = 512
 
+    /// What was wrong with what the options were read from
+    /// (`fromEnvironment`): told to `onProblem` as the SDK is set up.
+    public var problems: OpenTelemetryProblem[] = []
+
+    /// Told what goes wrong in the SDK: each of the `problems`, and what its
+    /// exporters fail to send. To `SelfLog` or standard error, one of a kind a
+    /// minute, unless set.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    /// let told = Mutex<OpenTelemetryProblem[]>([])
+    /// var options = OpenTelemetryOptions.fromEnvironment(["OTEL_TRACES_SAMPLER": "tracidratio"])
+    /// options.onProblem = { problem in told.withLock { $0.append(problem) } }
+    /// options.traces = false
+    /// options.metrics = false
+    /// await OpenTelemetry(options).shutdown()
+    /// assert(told.withLock { $0 } == [.Setting(name: "OTEL_TRACES_SAMPLER", value: "tracidratio", reason: "is no sampler there is")])
+    /// ```
+    public var onProblem: @Sendable (OpenTelemetryProblem) -> Void = OpenTelemetryProblem.say
+
     /// The exporter everything is sent through, in place of one made of the
     /// settings above: one of a test's, sending to a `FakeHttpHandler`.
     public var exporter: OtlpExporter? = none
@@ -162,141 +184,93 @@ public struct OpenTelemetryOptions: Sendable {
     /// The options OpenTelemetry's environment variables set, the process's
     /// unless given; a variable whose value is not one is passed over, as is
     /// an interval or a timeout of 0, or of more milliseconds than a
-    /// Duration holds.
+    /// Duration holds, and is among the `problems`.
+    ///
+    /// ```sable
+    /// let options = OpenTelemetryOptions.fromEnvironment(["OTEL_EXPORTER_OTLP_TIMEOUT": "10s"])
+    /// assert(options.timeout == .seconds(10) && options.problems.count == 1)
+    /// ```
     public static fn fromEnvironment(_ environment: [String: String] = Environment.variables()) -> OpenTelemetryOptions {
         var options = OpenTelemetryOptions(resource: .detect(environment: environment))
-        let env = environment
-        if let disabled = env["OTEL_SDK_DISABLED"] {
-            options.disabled = disabled.trimmed().lowercased() == "true"
-        }
+        var env = EnvironmentReader(environment)
+        let general = "OTEL_EXPORTER_OTLP_"
+        options.disabled = env.value("OTEL_SDK_DISABLED", "is neither true nor false") { text in
+            let said = text.lowercased()
+            return said == "true" ? true : (said == "false" ? false : none)
+        } ?? false
 
-        options.tls = OpenTelemetryOptions.tls(
-            certificate: OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_CERTIFICATE"]),
-            clientCertificate: OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"]),
-            clientKey: OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_CLIENT_KEY"]),
-        )
-        options.endpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_ENDPOINT"])
-        options.tracesEndpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"])
-        options.metricsEndpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"])
-        options.logsEndpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"])
+        options.tls = env.tls(general, orOf: general)
+        options.endpoint = env.text(general + "ENDPOINT")
+        options.tracesEndpoint = env.text(general + "TRACES_ENDPOINT")
+        options.metricsEndpoint = env.text(general + "METRICS_ENDPOINT")
+        options.logsEndpoint = env.text(general + "LOGS_ENDPOINT")
 
-        if let headers = env["OTEL_EXPORTER_OTLP_HEADERS"] {
+        if let headers = environment[general + "HEADERS"] {
             for header in Resource.parse(headers) {
                 options.headers.add(header.key, header.value.description())
             }
         }
 
-        if let compression = OtlpCompression.parse(env["OTEL_EXPORTER_OTLP_COMPRESSION"] ?? "-") {
-            options.compression = compression
-        }
+        options.compression = env.value(general + "COMPRESSION", OtlpCompression.expected) { OtlpCompression.parse($0) } ?? options.compression
+        options.exportProtocol = env.value(general + "PROTOCOL", OtlpProtocol.expected) { OtlpProtocol.parse($0) } ?? options.exportProtocol
+        options.exemplarFilter = env.value("OTEL_METRICS_EXEMPLAR_FILTER", "is no filter: one is always_on, always_off or trace_based") { ExemplarFilter.parse($0) }
+            ?? options.exemplarFilter
+        options.timeout = env.milliseconds(general + "TIMEOUT") ?? options.timeout
+        options.tracesOtlp = .read("TRACES", &env)
+        options.metricsOtlp = .read("METRICS", &env)
+        options.logsOtlp = .read("LOGS", &env)
+        options.temporality = env.value(general + "METRICS_TEMPORALITY_PREFERENCE", "is no preference there is: one is cumulative or delta") { MetricTemporality.parse($0) }
+            ?? options.temporality
 
-        if let chosen = OtlpProtocol.parse(env["OTEL_EXPORTER_OTLP_PROTOCOL"] ?? "-") {
-            options.exportProtocol = chosen
-        }
-
-        if let filter = ExemplarFilter.parse(env["OTEL_METRICS_EXEMPLAR_FILTER"] ?? "-") {
-            options.exemplarFilter = filter
-        }
-
-        if let timeout = OpenTelemetryOptions.milliseconds(env["OTEL_EXPORTER_OTLP_TIMEOUT"]) {
-            options.timeout = timeout
-        }
-
-        options.tracesOtlp = .fromEnvironment("TRACES", env)
-        options.metricsOtlp = .fromEnvironment("METRICS", env)
-        options.logsOtlp = .fromEnvironment("LOGS", env)
-        if let temporality = MetricTemporality.parse(env["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"] ?? "-") {
-            options.temporality = temporality
-        }
-
-        if let sampler = OpenTelemetryOptions.sampler(env["OTEL_TRACES_SAMPLER"] ?? "", env["OTEL_TRACES_SAMPLER_ARG"]) {
-            options.sampler = sampler
-        }
-
-        let samplerName = (env["OTEL_TRACES_SAMPLER"] ?? "").trimmed().lowercased()
+        let samplerName = (env.text("OTEL_TRACES_SAMPLER") ?? "").lowercased()
+        let argument = env.text("OTEL_TRACES_SAMPLER_ARG")
         if samplerName == "jaeger_remote" || samplerName == "parentbased_jaeger_remote" {
-            let remote = OpenTelemetryOptions.jaegerRemote(options.resource.serviceName, env["OTEL_TRACES_SAMPLER_ARG"] ?? "")
+            let remote = OpenTelemetryOptions.jaegerRemote(options.resource.serviceName, argument ?? "")
             options.remoteSampler = remote
             if samplerName == "jaeger_remote" {
                 options.sampler = remote
             } else {
                 options.sampler = ParentBasedSampler(root: remote)
             }
+        } else if let sampler = env.value("OTEL_TRACES_SAMPLER", "is no sampler there is", { OpenTelemetryOptions.sampler($0, argument) }) {
+            options.sampler = sampler
+            if samplerName.hasSuffix("traceidratio") {
+                _ = env.value("OTEL_TRACES_SAMPLER_ARG", "is no number: every trace is sampled") { try? F64.parse($0) }
+            }
         }
 
-        if let propagators = env["OTEL_PROPAGATORS"] {
+        if let propagators = environment["OTEL_PROPAGATORS"] {
             options.propagator = OpenTelemetryOptions.propagator(propagators)
+            for part in propagators.split(separator: ',') {
+                let name = part.trimmed().lowercased()
+                if !name.isEmpty && !["none", "baggage"].contains(name) && OpenTelemetryOptions.propagator(named: name) == none {
+                    env.passOver("OTEL_PROPAGATORS", "names a propagator there is not ('\(name)')")
+                }
+            }
         }
 
-        options.traces = env["OTEL_TRACES_EXPORTER"]?.trimmed().lowercased() != "none"
-        options.metrics = env["OTEL_METRICS_EXPORTER"]?.trimmed().lowercased() != "none"
-        options.logs = env["OTEL_LOGS_EXPORTER"]?.trimmed().lowercased() != "none"
-        if let interval = OpenTelemetryOptions.milliseconds(env["OTEL_METRIC_EXPORT_INTERVAL"]) {
-            options.metricInterval = interval
-        }
+        options.traces = env.exports("OTEL_TRACES_EXPORTER")
+        options.metrics = env.exports("OTEL_METRICS_EXPORTER")
+        options.logs = env.exports("OTEL_LOGS_EXPORTER")
+        options.metricInterval = env.milliseconds("OTEL_METRIC_EXPORT_INTERVAL") ?? options.metricInterval
+        options.spanInterval = env.milliseconds("OTEL_BSP_SCHEDULE_DELAY") ?? options.spanInterval
+        options.logInterval = env.milliseconds("OTEL_BLRP_SCHEDULE_DELAY") ?? options.logInterval
+        options.maxQueueSize = env.number("OTEL_BSP_MAX_QUEUE_SIZE") ?? options.maxQueueSize
+        options.maxExportBatchSize = env.number("OTEL_BSP_MAX_EXPORT_BATCH_SIZE") ?? options.maxExportBatchSize
+        options.maxLogBatchSize = env.number("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE") ?? options.maxLogBatchSize
 
-        if let interval = OpenTelemetryOptions.milliseconds(env["OTEL_BSP_SCHEDULE_DELAY"]) {
-            options.spanInterval = interval
-        }
-
-        if let size = OpenTelemetryOptions.number(env["OTEL_BSP_MAX_QUEUE_SIZE"]) {
-            options.maxQueueSize = size
-        }
-
-        if let size = OpenTelemetryOptions.number(env["OTEL_BSP_MAX_EXPORT_BATCH_SIZE"]) {
-            options.maxExportBatchSize = size
-        }
-
-        if let interval = OpenTelemetryOptions.milliseconds(env["OTEL_BLRP_SCHEDULE_DELAY"]) {
-            options.logInterval = interval
-        }
-
-        if let size = OpenTelemetryOptions.number(env["OTEL_BLRP_MAX_EXPORT_BATCH_SIZE"]) {
-            options.maxLogBatchSize = size
-        }
-
-        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_EVENT_COUNT_LIMIT"]) {
-            options.spanLimits.eventCount = count
-        }
-
-        if let length = OpenTelemetryOptions.number(env["OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
-            options.spanLimits.attributeValueLength = length
-            options.logLimits.attributeValueLength = length
-        }
-
-        if let count = OpenTelemetryOptions.number(env["OTEL_ATTRIBUTE_COUNT_LIMIT"]) {
-            options.spanLimits.attributeCount = count
-            options.logLimits.attributeCount = count
-        }
-
-        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT"]) {
-            options.spanLimits.attributeCount = count
-        }
-
-        if let length = OpenTelemetryOptions.number(env["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
-            options.spanLimits.attributeValueLength = length
-        }
-
-        if let count = OpenTelemetryOptions.number(env["OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT"]) {
-            options.spanLimits.eventAttributeCount = count
-        }
-
-        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_LINK_COUNT_LIMIT"]) {
-            options.spanLimits.linkCount = count
-        }
-
-        if let count = OpenTelemetryOptions.number(env["OTEL_LINK_ATTRIBUTE_COUNT_LIMIT"]) {
-            options.spanLimits.linkAttributeCount = count
-        }
-
-        if let count = OpenTelemetryOptions.number(env["OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"]) {
-            options.logLimits.attributeCount = count
-        }
-
-        if let length = OpenTelemetryOptions.number(env["OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
-            options.logLimits.attributeValueLength = length
-        }
-
+        // What is said of any attribute, unless of a span's or a record's.
+        let length = env.number("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT")
+        let count = env.number("OTEL_ATTRIBUTE_COUNT_LIMIT")
+        options.spanLimits.attributeValueLength = env.number("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT") ?? length
+        options.logLimits.attributeValueLength = env.number("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT") ?? length
+        options.spanLimits.attributeCount = env.number("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT") ?? count ?? options.spanLimits.attributeCount
+        options.logLimits.attributeCount = env.number("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT") ?? count ?? options.logLimits.attributeCount
+        options.spanLimits.eventCount = env.number("OTEL_SPAN_EVENT_COUNT_LIMIT") ?? options.spanLimits.eventCount
+        options.spanLimits.eventAttributeCount = env.number("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT") ?? options.spanLimits.eventAttributeCount
+        options.spanLimits.linkCount = env.number("OTEL_SPAN_LINK_COUNT_LIMIT") ?? options.spanLimits.linkCount
+        options.spanLimits.linkAttributeCount = env.number("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT") ?? options.spanLimits.linkAttributeCount
+        options.problems = env.problems
         return options
     }
 
@@ -386,17 +360,8 @@ public struct OpenTelemetryOptions: Sendable {
     public static fn propagator(_ names: String) -> any TextMapPropagator {
         var all: (any TextMapPropagator)[] = []
         for part in names.split(separator: ',') {
-            let name = part.trimmed().lowercased()
-            if name == "tracecontext" {
-                all.append(TraceContextPropagator())
-            } else if name == "b3" {
-                all.append(B3Propagator())
-            } else if name == "b3multi" {
-                all.append(B3Propagator(singleHeader: false))
-            } else if name == "jaeger" {
-                all.append(JaegerPropagator())
-            } else if name == "ottrace" {
-                all.append(OtTracePropagator())
+            if let made = OpenTelemetryOptions.propagator(named: part.trimmed().lowercased()) {
+                all.append(made)
             }
         }
 
@@ -405,6 +370,17 @@ public struct OpenTelemetryOptions: Sendable {
         }
 
         return all.count == 1 ? all[0] : CompositePropagator(all)
+    }
+
+    static fn propagator(named name: String) -> (any TextMapPropagator)? {
+        match name {
+            case "tracecontext" => return TraceContextPropagator()
+            case "b3"           => return B3Propagator()
+            case "b3multi"      => return B3Propagator(singleHeader: false)
+            case "jaeger"       => return JaegerPropagator()
+            case "ottrace"      => return OtTracePropagator()
+            default             => return none
+        }
     }
 
     /// The TLS options the PEM files at the paths make: the certificates of
@@ -418,46 +394,54 @@ public struct OpenTelemetryOptions: Sendable {
     /// assert(OpenTelemetryOptions.tls(certificate: "/no/such/ca.pem", clientCertificate: none, clientKey: none) == none)
     /// ```
     public static fn tls(certificate: String?, clientCertificate: String?, clientKey: String?) -> TlsClientOptions? {
-        if certificate == none && clientCertificate == none && clientKey == none {
-            return none
-        }
+        return OpenTelemetryOptions.readTls(certificate: certificate, clientCertificate: clientCertificate, clientKey: clientKey).0
+    }
 
-        if (clientCertificate == none) != (clientKey == none) {
-            return none
+    // The options, and what was wrong with each of the three files (0 to 2);
+    // none of the options where anything was.
+    static fn readTls(certificate: String?, clientCertificate: String?, clientKey: String?) -> (TlsClientOptions?, (which: Int, reason: String)[]) {
+        if certificate == none && clientCertificate == none && clientKey == none {
+            return (none, [])
         }
 
         var tls = TlsClientOptions()
-        do {
-            if let path = certificate {
+        var wrong: (which: Int, reason: String)[] = []
+        let instead = ": the system's certificates are trusted, and no client's is shown"
+        if let path = certificate {
+            do {
                 let roots = try Certificate.parseAll(pem: try File.read(path))
                 if roots.isEmpty {
-                    return none
+                    wrong.append((which: 0, reason: "has no certificate" + instead))
                 }
 
                 tls.trust = .Verified(CertificateVerifier(roots: TrustStore(roots)))
+            } catch {
+                wrong.append((which: 0, reason: "cannot be read (\(error))" + instead))
             }
+        }
 
-            if let path = clientCertificate {
+        if clientCertificate != none && clientKey == none {
+            wrong.append((which: 1, reason: "is a client's certificate without its key" + instead))
+        } else if clientKey != none && clientCertificate == none {
+            wrong.append((which: 2, reason: "is a client's key without its certificate" + instead))
+        } else if let path = clientCertificate, let keyPath = clientKey {
+            do {
                 tls.certificateChain = try Certificate.parseAll(pem: try File.read(path))
-                tls.privateKey = try .parse(pem: try File.read(clientKey!))
                 if tls.certificateChain.isEmpty {
-                    return none
+                    wrong.append((which: 1, reason: "has no certificate" + instead))
                 }
+            } catch {
+                wrong.append((which: 1, reason: "cannot be read (\(error))" + instead))
             }
-        } catch {
-            return none
+
+            do {
+                tls.privateKey = try .parse(pem: try File.read(keyPath))
+            } catch {
+                wrong.append((which: 2, reason: "cannot be read (\(error))" + instead))
+            }
         }
 
-        return tls
-    }
-
-    static fn text(_ text: String?) -> String? {
-        guard let value = text else {
-            return none
-        }
-
-        let trimmed = value.trimmed()
-        return trimmed.isEmpty ? none : trimmed
+        return (wrong.isEmpty ? tls : none, wrong)
     }
 
     static fn number(_ text: String?) -> Int? {

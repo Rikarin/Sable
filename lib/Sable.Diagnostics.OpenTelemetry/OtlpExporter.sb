@@ -8,6 +8,7 @@ import Sable.Net.Grpc
 import Sable.Net.Http
 import Sable.Serialize.Json
 import Sable.Serialize.Protobuf
+import Sable.Text
 import Sable.Time
 
 /// The exporter that sends spans, metrics and log records to an
@@ -90,6 +91,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     public let logLimits: LogRecordLimits
 
     let pipeline: any HttpHandler
+    let onProblem: @Sendable (OpenTelemetryProblem) -> Void
 
     // Each signal's (0 traces, 1 metrics, 2 logs), and the task that sends
     // what is in them, a task of its own for each.
@@ -113,14 +115,15 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// times, 1, 2, 4 and 8 seconds apart at most (`RetryDecision.BackOff`).
     /// The timeout holds for a request and all its attempts: one whose next
     /// would come after it, the collector asking for a longer wait, has
-    /// failed. The timeouts and the waits are measured on the clock, and the
+    /// failed. 'onProblem' is told what fails, on the exporter's task: from it
+    /// nothing should be given to the exporter for each. The timeouts and the waits are measured on the clock, and the
     /// waits drawn by `random`, which gives numbers in 0..<1.
     public init<C: Clock>(
         endpoint: String? = none, headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
         exportProtocol: OtlpProtocol = .HttpProtobuf, resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[] = [],
         timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
         tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
-        pipeline: any HttpHandler = HttpClientHandler(),
+        onProblem: @escaping @Sendable (OpenTelemetryProblem) -> Void = OpenTelemetryProblem.say, pipeline: any HttpHandler = HttpClientHandler(),
         retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
         grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy,
         random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) }, clock: C
@@ -160,18 +163,27 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         self.pipeline = pipeline
+        self.onProblem = onProblem
+        for (i, unusable) in calls.unusable.enumerated() {
+            if !calls.unusable[0..<i].contains(unusable) {
+                onProblem(.Setting(name: "endpoint", value: OtlpExporter.shown(unusable), reason: "is no address of a gRPC server: one is a URL, http or https"))
+            }
+        }
+
         self.queues = queues
         self.counts = counts
         worker = Task.detached {
             await Instrumentation.suppressed {
                 await withTaskGroup(of: Void.self) { group in
-                    for queue in queues {
+                    for (i, queue) in queues.enumerated() {
+                        let signal = [OtlpSignal.Traces, .Metrics, .Logs][i]
                         group.spawn {
                             var fails = false
                             for await delivery in queue {
+                                counts.tellDropped(signal, onProblem)
                                 // A shutdown's time is over.
                                 if Task.isCanceled {
-                                    delivery.giveUp(counts)
+                                    delivery.giveUp(signal, counts, onProblem)
                                     continue
                                 }
 
@@ -179,7 +191,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                                 // one before: a program is not kept for each of those
                                 // queued meanwhile to fail in turn.
                                 if fails && ProgramEnd.hasBegun {
-                                    delivery.giveUp(counts)
+                                    delivery.giveUp(signal, counts, onProblem)
                                     fails = !queue.isEmpty
                                     continue
                                 }
@@ -189,19 +201,21 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                                         let came = await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol)
                                         fails = came.isUnsent
                                         counts.add(came, items)
-                                        answer?.send(came)
+                                        came.tell(signal, items, answer, onProblem)
                                     }
-                                    case .Call(let signal, let body, let items, let answer) => {
-                                        let came = await calls.deliver(signal, body, items)
+                                    case .Call(let body, let items, let answer) => {
+                                        let came = await calls.deliver(signal.index, body, items, headers)
                                         fails = came.isUnsent
                                         counts.add(came, items)
-                                        answer?.send(came)
+                                        came.tell(signal, items, answer, onProblem)
                                     }
                                     case .Flush(let done) => {
                                         done.send(true)
                                     }
                                 }
                             }
+
+                            counts.tellDropped(signal, onProblem)
                         }
                     }
                 }
@@ -224,14 +238,14 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         exportProtocol: OtlpProtocol = .HttpProtobuf, resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[] = [],
         timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
         tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
-        pipeline: any HttpHandler = HttpClientHandler(),
+        onProblem: @escaping @Sendable (OpenTelemetryProblem) -> Void = OpenTelemetryProblem.say, pipeline: any HttpHandler = HttpClientHandler(),
         retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
         grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy
     ) {
         self.init(
             endpoint: endpoint, headers: headers, compression: compression, exportProtocol: exportProtocol, resource: resource, temporality: temporality,
             views: views, timeout: timeout, maxQueueSize: maxQueueSize, maxLogBatchSize: maxLogBatchSize, tracesEndpoint: tracesEndpoint,
-            metricsEndpoint: metricsEndpoint, logsEndpoint: logsEndpoint, logLimits: logLimits, pipeline: pipeline, retry: retry, grpcRetry: grpcRetry,
+            metricsEndpoint: metricsEndpoint, logsEndpoint: logsEndpoint, logLimits: logLimits, onProblem: onProblem, pipeline: pipeline, retry: retry, grpcRetry: grpcRetry,
             clock: MonotonicClock(),
         )
     }
@@ -435,7 +449,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// came of them once it is known: for one who keeps what the collector did
     /// not take, as the counts are everyone's. A full queue is waited for, so
     /// none is dropped; no more than `maxLogBatchSize` go in a request, each
-    /// sent again as any other is.
+    /// sent again as any other is. What fails is in the answer, and not told
+    /// to `onProblem`.
     ///
     /// ```sable
     /// let collector = FakeHttpHandler()
@@ -520,9 +535,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         await worker.value
-        for queue in queues {
+        for (i, queue) in queues.enumerated() {
+            let signal = [OtlpSignal.Traces, .Metrics, .Logs][i]
             while let left = queue.tryReceive() {
-                left.giveUp(counts)
+                left.giveUp(signal, counts, onProblem)
             }
         }
 
@@ -540,14 +556,17 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     // A signal's request (0 traces, 1 metrics, 2 logs) queued to be sent.
     fn enqueue(_ signal: Int, _ body: U8[], _ items: Int) {
         if queues[signal].trySend(delivery(signal, body, items, none)) != .Sent {
+            // Told by the task that empties the queue, not here: whoever is
+            // told may log.
             counts.dropped.add(items)
+            counts.untold[signal].add(items)
         }
     }
 
     // A signal's request, and who is told what came of it.
     fn delivery(_ signal: Int, _ body: U8[], _ items: Int, _ answer: Oneshot<OtlpAnswer>?) -> OtlpDelivery {
         if exportProtocol == .Grpc {
-            return .Call(signal: signal, body: body, items: items, answer: answer)
+            return .Call(body: body, items: items, answer: answer)
         }
 
         let url = signal == 0 ? tracesEndpoint : (signal == 1 ? metricsEndpoint : logsEndpoint)
@@ -581,13 +600,69 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                 // What is wrong with the records themselves stays wrong; the
                 // rest is the collector's, or the way to it.
                 let code = response.status.code
-                return code == 400 || code == 413 || code == 422 ? .Refused(items, "\(code) from \(Url.redact(url))") : .Unsent("\(code) from \(Url.redact(url))")
+                let said = OtlpExporter.said(reply, response.headers["Content-Type"] ?? "")
+                let reason = OtlpExporter.hiding(headers, in: "\(code) from \(OtlpExporter.shown(url))" + (said.isEmpty ? "" : ": " + said))
+                return code == 400 || code == 413 || code == 422 ? .Refused(items, reason) : .Unsent(reason)
             }
 
-            return .answered(items, rejected: OtlpExporter.rejected(reply, as: exportProtocol))
+            let (rejected, message) = OtlpExporter.partial(reply, exportProtocol)
+            return .answered(items, rejected: rejected, OtlpExporter.hiding(headers, in: message))
         } catch {
-            return .Unsent("\(Url.redact(url)): \(error)")
+            let shown = OtlpExporter.shown(url)
+            return .Unsent(OtlpExporter.hiding(headers, in: "\(shown): \("\(error)".replacing(url, with: shown))"))
         }
+    }
+
+    // The URL without what may be a secret: its user and its query.
+    static fn shown(_ url: String) -> String {
+        if let parsed = try? Url.parse(url), parsed.host != none {
+            return parsed.protocolText + "//" + parsed.hostAndPort + parsed.path
+        }
+
+        guard let at = url.lastIndex(of: "@") else {
+            return url
+        }
+
+        return "***" + url[at...].toString()
+    }
+
+    // The text without the values of the headers sent, which a collector may
+    // say again: each word of one that is long enough not to be any other.
+    static fn hiding(_ headers: HttpHeaders, in text: String) -> String {
+        var shown = text
+        for header in headers {
+            for word in header.value.split(separator: ' ') {
+                if word.count >= 4 {
+                    shown = shown.replacing(word, with: "***")
+                }
+            }
+        }
+
+        return shown
+    }
+
+    // What the body of a failure says: the message of the google.rpc.Status
+    // OTLP has it be, in protobuf or JSON, or its text; the beginning of it.
+    static fn said(_ reply: U8[], _ contentType: String) -> String {
+        var said: String? = none
+        if contentType.contains("protobuf") {
+            var reader = ProtoReader(reply)
+            while let tag = try? reader.next() {
+                if tag.field == 2 && tag.wire == .LengthDelimited {
+                    said = try? reader.readString()
+                } else if (try? reader.skip()) == none {
+                    break
+                }
+            }
+
+            // Bytes that are no message are not for a line of text.
+            said = said ?? ""
+        } else if contentType.contains("json") {
+            said = (try? JsonValue.parse(bytes: reply)).flatMap { $0["message"]?.string }
+        }
+
+        let text = (said ?? .fromUtf8Lossy(reply)).trimmed()
+        return text.count > 256 ? text.slice(from: 0, to: 256) + "…" : text
     }
 
     /// How many of a request's items an Export*ServiceResponse says were
@@ -606,90 +681,98 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// assert(OtlpExporter.rejected("{\"partialSuccess\":{\"rejectedSpans\":\"2\"}}".utf8.toArray(), as: .HttpJson) == 2)
     /// ```
     public static fn rejected(_ response: U8[], as exportProtocol: OtlpProtocol = .HttpProtobuf) -> Int {
-        if exportProtocol == .HttpJson {
-            return OtlpExporter.rejected(json: response)
-        }
-
-        var reader = ProtoReader(response)
-        do {
-            while let tag = try reader.next() {
-                if tag.field == 1 {
-                    var partial = try reader.readMessage()
-                    while let inner = try partial.next() {
-                        if inner.field == 1 {
-                            let count = try partial.readInt64()
-                            return count < 0 ? 0 : count
-                        }
-
-                        try partial.skip()
-                    }
-
-                    return 0
-                }
-
-                try reader.skip()
-            }
-        } catch {
-            return 0
-        }
-
-        return 0
+        return OtlpExporter.partial(response, exportProtocol).rejected
     }
 }
 
 extension OtlpExporter {
-    static fn rejected(json: U8[]) -> Int {
-        guard let reply = try? JsonValue.parse(bytes: json) else {
-            return 0
+    // What a response's partial_success says: how many were refused, and its
+    // error_message; as much of it as could be read.
+    static fn partial(_ response: U8[], _ exportProtocol: OtlpProtocol) -> (rejected: Int, message: String) {
+        if exportProtocol == .HttpJson {
+            return OtlpExporter.partial(json: response)
         }
 
-        guard let partial = reply["partialSuccess"] else {
-            return 0
+        var rejected = 0
+        var message = ""
+        var reader = ProtoReader(response)
+        do {
+            while let tag = try reader.next() {
+                if tag.field != 1 {
+                    try reader.skip()
+                    continue
+                }
+
+                var partial = try reader.readMessage()
+                while let inner = try partial.next() {
+                    if inner.field == 1 {
+                        rejected = try partial.readInt64()
+                    } else if inner.field == 2 {
+                        message = try partial.readString()
+                    } else {
+                        try partial.skip()
+                    }
+                }
+            }
+        } catch {
+            // Not one, from here on.
         }
 
+        return (rejected: rejected < 0 ? 0 : rejected, message: message)
+    }
+
+    static fn partial(json: U8[]) -> (rejected: Int, message: String) {
+        guard let reply = try? JsonValue.parse(bytes: json), let partial = reply["partialSuccess"] else {
+            return (rejected: 0, message: "")
+        }
+
+        var rejected = 0
         for member in partial.members ?? [] {
             if member.key.hasPrefix("rejected") {
                 // Protobuf's JSON writes an int64 as a text, and takes either.
-                var count = member.value.int ?? 0
+                rejected = member.value.int ?? 0
                 if let text = member.value.string {
-                    count = (try? Int.parse(text)) ?? 0
+                    rejected = (try? Int.parse(text)) ?? 0
                 }
 
-                return count < 0 ? 0 : count
+                break
             }
         }
 
-        return 0
+        return (rejected: rejected < 0 ? 0 : rejected, message: partial["errorMessage"]?.string ?? "")
     }
 }
 
 // What an exporter's queue holds: a request to send, its URL, its body
-// and how many items it holds; a gRPC call of a signal's service with the
+// and how many items it holds; a gRPC call of its signal's service with the
 // request's bytes; or a flush, told once what came before has been sent.
 union OtlpDelivery: Sendable {
     Send(url: String, body: U8[], items: Int, answer: Oneshot<OtlpAnswer>?)
-    Call(signal: Int, body: U8[], items: Int, answer: Oneshot<OtlpAnswer>?)
+    Call(body: U8[], items: Int, answer: Oneshot<OtlpAnswer>?)
     Flush(Oneshot<Bool>)
 
     // Not sent: its items failed, a flush told so.
-    fn giveUp(_ counts: OtlpCounts) {
+    fn giveUp(_ signal: OtlpSignal, _ counts: OtlpCounts, _ onProblem: @Sendable (OpenTelemetryProblem) -> Void) {
+        let came = OtlpAnswer.Unsent(OtlpExporter.isShutDown)
         match self {
             case .Send(_, _, let items, let answer) => {
-                counts.failed.add(items)
-                answer?.send(.Unsent(OtlpExporter.isShutDown))
+                counts.add(came, items)
+                came.tell(signal, items, answer, onProblem)
             }
-            case .Call(_, _, let items, let answer) => {
-                counts.failed.add(items)
-                answer?.send(.Unsent(OtlpExporter.isShutDown))
+            case .Call(_, let items, let answer) => {
+                counts.add(came, items)
+                came.tell(signal, items, answer, onProblem)
             }
             case .Flush(let done) => done.close()
         }
     }
 }
 
-// What came of a request: so many of its items refused for good, and the
-// rest taken; or none of them taken, which may be later.
+// What came of a request: taken, but for so many the collector rejected, with
+// what it said; all its items refused for good; or none of them taken, which
+// may be later.
 union OtlpAnswer: Sendable {
+    Taken(rejected: Int, message: String)
     Refused(Int, String)
     Unsent(String)
 
@@ -704,8 +787,26 @@ union OtlpAnswer: Sendable {
     }
 
     // The collector's count of those rejected is at most all of them.
-    static fn answered(_ items: Int, rejected: Int) -> OtlpAnswer =>
-        .Refused(rejected < 0 ? 0 : (rejected > items ? items : rejected), "the collector rejected them")
+    static fn answered(_ items: Int, rejected: Int, _ message: String) -> OtlpAnswer =>
+        .Taken(rejected: rejected < 0 ? 0 : (rejected > items ? items : rejected), message: message)
+
+    // Told to who asked, or, where no one did, as a problem if it is one.
+    fn tell(_ signal: OtlpSignal, _ items: Int, _ answer: Oneshot<OtlpAnswer>?, _ onProblem: @Sendable (OpenTelemetryProblem) -> Void) {
+        if let asked = answer {
+            asked.send(self)
+            return
+        }
+
+        match self {
+            case .Taken(let rejected, let message) => {
+                if rejected > 0 || !message.isEmpty {
+                    onProblem(.Rejected(signal: signal, items: rejected, message: message))
+                }
+            }
+            case .Refused(let refused, let why) => onProblem(.ExportFailed(signal: signal, items: refused, reason: why))
+            case .Unsent(let why)               => onProblem(.ExportFailed(signal: signal, items: items, reason: why))
+        }
+    }
 }
 
 /// What came of the log records `OtlpExporter.send` was given. Those neither
@@ -728,11 +829,15 @@ public struct OtlpSendResult: Sendable {
 
     mutating fn add(_ answer: OtlpAnswer, _ first: Int, _ count: Int) {
         match answer {
+            case .Taken(let rejected, let message) => {
+                refused += rejected
+                if rejected > 0 {
+                    reason = reason ?? "the collector rejected them" + (message.isEmpty ? "" : ": " + message)
+                }
+            }
             case .Refused(let items, let why) => {
                 refused += items
-                if items > 0 {
-                    reason = reason ?? why
-                }
+                reason = reason ?? why
             }
             case .Unsent(let why) => {
                 for i in first..<(first + count) {
@@ -750,7 +855,9 @@ public struct OtlpSendResult: Sendable {
 // to call again.
 @immutable
 final class OtlpGrpcCalls: Sendable {
-    let channels: GrpcChannel[]
+    // None where a signal's endpoint is no address: 'unusable' has it.
+    let channels: GrpcChannel?[]
+    let unusable: String[]
     let options: GrpcCallOptions
     let timeout: Duration
     let retry: @Sendable (Int, GrpcStatus) -> RetryDecision
@@ -767,14 +874,9 @@ final class OtlpGrpcCalls: Sendable {
         _ retry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision, elapsed: @escaping @Sendable () -> Duration,
         sleep: @escaping @Sendable async (Duration) throws -> (), random: @escaping @Sendable () -> F64
     ) {
-        var channels: GrpcChannel[] = []
-        for endpoint in endpoints {
-            if let channel = try? GrpcChannel(endpoint, over: pipeline) {
-                channels.append(channel)
-            }
-        }
-
+        let channels = endpoints.map { try? GrpcChannel($0, over: pipeline) }.toArray()
         self.channels = channels
+        unusable = endpoints.enumerated().filter { (i, _) in channels[i] == none }.map { (_, endpoint) in endpoint }.toArray()
         self.options = options
         self.timeout = timeout
         self.retry = retry
@@ -788,9 +890,9 @@ final class OtlpGrpcCalls: Sendable {
     // and what came of it. The request's bytes are Otlp's,
     // carried as the generated message's fields (unknownFields, which are
     // written as they are), not read and written again.
-    fn deliver(_ signal: Int, _ body: U8[], _ items: Int) async -> OtlpAnswer {
-        if channels.count != 3 {
-            return .Unsent("an endpoint is no address")
+    fn deliver(_ signal: Int, _ body: U8[], _ items: Int, _ headers: HttpHeaders) async -> OtlpAnswer {
+        guard let channel = channels[signal] else {
+            return .Unsent("the endpoint is no address of a gRPC server")
         }
 
         let start = elapsed()
@@ -798,21 +900,23 @@ final class OtlpGrpcCalls: Sendable {
         var attempt = 1
         while true {
             do {
-                return .answered(items, rejected: try await call(signal, body, within: left))
+                let (rejected, message) = try await call(signal, channel, body, within: left)
+                return .answered(items, rejected: rejected, OtlpExporter.hiding(headers, in: message))
             } catch {
+                let reason = OtlpExporter.hiding(headers, in: "\(error)")
                 guard let delay = retry(attempt, error).delay(drawn: random()) else {
-                    return error.code == .invalidArgument ? .Refused(items, "\(error)") : .Unsent("\(error)")
+                    return error.code == .invalidArgument ? .Refused(items, reason) : .Unsent(reason)
                 }
 
                 // One past the end is not waited for: it has failed.
                 left = timeout - (elapsed() - start)
                 if delay >= left || (try? await sleep(delay)) == none {
-                    return .Unsent("\(error)")
+                    return .Unsent(reason)
                 }
 
                 left = timeout - (elapsed() - start)
                 if left <= .zero {
-                    return .Unsent("\(error)")
+                    return .Unsent(reason)
                 }
             }
 
@@ -820,28 +924,28 @@ final class OtlpGrpcCalls: Sendable {
         }
     }
 
-    // One call; how many of its items the collector refused.
-    fn call(_ signal: Int, _ body: U8[], within limit: Duration) async throws(GrpcStatus) -> Int {
+    // One call; how many of its items the collector refused, and what it said.
+    fn call(_ signal: Int, _ channel: GrpcChannel, _ body: U8[], within limit: Duration) async throws(GrpcStatus) -> (Int, String) {
         var options = self.options
         options.timeout = limit
         if signal == 0 {
             var request = OtlpProto.ExportTraceServiceRequest()
             request.unknownFields = body
-            let reply = try await OtlpProto.TraceServiceClient(channels[0], options: options).export(request)
-            return reply.partialSuccess?.rejectedSpans ?? 0
+            let reply = try await OtlpProto.TraceServiceClient(channel, options: options).export(request)
+            return (reply.partialSuccess?.rejectedSpans ?? 0, reply.partialSuccess?.errorMessage ?? "")
         }
 
         if signal == 1 {
             var request = OtlpProto.ExportMetricsServiceRequest()
             request.unknownFields = body
-            let reply = try await OtlpProto.MetricsServiceClient(channels[1], options: options).export(request)
-            return reply.partialSuccess?.rejectedDataPoints ?? 0
+            let reply = try await OtlpProto.MetricsServiceClient(channel, options: options).export(request)
+            return (reply.partialSuccess?.rejectedDataPoints ?? 0, reply.partialSuccess?.errorMessage ?? "")
         }
 
         var request = OtlpProto.ExportLogsServiceRequest()
         request.unknownFields = body
-        let reply = try await OtlpProto.LogsServiceClient(channels[2], options: options).export(request)
-        return reply.partialSuccess?.rejectedLogRecords ?? 0
+        let reply = try await OtlpProto.LogsServiceClient(channel, options: options).export(request)
+        return (reply.partialSuccess?.rejectedLogRecords ?? 0, reply.partialSuccess?.errorMessage ?? "")
     }
 }
 
@@ -851,14 +955,25 @@ final class OtlpCounts: Sendable {
     let dropped: Atomic<Int> = Atomic(0)
     let failed: Atomic<Int> = Atomic(0)
 
+    // Of those dropped, how many of each signal no one was told of.
+    let untold: Atomic<Int>[] = [Atomic(0), Atomic(0), Atomic(0)]
+
+    fn tellDropped(_ signal: OtlpSignal, _ onProblem: @Sendable (OpenTelemetryProblem) -> Void) {
+        let items = untold[signal.index].exchange(0)
+        if items > 0 {
+            onProblem(.Dropped(signal: signal, items: items))
+        }
+    }
+
     // What came of a request of so many items.
     fn add(_ answer: OtlpAnswer, _ items: Int) {
         match answer {
-            case .Refused(let refused, _) => {
-                failed.add(refused)
-                exported.add(items - refused)
+            case .Taken(let rejected, _) => {
+                failed.add(rejected)
+                exported.add(items - rejected)
             }
-            case .Unsent(_) => failed.add(items)
+            case .Refused(let refused, _) => failed.add(refused)
+            case .Unsent(_)               => failed.add(items)
         }
     }
 }

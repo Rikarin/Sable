@@ -1,0 +1,81 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Net.Tls
+import Sable.Time
+
+// OpenTelemetry's environment variables as the options read them: one whose
+// value is not what it should be is passed over, and kept as a problem.
+struct EnvironmentReader {
+    let variables: [String: String]
+    var problems: OpenTelemetryProblem[] = []
+
+    init(_ variables: [String: String]) {
+        self.variables = variables
+    }
+
+    // The variable's value without the space around it; none for an empty one,
+    // which is as good as not set.
+    fn text(_ name: String) -> String? {
+        guard let value = variables[name]?.trimmed(), !value.isEmpty else {
+            return none
+        }
+
+        return value
+    }
+
+    mutating fn passOver(_ name: String, _ reason: String) {
+        problems.append(.Setting(name: name, value: variables[name] ?? "", reason: reason))
+    }
+
+    // What the variable's value is read as, or why it is not.
+    mutating fn value<T>(_ name: String, _ reason: String, _ parse: (String) -> T?) -> T? {
+        guard let text = text(name) else {
+            return none
+        }
+
+        let made = parse(text)
+        if made == none {
+            passOver(name, reason)
+        }
+
+        return made
+    }
+
+    mutating fn number(_ name: String) -> Int? {
+        return value(name, "is no whole number of 0 or more") { OpenTelemetryOptions.number($0) }
+    }
+
+    mutating fn milliseconds(_ name: String) -> Duration? {
+        return value(name, "is no whole number of milliseconds above 0, or more than a Duration holds") { OpenTelemetryOptions.milliseconds($0) }
+    }
+
+    // Whether the signal is exported: by OTLP is the one way there is.
+    mutating fn exports(_ name: String) -> Bool {
+        guard let text = text(name) else {
+            return true
+        }
+
+        let names = text.split(separator: ',').map { $0.trimmed().lowercased() }.toArray()
+        if names == ["none"] {
+            return false
+        }
+
+        for each in names where each != "otlp" {
+            passOver(name, "names an exporter this SDK does not have ('\(each)'): the signal is sent by OTLP")
+        }
+
+        return true
+    }
+
+    // The TLS options of the files the variables name: a signal's own, or,
+    // where it does not name one, the general one.
+    mutating fn tls(_ start: String, orOf general: String) -> TlsClientOptions? {
+        let names = ["CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"].map { text(start + $0) == none ? general + $0 : start + $0 }.toArray()
+        let (made, wrong) = OpenTelemetryOptions.readTls(certificate: text(names[0]), clientCertificate: text(names[1]), clientKey: text(names[2]))
+        for (which, reason) in wrong {
+            passOver(names[which], reason)
+        }
+
+        return made
+    }
+}

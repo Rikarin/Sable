@@ -2415,7 +2415,8 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     observable ones, MetricReader MetricExporter MetricData,
                     Exemplar and ExemplarFilter; Instrumentation (what the
                     library records of itself, its propagator,
-                    suppression); ConsoleExporter (below);
+                    suppression); ConsoleExporter (below); SelfLog (what
+                    logging and telemetry say of their own failures);
                     Severity (a validation's failure, a compiler's
                     diagnostic)
 Sable.Diagnostics.OpenTelemetry
@@ -2425,10 +2426,13 @@ Sable.Diagnostics.OpenTelemetry
                     process, host, OS, container, Kubernetes, the clouds
                     from their environments), OtlpExporter (OTLP/HTTP
                     protobuf or JSON of spans, metrics and logs, gzip,
-                    headers, retries; a span and metric exporter and a log
-                    sink), Otlp and OtlpJson (the messages), OtlpProtocol,
+                    headers, retries, a queue for each signal; a span and
+                    metric exporter and a log sink), Otlp and OtlpJson (the messages), OtlpProtocol,
                     MetricView, MetricTemporality (cumulative or delta),
-                    OtlpCompression, PrometheusText (the text format and
+                    OtlpCompression, OpenTelemetryProblem (a setting passed
+                    over, or what a collector did not take and why, told to
+                    `onProblem`: SelfLog or standard error, once a minute
+                    of a kind, unless set), PrometheusText (the text format and
                     OpenMetrics'; Sable.Web's scraping endpoint)
 Sable.Logging       A structured pipeline, Serilog's shape (below):
                     LoggerConfiguration (levels and overrides, a

@@ -80,7 +80,8 @@ run. It holds, for LocaleTables.sb's locales (its localeTags):
   not find it the same, and every field is checked after.
 - calendarPreferences (a region's calendar where it is not the
   Gregorian), regionHours (the hours a region writes first, where they are
-  not 'H'), japaneseEraStarts and calendarCldrVersion.
+  not 'H'), regionWeeks (the day a region's weeks begin on, weekData.json's
+  firstDay, where it is not Monday), japaneseEraStarts and calendarCldrVersion.
 
 LunarCalendarTables.sb is tools/calendar-tables.mjs's.
 
@@ -444,6 +445,10 @@ def write_calendars(base):
     hours = read_json(supplemental, "timeData.json")["supplemental"]["timeData"]
     default_hour = hours["001"]["_allowed"].split()[0]
     allowed = [f"{r}={h['_allowed'].split()[0]}" for r, h in sorted(hours.items()) if h["_allowed"].split()[0] != default_hour]
+    # 'GB-alt-variant' is another opinion of a region, which ICU leaves out too.
+    weeks = read_json(supplemental, "weekData.json")["supplemental"]["weekData"]["firstDay"]
+    assert weeks["001"] == "mon"
+    first_days = [f"{r}={d}" for r, d in sorted(weeks.items()) if d != "mon" and "-" not in r]
     version = read_json(base, "cldr-core", "package.json")["version"]
 
     notice = open(os.path.join(base, "LICENSE"), encoding="utf-8").read()
@@ -454,6 +459,7 @@ def write_calendars(base):
     out.append(f"/// The version of the Unicode CLDR the calendars' data is from.\nconst calendarCldrVersion = \"{version}\"\n\n")
     out.append("// A region's calendar, where it is not the Gregorian.\n" + block("calendarPreferences", preferred) + "\n")
     out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}'.\n" + block("regionHours", allowed) + "\n")
+    out.append("// The day a region's weeks begin on, where it is not Monday.\n" + block("regionWeeks", first_days) + "\n")
     out.append(f"// The days the Japanese eras from Meiji (232) begin on, since 1970-01-01.\n"
                f"const japaneseEraStarts: Int[{len(starts)}] = [{', '.join(map(str, starts))}]\n\n")
     var = lambda tag: "calendars" + "".join(p.capitalize() for p in tag.split("-"))
@@ -752,8 +758,6 @@ udat_toPattern = icu("udat_toPattern", INT, VP, C.c_byte, VP, INT, VP)
 udat_format = icu("udat_format", INT, VP, C.c_double, VP, INT, VP, VP)
 udat_getSymbols = icu("udat_getSymbols", INT, VP, INT, INT, VP, INT, VP)
 udat_countSymbols = icu("udat_countSymbols", INT, VP, INT)
-ucal_open = icu("ucal_open", VP, VP, INT, STR, INT, VP)
-ucal_getAttribute = icu("ucal_getAttribute", INT, VP, INT)
 unumsys_open = icu("unumsys_open", VP, STR, VP)
 unumsys_openByName = icu("unumsys_openByName", VP, STR, VP)
 unumsys_getName = icu("unumsys_getName", STR, VP)
@@ -942,10 +946,6 @@ def locale_record(tag):
     record["dates"], record["times"], record["joins"] = date_patterns(locale)
     if any("B" in t for t in record["times"]):
         record["parts"] = day_parts(locale)
-    calendar = ucal_open(None, 0, locale.encode(), 1, ERR)
-    check("calendar")
-    first = ucal_getAttribute(calendar, 1)  # 1 is Sunday
-    record["week"] = [str((first + 5) % 7 + 1), str(ucal_getAttribute(calendar, 2))]
     zone_tree = f"icudt{VERSION}l-zone".encode()
 
     def zone(key):

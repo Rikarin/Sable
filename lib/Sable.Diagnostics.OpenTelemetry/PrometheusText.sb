@@ -24,7 +24,9 @@ import Sable.Text
 /// under the same labels (those of two meters of one name and version) is
 /// added up, and of gauges the first's kept, since a scraper may refuse a
 /// page with a sample twice. It may for a metric of another type than its
-/// family's too, which is left out.
+/// family's too, which is left out, as is one with a name that another
+/// family writes: a gauge 'x_count' beside a histogram 'x', whichever comes
+/// first, or 'target_info' beside the resource's.
 /// Attributes whose keys become one label have their values joined by ';'.
 ///
 /// ```sable
@@ -51,15 +53,17 @@ public struct PrometheusText {
     /// ```
     public static fn format(_ metrics: MetricData[], resource: Resource? = none, openMetrics: Bool = false) -> String {
         let text = TextBuilder()
+        var taken: String[] = []
         if let target = resource {
             if !target.attributes.isEmpty {
+                taken = openMetrics ? ["target_info", "target"] : ["target_info"]
                 let family = openMetrics ? "target" : "target_info"
                 text.append("# HELP \(family) Target metadata\n# TYPE \(family) \(openMetrics ? "info" : "gauge")\n")
                 text.append("target_info{" + PrometheusText.labels(target.attributes) + "} 1\n")
             }
         }
 
-        for family in PrometheusText.families(metrics, openMetrics) {
+        for family in PrometheusText.families(metrics, openMetrics, taken: taken) {
             family.write(into: text, openMetrics)
         }
 
@@ -74,25 +78,33 @@ public struct PrometheusText {
     // first: a family has one TYPE line in a scrape, so the metrics of its
     // name from every meter are written under one. One of a type that is not
     // its family's is dropped, as the specification says of conflicting
-    // types.
-    static fn families(_ metrics: MetricData[], _ openMetrics: Bool) -> PrometheusFamily[] {
+    // types, and so is one that would write a name another family has, or one
+    // of those taken.
+    static fn families(_ metrics: MetricData[], _ openMetrics: Bool, taken: String[]) -> PrometheusFamily[] {
         var families: PrometheusFamily[] = []
-        // The family of each name a sample has, and of each family's own.
-        var known: [String: Int] = [:]
+        // The families by name, and every name one writes.
+        var places: [String: Int] = [:]
+        var names = Set(taken)
         for metric in metrics {
             var made = PrometheusFamily(metric, openMetrics)
-            let at = known[made.family]
-            if at != known[made.name] || (at != none && families[at!].type != made.type) {
+            if let at = places[made.family] {
+                if families[at].type == made.type {
+                    families[at].take(metric)
+                }
+
                 continue
             }
 
-            if let i = at {
-                families[i].take(metric)
+            let own = made.names
+            if own.contains(where: { names.contains($0) }) {
                 continue
             }
 
-            known[made.family] = families.count
-            known[made.name] = families.count
+            for name in own {
+                names.insert(name)
+            }
+
+            places[made.family] = families.count
             made.take(metric)
             families.append(made)
         }
@@ -359,6 +371,9 @@ struct PrometheusFamily {
         family = openMetrics ? base : name
         type = isCounter ? "counter" : (metric.kind == .Histogram ? "histogram" : "gauge")
     }
+
+    // Every name it writes: its own, and those of its samples.
+    var names: String[] => type == "histogram" ? [family, name + "_bucket", name + "_sum", name + "_count"] : [family, name]
 
     mutating fn take(_ metric: MetricData) {
         metrics.append(metric)

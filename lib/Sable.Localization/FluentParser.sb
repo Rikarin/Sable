@@ -281,7 +281,7 @@ struct FluentParser {
             if atArguments() {
                 // A term sees its named arguments alone: positional ones are
                 // the grammar's, and mean nothing.
-                (_, arguments) = try callArguments()
+                (_, arguments, _) = try callArguments()
             }
 
             return .Term(id: id, attribute: attribute, arguments: arguments)
@@ -294,7 +294,8 @@ struct FluentParser {
                 throw error("a function's name is in capitals: '\(id)'", at: start)
             }
 
-            let (positional, named) = try callArguments()
+            let (positional, named, places) = try callArguments()
+            try checkCall(id, positional.count, named, places, at: start)
             return .Call(function: id, positional: positional, named: named)
         }
 
@@ -323,10 +324,12 @@ struct FluentParser {
         return false
     }
 
-    mutating fn callArguments() throws(LocalizationError) -> (FluentExpression[], FluentArgument[]) {
+    // The positional arguments, the named ones, and where each of these is.
+    mutating fn callArguments() throws(LocalizationError) -> (FluentExpression[], FluentArgument[], Int[]) {
         try expect('(')
         var positional: FluentExpression[] = []
         var named: FluentArgument[] = []
+        var places: Int[] = []
         skipBlank()
         while current != ')' {
             let start = at
@@ -353,6 +356,7 @@ struct FluentParser {
                 }
 
                 named.append(FluentArgument(name: name, value: literal))
+                places.append(start)
             } else {
                 if !named.isEmpty {
                     throw error("positional arguments go before named ones", at: start)
@@ -371,7 +375,47 @@ struct FluentParser {
         }
 
         at += 1
-        return (positional, named)
+        return (positional, named, places)
+    }
+
+    // A call of a function there is: one value, and options it has, of values
+    // they can take. What is written for one it cannot is an error here
+    // rather than passed over as the message is shown.
+    fn checkCall(_ function: String, _ count: Int, _ options: FluentArgument[], _ places: Int[], at start: Int) throws(LocalizationError) {
+        guard let known = functionOptions(function) else {
+            return
+        }
+
+        if count != 1 {
+            throw error("\(function) takes one value, and its options after it", at: start)
+        }
+
+        for i in 0..<options.count {
+            let option = options[i]
+            if !known.contains(option.name) {
+                throw error("\(function) has no option '\(option.name)'; it has \(known.joined(separator: ", "))", at: places[i])
+            }
+
+            if let wanted = wantedValue(option.name, option.text) {
+                throw error("\(function)'s '\(option.name)' is \(wanted)", at: places[i])
+            }
+        }
+
+        let isMoney = optionText(options, "style") == "currency"
+        for i in 0..<options.count {
+            let name = options[i].name
+            if name == "style" && isMoney && optionText(options, "currency") == none {
+                throw error("the style \"currency\" needs the option 'currency'", at: places[i])
+            }
+
+            if (name == "currency" || name == "currencyDisplay") && !isMoney {
+                throw error("'\(name)' goes with style: \"currency\"", at: places[i])
+            }
+
+            if name == "maximumFractionDigits", let least = optionText(options, "minimumFractionDigits"), options[i].text.toInt()! < least.toInt()! {
+                throw error("'maximumFractionDigits' is less than 'minimumFractionDigits'", at: places[i])
+            }
+        }
     }
 
     mutating fn select(_ selector: FluentExpression) throws(LocalizationError) -> FluentExpression {
@@ -590,6 +634,50 @@ struct FluentParser {
             at += 1
         }
     }
+}
+
+// The options a function has; none for a function there is not.
+fn functionOptions(_ function: String) -> String[]? {
+    return match function {
+        case "NUMBER" => ["minimumIntegerDigits", "minimumFractionDigits", "maximumFractionDigits", "useGrouping", "style", "currency", "currencyDisplay", "type"]
+        case _        => none
+    }
+}
+
+// What an option's value is to be, if the text is not that.
+fn wantedValue(_ option: String, _ text: String) -> String? {
+    if option == "currency" {
+        return text.count == 3 && !text.contains(where: { !$0.isAsciiLetter }) ? none : "the three letters of an ISO 4217 currency code"
+    }
+
+    if option.hasSuffix("Digits") {
+        let least = option == "minimumIntegerDigits" ? 1 : 0
+        if text.count <= 3 && !text.isEmpty && !text.contains(where: { !$0.isAsciiDigit }), let n = text.toInt() {
+            return n >= least && n <= 100 ? none : "a whole number from \(least) to 100"
+        }
+
+        return "a whole number from \(least) to 100"
+    }
+
+    let values = match option {
+        case "useGrouping"     => ["auto", "always", "true", "false"]
+        case "style"           => ["decimal", "percent", "currency"]
+        case "currencyDisplay" => ["symbol", "narrowSymbol", "code"]
+        case _                 => ["cardinal", "ordinal"]
+    }
+
+    return values.contains(text) ? none : "one of \"\(values.joined(separator: "\", \""))\""
+}
+
+// The value written for the option, if it is.
+fn optionText(_ options: FluentArgument[], _ name: String) -> String? {
+    for option in options {
+        if option.name == name {
+            return option.text
+        }
+    }
+
+    return none
 }
 
 fn isFunctionName(_ id: String) -> Bool {

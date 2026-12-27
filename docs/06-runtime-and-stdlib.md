@@ -5667,7 +5667,11 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `PluralRules` (docs/09) of the bundle's locale, and `NUMBER($n, type:
   "ordinal")` by the ordinal rules; numbers are written by its
   `NumberFormatter`. A message found by falling back is formatted by the
-  locale it was found in, as Fluent's bundles do.
+  locale it was found in, as Fluent's bundles do. `NUMBER` takes ECMA-402's
+  `minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`,
+  `useGrouping`, `style` (with `currency` and `currencyDisplay`) and `type`;
+  any other option, or a value one cannot take, is an error of the file, in
+  the reader and in the generator (#4141).
 - **Fallback.** `sk-SK` is looked for, then `sk`, then the default locale
   and those it falls back to, by the CLDR's parent locales
   (`Locale.parent`, ICU's fallback): `es-MX`, `es-419`, `es`; `en-AU`,

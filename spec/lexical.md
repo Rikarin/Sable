@@ -353,7 +353,9 @@ opening delimiter, not at EOF.
 
 `#if` regions that are not taken are lexed into `DisabledText` trivia — they are
 not parsed, but they are preserved in the tree so the IDE can offer to switch
-configurations. The formatter reads the file once for each branch, whatever the
+configurations. `#else` and `#endif` take nothing: only a comment that ends on
+the line may follow them (S0033), and a branch with a condition is `#elseif`,
+one word. The formatter reads the file once for each branch, whatever the
 conditions say, so `sable fmt` writes the same on every machine; it leaves a
 branch that does not parse as it is, and says so. The directive lines
 themselves are `Directive` trivia.

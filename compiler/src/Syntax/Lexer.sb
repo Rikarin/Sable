@@ -1939,6 +1939,18 @@ public final class Lexer {
                 return
             }
 
+            // '#else if c' is read as the '#elseif c' it is meant as.
+            if let condition = Lexer.conditionAfterIf(argument) {
+                let written = TextSpan(from: span.start, to: directiveArgument + 2)
+                var diagnostic = SableDiagnostic.error(.ERR_TextAfterDirective, TextSpan(start: directiveArgument, length: argument.utf8Count), "'#else' has no condition: write '#elseif' for a branch with one")
+                diagnostic.fixes = [DiagnosticFix("Write '#elseif'", [TextChange(written, "#elseif")])]
+                diagnostics.append(diagnostic)
+                directiveArgument += argument.utf8Count - condition.utf8Count
+                applyDirective("elseif", condition, span)
+                return
+            }
+
+            reportTextAfter("#else", argument)
             let state = conditionals[conditionals.count - 1]
             conditionals[conditionals.count - 1] = state == .Skipping && isEnclosingActive && (options.takenBranches?.contains(span.start) ?? true) ? .Taking : .Done
         } else if name == "endif" {
@@ -1946,6 +1958,7 @@ public final class Lexer {
                 return
             }
 
+            reportTextAfter("#endif", argument)
             conditionals.removeLast()
             openedAt.removeLast()
         } else if name == "error" {
@@ -1959,6 +1972,34 @@ public final class Lexer {
         } else {
             report(.ERR_UnknownDirective, span, "unknown directive '#\(name)'")
         }
+    }
+
+    /// The condition of an 'if' after '#else', or none where none is there.
+    static fn conditionAfterIf(_ argument: String) -> String? {
+        if !argument.hasPrefix("if") || argument.utf8Count > 2 && SyntaxFacts.isIdentifierContinue(scalar(argument, 2)) {
+            return none
+        }
+
+        return trimmed(slice(argument, 2, argument.utf8Count))
+    }
+
+    /// Says that what follows '#else' or '#endif' is not read, unless it is
+    /// comments, which end on the line.
+    fn reportTextAfter(_ directive: String, _ argument: String) {
+        var rest = DirectiveCondition(argument, options)
+        if rest.atEnd() && !rest.unterminatedComment {
+            return
+        }
+
+        let offset = rest.unterminatedComment ? 0 : rest.position
+        let span = TextSpan(from: directiveArgument + offset, to: directiveArgument + argument.utf8Count)
+        let what = rest.unterminatedComment ? "a comment that ends on its line" : "a comment"
+        var diagnostic = SableDiagnostic.error(.ERR_TextAfterDirective, span, "only \(what) may follow '\(directive)' on its line")
+        if !rest.unterminatedComment {
+            diagnostic.fixes = [DiagnosticFix("Make it a comment", [TextChange(TextSpan(start: span.start, length: 0), "// ")])]
+        }
+
+        diagnostics.append(diagnostic)
     }
 
     fn requireOpenConditional(_ directive: String, _ span: TextSpan) -> Bool {

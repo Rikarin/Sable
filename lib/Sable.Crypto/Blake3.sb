@@ -103,7 +103,16 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
     }
 
     public mutating fn update(_ bytes: U8[:]) {
-        if bytes.isEmpty {
+        bytes.withPointer { from in
+            unsafe {
+                update(from: from.address, count: bytes.count)
+            }
+        }
+    }
+
+    /// Hashes the bytes at an address after those already given.
+    unsafe mutating fn update(from input: Int, count: Int) {
+        if count == 0 {
             return
         }
 
@@ -113,44 +122,88 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
         var at = 0
         // A full block waits until there are more bytes: the last of a
         // chunk, and of the message, is compressed otherwise.
-        while at < bytes.count {
+        while at < count {
             if buffered == 64 {
                 if blocks == 15 {
-                    endChunk(memory)
+                    endChunk(memory, block)
                 } else {
-                    unsafe {
-                        compressBlake3(chain, block, counter: chunks, length: 64, flags: flags | startFlag, to: chain, extended: false)
-                    }
-
+                    compressBlake3(chain, block, counter: chunks, length: 64, flags: flags | startFlag, to: chain, extended: false)
                     blocks += 1
                 }
 
                 buffered = 0
             }
 
-            let wanted = bytes.count - at
-            let taken = 64 - buffered < wanted ? 64 - buffered : wanted
-            unsafe {
-                store(bytes[at..<at + taken], at: block + buffered)
+            let wanted = count - at
+            if buffered == 0 && wanted > 64 {
+                let subtree = blocks == 0 ? Blake3Tree.size(after: chunks, of: (wanted - 1) / 1024) : 0
+                if subtree >= 4 {
+                    at += subtrees(memory, input + at, wanted, first: subtree)
+                    continue
+                }
+
+                // Whole blocks are read where they lie, the last of a chunk
+                // too, as more follow it.
+                if blocks == 15 {
+                    endChunk(memory, input + at)
+                } else {
+                    compressBlake3(chain, input + at, counter: chunks, length: 64, flags: flags | startFlag, to: chain, extended: false)
+                    blocks += 1
+                }
+
+                at += 64
+                continue
             }
 
+            let taken = 64 - buffered < wanted ? 64 - buffered : wanted
+            NativeMemory.copy(from: RawPtr<U8>(address: input + at), to: RawPtr<U8>(address: block + buffered), byteCount: taken)
             buffered += taken
             at += taken
         }
     }
 
+    /// Whole chunks of the 'count' bytes at an address, but for the last,
+    /// which may be the root, hashed side by side (Blake3Tree), a complete
+    /// subtree at a time, the first of so many: how many bytes they are. The
+    /// state is between two chunks.
+    unsafe mutating fn subtrees(_ memory: Int, _ input: Int, _ count: Int, first: Int) -> Int {
+        let whole = (count - 1) / 1024
+        let work = SecretMemory(count: 32 * (whole < Blake3Tree.mostChunks ? whole : Blake3Tree.mostChunks))
+        var next = first
+        var done = 0
+        while next >= 4 {
+            Blake3Tree.subtree(memory, input + 1024 * done, count: next, counter: chunks, flags: flags, work: work.address)
+            NativeMemory.copy(from: RawPtr<U8>(address: work.address), to: RawPtr<U8>(address: memory + Blake3.chainAt), byteCount: 32)
+            push(memory, count: next)
+            done += next
+            next = Blake3Tree.size(after: chunks, of: whole - done)
+        }
+
+        return 1024 * done
+    }
+
     /// The flag of a chunk's first block.
     var startFlag: U32 => blocks == 0 ? BLAKE3_CHUNK_START : 0
 
-    /// The chunk's last block compressed, and its chaining value merged with
-    /// those of the subtrees it completes: one for each zero at the end of
-    /// the count of chunks, in binary.
-    mutating fn endChunk(_ memory: Int) {
+    /// The chunk's last block, at an address, compressed, and its chaining
+    /// value put on the stack.
+    unsafe mutating fn endChunk(_ memory: Int, _ block: Int) {
         let chain = memory + Blake3.chainAt
         unsafe {
-            compressBlake3(chain, memory + Blake3.blockAt, counter: chunks, length: 64, flags: flags | startFlag | BLAKE3_CHUNK_END, to: chain, extended: false)
-            chunks = chunks &+ 1
-            var complete = chunks
+            compressBlake3(chain, block, counter: chunks, length: 64, flags: flags | startFlag | BLAKE3_CHUNK_END, to: chain, extended: false)
+            push(memory, count: 1)
+        }
+    }
+
+    /// The chaining value of the next 'count' chunks, a complete subtree, in
+    /// the place of a chunk's: merged with those before it that it completes
+    /// a larger one with, one for each zero at the end of the count of such
+    /// subtrees, in binary, and put on the stack.
+    unsafe mutating fn push(_ memory: Int, count: Int) {
+        let chain = memory + Blake3.chainAt
+        unsafe {
+            chunks = chunks &+ (count unchecked as U64)
+            var complete = chunks / (count unchecked as U64)
             while (complete & 1) == 0 {
                 // The subtree's left half is on the stack: with the right
                 // after it, the two are the parent's block.

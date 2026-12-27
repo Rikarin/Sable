@@ -49,24 +49,43 @@ public struct OutputReader: Sendable {
     /// The next so many bytes.
     public mutating fn read(count: Int) -> U8[] {
         precondition(count >= 0, "\(count) bytes of output")
-        var bytes: U8[] = []
-        bytes.reserveCapacity(count)
-        while bytes.count < count {
-            let memory = box.mutableAddress()
-            if used == size {
-                advance(memory)
-            }
-
-            let wanted = count - bytes.count
-            let taken = size - used < wanted ? size - used : wanted
+        var bytes = U8[](repeating: 0, count: count)
+        bytes.withMutablePointer { to in
             unsafe {
-                appendBytes(to: &bytes, from: memory + (tree ? 96 : 0) + used, count: taken)
+                read(to: to.address, count: count)
             }
-
-            used += taken
         }
 
         return bytes
+    }
+
+    /// The next so many bytes, written at an address.
+    unsafe mutating fn read(to output: Int, count: Int) {
+        var done = 0
+        while done < count {
+            if used == size {
+                // Several blocks of a tree at a time, but where the low half
+                // of their count wraps.
+                let wanted = (count - done) / 256 * 4
+                if tree && wanted > 0 && (next unchecked as U32) <= U32.max - 64 {
+                    let blocks = wanted < 64 ? wanted : 64
+                    let root = box.memory.address
+                    Blake3Tree.output(root, root + 32, length: length, flags: flags, counter: next, count: blocks, to: output + done)
+                    next = next &+ (blocks unchecked as U64)
+                    done += 64 * blocks
+                    continue
+                }
+
+                advance(box.mutableAddress())
+            }
+
+            let wanted = count - done
+            let taken = size - used < wanted ? size - used : wanted
+            let from = box.memory.address + (tree ? 96 : 0) + used
+            NativeMemory.copy(from: RawPtr<U8>(address: from), to: RawPtr<U8>(address: output + done), byteCount: taken)
+            used += taken
+            done += taken
+        }
     }
 
     /// The output after what is used up, worked out.

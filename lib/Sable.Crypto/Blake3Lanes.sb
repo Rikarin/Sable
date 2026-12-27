@@ -1,0 +1,573 @@
+module Sable.Crypto
+
+// BLAKE3 by vectors of words (the BLAKE3 paper, §5.3): N blocks compressed
+// side by side, the ith word of block j in lane j of the ith vector. Chunks
+// are hashed so, a block of each at a time, read where the message has them;
+// so are parents, pairs of chaining values that lie one after another; and a
+// root's output, whose blocks differ in their counter alone. Four side by
+// side where the registers are of 16 bytes (SSE2, NEON, WebAssembly's, the
+// interpreter's), eight in the build for AVX2 of a '@vectorized' function,
+// and sixteen in the build for AVX-512 (buildVectorBytes): what is short of
+// eight or sixteen is done four at a time, and of four a block at a time
+// (Blake3Compression.sb).
+//
+// What the '@vectorized' functions call is inlined into them, so that it is
+// compiled for each width (docs/06 §6.4).
+
+/// The sixteen words of a block of each of N lanes.
+struct Blake3Words<N: Int> where N >= 2 && (N == 2 || N == 3 || N == 4 || N == 8 || N == 16 || N == 32 || N == 64) {
+    var m0: SIMD<U32, N>
+    var m1: SIMD<U32, N>
+    var m2: SIMD<U32, N>
+    var m3: SIMD<U32, N>
+    var m4: SIMD<U32, N>
+    var m5: SIMD<U32, N>
+    var m6: SIMD<U32, N>
+    var m7: SIMD<U32, N>
+    var m8: SIMD<U32, N>
+    var m9: SIMD<U32, N>
+    var m10: SIMD<U32, N>
+    var m11: SIMD<U32, N>
+    var m12: SIMD<U32, N>
+    var m13: SIMD<U32, N>
+    var m14: SIMD<U32, N>
+    var m15: SIMD<U32, N>
+
+    /// The words in the order the next round takes them.
+    @inline(always)
+    mutating fn permute() {
+        let old = self
+        m0 = old.m2
+        m1 = old.m6
+        m2 = old.m3
+        m3 = old.m10
+        m4 = old.m7
+        m5 = old.m0
+        m6 = old.m4
+        m7 = old.m13
+        m8 = old.m1
+        m9 = old.m11
+        m10 = old.m12
+        m11 = old.m5
+        m12 = old.m9
+        m13 = old.m14
+        m14 = old.m15
+        m15 = old.m8
+    }
+}
+
+/// N compressions side by side: their chaining values, eight words of N
+/// lanes, and what they give.
+struct Blake3Lanes<N: Int> where N >= 2 && (N == 2 || N == 3 || N == 4 || N == 8 || N == 16 || N == 32 || N == 64) {
+    var h0: SIMD<U32, N>
+    var h1: SIMD<U32, N>
+    var h2: SIMD<U32, N>
+    var h3: SIMD<U32, N>
+    var h4: SIMD<U32, N>
+    var h5: SIMD<U32, N>
+    var h6: SIMD<U32, N>
+    var h7: SIMD<U32, N>
+
+    // The second half of what the last compression gave, for a root's output.
+    var x0: SIMD<U32, N>
+    var x1: SIMD<U32, N>
+    var x2: SIMD<U32, N>
+    var x3: SIMD<U32, N>
+    var x4: SIMD<U32, N>
+    var x5: SIMD<U32, N>
+    var x6: SIMD<U32, N>
+    var x7: SIMD<U32, N>
+
+    /// Each lane's chaining value the one at an address.
+    @inline(always)
+    init(chaining: Int) {
+        unsafe {
+            h0 = SIMD(repeating: load32(chaining))
+            h1 = SIMD(repeating: load32(chaining &+ 4))
+            h2 = SIMD(repeating: load32(chaining &+ 8))
+            h3 = SIMD(repeating: load32(chaining &+ 12))
+            h4 = SIMD(repeating: load32(chaining &+ 16))
+            h5 = SIMD(repeating: load32(chaining &+ 20))
+            h6 = SIMD(repeating: load32(chaining &+ 24))
+            h7 = SIMD(repeating: load32(chaining &+ 28))
+        }
+
+        x0 = SIMD(repeating: 0)
+        x1 = SIMD(repeating: 0)
+        x2 = SIMD(repeating: 0)
+        x3 = SIMD(repeating: 0)
+        x4 = SIMD(repeating: 0)
+        x5 = SIMD(repeating: 0)
+        x6 = SIMD(repeating: 0)
+        x7 = SIMD(repeating: 0)
+    }
+
+    /// A block of 'length' bytes in each lane, its words in 'words': the
+    /// chaining values become the first half of what is given, and 'x0' to
+    /// 'x7' the second, without the chaining values it is exclusive or with.
+    @inline(always)
+    mutating fn compress(_ given: Blake3Words<N>, low: SIMD<U32, N>, high: SIMD<U32, N>, length: U32, flags: U32) {
+        var words = given
+        var v0 = h0
+        var v1 = h1
+        var v2 = h2
+        var v3 = h3
+        var v4 = h4
+        var v5 = h5
+        var v6 = h6
+        var v7 = h7
+        var v8 = SIMD<U32, N>(repeating: 0x6A09E667)
+        var v9 = SIMD<U32, N>(repeating: 0xBB67AE85)
+        var v10 = SIMD<U32, N>(repeating: 0x3C6EF372)
+        var v11 = SIMD<U32, N>(repeating: 0xA54FF53A)
+        var v12 = low
+        var v13 = high
+        var v14 = SIMD<U32, N>(repeating: length)
+        var v15 = SIMD<U32, N>(repeating: flags)
+        var round = 0
+        while round < 7 {
+            blake3Quarter(&v0, &v4, &v8, &v12, words.m0, words.m1)
+            blake3Quarter(&v1, &v5, &v9, &v13, words.m2, words.m3)
+            blake3Quarter(&v2, &v6, &v10, &v14, words.m4, words.m5)
+            blake3Quarter(&v3, &v7, &v11, &v15, words.m6, words.m7)
+            blake3Quarter(&v0, &v5, &v10, &v15, words.m8, words.m9)
+            blake3Quarter(&v1, &v6, &v11, &v12, words.m10, words.m11)
+            blake3Quarter(&v2, &v7, &v8, &v13, words.m12, words.m13)
+            blake3Quarter(&v3, &v4, &v9, &v14, words.m14, words.m15)
+            words.permute()
+            round = round &+ 1
+        }
+
+        h0 = v0 ^ v8
+        h1 = v1 ^ v9
+        h2 = v2 ^ v10
+        h3 = v3 ^ v11
+        h4 = v4 ^ v12
+        h5 = v5 ^ v13
+        h6 = v6 ^ v14
+        h7 = v7 ^ v15
+        x0 = v8
+        x1 = v9
+        x2 = v10
+        x3 = v11
+        x4 = v12
+        x5 = v13
+        x6 = v14
+        x7 = v15
+    }
+}
+
+@inline(always)
+fn blake3Quarter<N: Int>(_ a: inout SIMD<U32, N>, _ b: inout SIMD<U32, N>, _ c: inout SIMD<U32, N>, _ d: inout SIMD<U32, N>, _ x: SIMD<U32, N>, _ y: SIMD<U32, N>) {
+    a = a &+ b &+ x
+    d = chaChaRotated(d ^ a, 16)
+    c = c &+ d
+    b = chaChaRotated(b ^ c, 20)
+    a = a &+ b &+ y
+    d = chaChaRotated(d ^ a, 24)
+    c = c &+ d
+    b = chaChaRotated(b ^ c, 25)
+}
+
+extension Blake3Words<4> {
+    /// The blocks at an address and at three more, each 'stride' bytes after
+    /// the one before.
+    @inline(always)
+    unsafe init(at address: Int, stride: Int) {
+        let w0 = chaChaColumns(blake3Row(address), blake3Row(address &+ stride), blake3Row(address &+ 2 &* stride), blake3Row(address &+ 3 &* stride), pairs: SIMD<U64, 2>.self)
+        let w4 = chaChaColumns(blake3Row(address &+ 16), blake3Row(address &+ stride &+ 16), blake3Row(address &+ 2 &* stride &+ 16), blake3Row(address &+ 3 &* stride &+ 16), pairs: SIMD<U64, 2>.self)
+        let w8 = chaChaColumns(blake3Row(address &+ 32), blake3Row(address &+ stride &+ 32), blake3Row(address &+ 2 &* stride &+ 32), blake3Row(address &+ 3 &* stride &+ 32), pairs: SIMD<U64, 2>.self)
+        let w12 = chaChaColumns(blake3Row(address &+ 48), blake3Row(address &+ stride &+ 48), blake3Row(address &+ 2 &* stride &+ 48), blake3Row(address &+ 3 &* stride &+ 48), pairs: SIMD<U64, 2>.self)
+        m0 = w0.0
+        m1 = w0.1
+        m2 = w0.2
+        m3 = w0.3
+        m4 = w4.0
+        m5 = w4.1
+        m6 = w4.2
+        m7 = w4.3
+        m8 = w8.0
+        m9 = w8.1
+        m10 = w8.2
+        m11 = w8.3
+        m12 = w12.0
+        m13 = w12.1
+        m14 = w12.2
+        m15 = w12.3
+    }
+}
+
+@inline(always)
+unsafe fn blake3Row(_ address: Int) -> SIMD<U32, 4> => RawPtr<U8>(address: address).load(as: SIMD<U32, 4>.self)
+
+extension Blake3Words<8> {
+    /// The blocks at an address and at seven more, as four are read.
+    @inline(always)
+    unsafe init(at address: Int, stride: Int) {
+        let low = Blake3Words<4>(at: address, stride: stride)
+        let high = Blake3Words<4>(at: address &+ 4 &* stride, stride: stride)
+        m0 = .concat(low.m0, high.m0)
+        m1 = .concat(low.m1, high.m1)
+        m2 = .concat(low.m2, high.m2)
+        m3 = .concat(low.m3, high.m3)
+        m4 = .concat(low.m4, high.m4)
+        m5 = .concat(low.m5, high.m5)
+        m6 = .concat(low.m6, high.m6)
+        m7 = .concat(low.m7, high.m7)
+        m8 = .concat(low.m8, high.m8)
+        m9 = .concat(low.m9, high.m9)
+        m10 = .concat(low.m10, high.m10)
+        m11 = .concat(low.m11, high.m11)
+        m12 = .concat(low.m12, high.m12)
+        m13 = .concat(low.m13, high.m13)
+        m14 = .concat(low.m14, high.m14)
+        m15 = .concat(low.m15, high.m15)
+    }
+}
+
+extension Blake3Words<16> {
+    /// The blocks at an address and at fifteen more, as four are read.
+    @inline(always)
+    unsafe init(at address: Int, stride: Int) {
+        let low = Blake3Words<8>(at: address, stride: stride)
+        let high = Blake3Words<8>(at: address &+ 8 &* stride, stride: stride)
+        m0 = .concat(low.m0, high.m0)
+        m1 = .concat(low.m1, high.m1)
+        m2 = .concat(low.m2, high.m2)
+        m3 = .concat(low.m3, high.m3)
+        m4 = .concat(low.m4, high.m4)
+        m5 = .concat(low.m5, high.m5)
+        m6 = .concat(low.m6, high.m6)
+        m7 = .concat(low.m7, high.m7)
+        m8 = .concat(low.m8, high.m8)
+        m9 = .concat(low.m9, high.m9)
+        m10 = .concat(low.m10, high.m10)
+        m11 = .concat(low.m11, high.m11)
+        m12 = .concat(low.m12, high.m12)
+        m13 = .concat(low.m13, high.m13)
+        m14 = .concat(low.m14, high.m14)
+        m15 = .concat(low.m15, high.m15)
+    }
+}
+
+extension Blake3Lanes<4> {
+    /// The four chaining values, 32 bytes each, written one after another.
+    @inline(always)
+    unsafe fn store(at address: Int) {
+        let low = chaChaColumns(h0, h1, h2, h3, pairs: SIMD<U64, 2>.self)
+        let high = chaChaColumns(h4, h5, h6, h7, pairs: SIMD<U64, 2>.self)
+        let to = RawPtr<U8>(address: address)
+        to.advanced(by: 0).storeBytes(of: low.0)
+        to.advanced(by: 16).storeBytes(of: high.0)
+        to.advanced(by: 32).storeBytes(of: low.1)
+        to.advanced(by: 48).storeBytes(of: high.1)
+        to.advanced(by: 64).storeBytes(of: low.2)
+        to.advanced(by: 80).storeBytes(of: high.2)
+        to.advanced(by: 96).storeBytes(of: low.3)
+        to.advanced(by: 112).storeBytes(of: high.3)
+    }
+}
+
+extension Blake3Lanes<8> {
+    @inline(always)
+    unsafe fn store(at address: Int) {
+        Blake3Lanes(lowHalfOf: self).store(at: address)
+        Blake3Lanes(highHalfOf: self).store(at: address &+ 128)
+    }
+}
+
+extension Blake3Lanes<4> {
+    @inline(always)
+    init(lowHalfOf whole: Blake3Lanes<8>) {
+        h0 = .lowHalf(of: whole.h0)
+        h1 = .lowHalf(of: whole.h1)
+        h2 = .lowHalf(of: whole.h2)
+        h3 = .lowHalf(of: whole.h3)
+        h4 = .lowHalf(of: whole.h4)
+        h5 = .lowHalf(of: whole.h5)
+        h6 = .lowHalf(of: whole.h6)
+        h7 = .lowHalf(of: whole.h7)
+        x0 = .lowHalf(of: whole.x0)
+        x1 = .lowHalf(of: whole.x1)
+        x2 = .lowHalf(of: whole.x2)
+        x3 = .lowHalf(of: whole.x3)
+        x4 = .lowHalf(of: whole.x4)
+        x5 = .lowHalf(of: whole.x5)
+        x6 = .lowHalf(of: whole.x6)
+        x7 = .lowHalf(of: whole.x7)
+    }
+
+    @inline(always)
+    init(highHalfOf whole: Blake3Lanes<8>) {
+        h0 = .highHalf(of: whole.h0)
+        h1 = .highHalf(of: whole.h1)
+        h2 = .highHalf(of: whole.h2)
+        h3 = .highHalf(of: whole.h3)
+        h4 = .highHalf(of: whole.h4)
+        h5 = .highHalf(of: whole.h5)
+        h6 = .highHalf(of: whole.h6)
+        h7 = .highHalf(of: whole.h7)
+        x0 = .highHalf(of: whole.x0)
+        x1 = .highHalf(of: whole.x1)
+        x2 = .highHalf(of: whole.x2)
+        x3 = .highHalf(of: whole.x3)
+        x4 = .highHalf(of: whole.x4)
+        x5 = .highHalf(of: whole.x5)
+        x6 = .highHalf(of: whole.x6)
+        x7 = .highHalf(of: whole.x7)
+    }
+}
+
+extension Blake3Lanes<16> {
+    @inline(always)
+    unsafe fn store(at address: Int) {
+        Blake3Lanes(lowHalfOf: self).store(at: address)
+        Blake3Lanes(highHalfOf: self).store(at: address &+ 256)
+    }
+}
+
+extension Blake3Lanes<8> {
+    @inline(always)
+    init(lowHalfOf whole: Blake3Lanes<16>) {
+        h0 = .lowHalf(of: whole.h0)
+        h1 = .lowHalf(of: whole.h1)
+        h2 = .lowHalf(of: whole.h2)
+        h3 = .lowHalf(of: whole.h3)
+        h4 = .lowHalf(of: whole.h4)
+        h5 = .lowHalf(of: whole.h5)
+        h6 = .lowHalf(of: whole.h6)
+        h7 = .lowHalf(of: whole.h7)
+        x0 = .lowHalf(of: whole.x0)
+        x1 = .lowHalf(of: whole.x1)
+        x2 = .lowHalf(of: whole.x2)
+        x3 = .lowHalf(of: whole.x3)
+        x4 = .lowHalf(of: whole.x4)
+        x5 = .lowHalf(of: whole.x5)
+        x6 = .lowHalf(of: whole.x6)
+        x7 = .lowHalf(of: whole.x7)
+    }
+
+    @inline(always)
+    init(highHalfOf whole: Blake3Lanes<16>) {
+        h0 = .highHalf(of: whole.h0)
+        h1 = .highHalf(of: whole.h1)
+        h2 = .highHalf(of: whole.h2)
+        h3 = .highHalf(of: whole.h3)
+        h4 = .highHalf(of: whole.h4)
+        h5 = .highHalf(of: whole.h5)
+        h6 = .highHalf(of: whole.h6)
+        h7 = .highHalf(of: whole.h7)
+        x0 = .highHalf(of: whole.x0)
+        x1 = .highHalf(of: whole.x1)
+        x2 = .highHalf(of: whole.x2)
+        x3 = .highHalf(of: whole.x3)
+        x4 = .highHalf(of: whole.x4)
+        x5 = .highHalf(of: whole.x5)
+        x6 = .highHalf(of: whole.x6)
+        x7 = .highHalf(of: whole.x7)
+    }
+}
+
+/// Trees of BLAKE3 by vectors (above).
+struct Blake3Tree {
+    /// How many chunks' chaining values are held at once: what 'subtree'
+    /// takes at most, a power of two.
+    static var mostChunks: Int => 64
+
+    /// How many of the 'whole' chunks there are to hash after 'chunks' are a
+    /// complete subtree: a power of two, at most 'mostChunks'; 0 for none.
+    static fn size(after chunks: U64, of whole: Int) -> Int {
+        var count = mostChunks
+        while count > 0 && (count > whole || (chunks & ((count - 1) unchecked as U64)) != 0) {
+            count = count / 2
+        }
+
+        return count
+    }
+
+    /// The chaining value of the 'count' chunks at 'input', a complete
+    /// subtree that is not the whole one: a power of two of them, 4 to
+    /// 'mostChunks', the first of a number that is a multiple of it. The
+    /// key's words are at an address; 'work' has room for 'count' chaining
+    /// values, the first of which is what is given.
+    @vectorized
+    unsafe static fn subtree(_ key: Int, _ input: Int, count: Int, counter: U64, flags: U32, work: Int) {
+        var done = 0
+        if buildVectorBytes() == 64 {
+            while count &- done >= 16 {
+                chunks16(key, input &+ 1024 &* done, counter &+ (done unchecked as U64), flags, work &+ 32 &* done)
+                done = done &+ 16
+            }
+        }
+
+        if buildVectorBytes() >= 32 {
+            while count &- done >= 8 {
+                chunks8(key, input &+ 1024 &* done, counter &+ (done unchecked as U64), flags, work &+ 32 &* done)
+                done = done &+ 8
+            }
+        }
+
+        while done < count {
+            chunks4(key, input &+ 1024 &* done, counter &+ (done unchecked as U64), flags, work &+ 32 &* done)
+            done = done &+ 4
+        }
+
+        // Each pair one after the other is a parent's block, and what it
+        // gives is written where the pairs were read.
+        var left = count / 2
+        while left > 0 {
+            done = 0
+            if buildVectorBytes() == 64 {
+                while left &- done >= 16 {
+                    var lanes = Blake3Lanes<16>(chaining: key)
+                    lanes.compress(Blake3Words(at: work &+ 64 &* done, stride: 64), low: .init(repeating: 0), high: .init(repeating: 0), length: 64, flags: flags | BLAKE3_PARENT)
+                    lanes.store(at: work &+ 32 &* done)
+                    done = done &+ 16
+                }
+            }
+
+            if buildVectorBytes() >= 32 {
+                while left &- done >= 8 {
+                    var lanes = Blake3Lanes<8>(chaining: key)
+                    lanes.compress(Blake3Words(at: work &+ 64 &* done, stride: 64), low: .init(repeating: 0), high: .init(repeating: 0), length: 64, flags: flags | BLAKE3_PARENT)
+                    lanes.store(at: work &+ 32 &* done)
+                    done = done &+ 8
+                }
+            }
+
+            while left &- done >= 4 {
+                var lanes = Blake3Lanes<4>(chaining: key)
+                lanes.compress(Blake3Words(at: work &+ 64 &* done, stride: 64), low: .init(repeating: 0), high: .init(repeating: 0), length: 64, flags: flags | BLAKE3_PARENT)
+                lanes.store(at: work &+ 32 &* done)
+                done = done &+ 4
+            }
+
+            while done < left {
+                compressBlake3(key, work &+ 64 &* done, counter: 0, length: 64, flags: flags | BLAKE3_PARENT, to: work &+ 32 &* done, extended: false)
+                done = done &+ 1
+            }
+
+            left = left / 2
+        }
+    }
+
+    /// The chaining values of four chunks, one after another at 'output'. The
+    /// low half of the first's number does not wrap among them.
+    @inline(always)
+    unsafe static fn chunks4(_ key: Int, _ input: Int, _ counter: U64, _ flags: U32, _ output: Int) {
+        let low = SIMD<U32, 4>(repeating: counter unchecked as U32) &+ SIMD.sequence(start: 0, step: 1)
+        let high = SIMD<U32, 4>(repeating: (counter >> 32) unchecked as U32)
+        var lanes = Blake3Lanes<4>(chaining: key)
+        var block = 0
+        while block < 16 {
+            let flag = block == 0 ? BLAKE3_CHUNK_START : block == 15 ? BLAKE3_CHUNK_END : 0
+            lanes.compress(Blake3Words(at: input &+ 64 &* block, stride: 1024), low: low, high: high, length: 64, flags: flags | flag)
+            block = block &+ 1
+        }
+
+        lanes.store(at: output)
+    }
+
+    /// The chaining values of eight chunks, one after another at 'output'. The
+    /// low half of the first's number does not wrap among them.
+    @inline(always)
+    unsafe static fn chunks8(_ key: Int, _ input: Int, _ counter: U64, _ flags: U32, _ output: Int) {
+        let low = SIMD<U32, 8>(repeating: counter unchecked as U32) &+ SIMD.sequence(start: 0, step: 1)
+        let high = SIMD<U32, 8>(repeating: (counter >> 32) unchecked as U32)
+        var lanes = Blake3Lanes<8>(chaining: key)
+        var block = 0
+        while block < 16 {
+            let flag = block == 0 ? BLAKE3_CHUNK_START : block == 15 ? BLAKE3_CHUNK_END : 0
+            lanes.compress(Blake3Words(at: input &+ 64 &* block, stride: 1024), low: low, high: high, length: 64, flags: flags | flag)
+            block = block &+ 1
+        }
+
+        lanes.store(at: output)
+    }
+
+    /// The chaining values of sixteen chunks, one after another at 'output'. The
+    /// low half of the first's number does not wrap among them.
+    @inline(always)
+    unsafe static fn chunks16(_ key: Int, _ input: Int, _ counter: U64, _ flags: U32, _ output: Int) {
+        let low = SIMD<U32, 16>(repeating: counter unchecked as U32) &+ SIMD.sequence(start: 0, step: 1)
+        let high = SIMD<U32, 16>(repeating: (counter >> 32) unchecked as U32)
+        var lanes = Blake3Lanes<16>(chaining: key)
+        var block = 0
+        while block < 16 {
+            let flag = block == 0 ? BLAKE3_CHUNK_START : block == 15 ? BLAKE3_CHUNK_END : 0
+            lanes.compress(Blake3Words(at: input &+ 64 &* block, stride: 1024), low: low, high: high, length: 64, flags: flags | flag)
+            block = block &+ 1
+        }
+
+        lanes.store(at: output)
+    }
+
+    /// 'count' blocks of a root's output, a multiple of 4, from the counter's
+    /// on, written at 'output'; the counters' low halves do not wrap among
+    /// them. The root's chaining value and its block are at two addresses.
+    @vectorized
+    unsafe static fn output(_ chaining: Int, _ block: Int, length: U32, flags: U32, counter: U64, count: Int, to output: Int) {
+        var done = 0
+        if buildVectorBytes() == 64 {
+            while count &- done >= 16 {
+                var lanes = Blake3Lanes<16>(chaining: chaining)
+                let low = SIMD<U32, 16>(repeating: (counter unchecked as U32) &+ (done unchecked as U32)) &+ SIMD.sequence(start: 0, step: 1)
+                lanes.compress(Blake3Words(at: block, stride: 0), low: low, high: .init(repeating: (counter >> 32) unchecked as U32), length: length, flags: flags)
+                let first = Blake3Lanes(lowHalfOf: lanes)
+                let second = Blake3Lanes(highHalfOf: lanes)
+                blocks4(Blake3Lanes(lowHalfOf: first), chaining, output &+ 64 &* done)
+                blocks4(Blake3Lanes(highHalfOf: first), chaining, output &+ 64 &* done &+ 256)
+                blocks4(Blake3Lanes(lowHalfOf: second), chaining, output &+ 64 &* done &+ 512)
+                blocks4(Blake3Lanes(highHalfOf: second), chaining, output &+ 64 &* done &+ 768)
+                done = done &+ 16
+            }
+        }
+
+        if buildVectorBytes() >= 32 {
+            while count &- done >= 8 {
+                var lanes = Blake3Lanes<8>(chaining: chaining)
+                let low = SIMD<U32, 8>(repeating: (counter unchecked as U32) &+ (done unchecked as U32)) &+ SIMD.sequence(start: 0, step: 1)
+                lanes.compress(Blake3Words(at: block, stride: 0), low: low, high: .init(repeating: (counter >> 32) unchecked as U32), length: length, flags: flags)
+                blocks4(Blake3Lanes(lowHalfOf: lanes), chaining, output &+ 64 &* done)
+                blocks4(Blake3Lanes(highHalfOf: lanes), chaining, output &+ 64 &* done &+ 256)
+                done = done &+ 8
+            }
+        }
+
+        while done < count {
+            var lanes = Blake3Lanes<4>(chaining: chaining)
+            let low = SIMD<U32, 4>(repeating: (counter unchecked as U32) &+ (done unchecked as U32)) &+ SIMD.sequence(start: 0, step: 1)
+            lanes.compress(Blake3Words(at: block, stride: 0), low: low, high: .init(repeating: (counter >> 32) unchecked as U32), length: length, flags: flags)
+            blocks4(lanes, chaining, output &+ 64 &* done)
+            done = done &+ 4
+        }
+    }
+
+    /// Four blocks of output, whole, one after another.
+    @inline(always)
+    unsafe static fn blocks4(_ lanes: Blake3Lanes<4>, _ chaining: Int, _ output: Int) {
+        let w0 = chaChaColumns(lanes.h0, lanes.h1, lanes.h2, lanes.h3, pairs: SIMD<U64, 2>.self)
+        let w4 = chaChaColumns(lanes.h4, lanes.h5, lanes.h6, lanes.h7, pairs: SIMD<U64, 2>.self)
+        let w8 = chaChaColumns(lanes.x0, lanes.x1, lanes.x2, lanes.x3, pairs: SIMD<U64, 2>.self)
+        let w12 = chaChaColumns(lanes.x4, lanes.x5, lanes.x6, lanes.x7, pairs: SIMD<U64, 2>.self)
+        let h0 = blake3Row(chaining)
+        let h4 = blake3Row(chaining &+ 16)
+        let to = RawPtr<U8>(address: output)
+        to.advanced(by: 0).storeBytes(of: w0.0)
+        to.advanced(by: 16).storeBytes(of: w4.0)
+        to.advanced(by: 32).storeBytes(of: w8.0 ^ h0)
+        to.advanced(by: 48).storeBytes(of: w12.0 ^ h4)
+        to.advanced(by: 64).storeBytes(of: w0.1)
+        to.advanced(by: 80).storeBytes(of: w4.1)
+        to.advanced(by: 96).storeBytes(of: w8.1 ^ h0)
+        to.advanced(by: 112).storeBytes(of: w12.1 ^ h4)
+        to.advanced(by: 128).storeBytes(of: w0.2)
+        to.advanced(by: 144).storeBytes(of: w4.2)
+        to.advanced(by: 160).storeBytes(of: w8.2 ^ h0)
+        to.advanced(by: 176).storeBytes(of: w12.2 ^ h4)
+        to.advanced(by: 192).storeBytes(of: w0.3)
+        to.advanced(by: 208).storeBytes(of: w4.3)
+        to.advanced(by: 224).storeBytes(of: w8.3 ^ h0)
+        to.advanced(by: 240).storeBytes(of: w12.3 ^ h4)
+    }
+}

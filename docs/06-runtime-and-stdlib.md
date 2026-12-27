@@ -6628,8 +6628,11 @@ IFMA (`MontgomeryDigits.sb`, `MontgomeryModulus.powers`), and then not by that
 product; `SABLE_PORTABLE=avx2` turns those off, and `SABLE_PORTABLE=1` with
 `SABLE_CRYPTO_PORTABLE=1` leaves the portable code alone. AES's by instructions, and the widths
 of ChaCha20's and Poly1305's, follow `SABLE_PORTABLE` (`1` none, `avx2` no
-`Aes512` and no AVX-512). Of the rest,
-MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
+`Aes512` and no AVX-512). BLAKE3 hashes whole chunks,
+their parents and the blocks of its output 4, 8 or 16 side by side
+(`Blake3Lanes.sb`), as wide as the `@vectorized` build is, the chunks where
+the message has them; less than four chunks are done a block at a time. Of the
+rest, MD5, BLAKE2b, Argon2id and scrypt are portable only.
 
 AES and its modes are Sable's (`AesInstructions.sb`), by the processor's
 instructions (above) where it has AES's and the carry-less product: eight

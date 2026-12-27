@@ -794,12 +794,12 @@ fn aHotProgramIsNeverCompiledWhole() {
     expect(outcome.errors == ["the units did not link:\nundefined symbol: a"])
 }
 
-/// What registers a unit's describers is named by what it registers and not
+/// What a unit registers of its types is named by what it registers and not
 /// by the order it was lowered in: two builds that make one library's entry at
 /// once may lower it in different orders, and one's record is linked with the
 /// other's object.
 @test
-fn aUnitsDescribersAreNamedAlikeInWhateverOrderTheyWereLowered() {
+fn aUnitsRegistrationsAreNamedAlikeInWhateverOrderTheyWereLowered() {
     let tree = parsedFile("a.sb", """
         module Main
         struct One { let a: Int }
@@ -821,10 +821,52 @@ fn aUnitsDescribersAreNamedAlikeInWhateverOrderTheyWereLowered() {
         }
 
         _ = LlvmEmitter.emit(silModule)
-        names.append(require(silModule.unit?.describers))
+        names.append(require(silModule.unit?.registers))
     }
 
     expect(names[0] == names[1])
+}
+
+/// What a unit makes for a type is registered with the type (#4323): the
+/// unit's own code names none of it as the program starts, the metadata
+/// points at the type's entry, and the object the build links last says what
+/// each has, the describers only where a unit describes values. A type that
+/// may be made as the program runs is kept with its own type argument, or with
+/// its generic type's shape.
+/// Of a program that loads code as it runs it registers each unit's all.
+@test
+fn whatAUnitMakesIsRegisteredWithItsType() {
+    let tree = parsedFile("a.sb", """
+        module Main
+        protocol Named { fn named() -> String }
+        struct Plain { let a: Int }
+        struct Holder<T> { let held: T }
+        extension Plain: Named { fn named() -> String => "plain" }
+        extension Holder: Named { fn named() -> String => "holder" }
+        fn main() {
+            let all: (any Named)[] = [Plain { a: 1 }, Holder { held: 2 }]
+            for each in all { print("\\(each) \\(each.named())") }
+        }
+        """)
+    let (silModule, _) = SilGen.lowerUnit(kept(compiledWithLibrary([tree])), SilUnit({ $0 === tree }))
+    let ir = LlvmEmitter.emit(silModule)
+    expect(!ir.contains("sable.witnesses.register") && !ir.contains("sable.describers.register"))
+    expect(ir.split("\n").contains(where: { $0.contains("sable.entry.Main.Plain") && $0.contains(" = linkonce_odr hidden constant") }), "no entry")
+
+    let unit = require(silModule.unit?.registers)
+    fn linked(_ describes: Bool, _ everything: Bool) -> String {
+        return LlvmEmitter.registrationsUnit([unit], describes: describes, everything: everything, library: false, .host).text
+    }
+
+    let quiet = linked(false, false)
+    expect(quiet.contains("Main.Plain.Main.Named") && !quiet.contains("$debugdescribe$"))
+    let shaped = quiet.split("\n").filter({ $0.contains("sable.shaped.") }).joined(separator: "\n")
+    expect(shaped.contains("Holder") && !shaped.contains("Plain"), "\(shaped)")
+    expect(linked(true, false).contains("$debugdescribe$"))
+
+    let everything = linked(true, true)
+    expect(!everything.contains("Main.Plain") && !everything.contains("sable.shaped."))
+    expect(everything.contains("call void @sable.registers."))
 }
 
 /// A 'const' table of numbers (#768) is the same LLVM constant in each unit

@@ -11,6 +11,40 @@ import Compiler.SIL
 import Sable.Collections
 import Sable.Text
 
+/// What a unit made for a type, as its registration says it and as the
+/// runtime reads it (SABLE_REGISTERS_* in runtime/metadata.c).
+enum RegisteredKind {
+    Table
+    Describer
+    DebugDescriber
+    Eraser
+    Boxer
+    Reconvener
+    Caster
+
+    /// Of a generic type, by its name: a template's table, and what runs the
+    /// deinit of an object of a class made as the program runs.
+    Template
+    Deinit
+
+    /// Another type, which may be made of this one as the program runs:
+    /// nothing to register, but the linker keeps its metadata.
+    Kept
+
+    var value: Int => match self {
+        case .Table          => 0
+        case .Describer      => 1
+        case .DebugDescriber => 2
+        case .Eraser         => 3
+        case .Boxer          => 4
+        case .Reconvener     => 5
+        case .Caster         => 6
+        case .Template       => 7
+        case .Deinit         => 8
+        case .Kept           => 9
+    }
+}
+
 /// Type metadata, value-witness tables, witness tables and protocol
 /// descriptors (docs/06 §6.2) as constants: what TypeMetadata describes,
 /// written the first time something refers to it.
@@ -212,6 +246,7 @@ extension LlvmEmitter {
             objectMetadata = classMetadataName(classType)
         }
 
+        let entry = typeEntryName(type, name)
         let flags = metadata.flagsIn(silModule)
         let record = sharedConstant(name, records.type)
         record.open()
@@ -227,6 +262,7 @@ extension LlvmEmitter {
         record.integer(argumentList.count)
         refer(record, arguments)
         refer(record, objectMetadata)
+        refer(record, entry)
         record.close()
         return name
     }
@@ -440,6 +476,7 @@ extension LlvmEmitter {
         }
 
         held.append(contentsOf: conditional)
+        let instances = shapedName(type)
         var conforming: (protocolName: String, count: Int, requirements: String?)[] = []
         for (protocolName, requirements) in held {
             var requiredList: String? = none
@@ -530,6 +567,7 @@ extension LlvmEmitter {
             shape.zero()
         }
 
+        refer(shape, instances)
         shape.close()
         return name
     }
@@ -576,7 +614,7 @@ extension LlvmEmitter {
     /// Those of the functions made for types that the module has, in the
     /// order of the types' names. The order they were lowered in may differ
     /// from one build of a unit to the next, and what registers them is named
-    /// by them in order (describersKey): of two builds that make one library's
+    /// by them in order (describerRegistration): of two builds that make one library's
     /// entry at once, one linked the other's object by its own name for it.
     fn reached(_ functions: Dictionary<String, (type: SilType, function: String)>) -> (type: SilType, function: String)[] {
         var found: (type: SilType, function: String)[] = []
@@ -608,96 +646,497 @@ extension LlvmEmitter {
         }
     }
 
+    /// Hands the runtime each table, with its conformer's metadata.
+    fn register(_ body: LlvmBuilder, _ tables: SilWitnessTable[]) {
+        for table in tables {
+            let conformer = body.named(typeMetadataName(table.conformer))
+            body.call("sable_register_witness_table", .void, [conformer, body.named(witnessTableName(table))])
+        }
+    }
+
     /// A constructor that does so; none where nothing reached was made.
     fn registration(_ what: String, _ function: String, _ functions: Dictionary<String, (type: SilType, function: String)>) -> String? {
         let made = reached(functions)
         return made.isEmpty ? none : constructor(what) { body in self.register(body, function, made) }
     }
 
-    /// A constructor that hands the runtime each describer the module made,
-    /// with its type's metadata ('sable_register_describer'): what
-    /// 'sable_opaque_describe' finds a value's in. None for none reached.
-    ///
-    /// A unit cannot know whether another writes out what it boxes (#928), so
-    /// it has the describers of all it boxes, and only a function that
-    /// registers them, which it names to the build (SilUnitInfo.describers)
-    /// and nothing calls: where a unit of the program may write a value out
-    /// by its describer, the build links what calls each unit's as the
-    /// program starts ('describersStart'); else the linker leaves them all
-    /// out. A plugin's are registered as it starts: the program may write
-    /// what it boxes.
-    fn describerRegistration(_ silModule: SilModule) -> String? {
-        let describers = reached(silModule.describers)
-        let debugDescribers = reached(silModule.debugDescribers)
-        if describers.isEmpty && debugDescribers.isEmpty {
+    /// Whether what the module registers of a type is registered only where
+    /// the program has the type left (#4323): in a unit of a program, whose
+    /// link has an object that says what each type has (registrationsUnit).
+    /// A plugin, a patch and a session's entry register all of theirs as
+    /// they are loaded.
+    var registersByType: Bool => silModule.map({ $0.unit != none && $0.pluginUnit == none }) ?? false
+
+    /// The section the linker joins the entries of a program's types into,
+    /// and on Windows, where it sorts them by what follows the '$', those
+    /// before the first and after the last.
+    static fn entrySection(_ target: NativeTarget, _ part: String = "m") -> String => match target.family {
+        case .MacOS   => "__DATA,__sable_types"
+        case .Windows => ".sabtyp$\(part)"
+        default       => "sable_types"
+    }
+
+    /// The symbol of what the program's units made for a type.
+    static fn registeredName(_ mangled: String) -> String => "\"sable.registered.\(CacheKey.checksum(mangled).slice(from: 0, to: 32))\""
+
+    /// A type's entry among those the program registers as it starts
+    /// ('SableTypeEntry'): its metadata points at it, and it at the
+    /// metadata, so that the linker keeps both or neither. Every unit's copy
+    /// of the metadata is the same, so which tables and describers there are
+    /// is not in it, but named: the object the build links last defines the
+    /// name for each type a unit made one for, and where it does not, there
+    /// are none. None in a module that registers all it has.
+    fn typeEntryName(_ type: SilType, _ metadata: String) -> String? {
+        if !registersByType {
             return none
         }
 
-        let calls = { (body: LlvmBuilder) in
-            self.register(body, "sable_register_describer", describers)
-            self.register(body, "sable_register_debug_describer", debugDescribers)
+        let mangled = LlvmEmitter.mangled(type)
+        let registered = LlvmEmitter.registeredName(mangled)
+        nothingRegistered(registered)
+        let generic = genericEntryName(type)
+
+        // A generic class's shape, by which 'sable_class_type' finds the
+        // class for the same type arguments.
+        var shape: String? = none
+        if let classType = type as? ClassType, classType.isGenericInstance {
+            shape = aggregateShapeName(classType)
         }
 
-        guard let unit = silModule.unit, silModule.pluginUnit == none else {
-            return constructor("describers", calls)
-        }
-
-        // Named by what it registers: two units' of the same are one.
-        let name = "\"sable.describers.\(describersKey(describers, debugDescribers).slice(from: 0, to: 32))\""
-        let (body, _, _) = helper(name, .void, [], linkage: .HiddenKept)
-        calls(body)
-        body.returns()
-        keep(body, inComdat: inComdat(name, .HiddenKept))
-        unit.describers = name
-        return none
+        let name = "\"sable.entry.\(mangled)\""
+        let entry = llvm.constant(name, records.entry, linkage: metadataLinkage, align: TypeLayout.pointerBytes, inComdat: target.family != .MacOS, section: LlvmEmitter.entrySection(target))
+        entry.open()
+        refer(entry, metadata)
+        refer(entry, registered)
+        refer(entry, shape)
+        refer(entry, generic)
+        entry.close()
+        return name
     }
 
-    /// What registers every unit's describers, called as a library starts.
-    static var unitDescribers: String => "\"sable.describers.units\""
+    /// Whether a type like it may be made as the program runs: one of type
+    /// arguments, or of other types. What was made for it is then found by
+    /// an equal one too, and kept with what such a one is made of (keeperOf).
+    static fn mayBeMade(_ type: SilType) -> Bool {
+        if let nominal = type as? NominalType, !nominal.typeArguments.isEmpty {
+            return true
+        }
 
-    /// The checksum of what a unit's registration of its describers
-    /// registers: each runtime function called, with each type's metadata
-    /// and each describer handed it, in order. It names the registration,
-    /// the same in every unit and every build that registers the same.
-    fn describersKey(_ describers: (type: SilType, function: String)[], _ debugDescribers: (type: SilType, function: String)[]) -> String {
-        let text = TextBuilder()
-        for (function, made) in [(function: "sable_register_describer", made: describers), (function: "sable_register_debug_describer", made: debugDescribers)] {
-            for (type, each) in made {
-                text.append(function)
-                text.append(" ")
-                text.append(typeMetadataName(type))
-                text.append(" ")
-                text.append(LlvmEmitter.global(each))
-                text.append("\n")
+        return match TypeMetadata.kindOf(type) {
+            case .Optional | .Tuple | .Function | .Array | .Slice => true
+            case .Union                                           => TypeMetadata.isStructuralUnion(type)
+            default                                               => false
+        }
+    }
+
+    /// What the linker keeps such a type with: no code need name its
+    /// metadata, but one equal to it is only made of its type arguments, and,
+    /// where it is of a generic type, by the type's shape. So with the first
+    /// argument of a type outside Sable.Core, which fewer programs have; else
+    /// with the shape, by the generic type's name; else with the first
+    /// argument.
+    static fn keeperOf(_ type: SilType) -> (type: SilType?, generic: String?) {
+        let arguments = TypeMetadata.argumentsOf(type)
+        for argument in arguments {
+            var seen = Set<String>()
+            if LlvmEmitter.isOfAnotherModule(argument, &seen) {
+                return (type: argument, generic: none)
             }
         }
 
-        return CacheKey.checksum(text.build())
-    }
-
-    /// A module that calls each unit's registration of its describers, given
-    /// their names (SilUnitInfo.describers): a constructor, or, in a library
-    /// C links, what its start calls; and what names it.
-    public static fn describersUnit(_ units: String[], library: Bool, _ target: NativeTarget) -> (ir: EmittedIr, key: String) {
-        let made = LlvmNative(LlvmLibrary.chosen(), target, name: LlvmEmitter.moduleDescription)
-        LlvmEmitter.describersStart(units, library: library, into: LlvmModule(native: made))
-        return (ir: EmittedIr(made), key: "describers\n\(target.triple)\n\(library)\n\(units.joined(separator: "\n"))")
-    }
-
-    static fn describersStart(_ units: String[], library: Bool, into llvm: LlvmModule) {
-        for unit in units {
-            llvm.declare(unit, .void, [], linkage: .Hidden)
+        if let generic = LlvmEmitter.genericName(type) {
+            return (type: none, generic: generic)
         }
 
-        let (body, _, _) = LlvmEmitter.begin(llvm, LlvmEmitter.unitDescribers, .void, [], linkage: library ? .Hidden : .Internal)
+        return (type: arguments.first, generic: none)
+    }
+
+    /// Whether the type is of a module other than Sable.Core, or made of one.
+    /// 'seen' are those asked about: a union may be of itself ('alias Tree =
+    /// Int | Tree[]').
+    static fn isOfAnotherModule(_ type: SilType, _ seen: inout Set<String>) -> Bool {
+        let arguments = TypeMetadata.argumentsOf(type)
+        if !arguments.isEmpty && !seen.insert(LlvmEmitter.mangled(type)) {
+            return false
+        }
+
+        for argument in arguments {
+            if LlvmEmitter.isOfAnotherModule(argument, &seen) {
+                return true
+            }
+        }
+
+        guard type is NominalType, !LlvmEmitter.mayBeMade(type) || LlvmEmitter.genericName(type) != none else {
+            return false
+        }
+
+        let name = TypeMetadata.displayName(type)
+        return name.contains(".") && !name.hasPrefix("Sable.Core.") && !name.hasPrefix("any Sable.Core.")
+    }
+
+    /// The name of the generic type this is an instance of, without its
+    /// arguments; none for an optional or a union, which has none.
+    static fn genericName(_ type: SilType) -> String? {
+        guard let nominal = type as? NominalType, !nominal.typeArguments.isEmpty, TypeMetadata.kindOf(type) != .Optional, !TypeMetadata.isStructuralUnion(type) else {
+            return none
+        }
+
+        return LlvmEmitter.declaredName(nominal)
+    }
+
+    /// The symbol of what the program's units made for every instance of a
+    /// generic type.
+    static fn genericSymbol(_ name: String) -> String => "\"sable.generic.\(CacheKey.checksum(name).slice(from: 0, to: 32))\""
+
+    /// The symbol of what a shape of a generic type keeps: that, and the
+    /// instances kept with it (keeperOf).
+    static fn shapedSymbol(_ name: String) -> String => "\"sable.shaped.\(CacheKey.checksum(name).slice(from: 0, to: 32))\""
+
+    /// What was made for every instance of the generic type this is one of,
+    /// or none: template tables, found by the type's name. An instance's
+    /// entry points at it, so that the linker keeps it.
+    fn genericEntryName(_ type: SilType) -> String? {
+        guard registersByType, let generic = LlvmEmitter.genericName(type) else {
+            return none
+        }
+
+        let name = LlvmEmitter.genericSymbol(generic)
+        nothingRegistered(name)
+        return name
+    }
+
+    /// What a shape points at, by which instances are made as the program
+    /// runs, so that the linker keeps what one may be asked for; or none.
+    fn shapedName(_ type: SilType) -> String? {
+        guard registersByType, let generic = LlvmEmitter.genericName(type) else {
+            return none
+        }
+
+        let name = LlvmEmitter.shapedSymbol(generic)
+        nothingRegistered(name)
+        return name
+    }
+
+    /// Declares a name the object the build links last may define, and
+    /// which is an empty list where it does not.
+    fn nothingRegistered(_ name: String) {
+        if !emitted.insert(name) {
+            return
+        }
+
+        if windows {
+            llvm.declareVariable(name, .i64, hidden: true)
+            llvm.linkerOption("\"/alternatename:\(LlvmNative.symbol(name))=sable_nothing_registered\"")
+        } else {
+            llvm.constant(name, .i64, linkage: .HiddenDefault, align: 8).integer(0)
+        }
+    }
+
+    /// A constructor that hands the runtime each describer the module made,
+    /// with its type's metadata ('sable_register_describer'): what
+    /// 'sable_opaque_describe' finds a value's in. None for none reached,
+    /// and in a unit of a program (typeRegistration). A plugin's are
+    /// registered as it starts: the program may write what it boxes.
+    fn describerRegistration(_ silModule: SilModule) -> String? {
+        let describers = reached(silModule.describers)
+        let debugDescribers = reached(silModule.debugDescribers)
+        if registersByType || describers.isEmpty && debugDescribers.isEmpty {
+            return none
+        }
+
+        return constructor("describers") { body in
+            self.register(body, "sable_register_describer", describers)
+            self.register(body, "sable_register_debug_describer", debugDescribers)
+        }
+    }
+
+    /// Says to the build (SilUnitInfo.registers) what a unit of a program
+    /// made for each type: its witness tables, describers, error erasers,
+    /// boxers, reconveners and casters; and, for each generic type, its
+    /// template tables and what runs its instances' deinit. The build links
+    /// what registers it for the types the program has left
+    /// (registrationsUnit). And writes a function that registers all of it,
+    /// which nothing calls but in a program that may load more code as it
+    /// runs. A unit cannot know whether another writes out what it boxes
+    /// (#928), so it has the describers of all it boxes, and the build
+    /// leaves them out where no unit of the program may write a value out by
+    /// its describer.
+    fn typeRegistration(_ silModule: SilModule) {
+        guard registersByType, let unit = silModule.unit else {
+            return
+        }
+
+        let tables = silModule.witnessTables.filter({ !$0.isTemplate })
+        let functions: (kind: RegisteredKind, register: String, made: (type: SilType, function: String)[])[] = [
+            (kind: .Describer, register: "sable_register_describer", made: reached(silModule.describers)),
+            (kind: .DebugDescriber, register: "sable_register_debug_describer", made: reached(silModule.debugDescribers)),
+            (kind: .Eraser, register: "sable_register_error_eraser", made: reached(silModule.errorErasers).filter({ !($0.type is OpaqueType) })),
+            (kind: .Boxer, register: "sable_register_boxer", made: reached(silModule.boxers)),
+            (kind: .Reconvener, register: "sable_register_reconvener", made: reached(silModule.reconveners)),
+            (kind: .Caster, register: "sable_register_caster", made: reached(silModule.casters)),
+        ]
+        var made: Dictionary<String, String[]> = [:]
+        for table in tables {
+            made[LlvmEmitter.registeredType(table.conformer), default: []].append("\(RegisteredKind.Table.value)\(table.protocolName.replacing("\"", with: ""))")
+        }
+
+        for (kind, _, each) in functions {
+            for (type, function) in each {
+                made[LlvmEmitter.registeredType(type), default: []].append("\(kind.value)\(function)")
+            }
+        }
+
+        // One that may be made is kept with what it is made of, that with its own.
+        var kept = Set<String>()
+        var asked = tables.map({ $0.conformer })
+        for (_, _, each) in functions {
+            asked.append(contentsOf: each.map({ $0.type }))
+        }
+
+        while let type = asked.popLast() {
+            if !LlvmEmitter.mayBeMade(type) || !kept.insert(LlvmEmitter.mangled(type)) {
+                continue
+            }
+
+            let (owner, name) = LlvmEmitter.keeperOf(type)
+            guard let keeper = owner.map({ LlvmEmitter.registeredType($0) }) ?? name.map({ "#\($0)" }) else {
+                continue
+            }
+
+            _ = typeMetadataName(type)
+            made[keeper, default: []].append("\(RegisteredKind.Kept.value)\(LlvmEmitter.mangled(type))")
+            if let of = owner {
+                asked.append(of)
+            }
+        }
+
+        // A generic type's, each a record of its own ('SableGenericRecord').
+        var generic: (kind: RegisteredKind, record: String)[] = []
+        for table in silModule.witnessTables where table.isTemplate && !LlvmEmitter.isStructuralTemplate(table) {
+            let name = LlvmEmitter.templateName(table.conformer)
+            let record = LlvmEmitter.witnessTableSymbol(table, ".template")
+            genericRecord(record, name, witnessTableName(table), accessorsName(table))
+            made["#\(name)", default: []].append("\(RegisteredKind.Template.value)\(LlvmNative.unquoted(record))")
+            generic.append((kind: .Template, record: record))
+        }
+
+        for (name, function) in genericDeinits(silModule) {
+            let record = "\"sable.generic.deinit.\(name)\""
+            genericRecord(record, name, LlvmEmitter.global(function), none)
+            made["#\(name)", default: []].append("\(RegisteredKind.Deinit.value)\(LlvmNative.unquoted(record))")
+            generic.append((kind: .Deinit, record: record))
+        }
+
+        if made.isEmpty {
+            return
+        }
+
+        let text = made.map({ $0.0 }).sorted().map({ "\($0)\(LlvmEmitter.partMark)\(made[$0]!.sorted().joined(separator: "\u{1f}"))" }).joined(separator: "\u{1e}")
+
+        // Named by what it registers: two units' of the same are one.
+        let name = "\"sable.registers.\(CacheKey.checksum(text).slice(from: 0, to: 32))\""
+        let (body, _, _) = helper(name, .void, [], linkage: .HiddenKept)
+        register(body, tables)
+        for (_, register, each) in functions {
+            self.register(body, register, each)
+        }
+
+        for (kind, record) in generic {
+            body.call("sable_register_generic", .void, [body.integer(.i64, kind.value), body.named(record)])
+        }
+
+        body.returns()
+        keep(body, inComdat: inComdat(name, .HiddenKept))
+        unit.registers = "\(name)\(LlvmEmitter.typeMark)\(text)"
+    }
+
+    /// What was made for the instances of a generic type, by its name.
+    fn genericRecord(_ record: String, _ name: String, _ what: String, _ accessors: String?) {
+        let text = trapMessageName(name)
+        let made = sharedConstant(record, .structure([.pointer, .pointer, .pointer]))
+        made.open()
+        made.address(text)
+        made.address(what)
+        if let array = accessors {
+            made.address(array)
+        } else {
+            made.zero()
+        }
+
+        made.close()
+    }
+
+    /// A type as a unit says it registers something of it: its name in a
+    /// symbol, after what tells it from a generic type's ('#').
+    static fn registeredType(_ type: SilType) -> String => "-\(LlvmEmitter.mangled(type))"
+
+    /// What stands between two types in what a unit says it registers, and
+    /// between a type and each thing registered of it: in no name.
+    static var typeMark: Char => '\u{1e}'
+    static var partMark: Char => '\u{1f}'
+
+    /// What registers what the program's units made for its types, called as
+    /// a library starts.
+    static var unitRegistrations: String => "\"sable.registers.units\""
+
+    /// The module that registers, as the program starts, what its units made
+    /// for the types it has left, given what each says (SilUnitInfo.registers):
+    /// it defines each type's 'sable.registered', which the type's entry
+    /// refers to, and hands the runtime the entries; and what each shape of a
+    /// generic type keeps ('sable.shaped'). The describers only
+    /// where a unit 'describes' values. With 'everything' each unit's
+    /// function that registers all it made is called, and no type is left
+    /// out: code loaded as the program runs may ask for any. A constructor,
+    /// or, in a library C links, what its start calls.
+    public static fn registrationsUnit(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget) -> EmittedIr {
+        let made = LlvmNative(LlvmLibrary.chosen(), target, name: LlvmEmitter.moduleDescription)
+        LlvmEmitter.registrations(units, describes: describes, everything: everything, library: library, target, into: LlvmModule(native: made))
+        return EmittedIr(made)
+    }
+
+    /// What names the module 'registrationsUnit' makes.
+    public static fn registrationsKey(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget) -> String {
+        // A unit's function is named by the checksum of what it registers.
+        let names = units.map({ $0.split(separator: LlvmEmitter.typeMark).first ?? "" })
+        return "registers\n\(target.triple)\n\(describes) \(everything) \(library)\n\(names.joined(separator: "\n"))"
+    }
+
+    static fn registrations(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget, into llvm: LlvmModule) {
+        var all: String[] = []
+        var made: Dictionary<String, SortedSet<String>> = [:]
         for unit in units {
-            body.call(unit, .void, [])
+            let said = unit.split(separator: LlvmEmitter.typeMark)
+            all.append(said[0])
+            if everything {
+                continue
+            }
+
+            for each in said[1...] {
+                let parts = each.split(separator: LlvmEmitter.partMark)
+                for part in parts[1...] {
+                    if describes || !part.hasPrefix("\(RegisteredKind.Describer.value)") && !part.hasPrefix("\(RegisteredKind.DebugDescriber.value)") {
+                        made[parts[0], default: SortedSet<String>()].insert(part)
+                    }
+                }
+            }
+        }
+
+        let relative = target.platform != .Windows && target.arch != "wasm32"
+        let records: MetadataRecords = relative ? .relative : .addressed
+        let entry = records.entry
+        let align = target.arch == "wasm32" ? 4 : 8
+        var declared = Set<String>()
+        for type in made.map({ $0.0 }).sorted() {
+            let mangled = type.slice(from: 1, to: type.count)
+            let isGeneric = type.hasPrefix("#")
+            var each: (kind: Int, symbol: String)[] = []
+            var instances: String[] = []
+            for part in made[type]! {
+                let kind = part.slice(from: 0, to: 1)
+                let named = part.slice(from: 1, to: part.count)
+                let isTable = kind == "\(RegisteredKind.Table.value)"
+                let isKept = kind == "\(RegisteredKind.Kept.value)"
+                let symbol = isTable ? "\"sable.witnesses.\(mangled).\(named)\"" : isKept ? "\"sable.type.\(named)\"" : isGeneric ? "\"\(named)\"" : LlvmEmitter.global(named)
+                if isGeneric && isKept {
+                    instances.append(symbol)
+                } else {
+                    each.append((kind: kind.toInt()!, symbol: symbol))
+                }
+
+                if !declared.insert(symbol) {
+                    continue
+                }
+
+                if isTable || isKept || isGeneric {
+                    llvm.declareVariable(symbol, .i8, hidden: true)
+                } else {
+                    llvm.declare(symbol, .void, [], linkage: .Hidden)
+                }
+            }
+
+            let listed = isGeneric ? "\"sable.registered.#\(mangled)\"" : LlvmEmitter.registeredName(mangled)
+            let list = llvm.constant(listed, .structure([.i64, .array(each.count, .structure([.i64, .pointer]))]), linkage: .Hidden, align: 8)
+            list.open()
+            list.integer(each.count)
+            list.open()
+            for (kind, symbol) in each {
+                list.open()
+                list.integer(kind)
+                list.address(symbol)
+                list.close()
+            }
+
+            list.close()
+            list.close()
+
+            // An entry of no type, among the types'.
+            if isGeneric {
+                let name = LlvmEmitter.genericSymbol(mangled)
+                let own = llvm.constant(name, entry, linkage: .Hidden, align: align, inComdat: target.family != .MacOS, section: LlvmEmitter.entrySection(target))
+                own.open()
+                own.zero()
+                if relative {
+                    own.distance(to: listed)
+                } else {
+                    own.address(listed)
+                }
+
+                own.zero()
+                own.zero()
+                own.close()
+
+                let shaped = llvm.constant(LlvmEmitter.shapedSymbol(mangled), .array(instances.count + 1, .pointer), linkage: .Hidden, align: 8)
+                shaped.open()
+                shaped.address(name)
+                for symbol in instances {
+                    shaped.address(symbol)
+                }
+
+                shaped.close()
+            }
+        }
+
+        // The array's ends. One entry of no type is always there, so that
+        // the section is, where the linker names its ends by the section. Not
+        // the module's own there: AddressSanitizer pads what is. In
+        // 'llvm.used', as the names of the ends keep nothing in lld.
+        var (first, last) = ("sable.types.first", "sable.types.last")
+        llvm.constant(first, entry, linkage: target.platform == .Windows ? .Internal : .HiddenKept, align: align, section: LlvmEmitter.entrySection(target, "a")).zero()
+        match target.family {
+            case .Windows => llvm.constant(last, entry, linkage: .Internal, align: align, section: LlvmEmitter.entrySection(target, "z")).zero()
+            case .MacOS => {
+                llvm.use([first])
+                (first, last) = ("\u{1}section$start$__DATA$__sable_types", "\u{1}section$end$__DATA$__sable_types")
+                llvm.declareVariable(first, .i8, hidden: true)
+                llvm.declareVariable(last, .i8, hidden: true)
+            }
+            default => {
+                llvm.use([first])
+                (first, last) = ("__start_sable_types", "__stop_sable_types")
+                llvm.declareVariable(first, .i8, hidden: true)
+                llvm.declareVariable(last, .i8, hidden: true)
+            }
+        }
+
+        llvm.declare("sable_register_types", .void, [.pointer, .pointer])
+        if everything {
+            for unit in all where declared.insert(unit) {
+                llvm.declare(unit, .void, [], linkage: .Hidden)
+            }
+        }
+
+        let (body, _, _) = LlvmEmitter.begin(llvm, LlvmEmitter.unitRegistrations, .void, [], linkage: library ? .Hidden : .Internal)
+        body.call("sable_register_types", .void, [body.named(first), body.named(last)])
+        if everything {
+            for unit in all {
+                body.call(unit, .void, [])
+            }
         }
 
         body.returns()
         body.complete()
         if !library {
-            LlvmEmitter.constructors(llvm, [LlvmEmitter.unitDescribers])
+            LlvmEmitter.constructors(llvm, [LlvmEmitter.unitRegistrations])
         }
     }
 
@@ -719,9 +1158,14 @@ extension LlvmEmitter {
     /// A constructor that hands the runtime each error eraser the module
     /// made, with its type's metadata ('sable_register_error_eraser'): what
     /// 'sable_opaque_erase_error' boxes an error of a type unspecialized
-    /// code knows only by its metadata with. None for none reached.
+    /// code knows only by its metadata with. None for none reached. In a unit
+    /// of a program only that of types no other is made for (typeRegistration).
     fn errorEraserRegistration(_ silModule: SilModule) -> String? {
-        let erasers = reached(silModule.errorErasers)
+        var erasers = reached(silModule.errorErasers)
+        if registersByType {
+            erasers = erasers.filter({ $0.type is OpaqueType })
+        }
+
         if erasers.isEmpty {
             return none
         }
@@ -743,9 +1187,10 @@ extension LlvmEmitter {
     /// shape ('sable_register_generic_class'): what 'sable_class_type' gives
     /// for the same type arguments, so that an object unspecialized code
     /// makes is of the same class as one code that knows its types makes.
-    /// None for none.
+    /// None for none, and in a unit, where a class's shape is in its entry
+    /// (typeEntryName).
     fn genericClassRegistration(_ silModule: SilModule) -> String? {
-        if !silModule.unspecializedGenerics || genericClasses.isEmpty {
+        if !silModule.unspecializedGenerics || genericClasses.isEmpty || registersByType {
             return none
         }
 
@@ -762,14 +1207,14 @@ extension LlvmEmitter {
     /// with its type's metadata ('sable_register_boxer'): what
     /// 'sable_opaque_box' boxes a result of a type a call opened a Type as
     /// with (#297 stage 6). None for none reached.
-    fn boxerRegistration(_ silModule: SilModule) -> String? => registration("boxers", "sable_register_boxer", silModule.boxers)
+    fn boxerRegistration(_ silModule: SilModule) -> String? => registersByType ? none : registration("boxers", "sable_register_boxer", silModule.boxers)
 
     /// A constructor that hands the runtime each reconvener the module
     /// made, with its type's metadata ('sable_register_reconvener'): what
     /// 'sable_reconvene' converts a generic struct's closures with where
     /// code compiled once gives one away or takes one (#883). None for none
     /// reached.
-    fn reconvenerRegistration(_ silModule: SilModule) -> String? => registration("reconveners", "sable_register_reconvener", silModule.reconveners)
+    fn reconvenerRegistration(_ silModule: SilModule) -> String? => registersByType ? none : registration("reconveners", "sable_register_reconvener", silModule.reconveners)
 
     /// A constructor that hands the runtime each type that asked for its
     /// members to be callable, with the function that describes them
@@ -779,7 +1224,7 @@ extension LlvmEmitter {
     /// A constructor that hands the runtime each caster the module made,
     /// with its existential's metadata ('sable_register_caster'): what
     /// 'sable_existential_cast' asks of a box. None for none reached.
-    fn casterRegistration(_ silModule: SilModule) -> String? => registration("casters", "sable_register_caster", silModule.casters)
+    fn casterRegistration(_ silModule: SilModule) -> String? => registersByType ? none : registration("casters", "sable_register_caster", silModule.casters)
 
     /// What the registry knows a template's instances by: a generic type's
     /// name, or an array's, a slice's, an optional's or a structural union's
@@ -915,35 +1360,44 @@ extension LlvmEmitter {
     /// A constructor that hands the runtime each template table the module
     /// made (SilGen.Templates.cs), by its generic type's name, with the
     /// functions that make its associated types' metadata from Self's
-    /// ('sable_register_template'). None when there are none.
+    /// ('sable_register_template'). None when there are none, and in a unit
+    /// of a program only those of every array, slice, optional or union
+    /// (typeRegistration).
     fn templateRegistration(_ silModule: SilModule) -> String? {
-        if !silModule.witnessTables.contains(where: { $0.isTemplate }) {
+        let templates = silModule.witnessTables.filter({ $0.isTemplate && (!self.registersByType || LlvmEmitter.isStructuralTemplate($0)) })
+        if templates.isEmpty {
             return none
         }
 
         return constructor("templates") { body in
-            for table in silModule.witnessTables {
-                if !table.isTemplate {
-                    continue
-                }
-
-                var associated = body.null()
-                if self.hasAssociated(table) {
-                    let arrayName = LlvmEmitter.witnessTableSymbol(table, ".accessors")
-                    let array = self.sharedConstant(arrayName, .array(table.accessors.count, .pointer))
-                    array.open()
-                    for accessor in table.accessors {
-                        array.function(accessor)
-                    }
-
-                    array.close()
-                    associated = body.named(arrayName)
-                }
-
+            for table in templates {
+                let associated = self.accessorsName(table).map({ body.named($0) }) ?? body.null()
                 let templateName = body.named(self.trapMessageName(LlvmEmitter.templateName(table.conformer)))
                 body.call("sable_register_template", .void, [templateName, body.named(self.witnessTableName(table)), associated])
             }
         }
+    }
+
+    /// Whether a template is of every array, slice, optional or union, not
+    /// of a type with a name.
+    static fn isStructuralTemplate(_ table: SilWitnessTable) -> Bool => table.conformer == SilGen.unionConformer || SilModule.structuralElement(table.conformer) != none
+
+    /// What makes a template's associated types' metadata from Self's; none
+    /// where it has none.
+    fn accessorsName(_ table: SilWitnessTable) -> String? {
+        if !hasAssociated(table) {
+            return none
+        }
+
+        let name = LlvmEmitter.witnessTableSymbol(table, ".accessors")
+        let array = sharedConstant(name, .array(table.accessors.count, .pointer))
+        array.open()
+        for accessor in table.accessors {
+            array.function(accessor)
+        }
+
+        array.close()
+        return name
     }
 
     /// A constructor that tells the runtime of each generic type's
@@ -965,14 +1419,8 @@ extension LlvmEmitter {
     /// generic class whose objects code compiled once makes, by the class's
     /// name ('sable_register_generic_deinit'). None for none.
     fn genericDeinitRegistration(_ silModule: SilModule) -> String? {
-        var deinits: (type: String, function: String)[] = []
-        for (type, function) in silModule.genericDeinits {
-            if (reachable?.contains(function) ?? true) && silModule.find(function) != none {
-                deinits.append((type: type, function: function))
-            }
-        }
-
-        if deinits.isEmpty {
+        let deinits = genericDeinits(silModule)
+        if deinits.isEmpty || registersByType {
             return none
         }
 
@@ -981,6 +1429,19 @@ extension LlvmEmitter {
                 body.call("sable_register_generic_deinit", .void, [body.named(self.trapMessageName(type)), body.named(LlvmEmitter.global(function))])
             }
         }
+    }
+
+    /// Those there are, by the classes' names in order.
+    fn genericDeinits(_ silModule: SilModule) -> (type: String, function: String)[] {
+        var deinits: (type: String, function: String)[] = []
+        for type in silModule.genericDeinits.map({ $0.0 }).sorted() {
+            let function = silModule.genericDeinits[type]!
+            if (reachable?.contains(function) ?? true) && silModule.find(function) != none {
+                deinits.append((type: type, function: function))
+            }
+        }
+
+        return deinits
     }
 
     /// Whether a template's protocol, or one it refines, has associated types: an instance then has a table of its own.
@@ -1001,8 +1462,13 @@ extension LlvmEmitter {
     /// In one unit of several, a constructor that hands the runtime each
     /// witness table the unit made, with its conformer's metadata
     /// ('sable_register_witness_table'): where the registry finds the tables
-    /// a record leaves null. None when there are none.
+    /// a record leaves null. None when there are none, and in a unit of a
+    /// program, which registers them with their types (typeRegistration).
     fn witnessRegistration(_ silModule: SilModule) -> String? {
+        if registersByType {
+            return none
+        }
+
         // A program compiled whole points a type's records at its tables; an array's, a slice's or an optional's has none.
         var inUnit = false
         if silModule.unit != none {
@@ -1022,12 +1488,7 @@ extension LlvmEmitter {
             return none
         }
 
-        return constructor("witnesses") { body in
-            for table in registered {
-                let conformer = body.named(self.typeMetadataName(table.conformer))
-                body.call("sable_register_witness_table", .void, [conformer, body.named(self.witnessTableName(table))])
-            }
-        }
+        return constructor("witnesses") { body in self.register(body, registered) }
     }
 
     // ---- Witness tables -------------------------------------------------
@@ -1152,6 +1613,7 @@ extension LlvmEmitter {
         llvm.declare("sable_metadata_is_subtype", .i1, [.pointer, .pointer])
         llvm.declare("sable_witness_table", .pointer, [.pointer, .pointer])
         llvm.declare("sable_register_witness_table", .void, [.pointer, .pointer])
+        llvm.declare("sable_register_generic", .void, [.i64, .pointer])
         llvm.declare("sable_register_template", .void, [.pointer, .pointer, .pointer])
         llvm.declare("sable_register_untemplated", .void, [.pointer, .pointer])
         llvm.declare("sable_register_structural", .void, [.pointer, .i64])

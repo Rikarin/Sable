@@ -1987,7 +1987,7 @@ struct IncrementalBuild {
                         // those kept, now or as it was written; the unit's
                         // list of them after.
                         if !compiling.began {
-                            compiling.takeAll(lowered.parts, describers: lowered.unit?.describers)
+                            compiling.takeAll(lowered.parts, registers: lowered.unit?.registers)
                         }
 
                         _ = try? File.write(unit.partsPath, compiling.keys.map({ $0 + "\n" }).joined())
@@ -2744,33 +2744,24 @@ struct IncrementalBuild {
             linked.append(object)
         }
 
-        // What registers the units' describers, where a unit may ask for one.
-        let describers = IncrementalBuild.describersObject(units, settings, objects)
-        if let (made, object) = describers {
-            if !made.succeeded {
-                linking.end(timings, "link")
-                return .failed(["internal error: the units' describers did not compile:\n\(made.output)"])
-            }
-
-            linked.append(object)
+        // What registers what the units made for the types the program has.
+        let (registered, registering) = IncrementalBuild.registrationsObject(units, settings, objects)
+        if !registered.succeeded {
+            linking.end(timings, "link")
+            return .failed(["internal error: the units' registrations did not compile:\n\(registered.output)"])
         }
+
+        linked.append(registering)
 
         // A library C links: a static one carries the units' objects and the
         // runtime's, a dynamic one links them as an executable does.
         var link = NativeBuildResult(false, "")
         if let kind = settings.library {
             var parts = IncrementalBuild.linkInputs(units, settings, archives: kind == .Dynamic)
+            parts.append(registering)
             if kind == .Static {
-                if let (_, object) = describers {
-                    parts.append(object)
-                }
-
                 parts.append(contentsOf: runtime.objects)
             } else {
-                if let (_, object) = describers {
-                    parts.append(object)
-                }
-
                 parts.append(runtime.archive)
             }
 
@@ -3729,8 +3720,8 @@ struct IncrementalBuild {
             }
 
             // Not of a type, but of the unit: what a link with it takes (#928).
-            if let describers = info.describers {
-                abi.append("\(IncrementalBuild.describersLine)\(describers)\tregistered")
+            if let registers = info.registers {
+                abi.append("\(IncrementalBuild.registersLine)\(registers)\tregistered")
             }
 
             if describes {
@@ -3993,7 +3984,7 @@ struct IncrementalBuild {
             _ = try? File.remove(marker)
         })
 
-        IncrementalBuild.removeOldest(objects, ".describers.o", limit, { object in _ = try? File.remove(object) })
+        IncrementalBuild.removeOldest(objects, ".registers.o", limit, { object in _ = try? File.remove(object) })
     }
 
     /// The same for the '.sbi' files: those this build used are marked, and
@@ -4043,7 +4034,7 @@ struct IncrementalBuild {
         }
     }
 
-    static var describersLine: String => "describers "
+    static var registersLine: String => "registers "
     static var describesLine: String => "describes values"
 
     /// The units' objects in the order the link takes them: the program's,
@@ -4080,52 +4071,44 @@ struct IncrementalBuild {
         return inputs
     }
 
-    /// The object that registers the units' describers as the program starts
-    /// (LlvmEmitter.describersStart), where one of them may write a value out
-    /// by its type's describer — or code linked later may: a program that
-    /// loads plugins, or is reloaded as it runs. None where none may: the
-    /// linker then leaves every describer out (#928). A library's start calls
-    /// it whichever it is.
-    static fn describersObject(_ units: BuildUnit[], _ settings: BuildSettings, _ objects: String) -> (result: NativeBuildResult, path: String)? {
+    /// The object that registers, as the program starts, what its units made
+    /// for its types (LlvmEmitter.registrationsUnit): each type's witness
+    /// tables, and its describers where a unit may write a value out by one
+    /// (#928), if the linker leaves the type in the program (#4323). All of
+    /// every unit's where code linked later may ask for any: a program that
+    /// loads plugins, or is reloaded as it runs.
+    static fn registrationsObject(_ units: BuildUnit[], _ settings: BuildSettings, _ objects: String) -> (result: NativeBuildResult, path: String) {
         var registrations: String[] = []
-        var describes = settings.native.pluginHostManifest != none || settings.hotManifest != none || settings.session != none
+        let everything = settings.native.pluginHostManifest != none || settings.hotManifest != none || settings.session != none
+        var describes = everything
         for unit in units {
             for line in (try? File.readLines(unit.abiPath)) ?? [] {
                 if line.hasPrefix(IncrementalBuild.describesLine) {
                     describes = true
-                } else if line.hasPrefix(IncrementalBuild.describersLine), let (named, _) = IncrementalBuild.splitAtTab(line, last: false) {
-                    let name = named.slice(from: IncrementalBuild.describersLine.count, to: named.count)
-                    if !registrations.contains(name) {
-                        registrations.append(name)
+                } else if line.hasPrefix(IncrementalBuild.registersLine), let (said, _) = IncrementalBuild.splitAtTab(line, last: false) {
+                    let registers = said.slice(from: IncrementalBuild.registersLine.count, to: said.count)
+                    if !registrations.contains(registers) {
+                        registrations.append(registers)
                     }
                 }
             }
         }
 
-        return IncrementalBuild.describersObject(registrations, describes: describes, library: settings.library != none, settings.native, objects)
+        return IncrementalBuild.registrationsObject(registrations, describes: describes, everything: everything, library: settings.library != none, settings.native, objects)
     }
 
-    /// The object that calls each of 'registrations' as the program starts,
-    /// kept in 'objects' by what it is; none where no value is described
-    /// ('describes') and it is no library's.
-    static fn describersObject(_ given: String[], describes: Bool, library: Bool, _ native: NativeOptions, _ objects: String) -> (result: NativeBuildResult, path: String)? {
-        var registrations = given
-        if !describes || registrations.isEmpty {
-            if !library {
-                return none
-            }
-
-            registrations = []
-        }
-
-        let ir = LlvmEmitter.describersUnit(registrations, library: library, native.targetOrHost)
-        let path = Path.join(objects, IncrementalBuild.hash("\(NativeObjects.flags(native))\n\(ir.key)") + ".describers.o")
+    /// The same of what the units say they register, kept in 'objects' by
+    /// what it is.
+    static fn registrationsObject(_ registrations: String[], describes: Bool, everything: Bool = false, library: Bool, _ native: NativeOptions, _ objects: String) -> (result: NativeBuildResult, path: String) {
+        let target = native.targetOrHost
+        let key = LlvmEmitter.registrationsKey(registrations, describes: describes, everything: everything, library: library, target)
+        let path = Path.join(objects, IncrementalBuild.hash("\(IncrementalBuild.toolchain)\n\(NativeObjects.flags(native))\n\(key)") + ".registers.o")
         if File.exists(path) {
-            ir.ir.discard()
             return (result: NativeBuildResult(true, ""), path: path)
         }
 
-        return (result: LlvmCompile.compile(ir.ir, path, native, unit: "describers"), path: path)
+        let ir = LlvmEmitter.registrationsUnit(registrations, describes: describes, everything: everything, library: library, target)
+        return (result: LlvmCompile.compile(ir, path, native, unit: "registrations"), path: path)
     }
 
     /// A type two units laid out differently, the units, and what each took

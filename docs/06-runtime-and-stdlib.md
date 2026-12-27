@@ -256,6 +256,7 @@ typedef struct SableTypeMetadata {
     int64_t argument_count;
     SableRef arguments;                                           // SableRef[]: type arguments; an optional's, array's, tuple's parts
     SableRef object;                                              // a class's object metadata: vtable, superclass
+    SableRef entry;                                               // in a program of units: what registers it (docs/05 §5.2)
 } SableTypeMetadata;
 ```
 
@@ -530,11 +531,13 @@ same. Which records a type has follows from its declarations alone (a
 built-in type's from Sable.Core's extensions); which tables a unit makes
 depends on what its own code boxes and casts. So in a program built in
 units a record's `witnesses` is null, every unit's copy of it the same as
-`linkonce_odr` requires, and each unit's constructor hands the runtime the
-tables it made (`sable_register_witness_table`), which the lookup consults
-after the records; a program compiled whole points its records at its
-tables and registers nothing. (Swift keeps such records in a section the
-linker gathers; a constructor works on every target Sable has.)
+`linkonce_odr` requires, and the runtime is handed, as the program starts,
+the tables its units made for the types the linker left in it
+(`sable_register_types`; docs/05 §5.2, "What a program keeps of its types"),
+which the lookup consults after the records; a program compiled whole points
+its records at its tables and registers nothing. A type made as the program
+runs is asked about by an equal one, whose own is kept with the types it is
+made of.
 
 **Casts.** `e as? Square` asks the box's class whether it is that type's
 box (or, for an object, a superclass's box, and then the object). `e as?
@@ -1338,9 +1341,9 @@ any class the program made one of (#966), of a base class, whose subclasses
 include the instances of generic ones the program names (#967), or by code
 that opens a `Type` as a `T` of no protocol, of any type taken as a `Type`
 (#970). In a program compiled in units no unit knows whether another does (#928): each has the
-describers of all it boxes, and a function that registers them, which the
-build calls only where one of the units may write a value out by its
-describer (docs/05 §5.4). A type of the library that keeps an array with holes
+describers of all it boxes, and the build registers them, each with its
+type, only where one of the units may write a value out by its describer
+(docs/05 §5.2). A type of the library that keeps an array with holes
 in it (`Deque`, `SlabPool`, the tree of `SortedDictionary` and `SortedSet`)
 has no parts to tell of: which places hold a value only its own code knows, so
 one is written by its name where it has no `debugDescription()` (#2586).

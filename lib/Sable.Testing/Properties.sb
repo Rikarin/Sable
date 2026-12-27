@@ -157,6 +157,12 @@ final class PropertyRun {
 
     // What the case that failed was called with, before it was shrunk.
     var firstSeen: String
+
+    // The simplest case that failed so far, what it was called with, and how
+    // many times it was made simpler; none before one failed.
+    var simplest: Drawn?
+    var simplestSeen: String
+    var steps: Int
     var failedBefore: Int
     var isDone: Bool
 
@@ -182,6 +188,9 @@ final class PropertyRun {
         size = 0
         arguments = () => ""
         firstSeen = ""
+        simplest = none
+        simplestSeen = ""
+        steps = 0
         failedBefore = 0
         isDone = false
         isReplay = TestState.role.hasPrefix("property:\(number):")
@@ -336,6 +345,7 @@ final class PropertyRun {
         isDone = true
         TestState.failed.store(failedBefore)
         firstSeen = arguments()
+        found(drawn(choices), firstSeen)
         guard let retry = retry else {
             // An async body is run again where it can be waited for.
             if !shrinkInProcesses(drawn(choices)) {
@@ -345,7 +355,12 @@ final class PropertyRun {
             return
         }
 
-        let shrinker = Shrinker(drawn(choices), tries: 10000) { script in
+        let improved = { (drawn: Drawn) in
+            self.steps += 1
+            self.found(drawn, self.arguments())
+        }
+
+        let shrinker = Shrinker(drawn(choices), tries: 10000, improved: improved) { script in
             let again = retry(script)
             let failed = TestState.failed.load() > self.failedBefore && !again.isRejected
             TestState.failed.store(self.failedBefore)
@@ -359,12 +374,18 @@ final class PropertyRun {
         let failedAgain = TestState.failed.load() > failedBefore
         TestState.failed.store(failedBefore)
         TestFailures.drop(since: askedBefore)
-        report(arguments(), shrinker.steps)
+        report(arguments(), steps)
         if failedAgain {
             TestFailures.show { _ = retry(shrinker.best) }
         } else {
             Runtime.writeError("    it held when it was run again: it depends on something besides its arguments\n")
         }
+    }
+
+    // The simplest case that fails, so far.
+    fn found(_ failing: Drawn, _ shown: String) {
+        simplest = failing
+        simplestSeen = shown
     }
 
     fn end() {
@@ -429,6 +450,11 @@ final class PropertyRun {
         }
 
         if isReplay {
+            // What traps as it is made of a value a filter refused is no case.
+            if choices.isRejected {
+                Runtime.exit(0)
+            }
+
             Runtime.writeError(said)
             mark(choices)
             return
@@ -440,11 +466,28 @@ final class PropertyRun {
             return
         }
 
+        if choices.isRejected {
+            // Not a counterexample: the one before it, if there is one, is
+            // made simpler where a trap ends no more than the try.
+            guard let failing = simplest else {
+                fail("a case could not be made: a filter refused 100 values in a row, and what is made of the last trapped")
+                Runtime.writeError(said)
+                return
+            }
+
+            if !shrinkInProcesses(failing) {
+                report(simplestSeen, steps)
+            }
+
+            return
+        }
+
         if firstSeen.isEmpty {
             ran += 1
             firstSeen = arguments()
         }
 
+        found(drawn(choices), arguments())
         if shrinkInProcesses(drawn(choices)) {
             return
         }
@@ -469,13 +512,27 @@ final class PropertyRun {
             return false
         }
 
-        let shrinker = Shrinker(failing, tries: 1000) { script in self.inProcess(script) }
+        var seen = simplestSeen
+        let improved = { (drawn: Drawn) in
+            self.steps += 1
+            self.found(drawn, seen)
+        }
+
+        let shrinker = Shrinker(failing, tries: 1000, improved: improved) { script in
+            guard let (drawn, shown) = self.inProcess(script) else {
+                return none
+            }
+
+            seen = shown ?? self.simplestSeen
+            return drawn
+        }
+
         shrinker.run()
         guard let ended = process(shrinker.best) else {
             return false
         }
 
-        report(marked(ended.errors, propertyArguments) ?? firstSeen, shrinker.steps)
+        report(marked(ended.errors, propertyArguments) ?? simplestSeen, steps)
         for line in ended.errors.lines() {
             if !line.hasPrefix(propertyDrawn) && !line.hasPrefix(propertyArguments) {
                 Runtime.writeError(line + "\n")
@@ -490,9 +547,9 @@ final class PropertyRun {
         return TestState.runAgain(as: "property:\(number):\(size)", input: Drawn { choices: script, spans: [] }.written() + "\n")
     }
 
-    // What the case drew, if it failed: the choices themselves when it ended
-    // too suddenly to say.
-    fn inProcess(_ script: U64[]) -> Drawn? {
+    // What the case drew, if it failed, and what it was called with: the
+    // choices themselves when it ended too suddenly to say.
+    fn inProcess(_ script: U64[]) -> (Drawn, String?)? {
         guard let ended = process(script) else {
             return none
         }
@@ -501,11 +558,12 @@ final class PropertyRun {
             return none
         }
 
+        let shown = marked(ended.errors, propertyArguments)
         if let drawn = marked(ended.errors, propertyDrawn) {
-            return .read(drawn)
+            return (.read(drawn), shown)
         }
 
-        return Drawn { choices: script, spans: [] }
+        return (Drawn { choices: script, spans: [] }, shown)
     }
 
     // What is on the line of the errors that starts so.

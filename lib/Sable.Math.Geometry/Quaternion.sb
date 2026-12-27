@@ -111,7 +111,17 @@ public struct Quaternion: Hashable, Sendable {
     }
 
     /// The rotation of a matrix that has no scale.
-    public init(rotation m: Matrix4x4) {
+    public init(rotation matrix: Matrix4x4) {
+        self = Quaternion(rotation: matrix.linear)
+    }
+
+    /// The rotation of a matrix that has no scale.
+    ///
+    /// ```sable
+    /// let turn = Quaternion(axis: .up, angle: 1)
+    /// assert(Quaternion(rotation: Matrix3x3(rotation: turn)).nearEqual(turn))
+    /// ```
+    public init(rotation m: Matrix3x3) {
         // The component that is greatest is found by its square root and the
         // rest by dividing by it, so the division is never by nearly zero.
         let trace = m.m11 + m.m22 + m.m33
@@ -128,6 +138,22 @@ public struct Quaternion: Hashable, Sendable {
             let s = (1 + m.m33 - m.m11 - m.m22).squareRoot() * 2
             self = Quaternion((m.m31 + m.m13) / s, (m.m23 + m.m32) / s, 0.25 * s, (m.m12 - m.m21) / s)
         }
+    }
+
+    /// The rotation of what faces forward, its -Z, with that way up, its +Y
+    /// as near to it as can be: that of `Matrix4x4.world`. Where `up` is
+    /// along `forward`, or either is zero, another is chosen, as
+    /// `Matrix4x4.lookTo` says.
+    ///
+    /// ```sable
+    /// let turn = Quaternion(forward: .unitX, up: .up)
+    /// assert(turn.transform(.forward).nearEqual(.unitX))
+    /// assert(turn.transform(.up).nearEqual(.up))
+    /// ```
+    public init(forward: Vector3, up: Vector3) {
+        let back = Matrix4x4.backward(from: forward)
+        let right = Matrix4x4.rightward(of: back, up)
+        self = Quaternion(rotation: Matrix3x3(right, back.cross(right), back))
     }
 
     /// The rotation that turns nothing.
@@ -191,6 +217,48 @@ public struct Quaternion: Hashable, Sendable {
         }
     }
 
+    /// The angles, in radians, that `init(yaw:pitch:roll:)` makes this
+    /// rotation of: the pitch in -pi/2...pi/2, and the yaw and the roll in
+    /// -pi...pi. Where the pitch is a quarter turn, either way, the yaw and
+    /// the roll turn about one axis and only the two together can be told:
+    /// the roll is 0, and the yaw is all of it.
+    ///
+    /// ```sable
+    /// let angles = Quaternion(yaw: 1, pitch: -0.5, roll: 2).yawPitchRoll
+    /// assert(nearEqual(angles.yaw, 1) && nearEqual(angles.pitch, -0.5) && nearEqual(angles.roll, 2))
+    /// ```
+    public var yawPitchRoll: (yaw: F32, pitch: F32, roll: F32) {
+        get {
+            // The sums and the differences are, but for a factor, the sine
+            // and the cosine of half the yaw less the roll, and of half the
+            // yaw and the roll. The factors are the cosine and the sine of half
+            // of what the pitch is short of a quarter turn, so that near one
+            // nothing is lost, as it is to an arc sine.
+            let q = normalized()
+            let (lessSine, lessCosine) = (q.y - q.z, q.w + q.x)
+            let (moreSine, moreCosine) = (q.y + q.z, q.w - q.x)
+            let upper = (lessSine * lessSine + lessCosine * lessCosine).squareRoot()
+            let lower = (moreSine * moreSine + moreCosine * moreCosine).squareRoot()
+            if lower <= quarterTurn * upper {
+                return (yaw: Quaternion.wrapped(2 * F32.atan2(y: lessSine, x: lessCosine)), pitch: F32.pi / 2, roll: 0)
+            }
+
+            if upper <= quarterTurn * lower {
+                return (yaw: Quaternion.wrapped(2 * F32.atan2(y: moreSine, x: moreCosine)), pitch: -F32.pi / 2, roll: 0)
+            }
+
+            let less = F32.atan2(y: lessSine, x: lessCosine)
+            let more = F32.atan2(y: moreSine, x: moreCosine)
+            // Of the two's quotient, which is the tangent of half the pitch
+            // and an eighth of a turn.
+            let pitch = 2 * F32.atan2(y: upper - lower, x: upper + lower)
+            return (yaw: Quaternion.wrapped(more + less), pitch: pitch, roll: Quaternion.wrapped(more - less))
+        }
+    }
+
+    // An angle of up to two turns either way, in -pi...pi.
+    static fn wrapped(_ angle: F32) -> F32 => angle > F32.pi ? angle - 2 * F32.pi : angle < -F32.pi ? angle + 2 * F32.pi : angle
+
     /// The rotation of length 1, of any length there is; the identity for
     /// the zero quaternion, and NaNs for one with a component that is
     /// infinite or NaN.
@@ -246,6 +314,33 @@ public struct Quaternion: Hashable, Sendable {
     /// The dot product: below 0 where the two take the opposite ways to what
     /// is a near rotation.
     public fn dot(_ other: Quaternion) -> F32 => x * other.x + y * other.y + z * other.z + w * other.w
+
+    /// The angle between the two rotations, in radians, in 0...pi: that of
+    /// the least turn that takes the one to the other.
+    ///
+    /// ```sable
+    /// let (one, other) = (Quaternion(axis: .up, angle: 1), Quaternion(axis: .up, angle: 0.25))
+    /// assert(nearEqual(one.angle(to: other), 0.75))
+    /// ```
+    public fn angle(to other: Quaternion) -> F32 => (conjugate * other).angle
+
+    /// This rotation turned toward the other, both of length 1, by the
+    /// shorter way and by so many radians at the most: the other itself where
+    /// it is no further, and this one where `most` is 0 or less.
+    ///
+    /// ```sable
+    /// let to = Quaternion(axis: .up, angle: 1)
+    /// assert(nearEqual(Quaternion.identity.rotated(toward: to, by: 0.25).angle, 0.25, tolerance: 0.00001))
+    /// assert(Quaternion.identity.rotated(toward: to, by: 2) == to)
+    /// ```
+    public fn rotated(toward other: Quaternion, by most: F32) -> Quaternion {
+        if most <= 0 {
+            return self
+        }
+
+        let whole = angle(to: other)
+        return whole <= most ? other : slerp(to: other, by: most / whole)
+    }
 
     /// The vector turned by this rotation, which is of length 1.
     public fn transform(_ value: Vector3) -> Vector3 {
@@ -341,6 +436,9 @@ public struct Quaternion: Hashable, Sendable {
     /// Every component times the number.
     public operator * (lhs: Quaternion, rhs: F32) -> Quaternion => Quaternion(lhs.x * rhs, lhs.y * rhs, lhs.z * rhs, lhs.w * rhs)
 
+    /// Every component times the number.
+    public operator * (lhs: F32, rhs: Quaternion) -> Quaternion => rhs * lhs
+
     /// Every component negated: the same rotation.
     public prefix operator - (operand: Quaternion) -> Quaternion => Quaternion(-operand.x, -operand.y, -operand.z, -operand.w)
 
@@ -355,6 +453,10 @@ public struct Quaternion: Hashable, Sendable {
         hasher.combine(w)
     }
 }
+
+// The tangent of half of what a pitch is short of a quarter turn, below which
+// it is one: what F32's rounding of a quaternion leaves.
+const quarterTurn: F32 = 5e-7
 
 // The angle in 0...pi/2 of the cosine in 0...1, within 2e-8 and the rounding:
 // Hastings' approximation (Abramowitz and Stegun, 4.4.46).

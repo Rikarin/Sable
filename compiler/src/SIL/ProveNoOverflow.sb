@@ -3,8 +3,8 @@ module Compiler.SIL
 // src/Sable.SIL/ProveNoOverflow.cs.
 //
 // The C#'s Facts is a lazy sequence of the comparisons known where a block
-// is; here a list, made for each site: what it holds decides only whether
-// any proves the site, not in what order. The arguments assumed never
+// is; here BranchFacts, each block's after its immediate dominator's: what
+// it holds decides only whether any proves the site, not in what order. The arguments assumed never
 // negative are dropped to a fixed point, which is the same whatever the
 // order they are looked at in.
 
@@ -62,8 +62,14 @@ public final class ProveNoOverflow: SilFunctionPass {
     static let large: Int = 1 << 62
 
     public fn run(_ function: SilFunction) {
+        ProveNoOverflow.prove(function)
+    }
+
+    /// How many blocks and facts it looked at (BranchFacts.work).
+    @discardable
+    static fn prove(_ function: SilFunction) -> Int {
         if function.blocks.isEmpty {
-            return
+            return 0
         }
 
         var sites: (site: BuiltinInst, value: SilValue, delta: Int)[] = []
@@ -76,7 +82,7 @@ public final class ProveNoOverflow: SilFunctionPass {
         }
 
         if sites.isEmpty {
-            return
+            return 0
         }
 
         let dominators = DominatorTree(function)
@@ -93,20 +99,23 @@ public final class ProveNoOverflow: SilFunctionPass {
             }
         }
 
-        let incoming = ProveNoOverflow.incoming(function, predecessors, dominators)
-        let nonNegative = ProveNoOverflow.nonNegative(function, incoming).values
-        let bounded = ProveNoOverflow.bounded(function, incoming, nonNegative)
+        let facts = BranchFacts(dominators, predecessors)
+        let incoming = ProveNoOverflow.incoming(function, predecessors, facts)
+        let nonNegative = ProveNoOverflow.nonNegative(function, incoming, facts).values
+        let bounded = ProveNoOverflow.bounded(function, incoming, nonNegative, facts)
         let divided = ProveNoOverflow.divided(function)
         for each in sites {
             guard dominators.reaches(each.site.block!) else {
                 continue // unreachable
             }
 
-            if ProveNoOverflow.fits(each.value, each.delta, nonNegative, bounded, divided, ProveNoOverflow.facts(each.site.block!, dominators, predecessors)) {
+            if ProveNoOverflow.fits(each.value, each.delta, nonNegative, bounded, divided, facts, facts.at(each.site.block!)) {
                 each.site.rename(SilBuiltins.wrappingPrefix + each.site.name)
                 each.site.noOverflow = true
             }
         }
+
+        return facts.work
     }
 
     /// The value an addition or subtraction moves by a constant, and by how
@@ -124,28 +133,6 @@ public final class ProveNoOverflow: SilFunctionPass {
         }
 
         return none
-    }
-
-    /// The comparisons known true where a block is: those of the branches only one side of which leads to it.
-    static fn facts(_ at: SilBlock, _ dominators: DominatorTree, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> (comparison: BuiltinInst, holds: Bool)[] {
-        var facts: (comparison: BuiltinInst, holds: Bool)[] = []
-        for block in dominators.dominators(at) {
-            let from = predecessors[block]!
-            if from.count != 1 {
-                continue
-            }
-
-            guard let branch = from[0].terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse, let comparison = branch.condition as? BuiltinInst else {
-                continue
-            }
-
-            match comparison.name {
-                case "cmp_lt_Int", "cmp_le_Int", "cmp_gt_Int", "cmp_ge_Int" => facts.append((comparison: comparison, holds: branch.whenTrue === block))
-                default                                                     => continue
-            }
-        }
-
-        return facts
     }
 
     /// The relation a comparison's name says: 'lt', 'le', 'gt' or 'ge' (the C#'s 'Name[4..6]').
@@ -167,43 +154,55 @@ public final class ProveNoOverflow: SilFunctionPass {
 
     /// The relations a value is known to have where the facts hold: as
     /// 'value < other' ("lt"), 'value <= other' ("le"), 'value > other'
-    /// ("gt") or 'value >= other' ("ge").
-    static fn relations(_ value: SilValue, _ facts: (comparison: BuiltinInst, holds: Bool)[]) -> (relation: String, other: SilValue)[] {
+    /// ("gt") or 'value >= other' ("ge"). 'last' is the last of the facts
+    /// where the value is asked about (BranchFacts).
+    static fn relations(_ value: SilValue, _ facts: BranchFacts, _ last: Int) -> (relation: String, other: SilValue)[] {
         var relations: (relation: String, other: SilValue)[] = []
-        for fact in facts {
-            let a = fact.comparison.operands[0]
-            let b = fact.comparison.operands[1]
-            var relation: String
-            var other: SilValue
-            if ProveNoOverflow.same(a, value) {
-                relation = ProveNoOverflow.relationOf(fact.comparison.name)
-                other = b
-            } else if ProveNoOverflow.same(b, value) {
-                match ProveNoOverflow.relationOf(fact.comparison.name) {
-                    case "lt" => relation = "gt"
-                    case "le" => relation = "ge"
-                    case "gt" => relation = "lt"
-                    default   => relation = "le"
-                }
-
-                other = a
-            } else {
-                continue
+        var i = last
+        while i >= 0 {
+            let fact = facts.look(i)
+            if let relation = ProveNoOverflow.relation(value, fact.comparison, fact.holds) {
+                relations.append(relation)
             }
 
-            if !fact.holds {
-                match relation {
-                    case "lt" => relation = "ge"
-                    case "le" => relation = "gt"
-                    case "gt" => relation = "le"
-                    default   => relation = "lt"
-                }
-            }
-
-            relations.append((relation: relation, other: other))
+            i = fact.above
         }
 
         return relations
+    }
+
+    /// The relation one fact says the value has; none where it is of others.
+    static fn relation(_ value: SilValue, _ comparison: BuiltinInst, _ holds: Bool) -> (relation: String, other: SilValue)? {
+        let a = comparison.operands[0]
+        let b = comparison.operands[1]
+        var relation: String
+        var other: SilValue
+        if ProveNoOverflow.same(a, value) {
+            relation = ProveNoOverflow.relationOf(comparison.name)
+            other = b
+        } else if ProveNoOverflow.same(b, value) {
+            match ProveNoOverflow.relationOf(comparison.name) {
+                case "lt" => relation = "gt"
+                case "le" => relation = "ge"
+                case "gt" => relation = "lt"
+                default   => relation = "le"
+            }
+
+            other = a
+        } else {
+            return none
+        }
+
+        if !holds {
+            match relation {
+                case "lt" => relation = "ge"
+                case "le" => relation = "gt"
+                case "gt" => relation = "le"
+                default   => relation = "lt"
+            }
+        }
+
+        return (relation: relation, other: other)
     }
 
     /// Whether two values are one: the same value, or Int sums or
@@ -253,7 +252,7 @@ public final class ProveNoOverflow: SilFunctionPass {
         }
     }
 
-    static fn fits(_ value: SilValue, _ delta: Int, _ nonNegative: Set<SilValue>, _ bounded: Set<SilValue>, _ divided: Set<SilValue>, _ facts: (comparison: BuiltinInst, holds: Bool)[]) -> Bool {
+    static fn fits(_ value: SilValue, _ delta: Int, _ nonNegative: Set<SilValue>, _ bounded: Set<SilValue>, _ divided: Set<SilValue>, _ facts: BranchFacts, _ last: Int) -> Bool {
         if delta < 0 && delta >= -ProveNoOverflow.large && nonNegative.contains(value) {
             return true
         }
@@ -262,7 +261,7 @@ public final class ProveNoOverflow: SilFunctionPass {
             return true
         }
 
-        for known in ProveNoOverflow.relations(value, facts) {
+        for known in ProveNoOverflow.relations(value, facts, last) {
             // Any step under an array's count; one of 1 under another bound
             // that is no constant, unless the value is divided: LLVM, told
             // the range of an index it divides, narrows the division to 32
@@ -339,43 +338,34 @@ public final class ProveNoOverflow: SilFunctionPass {
     /// what the way's tests say of each value handed; none for an argument
     /// a way in hands what cannot be seen. The blocks are all but the
     /// entry, whose arguments are the function's.
-    static fn incoming(_ function: SilFunction, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree) -> Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])[]> {
-        var incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])[]> = [:]
+    static fn incoming(_ function: SilFunction, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ facts: BranchFacts) -> Dictionary<SilValue, (value: SilValue, last: Int)[]> {
+        var incoming: Dictionary<SilValue, (value: SilValue, last: Int)[]> = [:]
         for i in 1..<function.blocks.count {
             let block = function.blocks[i]
-            for argument in block.arguments {
-                if argument.type != .int {
-                    continue
+            if !block.arguments.contains(where: { $0.type == .int }) {
+                continue
+            }
+
+            // What each way in knows is the same for every argument.
+            var ways: (passed: SilValue[], last: Int)[] = []
+            var seen = true
+            for from in predecessors[block]! {
+                if let branch = from.terminator as? BranchInst {
+                    ways.append((passed: branch.operands, last: facts.at(from)))
+                } else if let branch = from.terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse {
+                    ways.append((passed: branch.whenTrue === block ? branch.trueArguments : branch.falseArguments, last: facts.on(from, block)))
+                } else {
+                    seen = false
+                    break
                 }
+            }
 
-                let at = CanonicalLoops.argumentIndex(block.arguments, argument)
-                var values: (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])[] = []
-                var seen = true
-                for from in predecessors[block]! {
-                    var value: SilValue
-                    var facts = ProveNoOverflow.facts(from, dominators, predecessors)
+            if !seen {
+                continue
+            }
 
-                    if let branch = from.terminator as? BranchInst {
-                        value = branch.operands[at]
-                    } else if let branch = from.terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse {
-                        value = branch.whenTrue === block ? branch.trueArguments[at] : branch.falseArguments[at]
-                        if let comparison = branch.condition as? BuiltinInst {
-                            match comparison.name {
-                                case "cmp_lt_Int", "cmp_le_Int", "cmp_gt_Int", "cmp_ge_Int" => facts.append((comparison: comparison, holds: branch.whenTrue === block))
-                                default                                                     => { }
-                            }
-                        }
-                    } else {
-                        seen = false
-                        break
-                    }
-
-                    values.append((value: value, facts: facts))
-                }
-
-                if seen {
-                    incoming[argument] = values
-                }
+            for (at, argument) in block.arguments.enumerated() where argument.type == .int {
+                incoming[argument] = ways.map({ (value: $0.passed[at], last: $0.last) }).toArray()
             }
         }
 
@@ -391,7 +381,7 @@ public final class ProveNoOverflow: SilFunctionPass {
     /// ('n = n * n'), have as many ways through them as two to their number
     /// (#2082). 'work' is how many sums and products were looked through,
     /// what a test bounds.
-    static fn nonNegative(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])[]>) -> (values: Set<SilValue>, work: Int) {
+    static fn nonNegative(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, last: Int)[]>, _ facts: BranchFacts) -> (values: Set<SilValue>, work: Int) {
         var assumed = Set<SilValue>()
         var order: SilArgument[] = []
         for i in 1..<function.blocks.count {
@@ -454,12 +444,12 @@ public final class ProveNoOverflow: SilFunctionPass {
 
         // Handed a value never negative, or one a test on the way found no
         // less than such a value, or more than one or than -1.
-        fn handed(_ each: (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])) -> Bool {
+        fn handed(_ each: (value: SilValue, last: Int)) -> Bool {
             if holds(each.value, 0) {
                 return true
             }
 
-            for known in ProveNoOverflow.relations(each.value, each.facts) {
+            for known in ProveNoOverflow.relations(each.value, facts, each.last) {
                 if known.relation == "ge" && holds(known.other, 0) {
                     return true
                 }
@@ -511,7 +501,7 @@ public final class ProveNoOverflow: SilFunctionPass {
     /// that it is below an argument still assumed is no more: the
     /// argument's value the test saw was handed to it before, and so is in
     /// range unless one handed earlier was not.
-    static fn bounded(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])[]>, _ nonNegative: Set<SilValue>) -> Set<SilValue> {
+    static fn bounded(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, last: Int)[]>, _ nonNegative: Set<SilValue>, _ facts: BranchFacts) -> Set<SilValue> {
         var assumed = Set<SilValue>()
         var order: SilArgument[] = []
         for i in 1..<function.blocks.count {
@@ -557,12 +547,12 @@ public final class ProveNoOverflow: SilFunctionPass {
             return ProveNoOverflow.atMostLarge(other)
         }
 
-        fn handed(_ each: (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])) -> Bool {
+        fn handed(_ each: (value: SilValue, last: Int)) -> Bool {
             if holds(each.value, 0) {
                 return true
             }
 
-            if ProveNoOverflow.relations(each.value, each.facts).contains(where: { ($0.relation == "lt" || $0.relation == "le") && bounds($0.other) }) {
+            if ProveNoOverflow.relations(each.value, facts, each.last).contains(where: { ($0.relation == "lt" || $0.relation == "le") && bounds($0.other) }) {
                 return true
             }
 
@@ -576,14 +566,17 @@ public final class ProveNoOverflow: SilFunctionPass {
                 return false
             }
 
-            for fact in each.facts {
+            var i = each.last
+            while i >= 0 {
+                let fact = facts.look(i)
+                i = fact.above
                 for tested in fact.comparison.operands {
                     var below = tested === step.base
                     if let sum = tested as? BuiltinInst, sum.name == "add_Int" || sum.name == "sub_Int" || sum.noOverflow, let test = ProveNoOverflow.offset(sum), test.base === step.base {
                         below = true
                     }
 
-                    if below && ProveNoOverflow.relations(tested, [fact]).contains(where: { ($0.relation == "lt" || $0.relation == "le") && ProveNoOverflow.atMostLarge($0.other) }) {
+                    if below, let known = ProveNoOverflow.relation(tested, fact.comparison, fact.holds), known.relation == "lt" || known.relation == "le", ProveNoOverflow.atMostLarge(known.other) {
                         return true
                     }
                 }
@@ -622,5 +615,54 @@ public final class ProveNoOverflow: SilFunctionPass {
         }
 
         return result
+    }
+}
+
+/// The comparisons known true where each of a function's blocks is: those
+/// of the branches only one side of which leads to it, or to a block that
+/// dominates it. A block has its immediate dominator's and at most one more,
+/// so each fact is kept once, with the one before it, and a block is where
+/// its last is.
+final class BranchFacts {
+    var facts: (comparison: BuiltinInst, holds: Bool, above: Int)[] = []
+    var last: Dictionary<SilBlock, Int> = [:]
+
+    /// How many blocks and facts were looked at: what a test bounds.
+    var work: Int = 0
+
+    init(_ dominators: DominatorTree, _ predecessors: Dictionary<SilBlock, SilBlock[]>) {
+        // Each after its immediate dominator.
+        for block in dominators.order {
+            work += 1
+            let above = dominators.immediateDominator(block).map({ at($0) }) ?? -1
+            let from = predecessors[block]!
+            last[block] = from.count == 1 ? add(from[0], block, above) : above
+        }
+    }
+
+    /// The last fact known in the block; -1 with none, as where the entry does not reach it.
+    fn at(_ block: SilBlock) -> Int => last[block] ?? -1
+
+    /// The last fact known on the way from a block to one it branches to.
+    fn on(_ from: SilBlock, _ to: SilBlock) -> Int => add(from, to, at(from))
+
+    fn look(_ i: Int) -> (comparison: BuiltinInst, holds: Bool, above: Int) {
+        work += 1
+        return facts[i]
+    }
+
+    /// What the branch from the one block to the other says, after 'above'.
+    fn add(_ from: SilBlock, _ to: SilBlock, _ above: Int) -> Int {
+        guard let branch = from.terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse, let comparison = branch.condition as? BuiltinInst else {
+            return above
+        }
+
+        match comparison.name {
+            case "cmp_lt_Int", "cmp_le_Int", "cmp_gt_Int", "cmp_ge_Int" => {
+                facts.append((comparison: comparison, holds: branch.whenTrue === to, above: above))
+                return facts.count - 1
+            }
+            default => return above
+        }
     }
 }

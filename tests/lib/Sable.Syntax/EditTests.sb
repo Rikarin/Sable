@@ -3,6 +3,7 @@ module EditTests
 // Many edits of a tree in one rebuild, annotations, and finding a node again
 // after edits (tracking), over Calc.
 
+import CalcSupport
 import CalcSyntax
 import Sable.Syntax
 import Sable.Testing
@@ -351,4 +352,47 @@ fn annotationsAreKeptByAReparseAndIgnoredByEquivalence() {
     // Kept as the token's trivia changes, and through a rewrite of its node.
     expect(token.withTrivia(leading: [GreenNode.trivia(CalcKind.Space.raw, " ")], trailing: []).hasAnnotation(mark))
     expect(withToken.green.adding(diagnostics: []).containsAnnotations)
+}
+
+@test
+fn anEditedTreeIsTheTreeOfItsText() {
+    // Edits one after another of a program that parses cleanly, each of a
+    // node anywhere in it: the text after each is parsed to an equal tree,
+    // and every token is where it says.
+    let edits = Gen.number(in: 0...4).zip(Gen.number(in: 0...1000)).array(count: 1...6)
+    let space = GreenNode.trivia(CalcKind.Space.raw, " ")
+    let comma = GreenNode.token(CalcKind.Comma.raw, ",")
+    let nine = LiteralSyntax.make(value: .token(CalcKind.Number.raw, "9", leading: [space]))
+    let print = PrintSyntax.make(keyword: .token(CalcKind.PrintKeyword.raw, "print", leading: [space]), value: nine)
+    forAll(CalcText.statements(), edits, cases: 200) { statements, edits in
+        var root = program(statements.joined(separator: ""))
+        for (kind, pick) in edits {
+            let isStatement = kind < 2
+            let items = root.descendantNodes().filter({ node in
+                let up = require(node.parent)
+                return !node.isList && (kind == 4 ? up.kind != CalcKind.Program.raw && StatementSyntax.cast(node) == none : up.isList && (StatementSyntax.cast(node) != none) == isStatement)
+            }).toArray()
+
+            if items.isEmpty {
+                continue
+            }
+
+            let item = items[pick % items.count]
+            let keeping = [SyntaxRemoveOptions.None, .LeadingTrivia, .ExteriorTrivia][pick % 3]
+            root = match kind {
+                case 0  => root.inserting([print], before: item)
+                case 1  => root.removing([item], keeping: keeping)
+                case 2  => pick % 2 == 0 ? root.inserting([nine], before: item, separator: comma) : root.inserting([nine], after: item, separator: comma)
+                case 3  => root.removing([item], keeping: keeping)
+                default => root.replacing(nodes: [item], with: { (_, _) in nine })
+            }
+
+            let text = root.fullText
+            assertEqual(root.green.width, text.utf8Count)
+            require(program(text).green.isEquivalent(to: root.green, ignoringTrivia: true), "'\(text)' is another tree")
+            for token in root.descendantTokens() {
+                assertEqual(token.span.of(text), token.text)
+            }
+        }
+    }
 }

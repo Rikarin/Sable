@@ -335,3 +335,58 @@ fn theExtremesAllocateNoMoreThanTheSum() {
     let total = made { ints.sum() > 0 }
     expect(made { ints.max() == 116 } <= total && made { ints.argmin() == 0 } <= total)
 }
+
+/// The product by its definition, of two stacks of one matrix's shape each
+/// that broadcast.
+fn productByDefinition(_ a: Tensor<Int>, _ b: Tensor<Int>, _ stack: Int, _ row: Int, _ column: Int) -> Int {
+    let p = a.shape[0] == 1 ? 0 : stack
+    let q = b.shape[0] == 1 ? 0 : stack
+    return (0..<a.shape[2]).reduce(0) { $0 + a[p, row, $1] * b[q, $1, column] }
+}
+
+@test
+fn aStackOfMatricesIsMultipliedHoweverItLies() {
+    for (m, k, n) in [(4, 4, 4), (5, 3, 17), (1, 6, 2), (3, 1, 9), (2, 5, 1)] {
+        for (p, q) in [(3, 3), (1, 3), (3, 1), (1, 1)] {
+            let a = Tensor<Int>(shape: [p, m, k]) { ($0[0] * 5 + $0[1] * 3 + $0[2]) % 7 - 3 }
+            let b = Tensor<Int>(shape: [q, k, n]) { ($0[0] * 2 + $0[1] * 5 + $0[2]) % 9 - 4 }
+            let want = Tensor<Int>(shape: [p > q ? p : q, m, n]) { productByDefinition(a, b, $0[0], $0[1], $0[2]) }
+            for x in [a, a.laidOut(.ColumnMajor)] {
+                for y in [b, b.laidOut(.ColumnMajor)] {
+                    expect(Tensor.matmul(x, y) == want)
+                    expect(Tensor.matmul(x.map { F32($0) }, y.map { F32($0) }) == want.map { F32($0) })
+                    expect(Tensor.matmul(x.map { F64($0) }, y.map { F64($0) }) == want.map { F64($0) })
+                }
+            }
+        }
+    }
+
+    let grid = Tensor<Int>(shape: [2, 3, 2, 2]) { $0[0] * 27 + $0[1] * 9 + $0[2] * 3 + $0[3] }
+    let row = Tensor<Int>(shape: [3, 2, 2]) { $0[0] + $0[1] * $0[2] }
+    let product = Tensor.matmul(grid, row)
+    expect(product.shape == [2, 3, 2, 2])
+    expect(product[index: [1, 2, 1, 0]] == grid[index: [1, 2, 1, 0]] * row[2, 0, 0] + grid[index: [1, 2, 1, 1]] * row[2, 1, 0])
+    expect(Tensor.matmul(Tensor<F32>(shape: [2, 3, 0], elements: []), Tensor<F32>(shape: [0, 4], elements: [])) == Tensor<F32>(shape: [2, 3, 4], repeating: 0))
+    expect(Tensor.matmul(Tensor<F32>(shape: [0, 3, 2], elements: []), Tensor<F32>(shape: [2, 4], repeating: 1)).shape == [0, 3, 4])
+}
+
+// #4109: both matrices of every pair were copied, and their product too.
+@test
+fn aStackOfMatricesAllocatesNoMoreThanOne() {
+    fn made(_ stacks: Int) -> (Int, Int, Int) {
+        let a = Tensor<F32>(shape: [stacks, 4, 4]) { F32($0[0] % 5 + $0[1] + $0[2]) }
+        let one = Tensor<F32>(shape: [4, 4], repeating: 1)
+        let before = Runtime.allocationCount()
+        let c = Tensor.matmul(a, a)
+        let between = Runtime.allocationCount()
+        let d = Tensor.matmul(one, a)
+        let after = Runtime.allocationCount()
+        let e = Tensor.matmul(a.laidOut(.ColumnMajor), a)
+        let last = Runtime.allocationCount()
+        expect(c.count == 16 * stacks && d.count == c.count && e == c)
+        return (between - before, after - between, last - after)
+    }
+
+    let (two, many) = (made(2), made(500))
+    expect(two == many && many.0 < 40, "\(two) allocations for 2 pairs and \(many) for 500")
+}

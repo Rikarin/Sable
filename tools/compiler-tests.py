@@ -67,7 +67,7 @@ DEFAULT_PATHS = ["tests/compiler"]
 CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
 CLAIM = re.compile(r"//!\s*([A-Z]\d{4})(?:\s+([^/\n]*))?")
-KNOWN = {"no-final-newline", "run", "agree", "agree-env", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source",
+KNOWN = {"no-final-newline", "run", "agree", "agree-env", "view", "check", "stdin", "env", "files", "blocks", "cuts", "batch", "skip", "requires", "timeout", "source",
          "nightly", "stderr", "no-file", "steps"}
 WEIGHTS = os.path.join(ROOT, "tools", "ci", "compiler-test-weights.txt")
 RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
@@ -241,7 +241,10 @@ def files_cases(test, case, prefix=""):
             bad.unreadable = f"{path} is not a UTF-8 text file: {e}"
             cases.append(bad)
             continue
-        if path.endswith(".md"):
+        if path.endswith(".md") and "blocks" in d:
+            for name, block in marked_blocks(text, d["blocks"]):
+                cases.append(Case(test, f"{path}#{name}", d, [], text=block))
+        elif path.endswith(".md"):
             for n, block in enumerate(markdown_blocks(text)):
                 cases.append(Case(test, f"{path}#{n}", d, [], text=block))
         else:
@@ -273,6 +276,27 @@ def markdown_blocks(markdown):
             if end < 0:
                 break
             blocks.append("\n".join(lines[i + 1:end]) + "\n")
+            i = end
+        i += 1
+    return blocks
+
+
+def marked_blocks(markdown, mark):
+    """The ```sable blocks whose info string has the word `mark`, each with a
+    name: its heading's, counted from the second under one heading. One that
+    does not say its module is given one."""
+    lines, blocks, counts, heading, i = markdown.replace("\r\n", "\n").split("\n"), [], {}, "top", 0
+    while i < len(lines):
+        if lines[i].startswith("#"):
+            heading = re.sub(r"[^a-z0-9.]+", "-", lines[i].lower()).strip("-")
+        elif lines[i].lstrip().startswith("```"):
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].strip() == "```"), len(lines))
+            info = lines[i].strip()[3:].split()
+            if info[:1] == ["sable"] and mark in info[1:]:
+                counts[heading] = counts.get(heading, 0) + 1
+                name = heading if counts[heading] == 1 else f"{heading}-{counts[heading]}"
+                text = "\n".join(lines[i + 1:end]) + "\n"
+                blocks.append((name, text if re.search(r"^module ", text, re.M) else "module Example\n" + text))
             i = end
         i += 1
     return blocks

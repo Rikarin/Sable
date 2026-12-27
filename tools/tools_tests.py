@@ -347,6 +347,11 @@ class ABackgroundProgramsReader(unittest.TestCase):
         self.assertFalse(background.open["stdout"])
         return background
 
+    def test_a_marked_block_is_named_by_its_heading_and_has_a_module(self):
+        text = "# 1. One\n```sable whole\nlet a = 1\n```\n```sable\nlet b\n```\n```sable whole\nmodule M\n```\n## Two: it's\n```\n# no heading\n```\n```sable whole\nf()\n```\n"
+        self.assertEqual(compiler_tests.marked_blocks(text, "whole"),
+                         [("1.-one", "module Example\nlet a = 1\n"), ("1.-one-2", "module M\n"), ("two-it-s", "module Example\nf()\n")])
+
     def test_a_read_that_fails_once_loses_nothing(self):
         background = self.read([b"one\n", ValueError("no buffer"), b"two\n", b""])
         self.assertEqual(background.left(), "one\ntwo\n")

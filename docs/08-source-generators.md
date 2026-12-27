@@ -165,7 +165,7 @@ not the compiler's symbols:
 | Member | What it is |
 |---|---|
 | `keyword` | How it is declared: `"struct"`, `"class"`, `"actor"`, `"union"`, `"enum"`, `"protocol"` or `"fn"` |
-| `name` | Its name, as declared (`typeName` adds a type's generic parameters) |
+| `name` | Its name, as declared but for the backticks of a keyword, which `keywordEscaped()` puts back (`typeName` adds a type's generic parameters) |
 | `container` | For a nested type or a method, the type it is in, as `Outer.Inner`; otherwise `""` |
 | `moduleName` | The module of the file it is in |
 | `isPublic`, `isStatic` | Its modifiers |

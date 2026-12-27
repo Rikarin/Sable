@@ -3753,7 +3753,11 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   not say its kind in its type; the items of a list are not looked at).
   `replacing(nodes:)`, `replacing(tokens:)`, `replacing(trivia:)`,
   `inserting(_:before:)`/`after:` and `removing(_:keeping:)` make many changes
-  in one rebuild, in the trees of structured trivia too. A `SyntaxAnnotation`
+  in one rebuild, in the trees of structured trivia too. What they are given
+  is in the node they are asked of: a node, token or piece of trivia of
+  another tree, or of the same tree before an earlier edit, ends the program,
+  for the edit would be lost with nothing said. To edit a node again, mark it
+  with `tracking` and take it from the edited tree with `currentNode(of:)`. A `SyntaxAnnotation`
   on a green node survives rewrites, edits and reuse; `tracking` marks nodes
   and `currentNode(of:)` finds one again in a later tree, by the tree it was
   tracked in and its place there. `SyntaxReference` is a tree and a path of

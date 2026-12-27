@@ -3230,10 +3230,15 @@ Three constructs open with `{`, and the rule between them is:
    that it was meant for a closure. The arms of a `match` are in its own
    braces, so in one a brace is as it is anywhere else:
    `if match a { case 1 => xs.contains { $0 > 1 } default => false } { }`.
-2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
+2. After a name (`Point {`, `Geo.Point {`), the contents decide:
    `{ ident: ...` is a **record literal**, anything else is a **trailing
    closure**. An `ident:` that labels a loop, `run { outer: for x in xs { } }`,
-   begins no field: `for`, `while`, `repeat` and `do` begin no value.
+   begins no field: `for`, `while`, `repeat` and `do` begin no value. `{ }` is
+   either, and the name decides: after one that begins with a small letter, as a
+   function's does, it is a closure that does nothing (`group.spawn { }`,
+   `run { }`), and after any other a value with no fields (`Unit { }`,
+   `Geo.Unit { }`). A type whose name begins with a small letter is made by its
+   initializer, `unit()`.
 3. Anywhere else a brace after an expression is a **trailing closure**:
    `items.filter { $0.isActive }`, `withLock(m) { ... }`.
 

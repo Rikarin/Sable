@@ -1936,7 +1936,8 @@ var next = run { set(0) }               // and this: 'set' is called
 var last = (run { get })                // and this, in parentheses
 ```
 
-A protocol's requirement stores nothing, so it has no initial value (S3680).
+A computed property and a protocol's requirement store nothing, so they have
+no initial value (S3680).
 
 ### Subscripts
 

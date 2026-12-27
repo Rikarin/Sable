@@ -1962,23 +1962,17 @@ public final class Compilation {
                     binding.identifier.span,
                     "'\(name)' keeps its value in 'field', which is storage, and a protocol has none: require it, '{ get set }', and let each type that conforms keep it"
                 )
-            } else if type.typeKind == .Protocol, let value = declaration.declarator.initializer {
-                // Nor of its requirements (#2817).
-                var diagnostic = SableDiagnostic.error(
-                    .ERR_RequirementInitialValue,
-                    value.node.span,
-                    "'\(name)' is a requirement of '\(type.name)', which stores nothing, so it has no initial value: each type that conforms gives its own, and an 'extension \(type.name)' a default, 'var \(name)' with a 'get'"
-                )
-                let removed = TextSpan(from: value.node.span.start, to: value.node.fullSpan.end)
-                diagnostic.fixes = [DiagnosticFix("Remove the initial value", [TextChange(removed, "")])]
-                reportDeclaration(diagnostic, treeOf(value.node))
             }
+        }
+
+        let observed = declaration.accessors.map({ $0.accessors.contains(where: { Compilation.isObserver($0) }) }) ?? false
+        if !keptInField && !observed && !Symbol.hasModifier(modifiers, .LazyKeyword) {
+            checkUnstoredValue(declaration, field, container)
         }
 
         // Each instance of a generic type would have one of its own, and
         // there is no one place to keep them (SYNTAX.md §3, #1362). A
         // protocol's is a requirement.
-        let observed = declaration.accessors.map({ $0.accessors.contains(where: { Compilation.isObserver($0) }) }) ?? false
         if field.isStatic && field.builtin == none && (!field.isComputed || keptInField || observed), let type = container as? NamedTypeSymbol, type.typeKind != .Protocol, !type.typeParameters.isEmpty {
             let nested = type.typeParameters.count == type.outerParameterCount
             reportDeclaration(
@@ -2050,6 +2044,35 @@ public final class Compilation {
         }
 
         Compilation.addTo(container, field)
+    }
+
+    /// An initial value is one that is kept: a protocol's requirement keeps
+    /// none, and neither does a computed property (#2817, #2589).
+    fn checkUnstoredValue(_ declaration: FieldDeclarationSyntax, _ field: FieldSymbol, _ container: Symbol) {
+        guard let value = declaration.declarator.initializer else {
+            return
+        }
+
+        var why = ""
+        if let type = container as? NamedTypeSymbol, type.typeKind == .Protocol {
+            why = "'\(field.name)' is a requirement of '\(type.name)', which stores nothing, so it has no initial value: each type that conforms gives its own, and an 'extension \(type.name)' a default, 'var \(field.name)' with a 'get'"
+        } else if let list = declaration.accessors {
+            // One whose accessors lack their bodies had an error, but for an
+            // abstract one.
+            let isAbstract = Symbol.hasModifier(declaration.modifiers, .AbstractKeyword)
+            if list.accessors.contains(where: { $0.expressionBody == none && ($0.keyword.isMissing || !isAbstract && $0.body == none) }) {
+                return
+            }
+
+            why = "'\(field.name)' is computed, so nothing keeps an initial value and this one is never evaluated: remove it, or keep a value in 'field', '{ get set { field = newValue } }'"
+        } else {
+            return
+        }
+
+        var diagnostic = SableDiagnostic.error(.ERR_UnstoredInitialValue, value.node.span, why)
+        let removed = TextSpan(from: value.node.span.start, to: value.node.fullSpan.end)
+        diagnostic.fixes = [DiagnosticFix("Remove the initial value", [TextChange(removed, "")])]
+        reportDeclaration(diagnostic, treeOf(value.node))
     }
 
     /// What holds of the accessors of a property, whose name is given, and of

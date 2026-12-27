@@ -22,10 +22,22 @@ const tables = fs.readFileSync(path.join(root, "lib/Sable.Globalization/LocaleTa
 const tags = /const localeTags = """\n([^"]*)"""/.exec(tables)[1].trim().split(/\s+/);
 const others = ["zh-TW", "nb-NO", "ar-EG-u-nu-latn", "hi-u-nu-deva", "th-u-nu-thai", "bn-u-nu-latn"];
 
+// A file is not written over with one that has lost a locale: what is wrong
+// is most often what this script reads of the tables. Where a locale is
+// meant to go, delete the file first.
 const write = (name, lines) => {
+    const localesOf = all => new Set(all.filter(line => line !== "" && !line.startsWith("#")).map(line => line.split("\t")[0]));
+    const file = path.join(out, name);
+    const before = fs.existsSync(file) ? localesOf(fs.readFileSync(file, "utf8").split("\n")) : new Set();
+    const now = localesOf(lines);
+    const lost = [...before].filter(tag => !now.has(tag));
+    if (lost.length > 0) {
+        throw new Error(`${name}: there are no cases for ${lost.join(" ")}, which the file has`);
+    }
+
     const header = `# Written by tools/locale-tests.mjs from Node's Intl (ICU ${process.versions.icu}, CLDR ${process.versions.cldr}); do not edit.`;
-    fs.writeFileSync(path.join(out, name), [header, ...lines].join("\n") + "\n");
-    console.log(name, lines.length);
+    fs.writeFileSync(file, [header, ...lines].join("\n") + "\n");
+    console.log(name, lines.length, "of", now.size, "locales");
 };
 
 // ---- Numbers -----------------------------------------------------------------
@@ -147,7 +159,13 @@ const alphabets = {
 const scripts = { ru: ["cyrillic"], uk: ["cyrillic"], bg: ["cyrillic"], sr: ["cyrillic"], el: ["greek"], he: ["hebrew"], ar: ["arabic"], fa: ["arabic"],
     hi: ["devanagari"], mr: ["devanagari"], bn: ["bengali", "devanagari"], ta: ["tamil", "devanagari"], th: ["thai"] };
 const collationTables = fs.readFileSync(path.join(root, "lib/Sable.Globalization/CollationTables.sb"), "utf8");
-const collations = ["und", "en", "de", "fr", ...new Set([...collationTables.matchAll(/case "([^"]*)" => tailoring/g)].map(m => m[1]))];
+const tailored = new Set([...collationTables.matchAll(/case "([^"]*)"\s*=> tailoring/g)].map(m => m[1]));
+const collationCount = Number(/const collationCount = (\d+)/.exec(collationTables)[1]);
+if (tailored.size !== collationCount) {
+    throw new Error(`${tailored.size} tailorings were found in CollationTables.sb, which has ${collationCount}`);
+}
+
+const collations = ["und", "en", "de", "fr", ...tailored];
 const collation = [];
 for (const tag of collations) {
     const language = tag.split("-")[0];

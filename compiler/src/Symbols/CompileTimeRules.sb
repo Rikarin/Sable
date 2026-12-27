@@ -148,12 +148,16 @@ public struct CompileTimeRules {
         return false
     }
 
+    /// The types of Sable.Core whose members read, write or wait, or say
+    /// how the process that runs does.
+    static let effects: String[] = ["Runtime", "Task", "Region", "StandardOutput", "StandardError", "MemoryStatistics"]
+
     /// The part of Sable.Core that reads, writes or waits, which the symbol
     /// is part of; or none.
     static fn effectOf(_ symbol: Symbol) -> String? {
         var current: Symbol? = symbol
         while let here = current {
-            if let type = here as? NamedTypeSymbol, type.name == "Runtime" || type.name == "Task" || type.name == "Region", CompileTimeRules.inCore(type) {
+            if let type = here as? NamedTypeSymbol, CompileTimeRules.effects.contains(type.name), CompileTimeRules.inCore(type) {
                 return type.name
             }
 
@@ -197,6 +201,73 @@ public struct CompileTimeRules {
                 return function.parameters.contains(where: { $0.name == "generator" }) ? none : "which is random unless it is given a generator with a seed"
             default => return none
         }
+    }
+
+    /// What a file uses that it may not, being held to mean the same on
+    /// every machine as a package's manifest and a generator are (docs/05
+    /// §5.2.4, docs/08 §8.5), each once and where it is: what reads, writes
+    /// or waits, with no 'why'; what answers differently from run to run
+    /// (variesOf); and the 'Platform' it runs on, which code run for the
+    /// program compiled may ask, but not what is to be the same for each.
+    public static fn usesOfMachine(_ compilation: Compilation, _ tree: SourceFile) -> (span: TextSpan, name: String, why: String?)[] {
+        let model = compilation.getSemanticModel(tree)
+        var found: (span: TextSpan, name: String, why: String?)[] = []
+        var places = Set<Int>()
+        for node in tree.root.descendantNodes() {
+            // Where what varies is named: 'shuffled' in 'words.shuffled()'.
+            var named = node
+            var symbol: Symbol? = none
+            if let access = MemberAccessExpressionSyntax.cast(node) {
+                named = access.name.node
+                symbol = model.getSymbolOf(node) ?? model.getSymbolOf(named)
+            } else if let access = ImplicitMemberAccessExpressionSyntax.cast(node) {
+                named = access.name.node
+                symbol = model.getSymbolOf(node) ?? model.getSymbolOf(named)
+            } else if let call = InvocationExpressionSyntax.cast(node) {
+                // 'Hasher()' names the type; the call says which initializer.
+                guard let function = model.getSymbolOf(node) as? FunctionSymbol, function.functionKind == .Initializer else {
+                    continue
+                }
+
+                named = call.expression.node
+                symbol = function
+            } else if IdentifierNameSyntax.cast(node) != none || GenericNameSyntax.cast(node) != none {
+                symbol = model.getSymbolOf(node)
+            }
+
+            guard let used = symbol else {
+                continue
+            }
+
+            if let name = CompileTimeRules.effectOf(used) {
+                if places.insert(node.span.start) {
+                    found.append((span: node.span, name: name, why: none))
+                }
+            } else if CompileTimeRules.isOfPlatform(used) {
+                if places.insert(node.span.start) {
+                    found.append((span: node.span, name: "Platform", why: "which differs from one machine to another"))
+                }
+            } else if let why = CompileTimeRules.variesOf(used), places.insert(named.span.start) {
+                let function = used as? FunctionSymbol
+                found.append((span: named.span, name: function?.functionKind == .Initializer ? used.containingSymbol?.name ?? used.name : used.name, why: why))
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the symbol is Sable.Core's 'Platform', or in it.
+    static fn isOfPlatform(_ symbol: Symbol) -> Bool {
+        var current: Symbol? = symbol
+        while let here = current {
+            if let type = here as? NamedTypeSymbol, type.name == "Platform", CompileTimeRules.inCore(type) {
+                return true
+            }
+
+            current = here.containingSymbol
+        }
+
+        return false
     }
 
     static fn isConstant(_ field: FieldSymbol) -> Bool {

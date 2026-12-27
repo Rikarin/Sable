@@ -1565,8 +1565,13 @@ under these rules. Each is an error at the line that breaks it, not a
 surprise later:
 
 - **No effects.** No file, network, process, clock, random or environment
-  call. `Sable.Core`'s `Runtime` effects are not in scope, and
-  `Sable.IO`, `Sable.Process`, `Sable.Time`, `Sable.Net` cannot be imported.
+  call: not `Sable.Core`'s `Runtime`, `Task`, `Region`, `print`,
+  `StandardOutput`, `StandardError` and `MemoryStatistics`, nor what answers
+  differently from one run or machine to another, which is a random number
+  that is not drawn from a generator with a seed, `hashValue`, a `Hasher()`
+  without a seed, and `Platform`. `Sable.IO`, `Sable.Process`, `Sable.Time`,
+  `Sable.Net` cannot be imported. The interpreter refuses the runtime calls
+  themselves too. A source generator is held to the same list (docs/08 §8.5).
 - **No host conditions.** `#if os()` and `#if arch()` are rejected in a
   manifest, because a manifest that branched on the machine evaluating it
   would give a different lock file on each one. Platform-specific choices are

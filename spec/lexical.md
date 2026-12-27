@@ -364,7 +364,8 @@ configurations. `#else` and `#endif` take nothing: only a comment that ends on
 the line may follow them (S0033), and a branch with a condition is `#elseif`,
 one word. The formatter reads the file once for each branch, whatever the
 conditions say, so `sable fmt` writes the same on every machine; it leaves a
-branch that does not parse as it is, and says so. The directive lines
+branch that does not parse as it is, and says so. A file is refused only where
+it parses with no choice of its branches, and an `#error` refuses none. The directive lines
 themselves are `Directive` trivia.
 
 A directive must be the first thing on its line, which is what separates it

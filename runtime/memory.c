@@ -936,12 +936,26 @@ static inline void destroy_contents(SableObject *object) {
     }
 }
 
+// How many panics have been caught (traps.c).
+static int64_t panics_caught;
+
 // The only reference to an object made in a frame (docs/04 §3.7), which the
 // compiler found nothing ever copied, held weakly or unowned, or kept: its
 // count is one and stays so, and it is destroyed where it is without being
 // counted down — compiled code's 'destroy_value [uncounted]'. One that is on
 // the heap after all, a block that outgrew its room in the frame, is
 // released as any is.
+//
+// A closure copies what it captured for the length of a change of it, and
+// gives the copy up after: one a caught panic dropped the frames of never
+// did. The count is of references that are gone with those frames, so the
+// object is still nothing else's, and is destroyed whatever its count: what
+// it holds is counted as ever, so another who holds that too keeps it
+// (#6437). After a panic is caught anywhere the check says nothing any more:
+// a count does not tell a reference dropped from one the compiler missed,
+// the frames a panic drops leave no record of what they had copied, and the
+// object is of a frame that is still there, not of one of those. The check
+// is of the compiler alone; a program without a caught panic has it whole.
 void sable_destroy_uncounted(void *pointer) {
     SableObject *object = pointer;
     if (object == NULL) {
@@ -958,7 +972,7 @@ void sable_destroy_uncounted(void *pointer) {
         return;
     }
 
-    if (object->strong != 1) {
+    if (object->strong != 1 && (object->strong < 1 || __atomic_load_n(&panics_caught, __ATOMIC_RELAXED) == 0)) {
         sable_trap("an uncounted object was shared");
     }
 

@@ -1439,6 +1439,9 @@ Outside `@flags` no two cases share a value (S3142).
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the
   integer its value is, described as the case it is exactly,
   `Permissions.Read`, or else as `Permissions(3)`; it is never ordered.
+- A protocol is derived once, however many attributes name it or one that
+  implies it: `@derive(Hashable)` and `@derive(Comparable)` on two lines are
+  `@derive(Hashable, Comparable)`.
 - `@derive(CaseIterable)` lists an enum's cases: `Direction.cases()` is every
   case, in declaration order, a `@flags` enum's too. `@derive(Parsable)` reads
   a case back from its name, `try Direction.parse("East")`, and a `@flags`

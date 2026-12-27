@@ -7,6 +7,7 @@ module JsonWebKeyTests
 import Cookbook
 import Sable.Crypto
 import Sable.Crypto.Jose
+import Sable.Serialize.Json
 import Sable.Testing
 
 @test(arguments: [ecPublicKey, ecPrivateKey, rsaPublicKey, rsaPrivateKey, macKey, encryptionKey])
@@ -141,4 +142,53 @@ fn operationsHaveOneTableOfNamesAndNumbers() {
 ])
 fn whatIsNoKeyIsRefused(_ json: String, _ reason: String) {
     expectThrows(saying: reason) { _ = try JsonWebKey.parse(json) }
+}
+
+// RFC 7517 §4: a member that is not understood is ignored, not lost.
+@test
+fn whatElseAKeySaysIsKept() throws {
+    let text = #"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"1","x5t":"AAEC","x5c":["MIIB","//79"],"issuer":"https://id.example.com/t","x5t#S256":"__79","more":{"a":[1,null]}}"#
+    var key = try JsonWebKey.parse(text)
+    assertEqual(key.json, text)
+    expect(key["issuer"] == .Text(value: "https://id.example.com/t") && key["x5t"]?.string == "AAEC")
+    expect(key.certificates == [[0x30, 0x82, 0x01], [0xFF, 0xFE, 0xFD]])
+    expect(key.certificateThumbprint! == [0xFF, 0xFE, 0xFD])
+    // Those with a property are not among them.
+    expect(key["kid"] == none && key["x"] == none && key["absent"] == none)
+    expect(key.publicJwk! == key && JsonWebKeySet([key]).json == "{\"keys\":[\(text)]}")
+
+    key["issuer"] = none
+    key.certificates = [[1, 2]]
+    key.certificateThumbprint = none
+    key["tenant"] = .integer(7)
+    expect(key.json.hasSuffix(#""kid":"1","x5t":"AAEC","x5c":["AQI="],"more":{"a":[1,null]},"tenant":7}"#))
+    key.certificates = []
+    expect(key["x5c"] == none && key.certificates.isEmpty)
+    for wrong in [#"["MIIB",1]"#, #"["__79"]"#, #""MIIB""#, "[]"] {
+        key["x5c"] = try .parse(wrong)
+        expect(key.certificates.isEmpty, wrong)
+    }
+
+    key["x5t#S256"] = .Text(value: "//79")
+    expect(key.certificateThumbprint == none)
+}
+
+// A private key's public one says the same, and nothing of the key itself.
+@test
+fn thePublicJwkKeepsWhatElseIsSaid() throws {
+    var key = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey, keyId: "a")
+    key["issuer"] = .Text(value: "b")
+    let read = try JsonWebKey.parse(key.json)
+    expect(read == key && read["d"] == none)
+    let theirs = key.publicJwk!
+    expect(theirs["issuer"] == .Text(value: "b") && !theirs.json.contains("\"d\""))
+    expect(theirs != JsonWebKey(key.publicKey!, keyId: "a"))
+}
+
+@test(arguments: ["d", "k", "kty", "oth", "kid", "key_ops"])
+fn aMemberOfTheKeyIsNotSetByItsName(_ name: String) {
+    expectPanic("a JWK's '\(name)' is not set by its name") {
+        var key = JsonWebKey(.random(byteCount: 16))
+        key[name] = .Text(value: "AQID")
+    }
 }

@@ -405,44 +405,72 @@ public struct Matrix4x4: Hashable, Sendable {
     }
 
     /// The scale, rotation and translation this affine transform is; none
-    /// where an axis is scaled to nothing, so that no rotation can be told. Of a
-    /// mirrored one the scale's x is negative. A shear is lost.
+    /// where an axis is scaled to nothing, or the axes are in one line or
+    /// plane, so that no rotation can be told. Of a mirrored one the scale's
+    /// x is negative.
+    ///
+    /// A shear is lost: the scale is the lengths of the axes, and the
+    /// rotation, always of length 1, is that of the axes made to be at right
+    /// angles, x as it is and y in the plane it has with x.
     ///
     /// ```sable
     /// let t = Matrix4x4(scale: Vector3(1, 2, 3), rotation: .identity, translation: .one).decomposed()!
     /// assert(t.scale == Vector3(1, 2, 3) && t.translation == .one && t.rotation.isIdentity)
     /// ```
     public fn decomposed() -> Transform? {
+        let row = row3.xyz
         let x = right.lengthSquared
         let y = up.lengthSquared
-        let z = forward.lengthSquared
-        // Scales of 1e-10 to 3e12: their product is an F32 of full precision.
-        if unlikely(!(x >= 1e-20 && y >= 1e-20 && z >= 1e-20 && x < 1e25 && y < 1e25 && z < 1e25)) {
+        let z = row.lengthSquared
+        // The squares of the three angles' cosines, which are to be 0, each
+        // times x, y and z: with lengths of 1e-4 to 1e6 the products are F32s
+        // of full precision, and nothing is divided for it.
+        let (xy, xz, yz) = (right.dot(up), right.dot(row), up.dot(row))
+        let skew = xy * xy * z + xz * xz * y + yz * yz * x
+        if unlikely(isOut(x, 1e-8, 1e12) || isOut(y, 1e-8, 1e12) || isOut(z, 1e-8, 1e12) || skew > squareCosine * squareCosine * (x * y * z)) {
             return decomposedWide()
         }
 
-        return parts(Vector3(x.squareRoot(), y.squareRoot(), z.squareRoot()), isMirrored: determinant < 0)
+        // At right angles, they are in no plane. Only the sign of the three
+        // scales' product can be told: it is x's.
+        let isMirrored = right.dot(up.cross(row)) < 0
+        let scale = Vector3(isMirrored ? -x.squareRoot() : x.squareRoot(), y.squareRoot(), z.squareRoot())
+        let turn = Matrix3x3(right / scale.x, up / scale.y, row / scale.z)
+        return Transform(translation: translation, rotation: Quaternion(rotation: turn), scale: scale)
     }
 
-    // The same of any other scale. Which way round the axes are is told by
-    // the axes made unit.
+    // The same of any axes: of any lengths, at any angles.
     @inline(never)
     fn decomposedWide() -> Transform? {
-        let lengths = Vector3(right.length, up.length, forward.length)
+        let lengths = Vector3(right.length, up.length, row3.xyz.length)
         if lengths.x == 0 || lengths.y == 0 || lengths.z == 0 {
             return none
         }
 
-        let axes = Matrix4x4(row1 / lengths.x, row2 / lengths.y, row3 / lengths.z, .unitW)
-        return parts(lengths, isMirrored: axes.determinant < 0)
+        let y = up / lengths.y
+        let z = row3.xyz / lengths.z
+        let volume = (right / lengths.x).dot(y.cross(z))
+        if volume.abs() <= flatVolume {
+            return none
+        }
+
+        let scale = Vector3(volume < 0 ? -lengths.x : lengths.x, lengths.y, lengths.z)
+        let x = right / scale.x
+        let skew = Vector3(x.dot(y), x.dot(z), y.dot(z)).lengthSquared
+        let turn = skew > squareCosine * squareCosine ? Matrix4x4.straightened(x, y) : Matrix3x3(x, y, z)
+        return Transform(translation: translation, rotation: Quaternion(rotation: turn), scale: scale)
     }
 
-    // The parts, the axes' lengths known. Only the sign of the three scales'
-    // product can be told: it is x's.
-    fn parts(_ lengths: Vector3, isMirrored: Bool) -> Transform {
-        let scale = isMirrored ? Vector3(-lengths.x, lengths.y, lengths.z) : lengths
-        let turn = Matrix4x4(row1 / scale.x, row2 / scale.y, row3 / scale.z, .unitW)
-        return Transform(translation: translation, rotation: Quaternion(rotation: turn), scale: scale)
+    // The rotation of a sheared one's axes, by Gram and Schmidt: twice, as
+    // what is left of a y that is nearly along x has its rounding. A
+    // millionth is left at the least, so its length needs no care.
+    @inline(always)
+    static fn straightened(_ x: Vector3, _ y: Vector3) -> Matrix3x3 {
+        let left = y - x * x.dot(y)
+        let once = left / left.lengthSquared.squareRoot()
+        let again = once - x * x.dot(once)
+        let up = again / again.lengthSquared.squareRoot()
+        return Matrix3x3(x, up, x.cross(up))
     }
 
     /// The elements so far from these to the other's.

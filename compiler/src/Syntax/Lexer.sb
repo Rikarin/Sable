@@ -108,6 +108,10 @@ public final class Lexer {
     /// Where the token being scanned starts, which its parts' spans are from.
     var tokenStart: Int = 0
 
+    /// How many bytes were written to take the indentation off multi-line
+    /// strings, for the tests.
+    var cutBytes: Int = 0
+
     var conditionals: BranchState[] = []
 
     /// Where the '#if' of each open conditional is.
@@ -1263,8 +1267,11 @@ public final class Lexer {
         }
 
         var short: TextSpan[] = []
-        // The last line first, so that a cut leaves the lines before where
-        // they were.
+        // What is cut from the part looked at, the last of it first: each
+        // line sees the text after it as it is without what those lines
+        // lost, which a line joined to the next one may reach.
+        var cuts: TextSpan[] = []
+        var cutPart = 0
         var s = lineStarts.count - 1
         while s >= 0 && indent > 0 {
             let (index, offset) = lineStarts[s]
@@ -1276,11 +1283,29 @@ public final class Lexer {
             let nextStart = s + 2 < lineStarts.count ? lineStarts[s + 2] : (parts.count, 0)
             let blank = Lexer.isBlankLine(parts, (index, offset), nextStart)
 
+            if index != cutPart {
+                cut(&parts, cutPart, cuts)
+                cuts.removeAll(keepingCapacity: true)
+                cutPart = index
+            }
+
             // A line that opens with a hole has no indentation.
             let line = parts[index].kind == .Literal ? parts[index].text : ""
             let units = line.utf8
             var removed = 0
-            while removed < indent && offset + removed < units.count && (units[offset + removed] == 0x20 || units[offset + removed] == 0x09) {
+            var at = offset
+            while removed < indent {
+                if let after = cuts.last, after.start == at {
+                    at = after.end
+                    cuts.removeLast()
+                    continue
+                }
+
+                if at >= units.count || (units[at] != 0x20 && units[at] != 0x09) {
+                    break
+                }
+
+                at += 1
                 removed += 1
             }
 
@@ -1288,11 +1313,12 @@ public final class Lexer {
                 short.append(lineText(from: sourceLines[s + 1] + removed))
             }
 
-            if removed > 0 {
-                parts[index] = parts[index].with(text: Lexer.slice(line, 0, offset) + Lexer.slice(line, offset + removed, units.count))
+            if at > offset {
+                cuts.append(TextSpan(from: offset, to: at))
             }
         }
 
+        cut(&parts, cutPart, cuts)
         for span in short.reversed() {
             report(.ERR_InsufficientIndentation, span, "this line is indented less than the closing '\"\"\"' (expected \(indent) columns)")
         }
@@ -1314,6 +1340,25 @@ public final class Lexer {
 
             parts[parts.count - 1] = last.with(text: Lexer.slice(last.text, 0, cut))
         }
+    }
+
+    /// Takes spans out of a part's text, given the last first.
+    fn cut(_ parts: inout StringPart[], _ index: Int, _ cuts: TextSpan[]) {
+        if cuts.isEmpty {
+            return
+        }
+
+        let text = parts[index].text
+        let left = TextBuilder()
+        var at = 0
+        for cut in cuts.reversed() {
+            left.append(Lexer.slice(text, at, cut.start))
+            at = cut.end
+        }
+
+        left.append(Lexer.slice(text, at, text.utf8Count))
+        cutBytes += left.utf8Count
+        parts[index] = parts[index].with(text: left.build())
     }
 
     /// What is on a line from an offset on.

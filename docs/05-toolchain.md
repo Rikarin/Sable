@@ -727,7 +727,11 @@ median, the samples that count and their iterations, and what an operation
 allocates. Samples above Tukey's upper fence (the third quartile and one and a
 half interquartile ranges; quartiles interpolated, R's type 7) are left out;
 `--outliers` says otherwise. `--metric processor` is processor time, of every
-thread and of the processes waited for, in place of the clock's.
+thread and of the processes waited for, in place of the clock's; Windows keeps
+no time of the processes waited for, so there theirs is left out. A sample is
+then twenty times as long as the least step that time moves in, where that is
+more than `--sample-ms`: Windows's own moves in ticks of 15.6 ms, and is
+worked out from the processor's cycles on x64, a few microseconds fine (#4179).
 
 `--save-baseline <name>` keeps the samples, and `--baseline` compares with
 them. `--compare <git ref>` builds the benchmarks as they were at a commit

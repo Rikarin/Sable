@@ -679,12 +679,77 @@ static int64_t resident_memory(void) {
     return (int64_t)counters.WorkingSetSize;
 }
 
-// Windows keeps no sum of the processes waited for.
+#if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+
+// The clock's time and the processor's count of cycles at one moment: read
+// again where something came between the two.
+static uint64_t cycles_at(int64_t *time) {
+    uint64_t cycles = 0;
+    int64_t least = INT64_MAX;
+    for (int i = 0; i < 8 && least > 500; i++) {
+        int64_t before = sable_time_monotonic();
+        uint64_t read = __builtin_ia32_rdtsc();
+        int64_t after = sable_time_monotonic();
+        if (after - before < least) {
+            least = after - before;
+            cycles = read;
+            *time = before + least / 2;
+        }
+    }
+
+    return cycles;
+}
+
+// The processor's cycles in a millisecond by the counter the system counts a
+// thread's time with, held against its clock for one once, the same for the
+// whole of the process; 0 where that counter does not keep its rate.
+static int64_t cycles_per_millisecond(void) {
+    static int64_t known;
+    int64_t rate = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (rate != 0) {
+        return rate < 0 ? 0 : rate;
+    }
+
+    // The time stamp counter is of a constant rate where bit 8 says so.
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    rate = -1;
+    if (__get_cpuid(0x80000007u, &a, &b, &c, &d) && (d & (1u << 8)) != 0) {
+        int64_t begun = 0, ended = 0;
+        uint64_t first = cycles_at(&begun);
+        while (sable_time_monotonic() - begun < 1000000) {
+        }
+
+        uint64_t last = cycles_at(&ended);
+        rate = (int64_t)((double)(last - first) * 1e6 / (double)(ended - begun));
+    }
+
+    // Of two threads that came at once, the first one's.
+    int64_t other = 0;
+    if (!__atomic_compare_exchange_n(&known, &other, rate, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        rate = other;
+    }
+
+    return rate < 0 ? 0 : rate;
+}
+#endif
+
+// Windows keeps no sum of the processes waited for. The time it gives for
+// this one moves at the ticks of its clock, 15.6 ms, so it is worked out from
+// the cycles where they are of a steady rate.
 static int64_t processor_time(bool children) {
     FILETIME created, exited, kernel, user;
     if (children) {
         return 0;
     }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    ULONG64 cycles = 0;
+    int64_t rate = cycles_per_millisecond();
+    if (rate > 0 && QueryProcessCycleTime(GetCurrentProcess(), &cycles)) {
+        return (int64_t)((double)cycles / (double)rate * 1e6);
+    }
+#endif
 
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
         return -1;

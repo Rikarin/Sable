@@ -117,7 +117,8 @@ struct SelfLogOutput {
 /// How a sink is given its events: in batches of as many as `size`, sent
 /// as soon as they are logged (none waiting for another) or, with a
 /// `period`, once that many are queued or the period has passed; at most
-/// `queueLimit` waiting, the newest dropped and counted past that; a
+/// `queueLimit` waiting, the newest dropped and counted past that, and a
+/// batch no larger, so that a full queue is sent and not kept for a period; a
 /// failed batch tried again `retries` times, `backoff` apart and doubling.
 /// Serilog's `PeriodicBatchingSink` options.
 ///
@@ -134,6 +135,16 @@ public struct LogBatching: Sendable {
     public var backoff: Duration = .milliseconds(100)
 
     public init() { }
+
+    // The events of a batch that is not waited for longer: of a size past the
+    // queue's limit there never were as many.
+    var most: Int {
+        get {
+            let limit = queueLimit < 1 ? 1 : queueLimit
+            let least = size < 1 ? 1 : size
+            return period != none && limit < least ? limit : least
+        }
+    }
 
     /// Batches of as many as the size, sent each period.
     public static fn size(_ size: Int, every period: Duration) -> LogBatching {
@@ -192,7 +203,7 @@ public final class LogDelivery: Sendable {
         self.queue = queue
         self.counts = counts
         self.sleep = sleep
-        let size = batching.size < 1 ? 1 : batching.size
+        let size = batching.most
         let waits = batching.period != none
         worker = Task.detached {
             // A sink's own requests are not traced or measured.
@@ -303,7 +314,7 @@ public final class LogDelivery: Sendable {
         let limit = batching.queueLimit < 1 ? 1 : batching.queueLimit
         // Sent each period, the task is woken by a batch's worth; sent as
         // they come, by the first event it has not taken.
-        let wakeAt = batching.period == none || batching.size < 1 ? 1 : batching.size
+        let wakeAt = batching.period == none ? 1 : batching.most
         let closed = queue.isClosed
         // 1 staged and the task to be woken, 0 staged, -1 dropped.
         let outcome = staged.withLock { all in

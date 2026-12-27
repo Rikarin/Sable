@@ -81,7 +81,7 @@ DICTIONARY = r"^Sable\.Core\.Dictionary<.*>$"
 # What the types of Sable.Collections are called, and which of them are
 # structs: the others are classes, whose objects say what they are.
 COLLECTIONS = "Sable.Collections."
-STRUCT_COLLECTIONS = r"^Sable\.Collections\.(BitSet|(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
+STRUCT_COLLECTIONS = r"^Sable\.Collections\.(BitSet|(Set|SmallVec|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
 
 
 # ---------------------------------------------------------------------------

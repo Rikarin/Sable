@@ -810,8 +810,8 @@ A **generic class** is compiled once as a struct is, the
 reference passed as it is; any method may change self's fields. One whose
 stored fields hold its type parameters' values only behind references —
 arrays and slices of them, plain generic structs that do (`[Key: Int]`),
-other such classes — is laid out alike whatever its arguments (`Stack`,
-`Deque`, `OrderedDictionary`). One with no deinit may hold them by
+other such classes — is laid out alike whatever its arguments
+(`ConcurrentDictionary`). One with no deinit may hold them by
 value too, laid out as an optional's or a tuple's fields are: its fields are
 where the class's metadata says (`sable_field_address`). That metadata is
 made at run time from the fields' and the type arguments' metadata

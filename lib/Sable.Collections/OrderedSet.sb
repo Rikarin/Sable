@@ -7,22 +7,20 @@ module Sable.Collections
 /// and removing linear, as later positions move, and no value is hashed
 /// again for it. Two are equal when their values are in the same order.
 ///
-/// What `retain(where:)` or `sort(by:)` is given may read the set, which is as
-/// it was until all are asked about, and may not change it: that traps,
-/// "overlapping accesses", in every build.
+/// A value, as a `Set` is: a copy is a set of its own, and the two share
+/// their storage until one of them changes.
 ///
 /// ```sable
-/// let seen = OrderedSet(["b", "a", "b"])
+/// var seen = OrderedSet(["b", "a", "b"])
 /// assert(seen.toArray() == ["b", "a"])
 /// assert(seen.append("c") && !seen.append("a"))
 /// assert(seen.index(of: "c") == 2)
+/// let before = seen
+/// seen.remove("b")
+/// assert(before.count == 3 && seen.count == 2)
 /// ```
-public final class OrderedSet<Element: Hashable> {
+public struct OrderedSet<Element: Hashable> {
     var map: [Element: SetMember] = [:]
-
-    // How many times it was changed: what asks a closure about its values
-    // traps where that changed them (settled).
-    var changes: Int = 0
 
     /// An empty set.
     public init() { }
@@ -33,19 +31,6 @@ public final class OrderedSet<Element: Hashable> {
         for try value in values {
             append(value)
         }
-    }
-
-    // What every change begins with: it is counted. Which it is.
-    @discardable
-    fn begun() -> Int {
-        changes &+= 1
-        return changes
-    }
-
-    // Traps where another change was made since the one that 'begun' gave the
-    // number of, as an OrderedDictionary's does.
-    fn settled(_ turn: Int) {
-        precondition(turn == changes, "overlapping accesses to an OrderedSet: it was changed from inside another change of it")
     }
 
     /// How many values it holds.
@@ -67,8 +52,7 @@ public final class OrderedSet<Element: Hashable> {
 
     /// Adds the value at the end, unless it is there: whether it was added.
     @discardable
-    public fn append(_ value: Element) -> Bool {
-        begun()
+    public mutating fn append(_ value: Element) -> Bool {
         return map.insert(SetMember { }, forKey: value)
     }
 
@@ -77,14 +61,13 @@ public final class OrderedSet<Element: Hashable> {
     /// them throws, those before stay.
     ///
     /// ```sable
-    /// let seen = OrderedSet(["b", "a"])
+    /// var seen = OrderedSet(["b", "a"])
     /// seen.append(contentsOf: ["c", "b", "d"])
     /// assert(seen.toArray() == ["b", "a", "c", "d"])
     /// ```
-    public fn append<S: Sequence>(contentsOf values: S) throws(S.Failure) where S.Element == Element {
+    public mutating fn append<S: Sequence>(contentsOf values: S) throws(S.Failure) where S.Element == Element {
         // Before room is made: the values may be this set's.
         var iterator = values.makeIterator()
-        begun()
         map.reserveCapacity(map.count + values.underestimatedCount)
         while let value = try iterator.next() {
             append(value)
@@ -95,10 +78,9 @@ public final class OrderedSet<Element: Hashable> {
     /// unless it is there already: whether it was. A position outside
     /// 0...count traps.
     @discardable
-    public fn insert(_ value: Element, at position: Int) -> Bool {
+    public mutating fn insert(_ value: Element, at position: Int) -> Bool {
         let held = map.count
         precondition(position >= 0 && position <= held, "position \(position) is out of range for count \(held)")
-        begun()
         if !map.insert(SetMember { }, forKey: value) {
             return false
         }
@@ -109,21 +91,19 @@ public final class OrderedSet<Element: Hashable> {
 
     /// Takes the value out, those after it moved up: whether it was there.
     @discardable
-    public fn remove(_ value: Element) -> Bool {
+    public mutating fn remove(_ value: Element) -> Bool {
         let at = map.order(of: value)
         if at < 0 {
             return false
         }
 
-        begun()
         _ = map.closeUp(at: at)
         return true
     }
 
     /// The value at the position, taken out.
     @discardable
-    public fn remove(at position: Int) -> Element {
-        begun()
+    public mutating fn remove(at position: Int) -> Element {
         return map.closeUp(at: position).0
     }
 
@@ -132,19 +112,16 @@ public final class OrderedSet<Element: Hashable> {
     /// changed.
     ///
     /// ```sable
-    /// let numbers = OrderedSet([5, 2, 4, 1])
+    /// var numbers = OrderedSet([5, 2, 4, 1])
     /// numbers.retain(where: { $0 % 2 == 0 })
     /// assert(numbers.toArray() == [2, 4] && numbers.index(of: 4) == 1)
     /// ```
-    public fn retain(where keep: (Element) throws -> Bool) rethrows {
-        let turn = begun()
+    public mutating fn retain(where keep: (Element) throws -> Bool) rethrows {
         var refused: Int[] = []
         for i in 0..<map.count {
             if !(try keep(map.orderedKey(at: i))) {
                 refused.append(i)
             }
-
-            settled(turn)
         }
 
         map.removeEntries(at: refused)
@@ -154,48 +131,43 @@ public final class OrderedSet<Element: Hashable> {
     /// nothing.
     ///
     /// ```sable
-    /// let seen = OrderedSet<Int>()
+    /// var seen = OrderedSet<Int>()
     /// seen.reserveCapacity(100)
     /// seen.append(contentsOf: 0..<100)
     /// assert(seen.count == 100)
     /// ```
-    public fn reserveCapacity(_ minimumCapacity: Int) {
-        begun()
+    public mutating fn reserveCapacity(_ minimumCapacity: Int) {
         map.reserveCapacity(minimumCapacity)
     }
 
     /// Every value taken out; with `keepingCapacity: true` the room is kept,
     /// for as many again.
-    public fn removeAll(keepingCapacity: Bool = false) {
-        begun()
+    public mutating fn removeAll(keepingCapacity: Bool = false) {
         map.removeAll(keepingCapacity: keepingCapacity)
     }
 
     /// The values at the two positions exchanged; traps, with nothing
     /// changed, where either is outside 0..<count.
-    public fn swapAt(_ i: Int, _ j: Int) {
+    public mutating fn swapAt(_ i: Int, _ j: Int) {
         precondition(index: i, inBounds: map.count)
         precondition(index: j, inBounds: map.count)
         if i != j {
-            begun()
             map.exchange(i, j)
         }
     }
 
     /// The values put in the order the closure says: stable.
-    public fn sort(by before: (Element, Element) -> Bool) {
+    public mutating fn sort(by before: (Element, Element) -> Bool) {
         // The positions, so that where the closure panics the set is as it
         // was.
-        let turn = begun()
         var order = (0..<map.count).toArray()
         let held = map
         order.sort(by: (a, b) => before(held.orderedKey(at: a), held.orderedKey(at: b)))
-        settled(turn)
         map.reorder(order)
     }
 
     /// The values put in the comparator's order: stable.
-    public fn sort(using comparator: Comparator<Element>) {
+    public mutating fn sort(using comparator: Comparator<Element>) {
         self.sort(by: (a, b) => comparator.areInIncreasingOrder(a, b))
     }
 
@@ -287,10 +259,9 @@ extension OrderedSet: Debug where Element: Debug {
     }
 }
 
-extension OrderedSet: Equatable {
+extension OrderedSet: Hashable {
     /// The same values in the same order: the order counts, as it does not
-    /// for a `Set`; `isSubset(of:)` both ways compares without it. (An
-    /// ordered set changes in place, so it is no key: it is not Hashable.)
+    /// for a `Set`; `isSubset(of:)` both ways compares without it.
     ///
     /// ```sable
     /// assert(OrderedSet([1, 2]) == OrderedSet([1, 2, 1]))
@@ -309,5 +280,13 @@ extension OrderedSet: Equatable {
         }
 
         return true
+    }
+
+    /// Of the values in their order, so that equal sets hash alike.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(count)
+        for value in self {
+            value.hash(into: &hasher)
+        }
     }
 }

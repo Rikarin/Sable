@@ -2086,8 +2086,8 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     move-only; PoolPolicy, Resettable; leases tracked
                     with where they were rented) and AsyncPool (made
                     asynchronously, at most so many, rents waiting in
-                    turn, idle timeout and maximum lifetime on a
-                    Clock, validation, drained as it closes: what an
+                    turn and for a time, idle timeout and maximum
+                    lifetime on a Clock, validation, drained as it closes: what an
                     HTTP client's connections need),
                     Mutex RwLock (each tried, and timed: glibc's
                     pthread_mutex_clocklock, elsewhere a condition the
@@ -5052,11 +5052,12 @@ the query layer, `sable-db`, which no driver is part of.
   (`Suppress`) so needs a second connection, and waits where the pool has
   no room for it.
 - **Pooling** is `DataSource` over `AsyncPool`: at most so many
-  connections, the rest waiting in turn; an idle timeout and a lifetime on
-  any clock; a ping before lending where asked (`PoolOptions`). A source given
+  connections, the rest waiting in turn, 15 seconds at most unless told
+  otherwise (`waitTimeout`), and then a `DataError` that says all are lent;
+  an idle timeout and a lifetime on any clock; a ping before lending where asked (`PoolOptions`). A source given
   no options reads them from its connection string, by ADO.NET's keys
   (`Pooling`, `Max Pool Size`, `Min Pool Size`, `Connection Idle Lifetime`,
-  `Connection Lifetime`); `clear()` (`ClearPool`) and `drain()`.
+  `Connection Lifetime`, `Timeout`); `clear()` (`ClearPool`) and `drain()`.
 - **A session is reset by its driver.** What was let go of open (rows, a
   transaction begun by `begin`, prepared statements) the pool itself
   settles before it lends a connection again. What a program did by SQL

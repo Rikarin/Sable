@@ -742,3 +742,102 @@ fn aPoolClosedTellsThoseThatStillWait() async throws {
     assertEqual(pool.waitingCount, 0)
     assertEqual(lease.value, 0)
 }
+
+fn rented(_ pool: AsyncPool<Int>) async -> String {
+    do {
+        return "\(try await pool.rent().value)"
+    } catch {
+        return "\(error)"
+    }
+}
+
+// ---- A limit for the wait (#6434) --------------------------------------------------
+
+@test
+fn aRentWaitsNoLongerThanTheWaitTimeout() async throws {
+    let clock = TestClock()
+    let made = Atomic(0)
+    let pool = AsyncPool(maximumCount: 1, waitTimeout: .seconds(15), clock: clock, create: { made.add(1) + 1 })
+    var _lease: AsyncLease<Int>? = try await pool.rent()
+    let first = Task.spawn { await rented(pool) }
+    await clock.advance(by: .seconds(10))
+    let second = Task.spawn { await rented(pool) }
+    await clock.advance(by: .milliseconds(4999))
+    assertEqual(pool.waitingCount, 2)
+    await clock.advance(by: .milliseconds(1))
+    assertEqual(await first.value, "\(PoolExhaustedError(maximumCount: 1, waited: .seconds(15)))")
+    assertEqual(pool.waitingCount, 1)
+
+    // The object goes past the one that gave up to the one behind it.
+    _lease = none
+    assertEqual(await second.value, "1")
+    await Task.settle()
+    expect(pool.count == 1 && pool.idleCount == 1 && pool.waitingCount == 0)
+    assertEqual(clock.sleeperCount, 0)
+    assertEqual(made.load(), 1)
+}
+
+// An object handed over as the time comes is either the rent's or the
+// pool's, whichever was first.
+@test(timeout: .seconds(60))
+fn noObjectIsLostToARentThatGaveUp() async throws {
+    let clock = TestClock()
+    let pool = AsyncPool(maximumCount: 2, waitTimeout: .seconds(1), clock: clock, create: { 7 })
+    for turn in 0..<200 {
+        var _one: AsyncLease<Int>? = try await pool.rent()
+        var _two: AsyncLease<Int>? = try await pool.rent()
+        let waiting = (0..<3).map { _ in
+            Task.spawn {
+                let got = await rented(pool)
+                expect(got == "7" || got.contains("Exhausted"), got)
+            }
+        }.toArray()
+
+        await Task.settle()
+        let timer = Task.spawn { await clock.advance(by: .seconds(1)) }
+        if turn % 2 == 0 {
+            await Task.yield()
+        }
+
+        _one = none
+        _two = none
+        await timer.value
+        for task in waiting {
+            await task.value
+        }
+
+        await Task.settle()
+        assertEqual(pool.count, 2)
+        assertEqual(pool.idleCount, 2)
+        assertEqual(pool.waitingCount, 0)
+    }
+}
+
+@test
+fn aCanceledRentWithAWaitTimeoutLeavesNoSleeper() async throws {
+    let clock = TestClock()
+    let pool = AsyncPool(maximumCount: 1, waitTimeout: .seconds(1), clock: clock, create: { 7 })
+    let lease = try await pool.rent()
+    let waiting = Task.spawn { await rented(pool) }
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 1)
+    waiting.cancel()
+    assertEqual(await waiting.value, "\(CancellationError())")
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+    expect(pool.waitingCount == 0 && lease.value == 7)
+}
+
+// The time to make an object is not the wait's.
+@test
+fn theWaitTimeoutDoesNotLimitTheMaking() async throws {
+    let clock = TestClock()
+    let pool = AsyncPool(maximumCount: 1, waitTimeout: .seconds(1), clock: clock, create: {
+        try await clock.sleep(for: .seconds(5))
+        return 7
+    })
+
+    let renting = Task.spawn { await rented(pool) }
+    await clock.advance(by: .seconds(5))
+    assertEqual(await renting.value, "7")
+}

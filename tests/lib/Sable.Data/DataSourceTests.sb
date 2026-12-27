@@ -234,3 +234,49 @@ fn aDataSourceOnTheMonotonicClock() async throws {
     expect(try await pool.execute("SELECT 1") == 0)
     expect(pool.connectionString["host"] == "db" && pool.options == PoolOptions())
 }
+
+// #6434: a pool that is all lent says so in time, and no connection goes to
+// the one that gave up.
+@test
+fn openingWaitsNoLongerThanTheWaitTimeout() async throws {
+    let driver = TestDriver()
+    let clock = TestClock()
+    let settings = try ConnectionString.parse("Max Pool Size=2;Connect Timeout=3")
+    let pool = try DataSource(driver: driver, connectionString: settings, clock: clock)
+    let _first = try await pool.open()
+    var _second: ConnectionLease? = try await pool.open()
+    let waiting = Task.spawn { () -> DataError? in
+        do {
+            _ = try await pool.open()
+        } catch let error as DataError {
+            return error
+        } catch { }
+
+        return none
+    }
+
+    await clock.advance(by: .milliseconds(2999))
+    assertEqual(pool.waitingCount, 1)
+    await clock.advance(by: .milliseconds(1))
+    let error = await waiting.value
+    expect(error?.kind == .Connection && error?.isTransient == true)
+    expect(error?.message.contains("all 2 connections of the pool are lent, and none came back in 3s") == true)
+    assertEqual(pool.waitingCount, 0)
+    _second = none
+    expect(pool.count == 2 && pool.idleCount == 1)
+    expect(try await pool.execute("SELECT 1") == 0)
+    assertEqual(driver.connectCount, 2)
+}
+
+@test
+fn openingWaitsForEverWhereTheLimitIsOff() async throws {
+    let clock = TestClock()
+    let settings = try ConnectionString.parse("Max Pool Size=1;Timeout=0")
+    let pool = try DataSource(driver: TestDriver(), connectionString: settings, clock: clock)
+    var _lease: ConnectionLease? = try await pool.open()
+    let waiting = Task.spawn { try! await pool.execute("SELECT 1") }
+    await clock.advance(by: .days(1))
+    assertEqual(pool.waitingCount, 1)
+    _lease = none
+    assertEqual(await waiting.value, 0)
+}

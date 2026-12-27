@@ -254,7 +254,7 @@ public final class BorrowCaptures: SilPass {
         }
 
         if !isCopy {
-            return none
+            return BorrowCaptures.movedIn(store, function, uses, destroys, switches)
         }
 
         let copyUses = uses.of(copied)
@@ -330,6 +330,47 @@ public final class BorrowCaptures: SilPass {
         return BorrowHeld.lives(copy, at, all, ends: ends) ? BorrowedCapture(copy, store, destroys) : none
     }
 
+    /// The capture a store into a context's field is, where the value comes
+    /// out of a local that a copy was stored in, once, and that nothing else
+    /// reads: 'let bytes = text.base', which the closure alone uses (#6466).
+    /// None where what the copy is of may not outlive the context.
+    static fn movedIn(_ store: StoreInst, _ function: SilFunction, _ uses: Uses, _ destroys: Set<SilInstruction>?, _ switches: BlockSwitches) -> BorrowedCapture? {
+        guard let load = store.value as? LoadInst, load.kind == .Take, let slot = load.address as? AllocStackInst, !slot.unmanaged, !((slot.elementType as? ClassType)?.isFrameBox ?? false) else {
+            return none
+        }
+
+        let loadUses = uses.of(load)
+        if loadUses.count != 1 || loadUses[0] !== store {
+            return none
+        }
+
+        var filled: StoreInst? = none
+        for user in uses.of(slot) {
+            if let stored = user as? StoreInst, stored.address === slot, filled == none {
+                filled = stored
+            } else if user !== load && !(user is DeallocStackInst) {
+                return none
+            }
+        }
+
+        guard let first = filled, let copy = first.value as? CopyValueInst else {
+            return none
+        }
+
+        let copyUses = uses.of(copy)
+        guard copyUses.count == 1, copyUses[0] === first, let keepers = BorrowHeld.keepers(copy.value, function, switches) else {
+            return none
+        }
+
+        if !keepers.isEmpty {
+            guard let all = destroys, !all.isEmpty, BorrowHeld.lives(copy, SilEdit.indexOf(copy.block!.instructions, copy), [], all, keepers) else {
+                return none
+            }
+        }
+
+        return BorrowedCapture(copy, store, destroys, local: first)
+    }
+
     /// Whether a field's address is only read through — a load that copies
     /// or borrows — or is that of a capture's store.
     static fn onlyRead(_ address: SilValue, _ uses: Uses, _ captured: Set<SilInstruction>) -> Bool {
@@ -358,21 +399,31 @@ public final class BorrowCaptures: SilPass {
 
 /// A copy stored into a context's field: of a value, or loaded out of a
 /// local's slot — then borrowed from the slot until each of the context's
-/// destroys. The C#'s BorrowCaptures.Capture.
+/// destroys. Or a copy of a value stored into a local, 'local', and moved
+/// from there: both hold it unowned. The C#'s BorrowCaptures.Capture.
 final class BorrowedCapture {
     let copy: SilInstruction
     let store: StoreInst
     let destroys: Set<SilInstruction>?
+    let local: StoreInst?
 
-    init(_ copy: SilInstruction, _ store: StoreInst, _ destroys: Set<SilInstruction>?) {
+    init(_ copy: SilInstruction, _ store: StoreInst, _ destroys: Set<SilInstruction>?, local: StoreInst? = none) {
         self.copy = copy
         self.store = store
         self.destroys = destroys
+        self.local = local
     }
 
     fn borrow() {
         let block = copy.block!
         if let copyValue = copy as? CopyValueInst {
+            if let first = local {
+                let load = store.value as! LoadInst
+                (load.address as! AllocStackInst).unmanaged = true
+                first.setOperand(0, copyValue.value)
+                SilEdit.remove(load.block!, load)
+            }
+
             store.setOperand(0, copyValue.value)
             SilEdit.remove(block, copyValue)
             return

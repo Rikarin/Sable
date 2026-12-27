@@ -381,7 +381,7 @@ void sable_thread_yield(void) {
 // How many threads run the program's tasks, 0 being the main thread alone.
 int64_t sable_thread_workers(void) {
     pool_start_once();
-    return worker_count;
+    return workers_running();
 }
 
 // WorkerPool.configure: the cores to leave to the system, which the pool
@@ -643,16 +643,16 @@ void sable_thread_loop_more(void) {
 void sable_thread_loop(void (*run)(void *), void *holder, int64_t degree) {
     pool_start_once();
     if (degree <= 0) {
-        degree = worker_count;
+        degree = workers_running();
     }
 
-    if (degree > worker_count + 1) {
-        degree = worker_count + 1;
+    if (degree > workers_running() + 1) {
+        degree = workers_running() + 1;
     }
 
     // A trap in it goes back to no place set outside it (Task.catchingPanic):
     // others may run it alongside, and the loop would be left open.
-    if (degree <= 1 || worker_count <= 0) {
+    if (degree <= 1 || workers_running() <= 0) {
         panic_barrier_enter();
         run(holder);
         panic_barrier_leave();

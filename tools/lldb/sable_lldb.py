@@ -3335,6 +3335,10 @@ class ThrowRecognizer(object):
         value = thrown_error(frame)
         return [value] if value is not None else []
 
+    def should_hide(self, frame):
+        """Whether a backtrace leaves the frame out: no. Some lldbs ask every recognizer, and write an error for one that has no answer (#6470)."""
+        return False
+
 
 def thrown_error(frame):
     """What is thrown, in a frame of sable_will_throw's: a value named 'error'; None where it is not known."""

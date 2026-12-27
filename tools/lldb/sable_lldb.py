@@ -206,6 +206,11 @@ def _strong_count(process, object_address):
 
 _type_cache = {}
 
+# As many as there are. Of a macOS program's debug map lldb asks the object
+# files one after another, and with any other number stops at the first that
+# has a match, however few that gives (#6464).
+ALL_MATCHES = 0xFFFFFFFF
+
 
 def _types(target):
     """The types the program has, by the names their metadata carries.
@@ -241,7 +246,7 @@ def _holders(target):
     for module in modules:
         if not module.IsValid():
             continue
-        holders = module.FindGlobalVariables(target, "sable.debug.types", 1 << 20)
+        holders = module.FindGlobalVariables(target, "sable.debug.types", ALL_MATCHES)
         for i in range(holders.GetSize()):
             yield holders.GetValueAtIndex(i)
 
@@ -2934,7 +2939,7 @@ class _FrameScope(object):
 
     def _described_global(self, name):
         """A global as the debug information alone has it, by its last part: an optimized program's."""
-        found = self.frame.GetThread().GetProcess().GetTarget().FindGlobalVariables(name, 64)
+        found = self.frame.GetThread().GetProcess().GetTarget().FindGlobalVariables(name, ALL_MATCHES)
         if found.GetSize() > 1:
             value = self.frame.FindValue(name, lldb.eValueTypeVariableGlobal)
             # Two of one module, by their linkage names.

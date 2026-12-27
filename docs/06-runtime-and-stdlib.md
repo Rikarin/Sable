@@ -5969,6 +5969,17 @@ their address, a key or a token, and the value of every field given for that
 server are `***`; and `OtlpExporter`, `OpenTelemetryOptions`,
 `OtlpSignalOptions` and `JaegerRemoteSampler` likewise.
 
+The rest of the library follows (#6497): `***` stands for the password of
+`ZipOptions`, the metadata of `GrpcCallOptions`, the client's secret of
+`OpenIdConnectOptions`, an `AntiforgeryTokenSet`'s token, a `Session`'s
+identifier (and it names its values without them), the signature of a
+`JsonWebToken`, QUIC's stateless reset tokens, and the password and the
+variables of a `Command`; a `SentCode` says `<hidden>`, as Sable.Security
+does; and `ConfigurationValues` and `CommandLineConfigurationProvider` say
+`[redacted]`, as `Configuration.debugView` does. A key is a `SymmetricKey` or
+a private key, which say their size alone; a field that holds a secret as a
+text or as bytes has a debug text of its type's own.
+
 ### Typed fields, and what networking leaves out
 
 `Sable.Net.Http` reads and writes the fields whose values have a grammar

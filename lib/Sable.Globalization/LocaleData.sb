@@ -54,7 +54,15 @@ final class LocaleData {
     let tag: String
     let fields: [String: String]
 
-    init(_ record: String) {
+    /// The numbering systems of the locale's own numbers: the usual one, and
+    /// its script's.
+    let ownSystem: String
+    let nativeSystem: String
+
+    /// The record's place among all (`localeRecord(at:)`).
+    let place: Int
+
+    init(_ record: String, _ place: Int) {
         var fields: [String: String] = [:]
         for line in record.split('\n') {
             if let (key, value) = line.splitOnce('=') {
@@ -62,8 +70,12 @@ final class LocaleData {
             }
         }
 
+        let systems = (fields["numbers"] ?? "latn|latn").split('|')
         self.tag = fields["tag"] ?? "und"
         self.fields = fields
+        self.ownSystem = systems[0].toString()
+        self.nativeSystem = systems[1].toString()
+        self.place = place
     }
 
     /// The field's text; a field every record has.
@@ -79,25 +91,24 @@ final class LocaleData {
     /// The numbering system of the tag's 'nu' keyword: one by name, or
     /// 'native', or the locale's own.
     fn numberingSystem(_ asked: String?) -> String {
-        let systems = items("numbers")
-        if let name = asked {
-            if name == "native" || name == "traditio" {
-                return systems[1]
-            }
-
-            if listed(numberingSystems, name) != none {
-                return name
-            }
+        guard let name = asked else {
+            return ownSystem
         }
 
-        return systems[0]
+        if name == "native" || name == "traditio" {
+            return nativeSystem
+        }
+
+        return linePlace(numberingSystems, name) == none ? ownSystem : name
     }
 
-    /// The symbols numbers are written with in the system, and their
-    /// patterns: the Latin ones' for a system the locale says nothing of.
-    fn numbers(_ system: String) -> (String[], String[]) {
-        let known = fields["symbols.\(system)"] != none ? system : "latn"
-        return (items("symbols.\(known)"), items("patterns.\(known)"))
+    /// The symbols, digits and patterns numbers are written with in the
+    /// system the tag's 'nu' keyword asks for: the Latin ones' symbols and
+    /// patterns for a system the locale says nothing of.
+    fn numbers(_ asked: String?) -> LocaleNumbers {
+        let system = numberingSystem(asked)
+        let slots = numbersOfRecords.getOrInit(place) { OnceSlots(count: numberingSystems.split('\n').count + 1) }
+        return slots.getOrInit(asked == none ? 0 : linePlace(numberingSystems, system)! + 1) { LocaleNumbers(self, system) }
     }
 }
 
@@ -105,6 +116,11 @@ final class LocaleData {
 /// every locale after, on any task: a place for each record, then the
 /// invariant locale's (`localeRecord(at:)`).
 static let localeDataOfRecords: OnceSlots<LocaleData> = OnceSlots(count: localeRecordCount + 1)
+
+/// What numbers are written with by each record, made the first time a
+/// number is written so: in the record's usual numbering system, then in
+/// each of `numberingSystems`.
+static let numbersOfRecords: OnceSlots<OnceSlots<LocaleNumbers>> = OnceSlots(count: localeRecordCount + 1)
 
 /// The invariant locale, made as the program starts and immortal: nothing
 /// it holds is counted, so that reading `Locale.invariant` costs a copy
@@ -118,28 +134,45 @@ static let recordLocales: OnceSlots<Locale?> = OnceSlots(count: localeRecordCoun
 
 /// The data of the record at a place, read once.
 fn recordData(_ index: Int) -> LocaleData {
-    return localeDataOfRecords.getOrInit(index) { LocaleData(localeRecord(at: index)) }
+    return localeDataOfRecords.getOrInit(index) { LocaleData(localeRecord(at: index), index) }
 }
 
-/// The value a table of 'key=value' lines has for the key. The table is
-/// looked through where it lies: nothing is made but the value found.
-fn listed(_ table: String, _ key: String) -> String? {
+/// The value a table of 'key=value' lines has for the key, or one whose
+/// items another byte ends. The table is looked through where it lies:
+/// nothing is made but the value found.
+fn listed(_ table: String, _ key: String, separator: U8 = 0x0A) -> String? {
+    guard let (_, start, end) = listedLine(table, key, separator) else {
+        return none
+    }
+
+    return table[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)].toString()
+}
+
+/// Which line of a table of 'key=value' lines the key's is.
+fn linePlace(_ table: String, _ key: String) -> Int? {
+    return listedLine(table, key, 0x0A).map { $0.0 }
+}
+
+/// The key's line, and where its value starts and ends.
+fn listedLine(_ table: String, _ key: String, _ separator: U8) -> (Int, Int, Int)? {
     let bytes = table.utf8
     let end = bytes.count
     let length = key.utf8Count
     var start = 0
+    var line = 0
     while start < end {
         var stop = start
-        while stop < end && bytes[stop] != 0x0A {
+        while stop < end && bytes[stop] != separator {
             stop += 1
         }
 
         let equals = start + length
         if equals < stop && bytes[equals] == 0x3D && table.hasUtf8(from: start, to: equals, equalTo: key) {
-            return table[String.Index(utf8Offset: equals + 1)..<String.Index(utf8Offset: stop)].toString()
+            return (line, equals + 1, stop)
         }
 
         start = stop + 1
+        line += 1
     }
 
     return none

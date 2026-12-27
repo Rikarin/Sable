@@ -37,6 +37,12 @@ public final class BorrowLocals: SilFunctionPass {
     }
 
     fn run(_ function: SilFunction, _ switches: BlockSwitches) {
+        run(FunctionEdits(function), switches)
+    }
+
+    /// 'edits' counts the work, which a test bounds.
+    fn run(_ edits: FunctionEdits, _ switches: BlockSwitches) {
+        let function = edits.function
         if function.blocks.isEmpty {
             return
         }
@@ -49,6 +55,11 @@ public final class BorrowLocals: SilFunctionPass {
                     slots.append(slot)
                 }
             }
+        }
+
+        let held = HeldIn(uses, switches)
+        for slot in slots where slot.unmanaged {
+            held.add(slot)
         }
 
         for slot in slots {
@@ -69,20 +80,24 @@ public final class BorrowLocals: SilFunctionPass {
             }
 
             guard fits, let stored = store, let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, copy.block! === stored.block!,
-                let owner = BorrowLocals.borrowedSlot(copy.value, switches), let keepers = BorrowLocals.keepers(owner, uses, switches), !keepers.contains(where: { k in k === slot }),
-                let reads = BorrowLocals.reads(slot, slots, uses, switches), BorrowLocals.unchanged(function, stored, copy, keepers, reads, switches) else {
+                let owner = BorrowLocals.borrowedSlot(copy.value, switches), let keepers = BorrowLocals.keepers(owner, held), !keepers.contains(where: { k in k === slot }),
+                let reads = BorrowLocals.reads(slot, held), BorrowLocals.unchanged(edits, stored, copy, keepers, reads, switches) else {
                 continue
             }
 
             slot.unmanaged = true
             stored.setOperand(0, copy.value)
-            SilEdit.remove(copy.block!, copy)
+            edits.remove(copy)
             for user in uses.of(slot) {
                 if let destroy = user as? DestroyAddrInst {
-                    SilEdit.remove(destroy.block!, destroy)
+                    edits.remove(destroy)
                 }
             }
+
+            held.add(slot)
         }
+
+        edits.work += held.work
     }
 
     /// The slot a value is borrowed from: a 'load_borrow' of it, or the payload a switch on one hands its case.
@@ -116,22 +131,18 @@ public final class BorrowLocals: SilFunctionPass {
     /// The slot, and where it owns nothing what keeps alive what it holds,
     /// to the slot, or the value, that owns it: none where that is not
     /// known, or is not the function's own.
-    static fn keepers(_ owner: AllocStackInst, _ uses: Uses, _ switches: BlockSwitches) -> SilValue[]? {
+    static fn keepers(_ owner: AllocStackInst, _ held: HeldIn) -> SilValue[]? {
         var found: SilValue[] = [owner]
         var i = 0
         while i < found.count {
             if let slot = found[i] as? AllocStackInst {
-                if !BorrowLocals.local(slot, uses) {
+                if !held.isLocal(slot) {
                     return none
                 }
 
                 if slot.unmanaged {
-                    for user in uses.of(slot) {
-                        guard let store = user as? StoreInst else {
-                            continue
-                        }
-
-                        guard let kept = KeptBy.of(store.value, switches) else {
+                    for store in held.stores(slot) {
+                        guard let kept = KeptBy.of(store.value, held.switches) else {
                             return none
                         }
 
@@ -152,12 +163,12 @@ public final class BorrowLocals: SilFunctionPass {
 
     /// The borrows of the slot, and of the slots that hold what is borrowed
     /// from it, unretained: none where one of these is read some other way.
-    static fn reads(_ slot: AllocStackInst, _ slots: AllocStackInst[], _ uses: Uses, _ switches: BlockSwitches) -> Set<SilInstruction>? {
+    static fn reads(_ slot: AllocStackInst, _ held: HeldIn) -> Set<SilInstruction>? {
         var reads = Set<SilInstruction>()
         var holders = [slot]
         var i = 0
         while i < holders.count {
-            for user in uses.of(holders[i]) {
+            for user in held.uses.of(holders[i]) {
                 if user is LoadBorrowInst {
                     reads.insert(user)
                 } else if !(user is StoreInst || user is DestroyAddrInst || user is DeallocStackInst) {
@@ -165,18 +176,8 @@ public final class BorrowLocals: SilFunctionPass {
                 }
             }
 
-            for other in slots where other.unmanaged && !holders.contains(where: { h in h === other }) {
-                for user in uses.of(other) {
-                    guard let store = user as? StoreInst, store.address === other else {
-                        continue
-                    }
-
-                    // One whose keeper is not known is some other pass's, of what is no slot's.
-                    if let kept = KeptBy.of(store.value, switches), kept.contains(where: { k in k === holders[i] }) {
-                        holders.append(other)
-                        break
-                    }
-                }
+            for other in held.kept[holders[i]] ?? [] where !holders.contains(where: { h in h === other }) {
+                holders.append(other)
             }
 
             i += 1
@@ -228,18 +229,22 @@ public final class BorrowLocals: SilFunctionPass {
     /// True when no keeper is written between the copy and the store, nor
     /// on any path from the store to a read of the binding, nor from there
     /// to where the borrow it makes ends: 'use(n, if c { p = none; 1 } else
-    /// { 2 })'. A forward analysis of "a keeper may have changed since the
-    /// binding was stored", true at the entry, where nothing is stored yet.
-    static fn unchanged(_ function: SilFunction, _ store: StoreInst, _ copy: CopyValueInst, _ keepers: SilValue[], _ reads: Set<SilInstruction>, _ switches: BlockSwitches) -> Bool {
-        for read in reads where !BorrowLocals.keptWhileRead(read, keepers) {
+    /// { 2 })'. Asked back from each read, over the blocks between it and the
+    /// store alone (#1938): a way back that comes to a write, or to the
+    /// entry, where nothing is stored yet, before the store is one on which a
+    /// keeper may have changed since the binding was stored.
+    static fn unchanged(_ edits: FunctionEdits, _ store: StoreInst, _ copy: CopyValueInst, _ keepers: SilValue[], _ reads: Set<SilInstruction>, _ switches: BlockSwitches) -> Bool {
+        for read in reads where !BorrowLocals.keptWhileRead(read, keepers, edits) {
             return false
         }
 
         // Nor does the borrow end before the store, which would then store
         // what it no longer borrows: the copy outlived it.
         let instructions = store.block!.instructions
-        var i = SilEdit.indexOf(instructions, copy) + 1
-        while i < SilEdit.indexOf(instructions, store) {
+        var i = edits.index(copy, in: store.block!) + 1
+        let at = edits.index(store)
+        while i < at {
+            edits.work += 1
             if BorrowLocals.writes(instructions[i], keepers) {
                 return false
             }
@@ -251,68 +256,61 @@ public final class BorrowLocals: SilFunctionPass {
             i += 1
         }
 
-        let order = SilVerifier.reversePostorder(function)
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in order {
-            predecessors[block] = []
-        }
-
-        for block in order {
-            for successor in block.successors {
-                predecessors[successor, default: []].append(block)
-            }
-        }
-
-        // Grows from false to a fixed point; then each read is checked.
-        var failed = false
-        var changedOut: Dictionary<SilBlock, Bool> = [:]
-        for block in order {
-            changedOut[block] = false
-        }
-
-        fn walk(_ block: SilBlock, check: Bool) -> Bool {
-            var changed = block === function.entry || (predecessors[block] ?? []).contains(where: { p in changedOut[p] ?? false })
-            for instruction in block.instructions {
+        // Whether, on the ways back from the block's instruction at 'end', a write comes before the store.
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[] = []
+        fn isKept(_ block: SilBlock, _ end: Int) -> Bool {
+            var k = end - 1
+            while k >= 0 {
+                let instruction = block.instructions[k]
+                edits.work += 1
                 if instruction === store {
-                    changed = false
-                } else if BorrowLocals.writes(instruction, keepers) {
-                    changed = true
-                } else if check && changed && reads.contains(instruction) {
-                    failed = true
+                    return true
                 }
+
+                if BorrowLocals.writes(instruction, keepers) {
+                    return false
+                }
+
+                k -= 1
             }
 
-            return changed
+            if block === edits.function.entry {
+                return false
+            }
+
+            for before in edits.predecessors[block] ?? [] where edits.dominators.reaches(before) && seen.insert(before) {
+                pending.append(before)
+            }
+
+            return true
         }
 
-        var again = true
-        while again {
-            again = false
-            for block in order {
-                let changed = walk(block, check: false)
-                if changed != (changedOut[block] ?? false) {
-                    changedOut[block] = changed
-                    again = true
-                }
+        for read in reads where edits.dominators.reaches(read.block!) {
+            if !isKept(read.block!, edits.index(read)) {
+                return false
             }
         }
 
-        for block in order {
-            _ = walk(block, check: true)
+        while let block = pending.popLast() {
+            if !isKept(block, block.instructions.count) {
+                return false
+            }
         }
 
-        return !failed
+        return true
     }
 
     /// Whether no keeper is written from a borrow of the binding to its ends.
-    static fn keptWhileRead(_ read: SilInstruction, _ keepers: SilValue[]) -> Bool {
+    static fn keptWhileRead(_ read: SilInstruction, _ keepers: SilValue[], _ edits: FunctionEdits) -> Bool {
         var seen = Set<SilBlock>()
-        var pending = [(block: read.block!, start: SilEdit.indexOf(read.block!.instructions, read) + 1)]
+        var pending = [(block: read.block!, start: edits.index(read) + 1)]
         while let from = pending.popLast() {
             var open = true
             var i = from.start
             while open && i < from.block.instructions.count {
                 let instruction = from.block.instructions[i]
+                edits.work += 1
                 if let end = instruction as? EndBorrowInst, end.borrowed === read {
                     open = false
                 } else if BorrowLocals.writes(instruction, keepers) {
@@ -330,6 +328,66 @@ public final class BorrowLocals: SilFunctionPass {
         }
 
         return true
+    }
+}
+
+/// The slots of a function that hold a value unretained, by what keeps it
+/// alive, and what is asked of a slot for each that borrows from it: found
+/// once, of the uses the pass began with.
+final class HeldIn {
+    let uses: Uses
+    let switches: BlockSwitches
+
+    /// How many uses were looked at.
+    var work: Int = 0
+
+    /// For each keeper, the slots that hold what it keeps.
+    var kept: Dictionary<SilValue, AllocStackInst[]> = [:]
+    var locals: Dictionary<AllocStackInst, Bool> = [:]
+    var stored: Dictionary<AllocStackInst, StoreInst[]> = [:]
+
+    init(_ uses: Uses, _ switches: BlockSwitches) {
+        self.uses = uses
+        self.switches = switches
+    }
+
+    /// The slot holds what it does unretained, from here on.
+    fn add(_ slot: AllocStackInst) {
+        var keepers = Set<SilValue>()
+        for store in stores(slot) where store.address === slot {
+            // One whose keeper is not known is some other pass's, of what is no slot's.
+            for keeper in KeptBy.of(store.value, switches) ?? [] where keepers.insert(keeper) {
+                kept[keeper, default: []].append(slot)
+            }
+        }
+    }
+
+    fn stores(_ slot: AllocStackInst) -> StoreInst[] {
+        if let known = stored[slot] {
+            return known
+        }
+
+        var found: StoreInst[] = []
+        for user in uses.of(slot) {
+            work += 1
+            if let store = user as? StoreInst {
+                found.append(store)
+            }
+        }
+
+        stored[slot] = found
+        return found
+    }
+
+    fn isLocal(_ slot: AllocStackInst) -> Bool {
+        if let known = locals[slot] {
+            return known
+        }
+
+        work += uses.of(slot).count
+        let made = BorrowLocals.local(slot, uses)
+        locals[slot] = made
+        return made
     }
 }
 

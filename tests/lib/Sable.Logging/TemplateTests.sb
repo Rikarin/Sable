@@ -7,6 +7,7 @@ import Sable.Diagnostics
 import Sable.Logging
 import Sable.Serialize.Json
 import Sable.Testing
+import Sable.Text
 
 @test
 fn aTemplateHasItsHoles() {
@@ -86,4 +87,58 @@ fn aValueRoundTripsThroughJson() {
 fn scalarsAreScalars() {
     expect(LogValue.Int(1).isScalar && LogValue.Text("").isScalar && LogValue.Null.isScalar)
     expect(!LogValue.Sequence([]).isScalar && !LogValue.Dictionary([]).isScalar)
+}
+
+fn allocations(_ work: () -> Void) -> Int {
+    let before = Runtime.allocationCount()
+    work()
+    return Runtime.allocationCount() - before
+}
+
+// #4135: the first thousand templates were kept for good, and no other was.
+@test
+fn theCacheMakesRoomForTheTemplatesInUse() {
+    let used = "In use {A}"
+    _ = MessageTemplate.parse(used)
+    for i in 0..<3000 {
+        _ = MessageTemplate.parse("Template \(i) of {Many}")
+        // Asked for all the while, it is not parsed again.
+        if i % 100 == 0 {
+            expect(allocations { _ = MessageTemplate.parse(used) } < 5, "after \(i)")
+        }
+    }
+
+    for text in ["New {A}", "New too"] {
+        let first = MessageTemplate.parse(text)
+        expect(allocations { _ = MessageTemplate.parse(text) } == 0 && MessageTemplate.parse(text) == first)
+    }
+}
+
+@test
+fn messagesOfALoggerLeaveTheTemplatesWhereTheyAre() {
+    let pipeline = LoggerConfiguration().writeTo(InMemoryEventSink()).create()
+    let logger = Logger("Orders", sinks: [pipeline.sink])
+    let text = "Kept through messages {A}"
+    _ = MessageTemplate.parse(text)
+    for i in 0..<1500 {
+        logger.info("user \(i) signed in")
+        _ = ClefFormatter.parse("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"line \(i)\"}")
+    }
+
+    expect(allocations { _ = MessageTemplate.parse(text) } == 0)
+    _ = MessageTemplate.parse("Kept after messages {A}")
+    expect(allocations { _ = MessageTemplate.parse("Kept after messages {A}") } == 0)
+}
+
+@test(arguments: ["", "plain", "{x}", "{{x}} and }", "a\nb {", "{N} of {M}"])
+fn aMessageIsATemplateOfNoHoles(_ message: String) {
+    let made = MessageTemplate(message: message)
+    let parsed = MessageTemplate(message.replacing("{", with: "{{").replacing("}", with: "}}"))
+    expect(made == parsed && made.tokens == parsed.tokens && made.holes.isEmpty && made.names.isEmpty)
+    let properties = [LogProperty("N", .Int(1))]
+    expect(made.render(properties) == message && parsed.render(properties) == message)
+    let (line, other) = (TextBuilder(), TextBuilder())
+    made.writeLine(properties, into: line)
+    parsed.writeLine(properties, into: other)
+    expect(line.build() == other.build())
 }

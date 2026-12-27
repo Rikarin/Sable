@@ -470,3 +470,86 @@ fn aWidthNoTextHasIsRefusedAtOnce() {
         _ = 7.format(spec)
     }
 }
+
+/// The digits of a text rounded to so many, half to even, as '.Ne' has them:
+/// from one that writes every digit the float has.
+fn roundedByHand(_ exact: String, _ count: Int) -> String {
+    let mark = exact.utf8.firstIndex(of: 0x65)!
+    var digits = exact.slice(from: 0, to: mark).utf8.filter { $0 != 0x2E }.map { Int($0) - 48 }
+    var exponent = exact.slice(from: mark + 1, to: exact.utf8Count).toInt()!
+    let rest = digits[count...].toArray()
+    digits = digits[0..<count].toArray()
+    let above = rest[0] > 5 || rest[0] == 5 && (rest[1...].contains { $0 != 0 } || digits[count - 1] % 2 == 1)
+    if above {
+        var i = count - 1
+        while i >= 0 && digits[i] == 9 {
+            digits[i] = 0
+            i -= 1
+        }
+
+        if i >= 0 {
+            digits[i] += 1
+        } else {
+            digits[0] = 1
+            exponent += 1
+        }
+    }
+
+    let fraction = digits[1...].map { "\($0)" }.joined("")
+    let size = exponent < 0 ? 0 - exponent : exponent
+    return "\(digits[0])\(count > 1 ? "." : "")\(fraction)e\(exponent < 0 ? "-" : "+")\(size < 10 ? "0" : "")\(size)"
+}
+
+// #3218: up to seventeen digits are worked out without the float's exact ones.
+@test
+fn digitsAreTheNearestToTheFloat() {
+    var random = SeededRandomNumberGenerator(seed: 3218)
+    var values: F64[] = [5e-324, 2.2250738585072014e-308, .greatestFiniteMagnitude, 1e22, 1e23, 9.5, 0.95, 2.5, 3.5, 0.125, 9.9999999999999982e22, 1.5e-5, 999999.5]
+    for i in 0..<400 {
+        values.append(i % 2 == 0 ? .fromBits(random.next() >> 1) : F64(random.next(upperBound: 1 << 20)) / 64 * (i % 4 == 1 ? 1 : 1e18))
+    }
+
+    for value in values where value.isFinite && value > 0 {
+        let exact = "\(value:.800e)"
+        for count in 1...19 {
+            var spec = FormatSpec()
+            spec.kind = .Exponent
+            spec.precision = count - 1
+            let wanted = roundedByHand(exact, count)
+            expect(value.format(spec) == wanted, "\(value) to \(count): \(value.format(spec)) for \(wanted)")
+        }
+    }
+}
+
+@test(arguments: [
+    (0.0, ".3e", "0.000e+00"), (-0.0, ".2g", "-0"), (0.0, "#.3g", "0.00"), (12345.678, ".6g", "12345.7"), (1e-5, ".3g", "1e-05"),
+    (0.00012345, ".3G", "0.000123"), (0.0001, "#.17g", "0.00010000000000000000"), (123456789.0, ".3G", "1.23E+08"), (99.95, ".3g", "100"),
+    (999.5, ".3g", "1e+03"), (1.5, ">12.2e", "    1.50e+00"), (1234567.0, "012,.7g", "0,001,234,567"), (-1.5, "*^+11.0e", "**-2e+00***"),
+    (F64.infinity, ".3e", "inf"), (-F64.infinity, ".3G", "-INF"), (F64.nan, ".3g", "nan"), (1.5, ".0g", "2"), (1e300, ".18e", "1.000000000000000053e+300"),
+])
+fn digitsAreLaidOutAsTheSpecSays(_ value: F64, _ text: String, _ wanted: String) {
+    let spec = try! FormatSpec.parse(text)
+    let whole = value.format(spec)
+    var buffer = unsafe { StringWriter.allocate(capacity: 4) }
+    buffer.append(byte: 0x7C)
+    value.format(spec, into: &buffer)
+    let appended = unsafe { buffer.finish() }
+    expect(whole == wanted && appended == "|" + wanted, "\(text): \(whole), \(appended)")
+}
+
+@test(arguments: [1.5, 12345.678, 0.1, 1e300, 1e-300])
+fn digitsTakeNoMoreThanTheirText(_ value: F64) {
+    for text in [".3e", ".6g", ".16E"] {
+        let spec = try! FormatSpec.parse(text)
+        let before = Runtime.allocationCount()
+        let made = value.format(spec)
+        let taken = Runtime.allocationCount() - before
+        expect(taken <= 2 && !made.isEmpty, "\(text): \(taken)")
+    }
+
+    // Every digit: the limbs, and the few texts that are made of them.
+    let before = Runtime.allocationCount()
+    let made = "\(value:.300e)"
+    let taken = Runtime.allocationCount() - before
+    expect(taken <= 24 && made.utf8Count > 300, "all of them: \(taken)")
+}

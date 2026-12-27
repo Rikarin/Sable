@@ -190,8 +190,8 @@ public enum Calendar {
         return match self {
             case .Gregorian, .Buddhist, .Japanese, .Roc => gregorianDate(self, date)
             case .Hebrew                                => hebrewDate(days)
-            case .Islamic, .IslamicRgsa                 => islamicDate(self, days, islamicFirstYear, islamicLastYear, islamicFirstDay, islamicYears, civilEpoch)
-            case .IslamicUmmAlQura                      => islamicDate(self, days, umalquraFirstYear, umalquraLastYear, umalquraFirstDay, umalquraYears, civilEpoch)
+            case .Islamic, .IslamicRgsa                 => islamicDate(self, days, islamicFirstYear, islamicLastYear, civilEpoch)
+            case .IslamicUmmAlQura                      => islamicDate(self, days, umalquraFirstYear, umalquraLastYear, civilEpoch)
             case .IslamicCivil                          => islamicCivilDate(self, days, civilEpoch)
             case .IslamicTbla                           => islamicCivilDate(self, days, civilEpoch - 1)
             case .Coptic, .Ethiopic, .EthiopicAmeteAlem => copticDate(self, days)
@@ -224,6 +224,21 @@ public enum Calendar {
         }
 
         return counted.era == era && counted.year == year ? found : none
+    }
+
+    /// The day the calendar's date names, by its year counted on through the
+    /// eras (`CalendarDate.extendedYear`), which arithmetic wants: none where
+    /// there is no such day, or more than a million years from the
+    /// calendar's first.
+    ///
+    /// ```sable
+    /// assert(Calendar.Japanese.date(extendedYear: 2019, month: 4, day: 30) == Date.of(year: 2019, month: 4, day: 30)!)
+    /// // Adar I is only in a leap year.
+    /// assert(Calendar.Hebrew.date(extendedYear: 5787, month: 6, day: 1) != none)
+    /// assert(Calendar.Hebrew.date(extendedYear: 5786, month: 6, day: 1) == none)
+    /// ```
+    public fn date(extendedYear: Int, month: Int, isLeapMonth: Bool = false, day: Int) -> Date? {
+        return self.day(extendedYear, month, isLeapMonth, day)?.0
     }
 
     /// The year of the era counted on through the eras
@@ -286,8 +301,8 @@ public enum Calendar {
             case .Gregorian, .Japanese, .Roc   => Date.of(year: year, month: month, day: 1)?.daysSinceEpoch
             case .Buddhist                     => Date.of(year: year - 543, month: month, day: 1)?.daysSinceEpoch
             case .Hebrew                       => hebrewMonthStart(year, month)
-            case .Islamic, .IslamicRgsa        => islamicMonthStart(year, month, islamicFirstYear, islamicLastYear, islamicFirstDay, islamicYears, civilEpoch)
-            case .IslamicUmmAlQura             => islamicMonthStart(year, month, umalquraFirstYear, umalquraLastYear, umalquraFirstDay, umalquraYears, civilEpoch)
+            case .Islamic, .IslamicRgsa        => islamicMonthStart(year, month, islamicFirstYear, islamicLastYear, civilEpoch)
+            case .IslamicUmmAlQura             => islamicMonthStart(year, month, umalquraFirstYear, umalquraLastYear, civilEpoch)
             case .IslamicCivil                 => civilMonthStart(year, month, civilEpoch)
             case .IslamicTbla                  => civilMonthStart(year, month, civilEpoch - 1)
             case .Coptic                       => copticDays(year, month, 1, copticEpoch)
@@ -296,6 +311,32 @@ public enum Calendar {
             case .Persian                      => month > 12 ? none : persianNewYear(year) + persianMonthDays(month - 1)
             case .Chinese, .Dangi              => chineseMonthStart(self, year - chineseEpoch(self), month, leap)
         }
+    }
+}
+
+extension Calendar {
+    /// The year, counted on through the eras, that begins in the Gregorian
+    /// year (`CalendarDate.relatedYear`): the first of the two Islamic years
+    /// that may.
+    fn extendedYear(related: Int) -> Int? {
+        if related < -mostCalendarYears || related > mostCalendarYears {
+            return none
+        }
+
+        if isChinese {
+            return related + chineseEpoch(self)
+        }
+
+        // The year its last day is in began in it, or the one before did.
+        let last = self.date(Date.of(year: related, month: 12, day: 31)!)
+        let before = last.dayOfYear > 365 ? none : self.day(last.extendedYear - 1, 1, false, 1)
+        if let (_, counted) = before {
+            if counted.relatedYear == related {
+                return counted.extendedYear
+            }
+        }
+
+        return last.relatedYear == related ? last.extendedYear : none
     }
 }
 
@@ -386,10 +427,153 @@ public struct CalendarDate {
     /// from their first cycle.
     public let extendedYear: Int
 
-    /// The Gregorian year the year begins in, in the Chinese calendars; the
-    /// date's Gregorian year in the others.
+    /// The Gregorian year the year begins in, the same for all its days (UTS
+    /// #35's `r`): 2026 for the Hebrew year 5787, which began in September
+    /// 2026. An Islamic year is shorter than a Gregorian, and two may begin
+    /// in one.
     public let relatedYear: Int
 }
+
+extension CalendarDate {
+    /// The day it is: what `Calendar.date(_:)` counted.
+    ///
+    /// ```sable
+    /// let day = Date.of(year: 2026, month: 12, day: 17)!
+    /// assert(Calendar.Hebrew.date(day).date == day)
+    /// ```
+    public var date: Date => .fromDaysSinceEpoch(calendar.monthStart(extendedYear, month, isLeapMonth)! + day - 1)
+
+    /// The days of the year: 353 to 355 or 383 to 385 in the Hebrew and
+    /// Chinese calendars, 354 or 355 in the Islamic, 365 or 366 in the
+    /// others.
+    ///
+    /// ```sable
+    /// assert(Calendar.Hebrew.date(Date.of(year: 2026, month: 12, day: 17)!).daysInYear == 385)
+    /// ```
+    public var daysInYear: Int {
+        get {
+            return match calendar {
+                case .Gregorian, .Buddhist, .Japanese, .Roc => date.daysInYear
+                case _                                      => calendar.monthStart(extendedYear + 1, 1, false)! - calendar.monthStart(extendedYear, 1, false)!
+            }
+        }
+    }
+
+    /// Whether the year is longer than a common one: by a month in the
+    /// Hebrew and Chinese calendars, by a day in the others.
+    ///
+    /// ```sable
+    /// assert(Calendar.Hebrew.date(Date.of(year: 2026, month: 12, day: 17)!).isInLeapYear)
+    /// assert(!Calendar.Persian.date(Date.of(year: 2026, month: 12, day: 17)!).isInLeapYear)
+    /// ```
+    public var isInLeapYear: Bool {
+        get {
+            return match calendar {
+                case .Hebrew, .Chinese, .Dangi                                              => monthsInYear == 13
+                case .Islamic, .IslamicCivil, .IslamicRgsa, .IslamicTbla, .IslamicUmmAlQura => daysInYear > 354
+                case _                                                                      => daysInYear > 365
+            }
+        }
+    }
+
+    /// The first day of the month.
+    public var firstDayOfMonth: CalendarDate => calendar.date(date.adding(days: 1 - day))
+
+    /// The first day of the year. In the Japanese calendar it may be of the
+    /// era before.
+    ///
+    /// ```sable
+    /// // The months of a Hebrew leap year, Adar I (6) among them.
+    /// let first = Calendar.Hebrew.date(Date.of(year: 2026, month: 12, day: 17)!).firstDayOfYear
+    /// var months: Int[] = []
+    /// for i in 0..<first.monthsInYear {
+    ///     months.append(first.adding(months: i).month)
+    /// }
+    /// assert(months == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+    /// ```
+    public var firstDayOfYear: CalendarDate => calendar.date(date.adding(days: 1 - dayOfYear))
+
+    /// The date so many months on, or back, leap months counted; the day
+    /// kept but clamped to the last of a shorter month, as `Date`'s is.
+    ///
+    /// ```sable
+    /// // From the sixth Chinese month of 2025 to its leap month, and on.
+    /// let sixth = Calendar.Chinese.date(Date.of(year: 2025, month: 7, day: 1)!)
+    /// assert(sixth.month == 6 && !sixth.isLeapMonth)
+    /// assert(sixth.adding(months: 1).month == 6 && sixth.adding(months: 1).isLeapMonth)
+    /// assert(sixth.adding(months: 2).month == 7)
+    /// ```
+    public fn adding(months: Int) -> CalendarDate {
+        if months == 0 {
+            return self
+        }
+
+        // Ends the program where the day is far outside what a Date has.
+        let _reached = date.adding(days: months.saturatingMul(28))
+        match calendar {
+            case .Gregorian, .Buddhist, .Japanese, .Roc => { return calendar.date(date.adding(months: months)) }
+            case .Chinese, .Dangi => {
+                // Each month begins within two days of a mean new moon: the
+                // months are counted by its number.
+                let moon = Int((F64(date.daysSinceEpoch - day + 1 - meanNewMoon) / meanMonth).rounded()) + months
+                let middle = meanNewMoon + Int((F64(moon) * meanMonth).rounded()) + 14
+                let found = chineseDate(calendar, middle)
+                return clamped(middle - found.day + 1)
+            }
+            case .Hebrew => {
+                // Months since the first of the year 1, 235 in 19 years.
+                let place = month > 6 && !hebrewIsLeap(extendedYear) ? month - 2 : month - 1
+                let total = (235 * extendedYear - 234).divFloor(19) + place + months
+                let year = (19 * total + 252).divFloor(235)
+                let left = total - (235 * year - 234).divFloor(19)
+                return clamped(hebrewMonthStart(year, left >= 5 && !hebrewIsLeap(year) ? left + 2 : left + 1)!)
+            }
+            case _ => {
+                let total = extendedYear * monthsInYear + month - 1 + months
+                return clamped(calendar.monthStart(total.divFloor(monthsInYear), total.remEuclid(monthsInYear) + 1, false)!)
+            }
+        }
+    }
+
+    /// The date so many years on, or back: the month of the same number, and
+    /// the day clamped to its last. For a leap month the year has not, it is
+    /// the Chinese month the leap month follows, and Adar for the Hebrew
+    /// Adar I.
+    ///
+    /// ```sable
+    /// let adar = Calendar.Hebrew.date(era: 0, year: 5787, month: 6, day: 30)!
+    /// let next = Calendar.Hebrew.date(adar).adding(years: 1)
+    /// assert(next.year == 5788 && next.month == 7 && next.day == 29)
+    /// ```
+    public fn adding(years: Int) -> CalendarDate {
+        if years == 0 {
+            return self
+        }
+
+        let _reached = date.adding(days: years.saturatingMul(350))
+        match calendar {
+            case .Gregorian, .Buddhist, .Japanese, .Roc => { return calendar.date(date.adding(years: years)) }
+            case _ => {
+                let year = extendedYear + years
+                if let start = calendar.monthStart(year, month, isLeapMonth) {
+                    return clamped(start)
+                }
+
+                return clamped(calendar.monthStart(year, isLeapMonth ? month : month + 1, false)!)
+            }
+        }
+    }
+
+    /// The day of this date's number in the month that begins on a day, or
+    /// the month's last.
+    fn clamped(_ start: Int) -> CalendarDate {
+        let first = calendar.date(.fromDaysSinceEpoch(start))
+        return calendar.date(.fromDaysSinceEpoch(start + (day > first.daysInMonth ? first.daysInMonth : day) - 1))
+    }
+}
+
+/// The day of a mean new moon, since 1970-01-01: 6 January 2000.
+const meanNewMoon = 10962
 
 // ---- The Gregorian calendar's months -----------------------------------------
 
@@ -511,7 +695,7 @@ fn hebrewDate(_ days: Int) -> CalendarDate {
         daysInMonth: hebrewMonthLength(year, month, length),
         monthsInYear: hebrewIsLeap(year) ? 13 : 12,
         extendedYear: year,
-        relatedYear: Date.fromDaysSinceEpoch(days).year,
+        relatedYear: gregorianYear(start),
     )
 }
 
@@ -577,7 +761,7 @@ fn islamicFields(_ calendar: Calendar, _ year: Int, _ month: Int, _ day: Int, _ 
         daysInMonth: length,
         monthsInYear: 12,
         extendedYear: year,
-        relatedYear: Date.fromDaysSinceEpoch(days).year,
+        relatedYear: gregorianYear(days - dayOfYear + 1),
     )
 }
 
@@ -663,7 +847,7 @@ fn lunarYearOf(_ table: LunarYears, _ days: Int) -> Int? {
     return low
 }
 
-fn islamicDate(_ calendar: Calendar, _ days: Int, _ first: Int, _ last: Int, _ firstDay: Int, _ table: String, _ epoch: Int) -> CalendarDate {
+fn islamicDate(_ calendar: Calendar, _ days: Int, _ first: Int, _ last: Int, _ epoch: Int) -> CalendarDate {
     let years = lunarTable(first == islamicFirstYear ? 0 : 1)
     guard let place = lunarYearOf(years, days) else {
         // The civil calendar, whose year before the table ends where the
@@ -704,7 +888,7 @@ fn islamicDate(_ calendar: Calendar, _ days: Int, _ first: Int, _ last: Int, _ f
     return islamicFields(calendar, first + place, month + 1, left + 1, days - years.starts[place] + 1, length, days)
 }
 
-fn islamicMonthStart(_ year: Int, _ month: Int, _ first: Int, _ last: Int, _ firstDay: Int, _ table: String, _ epoch: Int) -> Int? {
+fn islamicMonthStart(_ year: Int, _ month: Int, _ first: Int, _ last: Int, _ epoch: Int) -> Int? {
     if month > 12 {
         return none
     }
@@ -773,7 +957,7 @@ fn copticDate(_ calendar: Calendar, _ days: Int) -> CalendarDate {
         daysInMonth: month < 12 ? 30 : (leap ? 6 : 5),
         monthsInYear: 13,
         extendedYear: year,
-        relatedYear: Date.fromDaysSinceEpoch(days).year,
+        relatedYear: gregorianYear(days - dayOfYear),
     )
 }
 
@@ -834,7 +1018,7 @@ fn indianDate(_ date: Date) -> CalendarDate {
         daysInMonth: indianMonthLength(year, month),
         monthsInYear: 12,
         extendedYear: year,
-        relatedYear: date.year,
+        relatedYear: year + 78,
     )
 }
 
@@ -886,7 +1070,7 @@ fn persianDate(_ days: Int) -> CalendarDate {
         daysInMonth: month < 6 ? 31 : (month < 11 ? 30 : length - 336),
         monthsInYear: 12,
         extendedYear: year,
-        relatedYear: Date.fromDaysSinceEpoch(days).year,
+        relatedYear: gregorianYear(days - dayOfYear),
     )
 }
 

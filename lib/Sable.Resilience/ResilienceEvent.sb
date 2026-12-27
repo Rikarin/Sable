@@ -10,7 +10,8 @@ import Sable.Time
 /// `Chaos.OnFault`, `Chaos.OnLatency` and `Chaos.OnOutcome`.
 ///
 /// Each is given to the builder's `onEvent` listener, added to the current
-/// span (`Tracing.currentSpan`) as an event of that name, and counted in the
+/// span (`Tracing.currentSpan`) as an event of that name, with its error's
+/// type as `error.type`, and counted in the
 /// builder's meter, if it has one, as `resilience.strategy.events`, by
 /// `pipeline.name`, `strategy.name` and `event.name`; the meter also has
 /// `resilience.pipeline.duration`, in seconds, by `pipeline.name` and
@@ -33,8 +34,11 @@ import Sable.Time
 /// assert(await slow.value == none)
 /// assert(events.withLock { $0[0].name } == "OnTimeout")
 /// ```
-@derive(Equatable, Debug)
-public struct ResilienceEvent: Sendable {
+///
+/// Two are equal that say the same but for the error, which not every error
+/// can be asked.
+@derive(Debug)
+public struct ResilienceEvent: Equatable, Sendable {
     /// The pipeline's name.
     public let pipeline: String
 
@@ -54,12 +58,37 @@ public struct ResilienceEvent: Sendable {
     /// might give a permit.
     public let duration: Duration?
 
-    public init(pipeline: String, strategy: String, name: String, attempt: Int = 0, duration: Duration? = none) {
+    /// The error that is the reason of it: what the attempt threw that is
+    /// retried, hedged or fallen back from, or that opened the circuit; none
+    /// where that was a value (which `RetryOptions`'s `onRetry` is given), or
+    /// a hedged attempt starts because the one before is slow.
+    ///
+    /// ```sable
+    /// let reasons = Mutex<String[]>([])
+    /// let pipeline = ResiliencePipelineBuilder<Int>(name: "orders", clock: TestClock())
+    ///     .addRetry(RetryOptions(maxRetryAttempts: 1, delay: .zero))
+    ///     .onEvent { event in
+    ///         if let error = event.error {
+    ///             reasons.withLock { $0.append("\(event.name) because of \(error)") }
+    ///         }
+    ///     }
+    ///     .build()
+    /// _ = await pipeline.executeOutcome { throw CircuitBreakerError.Isolated }
+    /// assert(reasons.withLock { $0 } == ["OnRetry because of \(CircuitBreakerError.Isolated)"])
+    /// ```
+    public let error: (any Error)?
+
+    public init(pipeline: String, strategy: String, name: String, attempt: Int = 0, duration: Duration? = none, error: (any Error)? = none) {
         self.pipeline = pipeline
         self.strategy = strategy
         self.name = name
         self.attempt = attempt
         self.duration = duration
+        self.error = error
+    }
+
+    public operator == (a: ResilienceEvent, b: ResilienceEvent) -> Bool {
+        return a.pipeline == b.pipeline && a.strategy == b.strategy && a.name == b.name && a.attempt == b.attempt && a.duration == b.duration
     }
 }
 
@@ -93,13 +122,18 @@ final class Telemetry: Sendable {
         }
     }
 
-    fn report(_ strategy: String, _ name: String, attempt: Int = 0, duration: Duration? = none) {
-        let event = ResilienceEvent(pipeline: pipeline, strategy: strategy, name: name, attempt: attempt, duration: duration)
+    fn report(_ strategy: String, _ name: String, attempt: Int = 0, duration: Duration? = none, error: (any Error)? = none) {
+        let event = ResilienceEvent(pipeline: pipeline, strategy: strategy, name: name, attempt: attempt, duration: duration, error: error)
         if let events = events {
             events.add(1, [KeyValue("pipeline.name", pipeline), KeyValue("strategy.name", strategy), KeyValue("event.name", name)])
         }
 
-        Tracing.currentSpan.addEvent(name, [KeyValue("pipeline.name", pipeline), KeyValue("strategy.name", strategy), KeyValue("attempt", attempt)])
+        var attributes = [KeyValue("pipeline.name", pipeline), KeyValue("strategy.name", strategy), KeyValue("attempt", attempt)]
+        if let error = error {
+            attributes.append(KeyValue("error.type", type(of: error).name))
+        }
+
+        Tracing.currentSpan.addEvent(name, attributes)
         listener.hear(event)
     }
 

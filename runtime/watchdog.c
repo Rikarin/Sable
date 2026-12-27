@@ -72,7 +72,8 @@ static void print_waiting_tasks(void) {
 // thread 'main' is on is told by 'main', which always has one (#3390).
 static int watchdog_shown, watchdog_idle;
 
-static void print_thread_frames(void **frames, int count) {
+static void print_thread_frames(void **frames, int count, bool waits) {
+    (void)waits;
     static char lines[BACKTRACE_DEPTH][600];
     bool program = false;
     for (int i = 0; i < count; i++) {

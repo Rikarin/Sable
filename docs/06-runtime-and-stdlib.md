@@ -1188,9 +1188,11 @@ these it met (`2` also says each instance a unit makes).
   (the SIMD scalars), so the library's archive has them all (**prepared**
   instances, `SilUnitInfo.Prepared`, listed in its interface), and a program
   makes none.
-- *Move-only types* (`~Copyable` parameters, `@noncopy`): a value is never
-  where two owners could read it, which the convention — the caller keeps
-  what it passes — is made of.
+- *Move-only types* (`@noncopy`): a value is never where two owners could read
+  it, which the convention — the caller keeps what it passes — is made of. A
+  `~Copyable` parameter does not stand in the way: `Box<T: ~Copyable>` is laid
+  out and its members compiled once for the types that can be copied, which are
+  all that arrive there.
 - *A type with a layout or a deinit of its own rules*: a struct with a
   deinit, `@packed`, `@align`, `@inline_layout`, a union with an `indirect`
   case.
@@ -1329,7 +1331,9 @@ existential tell of what it holds, where that is a value of a `Reflectable`
 type: `Reflectable.mirror()`, a requirement every such type has from its
 extension, is the value's own `Mirror` (as `Mirror<any Any>`), which the
 compiler asks for when a `Reflect` member is given an existential
-(`Reflect.heldCaseName` and the others). Any other value is the existential
+(`Reflect.heldCaseName` and the others). Its type's name, its kind and its case
+are asked of `Reflectable.mirrorOutline()`, which writes out none of its parts,
+and `Mirror(of:)` takes the one mirror as it is (#3225). Any other value is the existential
 as before: `existential`, `any Any`. Only an existential given directly is
 looked into. Its description is another matter: `print`, a hole, `?` and
 `Reflect.describe` of an existential, alone or a part of a value, write out
@@ -1580,8 +1584,12 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     (UTF-8 sixteen bytes a step) and transcoded a chunk at
                     a time (OperationStatus, Utf8Decoder, Utf16Decoder);
                     normalization
-                    (NFC, NFD, NFKC, NFKD); grapheme clusters, words and
+                    (NFC, NFD, NFKC, NFKD); grapheme clusters, from either
+                    end (graphemes.reversed(), graphemeStart(before:)),
+                    words and
                     sentences (UAX #29) and line breaks (UAX #14), each
+                    found as it is asked for, of a String or a piece of
+                    one, and
                     passing the UCD's conformance tests, from tables
                     tools/unicode-tables.py generates (Unicode 16);
                     formatting, Regex (Rust's and RE2's syntax, Unicode
@@ -1590,9 +1598,14 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     start, a PikeVM for its groups — linear in the text;
                     a backtracker on request, for back references and
                     lookaround; a Pattern, so String's searches take one;
-                    RegexSet),
+                    RegexSet; a turn of a
+                    repeat that matches
+                    nothing ends it, as in
+                    Perl),
                     TextBuilder (a UTF-8 buffer and chunks: characters and
-                    integers encoded in place, edits that cut one chunk,
+                    integers encoded in place, a part of a text or a
+                    character repeated copied in; the end read and cut
+                    where it is, edits that write a few KB around them,
                     replace in one vectorized pass; at parity with .NET's
                     StringBuilder); Base64 (standard and URL-safe, padded
                     or not, streamed by Base64Encoder/Base64Decoder),
@@ -2572,6 +2585,9 @@ fn digest(_ b: Bencher, _ size: Int) {
 A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
 
 - `assert`, `assertEqual`, `assertEqualText` and `fail` end it, saying why.
+  Two texts of several lines, a snapshot's too, are shown as the lines that
+  differ and three either side: a mark says how many equal ones are left out,
+  and which, and a last line with no line break is said to have none.
   `expect(condition)` fails it and goes on, so that one run says all that does
   not hold; `require(condition)` fails it and ends it, and `require(optional)`
   gives the value there is. Both say what the condition was written as and
@@ -2625,8 +2641,10 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   generator (docs/08) as Sable has no run-time proxies. Its `on` names the
   calls of a member that `Matcher`s match — `.any` (the default), `.equal(x)`,
   `.matching { … }`, `.equivalent(to:)`, `.not(m)`; or values alone, where
-  every parameter is Equatable — to stub them, `.returns(v)`, `.throwing(e)`,
-  `.does { arguments in … }` (which may wait), answered in turn, the last
+  every parameter is Equatable, an optional or an array of such included (a
+  tuple is not Equatable, and takes a matcher) — to stub them,
+  `.returns(v)`, `.throwing(e)`, `.does { arguments in … }` (which may wait),
+  answered in turn, the last
   again. Of a method overloaded by its parameter's type, a value says which,
   or a matcher with its type, `on.get(Matcher<Int>.any)`: `on.get()` and
   `on.get(.any)` are ambiguous. And to verify them, `.verify(.once)` with `Times`, `.arguments`,
@@ -2683,7 +2701,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
 - `expectPanic("text") { … }` and `expectExit(status) { … }` run their body in
   a process of its own, the test run again as far as there, and give how it
   ended. Where none can be started — `--in-process`, the interpreter, WASI —
-  they are passed by, and say so.
+  they are passed by, and say so. An `expect` that fails in the body fails the
+  test, with its report, and so does an assertion or a `require`, but where the
+  text wanted of `expectPanic` is of its report.
 - `assertSnapshot(value, named:)` compares with
   `__snapshots__/<file>.<test>.<name>.snap` beside the test's file.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not
@@ -3345,9 +3365,13 @@ and one name stands for one operation, as the scalar's name for it is:
 | `Truncate` | `truncate` |  |
 | `Xor` | `xor` |  |
 
-A `Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
-`exp()`, `log()`, `tanh()`, `sigmoid()`), over its elements as they lie
-(`benchmarks/library/tensor-functions` against .NET's).
+A tensor, or a view of one, takes any function of each element by
+`t.applying { TensorPrimitives.sinPi($0, into: &$1) }`, over its elements as
+they lie (gathered first where a view's do not lie one after another). The
+common ones have a name: `abs`, `squareRoot`, `exp`, `expm1`, `log`, `log1p`,
+`log2`, `log10`, `sin`, `cos`, `tan`, `tanh`, `sigmoid`, `pow`, `floor`, `ceiling`,
+`round`, `reciprocal` and `signum` (`benchmarks/library/tensor-functions`
+against .NET's).
 
 **The library's own hot paths** (#229) are loops over `SIMD` too, each with
 its scalar loop for what is left — the last step taken over the last
@@ -3526,7 +3550,8 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   sixteen and what is short of sixty-four instead; tables eight bytes a step
   do what is short of sixteen of the others.
   Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
-  interpreter folds as the processor it runs on can.
+  interpreter folds as the processor it runs on can, and code run while
+  compiling as one that has none of these instructions (#2272).
   `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalog's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
@@ -3689,10 +3714,11 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   `withChanges`, the edits that made it: `changes(since:)` is what a reparse
   passes `SyntaxReuse`.
 - **A parser's tokens.** `TokenStream` reads a lexer's `LexedToken`s, trivia
-  among them: lookahead past trivia, marks to go back to, a high-water mark
-  of how far the parse looked (`reach`), splitting a token (`>>` into `>`
-  `>`), tokens skipped in recovery, and the tree's tokens made with the
-  trivia before them.
+  among them: lookahead past trivia, splitting a token (`>>` into `>` `>`),
+  tokens skipped in recovery, marks to go back to (`mark()`, `reset(to:)`),
+  which takes back the splits and skips made since, a high-water mark of how
+  far the parse looked (`reach`), which stays, and the tree's tokens made
+  with the trivia before them.
 - **Incremental reparse.** `SyntaxReuse` maps the new text's positions to the
   old one's across the edits, and gives the parser, where it asks, the largest
   old node that starts there, that no edit came within a margin of, and that
@@ -3724,14 +3750,16 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   list, a separated list's separator with it). Each view has a `with<Slot>`.
   `replacing(nodes:)`, `replacing(tokens:)`, `replacing(trivia:)`,
   `inserting(_:before:)`/`after:` and `removing(_:keeping:)` make many changes
-  in one rebuild. A `SyntaxAnnotation` on a green node survives rewrites,
-  edits and reuse; `tracking` marks nodes and `currentNode(of:)` finds one
-  again in a later tree. `SyntaxReference` is a tree and a path of slots that
-  finds its node on demand.
+  in one rebuild, in the trees of structured trivia too. A `SyntaxAnnotation`
+  on a green node survives rewrites, edits and reuse; `tracking` marks nodes
+  and `currentNode(of:)` finds one again in a later tree, by the tree it was
+  tracked in and its place there. `SyntaxReference` is a tree and a path of
+  slots that finds its node on demand.
 - **Trivia.** `GreenNode.trivia(_:structure:)` is trivia with a tree of its
   own (a doc comment, a directive), and `trivia(_:_:elastic:)` white space a
   formatter may replace: `normalizingWhitespace` lays a tree out as a
-  `SyntaxLayout` says, or only its elastic gaps.
+  `SyntaxLayout` says, or only its elastic gaps; a node inside a tree is kept
+  apart from the tokens around it, whose trivia stays.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,
   each labeled value a slot, `@category("...")` the categories it is in. For
@@ -4176,6 +4204,10 @@ calls (`runtime/fs.c`, over `platform_fs_posix.c` and `platform_fs_win32.c`).
 Times are `Sable.Time`'s `UtcDateTime`: `Sable.IO` imports `Sable.Time`, which
 imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
 
+- **`Temp`'s names** are the start, twelve letters and the end: a start or an
+  end with a separator of the system's paths (`/`, and `\` and `:` on Windows)
+  is `.InvalidInput`, so that a name someone else gave, as an upload's, leads
+  to no other directory.
 - **Removing a tree** goes by what it has opened, never by a path looked up
   again. On POSIX each directory is opened in its parent's descriptor, with
   `O_NOFOLLOW`, and its entries unlinked in its own; the way up is `..`,
@@ -4602,7 +4634,8 @@ $row
   id, ms)` keeps the template and its values as properties; `{@Order}`
   destructures a `Serializable` value into a structure, `{$X}` stringifies,
   `{X:03}` (Sable's format specs, not .NET's) and `{X,8}` format and align; `{1} {0}`, holes all numbers, take values by position. A template is parsed once and
-  cached by its text. Below the pipeline's level a call costs a load and a
+  cached by its text while it is among the 500 to 1,000 asked for last; a
+  message that a `Logger` gives, which has none, is not parsed or cached. Below the pipeline's level a call costs a load and a
   compare (`benchmarks/library/log-pipeline-disabled`: 2M calls in 1.3 ms
   on Windows, nothing allocated).
 - **Destructuring** is bounded (`maxDepth`, `maxStringLength`,
@@ -4629,7 +4662,12 @@ $row
   and sends what it left from another). It holds 1 GiB unless told
   (`sizeLimit`), its oldest batches dropped and counted past that, and lets
   go of a batch the sink refuses for good, as the HTTP sinks say of one
-  answered 400, 413, 415 or 422. `flush()` and `close()` wait for the sinks.
+  answered 400, 413, 415 or 422. `flush()` and `close()` wait for the sinks,
+  all at once, for 30 seconds unless told (`timeout`): what a sink has not
+  taken as a close's time is over is given up, counted as failed and said to
+  `SelfLog`, so that no server that stopped reading keeps a program. Those
+  that send have a limit of their own for a batch as well: `SyslogSink` 10
+  seconds, an `HttpClient` 100.
 - **An event cannot look like two.** A text formatter or sink (an output
   template's, syslog's, and `Sable.Diagnostics`' `SimpleLogFormatter` and
   `SystemdLogFormatter`) escapes each control character of a message as it
@@ -4647,7 +4685,8 @@ $row
   Serilog's settings shape (`MinimumLevel`, `Enrich`, `Properties`,
   `Filter`, `Destructure`, `WriteTo` with a sink's `Name` and `Args`) from any
   configuration source, JSON or TOML; `LogSettings` names the sinks and
-  enrichers it knows. A host's `useLogPipeline()` makes the pipeline from
+  enrichers it knows. A key or an argument that nothing reads is an error, as
+  a misspelled one is. A host's `useLogPipeline()` makes the pipeline from
   its configuration, follows `MinimumLevel` on reload, and closes it once
   stopped, or where the host is not run after all
   (`ApplicationBuilder.onAbandoned`: its build failed, or it was disposed),
@@ -4706,7 +4745,7 @@ a reference-counted runtime (#244):
 - **Counters.** `MemoryStatistics` (Sable.Core) has the memory manager's
   counts — allocations and frees, objects alive, bytes, retains and releases
   (counted only while counting is on: `SABLE_STATS`, a benchmark's memory
-  pass, or a tool reading them), and the memory the process holds now and at
+  pass, or a tool reading them, for a while), and the memory the process holds now and at
   most, as the system says (`/proc/self/statm` and `VmHWM`, `task_info`, the
   working set). `TaskStatistics` (Sable.Concurrency) has the executor's: tasks
   spawned, alive, queued and asleep, workers, tasks stolen, and the
@@ -4727,17 +4766,30 @@ a reference-counted runtime (#244):
   start, on a Unix domain socket in the temporary directory
   (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
   (`\\.\pipe\sable-diagnostics-<pid>`, this user's local clients only), answered by a
-  thread of its own, one command a connection: `counters`, `trace-start`,
+  thread of its own, one command a connection: `counters` (`counters 60`, `counters uncounted`), `trace-start`,
   `trace-take`, `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
   and WASI has none: the program says so. `sable diag counters <pid>`
-  prints the counters (and `--refresh`), `sable diag trace <pid>` records the
+  prints the counters (and `--refresh`): what is only counted while counting
+  is on is counted from the first time a tool asks until ten seconds after the
+  last, or as many as it gives (`counters 60`), and not at all for
+  `--uncounted`, which leaves those counters out (#6476). `sable diag trace <pid>` records the
   events with samples of the counters into a file Perfetto and speedscope
   open, and every thread's stack every few milliseconds into a speedscope
   file: a thread of the program's own takes them while the trace runs
   (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
   and Linux, a suspension on Windows), keeps their addresses with the one time
   the round was taken at, and names each
-  once as the trace takes them. A sample weighs the time to the next round,
+  once as the trace takes them. A thread that was blocked in the system, by
+  its state there (`thread_info` on macOS, `/proc` on Linux), and one that serves the tool
+  (the endpoint's, the one that takes the samples) are kept as waiting; on
+  Windows, where no cheap call says the first, `sable diag` tells it by the
+  name of the call the stack is in. A walk that begins with the link register, as macOS's does on
+  ARM, has it taken out where it is no caller or the caller's frame
+  follows (`without_link`, #6473). A frame is
+  given in its parts too: the function, the offset in it, and where the
+  runtime reads the program's debug information (`runtime/lines.c`; the PDB),
+  the file with its directory, the line and the column (`frame_write`,
+  #6475). A sample weighs the time to the next round,
   whatever was asked for: a round is late by what taking it costs. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
   it leaves what it gave until then written, and the trace says it exited.
@@ -4756,7 +4808,8 @@ a reference-counted runtime (#244):
   reader. `sable diag dump <pid>` keeps all of that at once in a file — the
   counters, every thread's stack (`threads`), the task tree and the heap with
   its retainers, each the endpoint's answer under a `== name` line after a
-  `sable-dump 1` header — and `sable diag analyze <file>` reads it back. It is
+  `sable-dump 1` header — and `sable diag analyze <file>` reads it back, as text or, with
+  `--message-format json`, as the objects a running program gives (docs/05 §5.1). It is
   the program as Sable sees it, not the system's core dump: a debugger is for
   that.
 - **Retained sizes.** A snapshot takes each object's bytes (its class's
@@ -5618,25 +5671,44 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `PluralRules` (docs/09) of the bundle's locale, and `NUMBER($n, type:
   "ordinal")` by the ordinal rules; numbers are written by its
   `NumberFormatter`. A message found by falling back is formatted by the
-  locale it was found in, as Fluent's bundles do.
+  locale it was found in, as Fluent's bundles do. `NUMBER` takes ECMA-402's
+  `minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`,
+  `useGrouping`, `style` (with `currency` and `currencyDisplay`) and `type`;
+  any other option, or a value one cannot take, is an error of the file, in
+  the reader and in the generator (#4141).
+- **Arguments.** A `MessageArgument` is a text, a number (`Integer`, `Float`
+  or `Decimal`; `MessageArgument.number(_:)` makes one of any number), or a
+  `Date`, a `TimeOfDay` or a `LocalDateTime`, which `{ $day }` writes in the
+  locale's medium style and `DATETIME($day, dateStyle: "long", timeStyle:
+  "short")` in those of `DateTimeStyle`. The field options of ECMA-402's
+  `DateTimeFormat` (`month`, `year`) are not there.
 - **Fallback.** `sk-SK` is looked for, then `sk`, then the default locale
   and those it falls back to, by the CLDR's parent locales
   (`Locale.parent`, ICU's fallback): `es-MX`, `es-419`, `es`; `en-AU`,
   `en-001`, `en`; a script not the language's own falls back to the
-  default, not to the language (`zh-Hant-TW`, `zh-Hant`). A message no
+  default, not to the language (`zh-Hant-TW`, `zh-Hant`), and so does a
+  region that is written in such a script (`zh-TW`, `zh-Hant`). Tags that
+  mean one locale are one: resources named `zh-Hans` are found for `zh` and
+  `zh-CN` (`Locale.likelyScript`), after those of the tag as it is
+  written. A message no
   locale has is its name, and `LocalizedString.resourceNotFound` says so,
   as in .NET.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
   struct or enum, with the resource directory in the package's
   `[generators] inputs`, has the module's generator write a static function
   for each message and attribute of the default locale, taking its
-  variables by name (a variable chosen by as a number is an `Int`, others a
-  `String`) and the locale, and embeds the files. A message that is not
+  variables by name and the locale, and embeds the files. What a message
+  does with a variable, wherever it does, is its type: chosen by as a number
+  or given to `NUMBER`, it is `some LocalizableNumber`, of any number type;
+  given to `DATETIME`, a `Date`, a `TimeOfDay` or, with both styles, a
+  `LocalDateTime`; else a `String`. One used as two of these is an error. A
+  file or directory whose name is no locale's tag is an error too, and two
+  names of one locale (`iw`, `he`) are one. A message that is not
   there or a missing argument does not compile; a translation's message,
   attribute or variable the default locale does not have, a reference to
-  what its locale lacks, a function other than `NUMBER` and a file that is
-  not Fluent are the generator's errors. The generator reads Fluent with a
-  scanner of its own, as a generator imports no other module (docs/08 §8.5).
+  what its locale lacks, a function other than `NUMBER` and `DATETIME` and a file that is
+  not Fluent are the generator's errors. The generator is compiled with the
+  library's reader of Fluent (docs/08 §8.2), so a file that builds loads.
 - **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
   middleware for a Sable.Web application, in a module of its own,
   Sable.Web.Localization, so that a program that translates its messages
@@ -5651,8 +5723,7 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   fields it may be read from (`Accept-Language`, `Cookie`). An
   `OutputCacheMiddleware` after it keeps each locale's answers apart; one
   before it keeps only those its policy varies by.
-- **What is not here**: Fluent's isolation marks around placeables, and
-  `DATETIME`.
+- **What is not here**: Fluent's isolation marks around placeables.
 
 ### Claims, principals and authorization
 
@@ -5763,7 +5834,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   Polly's decorrelated jitter. Events have Polly's names (`OnRetry`,
   `OnCircuitOpened`…) and go to the builder's listener, to the current
   span as span events, and to its meter as `resilience.strategy.events`
-  and `resilience.pipeline.duration`.
+  and `resilience.pipeline.duration`. One that an error caused has it
+  (`event.error`; the span's event its type, as `error.type`), and
+  `RetryOptions`'s `onRetry` is given the whole outcome, a value too.
 - **The strategies' errors** are the library's where it has one:
   `TimeoutError` (Sable.Concurrency) for a timeout; `CircuitBreakerError`
   and `RateLimiterRejectedError` are this module's.
@@ -5830,6 +5903,33 @@ says how far it got.
   a whole request each, only where something listens, and on the system's
   monotonic clock, not the handler's.
 
+**Credentials are not in a debug text** (#6467): a value is `***` in that of
+a field that holds them (`Authorization`, `Proxy-Authorization`, `Cookie`,
+`Set-Cookie`: the list that HPACK and QPACK keep out of their tables, and the
+logging of either end out of its records), and so in that of the
+`HttpHeaders`, the request or the response it is in; in a `Cookie`'s; and in
+an `AuthenticationHeader`'s, for its token68 and each parameter but those a
+challenge says of itself (`realm`, `algorithm`, `error`). The values, and an
+`AuthenticationHeader`'s own text, are what is sent.
+
+So are the fields that `secretHeaders` names, whatever their case, in the
+debug text of what names them: an `HttpRequest`, a `WebSocketOptions`, an
+`HttpClientOptions` or an `HttpClient` (#6479).
+
+The password of a `Url` is `***` too (#6478): in its debug text (`"\(url:?)"`,
+and that of what it is in, as a request, a proxy or a list of URLs), in a
+`UrlError`'s text and in the messages of the library that name a URL.
+`url.href`, and `"\(url)"`, are the whole address, with the password, and what
+is sent has not changed. `url.redacted` is the address for a log, and
+`Url.redact(text)` that of a text which may be no URL.
+
+What holds credentials of its own hides them by the same rule (#6487):
+`BearerTokenHandler`, `BasicAuthHandler`, `DigestAuthHandler` and an
+`AccessToken`; the sinks of Sable.Logging.Http, in whose text the password of
+their address, a key or a token, and the value of every field given for that
+server are `***`; and `OtlpExporter`, `OpenTelemetryOptions`,
+`OtlpSignalOptions` and `JaegerRemoteSampler` likewise.
+
 ### Typed fields, and what networking leaves out
 
 `Sable.Net.Http` reads and writes the fields whose values have a grammar
@@ -5863,6 +5963,17 @@ bytes as OpenSSL's; `Dns.hostName(of:)` is reverse DNS. An end of TLS 1.3
 renews its key by itself once it has sealed `maxRecordsPerKey` records
 (2^24, within the 2^24.5 RFC 8446 §5.5 lets AES-GCM), and when the program
 calls `updateKeys`, which may ask the other end to renew its own.
+
+What a client keeps to itself, whatever a server or the environment says:
+a redirect does not leave TLS (from https or wss to http it is not
+followed); `HTTP_PROXY` is not read in a CGI program, which has
+`GATEWAY_INTERFACE` or `REQUEST_METHOD` set, as a request's `Proxy` field
+would name it there ("httpoxy"; on Windows, where names have no case,
+`http_proxy` neither); a `CookieJar` keeps a cookie named `__Secure-…` or
+`__Host-…` only where it is set as the name promises (RFC 6265bis), and none
+for a public suffix, its final dot written or not; the debug text of an
+`HttpProxy` has `***` for its password, and a logged `Location` no user or
+password, however its authority is written (`https:\\user:password@host` too).
 
 What #604 asked for that is not here, and why:
 
@@ -6080,7 +6191,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   request is answered by a task of its own, its frames written under a
   lock with HPACK's table. Flow control both ways: what is sent waits for
   the client's windows, what is received is credited back as the handler
-  reads it. Faults are answered as RFC 9113 §5.4 says — a stream's by
+  reads it. What waits to be read is bounded by the window however it was cut
+  into frames: past 1024 frames of a stream, one of less than 1 KiB is put
+  behind the one before it, 16 KiB at most, here and in the client. Faults are answered as RFC 9113 §5.4 says — a stream's by
   RST_STREAM, the connection's by GOAWAY — for what h2spec sends: frames
   of the wrong size or stream, idle and closed streams, header blocks
   broken off, malformed requests (§8.3), windows past 2^31-1. Streams past
@@ -6673,6 +6786,11 @@ table is indexed by a secret anywhere.
   hashed — the array has its whole room from the start, as one that grows
   frees what it outgrew with the secret in it, and is zeroed after, by an
   error's way out too (`secretArray`, `zeroing`; `AsnWriter`'s `capacity`).
+  A stream hashed or authenticated is read into a buffer that is zeroed, but
+  what its reader keeps is the reader's: a `Reader` fills the buffer itself,
+  while an `AsyncReader` that has only `read(upTo:)` has its arrays freed as
+  they are (zeroing them would cost every plain read of 64 KiB a third more
+  cycles, #6452).
   Registers and stack slots are not wiped, and a secret given out as an
   array or a String, or come from a String, is the caller's.
 - **Constant time.** No algorithm branches on, or indexes by, a secret,

@@ -8,6 +8,8 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Compiler.CodeGen
+import Sable.IO
 import Sable.Serialize.Json
 import Sable.Testing
 
@@ -164,4 +166,135 @@ fn aTraceFileIsChromesFormat() {
     expect(jsonInt(all[2]["ts"]) == 20)
     expect(jsonInt(jsonAt(all[2], ["args", "spawned"])) == 1)
     expect(file["displayTimeUnit"]?.string == "ms")
+}
+
+/// A thread the program says was blocked, or is none of its own, waits,
+/// whatever its frames are named, as macOS names few of the system's; and
+/// one in a call that blocks, by any of its names, waits too (#6473).
+@test
+fn aThreadTheProgramSaysWaitsIsLeftOut() {
+    let samples = DiagTraceSamples.parse("""
+        frame\ta\tlibsystem_kernel.dylib + 0x44c8
+        frame\tb\tdiagnostics_serve + 100
+        frame\tc\tthread_main + 20
+        frame\td\tsable.Main.slowSum + 253
+        frame\te\t_pthread_cond_wait + 984
+        frame\tf\t__psynch_cvwait + 8
+        waiting\t10\ta\tb\tc
+        sample\t10\td\tc
+        sample\t10\ta\te\tc
+        sample\t10\tf\tc
+
+        """)
+    require(samples.samples.count == 4)
+    expect(samples.samples.map { samples.isWaiting($0) } == [true, false, true, true])
+    let kept = jsonAt(parsedJson(samples.speedscope(7, 1000, false)), ["profiles", "0", "samples"]) ?? JsonValue.Null
+    expect(kept.count == 1)
+    let all = jsonAt(parsedJson(samples.speedscope(7, 1000, true)), ["profiles", "0", "samples"]) ?? JsonValue.Null
+    expect(all.count == 4)
+}
+
+/// A frame of a speedscope file has its function's name alone, with its
+/// file, line and column where the program has debug information, and the
+/// offset where it has none (#6475). Two addresses of one line are one frame.
+@test
+fn aFrameHasItsFileAndLine() {
+    let samples = DiagTraceSamples.parse("""
+        frame\ta\tsable.Main.work at main.sb:9:4
+        place\ta\tsable.Main.work\t28\t/p/src/main.sb\t9\t4
+        frame\tb\tsable.Main.work at main.sb:9:4
+        place\tb\tsable.Main.work\t44\t/p/src/main.sb\t9\t4
+        frame\tc\tMain.work at main.sb:9
+        place\tc\tMain.work\t44\tC:\\p\\main.sb\t9\t0
+        frame\td\tthread_main + 20
+        place\td\tthread_main\t20\t\t0\t0
+        frame\te\tlibc.so.6 + 0x9cb64
+        place\te\tof too few fields
+        sample\t10\ta\tb\tc\td\te\tf
+
+        """)
+    let file = parsedJson(samples.speedscope(7, 1000, false))
+    expect(jsonAt(file, ["shared", "frames"]) == parsedJson("""
+        [{"name":"0xf"},{"name":"libc.so.6 + 0x9cb64"},{"name":"thread_main","offset":20},
+         {"name":"Main.work","file":"C:\\\\p\\\\main.sb","line":9},{"name":"sable.Main.work","file":"/p/src/main.sb","line":9,"col":4}]
+        """))
+    expect(jsonAt(file, ["profiles", "0", "samples", "0"]) == parsedJson("[0,1,2,3,4,4]"))
+}
+
+/// A file of the standard library, as DWARF names it, is the one written
+/// out on this machine, where there is one.
+@test
+fn aLibraryFileIsTheOneWrittenOut() {
+    let directory = LibrarySourceFiles.named("lib/Sable.Core/Made.sb", "// made\n")
+    let file = DiagFrame.onDisk(directory + "/lib/Sable.Core/Made.sb")
+    expect((try? File.read(file)) == "// made\n", file)
+    expect(DiagFrame.onDisk(LibrarySourceFiles.root + "/none/a.sb") == LibrarySourceFiles.root + "/none/a.sb")
+    expect(DiagFrame.onDisk("/p/a.sb") == "/p/a.sb")
+}
+
+/// The counters asked for are all, for which a program counts for a while
+/// longer than until it is asked again, or those that need no counting (#6476).
+@test
+fn countingIsAskedForAsLongAsItIsRead() {
+    expect(DiagCommand.countersRequest(none, false) == "counters")
+    expect(DiagCommand.countersRequest(1.0, false) == "counters")
+    expect(DiagCommand.countersRequest(5.5, false) == "counters 16")
+    expect(DiagCommand.countersRequest(1e300, false).hasPrefix("counters "))
+    expect(DiagCommand.countersRequest(60.0, true) == "counters uncounted")
+}
+
+/// A dump read for an editor is the objects of a running program, and one
+/// for each thread's stack (#6477); one cut short, or of anything, is read
+/// as far as it goes.
+@test
+fn aDumpIsTheObjectsOfARunningProgram() {
+    let dump = """
+        sable-dump 1
+        pid 7
+        time 2026-12-27T10:20:30.0000000+00:00
+        == counters
+        memory.allocations 3
+        == threads
+        thread\t0
+        frame\tsable.Main.work at main.sb:9:4
+        place\tsable.Main.work\t28\t/p/main.sb\t9\t4
+        frame\tmain + 14
+        place\tmain\t14\t\t0\t0
+        frame\tlibc.so.6 + 0x2a1ca
+        thread\t1\twaiting
+        thread\t2
+        frame\tepoll_wait + 83
+        == tasks
+        task\t-1\t-2\trunning\t-2\t0
+        == heap-retained
+        type\t2\tMain.Node
+        bytes\tMain.Node\t64
+        retainer\t64\t32\tMain.Node\tnext
+
+        """
+    let lines = DiagCommand.analysisJson(DiagCommand.parseDump(dump) ?? [:]).map { parsedJson($0) }
+    require(lines.count == 8, "\(lines.count) objects")
+    expect(lines[0] == parsedJson("""
+        {"type":"dump","pid":7,"time":"2026-12-27T10:20:30.0000000+00:00","heap":true}
+        """))
+    expect(lines[1] == parsedJson("""
+        {"type":"counters","pid":7,"counters":{"memory.allocations":3}}
+        """))
+    expect(lines[2] == parsedJson("""
+        {"type":"thread","number":0,"waiting":false,"frames":[
+          {"name":"sable.Main.work at main.sb:9:4","function":"sable.Main.work","offset":28,"file":"/p/main.sb","line":9,"column":4},
+          {"name":"main + 14","function":"main","offset":14,"file":null,"line":null,"column":null},
+          {"name":"libc.so.6 + 0x2a1ca","function":null,"offset":null,"file":null,"line":null,"column":null}]}
+        """))
+    expect(lines[3] == parsedJson("""
+        {"type":"thread","number":1,"waiting":true,"frames":[]}
+        """))
+    expect(lines[4]["waiting"]?.bool == true)
+    expect(lines[5]["type"]?.string == "task" && jsonInt(lines[5]["number"]) == -1)
+    expect(lines[6]["typeName"]?.string == "Main.Node" && jsonInt(lines[6]["bytes"]) == 64)
+    expect(lines[7]["type"]?.string == "retainer")
+
+    let odd = DiagCommand.analysisJson(DiagCommand.parseDump("sable-dump 1\npid x\n== threads\nplace\t1\nframe\tf\nthread\nthread\tz\nplace\t") ?? [:])
+    expect(odd == ["{\"type\":\"dump\",\"pid\":null,\"time\":null,\"heap\":false}", "{\"type\":\"counters\",\"pid\":null,\"counters\":{}}",
+        "{\"type\":\"thread\",\"number\":0,\"waiting\":false,\"frames\":[]}"], "\(odd)")
 }

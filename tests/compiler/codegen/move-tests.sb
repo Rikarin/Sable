@@ -6019,7 +6019,7 @@ fn main() {
     let c: (File) -> Int = m.take               //! S3058 'take' keeps
     let d: (File) -> Int = Mouth.eat            //! S3058 'eat' keeps
     let f: (File) -> Int = e.take               //! S3058 'take' keeps
-    let g = o?.take                             //! S3058 'take' keeps
+    let g = o?.take
     let h: (File) -> Box = Box.init             //! S3058 'Box.init' keeps
     let i: (File) -> Kept = Kept.init           //! S3058 'Kept.init' keeps
     let j: (File) -> Int = keep                 //! S3058 'keep' keeps
@@ -7053,3 +7053,846 @@ fn main() {
 //@ source: the-rest-of-an-array-beside-a-move-only-part-is-made-once
 //@ run: run -O3
 //@ env: SABLE_CHECK_LEAKS=1
+
+//=== a-consuming-method-takes-the-value-it-is-called-on
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6445: 'consuming fn' owns 'self' as a 'consuming' parameter is owned: it ends
+// with the method unless it is moved on. '(consuming T) -> U' hands it on.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+    var log: String = "x"
+
+    deinit {
+        print("end \(n)")
+    }
+
+    consuming fn close() -> Int {
+        print("close \(n)")
+        return n
+    }
+
+    consuming fn passed() -> File => move self
+
+    consuming fn give() {
+        take(self)
+        print("given")
+    }
+
+    consuming fn twice() -> Int => passed().close()
+
+    consuming fn maybe(_ early: Bool) -> Int {
+        if early {
+            return self.close()
+        }
+
+        print("late")
+        return n
+    }
+
+    consuming fn failing(_ fails: Bool) throws(Bad) -> File {
+        if fails {
+            throw Bad.Now
+        }
+
+        return self
+    }
+}
+
+enum Bad: Error {
+    Now
+}
+
+fn take(_ file: consuming File) {
+    print("took \(file.n)")
+}
+
+struct Name {
+    var text: String
+
+    consuming fn longer() -> Name {
+        var own = move self
+        own.text += "!"
+        return own
+    }
+
+    consuming fn each(_ xs: Int[]) -> String[] => xs.map { "\(self.text)\($0)" }
+}
+
+@noncopy
+union Held<T: ~Copyable, E> {
+    Ok(T)
+    No(E)
+
+    consuming fn get() -> T? {
+        return match move self {
+            case .Ok(let value) => value
+            case .No(_)         => none
+        }
+    }
+
+    consuming fn map<U: ~Copyable>(_ body: (consuming T) -> U) -> Held<U, E> {
+        return match move self {
+            case .Ok(let value) => Held<U, E>.Ok(body(value))
+            case .No(let error) => Held<U, E>.No(error)
+        }
+    }
+}
+
+protocol Closer {
+    consuming fn finish() -> Int
+}
+
+extension File: Closer {
+    consuming fn finish() -> Int => close()
+}
+
+extension Name: Closer {
+    fn finish() -> Int => text.count
+}
+
+fn end<T: Closer & ~Copyable>(_ value: consuming T) -> Int => value.finish()
+
+@main
+fn main() {
+    let a = File { n: 1 }
+    print(a.close())
+    print(File { n: 2 }.passed().close())
+    File { n: 3 }.give()
+    print(File { n: 4 }.twice())
+    print(File { n: 5 }.maybe(true))
+    print(File { n: 6 }.maybe(false))
+    do {
+        let b = try File { n: 7 }.failing(false)
+        print("b \(b.n)")
+        _ = try File { n: 8 }.failing(true)
+    } catch {
+        print("caught")
+    }
+
+    let name = Name { text: "a" }
+    print("\(name.longer().text) \(name.text) \(name.each([1, 2]))")
+    let grow = name.longer
+    print(grow().text + grow().text)
+
+    let held = Held<File, String>.Ok(File { n: 9 })
+    let mapped = held.map({ (f) in f.close() + 1 })
+    print(mapped.get() ?? 0)
+    print(Held<File, String>.Ok(File { n: 10 }).map({ $0.passed() }).get()?.close() ?? 0)
+    print(Held<Int, String>.Ok(3).map({ $0 + 1 }).get() ?? 0)
+    print(Held<String, Int>.Ok("s").map({ $0 + "t" }).get() ?? "")
+    print(end(File { n: 11 }))
+    print(end(name))
+    let f: (consuming File) -> Int = { $0.close() }
+    print(f(File { n: 12 }))
+    let g: (consuming File) -> Int = { (x) in x.n }
+    print(g(File { n: 13 }))
+    let h = take
+    h(File { n: 14 })
+    let any: any Closer = name
+    print(any.finish())
+}
+
+//=== a-consuming-method-takes-the-value-it-is-called-on-at-o2
+//@ source: a-consuming-method-takes-the-value-it-is-called-on
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+
+//=== a-consuming-method-and-function-value-in-every-place
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6445: on a path that throws or returns early, awaited, of a class's struct, a
+// union, an existential, a protocol's extension, and values of functions.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit {
+        print("end \(n)")
+    }
+
+    consuming fn close() -> Int => n
+
+    consuming fn later() async -> Int => n
+
+    consuming fn over(_ xs: Int[]) throws -> Int {
+        for x in xs {
+            if x == n {
+                return x
+            }
+
+            if x < 0 {
+                throw "bad"
+            }
+        }
+
+        return -1
+    }
+
+    consuming fn plus(_ other: consuming File) -> Int => n + other.n
+}
+
+final class Owner {
+    var name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("gone \(name)")
+    }
+}
+
+struct Pair {
+    var a: Owner
+    var b: Owner
+
+    consuming fn first() -> Owner => move self.a
+
+    consuming fn swapped() -> Pair {
+        let (x, y) = (self.a, self.b)
+        return Pair { a: y, b: x }
+    }
+
+    consuming fn unused() { }
+
+    consuming fn kept() -> () -> String => { self.a.name }
+}
+
+union Step {
+    Go(File)
+    Stop
+
+    consuming fn next() -> Step {
+        match move self {
+            case .Go(let f) where f.n > 1 => return .Go(File { n: f.close() - 1 })
+            case .Go(let f) => print("last \(f.n)")
+            case .Stop => print("stop")
+        }
+
+        return .Stop
+    }
+}
+
+protocol Ender {
+    consuming fn end() -> String
+}
+
+extension Ender {
+    consuming fn twice() -> String => "2 " + end()
+}
+
+extension Owner: Ender {
+    fn end() -> String => "owner \(name)"
+}
+
+extension Pair: Ender {
+    consuming fn end() -> String => "pair \(a.name)"
+}
+
+struct Count: Ender {
+    var n: Int
+
+    consuming fn end() -> String => "count \(n)"
+}
+
+fn each(_ xs: (any Ender)[]) {
+    for x in xs {
+        print(x.end())
+    }
+}
+
+fn apply(_ f: File?) -> Int => f == none ? 0 : 1
+
+fn feed(_ body: (consuming File, Int) throws -> Int) rethrows -> Int => try body(File { n: 20 }, 1)
+
+fn keepIt(_ f: @escaping (consuming Owner) -> String) -> (consuming Owner) -> String => f
+
+fn two(_ g: (consuming String, inout Int) -> Void) -> Int {
+    var n = 1
+    g("abc", &n)
+    return n
+}
+
+@main
+fn main() async throws {
+    print(await File { n: 1 }.later())
+    print(try File { n: 2 }.over([1, 2, 3]))
+    do {
+        print(try File { n: 3 }.over([1, -2, 3]))
+    } catch {
+        print("caught \(error)")
+    }
+
+    print(File { n: 4 }.plus(File { n: 5 }))
+    let pair = Pair { a: Owner("a"), b: Owner("b") }
+    print(pair.first().name)
+    print(pair.swapped().a.name)
+    pair.unused()
+    print(pair.kept()())
+    print((move pair).first().name)
+    var step = Step.Go(File { n: 2 })
+    step = step.next()
+    step = step.next()
+    step = step.next()
+    each([Owner("o"), Pair { a: Owner("c"), b: Owner("d") }, Count { n: 3 }])
+    let maybe: File? = File { n: 6 }
+    if let f = maybe {
+        print(f.close())
+    }
+
+    print(feed({ (f, n) in f.close() + n }))
+    print(try feed({ (f, n) throws in try f.over([n, 20]) }))
+    let kept = keepIt({ "\($0.name)!" })
+    print(kept(Owner("e")) + kept(Owner("f")))
+    print(two({ (s, n) in n += s.count }))
+    let lends: (consuming Owner) -> String = { $0.name }
+    let asks: (Owner) -> String = lends
+    let shared = Owner("g")
+    print(asks(shared) + shared.name)
+    let pair2 = [1, 2]
+    fn local(_ f: consuming File) -> Int => f.close() + pair2.count
+    let pointer = local
+    print(pointer(File { n: 7 }))
+    var files = [File { n: 8 }, File { n: 9 }]
+    print(files.removeLast().close())
+    more()
+    eachOf([Owner("t"), Count { n: 5 }])
+    print("done")
+}
+
+final class Holder {
+    let f: File
+
+    init(_ f: consuming File) {
+        self.f = f
+    }
+}
+
+fn makes(_ make: (consuming File) -> Holder) -> Int => make(File { n: 30 }).f.n
+
+fn more() {
+    let make: (consuming File) -> Holder = Holder.init
+    print(make(File { n: 31 }).f.n + makes(Holder.init))
+    let close: (consuming File) -> Int = { (f: consuming File) in f.close() }
+    let any: any Any = close
+    print("\(type(of: close).name) \(any is (consuming File) -> Int) \(any is (Int) -> Int)")
+    print(applied({ (o) in o.name }))
+    let names = [Owner("p"), Owner("q")].map({ $0.end() })
+    print(names)
+    let step: (consuming Step) -> Step = { $0.next() }
+    _ = step(Step.Go(File { n: 32 }))
+}
+
+fn applied(_ f: (Owner) -> String) -> String => f(Owner("z"))
+
+fn eachOf(_ xs: (any Ender)[]) {
+    for x in xs {
+        print(x.twice())
+    }
+}
+
+//=== a-consuming-method-and-function-value-in-every-place-at-o2
+//@ source: a-consuming-method-and-function-value-in-every-place
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+
+//=== a-union-holds-and-gives-out-a-move-only-value
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6445, #3211: what 'Outcome' is to be.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit {
+        print("end \(n)")
+    }
+
+    consuming fn close() -> Int => n
+}
+
+union Outcome<T: ~Copyable, E> {
+    Ok(T)
+    Err(E)
+
+    static fn catching(_ body: () throws(E) -> T) -> Outcome<T, E> {
+        do {
+            return .Ok(try body())
+        } catch {
+            return .Err(error)
+        }
+    }
+
+    var isSuccess: Bool => match self {
+        case .Ok(_)  => true
+        case .Err(_) => false
+    }
+
+    consuming fn get() throws(E) -> T {
+        return match move self {
+            case .Ok(let value)  => value
+            case .Err(let error) => throw error
+        }
+    }
+
+    consuming fn map<U: ~Copyable>(_ transform: (consuming T) throws -> U) rethrows -> Outcome<U, E> {
+        return match move self {
+            case .Ok(let value)  => .Ok(try transform(value))
+            case .Err(let error) => .Err(error)
+        }
+    }
+
+    consuming fn flatMap<U: ~Copyable>(_ transform: (consuming T) throws -> Outcome<U, E>) rethrows -> Outcome<U, E> {
+        return match move self {
+            case .Ok(let value)  => try transform(value)
+            case .Err(let error) => .Err(error)
+        }
+    }
+
+    consuming fn unwrap(or fallback: consuming T) -> T {
+        return match move self {
+            case .Ok(let value) => value
+            case .Err(_)        => fallback
+        }
+    }
+
+    consuming fn unwrap(orElse makeFallback: (E) throws -> T) rethrows -> T {
+        return match move self {
+            case .Ok(let value)  => value
+            case .Err(let error) => try makeFallback(error)
+        }
+    }
+}
+
+extension Outcome where T: Formattable {
+    var ok: T? => match self {
+        case .Ok(let value) => value
+        case .Err(_)        => none
+    }
+}
+
+extension Outcome: Equatable where T: Equatable, E: Equatable {
+    operator == (lhs: Outcome<T, E>, rhs: Outcome<T, E>) -> Bool {
+        return match lhs {
+            case .Ok(let a) => match rhs {
+                case .Ok(let b) => a == b
+                case .Err(_)    => false
+            }
+            case .Err(let a) => match rhs {
+                case .Ok(_)      => false
+                case .Err(let b) => a == b
+            }
+        }
+    }
+}
+
+fn open(_ n: Int) throws(String) -> File {
+    if n < 0 {
+        throw "no \(n)"
+    }
+
+    return File { n: n }
+}
+
+fn kept<T>(_ x: T) -> Outcome<T, String> => .Ok(x)
+
+fn deep<T>(_ x: T, _ n: Int) throws -> String => n == 0 ? "\(try kept(x).get())" : try deep([x], n - 1)
+
+@main
+fn main() throws {
+    let one = Outcome<File, String>.catching({ try open(1) })
+    print(one.isSuccess)
+    print((try one.get()).close())
+    let two = Outcome<File, String>.catching({ try open(-2) })
+    do {
+        print((try two.get()).close())
+    } catch {
+        print("caught \(error)")
+    }
+
+    let three = Outcome<File, String>.catching({ try open(3) })
+    print(three.map({ $0.close() }).unwrap(or: 0))
+    let four = Outcome<File, String>.catching({ try open(4) }).flatMap({ (f: consuming File) -> Outcome<File, String> in f.n == 4 ? .Err("four") : .Ok(f) })
+    print(four.unwrap(or: File { n: 40 }).close())
+    let five = Outcome<File, String>.catching({ try open(5) })
+    print(five.unwrap(orElse: { File { n: $0.count } }).close())
+    _ = Outcome<File, String>.catching({ try open(6) })
+    let text = Outcome<String, Int>.Ok("text")
+    print("\(text == .Ok("text")) \(text.map({ $0 + "s" }).ok ?? "") \(text.ok ?? "") \(text.unwrap(or: "no"))")
+    print(try deep(7, 5))
+}
+
+//=== a-union-holds-and-gives-out-a-move-only-value-at-o2
+//@ source: a-union-holds-and-gives-out-a-move-only-value
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+
+//=== a-value-is-not-used-after-a-consuming-method
+// #6445: on every path, in a loop, and of 'self' itself.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    consuming fn close() { }
+
+    consuming fn both() {
+        close()
+        print(n)
+    }
+
+    consuming fn some(_ c: Bool) {
+        if c {
+            close()
+        }
+
+        print(n)
+    }
+
+    fn lent() {
+        close()
+    }
+}
+
+class Thing {
+    let f: File = File { n: 1 }
+}
+
+
+struct S {
+}
+
+@main
+fn main() {
+    let a = File { n: 1 }
+    a.close()
+    print(a.n)
+    let b = File { n: 1 }
+    for _ in 0..<2 {
+        b.close()
+    }
+
+    let c = File { n: 2 }
+    if c.n == 2 {
+        c.close()
+    }
+
+    c.close()
+    let d = File { n: 3 }
+    let later = d.close
+    Thing().f.close()
+    let f: (consuming File) -> Int = { $0.n }
+    let e = File { n: 4 }
+    print(f(e))
+    print(f(e))
+}
+
+//=== a-lent-value-has-no-consuming-call
+// #6445: nor may a function that keeps its value stand where it is only lent.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    consuming fn close() -> Int => n
+
+    fn read() -> Int => n
+}
+
+protocol Reader {
+    fn end() -> Int
+}
+
+extension File {
+    consuming fn end() -> Int => n
+}
+
+fn eat(_ f: consuming File) -> Int => f.n
+
+fn each(_ f: File, _ body: (File) -> Int) -> Int => body(f)
+
+fn hold(_ f: consuming File, _ body: (consuming File) -> Int) -> Int => body(f) + f.n
+
+final class Box {
+    var f: File?
+
+    init(_ f: consuming File) {
+        self.f = f
+    }
+
+    fn out() -> Int => f?.close() ?? 0
+}
+
+@main
+fn main() {
+    let f = File { n: 1 }
+    print(each(f, eat))
+    print(each(f, { $0.close() }))
+    let g: (File) -> Int = eat
+    let h: (consuming File) -> Int = { $0.read() }
+    let j: (consuming File) -> Int = eat
+    let held = File { n: 3 }
+    let kept = { held.close() }
+    print(kept())
+    let gen = { [1, 2].map({ (n) in held.close() + n }) }
+    let files = [File { n: 2 }]
+    print(files[0].close())
+    print((f, 1).0.close())
+    let other = File { n: 4 }
+    while other.close() > 0 { }
+}
+
+//=== a-function-that-takes-a-move-only-value-is-none-that-borrows-it
+// #6445
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+}
+
+fn close(_ f: consuming File) -> Int => f.n
+
+fn lent(_ name: String) -> Int => name.count
+
+@main
+fn main() {
+    let takes: (consuming File) -> Int = { $0.n }
+    let lends: (File) -> Int = takes
+    let named: (consuming String) -> Int = lent
+    let again: (String) -> Int = named
+    print(again("abc"))
+}
+
+//=== a-consuming-method-meets-no-requirement-that-only-borrows
+// #6445
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+}
+
+protocol Reader {
+    fn end() -> Int
+}
+
+extension File: Reader {
+    consuming fn end() -> Int => n
+}
+
+struct Name: Reader {
+    let n: Int
+
+    consuming fn end() -> Int => n
+}
+
+//=== consuming-marks-only-a-method-of-a-value
+// #6445: S1016 where there is no 'self' to take.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    consuming fn close() { }
+
+    consuming fn both() {
+        close()
+        print(n)
+    }
+
+    consuming fn some(_ c: Bool) {
+        if c {
+            close()
+        }
+
+        print(n)
+    }
+
+    fn lent() {
+        close()
+    }
+}
+
+class Thing {
+    consuming fn a() { }
+    let f: File = File { n: 1 }
+}
+
+consuming fn free() { }
+
+struct S {
+    static consuming fn a() { }
+    consuming mutating fn b() { }
+    consuming let x: Int = 1
+}
+
+//=== an-extension-that-asks-something-of-a-parameter-has-it-copyable
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6445
+module Test
+
+import Sable.Collections
+
+@noncopy
+struct File: Hashable {
+    let n: Int
+
+    static operator == (a: File, b: File) -> Bool => a.n == b.n
+
+    fn hash(into hasher: inout Hasher) {
+        n.hash(into: &hasher)
+    }
+}
+
+struct Holder<T: ~Copyable> {
+    var item: T
+}
+
+struct Pair<T> {
+    let a: T
+    let b: T
+}
+
+fn two<T>(_ x: T) -> Pair<T> => Pair(a: x, b: x)
+
+extension Holder where T: Hashable {
+    fn doubled() -> Pair<T> => two(item)
+
+    fn unique() -> Int {
+        var all = Set<T>()
+        _ = all.insert(item)
+        _ = all.insert(item)
+        return all.count
+    }
+}
+
+extension Holder: Equatable where T: Equatable {
+    static operator == (a: Holder<T>, b: Holder<T>) -> Bool => a.item == b.item
+}
+
+@main
+fn main() {
+    let h = Holder { item: 3 }
+    print("\(h.doubled().b) \(h.unique()) \(h == Holder { item: 3 })")
+}
+
+//=== a-move-only-type-has-no-member-of-an-extension-for-copyable-ones
+// #6445
+module Test
+
+import Sable.Collections
+
+@noncopy
+struct File: Hashable {
+    let n: Int
+
+    static operator == (a: File, b: File) -> Bool => a.n == b.n
+
+    fn hash(into hasher: inout Hasher) {
+        n.hash(into: &hasher)
+    }
+}
+
+struct Holder<T: ~Copyable> {
+    var item: T
+}
+
+struct Pair<T> {
+    let a: T
+    let b: T
+}
+
+fn two<T>(_ x: T) -> Pair<T> => Pair(a: x, b: x)
+
+extension Holder where T: Hashable {
+    fn doubled() -> Pair<T> => two(item)
+
+    fn unique() -> Int {
+        var all = Set<T>()
+        _ = all.insert(item)
+        _ = all.insert(item)
+        return all.count
+    }
+}
+
+extension Holder: Equatable where T: Equatable {
+    static operator == (a: Holder<T>, b: Holder<T>) -> Bool => a.item == b.item
+}
+
+@main
+fn main() {
+    let f = Holder { item: File { n: 1 } }
+    print(f.unique())
+    print(f == f)
+    let h = Holder { item: 3 }
+    print("\(h.doubled().b) \(h.unique()) \(h == Holder { item: 3 })")
+}
+
+//=== a-value-of-a-function-that-takes-is-kept-and-called
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6445: of a member, through 'o?.take' and an existential, in a field and an array.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit {
+        print("end \(n)")
+    }
+}
+
+final class Mouth {
+    fn take(_ f: consuming File) -> Int => f.n
+}
+
+protocol Eats {
+    fn eat(_ f: consuming File) -> Int
+}
+
+extension Mouth: Eats {
+    fn eat(_ f: consuming File) -> Int => f.n + 1
+}
+
+struct Slots {
+    var act: (consuming File) -> Int
+    var maybe: ((consuming File) -> Int)?
+}
+
+@main
+fn main() {
+    let m = Mouth()
+    let o: Mouth? = m
+    if let g = o?.take {
+        print(g(File { n: 1 }))
+    }
+
+    let e: any Eats = m
+    let h = e.eat
+    print(h(File { n: 2 }))
+    var s = Slots { act: m.take, maybe: none }
+    print(s.act(File { n: 3 }))
+    print(s.maybe?(File { n: 4 }) ?? 0)
+    s.maybe = h
+    print(s.maybe?(File { n: 5 }) ?? 0)
+    var fs: ((consuming File) -> Int)[] = [m.take, h, { $0.n + 2 }]
+    fs.append({ (f) in f.n + 3 })
+    for f in fs {
+        print(f(File { n: 6 }))
+    }
+}

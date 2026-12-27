@@ -81,6 +81,20 @@ static int capture_frames(void **frames, int capacity);
 // only the symbol is known, the address otherwise.
 static void name_frame(void *frame, char *text, size_t size);
 
+// The same in its parts, for a tool (diagnostics.c): the function, empty
+// where only the image or the address is known, and how far into it the
+// frame is; its file, whole where the debug information says the directory,
+// empty where there is none, its line, and its column, 0 where none is known.
+typedef struct FramePlace {
+    char function[512];
+    int64_t offset;
+    char file[1024];
+    uint64_t line, column;
+} FramePlace;
+
+// name_frame, with the parts too where 'place' is given.
+static void name_frame_placed(void *frame, char *text, size_t size, FramePlace *place);
+
 // The program's own DWARF line table (lines.c reads it): .debug_line, and
 // the sections its names are in, in memory for as long as the program
 // runs; how far the program was moved from the addresses it gives as it
@@ -155,8 +169,31 @@ static bool copy_if_mapped(void *to, const void *from, size_t size);
 // Has 'told' given the return addresses of the calls each thread of the
 // program but the calling one is in, the innermost first, a thread at a time,
 // while the others run on; nothing where a system does not let a thread look
-// at another (WASI). 'told' is not called with a thread stopped.
-static void each_thread_frames(void (*told)(void **frames, int count));
+// at another (WASI). 'told' is not called with a thread stopped. 'waits' says
+// that the thread was blocked in the system rather than running, or serves a
+// tool (serves_tool): false on Windows, which says it by no cheap way, where
+// the name of the call it is in does.
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits));
+
+// The calling thread is one that serves a tool that looks at the program, and
+// is none of the program's: from now on, or, not 'serves', until now.
+static void serves_tool(bool serves);
+
+// Of the frames of a thread a signal interrupted, the innermost first, the
+// second may be what the processor's link register held (arm64), 'link',
+// where a walk of the frame pointers begins with it. It is the caller of a
+// function that keeps no frame of its own. Any other has its caller in its
+// frame, the third, so it would be there twice (#6473); or, once it has
+// called something, the register leads back into the function itself:
+// 'within'. Then it is taken out. How many frames are left.
+static inline int without_link(void **frames, int count, const void *link, bool within) {
+    if (count < 2 || link == NULL || frames[1] != link || !(within || (count > 2 && frames[2] == link))) {
+        return count;
+    }
+
+    memmove(frames + 1, frames + 2, (size_t)(count - 2) * sizeof *frames);
+    return count - 1;
+}
 
 // ---- Memory --------------------------------------------------------------
 

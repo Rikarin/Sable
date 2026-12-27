@@ -975,6 +975,26 @@ extension FunctionLowering {
             let frameRegion = emit(LoadBorrowInst(slot))
             _ = emit(BuiltinInst("region_end", .unit, [frameRegion]))
             _ = emit(EndBorrowInst(frameRegion))
+        } else if case .HopBack(let back) = cleanup {
+            hopBack(back, none)
+        }
+    }
+
+    /// Before a value leaves every scope deeper than 'depth': shared, where
+    /// one of them is on an actor the task goes back from.
+    fn shareLeaving(_ value: SilValue, _ depth: Int) {
+        let crosses = scopes.dropFirst(depth).contains(where: { scope in
+            scope.contains(where: { cleanup in
+                if case .HopBack(_) = cleanup {
+                    return true
+                }
+
+                return false
+            })
+        })
+
+        if crosses && !(value is UnitValue) && !(value.type is AddressType) && !value.type.isTrivial {
+            _ = emit(BuiltinInst("share", .unit, [value]))
         }
     }
 
@@ -1046,6 +1066,10 @@ extension FunctionLowering {
     }
 
     fn returnValue(_ given: SilValue?) {
+        if let returned = given {
+            shareLeaving(returned, 0)
+        }
+
         var value = toIndirectResult(given)
 
         // A return from inside an expression leaves its temporaries behind.
@@ -1116,6 +1140,7 @@ extension FunctionLowering {
             return
         }
 
+        shareLeaving(error, handlers.last?.scopes ?? 0)
         var routed = error
         if writeErrorOut(&routed), let written = functionHandler(at) {
             destroyTemporaries(written.temporaries)

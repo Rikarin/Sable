@@ -36,7 +36,9 @@ A benchmark without a port in a language is a dash in its column: one of
 'library' may have none, its time there to be seen. Ports must compute what
 the Sable program does; one that computes something else, or does not build
 or run, is reported in the tables and fails the script, after the rest have
-run. Being slower never does. Rust and C trap on integer overflow and check
+run. One that says the system has not what it measures (.NET's ML-KEM and
+ML-DSA without an OpenSSL that has them) is left out, with a line under the
+tables, and fails nothing. Being slower never does. Rust and C trap on integer overflow and check
 bounds, as Sable does; Go checks bounds but wraps on overflow.
 
 A name is 'map-int', or 'library/sort' where two sets have one. SABLE names
@@ -163,6 +165,10 @@ class Failure(Exception):
     """What went wrong with one side of a benchmark, as the table has it."""
 
 
+class Unsupported(Exception):
+    """What a port measures and this system has not, as the port says it."""
+
+
 class Benchmark:
     """One Sable benchmark, or a case of one, and the ports there are of it."""
 
@@ -182,6 +188,7 @@ class Benchmark:
         self.allocations = {}  # language -> how many allocations those are
         self.whole = {}  # language -> processor milliseconds of the whole process
         self.errors = {}  # language -> what went wrong
+        self.unsupported = {}  # language -> what its port needs and this system has not
 
     @property
     def key(self):
@@ -280,6 +287,8 @@ class Runner:
                 iterations, wall, processor = map(float, fields)
                 walls.append(wall / iterations)
                 samples.append(processor / iterations)
+            elif kind == "unsupported":
+                raise Unsupported(fields[0])
             elif kind == "allocated":
                 allocated = float(fields[0]), None
             elif kind == "check":
@@ -310,6 +319,9 @@ class Runner:
                 print(f"{benchmark.key}, {language}: {' '.join(map(str, error.cmd))}\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
                 if language == "sable":
                     return
+                continue
+            except Unsupported as missing:
+                benchmark.unsupported[language] = str(missing)
                 continue
             except Failure as failure:
                 benchmark.errors[language] = str(failure)
@@ -861,7 +873,7 @@ def main():
         f"Processor time an operation, warm: the median of up to {arguments.samples} samples of {arguments.sample_ms} ms or an iteration, "
         f"after {arguments.warm_up_ms} ms of warm-up, measured the same way in each language. 'vs' is Sable's time over the other's, "
         "so under 1 Sable is faster. "
-        "A dash is a benchmark with no port in that language."
+        "A dash is a benchmark with no port in that language, or one this system has not what it needs for."
     )
     print("; ".join(about) + f"\n{notes}")
     heading = "## Sable against .NET, Rust, C and Go" + (f" ({shard} of {shards})" if shards > 1 else "")
@@ -901,6 +913,12 @@ def main():
         left_out = Benchmark(folder)
         left_out.errors["sable"] = why
         benchmarks.append(left_out)
+    if missing := [(b, language, what) for b in benchmarks for language, what in b.unsupported.items()]:
+        page += ["", "### Not measured", ""]
+        print("\nNot measured")
+        for b, language, what in missing:
+            print(f"{b.key} ({LANGUAGES[language]}): {what}")
+            page.append(f"- `{b.key}` ({LANGUAGES[language]}): {what}")
     failures = [(b, language, what) for b in [*benchmarks, *startup] for language, what in b.errors.items()]
     if failures:
         page += ["", "### Failures", ""]

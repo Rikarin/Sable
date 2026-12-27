@@ -103,14 +103,14 @@ fn zeros(_ count: Int) -> String {
         return ""
     }
 
-    var pieces: String[] = []
-    var i = 0
-    while i < count {
-        pieces.append("0")
-        i = i + 1
-    }
+    unsafe {
+        var writer = StringWriter.allocate(capacity: count)
+        for _ in 0..<count {
+            writer.append(byte: 0x30)
+        }
 
-    return Runtime.joinStrings(pieces, "")
+        return writer.finish()
+    }
 }
 
 // ---- Integers ---------------------------------------------------------------
@@ -177,6 +177,19 @@ fn magnitudeOf(_ value: I128) -> U128 {
 fn formatFloat(_ value: F64, _ shortest: String, _ spec: FormatSpec) -> String {
     let kind = spec.kind
     let upper = kind == .UpperExponent || kind == .UpperGeneral
+    if kind == .Exponent || kind == .General || upper, let precision = spec.precision, precision < 18 {
+        unsafe {
+            // The exponent is written first, and room made past it for the
+            // whole text.
+            var writer = StringWriter.allocate(capacity: spec.width.max(other: precision + 8) + 16)
+            if formatRounded(value, precision, at: 0, spec, into: &writer) {
+                return writer.finish()
+            }
+
+            writer.discard()
+        }
+    }
+
     // The sign bit's sign: -0.0 keeps its '-', as what rounds to zero from
     // below does.
     let negative = value < 0.0 || value == 0.0 && 1.0 / value < 0.0
@@ -537,72 +550,160 @@ fn roundedFloatDecimal(_ magnitude: F64, _ places: Int) -> (String, Int) {
     return roundedDecimal(exact, point, places)
 }
 
+/// A finite, positive float rounded to so many significant digits, 1 to 17, to
+/// nearest with ties to even: an integer of as many digits, and the power of
+/// ten it is times. None where the 128 bits kept of a power of ten do not tell
+/// which of two is nearest, which its exact digits then do: a tie, or what is
+/// within 2^-64 of one, of a value that is not between 10^-39 and 10^(count + 1).
+fn roundedDigits(_ magnitude: F64, _ count: Int) -> (U64, Int)? {
+    let bits = magnitude.bits
+    let field = Int.truncating(bits >> 52)
+    let fraction = bits & 0x000F_FFFF_FFFF_FFFF
+    let whole = field == 0 ? fraction : fraction | 0x0010_0000_0000_0000
+    // The value is significand × 2^exponent, the significand of 64 bits.
+    let zeros = whole.leadingZeroCount
+    let significand = whole << U64(zeros)
+    let exponent = (field == 0 ? 1 : field) - 1075 - zeros
+
+    // As many digits, or one more where the value is past a power of ten
+    // that its power of two is below.
+    var power = floorLog10(ofTwoTo: exponent + 63) + 1 - count
+    let least = count == 1 ? 1 : powerOfTen(count - 1)
+    let limit = powerOfTen(count)
+    for _ in 0..<2 {
+        guard let (scaled, up) = scaledDigits(significand, exponent, power) else {
+            return none
+        }
+
+        if scaled < limit {
+            let digits = up ? scaled + 1 : scaled
+            return digits == limit ? (least, power + 1) : (digits, power)
+        }
+
+        power += 1
+    }
+
+    return none
+}
+
+/// The whole part of significand × 2^exponent over 10^power, which is 1 to
+/// 2^58, and whether what is left of it rounds up. The product of the
+/// significand and the 128 bits of the power of ten is of 192 bits, and too
+/// large by less than 2^64 where those are rounded up.
+fn scaledDigits(_ significand: U64, _ exponent: Int, _ power: Int) -> (U64, Bool)? {
+    let ten = 0 - power
+    if ten < leastPowerOfTen || ten > 324 {
+        return none
+    }
+
+    let entry = 2 * (ten - leastPowerOfTen)
+    let (high, middle) = powersOfTen[entry].multipliedFullWidth(by: significand)
+    let (carried, low) = powersOfTen[entry + 1].multipliedFullWidth(by: significand)
+    let next = middle &+ carried
+    let top = next < carried ? high + 1 : high
+
+    // How many of the top's bits are of the fraction.
+    let below = 0 - 1 - exponent - floorLog2(ofTenTo: ten)
+    let fraction = top & ((1 << U64(below)) - 1)
+    let half: U64 = 1 << U64(below - 1)
+    let whole = top >> U64(below)
+    if fraction != half || next != 0 {
+        return (whole, fraction >= half)
+    }
+
+    // Powers from 0 to 55 are exact.
+    if ten < 0 || ten > 55 {
+        return none
+    }
+
+    return (whole, low != 0 || (whole & 1) == 1)
+}
+
 /// A finite, non-negative float's exact value as decimal digits and a point.
 /// value = mantissa × 2^exponent, the mantissa a whole number below 2^53;
 /// the decimal digits are the mantissa times 2^exponent or, for a negative
 /// exponent, times 5^-exponent with the point -exponent places to the left.
 fn exactDecimal(_ value: F64) -> (String, Int) {
-    if value == 0.0 {
+    let bits = value.bits
+    let field = Int.truncating(bits >> 52) & 0x7FF
+    let fraction = bits & 0x000F_FFFF_FFFF_FFFF
+    var mantissa = field == 0 ? fraction : fraction | 0x0010_0000_0000_0000
+    if mantissa == 0 {
         return ("", 0)
     }
 
-    // Halving and doubling a double are exact, so finding them is too.
-    var x = value
-    var exponent = 0
-    while x >= 9007199254740992.0 {
-        x = x / 2.0
-        exponent = exponent + 1
-    }
+    // An odd mantissa: no more fives than there must be.
+    let even = mantissa.trailingZeroCount
+    mantissa = mantissa >> U64(even)
+    let exponent = (field == 0 ? 1 : field) - 1075 + even
 
-    while F64(Int(x)) != x {
-        x = x * 2.0
-        exponent = exponent - 1
-    }
-
-    // Limbs of nine decimal digits, least first.
-    var limbs: Int[] = []
-    var m = Int(x)
-    while m > 0 {
-        limbs.append(m % 1000000000)
-        m = m / 1000000000
-    }
-
+    // Limbs of nine decimal digits, least first: the mantissa's sixteen
+    // digits, and those of the power.
     var left = exponent < 0 ? 0 - exponent : exponent
+    var limbs: Int[] = []
+    limbs.reserveCapacity(3 + (exponent < 0 ? left * 7 / 90 : left / 29))
+    while mantissa > 0 {
+        limbs.append(Int(mantissa % 1_000_000_000))
+        mantissa = mantissa / 1_000_000_000
+    }
+
     while left > 0 {
-        let step = exponent > 0 ? (left < 20 ? left : 20) : (left < 13 ? left : 13)
-        limbs = limbsTimes(limbs, smallPower(exponent > 0 ? 2 : 5, step))
-        left = left - step
+        let step = left.min(other: exponent > 0 ? 32 : 13)
+        multiply(&limbs, by: exponent > 0 ? 1 << step : smallPower(5, step))
+        left -= step
     }
 
-    var pieces = ["\(limbs[limbs.count - 1])"]
-    var i = limbs.count - 2
-    while i >= 0 {
-        let limb = "\(limbs[i])"
-        pieces.append(zeros(9 - limb.count) + limb)
-        i = i - 1
+    // The digits, nine a limb, without the zeros before the first and after
+    // the last.
+    let last = limbs.count - 1
+    var lowest = 0
+    while limbs[lowest] == 0 {
+        lowest += 1
     }
 
-    let digits = Runtime.joinStrings(pieces, "")
-    return normalizedDecimal(digits, digits.count + (exponent < 0 ? exponent : 0))
+    var end = limbs[lowest]
+    var dropped = 9 * lowest
+    while end % 10 == 0 {
+        end = end / 10
+        dropped += 1
+    }
+
+    unsafe {
+        var writer = StringWriter.allocate(capacity: 9 * limbs.count)
+        writer.append(decimal: U64(limbs[last]))
+        var i = last - 1
+        while i >= lowest {
+            var divisor = 100_000_000
+            while divisor > 0 {
+                writer.append(byte: U8(0x30 + limbs[i] / divisor % 10))
+                divisor = divisor / 10
+            }
+
+            i -= 1
+        }
+
+        let all = writer.count + 9 * lowest
+        writer.truncate(to: all - dropped)
+        return (writer.finish(), all + (exponent < 0 ? exponent : 0))
+    }
 }
 
 /// The limbs (base 10^9, least first) times a factor small enough that a
 /// limb times it, plus a carry, fits an Int.
-fn limbsTimes(_ limbs: Int[], _ factor: Int) -> Int[] {
-    var result: Int[] = []
+fn multiply(_ limbs: inout Int[], by factor: Int) {
     var carry = 0
-    for limb in limbs {
-        let product = limb * factor + carry
-        result.append(product % 1000000000)
-        carry = product / 1000000000
+    var i = 0
+    while i < limbs.count {
+        let product = limbs[i] * factor + carry
+        carry = product / 1_000_000_000
+        limbs[i] = product - carry * 1_000_000_000
+        i += 1
     }
 
     while carry > 0 {
-        result.append(carry % 1000000000)
-        carry = carry / 1000000000
+        limbs.append(carry % 1_000_000_000)
+        carry = carry / 1_000_000_000
     }
-
-    return result
 }
 
 /// base^exponent, for one that fits an Int.

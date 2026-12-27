@@ -284,3 +284,212 @@ fn ignoringWidthsKeepsKanaTypesAndCase() {
     inOrder(both, ["abc", "abd", "äbd"])
     expect("ここにカタカナ".contains(both.pattern("かたかな")))
 }
+
+/// A collator of every combination of the options.
+fn everyCollator(_ locale: Locale) -> Collator[] {
+    var all: Collator[] = []
+    for strength in [CollationStrength.Primary, .Secondary, .Tertiary, .Identical] {
+        for first in [CollationCaseFirst.Off, .Upper, .Lower] {
+            for bits in 0..<16 {
+                all.append(
+                    Collator(
+                        locale,
+                        strength: strength,
+                        numeric: (bits & 1) != 0,
+                        caseFirst: first,
+                        ignorePunctuation: (bits & 2) != 0,
+                        ignoreKanaType: (bits & 4) != 0,
+                        ignoreWidth: (bits & 8) != 0,
+                    ),
+                )
+            }
+        }
+    }
+
+    return all
+}
+
+let patternTexts = [
+    "¡Hola!", "\u{FEFF}ab", "ab\u{AD}", "\u{AD}\u{AD}ab", " - ", "", "ch", "chata", "¿c-h?", "\u{301}ab", "\n\u{301}ab\n\u{301}", "001", " 12 a", "e\u{301}",
+    "か\u{3099}ガｶﾞ", "\u{F71}\u{F72}", "เกา", "ﬀß", "👩‍👧!", "١٢", "\u{0}a\u{0}", "ü-ae",
+]
+
+// #3999: a text that began with something ignored was no prefix of itself.
+@test(arguments: ["und", "cs", "de-u-co-phonebk", "th", "fr-CA", "ja"])
+fn aTextHasItselfAsPrefixAndSuffix(_ tag: String) {
+    for collator in everyCollator(Locale.of(tag)!) {
+        for text in patternTexts {
+            let pattern = collator.pattern(text)
+            expect(text.hasPrefix(pattern) && text.hasSuffix(pattern) && text.contains(pattern), "\(tag) \(collator.strength) \(text:?)")
+        }
+    }
+}
+
+@test(arguments: ["und", "cs", "th"])
+fn oneMatchIsOneRangeFromEitherEnd(_ tag: String) {
+    // Which case comes first changes no match.
+    for collator in everyCollator(Locale.of(tag)!).filter({ $0.caseFirst == .Off }) {
+        for text in patternTexts {
+            // Set apart by letters the texts do not have.
+            for (before, after) in [("x", "x"), ("x\u{AD}", "\u{AD}x"), ("x!", "!x"), ("", "!\u{FEFF}"), ("¡\u{AD}", "")] {
+                let whole = before + text + after
+                let pattern = collator.pattern(text)
+                if collator.compare(text, "") == .Equal || !whole.contains(pattern) {
+                    continue
+                }
+
+                if whole.ranges(of: pattern).count == 1 {
+                    let first = whole.firstRange(of: pattern)!
+                    let last = whole.lastRange(of: pattern)!
+                    expect(first == last, "\(tag) \(collator.strength) \(whole:?) \(whole[first]:?) \(whole[last]:?)")
+                    expect(collator.compare(whole[first].toString(), text) == .Equal)
+                }
+            }
+        }
+    }
+}
+
+/// The bytes the work allocates.
+fn allocated(_ work: () -> ()) -> Int {
+    Runtime.countMemory(true)
+    let before = Runtime.memoryStatistic(7)
+    work()
+    let bytes = Runtime.memoryStatistic(7) - before
+    Runtime.countMemory(false)
+    return bytes
+}
+
+// #4000: each match worked out the clusters of all the text that was left.
+@test
+fn aSearchLooksAtNoMoreTextThanItGoesThrough() {
+    let loose = Collator(.invariant, strength: .Primary)
+    let pattern = loose.pattern("ab")
+    let comma = loose.pattern(",")
+    let short = "ab,".repeated(500) + "ab"
+    let long = "ab,".repeated(1000) + "ab"
+    expect(short.split(comma).count == 501 && long.split(comma).count == 1001)
+    for work in [
+        { text in _ = text.hasPrefix(pattern) },
+        { text in _ = text.hasSuffix(pattern) },
+        { text in _ = text.firstRange(of: pattern) },
+        { text in _ = text.lastRange(of: pattern) },
+    ] as ((String) -> ())[] {
+        assertEqual(allocated { work(long) }, allocated { work(short) })
+    }
+
+    // Twice the text, twice the work.
+    let once = allocated { _ = short.split(comma) }
+    let twice = allocated { _ = long.split(comma) }
+    expect(once > 0 && 10 * twice <= 21 * once, "\(once), then \(twice)")
+}
+
+@test
+fn clustersFoundFromTheEndAreThoseFoundFromTheStart() {
+    // Flags are paired from the first; marks, joiners and Hangul's letters go
+    // with what is before them; a text may begin or end inside a cluster.
+    let texts = [
+        "", "a", "🇨🇿🇸🇰🇵🇱x🇨🇿🇸", "👩‍👧!👩‍👧‍👦", "e\u{301}\u{302}e\u{301}", "\r\n\r\na\n\r", "각\u{1100}\u{1161}\u{11A8}\u{1100}", "क्षत्रिय क्\u{200D}ष",
+        "\u{600}12 \u{600}\u{301}a", "\u{301}\u{301}a",
+    ]
+    let collator = Collator(.invariant)
+    let nothing = Collator(.invariant, strength: .Primary)
+    for text in texts {
+        for before in ["", "x", "🇸", "\u{301}"] {
+            // Of each start of the text, the last cluster is found.
+            let whole = before + text
+            var start = whole.startIndex
+            for cluster in whole.graphemes {
+                let end = whole.graphemeEnd(from: start)
+                if nothing.compare(cluster.toString(), "") != .Equal {
+                    let part = whole[whole.startIndex..<end]
+                    let pattern = collator.pattern(cluster.toString())
+                    expect(part.lastRange(of: pattern) == start..<end, "\(whole:?), \(cluster.toString():?)")
+                    expect(part.hasSuffix(pattern) && pattern.matchStart(in: whole.asSubstring, endingAt: end) == start, "\(whole:?)")
+                }
+
+                start = end
+            }
+        }
+    }
+}
+
+@test
+fn aMatchHasNothingIgnoredAtItsEnds() {
+    let loose = Collator(.invariant, ignorePunctuation: true)
+    let text = "¿Y? ¡Hola! (Hola)"
+    assertEqual(text[text.firstRange(of: loose.pattern("Hola"))!].toString(), "Hola")
+    assertEqual(text[text.lastRange(of: loose.pattern("¡Hola!"))!].toString(), "Hola")
+    assertEqual(text.ranges(of: loose.pattern("hola")).count, 0)
+    assertEqual(text.ranges(of: loose.pattern("Hola")).count, 2)
+    expect(text.hasPrefix(loose.pattern("Y")) && text.hasSuffix(loose.pattern("Hola")) && !text.hasPrefix(loose.pattern("Hola")))
+    expect("\u{FEFF}ab".hasPrefix(Collator(.invariant).pattern("ab")) && "ab\u{AD}".hasSuffix(Collator(.invariant).pattern("ab")))
+}
+
+// #4001: each mark of a run looked through all those after it. U+034F, which
+// is ignored but blocks, keeps the marks of the texts compared with apart.
+@test(arguments: [(1, 1), (3, 1), (40, 1), (40, 40), (300, 7), (5, 9), (20_000, 1), (20_000, 20_000)])
+fn aLongRunOfMarksHasTheElementsOfItsPairs(_ long: Int, _ after: Int) {
+    let root = Collator(.invariant)
+    let pairs = long < after ? long : after
+    let run = "\u{F71}".repeated(long) + "\u{F72}".repeated(after)
+    let apart = "\u{F71}\u{F72}\u{34F}".repeated(pairs) + "\u{F71}\u{34F}".repeated(long - pairs) + "\u{F72}\u{34F}".repeated(after - pairs)
+    expect(root.sortKey(run) == root.sortKey(apart))
+    // Two classes that go on the same letter, and one that does not.
+    let mixed = "\u{FB2}" + "\u{F71}".repeated(long) + "\u{F80}".repeated(after) + "\u{301}".repeated(long)
+    expect(root.compare(mixed, mixed + "\u{301}") == .Less && root.sortKey(mixed) < root.sortKey(mixed + "\u{301}"))
+}
+
+// #4002: a collator parsed its tailoring and filled its tables each time.
+@test(arguments: ["en", "hu", "de-DE", "sr-Latn", "de-u-co-phonebk", "fr-CA", "th"])
+fn aSecondCollatorMakesNoTable(_ tag: String) {
+    let locale = Locale.of(tag)!
+    for numeric in [false, true] {
+        for ignored in [false, true] {
+            let first = Collator(locale, numeric: numeric, ignorePunctuation: ignored)
+            let before = Runtime.allocationCount()
+            let second = Collator(locale, strength: .Primary, numeric: numeric, ignorePunctuation: ignored)
+            assertEqual(Runtime.allocationCount() - before, 0)
+            expect(first.compare("a", "b") == .Less && second.compare("a", "b") == .Less)
+        }
+    }
+
+    // One call for the locale allocates what the comparison does: nothing,
+    // but where accents or punctuation are looked at another way, or a
+    // letter may be one of two.
+    let kept = Collator(locale)
+    expect(kept.compare("kava", "koza") == .Less && "kava".compare("koza", locale: locale) == .Less)
+    let start = Runtime.allocationCount()
+    _ = kept.compare("kava", "koza")
+    let between = Runtime.allocationCount()
+    _ = "kava".compare("koza", locale: locale)
+    let end = Runtime.allocationCount()
+    assertEqual(end - between, between - start)
+    expect(between == start || ["hu", "fr-CA", "th"].contains(tag))
+}
+
+@test
+fn manyTasksMakeOneCollatorsTables() async {
+    // No other test orders by these with numbers told apart as numbers.
+    let tags = ["cy", "et", "lv", "is"]
+    let orders = await withTaskGroup(of: String.self) { group in
+        for i in 0..<16 {
+            group.spawn {
+                let collator = Collator(Locale.of(tags[i % 4])!, numeric: true)
+                return ["10", "9", "zz", "ä", "ddu", "dž"].sorted(by: collator.areInIncreasingOrder).joined(separator: " ")
+            }
+        }
+
+        var orders: String[] = []
+        for await order in group {
+            orders.append(order)
+        }
+
+        return orders.sorted()
+    }
+
+    let expected = tags.map { tag in
+        ["10", "9", "zz", "ä", "ddu", "dž"].sorted(by: Collator(Locale.of(tag)!, numeric: true).areInIncreasingOrder).joined(separator: " ")
+    }
+
+    assertEqual(orders, (0..<16).map { expected[$0 % 4] }.sorted())
+}

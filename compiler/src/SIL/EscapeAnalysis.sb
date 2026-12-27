@@ -67,6 +67,9 @@ public final class PromoteToStack: SilPass {
     var cached: (silModule: SilModule, summaries: Dictionary<String, Bool[]>)[] = []
     var addressedCache: (silModule: SilModule, addressed: SilType[])[] = []
 
+    /// How many uses were looked at to follow what is made, for a test to count.
+    public internal(set) var work: Int = 0
+
     public init() { }
 
     public var name: String => "promote-to-stack"
@@ -93,7 +96,8 @@ public final class PromoteToStack: SilPass {
         var dominators: DominatorTree? = none
         var cold: Set<SilBlock>? = none
         var rare: Dictionary<SilBlock, SilBlock>? = none
-        var promoted: (made: SilInstruction, holders: Set<SilValue>)[] = []
+        let regions = EscapeRegions()
+        var promoted: Promoted[] = []
         var moved: (made: AllocRefInst, moves: EscapeAt[])[] = []
         var movedAtEntry: (made: AllocRefInst, entry: SilBlock, slot: AllocStackInst)[] = []
         for block in function.blocks {
@@ -126,23 +130,23 @@ public final class PromoteToStack: SilPass {
                         }
                     }
 
-                    let found = PromoteToStack.promotable(alloc, loops, uses, summaries, function, &dominators, cold: coldBlocks, rare: rareBlocks)
+                    let found = PromoteToStack.promotable(alloc, loops, uses, summaries, function, &dominators, cold: coldBlocks, rare: rareBlocks, regions: regions)
                     if let entry = found.entry {
                         // Not uncounted: its slot holds the heap's object once it is moved out.
                         alloc.onStack = true
                         movedAtEntry.append((made: alloc, entry: entry.block, slot: entry.slot))
                     } else if found.promotable {
                         alloc.onStack = true
-                        promoted.append((made: alloc as SilInstruction, holders: found.holders))
+                        promoted.append(Promoted(alloc, found.holders, found.regions))
                         if !found.moves.isEmpty {
                             moved.append((made: alloc, moves: found.moves))
                         }
                     }
                 } else if let made = instruction as? BuiltinInst, made.name == "inline_new" {
-                    let found = PromoteToStack.promotable(made, loops, uses, summaries, function, &dominators)
+                    let found = PromoteToStack.promotable(made, loops, uses, summaries, function, &dominators, regions: regions)
                     if found.promotable {
                         made.rename("inline_new_stack")
-                        promoted.append((made: made as SilInstruction, holders: found.holders))
+                        promoted.append(Promoted(made, found.holders, found.regions))
                     }
                 } else if let empty = instruction as? BuiltinInst, empty.name == "array_empty", let arrayType = empty.type as? ArrayType, PromoteToStack.filled(empty, uses) {
                     // An empty array filled where it is kept: made in the
@@ -159,7 +163,7 @@ public final class PromoteToStack: SilPass {
                         PromoteToStack.trace(empty, "copied or viewed where it may still be empty")
                     } else if found.promotable {
                         empty.rename("array_literal_stack")
-                        promoted.append((made: empty as SilInstruction, holders: found.holders))
+                        promoted.append(Promoted(empty, found.holders, found.regions))
                     }
                 } else if let literal = instruction as? BuiltinInst, literal.name == "array_literal", literal.type is ArrayType, !SilBuiltins.isConstantArray(literal) || PromoteToStack.changedInPlace(literal, uses) {
                     // An array literal: its header and its elements together. A
@@ -169,25 +173,26 @@ public final class PromoteToStack: SilPass {
                     // nowhere, unless it is changed where it is kept: then the
                     // first change copied it to the heap, and the frame holds
                     // it instead.
-                    let found = PromoteToStack.promotable(literal, loops, uses, summaries, function, &dominators, followViews: true)
+                    let found = PromoteToStack.promotable(literal, loops, uses, summaries, function, &dominators, followViews: true, regions: regions)
                     if found.promotable {
                         literal.rename("array_literal_stack")
-                        promoted.append((made: literal as SilInstruction, holders: found.holders))
+                        promoted.append(Promoted(literal, found.holders, found.regions))
                     }
                 } else if let text = instruction as? BuiltinInst, PromoteToStack.numberText(text) {
                     // A number's text: never longer than the room the frame
                     // gives it (SilBuiltins.textFitsFrame), so written there
                     // where nothing keeps it past the function.
-                    let found = PromoteToStack.promotable(text, loops, uses, summaries, function, &dominators)
+                    let found = PromoteToStack.promotable(text, loops, uses, summaries, function, &dominators, regions: regions)
                     if found.promotable {
                         text.rename(SilBuiltins.textInFramePrefix + text.operands[0].type.description)
-                        promoted.append((made: text as SilInstruction, holders: found.holders))
+                        promoted.append(Promoted(text, found.holders, found.regions))
                     }
                 }
             }
         }
 
         PromoteToStack.uncount(promoted, uses)
+        work += regions.work
         for entry in moved {
             for found in entry.moves {
                 PromoteToStack.moveOut(entry.made, found.user, found.value)
@@ -493,13 +498,21 @@ public final class PromoteToStack: SilPass {
     /// objects, so that it cannot hold anything counted instead. Nothing
     /// here may be held weakly or unowned, or kept by a callee: it would have
     /// escaped.
-    static fn uncount(_ promoted: (made: SilInstruction, holders: Set<SilValue>)[], _ uses: Uses) {
+    static fn uncount(_ promoted: Promoted[], _ uses: Uses) {
         var holders = Set<SilValue>()
         var only = Set<SilValue>()
+        var joined = Set<ObjectIdentity>()
         for entry in promoted {
-            if !entry.holders.contains(where: { PromoteToStack.counts($0, entry.made) }) {
-                only.insert(entry.made)
-                holders.formUnion(entry.holders)
+            if entry.holders.contains(where: { PromoteToStack.counts($0, entry.made) }) || entry.regions.contains(where: { $0.counts(entry.made) }) {
+                continue
+            }
+
+            only.insert(entry.made)
+            holders.formUnion(entry.holders)
+            for each in entry.regions {
+                if joined.insert(ObjectIdentity(each)) {
+                    holders.formUnion(each.holders)
+                }
             }
         }
 
@@ -561,7 +574,7 @@ public final class PromoteToStack: SilPass {
     /// without owning them (BorrowCaptures): not counted either.
     static fn uncountBoxes(_ function: SilFunction) {
         let uses = Uses(function)
-        var promoted: (made: SilInstruction, holders: Set<SilValue>)[] = []
+        var promoted: Promoted[] = []
         for block in function.blocks {
             for instruction in block.instructions {
                 guard let box = instruction as? AllocRefInst, box.onStack, box.classType.isFrameBox else {
@@ -586,7 +599,7 @@ public final class PromoteToStack: SilPass {
                 })
 
                 if !isOwned {
-                    promoted.append((made: box as SilInstruction, holders: holders))
+                    promoted.append(Promoted(box, holders, []))
                 }
             }
         }
@@ -759,11 +772,16 @@ public final class PromoteToStack: SilPass {
     /// alone, is moved to the heap where the region is entered
     /// (moveOutAtEntry), and the path goes on with the slot holding the
     /// heap's object. The region's entry is given with the answer.
+    ///
+    /// With 'regions', what a slot that several values are stored in leads
+    /// to is followed once for all of them, and given beside the holders
+    /// rather than among them, where nothing here asks for each (#6449).
     static fn promotable(_ made: SilInstruction, _ loops: LoopBlocks, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ function: SilFunction,
-        _ dominators: inout DominatorTree?, followViews: Bool = false, cold: Set<SilBlock>? = none, rare: Dictionary<SilBlock, SilBlock>? = none)
-        -> (promotable: Bool, holders: Set<SilValue>, moves: EscapeAt[], entry: (block: SilBlock, slot: AllocStackInst)?) {
+        _ dominators: inout DominatorTree?, followViews: Bool = false, cold: Set<SilBlock>? = none, rare: Dictionary<SilBlock, SilBlock>? = none, regions: EscapeRegions? = none)
+        -> (promotable: Bool, holders: Set<SilValue>, regions: EscapeRegion[], moves: EscapeAt[], entry: (block: SilBlock, slot: AllocStackInst)?) {
         var holders = Set<SilValue>()
         var moves: EscapeAt[] = []
+        var reached: EscapeRegion[] = []
         var tolerated = cold
         if let regions = rare, var all = tolerated {
             for (block, _) in regions {
@@ -773,12 +791,21 @@ public final class PromoteToStack: SilPass {
             tolerated = all
         }
 
-        if let escape = PromoteToStack.walk(made, uses, summaries, &holders, true, followViews, tolerated, &moves) {
+        if let escape = PromoteToStack.walk(made, uses, summaries, &holders, true, followViews, tolerated, &moves, regions, &reached) {
             if PromoteToStack.tracing {
                 PromoteToStack.trace(made, PromoteToStack.reason(escape.user, escape.value))
             }
 
-            return (promotable: false, holders: holders, moves: [], entry: none)
+            return (promotable: false, holders: holders, regions: reached, moves: [], entry: none)
+        }
+
+        // Each holder is asked about below.
+        if !moves.isEmpty || loops.contains(made.block!) {
+            for each in reached {
+                holders.formUnion(each.holders)
+            }
+
+            reached = []
         }
 
         // Escapes in a region 'unlikely' leads to: the object is moved out
@@ -791,7 +818,7 @@ public final class PromoteToStack: SilPass {
                         PromoteToStack.trace(made, PromoteToStack.reason(found.user, found.value) + " on a path seldom taken, as it escapes elsewhere too")
                     }
 
-                    return (promotable: false, holders: holders, moves: [], entry: none)
+                    return (promotable: false, holders: holders, regions: reached, moves: [], entry: none)
                 }
 
                 entry = at
@@ -807,7 +834,7 @@ public final class PromoteToStack: SilPass {
                     PromoteToStack.trace(made, PromoteToStack.reason(moves[0].user, moves[0].value) + " on a path seldom taken, " + (checked.why ?? ""))
                 }
 
-                return (promotable: false, holders: holders, moves: [], entry: none)
+                return (promotable: false, holders: holders, regions: reached, moves: [], entry: none)
             }
 
             if loops.contains(made.block!) && !PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!, loops) {
@@ -815,10 +842,10 @@ public final class PromoteToStack: SilPass {
                     PromoteToStack.trace(made, "made in a loop, and may still be held when the loop comes round")
                 }
 
-                return (promotable: false, holders: holders, moves: [], entry: none)
+                return (promotable: false, holders: holders, regions: reached, moves: [], entry: none)
             }
 
-            return (promotable: true, holders: holders, moves: [], entry: (block: entry!, slot: slot))
+            return (promotable: true, holders: holders, regions: reached, moves: [], entry: (block: entry!, slot: slot))
         }
 
         var points: EscapeAt[] = []
@@ -833,7 +860,7 @@ public final class PromoteToStack: SilPass {
                     PromoteToStack.trace(made, PromoteToStack.reason(found.user, found.value) + " on a path that does not return, " + why)
                 }
 
-                return (promotable: false, holders: holders, moves: [], entry: none)
+                return (promotable: false, holders: holders, regions: reached, moves: [], entry: none)
             }
 
             points.append(point)
@@ -848,7 +875,7 @@ public final class PromoteToStack: SilPass {
         }
 
         if !loops.contains(made.block!) {
-            return (promotable: true, holders: holders, moves: moves, entry: none)
+            return (promotable: true, holders: holders, regions: reached, moves: moves, entry: none)
         }
 
         if dominators == none {
@@ -861,10 +888,10 @@ public final class PromoteToStack: SilPass {
         }
 
         if !gone {
-            return (promotable: false, holders: holders, moves: [], entry: none)
+            return (promotable: false, holders: holders, regions: reached, moves: [], entry: none)
         }
 
-        return (promotable: true, holders: holders, moves: moves, entry: none)
+        return (promotable: true, holders: holders, regions: reached, moves: moves, entry: none)
     }
 
     /// SABLE_PROMOTE_TRACE: a line on standard error for each allocation
@@ -1451,6 +1478,38 @@ public final class PromoteToStack: SilPass {
     /// then the first tolerated is the answer.
     static fn walk(_ value: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ holders: inout Set<SilValue>, _ collect: Bool, _ followViews: Bool,
         _ cold: Set<SilBlock>?, _ tolerated: inout EscapeAt[]) -> (user: SilInstruction, value: SilValue)? {
+        var reached: EscapeRegion[] = []
+        return PromoteToStack.walk(value, uses, summaries, &holders, collect, followViews, cold, &tolerated, none, &reached)
+    }
+
+    /// The same, but that where a slot that several values are stored in
+    /// leads is asked of 'regions', and what is found added to 'reached'.
+    /// Only where the value is stored in no other object made here: what
+    /// holds one is followed in another way (escapesThrough), and must be
+    /// known of all of them.
+    static fn walk(_ value: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ holders: inout Set<SilValue>, _ collect: Bool, _ followViews: Bool,
+        _ cold: Set<SilBlock>?, _ tolerated: inout EscapeAt[], _ regions: EscapeRegions?, _ reached: inout EscapeRegion[]) -> (user: SilInstruction, value: SilValue)? {
+        if let known = regions {
+            var plain = true
+            let found = PromoteToStack.walk(value, uses, summaries, &holders, collect, followViews, cold, &tolerated, known, &reached, &plain)
+            if plain {
+                return found
+            }
+
+            holders = Set()
+            tolerated = []
+            reached = []
+        }
+
+        var plain = false
+        return PromoteToStack.walk(value, uses, summaries, &holders, collect, followViews, cold, &tolerated, none, &reached, &plain)
+    }
+
+    /// One walk. 'plain' is given false for one that is to go to its end,
+    /// and true for one that is to stop, making it false, where the value is
+    /// stored in another object made here.
+    static fn walk(_ value: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ holders: inout Set<SilValue>, _ collect: Bool, _ followViews: Bool,
+        _ cold: Set<SilBlock>?, _ tolerated: inout EscapeAt[], _ regions: EscapeRegions?, _ reached: inout EscapeRegion[], _ plain: inout Bool) -> (user: SilInstruction, value: SilValue)? {
         var seen = Set<SilValue>()
         var containers = Set<SilValue>()
         var seenAsContainer = Set<SilValue>()
@@ -1485,12 +1544,22 @@ public final class PromoteToStack: SilPass {
                 }
             }
 
+            if let known = regions, let slot = current as? AllocStackInst, let found = known.of(slot, uses, summaries, followViews, cold) {
+                if let escape = found.escape {
+                    return escape
+                }
+
+                reached.append(found)
+                continue
+            }
+
             if collect {
                 holders.insert(current)
             }
 
             let contains = containers.contains(current)
             for user in uses.of(current) {
+                regions?.work += 1
                 let before = pending.count
                 let containing = containers.count
                 if PromoteToStack.escapesThrough(user, current, &pending, uses, summaries, followViews, &containers) {
@@ -1504,6 +1573,11 @@ public final class PromoteToStack: SilPass {
                     }
 
                     return (user: user, value: current)
+                }
+
+                if plain && !containers.isEmpty {
+                    plain = false
+                    return none
                 }
 
                 if containers.count > containing {
@@ -2898,4 +2972,121 @@ public final class PromoteToStack: SilPass {
 struct EscapeAt {
     let user: SilInstruction
     let value: SilValue
+}
+
+/// What is made in the frame, and what holds it: values of its own, and
+/// those that others made there reach too.
+struct Promoted {
+    let made: SilInstruction
+    let holders: Set<SilValue>
+    let regions: EscapeRegion[]
+
+    init(_ made: SilInstruction, _ holders: Set<SilValue>, _ regions: EscapeRegion[]) {
+        self.made = made
+        self.holders = holders
+        self.regions = regions
+    }
+}
+
+/// Where a slot leads: the values that hold what is stored in it, or a use
+/// that lets it escape.
+final class EscapeRegion {
+    let holders: Set<SilValue>
+    let escape: (user: SilInstruction, value: SilValue)?
+
+    /// The objects made here among the holders, and whether another of them
+    /// keeps what it holds counted, whatever made it (PromoteToStack.counts).
+    let made: AllocRefInst[]
+    let isCounted: Bool
+
+    init(_ holders: Set<SilValue>, _ escape: (user: SilInstruction, value: SilValue)?) {
+        self.holders = holders
+        self.escape = escape
+        var made: AllocRefInst[] = []
+        var isCounted = false
+        for holder in holders {
+            if let object = holder as? AllocRefInst {
+                made.append(object)
+            } else if let instruction = holder as? SilInstruction, PromoteToStack.counts(holder, instruction) {
+                isCounted = true
+            }
+        }
+
+        self.made = made
+        self.isCounted = isCounted
+    }
+
+    /// Whether one of its holders keeps what 'object' made counted.
+    fn counts(_ object: SilInstruction) -> Bool => isCounted || made.contains(where: { !($0 === object) })
+}
+
+/// Where each slot of a function that several values are stored in leads,
+/// followed once: a variable given a new object again and again leads each
+/// of them to all that is ever done with the variable, and to follow it for
+/// each would make the time grow with the square of their number (#6449).
+///
+/// It is the same for all of them where nothing it leads to is stored in
+/// another object made here, and no escape is one to move an object out at
+/// (moveOut): the way from the slot on does not depend on what was stored.
+/// Where it is not so, the slot has no region, and each is followed on.
+final class EscapeRegions {
+    /// How many uses were looked at.
+    var work: Int = 0
+
+    /// By whether views are followed, and whether there are cold blocks:
+    /// the same blocks for all that a function makes.
+    var known: Dictionary<AllocStackInst, EscapeRegion>[] = [[:], [:], [:], [:]]
+
+    /// The slots found to have none, by the same.
+    var without: Set<AllocStackInst>[] = [Set(), Set(), Set(), Set()]
+
+    /// Where the slot leads, or none where each value is to be followed.
+    fn of(_ slot: AllocStackInst, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ followViews: Bool, _ cold: Set<SilBlock>?) -> EscapeRegion? {
+        let kind = (followViews ? 1 : 0) + (cold == none ? 0 : 2)
+        if let found = known[kind][slot] {
+            return found
+        }
+
+        guard !without[kind].contains(slot), EscapeRegions.isJoined(slot, uses), let found = follow(slot, uses, summaries, followViews, cold) else {
+            without[kind].insert(slot)
+            return none
+        }
+
+        known[kind][slot] = found
+        return found
+    }
+
+    /// Whether more than one value is stored in the slot.
+    static fn isJoined(_ slot: AllocStackInst, _ uses: Uses) -> Bool {
+        var stores = 0
+        for user in uses.of(slot) {
+            if user is StoreInst {
+                stores += 1
+                if stores > 1 {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    fn follow(_ slot: AllocStackInst, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ followViews: Bool, _ cold: Set<SilBlock>?) -> EscapeRegion? {
+        var holders = Set<SilValue>()
+        var tolerated: EscapeAt[] = []
+        var reached: EscapeRegion[] = []
+        var plain = true
+        let escape = PromoteToStack.walk(slot, uses, summaries, &holders, true, followViews, cold, &tolerated, none, &reached, &plain)
+        for holder in holders {
+            work += uses.of(holder).count
+        }
+
+        // The first escape found is what is said of an object left on the
+        // heap (PromoteToStack.trace): another may be found from here.
+        if !plain || !tolerated.isEmpty || escape != none && PromoteToStack.tracing {
+            return none
+        }
+
+        return EscapeRegion(holders, escape)
+    }
 }

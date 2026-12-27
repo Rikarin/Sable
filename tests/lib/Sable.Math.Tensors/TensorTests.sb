@@ -390,3 +390,83 @@ fn aStackOfMatricesAllocatesNoMoreThanOne() {
     let (two, many) = (made(2), made(500))
     expect(two == many && many.0 < 40, "\(two) allocations for 2 pairs and \(many) for 500")
 }
+
+/// The extremes and places along an axis, a run at a time, by '<'.
+fn runByRun<T: Comparable>(_ t: TensorView<T>, axis: Int, greatest: Bool) -> (T[], Int[]) {
+    var rest = t.shape
+    _ = rest.remove(at: axis)
+    var values: T[] = []
+    var places: Int[] = []
+    _ = Tensor<Int>(shape: rest) { (index) in
+        var full = index.toArray()
+        full.insert(0, at: axis)
+        var best = t[index: full]
+        var place = 0
+        for k in 0..<t.shape[axis] {
+            full[axis] = k
+            let x = t[index: full]
+            if greatest ? best < x : x < best {
+                best = x
+                place = k
+            }
+        }
+
+        values.append(best)
+        places.append(place)
+        return 0
+    }
+
+    return (values, places)
+}
+
+fn areSame<T: BinaryFloatingPoint>(_ a: T[], _ b: T[]) -> Bool {
+    return a.count == b.count && (0..<a.count).allSatisfy { a[$0].isNaN ? b[$0].isNaN : a[$0] == b[$0] && a[$0].isSignMinus == b[$0].isSignMinus }
+}
+
+fn holdAlongEveryAxis<T: BinaryFloatingPoint>(_ t: TensorView<T>, _ what: String) {
+    for axis in 0..<t.rank {
+        let (most, mostAt) = runByRun(t, axis: axis, greatest: true)
+        let (least, leastAt) = runByRun(t, axis: axis, greatest: false)
+        expect(t.argmax(axis: axis).toArray() == mostAt && t.argmin(axis: axis).toArray() == leastAt, "\(what), axis \(axis)")
+        expect(areSame(t.max(axis: axis).toArray(), most), "\(what), axis \(axis)")
+        expect(areSame(t.min(axis: axis).toArray(), least), "\(what), axis \(axis)")
+    }
+}
+
+// #5863: the best of each run is kept, and a slice at a time compared.
+@test
+fn extremesAlongAnyAxisAreThoseOfEachRun() {
+    let odd = [0, -0.0, .nan, 1, -1, .infinity, -F32.infinity]
+    for shape in [[3, 40], [40, 3], [2, 5, 19], [70, 1], [1, 70], [4, 2, 2], [35, 33]] {
+        for seed in 0..<4 {
+            let t = Tensor<F32>(shape: shape) { (index) in
+                var at = seed
+                for i in index {
+                    at = at * 31 + i * 17 + 5
+                }
+
+                return at % 7 == seed ? odd[at / 7 % 7] : F32(at * 7919 % 23 - 11)
+            }
+
+            let ints = t.map { $0.isFinite ? Int($0) : 3 }
+            holdAlongEveryAxis(t.view, "\(shape) of \(seed)")
+            holdAlongEveryAxis(t.view.transposed(), "\(shape) of \(seed), transposed")
+            holdAlongEveryAxis(t.map { F64($0) }.view, "\(shape) of \(seed), F64")
+            for axis in 0..<shape.count {
+                let (most, mostAt) = runByRun(ints.view, axis: axis, greatest: true)
+                let (least, leastAt) = runByRun(ints.view, axis: axis, greatest: false)
+                expect(ints.max(axis: axis).toArray() == most && ints.argmax(axis: axis).toArray() == mostAt)
+                expect(ints.min(axis: axis).toArray() == least && ints.argmin(axis: axis).toArray() == leastAt)
+                expect(t.max(axis: axis, keepingDimension: true).rank == shape.count && t.argmin(axis: axis, keepingDimension: true).shape[axis] == 1)
+            }
+        }
+    }
+}
+
+@test
+fn extremesAlongAnAxisOfNoElements() {
+    let t = Tensor<F64>(shape: [0, 9], elements: [])
+    expect(t.max(axis: 1).shape == [0] && t.argmin(axis: 1).shape == [0])
+    expectPanic("of no elements") { _ = t.max(axis: 0) }
+    expectPanic("of no elements") { _ = t.argmax(axis: 0) }
+}

@@ -739,7 +739,7 @@ extension Binder {
 
         // An initializer written 'private' makes the type's values its own
         // to make.
-        let seen = initializers.filter { $0.isSynthesized || isAccessible($0) }
+        let seen = initializers.filter { $0.isSynthesized && !Binder.isMemberwise($0) || isAccessible($0) }
         if seen.isEmpty {
             if !isAccessible(initializers[0]) {
                 reportInaccessible(initializers[0], syntax.expression.node)
@@ -899,7 +899,7 @@ extension Binder {
             argument = bindExpression(syntaxes[0], expectedType: type.elementType)
         }
 
-        if Copyability.isNoncopyable(type.elementType) {
+        if Copyability.isNoncopyable(type.elementType, in: conversions.equivalence) {
             error(
                 .ERR_CopyOfNoncopyable,
                 node.span,
@@ -950,7 +950,7 @@ extension Binder {
                 arguments[i] = lentArgument(arguments[i], type.parameterTypes[i])
             }
 
-            arguments[i] = marked(arguments[i], syntaxes[i], type.isInOut(i) ? .InOut : .None, "argument \(i + 1)")
+            arguments[i] = marked(arguments[i], syntaxes[i], type.modifier(i), "argument \(i + 1)")
             converted.append(convert(arguments[i], type.parameterTypes[i], arguments[i].syntax))
 
             // What the function does with a '@Sendable' closure is as unseen
@@ -991,6 +991,7 @@ extension Binder {
 
         let given = FunctionTypeSymbol(type.parameterTypes, result, isAsync: type.isAsync, thrownType: type.thrownType)
         given.inOutParameters = type.inOutParameters
+        given.consumingParameters = type.consumingParameters
         given.escapingParameters = type.escapingParameters
         given.sendableParameters = type.sendableParameters
         closure.symbol.returnTypeResolver = { result }
@@ -1338,6 +1339,8 @@ extension Binder {
         inferrable.append(contentsOf: ownerTypeParameters)
         let slots = Binder.align(resolved, labels, arguments.count)
 
+        checkSeesFields(resolved, slots, arguments)
+
         // An argument bound as a question is bound for real, now that its
         // parameter is known: an '@autoclosure' one's as the body of the
         // closure the callee is passed.
@@ -1615,7 +1618,7 @@ extension Binder {
 
         let callee = resolved.functionKind == .Initializer ? resolved.containingSymbol?.name ?? "" : resolved.name
         for typeParameter in parametersOfCall {
-            if let argument = substitution.lookup(typeParameter), let refusal = Copyability.refusal(typeParameter, argument, callee) {
+            if let argument = substitution.lookup(typeParameter), let refusal = Copyability.refusal(typeParameter, argument, callee, in: conversions.equivalence) {
                 error(.ERR_NoncopyableTypeArgument, syntax.span, refusal)
             }
 
@@ -1793,7 +1796,13 @@ extension Binder {
         reportUse(resolved, usedAt)
         checkUnsafeUse(resolved, syntax, "call it")
 
-        let call = BoundCall(syntax, group.receiver, resolved, converted, type: result, crosses: callCrosses(resolved, group.receiver))
+        // Of overloads of which some are static, chosen without a 'self'.
+        var receiver = group.receiver
+        if receiver == none, let type = group.memberOf, !resolved.isStatic && resolved.functionKind == .Ordinary {
+            receiver = resolved.isConsuming ? implicitSelf(group.syntax, type) : consumedSelf(group.syntax)
+        }
+
+        let call = BoundCall(syntax, receiver, resolved, converted, type: result, crosses: callCrosses(resolved, group.receiver))
         call.substitution = substitution
         call.leftOut = leftOut
         noteHandedOver(call)

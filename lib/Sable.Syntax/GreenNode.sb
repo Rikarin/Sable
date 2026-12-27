@@ -188,6 +188,17 @@ public final class GreenNode: Sendable {
     /// The tree of a piece of structured trivia, or none.
     public var structure: GreenNode? => shape == .Trivia && !children.isEmpty ? children[0] : none
 
+    // Structured trivia with another tree, its diagnostics and annotations
+    // kept: itself for the tree it has.
+    fn withStructure(_ tree: GreenNode) -> GreenNode {
+        if tree === children[0] {
+            return self
+        }
+
+        let made = GreenNode.trivia(kind, structure: tree)
+        return (ownDiagnostics.isEmpty ? made : made.adding(diagnostics: ownDiagnostics)).carrying(annotations)
+    }
+
     /// Whether it is elastic trivia.
     public var isElastic: Bool => marks.contains(.Elastic)
 
@@ -276,14 +287,67 @@ public final class GreenNode: Sendable {
         return GreenNode.node(kind, slots, diagnostics: ownDiagnostics).carrying(annotations)
     }
 
-    /// The same token with other trivia, its value and flag kept.
+    /// The same token with other trivia, its value and flag kept: a missing
+    /// token is a missing one with that trivia. A diagnostic of its text or of
+    /// what is after it moves with the text, and one of its leading trivia
+    /// stays with the pieces it had, where they are there still.
+    ///
+    /// ```sable
+    /// let close = GreenNode.missing(3).withTrivia(leading: [.trivia(8, "#c")], trailing: [])
+    /// assert(close.isMissing && close.fullText == "#c")
+    /// let bad = DiagnosticDescriptor("E1", "Bad", "bad", "Syntax", .Error)
+    /// let x = GreenNode.token(1, "x", diagnostics: [SyntaxDiagnostic(bad, TextSpan(start: 0, length: 1))])
+    /// assert(x.withTrivia(leading: [.trivia(9, "  ")], trailing: []).ownDiagnostics[0].span.start == 2)
+    /// ```
     public fn withTrivia(leading: GreenNode[], trailing: GreenNode[]) -> GreenNode {
         precondition(isToken, "only a token has trivia")
+        let diagnostics = diagnosticsMoved(leading, trailing)
         if isMissing {
-            return self
+            return GreenNode.missing(kind, leading: leading, trailing: trailing, diagnostics: diagnostics).flagged(isFlagged).carrying(annotations)
         }
 
-        return GreenNode.token(kind, text, leading: leading, trailing: trailing, diagnostics: ownDiagnostics, value: value, flagged: isFlagged).carrying(annotations)
+        return GreenNode.token(kind, text, leading: leading, trailing: trailing, diagnostics: diagnostics, value: value, flagged: isFlagged).carrying(annotations)
+    }
+
+    // A token's diagnostics where they are once it has that trivia before it
+    // and after it: relative to its start, so what is after that trivia, or in the
+    // last pieces of it that both have, moves by what it grew or shrank.
+    fn diagnosticsMoved(_ other: GreenNode[], _ after: GreenNode[]) -> SyntaxDiagnostic[] {
+        let all = ownDiagnostics
+        if all.isEmpty {
+            return all
+        }
+
+        var old = 0
+        for piece in leading {
+            old += piece.width
+        }
+
+        var new = 0
+        for piece in other {
+            new += piece.width
+        }
+
+        // Where the pieces both end with start, in the old trivia.
+        var same = old
+        var shared = 0
+        while shared < leading.count && shared < other.count && leading[leading.count - 1 - shared] === other[other.count - 1 - shared] {
+            same -= leading[leading.count - 1 - shared].width
+            shared += 1
+        }
+
+        var width = new + text.utf8Count
+        for piece in after {
+            width += piece.width
+        }
+
+        // Of trivia that may be gone: no further than what follows it, or
+        // than the token.
+        let delta = new - old
+        let place = { (offset: Int) in offset >= same ? (offset + delta).min(other: width) : offset.min(other: same + delta) }
+        return all.map({ diagnostic in
+            SyntaxDiagnostic(diagnostic.descriptor, TextSpan(from: place(diagnostic.span.start), to: place(diagnostic.span.end)), diagnostic.arguments)
+        })
     }
 
     /// The same token flagged or not: itself if it is already.

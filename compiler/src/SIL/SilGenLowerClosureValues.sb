@@ -651,7 +651,7 @@ extension FunctionLowering {
         if SilGen.isLocalFunction(callee) && generator.captures(callee) && callee.ownTypeParameters.isEmpty {
             // A function value borrows its arguments: of one that keeps
             // what it is given, a closure that calls it with a copy.
-            if callee.parameters.contains(where: { $0.modifier == .Consuming }) {
+            if callee.parameters.contains(where: { $0.modifier == .Consuming }) || (reference.type as? FunctionTypeSymbol)?.consumingParameters.isEmpty == false {
                 return refusedKeeper(reference) ? none : callingClosure(reference, callee, none)
             }
 
@@ -698,7 +698,7 @@ extension FunctionLowering {
 
         var name = referenced.name
         let type = referenced.type
-        if type.allBorrowed != thick.signature {
+        if type.allBorrowed != thick.signature.allBorrowed {
             return missing(reference, "'\(callee.name)' as a value")
         }
 
@@ -712,14 +712,14 @@ extension FunctionLowering {
             name = shim
         }
 
-        let thunk = generator.thunk(name, type)
+        let thunk = generator.thunk(name, type, as: thick.signature)
         return emit(PartialApplyInst(emit(FunctionRefInst(thunk, thick.implementation)), none, thick))
     }
 
     /// Reports a function as a value that keeps a value of a @noncopy type
-    /// it is given, one 'consuming' or an initializer's: a closure's
-    /// arguments are borrowed, as its type cannot say 'consuming', and what
-    /// the function is to own would be a copy (#2171).
+    /// it is given, one 'consuming' or an initializer's, where the type it
+    /// is to have does not say 'consuming': the arguments of such a function
+    /// are borrowed, and what it is to own would be a copy (#2171).
     fn refusedKeeper(_ reference: BoundFunctionReference) -> Bool {
         let callee = reference.function
         guard let type = reference.type as? FunctionTypeSymbol else {
@@ -728,7 +728,7 @@ extension FunctionLowering {
 
         for i in 0..<type.parameterTypes.count {
             let keeps = callee.functionKind == .Initializer || i < callee.parameters.count && callee.parameters[i].modifier == .Consuming
-            guard keeps, !type.isInOut(i), let lowered = lowerType(type.parameterTypes[i]), SilGen.isMoveOnly(lowered) else {
+            guard keeps, type.modifier(i) == .None, let lowered = lowerType(type.parameterTypes[i]), SilGen.isMoveOnly(lowered) else {
                 continue
             }
 
@@ -745,8 +745,8 @@ extension FunctionLowering {
             generator.report(
                 .ERR_CopyOfNoncopyable,
                 span,
-                "'\(name)' keeps the value of @noncopy type '\(sub(type.parameterTypes[i]).toDisplayString())' it is given, and a function value only borrows its arguments, so '\(name)' cannot be one; "
-                + "call it where the value is, or give a closure what the value is made of"
+                "'\(name)' keeps the value of @noncopy type '\(sub(type.parameterTypes[i]).toDisplayString())' it is given, and a function of type '\(sub(type).toDisplayString())' only borrows it; "
+                + "write 'consuming' before that parameter's type, or call '\(name)' where the value is"
             )
             return true
         }
@@ -822,6 +822,17 @@ extension FunctionLowering {
             return missing(reference, "'\(callee.name)' as a value")
         }
 
+        // A value may be called any number of times, and what cannot be
+        // copied can be taken once.
+        if callee.isConsuming, let held = lowerType(receiver.type), SilGen.isMoveOnly(held) {
+            generator.report(
+                .ERR_CopyOfNoncopyable,
+                MemberAccessExpressionSyntax.cast(reference.syntax)?.name.node.span ?? reference.syntax.span,
+                "'\(callee.name)' is 'consuming', and a function value may be called more than once: of a value of @noncopy type '\(sub(receiver.type).toDisplayString())' it cannot be one; call it where the value is"
+            )
+            return none
+        }
+
         // A protocol's requirement, named on an existential: its witness
         // is only known at run time, from the existential's witness
         // table. The closure's context holds a copy of the existential —
@@ -844,7 +855,7 @@ extension FunctionLowering {
 
             // One with a 'consuming' parameter is handed what the closure is
             // lent, and the main actor's is called there.
-            if !entryType.owned.isEmpty || entryType.isAsync && SilGen.onMainActor(callee) || FunctionType(middle, entryType.result, thrown: entryType.thrown, isAsync: entryType.isAsync) != thick.signature {
+            if !entryType.owned.isEmpty || !thick.signature.owned.isEmpty || entryType.isAsync && SilGen.onMainActor(callee) || FunctionType(middle, entryType.result, thrown: entryType.thrown, isAsync: entryType.isAsync) != thick.signature {
                 return callingClosure(reference, callee, receiver)
             }
 
@@ -893,7 +904,7 @@ extension FunctionLowering {
         // array's takes the slice of it all, or that keeps what it is given,
         // is called as a call of it is.
         let seen = lowerType(receiver.type)
-        if !type.owned.isEmpty || !(type.parameters[0] is ClassType) && seen != type.parameters[0] {
+        if !type.owned.isEmpty || !thick.signature.owned.isEmpty || !(type.parameters[0] is ClassType) && seen != type.parameters[0] {
             return callingClosure(reference, reference.function, receiver)
         }
 
@@ -981,7 +992,7 @@ extension FunctionLowering {
         var arguments: BoundExpression[] = []
         for i in 0..<type.parameterTypes.count {
             let parameter = ParameterSymbol("$\(i)", none, code, none, i)
-            parameter.modifier = type.isInOut(i) ? .InOut : .None
+            parameter.modifier = type.modifier(i)
             parameter.isEscaping = type.isEscaping(i)
             parameter.isSendable = type.isSendable(i)
             let parameterType = type.parameterTypes[i]
@@ -990,7 +1001,7 @@ extension FunctionLowering {
 
             // A function that throws less than the 'throws' one that a
             // 'rethrows' function takes.
-            let given = BoundParameterAccess(syntax, parameter)
+            let given = Binder.handedOn(parameter, syntax)
             let asked = callee.isRethrows ? callee.applyOwn(callee.parameters[i].type, reference.substitution) : parameterType
             arguments.append(asked.equals(parameterType) ? given : BoundConversion(syntax, asked, given, .Upcast))
         }

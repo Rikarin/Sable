@@ -51,6 +51,10 @@ let deathTestReturned = "\u{1}death test returned\n"
 /// — in a run of every test in one, the interpreter, WebAssembly — the body
 /// is not run, and the result is none.
 ///
+/// An expectation of the body's that fails there fails the test. An assertion
+/// that fails there, or a `require`, does too, unless the text is of its
+/// report: that is how a test says what an assertion of its own says.
+///
 /// ```sable
 /// let numbers = [1, 2, 3]
 /// expectPanic("out of range") { print(numbers[3]) }
@@ -86,7 +90,8 @@ public async fn expectPanic(_ containing: String = "", file: String = #file, lin
 
 /// Fails the test unless the body ends the process with the status, as
 /// 'Process.exit' does; gives how it ended. The body is run as
-/// 'expectPanic''s is. The test goes on.
+/// 'expectPanic''s is, and an expectation or an assertion that fails in it
+/// fails the test. The test goes on.
 ///
 /// ```sable
 /// expectExit(3) { Runtime.exit(3) }
@@ -174,12 +179,18 @@ fn panicked(_ ended: ProcessEnd?, _ containing: String, _ file: String, _ line: 
     }
 
     if ended.errors.contains(deathTestReturned) {
-        recordFailure("the body was to trap\(trapWanted(containing)), and it returned", file: file, line: line)
+        recordFailure("the body was to trap\(trapWanted(containing)), and it returned\(failedToo(ended, containing))", file: file, line: line)
         return none
     }
 
     if ended.status != 134 {
         recordFailure("the body was to trap\(trapWanted(containing)), and it ended the process with status \(ended.status)\(wrote(ended))", file: file, line: line)
+        return none
+    }
+
+    let failed = failures(in: ended.errors, wanted: containing)
+    if !failed.isEmpty {
+        recordFailure("the body was to trap\(trapWanted(containing)), and a check in it failed\n\(indented(failed))", file: file, line: line)
         return none
     }
 
@@ -197,7 +208,7 @@ fn exited(_ ended: ProcessEnd?, _ status: Int, _ file: String, _ line: Int) -> P
     }
 
     if ended.errors.contains(deathTestReturned) {
-        recordFailure("the body was to end the process with status \(status), and it returned", file: file, line: line)
+        recordFailure("the body was to end the process with status \(status), and it returned\(failedToo(ended, ""))", file: file, line: line)
         return none
     }
 
@@ -206,7 +217,42 @@ fn exited(_ ended: ProcessEnd?, _ status: Int, _ file: String, _ line: Int) -> P
         return none
     }
 
+    let failed = failures(in: ended.errors, wanted: "")
+    if !failed.isEmpty {
+        recordFailure("the body ended the process with status \(status), and a check in it failed\n\(indented(failed))", file: file, line: line)
+        return none
+    }
+
     return ended
+}
+
+// The reports of the expectations and assertions that failed in the body,
+// but for the one it trapped with where the text wanted is of that.
+fn failures(in errors: String, wanted: String) -> String {
+    let failed = TextBuilder()
+    var report = ""
+    for line in errors.lines() {
+        if isFailure(line) {
+            failed.append(report)
+            report = line + "\n"
+        } else if line.hasPrefix("fatal error: ") {
+            if line != assertionTrap || wanted.isEmpty || !report.contains(wanted) {
+                failed.append(report)
+            }
+
+            report = ""
+        } else if !report.isEmpty && !line.hasPrefix("\u{1}") {
+            report += line + "\n"
+        }
+    }
+
+    failed.append(report)
+    return failed.build()
+}
+
+fn failedToo(_ ended: ProcessEnd, _ wanted: String) -> String {
+    let failed = failures(in: ended.errors, wanted: wanted)
+    return failed.isEmpty ? "" : "\n" + indented(failed)
 }
 
 fn wrote(_ ended: ProcessEnd) -> String {

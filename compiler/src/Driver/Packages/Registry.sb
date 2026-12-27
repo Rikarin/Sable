@@ -849,28 +849,27 @@ final class Registry: PackageRegistry {
     }
 
     /// The publishing key at 'path', made on first use (ECDSA P-256, PKCS #8
-    /// PEM, readable by its owner only), said on 'log' when it is made.
+    /// PEM, readable by its owner only), said on 'log' when it is made. Two
+    /// processes that make it at once have one key: the second waits, and
+    /// takes the first's.
     static fn loadOrCreateKey(_ path: String, log: Bool = false) throws(PackageError) -> EcdsaPrivateKey<P256> {
-        if File.exists(path) {
-            do {
-                return try EcdsaPrivateKey<P256>.parse(pem: try File.read(path))
-            } catch {
-                let reason = match error {
-                    case let io as IoError         => ErrorText.of(io)
-                    case let crypto as CryptoError => ErrorText.of(crypto)
-                }
+        if let key = try Registry.loadKey(path) {
+            return key
+        }
 
-                throw PackageError("\(path) is not a publishing key: \(reason)")
-            }
+        let held = try RegistryLock.take(Path.directory(NativeBuild.fullPath(path)))
+        defer {
+            held.close()
+        }
+
+        if let key = try Registry.loadKey(path) {
+            return key
         }
 
         let key = EcdsaPrivateKey<P256>.generate()
         do {
-            try Directory.create(Path.directory(NativeBuild.fullPath(path)), recursive: true)
-            try File.write(path, key.pem())
-            if Library.hostOs() != "windows" {
-                try File.setPermissions(path, FilePermissions(mode: 0o600))
-            }
+            // Whole, and its owner's alone from before the key is in it.
+            try File.replaceContents(path, key.pem(), permissions: FilePermissions(mode: 0o600))
         } catch {
             throw PackageError(ErrorText.of(error, at: path))
         }
@@ -880,6 +879,24 @@ final class Registry: PackageRegistry {
         }
 
         return key
+    }
+
+    /// The publishing key at 'path'; none where there is no file.
+    static fn loadKey(_ path: String) throws(PackageError) -> EcdsaPrivateKey<P256>? {
+        if !File.exists(path) {
+            return none
+        }
+
+        do {
+            return try EcdsaPrivateKey<P256>.parse(pem: try File.read(path))
+        } catch {
+            let reason = match error {
+                case let io as IoError         => ErrorText.of(io)
+                case let crypto as CryptoError => ErrorText.of(crypto)
+            }
+
+            throw PackageError("\(path) is not a publishing key: \(reason)")
+        }
     }
 
     // ---- Archives ----------------------------------------------------------------------------------

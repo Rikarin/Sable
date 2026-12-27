@@ -1,0 +1,77 @@
+module Compiler.Symbols
+
+// The redundant_types lint binds a member again without its types: for all
+// of its statements at once, and not once for each type (#2704). What is
+// counted is how often a member is bound.
+
+import Compiler.Syntax
+import Sable.Testing
+import Sable.Text
+
+/// How often the members of the text are bound, and the types reported, each as the text it is.
+fn redundantTypes(_ text: String) -> (bound: Int, reported: String[]) {
+    let source = "module M\n\(text)"
+    let compilation = Compilation([SourceFile("m.sb", .parse(source, .host))], .host)
+    let context = LintContext(compilation, compilation.syntaxTrees[0])
+    let dumps = RedundantTypeDumps()
+    let utf8 = source.utf8Bytes()
+    var reported: String[] = []
+    for (_, edit) in RedundantTypesLint.verified(context, RedundantTypesLint.spotsIn(context), dumps) {
+        for deletion in edit.deletions {
+            reported.append(.fromUtf8Lossy(utf8[deletion.start..<deletion.end].toArray()))
+        }
+    }
+
+    return (bound: dumps.bound, reported: reported)
+}
+
+let boxed: String = "struct Box<T> { let v: T; init(_ v: T) { self.v = v } }\n"
+
+// 400 took 30 s: each was a trial of its own.
+@test
+fn aMemberIsBoundNoOftenerForMoreTypes() {
+    var bound: Int[] = []
+    for n in [20, 80] {
+        var needed = "\(boxed)fn f() -> Int {\n    var c = 0\n"
+        for i in 0..<n {
+            needed += "    let b\(i) = Box<F64>(0)\n    c += Int(b\(i).v)\n"
+        }
+
+        let found = redundantTypes(needed + "    return c\n}\n")
+        expect(found.reported.isEmpty, "\(found.reported)")
+        bound.append(found.bound)
+    }
+
+    expect(bound[0] == bound[1] && bound[0] < 8, "\(bound)")
+}
+
+// One type that is needed made each of the others a trial of its own.
+@test
+fn aTypeThatIsNeededDoesNotMakeTheOthersTrials() {
+    var text = "\(boxed)fn f() -> F64 {\n"
+    for i in 0..<40 {
+        text += "    let a\(i): Int = 0\n"
+    }
+
+    let found = redundantTypes(text + "    let b = Box<F64>(1)\n    return b.v\n}\n")
+    expect(found.reported.count == 40, "\(found.reported.count)")
+    expect(found.bound < 8, "\(found.bound)")
+}
+
+/// Where a statement goes by a name whose type is needed, it is judged by
+/// that name as it is: both are as when each was tried alone.
+@test
+fn aStatementIsJudgedByTheTypesThatStay() {
+    let found = redundantTypes("""
+        \(boxed)fn f() -> F64 {
+            let a = Box<F64>(0)
+            let b: Box<F64> = Box(a.v)
+            let c: F64 = b.v
+            let d: F32 = 0
+            let e: F32 = d
+            return c + F64(e)
+        }
+
+        """)
+    expect(found.reported == [": Box<F64>", ": F64", ": F32"], "\(found.reported)")
+}

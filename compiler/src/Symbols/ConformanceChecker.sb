@@ -459,8 +459,9 @@ public struct ConformanceChecker {
     }
 
     /// Every protocol a type conforms to: those it names, those they
-    /// refine, and its base classes'.
-    static fn protocolsOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol[] {
+    /// refine, and its base classes', each as the type sees it: a subclass of
+    /// 'Base<Int>' is a 'Put<Int>' where a 'Base<T>' is a 'Put<T>' (#2643).
+    public static fn protocolsOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol[] {
         var found: NamedTypeSymbol[] = []
         var seen: NamedTypeSymbol[] = []
         var queue = [type]
@@ -477,8 +478,9 @@ public struct ConformanceChecker {
                 found.append(current)
             }
 
+            let given = TypeSubstitution.forType(current)
             for baseType in current.baseTypes {
-                if let named = baseType as? NamedTypeSymbol {
+                if let named = given.apply(baseType) as? NamedTypeSymbol {
                     queue.append(named)
                 }
             }
@@ -578,8 +580,12 @@ public struct ConformanceChecker {
                 continue
             }
 
+            // The superclass passes each argument its own way, 'Self(x: &n)'.
+            let passed = (0..<made.parameters.count).compactMap { ConformanceChecker.passedOtherwise(made.parameters[$0], required.parameters[$0], "the superclass's") }
             var mismatch: String? = none
-            if made.isAsync && !required.isAsync {
+            if let differs = passed.first {
+                mismatch = "but \(differs)"
+            } else if made.isAsync && !required.isAsync {
                 mismatch = "which is not 'async', but is"
             } else if let thrown = made.thrownType, !thrown.isError {
                 let allowed = required.thrownType.map { seen.apply($0) }
@@ -714,13 +720,28 @@ public struct ConformanceChecker {
                 // #466: a call of a generic method is made direct, for the
                 // vtable has no slot for its instances, so none can replace it.
                 if let generic = ConformanceChecker.genericNamesake(type, function) {
+                    let isOwn = generic.typeParameters.isEmpty
+                    let why = isOwn ? "a generic method overrides none ('\(type.name).\(function.name)' has type parameters of its own)"
+                        : "a generic method cannot be overridden ('\(ConformanceChecker.ownerName(generic)).\(generic.name)' has type parameters of its own)"
                     ConformanceChecker.report(
                         diagnostics,
                         .ERR_NothingToOverride,
                         function,
-                        "'\(type.name).\(function.name)' is marked 'override', but a generic method cannot be overridden "
-                        + "('\(ConformanceChecker.ownerName(generic)).\(generic.name)' has type parameters of its own)",
-                        generic.declaredHere("the generic method")
+                        "'\(type.name).\(function.name)' is marked 'override', but \(why)",
+                        generic.declaredHere(isOwn ? "the method of that name" : "the generic method")
+                    )
+                    continue
+                }
+
+                // One of the same name and types that is static, or is not.
+                if let other = ConformanceChecker.findOverridden(type, function, ofOtherKind: true)?.method {
+                    ConformanceChecker.report(
+                        diagnostics,
+                        .ERR_OverrideSignatureMismatch,
+                        function,
+                        "'\(type.name).\(name)' overrides '\(ConformanceChecker.ownerName(other)).\(name)', "
+                        + (other.isStatic ? "which is 'static', but is not" : "which is not 'static', but is"),
+                        other.declaredHere("the member of that name")
                     )
                     continue
                 }
@@ -782,6 +803,11 @@ public struct ConformanceChecker {
                 continue
             }
 
+            if overridden.isConst && !function.isConst {
+                ConformanceChecker.reportNotConst(type, name, function, overridden, function.functionKind == .Subscript ? "const subscript" : "const fn", diagnostics)
+                continue
+            }
+
             ConformanceChecker.reportAttributeAdded(
                 function,
                 overridden,
@@ -792,6 +818,19 @@ public struct ConformanceChecker {
             )
             ConformanceChecker.reportIsolatedOverride(type, function, overridden, diagnostics)
         }
+    }
+
+    /// An 'override' that is no 'const' of a member that is one: code run at
+    /// compile time that calls the member of an object of this class would
+    /// run it.
+    static fn reportNotConst(_ type: NamedTypeSymbol, _ name: String, _ member: Symbol, _ overridden: Symbol, _ kind: String, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_NotConstant,
+            member,
+            "'\(type.name).\(name)' overrides a '\(kind)' of '\(ConformanceChecker.ownerName(overridden))', which code run at compile time may call, so it must be a '\(kind)' too",
+            overridden.declaredHere("the member it overrides")
+        )
     }
 
     /// An 'override' of a member the class does not see, which it cannot
@@ -923,12 +962,6 @@ public struct ConformanceChecker {
             return overridden.isAsync
                 ? "which is 'async', but is not"
                 : "which is not 'async', but is"
-        }
-
-        if function.isStatic != overridden.isStatic {
-            return overridden.isStatic
-                ? "which is 'static', but is not"
-                : "which is not 'static', but is"
         }
 
         if function.isUnsafe && !overridden.isUnsafe {
@@ -1150,6 +1183,11 @@ public struct ConformanceChecker {
             return
         }
 
+        if overridden.isConst && !property.isConst {
+            ConformanceChecker.reportNotConst(type, property.name, property, overridden, "const var", diagnostics)
+            return
+        }
+
         let baseWritable = overridden.isComputed ? overridden.hasSetter : overridden.isMutable
         let writable = property.isComputed ? property.hasSetter : property.isMutable
         if baseWritable && !writable {
@@ -1296,15 +1334,19 @@ public struct ConformanceChecker {
     /// is called alike with no name written, 'subscript(i: Int)' by
     /// 'subscript(index: Int)', if there is one and the class does not
     /// replace it by its names (#4278).
+    ///
+    /// A static method and an instance one are two, whatever they share, so
+    /// each replaces its own kind (#2686); 'ofOtherKind' finds the other.
     static fn findOverridden(
         _ type: NamedTypeSymbol,
         _ function: FunctionSymbol,
         dispatched: Bool = true,
         unseenBy subclass: NamedTypeSymbol? = none,
         seenBy viewer: NamedTypeSymbol? = none,
-        byNames: Bool = true
+        byNames: Bool = true,
+        ofOtherKind: Bool = false
     ) -> Overridden? {
-        guard let baseClass = type.superclass else {
+        guard let baseClass = type.superclass, function.typeParameters.isEmpty else {
             return none
         }
 
@@ -1312,7 +1354,8 @@ public struct ConformanceChecker {
         var alike: FunctionSymbol[] = []
 
         for candidate in baseClass.members(named: function.name) {
-            guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
+            // One generic itself has no slot, and is given none by the other.
+            guard let other = candidate as? FunctionSymbol, other.typeParameters.isEmpty, (other.isStatic == function.isStatic) != ofOtherKind, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
                 ConformanceChecker.isSeen(other, by: subclass ?? viewer ?? type) == (subclass == none) else {
                 continue
             }
@@ -1332,18 +1375,18 @@ public struct ConformanceChecker {
 
         if let only = alike.first {
             let replacedByNames = (viewer ?? type).members(named: function.name).contains(where: { member in
-                (member as? FunctionSymbol).map({ $0 !== function && $0.acceptsLabels(of: only) && ConformanceChecker.takesSame($0, as: only, seen) }) ?? false
+                (member as? FunctionSymbol).map({ $0 !== function && $0.isStatic == function.isStatic && $0.acceptsLabels(of: only) && ConformanceChecker.takesSame($0, as: only, seen) }) ?? false
             })
 
             return alike.count == 1 && !replacedByNames ? Overridden(method: only, seen: seen) : none
         }
 
-        if let inherited = ConformanceChecker.findOverridden(baseClass, function, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type, byNames: byNames) {
+        if let inherited = ConformanceChecker.findOverridden(baseClass, function, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type, byNames: byNames, ofOtherKind: ofOtherKind) {
             return inherited
         }
 
         if byNames && viewer == none && function.functionKind == .Subscript {
-            return ConformanceChecker.findOverridden(type, function, dispatched: dispatched, unseenBy: subclass, byNames: false)
+            return ConformanceChecker.findOverridden(type, function, dispatched: dispatched, unseenBy: subclass, byNames: false, ofOtherKind: ofOtherKind)
         }
 
         return none
@@ -2493,7 +2536,7 @@ public struct ConformanceChecker {
 
             let isInherited = ConformanceChecker.classOf(candidate) !== type.originalDefinition
             let at = isInherited ? site.at : given
-            let modifier = required.modifier == .InOut ? "inout " : required.modifier == .Out ? "out " : ""
+            let modifier = required.modifier == .InOut ? "inout " : required.modifier == .Out ? "out " : required.modifier == .Consuming ? "consuming " : ""
             var diagnostic = SableDiagnostic.error(
                 .ERR_RequirementSignatureMismatch,
                 at.location ?? TextSpan(start: 0, length: 0),
@@ -2864,6 +2907,12 @@ public struct ConformanceChecker {
 
         if candidate.isMutating && !requirement.isMutating {
             return "it is 'mutating', and the requirement is not"
+        }
+
+        // As a 'consuming' parameter: what can be copied is, for a call that
+        // does not give it up; what cannot be stays its caller's.
+        if candidate.isConsuming && !requirement.isConsuming, let own = candidate.consumedSelf, Copyability.isNoncopyable(own.type) {
+            return "it is 'consuming', and the requirement is not"
         }
 
         // What a 'mutating' member returns may be written through, and what

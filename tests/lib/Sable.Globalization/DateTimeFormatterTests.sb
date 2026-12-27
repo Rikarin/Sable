@@ -185,6 +185,13 @@ fn aTypeReadsWhatItWrites(_ tag: String) throws(ParseError) {
     ("0:00 AM", "h:mm a", ParseError.Invalid(at: 0)),
     ("12:60", "H:mm", ParseError.Invalid(at: 3)),
     ("12:00:60", "H:mm:ss", ParseError.Invalid(at: 6)),
+    // #5746: numbers no date has, which were taken for others.
+    ("17 November 0 BC", "d MMMM y G", ParseError.Invalid(at: 12)),
+    ("17 November 0 AD", "d MMMM y G", ParseError.Invalid(at: 12)),
+    ("2026-000", "y-DDD", ParseError.Invalid(at: 5)),
+    ("2026-366", "y-DDD", ParseError.Invalid(at: 5)),
+    ("9 16 November 2026", "e d MMMM y", ParseError.Invalid(at: 0)),
+    ("0 16 November 2026", "c d MMMM y", ParseError.Invalid(at: 0)),
 ])
 fn whatIsNoDateIsRefusedWhereItIsWrong(_ text: String, _ pattern: String, _ error: ParseError) {
     let formatter = DateTimeFormatter(pattern: pattern, locale: Locale.of("en")!)
@@ -331,4 +338,283 @@ fn aShortWeekdayIsTheCldrs(_ tag: String, _ expected: String) throws(ParseError)
 fn aSkeletonFindsThePatternIcuFinds(_ tag: String, _ skeleton: String, _ pattern: String) {
     let found = DateTimeFormatter(skeleton: skeleton, locale: Locale.of(tag)!).pattern
     expect(found == pattern, found)
+}
+
+// #4024: each geresh multiplied by a thousand again, until an Int could not
+// hold it.
+@test(arguments: [
+    ("א'א'א'א'א'א'א'א'א בתשרי תשפ״ז", 4),
+    ("א׳א׳א׳א׳א׳א׳א׳א׳א בתשרי תשפ״ז", 4),
+    ("א׳ בתשרי א׳א׳א׳א׳א׳א׳א׳א׳א", 13),
+    ("א׳ בתשרי תתקצ״טת׳ק", 17),
+    ("א׳ בתשרי תתק״ק אלפים", 15),
+])
+fn aHebrewNumeralOfMoreThanSixDigitsIsRefused(_ text: String, _ at: Int) {
+    let formatter = DateTimeFormatter(date: .Long, locale: Locale.of("he-u-ca-hebrew")!)
+    expectThrows(ParseError.InvalidDigit(at: at)) { _ = try formatter.parseDate(text) }
+}
+
+// #3997: the letters of a number below 1 were looked for at places below 0.
+// Written as ICU 78 writes them, but for the year 0, of which ICU writes marks
+// with no letter, and the days below 1, which ICU counts one short.
+@test(arguments: [
+    (-3800, "י׳ בניסן −מ׳"),
+    (-3761, "כ׳ בניסן −א׳"),
+    (-3760, "ב׳ בניסן 0"),
+    (-4760, "כ״ד בניסן −אלף"),
+    (-4761, "י״א בניסן −א׳א׳"),
+    (-9760, "י״א באייר −ו׳ אלפים"),
+])
+fn aHebrewYearBelowOneIsWrittenAndRead(_ year: Int, _ expected: String) throws(ParseError) {
+    let formatter = DateTimeFormatter(date: .Long, locale: Locale.of("he-u-ca-hebrew")!)
+    let day = Date.of(year: year, month: 3, day: 15)!
+    let text = formatter.format(day)
+    expect(text == expected, "\(text) \(Calendar.Hebrew.date(day))")
+    expect(try formatter.parseDate(text) == day)
+}
+
+@test
+fn everyDateIsWrittenInHebrew() {
+    let formatter = DateTimeFormatter(date: .Full, locale: Locale.of("he-u-ca-hebrew")!)
+    expect(!formatter.format(Date.min).isEmpty && !formatter.format(Date.max).isEmpty)
+    for year in [-3760, -1_000_000] {
+        expect(!formatter.format(Date.of(year: year, month: 9, day: 1)!).isEmpty)
+    }
+}
+
+// #5704, #5747: a sign stood after the zeros, and was not read.
+@test(arguments: [("en", "uuuu-MM-dd", "-0043-03-15"), ("en", "u-MM-dd", "-43-03-15"), ("en-u-ca-indian", "yyyy-MM-dd", "-0122-12-24"), ("en-u-ca-indian", "y-MM-dd", "-122-12-24"),
+    ("en-u-ca-buddhist", "y-MM-dd", "500-03-15"), ("fa-u-nu-latn", "y-MM-dd", "-665-12-24")])
+fn aYearBelowTheFirstIsWrittenWithItsSignAndRead(_ tag: String, _ pattern: String, _ expected: String) throws(ParseError) {
+    let day = Date.of(year: -43, month: 3, day: 15)!
+    let formatter = DateTimeFormatter(pattern: pattern, locale: Locale.of(tag)!)
+    let text = formatter.format(day)
+    expect(text == expected, text)
+    expect(try formatter.parseDate(text) == day)
+}
+
+@test
+fn anErasYearHasNoSign() {
+    for (tag, pattern, text, at) in [("en", "y-MM-dd", "-43-03-15", 0), ("en", "MM/dd y G", "03/15 -43 BC", 6), ("en-u-ca-roc", "y G-MM", "-3 Minguo-03", 0), ("ja-u-ca-japanese", "Gy-MM-dd", "令和-1-03-15", 2)] {
+        let formatter = DateTimeFormatter(pattern: pattern, locale: Locale.of(tag)!)
+        expectThrows(ParseError.Invalid(at: at)) { _ = try formatter.parseDate(text) }
+    }
+}
+
+// #4026: the year 24 of an era was moved into the hundred years about 2000.
+@test(arguments: ["zh-TW-u-ca-roc", "en-u-ca-roc", "en-u-ca-japanese", "ja-u-ca-japanese", "en-u-ca-coptic", "th-u-ca-buddhist", "ar-SA-u-ca-islamic-umalqura"])
+fn aYearWithItsEraIsTheYearItSays(_ tag: String) throws(ParseError) {
+    let locale = Locale.of(tag)!
+    for year in [1912, 1921, 1935, 1949, 1950, 2011, 2026] {
+        let day = Date.of(year: year, month: 5, day: 30)!
+        for style in [DateTimeStyle.Full, .Long, .Medium, .Short] {
+            let formatter = DateTimeFormatter(date: style, locale: locale)
+            let text = formatter.format(day)
+            // Two letters for a year are of its last two digits alone.
+            if !formatter.pattern.contains("yy") {
+                expect(try formatter.parseDate(text) == day, "\(tag) \(text)")
+            }
+        }
+    }
+}
+
+@test
+fn twoDigitsOfAYearAreOfTheHundredYearsAbout2000() throws(ParseError) {
+    let roc = DateTimeFormatter(pattern: "yy/MM/dd", locale: Locale.of("zh-TW-u-ca-roc")!)
+    expect(try roc.parseDate("24/05/30") == Date.of(year: 2035, month: 5, day: 30)!)
+    expect(try roc.parseDate("99/05/30") == Date.of(year: 2010, month: 5, day: 30)!)
+    // A year of a pattern with no era may have been cut short by who wrote it.
+    let french = DateTimeFormatter(date: .Short, locale: Locale.of("fr")!)
+    expect(try french.parseDate("7/11/26") == Date.of(year: 2026, month: 11, day: 7)!)
+}
+
+// #4025: one word was passed over, whatever it was, where an offset may be.
+@test(arguments: Locale.available)
+fn aTimeWithItsOffsetIsReadInEveryLocale(_ tag: String) throws(ParseError) {
+    let locale = Locale.of(tag)!
+    let local = LocalDateTime.of(year: 2026, month: 11, day: 17, hour: 9, minute: 5, second: 3)!
+    for style in [DateTimeStyle.Full, .Long] {
+        for date in [none, .Full, .Long, .Medium] as DateTimeStyle?[] {
+            let formatter = DateTimeFormatter(date: date, time: style, locale: locale)
+            var texts = date == none ? [formatter.format(local.time)] : [formatter.format(local)]
+            for seconds in [0, 3600, -12600, 45900, -36000] {
+                texts.append(DateTimeFormatter(pattern: formatter.pattern, locale: locale).format(OffsetDateTime(local: local, offset: UtcOffset.of(seconds: seconds)!)))
+            }
+
+            for text in texts {
+                if date == none {
+                    let read = try? formatter.parseTime(text)
+                    expect(read == local.time, "\(tag) \(text)")
+                } else {
+                    let read = try? formatter.parseDateTime(text)
+                    expect(read == local, "\(tag) \(text)")
+                }
+            }
+        }
+    }
+}
+
+@test(arguments: [
+    ("en", "z", "9:05:03 AM whatever", 11),
+    ("en", "z", "9:05:03 AM GMT+1 more", 17),
+    ("en", "z", "9:05:03 AM GMT+", 14),
+    ("en", "z", "9:05:03 AM GMT+25", 14),
+    ("en", "z", "9:05:03 AM +1", 11),
+    ("en", "z", "9:05:03 AM +01:70", 11),
+    ("en", "(z)", "9:05:03 AM (GMT+1", 17),
+    ("en", "(z)", "9:05:03 AM GMT+1", 11),
+    ("en", "(z)", "9:05:03 AM (CET)", 11),
+])
+fn aWordThatIsNoOffsetIsRefused(_ tag: String, _ offset: String, _ text: String, _ at: Int) {
+    let formatter = DateTimeFormatter(pattern: "h:mm:ss a " + offset, locale: Locale.of(tag)!)
+    expectThrows(ParseError.Invalid(at: at)) { _ = try formatter.parseTime(text) }
+}
+
+@test(arguments: ["9:05:03", "9:05:03, GMT+01:00", "9:05:03, GMT+1", "9:05:03, gmt + 1", "9:05:03, +01", "9:05:03, +0100", "9:05:03, +01:00", "9:05:03, -09:30", "9:05:03, Z", "9:05:03, GMT", "9:05:03 "])
+fn anOffsetIsReadAsTheLocalesOrIsos(_ text: String) throws(ParseError) {
+    let formatter = DateTimeFormatter(time: .Full, locale: Locale.of("cs")!)
+    expect(try formatter.parseTime(text) == TimeOfDay.of(hour: 9, minute: 5, second: 3)!)
+}
+
+// #4022, #5739: the related year was passed over, and it changed within a
+// year of the calendar.
+@test(arguments: Calendar.all)
+fn aRelatedYearIsReadInEveryCalendar(_ calendar: Calendar) throws(ParseError) {
+    let locale = Locale.of("en-u-ca-\(calendar.identifier)")!
+    let formatter = DateTimeFormatter(pattern: "r-MM-dd", locale: locale)
+    for year in [-3800, -100, -43, 1, 622, 1700, 1995, 1998, 2001, 2008, 2012, 2017, 2024, 2025, 2026, 2030] {
+        for month in [1, 4, 9, 12] {
+            let day = Date.of(year: year, month: month, day: 11)!
+            let counted = calendar.date(day)
+            // The second of two years that begin in one is not what it says.
+            if calendar.date(day.adding(days: 1 - counted.dayOfYear).adding(days: -1)).relatedYear == counted.relatedYear {
+                continue
+            }
+
+            let text = formatter.format(day)
+            expect(try formatter.parseDate(text) == day, "\(calendar) \(text)")
+        }
+    }
+}
+
+@test(arguments: Calendar.all)
+fn aRelatedYearIsOneForAWholeYear(_ calendar: Calendar) {
+    for year in [-500, 1, 1850, 2008, 2026, 2500] {
+        let counted = calendar.date(Date.of(year: year, month: 6, day: 1)!)
+        let first = Date.of(year: year, month: 6, day: 1)!.adding(days: 1 - counted.dayOfYear)
+        var last = first.adding(days: 353)
+        while calendar.date(last.adding(days: 1)).dayOfYear != 1 {
+            last = last.adding(days: 1)
+        }
+
+        expect(calendar.date(first).relatedYear == first.year && calendar.date(last).relatedYear == first.year && calendar.date(last).extendedYear == counted.extendedYear, "\(calendar) \(first) to \(last)")
+    }
+}
+
+@test
+fn aRelatedYearIsWrittenWithItsSignAndIsItsYears() throws(ParseError) {
+    let old = Date.of(year: -43, month: 3, day: 15)!
+    expect(DateTimeFormatter(pattern: "rrrr", locale: Locale.of("en")!).format(old) == "-0043")
+    let both = DateTimeFormatter(pattern: "r(Gy)-MM-dd", locale: Locale.of("ja-u-ca-japanese")!)
+    expect(try both.parseDate("2012(平成24)-01-15") == Date.of(year: 2012, month: 1, day: 15)!)
+    expectThrows(ParseError.Invalid(at: 0)) { _ = try both.parseDate("2013(平成24)-01-15") }
+    let chinese = DateTimeFormatter(pattern: "rU-MM-dd", locale: Locale.of("zh-u-ca-chinese")!)
+    let day = Date.of(year: 2026, month: 12, day: 5)!
+    expect(try chinese.parseDate(chinese.format(day)) == day)
+    expectThrows(ParseError.Invalid(at: 4)) { _ = try chinese.parseDate("2025丙午-10-27") }
+    let counted = DateTimeFormatter(pattern: "u-MM-dd", locale: Locale.of("en-u-ca-chinese")!)
+    expect(try counted.parseDate(counted.format(day)) == day)
+}
+
+// #3998: the styles passed the keyword over. The hours are as ICU 78 writes
+// them (Intl.DateTimeFormat's timeStyle); its zones have names.
+@test(arguments: [
+    ("en-u-hc-h23", "HH:mm:ss zzzz|HH:mm:ss z|HH:mm:ss|HH:mm", "00:05:03|13:05:03"),
+    ("en-u-hc-h11", "K:mm:ss\u{202F}a zzzz|K:mm:ss\u{202F}a z|K:mm:ss\u{202F}a|K:mm\u{202F}a", "0:05:03\u{202F}AM|1:05:03\u{202F}PM"),
+    ("en-u-hc-h12", "h:mm:ss\u{202F}a zzzz|h:mm:ss\u{202F}a z|h:mm:ss\u{202F}a|h:mm\u{202F}a", "12:05:03\u{202F}AM|1:05:03\u{202F}PM"),
+    ("en-u-hc-h24", "kk:mm:ss zzzz|kk:mm:ss z|kk:mm:ss|kk:mm", "24:05:03|13:05:03"),
+    ("de-u-hc-h12", "h:mm:ss\u{202F}a zzzz|h:mm:ss\u{202F}a z|h:mm:ss\u{202F}a|h:mm\u{202F}a", "12:05:03\u{202F}AM|1:05:03\u{202F}PM"),
+    ("ja-u-hc-h12", "ah:mm:ss zzzz|ah:mm:ss z|ah:mm:ss|ah:mm", "午前12:05:03|午後1:05:03"),
+    ("zh-TW-u-hc-h23", "HH:mm:ss [zzzz]|HH:mm:ss [z]|HH:mm:ss|HH:mm", "00:05:03|13:05:03"),
+])
+fn aTimeStyleHasTheHourTheKeywordAsksFor(_ tag: String, _ patterns: String, _ medium: String) throws(ParseError) {
+    let locale = Locale.of(tag)!
+    let wanted = patterns.split('|')
+    let texts = medium.split('|')
+    for (i, style) in [DateTimeStyle.Full, .Long, .Medium, .Short].enumerated() {
+        expect(DateTimeFormatter(time: style, locale: locale).pattern == wanted[i])
+        let whole = DateTimeFormatter(date: .Long, time: style, locale: locale)
+        for hour in [0, 11, 12, 13, 23] {
+            let at = LocalDateTime.of(year: 2026, month: 11, day: 17, hour: hour, minute: 5)!
+            expect(try whole.parseDateTime(whole.format(at)) == at, whole.format(at))
+            expect(try TimeOfDay.parse(at.time.format(style, locale: locale), style, locale: locale) == at.time)
+        }
+    }
+
+    for i in 0...1 {
+        expect(TimeOfDay.of(hour: 13 * i, minute: 5, second: 3)!.format(.Medium, locale: locale) == texts[i])
+    }
+}
+
+@test(arguments: Locale.available)
+fn aTimeOfAnyHourCycleIsReadBackInEveryLocale(_ tag: String) throws(ParseError) {
+    for cycle in ["h11", "h12", "h23", "h24"] {
+        let locale = Locale.of("\(tag)-u-hc-\(cycle)")!
+        for style in [DateTimeStyle.Full, .Long, .Medium, .Short] {
+            let formatter = DateTimeFormatter(time: style, locale: locale)
+            for hour in [0, 5, 12, 13, 23] {
+                let time = TimeOfDay.of(hour: hour, minute: 5)!
+                let text = formatter.format(time)
+                let read = try? formatter.parseTime(text)
+                expect(read == time, "\(tag) \(cycle) \(formatter.pattern) \(text)")
+            }
+        }
+    }
+}
+
+/// Dates within the hundred years two digits are of and the sixty years a
+/// Chinese year's name is of: leap days and months, an era's ends.
+let datesOfEveryCalendar = ["2026-12-27", "2024-02-29", "2019-04-30", "2019-05-01", "2025-07-30", "1999-12-31", "2000-01-01", "2027-03-05"]
+
+@test(arguments: Locale.available)
+fn whatIsWrittenInALocaleAndCalendarIsReadBack(_ tag: String) throws(ParseError) {
+    var wrong: String[] = []
+    for calendar in Calendar.all {
+        let locale = Locale.of("\(tag)-u-ca-\(calendar.identifier)")!
+        for style in [DateTimeStyle.Full, .Long, .Medium, .Short] {
+            let formatter = DateTimeFormatter(date: style, locale: locale)
+            for iso in datesOfEveryCalendar {
+                let day = try Date.parse(iso)
+                if calendar == .Japanese && !formatter.pattern.contains("G") && day < Date.of(year: 2019, month: 5, day: 1)! {
+                    // Short in Danish and Greek, the CLDR writes no era: the
+                    // year is taken as the latest era's.
+                    continue
+                }
+
+                let text = formatter.format(day)
+                let read = try? formatter.parseDate(text)
+                if read != day {
+                    wrong.append("\(locale.tag) \(formatter.pattern) \(iso): \(text) was read as \(read:?)")
+                }
+
+                if iso != datesOfEveryCalendar[0] {
+                    continue
+                }
+
+                for other in [text + " whatever", "whatever " + text, text + text] {
+                    if let found = try? formatter.parseDate(other) {
+                        wrong.append("\(locale.tag) \(formatter.pattern): \(other) was read as \(found)")
+                    }
+                }
+            }
+
+            for other in ["", " ", "whatever", "-", "0", "99999999999999999999"] {
+                if let found = try? formatter.parseDate(other) {
+                    wrong.append("\(locale.tag) \(formatter.pattern): '\(other)' was read as \(found)")
+                }
+            }
+        }
+    }
+
+    expect(wrong.isEmpty, wrong.joined("\n"))
 }

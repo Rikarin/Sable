@@ -830,18 +830,29 @@ extension SilGen {
     /// it does not need, and calls the function. A closure's arguments are
     /// borrowed: one the function owns (an initializer's) is a copy of its
     /// own, as a closure that called the function would make (#739).
-    public fn thunk(_ name: String, _ type: FunctionType) -> String {
-        let thunkName = name + "$thunk"
+    ///
+    /// 'as' is the type of the value: 'type' but for which arguments it takes
+    /// from its caller. One the function takes and the value is lent is
+    /// copied; one the value takes and the function is lent ends with the
+    /// call.
+    public fn thunk(_ name: String, _ type: FunctionType, as value: FunctionType) -> String {
+        let takes = value.owned.map({ $0 ? "o" : "g" }).joined()
+        let thunkName = name + "$thunk" + (takes.isEmpty ? "" : "$" + takes)
         if silModule.find(thunkName) != none {
             return thunkName
         }
 
-        let thunk = SilFunction(thunkName, ThickFunctionType(type.allBorrowed).implementation)
+        let thunk = SilFunction(thunkName, ThickFunctionType(value).implementation)
         let entry = thunk.addBlock()
         var arguments: SilValue[] = []
+        var taken: SilValue[] = []
         for (i, parameter) in type.parameters.enumerated() {
             let argument = entry.addArgument(parameter)
-            arguments.append(type.isOwned(i) && !parameter.isTrivial ? entry.append(CopyValueInst(argument)) : argument)
+            if value.isOwned(i) && !type.isOwned(i) && !parameter.isTrivial {
+                taken.append(argument)
+            }
+
+            arguments.append(type.isOwned(i) && !value.isOwned(i) && !parameter.isTrivial ? entry.append(CopyValueInst(argument)) : argument)
         }
 
         _ = entry.addArgument(.object)
@@ -852,10 +863,19 @@ extension SilGen {
             let failed = thunk.addBlock()
             let error = failed.addArgument(thrown)
             _ = entry.append(TryApplyInst(reference, type.result, arguments, normal, failed))
+            for argument in taken {
+                _ = normal.append(DestroyValueInst(argument))
+                _ = failed.append(DestroyValueInst(argument))
+            }
+
             _ = normal.append(ReturnInst(result))
             _ = failed.append(ThrowInst(error))
         } else {
             let result = entry.append(ApplyInst(reference, type.result, arguments))
+            for argument in taken {
+                _ = entry.append(DestroyValueInst(argument))
+            }
+
             _ = entry.append(ReturnInst(type.result == .unit ? none : result))
         }
 

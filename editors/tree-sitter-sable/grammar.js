@@ -115,7 +115,7 @@ module.exports = grammar({
 
     modifier: (_) =>
       choice(
-        "public", "private", "internal", "package", "static", "mutating", "nonmutating", "override", "open", "final",
+        "public", "private", "internal", "package", "static", "mutating", "nonmutating", "consuming", "override", "open", "final",
         "abstract", "required", "convenience", "lazy", "weak", "unowned", "nonisolated", "prefix", "postfix",
         "unsafe", "unchecked", "comptime", "async",
       ),
@@ -438,7 +438,7 @@ module.exports = grammar({
     capture_list: ($) =>
       seq("[", commaSep1(seq(optional(choice("weak", "unowned", "move")), choice($.identifier, $.self), optional(seq("=", $._expression)))), "]"),
     closure_parameters: ($) => seq("(", commaSep($.closure_parameter), ")"),
-    closure_parameter: ($) => seq(field("name", choice($.identifier, "_")), optional(seq(":", optional("inout"), field("type", $._type)))),
+    closure_parameter: ($) => seq(field("name", choice($.identifier, "_")), optional(seq(":", optional(choice("inout", "consuming")), field("type", $._type)))),
 
     // '(x: Int) => x * 2', 'x => x.name', '[weak self] () => { ... }'.
     lambda_expression: ($) =>
@@ -514,7 +514,7 @@ module.exports = grammar({
     reference_type: ($) => prec.left(2, seq($._type, "&", optional(seq("<", $.identifier, optional(seq("in", $.identifier)), ">")))),
     array_type: ($) => prec(2, seq($._type, "[", optional(choice($.integer_literal, $.identifier, "..", seq("..", choice($.integer_literal, $.identifier)), ">..", ">..<", ":")), "]")),
     dictionary_type: ($) => seq("[", $._type, ":", $._type, "]"),
-    tuple_type: ($) => seq("(", commaSep(seq(optional(seq($.identifier, ":")), $._type)), ")"),
+    tuple_type: ($) => seq("(", commaSep(seq(optional(seq($.identifier, ":")), optional(choice("inout", "consuming")), $._type)), ")"),
     function_type: ($) => prec.right(seq(optional("async"), $.tuple_type, optional($.throws_clause), "->", $._type)),
     union_type: ($) => prec.left(seq($._type, "|", $._type)),
     existential_type: ($) => prec.right(seq(choice("any", "some"), $._type)),

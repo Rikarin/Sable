@@ -32,6 +32,12 @@ import Sable.Collections
 /// has one. A write in some turns alone keeps its check, and an optimized
 /// build gives its loop a copy that checks nothing, for an array nobody
 /// shares (VersionWrites).
+///
+/// A row of an array of arrays is a place too, in a loop its index does not
+/// change in ('grid[i][j] = v' as j goes, ArrayRow): once the outer array is
+/// known to be unique there, the row is made so before the loop, where the
+/// loop surely writes it and neither shares a row nor puts another in its
+/// place (#4322).
 public final class HoistUniqueness: SilFunctionPass {
     public init() { }
 
@@ -55,7 +61,7 @@ public final class HoistUniqueness: SilFunctionPass {
         var ordered = loops
         ordered.sort(by: { a, b in a.blocks.count > b.blocks.count })
         var checks: (outsides: SilBlock[], place: ArrayPlace)[] = []
-        var tested: (header: SilBlock, body: NaturalLoop, outsides: SilBlock[], places: ArrayPlace[])[] = []
+        var tested: (header: SilBlock, body: NaturalLoop, outsides: SilBlock[], places: ArrayPlace[], rows: ArrayRow[])[] = []
         for body in ordered {
             let header = body.header
             var places: ArrayPlace[] = []
@@ -68,7 +74,12 @@ public final class HoistUniqueness: SilFunctionPass {
                 }
             }
 
-            if places.isEmpty {
+            // Rows of an array that is unique there already; those of one of the places are looked for below.
+            let hasRows = body.blocks.contains(where: { b in
+                b.instructions.contains(where: { i in HoistUniqueness.rowWritten(i, body) != none })
+            })
+
+            if places.isEmpty && !hasRows {
                 continue
             }
 
@@ -117,8 +128,9 @@ public final class HoistUniqueness: SilFunctionPass {
                 }
             }
 
-            if !afterTest.isEmpty {
-                tested.append((header: header, body: body, outsides: outsides, places: afterTest))
+            let rows = HoistUniqueness.rowsMadeUnique(body, outsides, uses, predecessors, dominators)
+            if !afterTest.isEmpty || !rows.isEmpty {
+                tested.append((header: header, body: body, outsides: outsides, places: afterTest, rows: rows))
             }
         }
 
@@ -129,8 +141,67 @@ public final class HoistUniqueness: SilFunctionPass {
         }
 
         for loop in tested {
-            HoistUniqueness.makeUniqueIfEntered(function, loop.header, loop.body, loop.outsides, loop.places)
+            HoistUniqueness.makeUniqueIfEntered(function, loop.header, loop.body, loop.outsides, loop.places, loop.rows)
         }
+    }
+
+    /// The rows of arrays of arrays the loop is to make unique once its test
+    /// says it has a turn, their writes in it given in place: of an outer
+    /// array that is unique in the loop already, whose writes there are.
+    static fn rowsMadeUnique(_ body: NaturalLoop, _ outsides: SilBlock[], _ uses: Uses, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree) -> ArrayRow[] {
+        var rows: ArrayRow[] = []
+        for block in body.blocks {
+            for instruction in block.instructions {
+                if let row = HoistUniqueness.rowWritten(instruction, body), !rows.contains(where: { $0.same(row) }) {
+                    rows.append(row)
+                }
+            }
+        }
+
+        if rows.isEmpty || !HoistUniqueness.canEnterElsewhere(outsides) || !HoistUniqueness.canAskFirst(body.header, body) {
+            return []
+        }
+
+        let chosen = rows.filter({ row in
+            if let slot = row.array.root as? AllocStackInst, !outsides.allSatisfy({ dominators.dominates(slot.block!, $0) }) {
+                return false
+            }
+
+            // Before its test, not where it writes whatever that says: the
+            // index is asked about there, where the loop's own check of it
+            // is still to come.
+            return HoistUniqueness.onlyFieldReadAndWritten(row.array.root, row.array.steps, 0, body, uses, rows: true)
+                && HoistUniqueness.surelyWrites(body, predecessors, dominators, { i in HoistUniqueness.rowWritten(i, body)?.same(row) ?? false }) == .OnceEntered
+        })
+
+        for row in chosen {
+            for block in body.blocks {
+                for instruction in block.instructions {
+                    if let written = HoistUniqueness.rowWritten(instruction, body), written.same(row), let write = instruction as? BuiltinInst {
+                        write.rename(HoistUniqueness.inPlace(write.name))
+                    }
+                }
+            }
+        }
+
+        return chosen
+    }
+
+    /// The row a checked write in the loop is of, or none: an element of an
+    /// array that is unique there, whose index the loop does not change.
+    static fn rowWritten(_ instruction: SilInstruction, _ body: NaturalLoop) -> ArrayRow? {
+        guard let write = instruction as? BuiltinInst, HoistUniqueness.isCheckedWrite(write.name), let element = write.operands[0] as? BuiltinInst,
+            element.name == "array_element_addr_unique", element.operands.count == 2, element.operands[1].type == .int,
+            let pointer = element.type as? AddressType, pointer.pointee is ArrayType, !SilGen.isMoveOnly(pointer.pointee), let array = HoistUniqueness.placeOf(element.operands[0]) else {
+            return none
+        }
+
+        let index = element.operands[1]
+        if !(index is IntegerLiteralInst), let made = (index as? SilInstruction)?.block ?? (index as? SilArgument)?.block, body.contains(made) {
+            return none
+        }
+
+        return ArrayRow(array: array, index: index, elementType: element.type)
     }
 
     /// The blocks that lead to each block of the function.
@@ -233,16 +304,21 @@ public final class HoistUniqueness: SilFunctionPass {
     /// loop, which copies one that another holds: a loop that writes nothing
     /// must not (#2068).
     static fn surelyWrites(_ place: ArrayPlace, _ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree) -> Writes {
+        return HoistUniqueness.surelyWrites(body, predecessors, dominators, { i in
+            if let w = i as? BuiltinInst, HoistUniqueness.isCheckedWrite(w.name), let other = HoistUniqueness.placeOf(w.operands[0]) {
+                return place.same(other)
+            }
+
+            return false
+        })
+    }
+
+    /// The same of what 'isWrite' says is a write.
+    static fn surelyWrites(_ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree, _ isWrite: (SilInstruction) -> Bool) -> Writes {
         let header = body.header
         var writes: SilBlock[] = []
         for b in body.blocks {
-            if b.instructions.contains(where: { i in
-                if let w = i as? BuiltinInst, HoistUniqueness.isCheckedWrite(w.name), let other = HoistUniqueness.placeOf(w.operands[0]) {
-                    return place.same(other)
-                }
-
-                return false
-            }) {
+            if b.instructions.contains(where: isWrite) {
                 writes.append(b)
             }
         }
@@ -307,8 +383,10 @@ public final class HoistUniqueness: SilFunctionPass {
 
     /// Makes the places unique before a loop that is surely to have a turn:
     /// its test, made before it, says so. The loop makes it again, which
-    /// gives the same.
-    static fn makeUniqueIfEntered(_ function: SilFunction, _ header: SilBlock, _ body: NaturalLoop, _ outsides: SilBlock[], _ places: ArrayPlace[]) {
+    /// gives the same. A row is made so where there is one: with an index
+    /// that is out of range the loop is entered as it was, to trap where it
+    /// asks for the row.
+    static fn makeUniqueIfEntered(_ function: SilFunction, _ header: SilBlock, _ body: NaturalLoop, _ outsides: SilBlock[], _ places: ArrayPlace[], _ rows: ArrayRow[] = []) {
         let location = outsides[0].terminator?.location
         var asking: SilBlock
         var given: SilValue[] = []
@@ -351,12 +429,50 @@ public final class HoistUniqueness: SilFunctionPass {
             HoistUniqueness.makeUnique(place, making, making.instructions.count, location)
         }
 
+        var last = making
+        for row in rows {
+            last = HoistUniqueness.makeRowUnique(function, row, last, location)
+        }
+
         let made = BranchInst(entering, [])
         made.location = location
-        _ = making.append(made)
+        _ = last.append(made)
         let onward = BranchInst(header, given)
         onward.location = location
         _ = entering.append(onward)
+    }
+
+    /// Makes the row unique at the end of a block, where the outer array has
+    /// one at the index. The block that is gone on in is given.
+    static fn makeRowUnique(_ function: SilFunction, _ row: ArrayRow, _ block: SilBlock, _ location: SilLocation?) -> SilBlock {
+        fn placed(_ at: SilBlock, _ instruction: SilInstruction) -> SilInstruction {
+            instruction.location = location
+            return at.append(instruction)
+        }
+
+        var at = row.array.root
+        for step in row.array.steps {
+            at = placed(block, HoistUniqueness.projection(at, step))
+        }
+
+        var index = row.index
+        if let literal = index as? IntegerLiteralInst {
+            index = placed(block, literal.clone({ $0 }, { $0 }))
+        }
+
+        let isPositive = function.addBlock()
+        let isInRange = function.addBlock()
+        let after = function.addBlock()
+        let zero = placed(block, IntegerLiteralInst(.int, 0))
+        _ = placed(block, CondBranchInst(placed(block, BuiltinInst("cmp_ge_Int", .bool, [index, zero])), isPositive, [], after, []))
+        let borrow = placed(isPositive, LoadBorrowInst(at))
+        let count = placed(isPositive, BuiltinInst("array_count", .int, [borrow]))
+        _ = placed(isPositive, EndBorrowInst(borrow))
+        _ = placed(isPositive, CondBranchInst(placed(isPositive, BuiltinInst("cmp_lt_Int", .bool, [index, count])), isInRange, [], after, []))
+        let element = placed(isInRange, BuiltinInst("array_element_addr_unique", row.elementType, [at, index]))
+        _ = placed(isInRange, BuiltinInst("array_make_unique", .unit, [element]))
+        _ = placed(isInRange, BranchInst(after, []))
+        return after
     }
 
     /// Whether the array in the place is the only reference to its buffer
@@ -525,10 +641,11 @@ public final class HoistUniqueness: SilFunctionPass {
     /// is only read and its elements written: the address is only projected
     /// to a field — another field is another place, whatever is done with it
     /// — or borrowed to read the fields on the way, never copied, stored or
-    /// lent whole, which could share the array's buffer.
-    static fn onlyFieldReadAndWritten(_ address: SilValue, _ steps: PathStep[], _ depth: Int, _ body: NaturalLoop, _ uses: Uses) -> Bool {
+    /// lent whole, which could share the array's buffer. With 'rows', the
+    /// same of the arrays it holds: no row is copied out of it, nor put into it.
+    static fn onlyFieldReadAndWritten(_ address: SilValue, _ steps: PathStep[], _ depth: Int, _ body: NaturalLoop, _ uses: Uses, rows: Bool = false) -> Bool {
         if depth == steps.count {
-            return HoistUniqueness.onlyReadAndWritten(address, body, uses)
+            return HoistUniqueness.onlyReadAndWritten(address, body, uses, rows: rows)
         }
 
         for user in uses.of(address) {
@@ -538,9 +655,9 @@ public final class HoistUniqueness: SilFunctionPass {
 
             var fine = false
             if user is StructElementAddrInst || user is TupleElementAddrInst {
-                fine = HoistUniqueness.otherStep(user, steps[depth]) || HoistUniqueness.onlyFieldReadAndWritten(user, steps, depth + 1, body, uses)
+                fine = HoistUniqueness.otherStep(user, steps[depth]) || HoistUniqueness.onlyFieldReadAndWritten(user, steps, depth + 1, body, uses, rows: rows)
             } else if let borrowed = user as? LoadBorrowInst {
-                fine = HoistUniqueness.fieldOnlyRead(borrowed, steps, depth, uses)
+                fine = HoistUniqueness.fieldOnlyRead(borrowed, steps, depth, uses, rows: rows)
             }
 
             if !fine {
@@ -552,7 +669,7 @@ public final class HoistUniqueness: SilFunctionPass {
     }
 
     /// A borrow of a struct or a tuple on the way to the array: its other fields used anyhow, and the array only read.
-    static fn fieldOnlyRead(_ value: SilValue, _ steps: PathStep[], _ depth: Int, _ uses: Uses) -> Bool {
+    static fn fieldOnlyRead(_ value: SilValue, _ steps: PathStep[], _ depth: Int, _ uses: Uses, rows: Bool = false) -> Bool {
         for user in uses.of(value) {
             var fine = false
             if user is EndBorrowInst {
@@ -561,9 +678,9 @@ public final class HoistUniqueness: SilFunctionPass {
                 if HoistUniqueness.otherStep(user, steps[depth]) {
                     fine = true
                 } else if depth + 1 == steps.count {
-                    fine = uses.of(user).allSatisfy({ reader in HoistUniqueness.isRead(reader) })
+                    fine = uses.of(user).allSatisfy({ reader in HoistUniqueness.isRead(reader) && (!rows || HoistUniqueness.keepsNoRow(reader, uses)) })
                 } else {
-                    fine = HoistUniqueness.fieldOnlyRead(user, steps, depth + 1, uses)
+                    fine = HoistUniqueness.fieldOnlyRead(user, steps, depth + 1, uses, rows: rows)
                 }
             }
 
@@ -587,6 +704,37 @@ public final class HoistUniqueness: SilFunctionPass {
         }
     }
 
+    /// Whether a read of an array of arrays leaves its rows as they are: its
+    /// count, or a row only lent, and only read.
+    static fn keepsNoRow(_ reader: SilInstruction, _ uses: Uses) -> Bool {
+        guard let read = reader as? BuiltinInst else {
+            return false
+        }
+
+        return read.name == "array_count" || read.name == "array_get_borrowed" && uses.of(read).allSatisfy({ HoistUniqueness.isRead($0) || $0 is EndBorrowInst })
+    }
+
+    /// Whether what is done at a row's address is only to read the row, and
+    /// to write its elements.
+    static fn writesInRow(_ element: SilInstruction, _ uses: Uses) -> Bool {
+        return uses.of(element).allSatisfy({ user in
+            if let borrowed = user as? LoadBorrowInst {
+                return uses.of(borrowed).allSatisfy({ $0 is EndBorrowInst || HoistUniqueness.isRead($0) })
+            }
+
+            return HoistUniqueness.writesAt(element, user, uses)
+        })
+    }
+
+    /// Whether the use is a write of an element of the array at the address.
+    static fn writesAt(_ address: SilInstruction, _ user: SilInstruction, _ uses: Uses) -> Bool {
+        guard let write = user as? BuiltinInst, HoistUniqueness.isCheckedWrite(write.name) || HoistUniqueness.writesInView(write.name) || write.name == "array_make_unique" else {
+            return false
+        }
+
+        return write.operands[0] === address && HoistUniqueness.onlyFirst(write, address) && HoistUniqueness.partsOnly(write, uses)
+    }
+
     /// A write that first makes its array the only reference to its buffer: an element, or an integer as bytes.
     static fn isCheckedWrite(_ name: String) -> Bool {
         match name {
@@ -596,8 +744,8 @@ public final class HoistUniqueness: SilFunctionPass {
     }
 
     /// An element's address is a write only of what it is used for: a field
-    /// stored or read where it is, as 'a[i].x = v' does, and not a call it
-    /// is lent to.
+    /// stored or read where it is, as 'a[i].x = v' does, or an element of the
+    /// array there, as 'a[i][j] = v' does, and not a call it is lent to.
     static fn partsOnly(_ address: SilInstruction, _ uses: Uses) -> Bool {
         if !(address.type is AddressType) {
             return true
@@ -616,7 +764,7 @@ public final class HoistUniqueness: SilFunctionPass {
                 return load.kind != .Take
             }
 
-            return false
+            return HoistUniqueness.writesAt(address, user, uses)
         })
     }
 
@@ -820,8 +968,9 @@ public final class HoistUniqueness: SilFunctionPass {
         return false
     }
 
-    /// True when, inside the loop, the array is only borrowed to be read, and its elements written.
-    static fn onlyReadAndWritten(_ address: SilValue, _ body: NaturalLoop, _ uses: Uses) -> Bool {
+    /// True when, inside the loop, the array is only borrowed to be read, and its elements written;
+    /// with 'rows', only as leaves each array it holds in its place, and shares none.
+    static fn onlyReadAndWritten(_ address: SilValue, _ body: NaturalLoop, _ uses: Uses, rows: Bool = false) -> Bool {
         for user in uses.of(address) {
             if !body.contains(user.block!) {
                 continue
@@ -838,12 +987,18 @@ public final class HoistUniqueness: SilFunctionPass {
                     return false
                 }
 
+                // A row's address, and only that: another row put there may
+                // be one that something else holds.
+                if rows && !(write.name.hasPrefix("array_element_addr") && HoistUniqueness.writesInRow(write, uses)) {
+                    return false
+                }
+
                 continue
             }
 
             if let borrowed = user as? LoadBorrowInst {
                 for reader in uses.of(borrowed) {
-                    if !(reader is EndBorrowInst) && !HoistUniqueness.isRead(reader) {
+                    if !(reader is EndBorrowInst) && (!HoistUniqueness.isRead(reader) || rows && !HoistUniqueness.keepsNoRow(reader, uses)) {
                         return false
                     }
                 }
@@ -983,5 +1138,31 @@ struct ArrayPlace {
         }
 
         return true
+    }
+}
+
+/// A row of an array of arrays: the place of the outer one, and the index.
+struct ArrayRow {
+    let array: ArrayPlace
+    let index: SilValue
+
+    /// Its address's type.
+    let elementType: SilType
+
+    /// The same row: of the same place, at the same value or the same number.
+    fn same(_ other: ArrayRow) -> Bool {
+        if !array.same(other.array) {
+            return false
+        }
+
+        if index === other.index {
+            return true
+        }
+
+        guard let a = index as? IntegerLiteralInst, let b = other.index as? IntegerLiteralInst else {
+            return false
+        }
+
+        return a.value == b.value
     }
 }

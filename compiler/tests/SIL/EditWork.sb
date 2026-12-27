@@ -1,0 +1,50 @@
+module Compiler.SIL
+
+// What EditWorkTests.sb counts, of what this module alone sees.
+
+import Compiler.Symbols
+import Sable.Collections
+
+/// The function's SIL run through 'before', and then how much work the pass
+/// of that name did over it: the instructions and uses it looked at.
+public fn workOf(_ pass: String, _ silModule: SilModule, _ name: String, after before: (any SilPass)[]) -> Int {
+    do {
+        try SilPassManager.run(silModule, before)
+    } catch {
+        fatalError(error.message)
+    }
+
+    let function = silModule.find(name)!
+    let edits = FunctionEdits(function)
+    match pass {
+        case "borrow-locals"           => BorrowLocals().run(edits, BlockSwitches(function))
+        case "borrow-lets"             => BorrowLets().run(edits, BlockSwitches(function))
+        case "read-element-references" => ReadElementReferences().run(edits)
+        case "devirtualize"            => Devirtualize.runFunction(edits, silModule, Devirtualize.classesOf(silModule))
+        default                        => fatalError(pass)
+    }
+
+    edits.commit()
+    edits.verify()
+    let problems = SilVerifier.verify(silModule)
+    if !problems.isEmpty {
+        fatalError(problems.joined(separator: "\n"))
+    }
+
+    return edits.work
+}
+
+/// How many functions evaluating the program's constants looked through for
+/// what they call, and nodes of its files for the constants.
+public fn lookedAtForConstants(_ compilation: Compilation) -> Int {
+    let generator = SilGen(compilation)
+    let evaluation = Evaluation()
+    generator.evaluation = evaluation
+    _ = generator.evaluate()
+    return evaluation.scans
+}
+
+/// How many of the function's slots hold what they do unretained.
+public fn unmanagedSlots(_ silModule: SilModule, _ name: String) -> Int {
+    return instructions(silModule.find(name)!).count(where: { ($0 as? AllocStackInst)?.unmanaged ?? false })
+}

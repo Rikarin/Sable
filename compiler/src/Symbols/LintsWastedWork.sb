@@ -238,13 +238,13 @@ final class EmptyCountLint: Lint {
                 continue
             }
 
-            WastedWork.each(body.body, { node in EmptyCountLint.visit(context, node) })
+            WastedWork.each(body.body, { node in EmptyCountLint.visit(context, body, node) })
         }
     }
 
-    static fn visit(_ context: LintContext, _ node: BoundNode) {
+    static fn visit(_ context: LintContext, _ body: LintBody, _ node: BoundNode) {
         guard let binary = node as? BoundBinaryOperator, binary.method == none, BinaryExpressionSyntax.cast(binary.syntax) != none,
-            let found = EmptyCountLint.comparison(binary, "count"), EmptyCountLint.hasIsEmpty(context, found.access) else {
+            let found = EmptyCountLint.comparison(binary, "count"), EmptyCountLint.hasIsEmpty(context, body, found.access) else {
             return
         }
 
@@ -279,7 +279,9 @@ final class EmptyCountLint: Lint {
 
     /// A property of that name compared with zero: the property, and whether
     /// the comparison is true when it is zero. '== 0', '!= 0', '> 0',
-    /// '< 1', '>= 1', '<= 0' and the same the other way round.
+    /// '< 1', '>= 1', '<= 0' and the same the other way round. Not one read
+    /// through an optional chain, 'h?.xs.count', which may be 'none': 'none ==
+    /// 0' is false, and what would take its place is no 'Bool' (#2708).
     static fn comparison(_ binary: BoundBinaryOperator, _ name: String) -> (access: BoundFieldAccess, empty: Bool)? {
         var kind = binary.operatorKind
         var left = WastedWork.stripped(binary.left)
@@ -297,7 +299,7 @@ final class EmptyCountLint: Lint {
             }
         }
 
-        guard let access = WastedWork.property(left, name), let literal = right as? BoundLiteral, literal.value != none else {
+        guard let access = WastedWork.property(left, name), !(access.type is OptionalTypeSymbol), let literal = right as? BoundLiteral, literal.value != none else {
             return none
         }
 
@@ -313,9 +315,9 @@ final class EmptyCountLint: Lint {
         return none
     }
 
-    /// Whether the count's type has an 'isEmpty' beside it: declared with
-    /// the 'count', or the type's a Collection.
-    static fn hasIsEmpty(_ context: LintContext, _ access: BoundFieldAccess) -> Bool {
+    /// Whether the count's type has an 'isEmpty' beside it that the body may
+    /// read: declared with the 'count', or the type's a Collection.
+    static fn hasIsEmpty(_ context: LintContext, _ body: LintBody, _ access: BoundFieldAccess) -> Bool {
         let core = context.compilation.core
         guard access.field.type.equals(core.int), let receiver = access.receiver else {
             return false
@@ -329,7 +331,8 @@ final class EmptyCountLint: Lint {
         if let type = owner as? NamedTypeSymbol {
             for member in type.members(named: "isEmpty") {
                 if let field = member as? FieldSymbol, !field.isStatic, field.type.equals(core.bool) {
-                    return true
+                    let reader = body.function != none ? body.function : context.compilation.getDeclaredSymbol(body.declaration)
+                    return Visibility.isAccessible(field, field.declaredAccessibility, from: reader, context.compilation.getFileScope(context.tree), context.compilation)
                 }
             }
         }
@@ -423,7 +426,7 @@ final class FilterCountLint: Lint {
         }
 
         // 'filter { … }.isEmpty', and '!' of it.
-        guard let access = WastedWork.property(node, "isEmpty"), let receiver = access.receiver,
+        guard let access = WastedWork.property(node, "isEmpty"), !(access.type is OptionalTypeSymbol), let receiver = access.receiver,
             let filter = WastedWork.sequenceCall(receiver, "filter", arguments: 1) else {
             return
         }
@@ -593,7 +596,8 @@ final class IdenticalOperandsLint: Lint {
 /// 'else if' after it, whose branch can then never run.
 ///
 /// Only a condition that gives the same value each time it is worked out
-/// is looked at, written the same, whitespace aside.
+/// is looked at, written the same, whitespace aside, where no condition
+/// between the two may change what it reads (ConditionReads).
 final class DuplicateConditionLint: Lint {
     init() { }
 
@@ -604,11 +608,11 @@ final class DuplicateConditionLint: Lint {
 
     public override fn check(_ context: LintContext) {
         for body in context.bodies {
-            WastedWork.each(body.body, { node in DuplicateConditionLint.visit(context, node) })
+            WastedWork.each(body.body, { node in DuplicateConditionLint.visit(context, body.body, node) })
         }
     }
 
-    static fn visit(_ context: LintContext, _ node: BoundNode) {
+    static fn visit(_ context: LintContext, _ body: BoundBlock, _ node: BoundNode) {
         guard let first = node as? BoundIf, IfStatementSyntax.cast(first.syntax) != none, !DuplicateConditionLint.isElseIf(first) else {
             return
         }
@@ -625,13 +629,24 @@ final class DuplicateConditionLint: Lint {
 
         for i in 1..<chain.count.max(other: 1) {
             for j in 0..<i {
-                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition) {
+                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition) && !DuplicateConditionLint.changes(body, chain[j].bound.condition, chain[(j + 1)..<i].map { $0.bound.condition }) {
                     let line = WastedWork.lineOf(context, chain[j].conditions.span.start)
                     context.report(chain[i].conditions, "'\(chain[i].conditions.text.trimmed())' is the condition of the 'if' on line \(line) too, so this branch never runs")
                     break
                 }
             }
         }
+    }
+
+    /// Whether one of the conditions worked out after 'condition' may change
+    /// what it reads (#2702).
+    static fn changes(_ body: BoundBlock, _ condition: BoundExpression, _ between: BoundExpression[]) -> Bool {
+        if between.isEmpty {
+            return false
+        }
+
+        let reads = ConditionReads(condition, body)
+        return between.contains(where: { reads.mayChange(in: $0) })
     }
 
     /// Whether an 'if' is the 'else if' of another.
@@ -659,6 +674,101 @@ final class DuplicateConditionLint: Lint {
         }
 
         return none
+    }
+}
+
+/// What a condition reads: the locals and parameters, and whether that is
+/// all, held in them alone.
+struct ConditionReads {
+    var bindings: Set<Symbol> = Set()
+
+    /// Whether it reads what code that does not name its bindings may
+    /// change: an object, a property that is worked out, 'self', a view of
+    /// elements, or a variable that a closure has or a reference is to.
+    var isShared: Bool = false
+
+    init(_ condition: BoundExpression, _ body: BoundBlock) {
+        add(condition)
+        if !isShared && bindings.contains(where: { ($0 as? LocalSymbol)?.isMutable ?? false }) {
+            isShared = ConditionReads.isLent(bindings, body)
+        }
+    }
+
+    mutating fn add(_ node: BoundNode) {
+        if let access = node as? BoundLocalAccess {
+            bindings.insert(access.local)
+            isShared = isShared || access.local.type is ReferenceTypeSymbol
+        } else if let access = node as? BoundParameterAccess {
+            bindings.insert(access.parameter)
+            isShared = isShared || access.parameter.isCallersStorage
+        } else if let access = node as? BoundFieldAccess {
+            isShared = isShared || access.receiver == none || access.writesObject || access.field.isComputed || access.field.isLazy || access.field.isStatic
+        } else if let access = node as? BoundIndexAccess {
+            let array = access.receiver.type as? ArrayTypeSymbol
+            isShared = isShared || array == none || array?.arrayKind == .Slice
+        } else if node is BoundSelfAccess || node is BoundCall {
+            isShared = true
+        }
+
+        for child in node.children {
+            add(child)
+        }
+    }
+
+    /// Whether a closure or a local function of the body names one of the
+    /// bindings, or a reference is made to one: a call may then change it.
+    static fn isLent(_ bindings: Set<Symbol>, _ node: BoundNode) -> Bool {
+        if let closure = node as? BoundClosure, closure.captures.contains(where: { bindings.contains($0.symbol) }) {
+            return true
+        }
+
+        // The captures of a closure are those of its '[...]' alone: what it
+        // names besides is in its body.
+        if let body = (node as? BoundClosure)?.body ?? (node as? BoundLocalFunction)?.body {
+            let inside = BodyFacts()
+            inside.walk(body, .Pattern)
+            if bindings.contains(where: { inside.read.contains($0) || inside.changed.contains($0) }) {
+                return true
+            }
+        }
+
+        if let conversion = node as? BoundConversion, conversion.conversionKind == .Reference, let lent = BodyFacts.baseBinding(conversion.operand), bindings.contains(lent) {
+            return true
+        }
+
+        return node.children.contains(where: { ConditionReads.isLent(bindings, $0) })
+    }
+
+    /// Whether working out an expression may change what is read: it writes
+    /// one of the bindings, or runs code that may write what is shared.
+    fn mayChange(in expression: BoundExpression) -> Bool {
+        let facts = BodyFacts()
+        facts.walk(expression, .Pattern)
+        return bindings.contains(where: { facts.changed.contains($0) }) || isShared && ConditionReads.runsCode(expression)
+    }
+
+    static fn runsCode(_ node: BoundNode) -> Bool {
+        if node is BoundCall || node is BoundIndirectCall || node is BoundAssignment {
+            return true
+        }
+
+        if let access = node as? BoundFieldAccess, access.field.isComputed || access.field.isLazy {
+            return true
+        }
+
+        if let access = node as? BoundIndexAccess, access.subscriptFunction != none {
+            return true
+        }
+
+        if let binary = node as? BoundBinaryOperator, binary.method != none {
+            return true
+        }
+
+        if let unary = node as? BoundUnaryOperator, unary.method != none || unary.operatorKind == .Await || unary.operatorKind == .AddressOf {
+            return true
+        }
+
+        return node.children.contains(where: { ConditionReads.runsCode($0) })
     }
 }
 

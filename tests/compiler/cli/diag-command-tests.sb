@@ -329,3 +329,275 @@ fn main() async throws {
     loader.join()
     print("\(told) \(try await ask("trace-stop").contains("RtlUserThreadStart"))")
 }
+//=== a-trace-is-of-the-program-and-not-of-its-idle-threads
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #6473: the pool's workers with nothing to do and the thread that answers
+// the tool are none of what a program does, and most of the samples were
+// theirs. A thread just woken is one that runs, so a trace is taken again
+// until it is of the program's own code alone; its function that computes is
+// called by 'work' each time, once. Each frame of a build with debug
+// information has its file and line, and its function's name alone (#6475).
+sable build busy.sb -g -o busy | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./busy
+wait program ^busy$
+until ^the program's alone -- $ {python} -I sample.py {sable} {program.pid}
+$ {python} -I sample.py {sable} {program.pid} --all-threads
+kill program
+//--- busy.sb
+module Busy
+
+import Sable.Concurrency
+import Sable.IO
+
+@inline(never)
+fn churn(_ seed: Int) -> Int {
+    var x = seed
+    for i in 0..<10_000 {
+        x = (x &* 6364136223846793005 &+ i) ^ (x >> 7)
+    }
+
+    return x
+}
+
+@inline(never)
+fn work(_ seed: Int) -> Int {
+    return churn(seed) ^ 1
+}
+
+@main
+fn main() async {
+    let sleeper = Task.spawn { _ = try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+    print("busy")
+    try! Console.flush()
+    var total = 0
+    _ = sleeper
+    while true {
+        total = total ^ work(total)
+    }
+}
+//--- sample.py
+import json, os, subprocess, sys
+
+sable, pid, more = sys.argv[1], sys.argv[2], sys.argv[3:]
+done = subprocess.run([sable, "diag", "trace", pid, "--duration", "0.3", "--sample-every", "5", "-o", "trace.json", "--samples", "samples.json", *more],
+                      capture_output=True, text=True)
+if done.returncode != 0:
+    sys.exit(done.stderr)
+with open("samples.json", encoding="utf-8") as f:
+    scope = json.load(f)
+frames = [frame["name"].split(" ")[0] for frame in scope["shared"]["frames"]]
+stacks = [[frames[frame] for frame in stack] for stack in scope["profiles"][0]["samples"]]
+own = [stack for stack in stacks if any("Busy." in name for name in stack)]
+called = all([name.split(".")[-1] for name in stack if name.endswith((".work", ".churn"))] in (["work", "churn"], ["work"], []) for stack in own)
+if more:
+    print("others too:", len(stacks) > len(own))
+    places = {(os.path.isabs(frame["file"]), os.path.basename(frame["file"]), frame["line"]) for frame in scope["shared"]["frames"] if frame["name"].endswith("Busy.work")}
+    print("work is at", *places)
+elif own and len(own) == len(stacks):
+    print("the program's alone, each caller once:", called)
+else:
+    print(f"{len(own)} of {len(stacks)} samples are the program's")
+//=== a-signal-to-end-ends-a-trace-with-both-its-files-written
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #6474: SIGTERM as Ctrl+C.
+sable build sleeps.sb -o sleeps | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./sleeps
+wait program ^asleep$
+start trace sable diag trace {program.pid} --duration 3000 -o trace.json --samples stacks.json
+wait trace tracing (?P<id>\d+) for 3000
+signal trace TERM
+end trace
+$ {python} -I files.py trace.json stacks.json
+kill program
+//--- sleeps.sb
+import Sable.Concurrency
+import Sable.IO
+
+print("asleep")
+try! Console.flush()
+while true {
+    Thread.sleep(.seconds(1000))
+}
+//--- files.py
+import json, sys
+
+events, stacks = (json.load(open(name, encoding="utf-8")) for name in sys.argv[1:])
+print("events:", len(events["traceEvents"]) > 0, "profiles:", len(stacks["profiles"]))
+//=== ctrl-break-ends-a-trace-with-both-its-files-written
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #6474: Windows' Ctrl+Break, and elsewhere SIGQUIT, as Ctrl+C.
+sable build sleeps.sb -o sleeps | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./sleeps
+wait program ^asleep$
+start trace sable diag trace {program.pid} --duration 3000 -o trace.json --samples stacks.json
+wait trace tracing (?P<id>\d+) for 3000
+signal trace QUIT
+end trace
+$ {python} -I files.py trace.json stacks.json
+kill program
+//--- sleeps.sb
+import Sable.Concurrency
+import Sable.IO
+
+print("asleep")
+try! Console.flush()
+while true {
+    Thread.sleep(.seconds(1000))
+}
+//--- files.py
+import json, sys
+
+events, stacks = (json.load(open(name, encoding="utf-8")) for name in sys.argv[1:])
+print("events:", len(events["traceEvents"]) > 0, "profiles:", len(stacks["profiles"]))
+//=== a-program-counts-only-while-it-is-asked-to
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 120
+// #6476: retains, releases and bytes were counted from the first "counters"
+// to the program's end. Asked for a second here; how long after it the
+// counting ends is the scheduler's, so it is looked for until it has.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    #if os(windows)
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    #else
+    let stream = try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+    #endif
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+/// Whether an array made now is counted.
+fn counts() -> Bool {
+    let before = MemoryStatistics.current().bytesAllocated
+    var numbers: Int[] = []
+    for i in 0..<1000 {
+        numbers.append(i)
+    }
+
+    return numbers.count == 1000 && MemoryStatistics.current().bytesAllocated > before
+}
+
+@main
+fn main() async throws {
+    let without = try await ask("counters uncounted")
+    print(without.contains("memory.live_objects ") && without.contains("tasks.alive ") && without.contains("memory.resident_bytes "))
+    print(without.contains("memory.retains") || without.contains("memory.bytes_allocated"))
+    print("counts: \(counts())")
+    print((try await ask("counters 60")).contains("memory.retains "))
+    print("counts: \(counts())")
+    // Asked again for less, it goes on as long as was asked before.
+    _ = try await ask("counters 1")
+    print("counts: \(counts())")
+}
+
+//=== a-program-counts-no-more-once-nothing-asks
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 120
+// #6476, the end of it; and the counting begun again after that.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    #if os(windows)
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    #else
+    let stream = try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+    #endif
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+/// Whether an array made now is counted.
+fn counts() -> Bool {
+    let before = MemoryStatistics.current().bytesAllocated
+    var numbers: Int[] = []
+    for i in 0..<1000 {
+        numbers.append(i)
+    }
+
+    return numbers.count == 1000 && MemoryStatistics.current().bytesAllocated > before
+}
+
+@main
+fn main() async throws {
+    for _ in 0..<2 {
+        _ = try await ask("counters 1")
+        var tries = 0
+        while counts() && tries < 6000 {
+            tries += 1
+            Thread.sleep(.milliseconds(10))
+        }
+
+        print("counts: \(counts())")
+    }
+
+    _ = try await ask("counters 60")
+    print("counts: \(counts())")
+}
+//=== a-dump-is-read-as-the-objects-of-a-running-program
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #6477: 'analyze' for an editor gives the objects 'counters', 'tasks' and
+// 'heap' do, and one for each thread's stack.
+sable build sleeps.sb -g -o sleeps | -
+env SABLE_DIAGNOSTICS=1 SABLE_CHECK_LEAKS=1
+start program $ ./sleeps
+wait program ^asleep$
+sable diag dump {program.pid} -o state.sabledump | -
+sable --message-format json diag analyze state.sabledump | -
+$ {python} -I objects.py {sable} state.sabledump
+kill program
+//--- sleeps.sb
+module Sleeps
+
+import Sable.Concurrency
+import Sable.IO
+
+@inline(never)
+fn rest() {
+    Thread.sleep(.seconds(1000))
+}
+
+@main
+fn main() {
+    print("asleep")
+    try! Console.flush()
+    while true {
+        rest()
+    }
+}
+//--- objects.py
+import json, os, subprocess, sys
+
+done = subprocess.run([sys.argv[1], "--message-format", "json", "diag", "analyze", sys.argv[2]], capture_output=True, encoding="utf-8")
+objects = [json.loads(line) for line in done.stdout.splitlines()]
+print(list(dict.fromkeys(o["type"] for o in objects)))
+print(objects[0]["heap"], objects[0]["pid"] == objects[1]["pid"], "memory.retains" in objects[1]["counters"])
+for thread in (o for o in objects if o["type"] == "thread"):
+    for frame in thread["frames"]:
+        if (frame["function"] or "").endswith("Sleeps.rest"):
+            print(thread["waiting"], os.path.basename(frame["file"]), frame["line"], sorted(frame))

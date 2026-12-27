@@ -59,6 +59,21 @@ fn aScriptNotTheLanguagesOwnFallsBackToTheDefaultNotTheLanguage() {
     expect(chinese.fallbackChain(Locale.of("zh-Hans-CN")!).map { $0.tag } == ["zh", "en"])
     expect(chinese.format("a", locale: Locale.of("zh-Hant-HK")!) == "繁")
     expect(chinese.format("a", locale: Locale.of("zh-CN")!) == "中")
+    // #4139: these were shown the simplified text.
+    expect(chinese.fallbackChain(Locale.of("zh-TW")!).map { $0.tag } == ["zh-Hant", "en"])
+    expect(chinese.format("a", locale: Locale.of("zh-HK")!) == "繁")
+
+    // A tag with the script its language or region is written in is the same
+    // locale without it.
+    let scripts = try! Localizer.embedded(defaultLocale: "en", [("zh-Hans", "a = 中"), ("zh-Hant-TW", "a = 繁"), ("en-Latn", "a = A")])
+    for (tag, text) in [("zh", "中"), ("zh-CN", "中"), ("zh-Hans-SG", "中"), ("zh-TW", "繁"), ("zh-HK", "A"), ("de", "A")] {
+        assertEqual(scripts.format("a", locale: Locale.of(tag)!), text, tag)
+    }
+
+    // The one named as it is asked for comes first.
+    let both = try! Localizer.embedded(defaultLocale: "en", [("zh-Hans", "a = 1\nb = 1"), ("zh", "a = 2")])
+    expect(both.format("a", locale: Locale.of("zh")!) == "2" && both.format("b", locale: Locale.of("zh")!) == "1")
+    expect(both.format("a", locale: Locale.of("zh-Hans-CN")!) == "1")
 }
 
 @test(arguments: [
@@ -202,4 +217,47 @@ fn aResourceThatIsNoFileIsUnreadable() throws(IoError) {
 ])
 fn anErrorSaysWhereAndWhat(_ error: LocalizationError, _ description: String) {
     assertEqual(error.description(), description)
+}
+
+// #4140: the chain was worked out for each message, though the first locale
+// had it, and the bundles searched again for each of its locales.
+@test
+fn aLocalesChainIsWorkedOutOnce() {
+    fn made(_ localizer: Localizer, _ key: String, _ tag: String) -> Int {
+        let locale = Locale.of(tag)!
+        _ = localizer.format(key, locale: locale)
+        let before = Runtime.allocationCount()
+        let text = localizer.format(key, locale: locale)
+        let taken = Runtime.allocationCount() - before
+        expect(text != key)
+        return taken
+    }
+
+    let localizer = try! Localizer.embedded(defaultLocale: "en", [("en", "a = Hello\nb = Bye"), ("sk", "a = Ahoj"), ("es-419", "a = Hola")])
+    let own = made(localizer, "a", "en")
+    for (key, tag) in [("a", "sk"), ("a", "sk-SK"), ("a", "es-MX"), ("b", "sk-SK"), ("b", "es-MX"), ("a", "fr-CA")] {
+        expect(made(localizer, key, tag) <= own + 1, "\(key) of \(tag): \(made(localizer, key, tag)) for \(own)")
+    }
+}
+
+@test
+fn aBundleAddedIsInTheChainsOfItsLocalizerAlone() {
+    var localizer = try! Localizer.embedded(defaultLocale: "en", [("en", "a = Hello")])
+    let slovak = Locale.of("sk-SK")!
+    expect(localizer.format("a", locale: slovak) == "Hello")
+    let before = localizer
+    try! localizer.add(.parse("a = Ahoj", source: "sk"), locale: Locale.of("sk")!)
+    expect(localizer.format("a", locale: slovak) == "Ahoj" && before.format("a", locale: slovak) == "Hello")
+    localizer.add(try! ResourceBundle(locale: Locale.of("sk-SK")!, [.parse("a = Servus", source: "sk-SK")]))
+    expect(localizer.format("a", locale: slovak) == "Servus")
+    localizer.add(ResourceBundle(locale: Locale.of("sk-SK")!))
+    expect(localizer.format("a", locale: slovak) == "Ahoj")
+    expect(localizer.fallbackChain(slovak).map { $0.tag } == ["sk-SK", "sk", "en"])
+    // More locales than are kept, and the root, which no chain has.
+    for i in 100..<400 {
+        expect(localizer.format("a", locale: Locale.of("sk-\(i)")!) == "Ahoj")
+    }
+
+    localizer.add(try! ResourceBundle(locale: .invariant, [.parse("a = root", source: "und")]))
+    expect(localizer.format("a", locale: .invariant) == "Hello")
 }

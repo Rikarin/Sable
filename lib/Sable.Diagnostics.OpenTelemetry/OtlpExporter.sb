@@ -3,6 +3,7 @@ module Sable.Diagnostics.OpenTelemetry
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO.Compression
+import Sable.Net
 import Sable.Net.Grpc
 import Sable.Net.Http
 import Sable.Serialize.Json
@@ -423,7 +424,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// came of them once it is known: for one who keeps what the collector did
     /// not take, as the counts are everyone's. A full queue is waited for, so
     /// none is dropped; no more than `maxLogBatchSize` go in a request, each
-    /// sent again as any other is.
+    /// sent again as any other is. 'attributes' are more of each record's
+    /// attributes, by its place, with a type each (`Otlp.logs`).
     ///
     /// ```sable
     /// let collector = FakeHttpHandler()
@@ -432,7 +434,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// let sent = await exporter.send([LogRecord(.Info, "", "started", [])])
     /// assert(sent.refused == 1 && sent.unsent.isEmpty && sent.reason!.hasPrefix("400"))
     /// ```
-    public fn send(_ records: LogRecord[]) async -> OtlpSendResult {
+    public fn send(_ records: LogRecord[], attributes: OtlpProto.KeyValue[][] = []) async -> OtlpSendResult {
         var result = OtlpSendResult()
         var waiting: (first: Int, count: Int, answer: Oneshot<OtlpAnswer>)[] = []
         var first = 0
@@ -440,7 +442,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
             let count = records.count - first < maxLogBatchSize ? records.count - first : maxLogBatchSize
             let batch = records[first..<(first + count)].toArray()
             let answer = Oneshot<OtlpAnswer>()
-            let body = Otlp.logs(batch, resource: resource, observed: Runtime.wallClockNanoseconds(), limits: logLimits)
+            let theirs = first < attributes.count ? attributes[first..<attributes.count] : []
+            let body = Otlp.logs(batch, resource: resource, observed: Runtime.wallClockNanoseconds(), limits: logLimits, attributes: theirs)
             if await queue.send(delivery(2, body, count, answer)) != .Sent {
                 answer.send(.Unsent(OtlpExporter.isShutDown))
             }
@@ -550,12 +553,12 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                 // What is wrong with the records themselves stays wrong; the
                 // rest is the collector's, or the way to it.
                 let code = response.status.code
-                return code == 400 || code == 413 || code == 422 ? .Refused(items, "\(code) from \(url)") : .Unsent("\(code) from \(url)")
+                return code == 400 || code == 413 || code == 422 ? .Refused(items, "\(code) from \(Url.redact(url))") : .Unsent("\(code) from \(Url.redact(url))")
             }
 
             return .answered(items, rejected: OtlpExporter.rejected(reply, as: exportProtocol))
         } catch {
-            return .Unsent("\(url): \(error)")
+            return .Unsent("\(Url.redact(url)): \(error)")
         }
     }
 

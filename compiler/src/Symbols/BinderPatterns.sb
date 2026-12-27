@@ -53,6 +53,10 @@ extension Binder {
             return true
         }
 
+        if let array = pattern as? BoundArrayPattern, array.isIncomplete {
+            return true
+        }
+
         for child in pattern.children {
             if let nested = child as? BoundPattern, Binder.containsErrorPattern(nested) {
                 return true
@@ -830,6 +834,10 @@ extension Binder {
         subject.typeResolver = { owner }
         for field in pattern.fields {
             let name = field.nameToken.name
+            if pattern.fields.first(where: { $0.nameToken.name == name })?.node != field.node {
+                error(.ERR_DuplicateDeclaration, field.nameToken.span, "'\(name)' is matched more than once in this pattern")
+            }
+
             let found = lookupMemberOfKind(named, name, instance: true)
             let properties = found?.members.filter { $0 is FieldSymbol && !Binder.isStaticMember($0) } ?? []
             guard let from = found, !properties.isEmpty else {
@@ -906,7 +914,27 @@ extension Binder {
             elements.append(bindPattern(element, elementType))
         }
 
-        return BoundArrayPattern(pattern.node, inputType, elements, restIndex)
+        let result = BoundArrayPattern(pattern.node, inputType, elements, restIndex)
+        result.isIncomplete = reportLength(pattern, inputType, elements.count, hasRest: restIndex >= 0)
+        return result
+    }
+
+    /// Reports an array pattern of a length its array cannot have: another
+    /// than the 'k' of a 'T[k]', or more than that of a 'T[..k]' (#2627).
+    fn reportLength(_ pattern: ArrayPatternSyntax, _ inputType: TypeSymbol, _ count: Int, hasRest: Bool) -> Bool {
+        guard let array = inputType as? ArrayTypeSymbol, let capacity = array.capacity else {
+            return false
+        }
+
+        let named = hasRest ? count - 1 : count
+        let most = Int(capacity)
+        if named > most || array.arrayKind == .Fixed && !hasRest && named != most {
+            let has = array.arrayKind == .Fixed ? "always has \(most)" : "has \(most) at most"
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "this pattern names \(named) element\(named == 1 ? "" : "s"), and a '\(inputType.toDisplayString())' \(has)")
+            return true
+        }
+
+        return false
     }
 
     // -----------------------------------------------------------------------

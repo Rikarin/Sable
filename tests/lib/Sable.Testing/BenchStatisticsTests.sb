@@ -104,8 +104,10 @@ fn aSampleThatIsNoNumberMakesTheTestNone() {
     for (first, second) in [([F64.nan, 1.0], [2.0, 3.0]), ([1.0, 2.0], [3.0, F64.nan]), ([F64.nan], [F64.nan])] {
         let test = MannWhitney(first, second)
         expect(test.u.isNaN && test.probability.isNaN)
-        expect(BenchComparison(first, second).verdict == .WithinNoise)
     }
+
+    let many = spread(100.0, 5.0, 10)
+    expect(BenchComparison(many, many.map { $0 > 104.0 ? F64.nan : $0 * 2.0 }).verdict == .WithinNoise)
 
     expect(MannWhitney([F64.infinity, 1.0], [F64.infinity, -F64.infinity]).u == 2.5)
     expect(MannWhitney([], [F64.nan]).probability == 1.0)
@@ -140,10 +142,38 @@ fn aSmallOrUncertainDifferenceIsWithinNoise() {
     let small = BenchComparison(before, spread(105.0, 0.5, 20))
     assertEqual(small.verdict, .WithinNoise)
     assertEqual(BenchComparison(before, spread(105.0, 0.5, 20), threshold: 0.001).verdict, .Regressed)
-    // Large, and not certain: three samples cannot be.
-    assertEqual(BenchComparison([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).verdict, .WithinNoise)
-    assertEqual(BenchComparison([0.0], [1.0]).verdict, .WithinNoise)
-    assertEqual(BenchComparison([0.0], [1.0]).description(of: "x"), "+0.00% vs x (within noise, p = 1.0000)")
+    // Large, and not certain: some of the slower are among the others.
+    assertEqual(BenchComparison(spread(100.0, 40.0, 8), spread(120.0, 40.0, 8)).verdict, .WithinNoise)
+}
+
+// #4174: that nothing could have been told is not that nothing changed.
+@test
+fn tooFewSamplesAreNoVerdict() {
+    assertEqual(BenchComparison([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).verdict, .TooFewSamples)
+    assertEqual(BenchComparison([0.0], [1.0]).description(of: "x"), "+0.00% vs x (too few samples, p = 1.0000)")
+    assertEqual(BenchComparison([], []).verdict, .TooFewSamples)
+    assertEqual(BenchComparison(spread(100.0, 1.0, 6), spread(200.0, 1.0, 6)).verdict, .TooFewSamples)
+    assertEqual(BenchComparison(spread(100.0, 1.0, 7), spread(200.0, 1.0, 7)).verdict, .Regressed)
+    assertEqual(BenchComparison(spread(100.0, 1.0, 4), spread(200.0, 1.0, 20)).verdict, .Regressed)
+}
+
+// The default settings', whose budget is over after three iterations.
+@test
+fn aSlowBenchmarkTwiceAsSlowHasRegressed() {
+    fn samples(_ second: F64) -> F64[] {
+        var round = 0
+        return run(BenchSettings(), { phase, count in
+            round += 1
+            return F64(count) * (second + 1e6 * F64(round * 7 % 10))
+        }).0.nanoseconds(processor: false)
+    }
+
+    let before = samples(1e9)
+    assertEqual(before.count, 8)
+    let slower = BenchComparison(before, samples(2e9))
+    assertEqual(slower.verdict, .Regressed)
+    expect(near(slower.ratio, 2.0, 0.01))
+    assertEqual(BenchComparison(before, before).verdict, .WithinNoise)
 }
 
 fn run(_ settings: BenchSettings, _ cost: (BenchPhase, Int) -> F64) -> (BenchSchedule, String) {
@@ -172,13 +202,13 @@ fn run(_ settings: BenchSettings, _ cost: (BenchPhase, Int) -> F64) -> (BenchSch
 
 @test
 fn theScheduleOfALongBody() {
-    // A second each: one pilot run is warm-up enough, and five the budget's.
+    // A second each: one pilot run is warm-up enough, and eight the fewest.
     var settings = BenchSettings()
     settings.countsInstructions = true
     let (schedule, phases) = run(settings) { phase, count in F64(count) * 1e9 }
-    assertEqual(phases, "pmmmmmac")
+    assertEqual(phases, "pmmmmmmmmac")
     assertEqual(schedule.iterations, 1)
-    assertEqual(schedule.nanoseconds(processor: false), [1e9, 1e9, 1e9, 1e9, 1e9])
+    assertEqual(schedule.nanoseconds(processor: false), F64[](repeating: 1e9, count: 8))
     assertEqual(schedule.nanoseconds(processor: true)[0], 5e8)
 }
 
@@ -218,6 +248,69 @@ fn theScheduleOfABodyThatGetsFasterAndFasterWarmsUpThreeTimesItsTime() {
     expect(falling.samples.count >= 15)
 }
 
+// #4178: a body of a nanosecond, and a millisecond before each iteration.
+@test(arguments: [(none, 15), (30, 30), (3, 3), (100, 100)] as (Int?, Int)[])
+fn aSetupsTimeIsHeldToTheBudgetToo(_ samples: Int?, _ taken: Int) {
+    var settings = BenchSettings()
+    settings.samples = samples
+    settings.countsInstructions = true
+    var schedule = BenchSchedule(settings)
+    var whole = 0.0
+    while schedule.phase != .Done {
+        let count = F64(schedule.iterations)
+        schedule.record(wall: count * (schedule.phase == .Overhead ? 0.25 : 1.0), processor: count, whole: count * 1e6)
+        whole += count * 1e6
+    }
+
+    expect(schedule.isCut)
+    expect(whole < 2.0 * F64(settings.budgetNanoseconds) + 3.0 * F64(settings.warmUpNanoseconds))
+    expect(schedule.samples.count == taken)
+    expect(near(schedule.nanoseconds(processor: false)[0], 0.75))
+}
+
+@test
+fn aSetupAsLongAsTheBodyCutsNothing() {
+    var schedule = BenchSchedule(BenchSettings())
+    while schedule.phase != .Done {
+        let count = F64(schedule.iterations)
+        schedule.record(wall: count * 100.0, processor: count, whole: count * 200.0)
+    }
+
+    expect(!schedule.isCut && schedule.iterations == 100_000)
+    // Nor is anything where the sample's own time is more than the budget's part.
+    var settings = BenchSettings()
+    settings.sampleNanoseconds = 1_000_000_000
+    let (long, _) = run(settings) { phase, count in F64(count) * 1e6 }
+    expect(!long.isCut && long.iterations == 1000)
+}
+
+// #4179: processor time that moves a clock's tick of 15.625 ms at once.
+@test(arguments: [12_400.0, 0.3, 3e6, 4e8])
+fn processorTimeInTicksIsMeasuredOverManyOfThem(_ cost: F64) {
+    var settings = BenchSettings()
+    settings.usesProcessorTime = true
+    settings.processorStep = 15_625_000
+    var schedule = BenchSchedule(settings)
+    var clock = 0.0
+    while schedule.phase != .Done {
+        let before = (clock / 15.625e6).rounded(.Down) * 15.625e6
+        let wall = F64(schedule.iterations) * (schedule.phase == .Overhead ? 0.0 : cost)
+        clock += wall
+        schedule.record(wall: wall, processor: (clock / 15.625e6).rounded(.Down) * 15.625e6 - before)
+        // The harness's own.
+        clock += 1e6
+    }
+
+    let times = schedule.nanoseconds(processor: true)
+    expect(times.count >= 8)
+    expect(times.allSatisfy { near($0, cost, 0.051) })
+    expect(near(BenchStatistics(times).mean, cost, 0.02))
+    // Of the clock, nothing is longer.
+    settings.usesProcessorTime = false
+    let (plain, _) = run(settings) { phase, count in F64(count) * 1e4 }
+    assertEqual(plain.iterations, 1000)
+}
+
 @test
 fn theScheduleTakesAsManySamplesAsItIsTold() {
     var settings = BenchSettings.quick
@@ -245,6 +338,8 @@ fn aMeasurementIsWrittenAndRead() {
     assertEqual(require(BenchMeasurement.decoded("M.f", text)), m)
     var plain = m
     plain.counters = none
+    assertEqual(require(BenchMeasurement.decoded("M.f", plain.encoded())), plain)
+    plain.isCut = true
     assertEqual(require(BenchMeasurement.decoded("M.f", plain.encoded())), plain)
     expect(BenchMeasurement.decoded("M.f", "printed\n") == none)
 }
@@ -386,6 +481,10 @@ fn theLinesOfTheReport() {
         benchLine(one),
         "50.5 ns ± 3.73 ns (median 50.5 ns, 4 × 10 iterations, 1 outlier), allocations 2 (50 B), retains 1, releases 3, native 1 (4.00 KiB), instructions 2000.50, cycles 0.50, 40.55 GB/s, 79.21 Mitems/s"
     )
+    m.isCut = true
+    var cut = one
+    cut.measurement = m
+    assertEqual(benchLine(cut), benchLine(one) + "; samples of 1.02 µs, cut short by the setup's time")
     assertEqual(benchHistory([one], "2026-01-02T03:04:05Z\tabc"), "2026-01-02T03:04:05Z\tabc\ta\"b,c[O3]\t50.5\t2\t1\t3\n")
     assertEqual(benchHistoryHeader, "date\tcommit\tbenchmark\tns\tallocations\tretains\treleases\n")
     expect(benchCsv([one]).contains("\n\"a\"\"b,c\",O3,"))

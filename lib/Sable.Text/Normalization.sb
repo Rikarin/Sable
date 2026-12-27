@@ -34,7 +34,7 @@ public enum NormalizationForm {
     NFKD
 }
 
-extension String {
+extension StringProtocol {
     /// The text in the normalization form: equal to any canonically
     /// equivalent text in the same form (and, for NFKC and NFKD, to any
     /// compatibility-equivalent one). ASCII is the same in every form.
@@ -48,32 +48,55 @@ extension String {
     /// assert("\u{FB01}le".normalized(.NFKC) == "file")
     /// ```
     public fn normalized(_ form: NormalizationForm) -> String {
-        if self.utf8Count == self.count {
-            return self
+        if self.isAscii {
+            return self.toString()
         }
 
-        return self.normalizing(form) ?? self
+        let piece = self.asSubstring
+        return piece.base.normalizing(piece.startIndex.utf8Offset, piece.endIndex.utf8Offset, form) ?? self.toString()
     }
 
+    /// Whether the text is already in the normalization form.
+    ///
+    /// ```sable
+    /// assert("caf\u{E9}".isNormalized(.NFC))
+    /// assert(!"caf\u{E9}".isNormalized(.NFD))
+    /// ```
+    public fn isNormalized(_ form: NormalizationForm) -> Bool {
+        if self.isAscii {
+            return true
+        }
+
+        let piece = self.asSubstring
+        guard let other = piece.base.normalizing(piece.startIndex.utf8Offset, piece.endIndex.utf8Offset, form) else {
+            return true
+        }
+
+        return piece == other
+    }
+}
+
+// Over the text from a byte up to another, and not a Substring, which would
+// hold the text once more.
+extension String {
     // The text in the form; none when it is in it already.
-    fn normalizing(_ form: NormalizationForm) -> String? {
+    fn normalizing(_ start: Int, _ end: Int, _ form: NormalizationForm) -> String? {
         return match form {
-            case .NFC  => self.composing(compatibility: false)
-            case .NFKC => self.composing(compatibility: true)
-            case .NFD  => self.decomposing(compatibility: false)
-            case .NFKD => self.decomposing(compatibility: true)
+            case .NFC  => self.composing(start, end, compatibility: false)
+            case .NFKC => self.composing(start, end, compatibility: true)
+            case .NFD  => self.decomposing(start, end, compatibility: false)
+            case .NFKD => self.decomposing(start, end, compatibility: true)
         }
     }
 
     // The text composed, or none when it is already.
-    fn composing(compatibility: Bool) -> String? {
-        let end = self.utf8Count
+    fn composing(_ origin: Int, _ end: Int, compatibility: Bool) -> String? {
         // The text before 'copied' has been written; 'writer' is made when some is.
         var writer: StringWriter? = none
-        var copied = 0
+        var copied = origin
         // Where the piece being read starts.
-        var piece = 0
-        var i = 0
+        var piece = copied
+        var i = copied
         while i < end {
             let word = textWindow(self, i, end)
             if (word & 0x8080_8080_8080_8080) == 0 && end - i >= 8 {
@@ -115,13 +138,13 @@ extension String {
             }
 
             unsafe {
-                var output = writer ?? StringWriter.allocate(capacity: end)
+                var output = writer ?? StringWriter.allocate(capacity: end - origin)
                 output.append(utf8: self, from: copied, to: start)
                 if composite >= 0 {
                     output.append(codePoint: composite)
                     i = next
                 } else {
-                    i = self.composePiece(from: start, past: next, compatibility: compatibility, into: &output)
+                    i = self.composePiece(from: start, past: next, end, compatibility: compatibility, into: &output)
                 }
 
                 writer = output
@@ -143,8 +166,7 @@ extension String {
 
     // The piece from 'start', which is read at least as far as 'past',
     // normalized and written: where it ends.
-    fn composePiece(from start: Int, past: Int, compatibility: Bool, into output: inout StringWriter) -> Int {
-        let end = self.utf8Count
+    fn composePiece(from start: Int, past: Int, _ end: Int, compatibility: Bool, into output: inout StringWriter) -> Int {
         var scalars: Int[] = []
         var i = start
         while i < end && (i < past || joinsBefore(self, i, end, compatibility: compatibility)) {
@@ -163,13 +185,12 @@ extension String {
     }
 
     // The text decomposed, or none when it is already.
-    fn decomposing(compatibility: Bool) -> String? {
-        let end = self.utf8Count
+    fn decomposing(_ origin: Int, _ end: Int, compatibility: Bool) -> String? {
         var writer: StringWriter? = none
-        var copied = 0
+        var copied = origin
         // The combining class of the last scalar.
         var lastClass: U64 = 0
-        var i = 0
+        var i = copied
         while i < end {
             let word = textWindow(self, i, end)
             if (word & 0x80) == 0 {
@@ -191,7 +212,7 @@ extension String {
             }
 
             unsafe {
-                var output = writer ?? StringWriter.allocate(capacity: end + end / 4)
+                var output = writer ?? StringWriter.allocate(capacity: (end - origin) + (end - origin) / 4)
                 output.append(utf8: self, from: copied, to: i)
                 i += width
                 copied = i
@@ -248,24 +269,6 @@ extension String {
         unsafe {
             return output.finish()
         }
-    }
-
-    /// Whether the text is already in the normalization form.
-    ///
-    /// ```sable
-    /// assert("caf\u{E9}".isNormalized(.NFC))
-    /// assert(!"caf\u{E9}".isNormalized(.NFD))
-    /// ```
-    public fn isNormalized(_ form: NormalizationForm) -> Bool {
-        if self.utf8Count == self.count {
-            return true
-        }
-
-        guard let other = self.normalizing(form) else {
-            return true
-        }
-
-        return other == self
     }
 }
 

@@ -646,11 +646,17 @@ public struct StackHeaders {
 
         fn slotOnly(_ slot: AllocStackInst) -> Bool {
             for user in uses.of(slot) {
+                facts.work += 1
                 if let emptying = user as? StoreInst, !parameter && emptying.address === slot && PromoteToStack.emptying(emptying) {
                     // A loop's array let go as the loop ends: its elements
                     // released there, the slot left empty for its destroy.
                     flow.destroys.append(emptying)
                 } else if let store = user as? StoreInst, store.address === slot && !(store.value === slot) {
+                    // Another array's slot too, as in 'follow'.
+                    if !(store.value === root), let other = store.value as? BuiltinInst, other.name == "array_literal_stack" || other.name == "array_literal" || other.name == "array_empty" {
+                        return false
+                    }
+
                     stores.append(store)
                 } else if user is LoadBorrowInst {
                     push(user)
@@ -1110,7 +1116,15 @@ public struct StackHeaders {
 
         fn slotOnly(_ slot: AllocStackInst) -> Bool {
             for user in uses.of(slot) {
+                facts.work += 1
                 if let store = user as? StoreInst, store.address === slot && !(store.value === slot) {
+                    // Another object's slot too: the rest of its uses, which
+                    // may be as many as the function has objects, say nothing
+                    // more (#6449).
+                    if StackHeaders.isMadeElsewhere(store.value, root) {
+                        return false
+                    }
+
                     stores.append(store)
                 } else if user is LoadBorrowInst {
                     push(user)
@@ -1287,6 +1301,29 @@ public struct StackHeaders {
         return flow
     }
 
+    /// Whether a value stored in a slot is one that following 'root' never
+    /// comes to: another object, or what is made of one, or what is neither
+    /// read out of a slot nor a block's argument. What a slot that holds
+    /// one is used for is then left to the header.
+    static fn isMadeElsewhere(_ value: SilValue, _ root: SilValue) -> Bool {
+        var at = value
+        while !(at === root) {
+            if at is UpcastInst || at is OwnedUpcastInst || at is UncheckedRefCastInst {
+                at = (at as! SilInstruction).operands[0]
+            } else if let closure = at as? PartialApplyInst {
+                guard let context = closure.context else {
+                    return true
+                }
+
+                at = context
+            } else {
+                return !(at is SilArgument || at is LoadInst || at is LoadBorrowInst)
+            }
+        }
+
+        return false
+    }
+
     /// Whether the slot may hold one of the objects where the store is: on some path from the function's entry, stored and not yet emptied.
     ///
     /// Looked for from the store back to what the slot was last used for,
@@ -1366,7 +1403,8 @@ public final class StackHeadersFacts {
     let loops: LoopBlocks
 
     /// How many blocks and uses were looked at to answer 'readAfterEmptied'
-    /// and 'mayHold', for a test to count.
+    /// and 'mayHold', and uses of slots to follow what is stored in them
+    /// ('follow', 'followArray'), for a test to count.
     public internal(set) var work: Int = 0
 
     var usesMade: Uses? = none

@@ -936,6 +936,8 @@ public final class Compilation {
 
     fn declareMember(_ member: SyntaxNode, _ container: Symbol) {
         checkNonisolated(member, container)
+        checkAbstract(member, container)
+        checkConsuming(member, container)
         if let declaration = StructDeclarationSyntax.cast(member) {
             declareType(
                 member,
@@ -1272,7 +1274,8 @@ public final class Compilation {
     /// Only when the struct declares none of its own: writing an 'init' is
     /// how a type says its fields are not the interface. Parameters take
     /// the fields' names as labels, in declaration order, and a field with
-    /// an initializer makes its parameter optional.
+    /// an initializer makes its parameter optional. One the caller does not
+    /// see is not the caller's to give (Binder.checkSeesFields).
     fn synthesizeMemberwiseInitializer(_ type: NamedTypeSymbol) {
         if !type.members(named: "init").isEmpty {
             return
@@ -1287,18 +1290,19 @@ public final class Compilation {
 
         // A struct with no stored fields still gets one, taking nothing:
         // 'Empty()' should mean what it looks like.
-        let function = FunctionSymbol("init", type, none, type.declaredAccessibility, .Initializer)
+        // It is seen no further than the least visible field it must be given.
+        var accessibility = type.declaredAccessibility
+        for field in fields where !field.hasInitializer && Int(field.declaredAccessibility as U8) < Int(accessibility as U8) {
+            accessibility = field.declaredAccessibility
+        }
+
+        let function = FunctionSymbol("init", type, none, accessibility, .Initializer)
         var parameters: ParameterSymbol[] = []
         var i = 0
         for field in fields {
-            // An observed property's storage is passed under the property's
-            // name: 'Tracked(count: 1)'.
-            var label = field.name
-            if let property = field.backedProperty, observedAccessors[property] != none {
-                label = property.name
-            }
-
-            let parameter = ParameterSymbol(field.name, label, function, none, i)
+            // A property's storage is passed under the property's name, be it
+            // observed, kept in 'field' or lazy: 'Tracked(count: 1)'.
+            let parameter = ParameterSymbol(field.displayName, field.displayName, function, none, i)
             parameter.hasDefaultValue = field.hasInitializer
             parameter.isSendable = field.isSendable
             parameter.typeResolver = { field.type }
@@ -1324,6 +1328,10 @@ public final class Compilation {
         function.isStatic = Symbol.hasModifier(modifiers, .StaticKeyword)
         function.isAsync = declaration.asyncKeyword != none || Symbol.hasModifier(modifiers, .AsyncKeyword)
         function.isMutating = Symbol.hasModifier(modifiers, .MutatingKeyword)
+        if Symbol.hasModifier(modifiers, .ConsumingKeyword) {
+            function.takeSelf()
+        }
+
         function.isOverride = Symbol.hasModifier(modifiers, .OverrideKeyword)
         function.isOpen = Symbol.hasModifier(modifiers, .OpenKeyword)
         function.isConst = Symbol.hasModifier(modifiers, .ConstKeyword)
@@ -1798,8 +1806,24 @@ public final class Compilation {
         return .None
     }
 
+    /// Reports a property or a global written with a pattern, 'let (x, y) =
+    /// …' or 'let _ = …': it declares nothing, and its value would never be
+    /// worked out (S1004, #2651).
+    fn reportNoOneName(_ declaration: FieldDeclarationSyntax, _ container: Symbol) {
+        let pattern = declaration.declarator.pattern.node
+        if pattern.descendantTokens().contains(where: { $0.isMissing }) {
+            return
+        }
+
+        let what = container is ModuleSymbol ? "a global" : "a property"
+        let why = pattern.text.trimmed() == "_" ? "with no name it is never used, so its value is never worked out"
+            : "a pattern takes a value apart in a body: declare each name by itself"
+        reportDeclaration(.ERR_ExpectedIdentifier, pattern.span, "\(what) is declared by its name alone; \(why)")
+    }
+
     fn declareField(_ declaration: FieldDeclarationSyntax, _ container: Symbol) {
         guard let binding = BindingPatternSyntax.cast(declaration.declarator.pattern.node) else {
+            reportNoOneName(declaration, container)
             return
         }
 
@@ -1938,23 +1962,17 @@ public final class Compilation {
                     binding.identifier.span,
                     "'\(name)' keeps its value in 'field', which is storage, and a protocol has none: require it, '{ get set }', and let each type that conforms keep it"
                 )
-            } else if type.typeKind == .Protocol, let value = declaration.declarator.initializer {
-                // Nor of its requirements (#2817).
-                var diagnostic = SableDiagnostic.error(
-                    .ERR_RequirementInitialValue,
-                    value.node.span,
-                    "'\(name)' is a requirement of '\(type.name)', which stores nothing, so it has no initial value: each type that conforms gives its own, and an 'extension \(type.name)' a default, 'var \(name)' with a 'get'"
-                )
-                let removed = TextSpan(from: value.node.span.start, to: value.node.fullSpan.end)
-                diagnostic.fixes = [DiagnosticFix("Remove the initial value", [TextChange(removed, "")])]
-                reportDeclaration(diagnostic, treeOf(value.node))
             }
+        }
+
+        let observed = declaration.accessors.map({ $0.accessors.contains(where: { Compilation.isObserver($0) }) }) ?? false
+        if !keptInField && !observed && !Symbol.hasModifier(modifiers, .LazyKeyword) {
+            checkUnstoredValue(declaration, field, container)
         }
 
         // Each instance of a generic type would have one of its own, and
         // there is no one place to keep them (SYNTAX.md §3, #1362). A
         // protocol's is a requirement.
-        let observed = declaration.accessors.map({ $0.accessors.contains(where: { Compilation.isObserver($0) }) }) ?? false
         if field.isStatic && field.builtin == none && (!field.isComputed || keptInField || observed), let type = container as? NamedTypeSymbol, type.typeKind != .Protocol, !type.typeParameters.isEmpty {
             let nested = type.typeParameters.count == type.outerParameterCount
             reportDeclaration(
@@ -2026,6 +2044,35 @@ public final class Compilation {
         }
 
         Compilation.addTo(container, field)
+    }
+
+    /// An initial value is one that is kept: a protocol's requirement keeps
+    /// none, and neither does a computed property (#2817, #2589).
+    fn checkUnstoredValue(_ declaration: FieldDeclarationSyntax, _ field: FieldSymbol, _ container: Symbol) {
+        guard let value = declaration.declarator.initializer else {
+            return
+        }
+
+        var why = ""
+        if let type = container as? NamedTypeSymbol, type.typeKind == .Protocol {
+            why = "'\(field.name)' is a requirement of '\(type.name)', which stores nothing, so it has no initial value: each type that conforms gives its own, and an 'extension \(type.name)' a default, 'var \(field.name)' with a 'get'"
+        } else if let list = declaration.accessors {
+            // One whose accessors lack their bodies had an error, but for an
+            // abstract one.
+            let isAbstract = Symbol.hasModifier(declaration.modifiers, .AbstractKeyword)
+            if list.accessors.contains(where: { $0.expressionBody == none && ($0.keyword.isMissing || !isAbstract && $0.body == none) }) {
+                return
+            }
+
+            why = "'\(field.name)' is computed, so nothing keeps an initial value and this one is never evaluated: remove it, or keep a value in 'field', '{ get set { field = newValue } }'"
+        } else {
+            return
+        }
+
+        var diagnostic = SableDiagnostic.error(.ERR_UnstoredInitialValue, value.node.span, why)
+        let removed = TextSpan(from: value.node.span.start, to: value.node.fullSpan.end)
+        diagnostic.fixes = [DiagnosticFix("Remove the initial value", [TextChange(removed, "")])]
+        reportDeclaration(diagnostic, treeOf(value.node))
     }
 
     /// What holds of the accessors of a property, whose name is given, and of
@@ -2326,6 +2373,19 @@ public final class Compilation {
         }
 
         field.isConst = true
+    }
+
+    /// 'const subscript(i: Int) -> Int => …': as a 'const var', it only
+    /// reads.
+    fn declareConst(_ declaration: SubscriptDeclarationSyntax, _ function: FunctionSymbol) {
+        let accessors = declaration.accessors.map({ $0.accessors.filter({ !$0.keyword.isMissing }) }) ?? []
+        if accessors.contains(where: { $0.keyword.kind != SableKind.GetKeyword.raw }) {
+            reportDeclaration(.ERR_ConstProperty, declaration.subscriptKeyword.span, "the subscript can be written, and a 'const subscript' is only read: leave its 'set' out")
+        } else if accessors.contains(where: { Symbol.hasModifier($0.modifiers, .AsyncKeyword) }) {
+            reportDeclaration(.ERR_ConstProperty, declaration.subscriptKeyword.span, "the subscript waits, which code the compiler runs cannot")
+        } else {
+            function.isConst = true
+        }
     }
 
     /// A struct, class or actor: a type whose values have properties.
@@ -2685,6 +2745,10 @@ public final class Compilation {
         function.isOverride = Symbol.hasModifier(declaration.modifiers, .OverrideKeyword)
         function.isOpen = Symbol.hasModifier(declaration.modifiers, .OpenKeyword)
         function.isFinal = Symbol.hasModifier(declaration.modifiers, .FinalKeyword)
+        if Symbol.hasModifier(declaration.modifiers, .ConstKeyword) {
+            declareConst(declaration, function)
+        }
+
         // 'subscript<T: Hashable>(_ key: T) -> Int', as a function's (#1124).
         if let list = declaration.typeParameters {
             function.typeParameters = Compilation.typeParametersOf(list, function)
@@ -3135,6 +3199,119 @@ public final class Compilation {
     fn reportNonisolated(_ modifier: SyntaxToken, _ why: String, _ tree: SourceFile?) {
         var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, "'nonisolated' does not apply to \(why)")
         diagnostic.fixes = [DiagnosticFix("Remove 'nonisolated'", [TextChange(TextSpan(start: modifier.span.start, length: modifier.fullSpan.end - modifier.span.start), "")])]
+        reportDeclaration(diagnostic, tree)
+    }
+
+    /// Reports an 'abstract' where no subclass gives what it leaves out: on
+    /// anything but a class, and a member of an 'abstract' class that a
+    /// subclass can override (S1016, #2649).
+    fn checkAbstract(_ member: SyntaxNode, _ container: Symbol) {
+        guard let modifiers = Compilation.modifiersOf(member), let modifier = modifiers.toArray().first(where: { $0.kind == SableKind.AbstractKeyword.raw }),
+            let why = Compilation.notLeftToSubclasses(member, modifiers, container) else {
+            return
+        }
+
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, "'abstract' does not apply to \(why)")
+        diagnostic.fixes = [DiagnosticFix("Remove 'abstract'", [TextChange(TextSpan(start: modifier.span.start, length: modifier.fullSpan.end - modifier.span.start), "")])]
+        reportDeclaration(diagnostic, currentScope?.tree)
+    }
+
+    /// Why no subclass gives what a declaration marked 'abstract' leaves
+    /// out, or none where one does.
+    static fn notLeftToSubclasses(_ member: SyntaxNode, _ modifiers: SyntaxTokenList, _ container: Symbol) -> String? {
+        if ClassDeclarationSyntax.cast(member) != none {
+            return none
+        }
+
+        if InitDeclarationSyntax.cast(member) != none {
+            return "an initializer: a subclass declares its own, which each does where it is 'required'"
+        }
+
+        // The parser has refused an operator's.
+        if FunctionDeclarationSyntax.cast(member) == none && FieldDeclarationSyntax.cast(member) == none && SubscriptDeclarationSyntax.cast(member) == none {
+            return OperatorDeclarationSyntax.cast(member) != none ? none : "this declaration: it marks a class, and the members its subclasses give"
+        }
+
+        guard let type = (container as? ExtensionSymbol)?.extendedType.originalDefinition ?? (container as? NamedTypeSymbol) else {
+            return "a declaration of no type: only a member of an 'abstract' class is left to its subclasses"
+        }
+
+        if type.typeKind == .Protocol {
+            return container is ExtensionSymbol ? "what an extension of a protocol gives: write the requirement in '\(type.name)'" : "a requirement: it has no body as it is, and what conforms to '\(type.name)' gives it"
+        }
+
+        // One that has no part in the vtable was told so (checkDispatched).
+        let isStatic = Symbol.hasModifier(modifiers, .StaticKeyword)
+        if type.typeKind == .Class, !isStatic, let ext = container as? ExtensionSymbol, !ext.isAtHome || Compilation.isConstrained(ext) {
+            return none
+        }
+
+        if type.typeKind != .Class || !type.isAbstract {
+            let fix = type.typeKind == .Class ? ": make it an 'abstract class', or give the member a body" : ", which has no subclasses to give it: write its body"
+            return "a member of '\(type.name)'\(fix)"
+        }
+
+        return isStatic ? "a static member: it is called on the class named, and no subclass overrides it" : Compilation.givenBeside(member)
+    }
+
+    /// What a member marked 'abstract' says itself, so that no subclass is
+    /// asked for it (#6468); none where it leaves that out.
+    static fn givenBeside(_ member: SyntaxNode) -> String? {
+        if FunctionSymbol.hasBody(in: member) {
+            return "a member with a body: a subclass gives it, so leave the body out, or the modifier"
+        }
+
+        let field = FieldDeclarationSyntax.cast(member)
+        guard let accessors = field?.accessors ?? SubscriptDeclarationSyntax.cast(member)?.accessors else {
+            return field == none ? none : "a stored property, which has its value here: write '{ get }' or '{ get set }' after its type, or leave the modifier out"
+        }
+
+        if let given = accessors.accessors.first(where: { FunctionSymbol.hasBody(in: $0.node) }) {
+            // The 'get' of '=> e' is not written.
+            let what = given.keyword.isMissing || given.keyword.text.isEmpty ? "with a body" : "whose '\(given.keyword.text)' has a body"
+            return "a member \(what): a subclass gives it, so leave the body out, or the modifier"
+        }
+
+        // A value beside its accessors is S3680's to say (checkUnstoredValue).
+        return none
+    }
+
+    /// Reports a 'consuming' on what is no method of a value (S1016): only a
+    /// call of one can take the value it is of.
+    fn checkConsuming(_ member: SyntaxNode, _ container: Symbol) {
+        guard let modifiers = Compilation.modifiersOf(member), let modifier = modifiers.toArray().first(where: { $0.kind == SableKind.ConsumingKeyword.raw }) else {
+            return
+        }
+
+        var why: String? = none
+        if FunctionDeclarationSyntax.cast(member) == none {
+            why = "this declaration: it marks a method that takes the value it is called on"
+        } else if Symbol.hasModifier(modifiers, .StaticKeyword) {
+            why = "a static function: it has no 'self' to take"
+        } else if Symbol.hasModifier(modifiers, .MutatingKeyword) {
+            why = "a 'mutating' method: that one gives the value back changed, and this one ends it"
+        } else if !(container is NamedTypeSymbol) && !(container is ExtensionSymbol) {
+            why = "a function of no type: it has no 'self' to take"
+        }
+
+        let tree = currentScope?.tree
+        if let said = why {
+            reportConsuming(modifier, said, tree)
+            return
+        }
+
+        typeBinder.deferLate(about: container, [unowned self] {
+            guard let type = (container as? ExtensionSymbol)?.extendedType.originalDefinition ?? (container as? NamedTypeSymbol), type.isReferenceType || ClassBound.refines(type) else {
+                return
+            }
+
+            self.reportConsuming(modifier, "a method of an object: others may hold it, so no call takes it", tree)
+        })
+    }
+
+    fn reportConsuming(_ modifier: SyntaxToken, _ why: String, _ tree: SourceFile?) {
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, "'consuming' does not apply to \(why)")
+        diagnostic.fixes = [DiagnosticFix("Remove 'consuming'", [TextChange(TextSpan(start: modifier.span.start, length: modifier.fullSpan.end - modifier.span.start), "")])]
         reportDeclaration(diagnostic, tree)
     }
 

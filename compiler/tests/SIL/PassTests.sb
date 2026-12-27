@@ -468,6 +468,65 @@ fn aCaptureIsHeldUnownedOnlyWhereEveryContextOfItsClassMayHoldItSo() {
     expect(count(require(unit.find("f")), { $0 is CopyValueInst }) == 5)
 }
 
+/// A copy stored into a local that only the closure uses is moved from there
+/// into its context: neither owns it where what it is of outlives the
+/// closure, as a parameter does. A value let go before the closure is copied.
+@test
+fn aLocalOnlyAClosureUsesIsCapturedUnownedWhereWhatItIsOfOutlivesIt() {
+    fn silModule(_ value: String, _ early: String, _ late: String) -> SilModule {
+        return passInput("""
+            sil_class Read { s: $String }
+
+            sil @read : $(Object) -> Int {
+            bb0(%0 : $Object):
+              %1 = unchecked_ref_cast %0 : $Read
+              %2 = ref_element_addr %1, #s
+              %3 = load_borrow %2
+              end_borrow %3
+              %4 = integer_literal $Int, 1
+              return %4
+            }
+
+            sil @made : $() -> String {
+            bb0:
+              %0 = string_literal "made"
+              return %0
+            }
+
+            sil @f : $(String) -> Int {
+            bb0(%0 : $String):
+              %1 = function_ref @made : $() -> String
+              %2 = apply %1() : $String
+              %3 = alloc_stack $String, var "bytes"
+              %4 = copy_value \(value)
+              store %4 to [assign] %3
+              %5 = function_ref @read : $(Object) -> Int
+              %6 = alloc_ref [stack] $Read
+              %7 = load [take] %3
+              %8 = ref_element_addr %6, #s
+              store %7 to [init] %8
+              %9 = partial_apply %5(%6) : $@thick () -> Int
+              \(early)
+              %10 = apply %9() : $Int
+              destroy_value [uncounted] %9
+              \(late)
+              dealloc_stack %3
+              return %10
+            }
+            """)
+    }
+
+    for (value, early, late, isBorrowed) in [("%0", "destroy_value %2", "", true), ("%2", "", "destroy_value %2", true), ("%2", "destroy_value %2", "", false)] {
+        let changed = silModule(value, early, late)
+        BorrowCaptures().runModule(changed)
+        expect(SilVerifier.verify(changed).isEmpty)
+        expect(require(changed.findType("Read") as? ClassType).unmanagedFields.contains(0) == isBorrowed)
+        let f = require(changed.find("f"))
+        expect(count(f, { $0 is CopyValueInst }) == (isBorrowed ? 0 : 1))
+        expect(count(f, { ($0 as? AllocStackInst)?.unmanaged ?? false }) == (isBorrowed ? 1 : 0))
+    }
+}
+
 /// A 'let' in a loop that borrows what stays put is held in an unmanaged
 /// slot, stored each turn and never destroyed: the slot owns nothing, so
 /// the store of the next turn, '[init]' as the slot was managed, writes

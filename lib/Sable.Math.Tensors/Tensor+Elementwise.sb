@@ -202,7 +202,7 @@ fn quotientsWithScalar<T: FloatingPoint>(_ elements: T[:], _ value: T, valueFirs
 }
 
 /// Each element negated, the elements as they lie.
-fn negations<T: FloatingPoint>(_ elements: T[:]) -> T[] {
+fn negations<T: SignedNumeric>(_ elements: T[:]) -> T[] {
     var made: T[] = []
     made.reserveCapacity(elements.count)
     for x in elements {
@@ -235,14 +235,13 @@ fn vectorCombined<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ op: Elementwise
     return Tensor(storage: made, shape: shape, layout: layout)
 }
 
-/// The arithmetic of two tensors, broadcast together, written over the
-/// first's elements where nothing else holds them and the result is of its
+/// The arithmetic of a tensor and a view, broadcast together, written over the
+/// tensor's elements where nothing else holds them and the result is of its
 /// shape and layout; into new room otherwise. Elements that are another
 /// library's memory (`fromDLPack`) are moved out of it first.
 @inline(always)
-fn vectorTensors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ op: Elementwise, _ lhs: consuming Tensor<T>, _ rhs: Tensor<T>, _ zero: SIMD<T, N>) -> Tensor<T> {
+fn vectorTensors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ op: Elementwise, _ lhs: consuming Tensor<T>, _ b: TensorView<T>, _ zero: SIMD<T, N>) -> Tensor<T> {
     var made = move lhs
-    let b = rhs.view
     // Asked of the shapes alone, so that no view holds the elements while
     // they are written.
     if made.count > 0 && keepsShape(made, b) && made.storage.isUniquelyReferenced() {
@@ -395,7 +394,6 @@ extension TensorView where T: FloatingPoint {
     public operator / (lhs: TensorView<T>, rhs: TensorView<T>) -> Tensor<T> => quotients(lhs, rhs)
     public operator / (lhs: TensorView<T>, rhs: T) -> Tensor<T> => quotients(lhs, TensorView([rhs], shape: []))
     public operator / (lhs: T, rhs: TensorView<T>) -> Tensor<T> => quotients(TensorView([lhs], shape: []), rhs)
-    public prefix operator - (operand: TensorView<T>) -> Tensor<T> => mapped(operand, layout: none) { -$0 }
 }
 
 extension Tensor where T: FloatingPoint {
@@ -403,9 +401,43 @@ extension Tensor where T: FloatingPoint {
     public operator / (lhs: Tensor<T>, rhs: Tensor<T>) -> Tensor<T> => quotients(lhs.view, rhs.view)
     public operator / (lhs: Tensor<T>, rhs: T) -> Tensor<T> => lhs.withElements(quotientsWithScalar(lhs.storage, rhs, valueFirst: false))
     public operator / (lhs: T, rhs: Tensor<T>) -> Tensor<T> => rhs.withElements(quotientsWithScalar(rhs.storage, lhs, valueFirst: true))
+}
 
+extension TensorView where T: SignedNumeric {
+    public prefix operator - (operand: TensorView<T>) -> Tensor<T> => mapped(operand, layout: none) { -$0 }
+}
+
+extension Tensor where T: SignedNumeric {
     /// Each element negated.
     public prefix operator - (operand: Tensor<T>) -> Tensor<T> => operand.withElements(negations(operand.storage))
+}
+
+extension TensorView where T: BinaryInteger {
+    public operator / (lhs: TensorView<T>, rhs: TensorView<T>) -> Tensor<T> => combined(lhs, rhs, layout: none) { $0 / $1 }
+    public operator / (lhs: TensorView<T>, rhs: T) -> Tensor<T> => mapped(lhs, layout: none) { $0 / rhs }
+    public operator / (lhs: T, rhs: TensorView<T>) -> Tensor<T> => mapped(rhs, layout: none) { lhs / $0 }
+    public operator % (lhs: TensorView<T>, rhs: TensorView<T>) -> Tensor<T> => combined(lhs, rhs, layout: none) { $0 % $1 }
+    public operator % (lhs: TensorView<T>, rhs: T) -> Tensor<T> => mapped(lhs, layout: none) { $0 % rhs }
+    public operator % (lhs: T, rhs: TensorView<T>) -> Tensor<T> => mapped(rhs, layout: none) { lhs % $0 }
+}
+
+extension Tensor where T: BinaryInteger {
+    /// The elementwise quotient, toward zero, the two broadcast together.
+    /// Traps where an element's own does: over 0, and the least over -1.
+    ///
+    /// ```sable
+    /// let t = Tensor<Int>(shape: [3], elements: [-7, 7, 9])
+    /// assert((t / 2).toArray() == [-3, 3, 4] && (t % 2).toArray() == [-1, 1, 1])
+    /// ```
+    public operator / (lhs: Tensor<T>, rhs: Tensor<T>) -> Tensor<T> => lhs.view / rhs.view
+    public operator / (lhs: Tensor<T>, rhs: T) -> Tensor<T> => mapped(lhs.view, layout: lhs.layout) { $0 / rhs }
+    public operator / (lhs: T, rhs: Tensor<T>) -> Tensor<T> => mapped(rhs.view, layout: rhs.layout) { lhs / $0 }
+
+    /// The elementwise remainder, of the left's sign, the two broadcast
+    /// together. Traps where an element's own does.
+    public operator % (lhs: Tensor<T>, rhs: Tensor<T>) -> Tensor<T> => lhs.view % rhs.view
+    public operator % (lhs: Tensor<T>, rhs: T) -> Tensor<T> => mapped(lhs.view, layout: lhs.layout) { $0 % rhs }
+    public operator % (lhs: T, rhs: Tensor<T>) -> Tensor<T> => mapped(rhs.view, layout: rhs.layout) { lhs % $0 }
 }
 
 extension TensorView where T == F32 {
@@ -449,10 +481,10 @@ extension Tensor where T == F32 {
     /// let bias = Tensor<F32>(shape: [3], elements: [10, 20, 30])
     /// assert(((t + bias) * 2).toArray() == [22, 44, 66, 28, 50, 72])
     /// ```
-    public operator + (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Add, lhs, rhs, SIMD<F32, f32Step>())
-    public operator - (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Subtract, lhs, rhs, SIMD<F32, f32Step>())
-    public operator * (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Multiply, lhs, rhs, SIMD<F32, f32Step>())
-    public operator / (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Divide, lhs, rhs, SIMD<F32, f32Step>())
+    public operator + (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Add, lhs, rhs.view, SIMD<F32, f32Step>())
+    public operator - (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Subtract, lhs, rhs.view, SIMD<F32, f32Step>())
+    public operator * (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Multiply, lhs, rhs.view, SIMD<F32, f32Step>())
+    public operator / (lhs: consuming Tensor<F32>, rhs: Tensor<F32>) -> Tensor<F32> => vectorTensors(.Divide, lhs, rhs.view, SIMD<F32, f32Step>())
     public operator + (lhs: consuming Tensor<F32>, rhs: F32) -> Tensor<F32> => vectorWithScalar(.Add, lhs, rhs, valueFirst: false, SIMD<F32, f32Step>())
     public operator - (lhs: consuming Tensor<F32>, rhs: F32) -> Tensor<F32> => vectorWithScalar(.Subtract, lhs, rhs, valueFirst: false, SIMD<F32, f32Step>())
     public operator * (lhs: consuming Tensor<F32>, rhs: F32) -> Tensor<F32> => vectorWithScalar(.Multiply, lhs, rhs, valueFirst: false, SIMD<F32, f32Step>())
@@ -469,10 +501,10 @@ extension Tensor where T == F32 {
 extension Tensor where T == F64 {
     /// The elementwise sum, by vectors: over the left's elements where
     /// nothing else holds them and the result is of its shape.
-    public operator + (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Add, lhs, rhs, SIMD<F64, f64Step>())
-    public operator - (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Subtract, lhs, rhs, SIMD<F64, f64Step>())
-    public operator * (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Multiply, lhs, rhs, SIMD<F64, f64Step>())
-    public operator / (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Divide, lhs, rhs, SIMD<F64, f64Step>())
+    public operator + (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Add, lhs, rhs.view, SIMD<F64, f64Step>())
+    public operator - (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Subtract, lhs, rhs.view, SIMD<F64, f64Step>())
+    public operator * (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Multiply, lhs, rhs.view, SIMD<F64, f64Step>())
+    public operator / (lhs: consuming Tensor<F64>, rhs: Tensor<F64>) -> Tensor<F64> => vectorTensors(.Divide, lhs, rhs.view, SIMD<F64, f64Step>())
     public operator + (lhs: consuming Tensor<F64>, rhs: F64) -> Tensor<F64> => vectorWithScalar(.Add, lhs, rhs, valueFirst: false, SIMD<F64, f64Step>())
     public operator - (lhs: consuming Tensor<F64>, rhs: F64) -> Tensor<F64> => vectorWithScalar(.Subtract, lhs, rhs, valueFirst: false, SIMD<F64, f64Step>())
     public operator * (lhs: consuming Tensor<F64>, rhs: F64) -> Tensor<F64> => vectorWithScalar(.Multiply, lhs, rhs, valueFirst: false, SIMD<F64, f64Step>())
@@ -484,6 +516,61 @@ extension Tensor where T == F64 {
 
     /// Each element negated, by vectors.
     public prefix operator - (operand: Tensor<F64>) -> Tensor<F64> => operand.withElements(vectorNegated(TensorView(storage: operand.storage, offset: 0, shape: [operand.count], strides: [1]), SIMD<F64, f64Step>()).storage)
+}
+
+// ---- A tensor with a view, either way round ----
+
+extension Tensor where T: Numeric {
+    /// The elementwise sum of a tensor and a view, broadcast together.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+    /// assert((t + t.view[.At(1)]).toArray() == [4, 6, 6, 8])
+    /// ```
+    public operator + (lhs: Tensor<T>, rhs: TensorView<T>) -> Tensor<T> => lhs.view + rhs
+    public operator + (lhs: TensorView<T>, rhs: Tensor<T>) -> Tensor<T> => lhs + rhs.view
+    public operator - (lhs: Tensor<T>, rhs: TensorView<T>) -> Tensor<T> => lhs.view - rhs
+    public operator - (lhs: TensorView<T>, rhs: Tensor<T>) -> Tensor<T> => lhs - rhs.view
+    public operator * (lhs: Tensor<T>, rhs: TensorView<T>) -> Tensor<T> => lhs.view * rhs
+    public operator * (lhs: TensorView<T>, rhs: Tensor<T>) -> Tensor<T> => lhs * rhs.view
+}
+
+extension Tensor where T: FloatingPoint {
+    public operator / (lhs: Tensor<T>, rhs: TensorView<T>) -> Tensor<T> => lhs.view / rhs
+    public operator / (lhs: TensorView<T>, rhs: Tensor<T>) -> Tensor<T> => lhs / rhs.view
+}
+
+extension Tensor where T: BinaryInteger {
+    public operator / (lhs: Tensor<T>, rhs: TensorView<T>) -> Tensor<T> => lhs.view / rhs
+    public operator / (lhs: TensorView<T>, rhs: Tensor<T>) -> Tensor<T> => lhs / rhs.view
+    public operator % (lhs: Tensor<T>, rhs: TensorView<T>) -> Tensor<T> => lhs.view % rhs
+    public operator % (lhs: TensorView<T>, rhs: Tensor<T>) -> Tensor<T> => lhs % rhs.view
+}
+
+extension Tensor where T == F32 {
+    /// The arithmetic of a tensor and a view, by vectors: over the left's
+    /// elements where it is a tensor that nothing else holds.
+    public operator + (lhs: consuming Tensor<F32>, rhs: TensorView<F32>) -> Tensor<F32> => vectorTensors(.Add, lhs, rhs, SIMD<F32, f32Step>())
+    public operator + (lhs: TensorView<F32>, rhs: Tensor<F32>) -> Tensor<F32> => lhs + rhs.view
+    public operator - (lhs: consuming Tensor<F32>, rhs: TensorView<F32>) -> Tensor<F32> => vectorTensors(.Subtract, lhs, rhs, SIMD<F32, f32Step>())
+    public operator - (lhs: TensorView<F32>, rhs: Tensor<F32>) -> Tensor<F32> => lhs - rhs.view
+    public operator * (lhs: consuming Tensor<F32>, rhs: TensorView<F32>) -> Tensor<F32> => vectorTensors(.Multiply, lhs, rhs, SIMD<F32, f32Step>())
+    public operator * (lhs: TensorView<F32>, rhs: Tensor<F32>) -> Tensor<F32> => lhs * rhs.view
+    public operator / (lhs: consuming Tensor<F32>, rhs: TensorView<F32>) -> Tensor<F32> => vectorTensors(.Divide, lhs, rhs, SIMD<F32, f32Step>())
+    public operator / (lhs: TensorView<F32>, rhs: Tensor<F32>) -> Tensor<F32> => lhs / rhs.view
+}
+
+extension Tensor where T == F64 {
+    /// The arithmetic of a tensor and a view, by vectors: over the left's
+    /// elements where it is a tensor that nothing else holds.
+    public operator + (lhs: consuming Tensor<F64>, rhs: TensorView<F64>) -> Tensor<F64> => vectorTensors(.Add, lhs, rhs, SIMD<F64, f64Step>())
+    public operator + (lhs: TensorView<F64>, rhs: Tensor<F64>) -> Tensor<F64> => lhs + rhs.view
+    public operator - (lhs: consuming Tensor<F64>, rhs: TensorView<F64>) -> Tensor<F64> => vectorTensors(.Subtract, lhs, rhs, SIMD<F64, f64Step>())
+    public operator - (lhs: TensorView<F64>, rhs: Tensor<F64>) -> Tensor<F64> => lhs - rhs.view
+    public operator * (lhs: consuming Tensor<F64>, rhs: TensorView<F64>) -> Tensor<F64> => vectorTensors(.Multiply, lhs, rhs, SIMD<F64, f64Step>())
+    public operator * (lhs: TensorView<F64>, rhs: Tensor<F64>) -> Tensor<F64> => lhs * rhs.view
+    public operator / (lhs: consuming Tensor<F64>, rhs: TensorView<F64>) -> Tensor<F64> => vectorTensors(.Divide, lhs, rhs, SIMD<F64, f64Step>())
+    public operator / (lhs: TensorView<F64>, rhs: Tensor<F64>) -> Tensor<F64> => lhs / rhs.view
 }
 
 /// What a comparison asks of each pair.
@@ -534,6 +621,22 @@ fn compared<T: Comparable>(_ op: Comparison, _ a: TensorView<T>, _ b: TensorView
     return Tensor(storage: made, shape: shape, layout: layout)
 }
 
+extension TensorView where T: Comparable {
+    /// Whether each element is less than the other's, the two broadcast
+    /// together.
+    public fn isLess(than other: TensorView<T>) -> Tensor<Bool> => compared(.Less, self, other)
+
+    /// Whether each element is greater than the other's, the two broadcast
+    /// together.
+    public fn isGreater(than other: TensorView<T>) -> Tensor<Bool> => compared(.Greater, self, other)
+
+    /// Whether each element equals the other's, the two broadcast together.
+    public fn isEqual(to other: TensorView<T>) -> Tensor<Bool> => compared(.Equal, self, other)
+
+    /// Each element held within the bounds.
+    public fn clamped(_ low: T, _ high: T) -> Tensor<T> => mapped(self, layout: none) { $0 < low ? low : high < $0 ? high : $0 }
+}
+
 extension Tensor where T: Comparable {
     /// Whether each element is less than the other's, the two broadcast
     /// together.
@@ -542,14 +645,14 @@ extension Tensor where T: Comparable {
     /// let t = Tensor(shape: [3], elements: [1, 5, 3])
     /// assert(t.isLess(than: Tensor(shape: [1], elements: [3])).toArray() == [true, false, false])
     /// ```
-    public fn isLess(than other: Tensor<T>) -> Tensor<Bool> => compared(.Less, self.view, other.view)
+    public fn isLess(than other: Tensor<T>) -> Tensor<Bool> => self.view.isLess(than: other.view)
 
     /// Whether each element is greater than the other's, the two broadcast
     /// together.
-    public fn isGreater(than other: Tensor<T>) -> Tensor<Bool> => compared(.Greater, self.view, other.view)
+    public fn isGreater(than other: Tensor<T>) -> Tensor<Bool> => self.view.isGreater(than: other.view)
 
     /// Whether each element equals the other's, the two broadcast together.
-    public fn isEqual(to other: Tensor<T>) -> Tensor<Bool> => compared(.Equal, self.view, other.view)
+    public fn isEqual(to other: Tensor<T>) -> Tensor<Bool> => self.view.isEqual(to: other.view)
 
     /// Each element held within the bounds.
     ///

@@ -64,7 +64,15 @@ public struct LogSettings {
     }
 
     static fn console(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
-        let theme: ConsoleTheme = (args.text("theme") ?? "").lowercased() == "ansi" ? .Ansi : .None
+        var theme = ConsoleTheme.None
+        if let name = args.text("theme") {
+            theme = match name.lowercased() {
+                case "ansi" => .Ansi
+                case "none" => .None
+                default     => throw args.wrong("theme", name, "Ansi or None")
+            }
+        }
+
         let formatter = try args.formatter(OutputTemplateFormatter(args.text("outputTemplate") ?? OutputTemplateFormatter.defaultTemplate, theme: theme))
         return ConsoleEventSink(formatter: formatter, standardError: try args.flag("standardError") ?? false)
     }
@@ -100,10 +108,8 @@ public struct LogSettings {
 
     static fn loki(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
         var labels: [String: String] = [:]
-        for each in args.section.section("labels").children {
-            if let value = each.value {
-                labels[each.key] = value
-            }
+        for (key, value) in args.table("labels") {
+            labels[key] = value
         }
 
         return LokiSink(try args.required("uri"), labels: labels.isEmpty ? ["app": "sable"] : labels, headers: args.headers())
@@ -128,7 +134,8 @@ public struct LogSettings {
             }
         }
 
-        return SyslogSink(server, transport: transport, facility: try args.number("facility") ?? 16, application: args.text("appName") ?? "sable")
+        return SyslogSink(server, transport: transport, facility: try args.number("facility") ?? 16, application: args.text("appName") ?? "sable",
+            timeout: args.text("timeout")?.lowercased() == "null" ? none : try args.duration("timeout") ?? .seconds(10))
     }
 
     static fn openTelemetry(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
@@ -146,26 +153,81 @@ public struct LogSettings {
 }
 
 /// The `Args` of a `WriteTo` entry, as its sink's maker reads them, with
-/// the error to throw for one that is not what it should be.
+/// the error to throw for one that is not what it should be. One that is
+/// given and that the maker does not ask for is an error, as a name misspelled
+/// is; a maker that reads `section` itself sees to that.
 public struct LogSinkArguments {
-    /// The `Args` section.
-    public let section: ConfigurationSection
+    let given: ConfigurationSection
     let source: String
 
+    // What has been asked for.
+    let asked: AskedArguments = AskedArguments()
+
     init(_ section: ConfigurationSection, _ source: String) {
-        self.section = section
+        given = section
         self.source = source
+    }
+
+    /// The `Args` section.
+    public var section: ConfigurationSection {
+        get {
+            asked.isAll = true
+            return given
+        }
+    }
+
+    // The values of a section of the arguments, by their keys.
+    fn table(_ name: String) -> (String, String)[] {
+        asked.tables.append(name.lowercased())
+        var all: (String, String)[] = []
+        for each in given.section(name).children {
+            if let value = each.value {
+                all.append((each.key, value))
+            }
+        }
+
+        return all
+    }
+
+    // Throws for an argument nothing asked for, or that is a section where a
+    // value was asked for, or holds one.
+    fn check() throws(ConfigurationError) {
+        if asked.isAll {
+            return
+        }
+
+        for each in given.children {
+            let name = each.key.lowercased()
+            if asked.tables.contains(name) {
+                for inner in each.children {
+                    try LogSinkArguments.checkValue(inner, source)
+                }
+            } else if asked.texts.contains(name) {
+                try LogSinkArguments.checkValue(each, source)
+            } else {
+                var known = asked.names
+                known.sort()
+                throw .Malformed(source: source, reason: "\(each.path): no argument has that name; there are \(known.joined(separator: ", "))")
+            }
+        }
+    }
+
+    static fn checkValue(_ section: ConfigurationSection, _ source: String) throws(ConfigurationError) {
+        if section.value == none && !section.children.isEmpty {
+            throw .Malformed(source: source, reason: "\(section.path) is a section, and should be a value")
+        }
     }
 
     /// The argument's text; none if it is not given.
     public fn text(_ name: String) -> String? {
-        return section.value(name)
+        asked.ask(name)
+        return given.value(name)
     }
 
     /// The argument's text, or the error that it is not given.
     public fn required(_ name: String) throws(ConfigurationError) -> String {
         guard let value = text(name) else {
-            throw .Malformed(source: source, reason: "\(section.path): '\(name)' is needed")
+            throw .Malformed(source: source, reason: "\(given.path): '\(name)' is needed")
         }
 
         return value
@@ -182,6 +244,12 @@ public struct LogSinkArguments {
         }
 
         return n
+    }
+
+    // The argument as a whole number, or the error that it is not given.
+    fn requiredNumber(_ name: String) throws(ConfigurationError) -> Int {
+        _ = try required(name)
+        return try number(name)!
     }
 
     /// The argument as true or false; none if it is not given.
@@ -230,10 +298,8 @@ public struct LogSinkArguments {
     /// The headers of the `headers` section, a value each.
     public fn headers() -> HttpHeaders {
         var made = HttpHeaders()
-        for each in section.section("headers").children {
-            if let value = each.value {
-                made.set(each.key, value)
-            }
+        for (key, value) in table("headers") {
+            made.set(key, value)
         }
 
         return made
@@ -241,7 +307,7 @@ public struct LogSinkArguments {
 
     /// The error that the argument's value is not what it should be.
     public fn wrong(_ name: String, _ value: String, _ expected: String) -> ConfigurationError {
-        return .Malformed(source: source, reason: "\(section.path):\(name) is '\(value)', and should be \(expected)")
+        return .Malformed(source: source, reason: "\(given.path):\(name) is '\(value)', and should be \(expected)")
     }
 
     static fn duration(_ text: String) -> Duration? {
@@ -274,6 +340,24 @@ public struct LogSinkArguments {
     }
 }
 
+// The names of the arguments asked for, as they are spelled and in lower case.
+final class AskedArguments {
+    var names: String[] = []
+    var texts: String[] = []
+    var tables: String[] = []
+    var isAll: Bool = false
+
+    init() { }
+
+    fn ask(_ name: String) {
+        let lower = name.lowercased()
+        if !texts.contains(lower) {
+            texts.append(lower)
+            names.append(name)
+        }
+    }
+}
+
 extension LoggerConfiguration {
     /// A pipeline's configuration as a configuration section describes it,
     /// in Serilog.Settings.Configuration's shape — from TOML, JSON, YAML,
@@ -295,7 +379,11 @@ extension LoggerConfiguration {
     ///   each sink); of `Name` "Logger", `Args:configureLogger` is a pipeline of its own.
     ///
     /// What it does not know is an error, the path and what was expected
-    /// said.
+    /// said: a key of the section, or an argument, that nothing reads as well
+    /// as a name or a value, so that a misspelled one is not passed over. Of
+    /// Serilog's keys `Using`, the .NET assemblies of its sinks, is let be and
+    /// means nothing; those there are not here (`AuditTo`, `LevelSwitches`)
+    /// are errors.
     ///
     /// ```sable
     /// // A file's text, as `addFile` would read it.
@@ -333,7 +421,17 @@ extension LoggerConfiguration {
 
     fn read(_ section: ConfigurationSection, _ settings: LogSettings) throws(ConfigurationError) {
         let source = section.path.isEmpty ? "logging" : section.path
+        // The root of a configuration has the rest of the program's settings
+        // beside these.
+        if !section.path.isEmpty {
+            try LoggerConfiguration.check(section, ["MinimumLevel", "Enrich", "Properties", "Filter", "Destructure", "WriteTo", "Using"], source)
+        }
+
         let minimum = section.section("MinimumLevel")
+        if minimum.value == none {
+            try LoggerConfiguration.check(minimum, ["Default", "Override"], source)
+        }
+
         if let name = minimum.value {
             minimumLevel(try LoggerConfiguration.level(name, minimum, source))
         } else if minimum.exists {
@@ -343,6 +441,7 @@ extension LoggerConfiguration {
             }
 
             for each in minimum.section("Override").children {
+                try LogSinkArguments.checkValue(each, source)
                 if let name = each.value {
                     self.override(each.key, try LoggerConfiguration.level(name, each, source))
                 }
@@ -350,6 +449,7 @@ extension LoggerConfiguration {
         }
 
         for each in LoggerConfiguration.entries(section.section("Enrich")) {
+            try LoggerConfiguration.check(each, ["Name"], source)
             let name = each.value ?? each.value("Name") ?? ""
             guard let enricher = settings.enrichers[name.lowercased()] else {
                 throw .Malformed(source: source, reason: "\(each.path): no enricher is named '\(name)'")
@@ -359,6 +459,7 @@ extension LoggerConfiguration {
         }
 
         for each in section.section("Properties").children {
+            try LogSinkArguments.checkValue(each, source)
             if let value = each.value {
                 enrich([.Property(each.key, .Text(value))])
             }
@@ -366,8 +467,10 @@ extension LoggerConfiguration {
 
         for each in LoggerConfiguration.entries(section.section("Filter")) {
             let name = (each.value("Name") ?? "").lowercased()
-            let text = each.value("Args:expression") ?? ""
-            let expression = try LoggerConfiguration.filter(text, each, source)
+            try LoggerConfiguration.check(each, ["Name", "Args"], source)
+            let args = LogSinkArguments(each.section("Args"), source)
+            let expression = try LoggerConfiguration.filter(args.text("expression") ?? "", each, source)
+            try args.check()
 
             match name {
                 case "byexcluding"     => filter(excluding: expression)
@@ -379,22 +482,26 @@ extension LoggerConfiguration {
         let destructurings = LoggerConfiguration.entries(section.section("Destructure"))
         var destructuring = policy ?? DestructuringPolicy()
         for each in destructurings {
+            try LoggerConfiguration.check(each, ["Name", "Args"], source)
             let args = LogSinkArguments(each.section("Args"), source)
             match (each.value("Name") ?? "").lowercased() {
                 case "tomaximumdepth" => {
-                    destructuring.maxDepth = try args.number("maximumDestructuringDepth") ?? destructuring.maxDepth
+                    destructuring.maxDepth = try args.requiredNumber("maximumDestructuringDepth")
                 }
                 case "tomaximumstringlength" => {
-                    destructuring.maxStringLength = try args.number("maximumStringLength")
+                    destructuring.maxStringLength = try args.requiredNumber("maximumStringLength")
                 }
                 case "tomaximumcollectioncount" => {
-                    destructuring.maxCollectionCount = try args.number("maximumCollectionCount")
+                    destructuring.maxCollectionCount = try args.requiredNumber("maximumCollectionCount")
                 }
                 case "masking" => {
-                    for name in args.section.section("names").children {
-                        if let text = name.value {
-                            destructuring.masked.append(text)
-                        }
+                    let names = args.table("names")
+                    if names.isEmpty {
+                        throw .Malformed(source: source, reason: "\(args.given.path): 'names' is needed, a list of the names to mask")
+                    }
+
+                    for (_, name) in names {
+                        destructuring.masked.append(name)
                     }
 
                     destructuring.mask = args.text("mask") ?? destructuring.mask
@@ -403,6 +510,8 @@ extension LoggerConfiguration {
                     throw .Malformed(source: source, reason: "\(each.path): no destructuring is named '\(other)'")
                 }
             }
+
+            try args.check()
         }
 
         if !destructurings.isEmpty {
@@ -411,10 +520,12 @@ extension LoggerConfiguration {
 
         for each in LoggerConfiguration.entries(section.section("WriteTo")) {
             let name = each.value ?? each.value("Name") ?? ""
+            try LoggerConfiguration.check(each, ["Name", "Args"], source)
             let args = LogSinkArguments(each.section("Args"), source)
             if name.lowercased() == "logger" {
+                try LoggerConfiguration.check(args.given, ["configureLogger"], source)
                 let below = inner()
-                try below.read(args.section.section("configureLogger"), settings)
+                try below.read(args.given.section("configureLogger"), settings)
                 writeTo(inner: below)
                 continue
             }
@@ -430,27 +541,44 @@ extension LoggerConfiguration {
             batching.retries = try args.number("retries") ?? batching.retries
             var level: Level? = none
             if let text = args.text("restrictedToMinimumLevel") {
-                level = try LoggerConfiguration.level(text, args.section.section("restrictedToMinimumLevel"), source)
+                level = try LoggerConfiguration.level(text, args.given.section("restrictedToMinimumLevel"), source)
             }
 
             var durable: DurableLogBuffer? = none
+            let bufferLimit = try args.number("bufferSizeLimit")
+            if bufferLimit != none {
+                _ = try args.required("bufferPath")
+            }
+
             if let path = args.text("bufferPath") {
                 let directory = FilePath(path).lexicallyNormalized()
                 if bufferPaths.contains(directory) {
                     // Either would send, and take out, what the other keeps.
-                    let place = args.section.section("bufferPath").path
+                    let place = args.given.section("bufferPath").path
                     throw .Malformed(source: source, reason: "\(place) is '\(path)', where another sink keeps its events: each needs a directory of its own")
                 }
 
                 bufferPaths.append(directory)
-                if let limit = try args.number("bufferSizeLimit") {
+                if let limit = bufferLimit {
                     durable = DurableLogBuffer(path, sizeLimit: limit)
                 } else {
                     durable = DurableLogBuffer(path)
                 }
             }
 
-            writeTo(try make(args), batching: batching, minimumLevel: level, durable: durable)
+            let sink = try make(args)
+            try args.check()
+            writeTo(sink, batching: batching, minimumLevel: level, durable: durable)
+        }
+    }
+
+    // Throws for a key of the section that is none of these.
+    static fn check(_ section: ConfigurationSection, _ known: String[], _ source: String) throws(ConfigurationError) {
+        for each in section.children {
+            let key = each.key.lowercased()
+            if !known.contains(where: { $0.lowercased() == key }) {
+                throw .Malformed(source: source, reason: "\(each.path): no setting has that name; there are \(known.joined(separator: ", "))")
+            }
         }
     }
 

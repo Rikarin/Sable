@@ -151,6 +151,12 @@ If two generators visible to one package share a name, that is an error
 attribute (`derive`, `inline`, `test`, and the others in SYNTAX.md §22),
 because the attribute would then mean two things.
 
+A library generator may be compiled with files of the library as well as its
+own, where both read the same text: `@localizable` reads Fluent files with the
+reader the program has (`FluentParser.sb` of Sable.Localization), so that a
+file one takes the other does. `LibraryGenerators.shared` names them. They
+import nothing, and are held to §8.5's rules as any file of a generator is.
+
 ## 8.3 What a generator is given
 
 `Sable.Generators` describes each declaration as plain data. It is a value,
@@ -172,7 +178,7 @@ not the compiler's symbols:
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
-| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initializer declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initializer, operator or subscript it requires is among them, by its `keyword` |
+| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`) or `consuming` (`isConsuming`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initializer declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initializer, operator or subscript it requires is among them, by its `keyword` |
 | `properties` | Every property a type declares, not its extensions': stored and computed, static and not, each a `Member` with its `keyword` (`"var"`, `"let"` or `"const"`), `isStatic`, `isComputed`, `isSettable` (where it can be read: `private(set)` is not), its type as `returned`, and its attributes. A protocol's required properties (`"var"`, with their type as `returned` and `isSettable`) and associated types (`"associatedtype"`), those of the protocols it refines among them |
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |

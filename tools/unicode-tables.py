@@ -116,6 +116,10 @@ The text tables (Sable.Text):
   added to the code point, plus 4096; 0 for none. A bracket's
   Bidi_Paired_Bracket is always its mirroring glyph (the script checks), so
   it is not kept apart.
+- writtenAsIs, staged by fours: for a code point divided by four, a bit for
+  each of the four, the lowest first, that TextEncoder may write as it is:
+  every one but a control, a format character, a separator of lines or
+  paragraphs, a surrogate, private use and one unassigned.
 - joiningType, staged: Joining_Type (ArabicShaping.txt), its place in
   JOINING_TYPE: U (0, every code point not listed), C, D, L, R, T. A code
   point the file does not list is T if its general category is Mn, Me or
@@ -330,7 +334,7 @@ def staged_table(name, values, comment, shifts=(4, 5, 6, 7, 8)):
     for shift in shifts:
         blocks, index = {}, []
         size = 1 << shift
-        for start in range(0, 0x110000, size):
+        for start in range(0, len(values), size):
             block = tuple(values[start:start + size])
             index.append(blocks.setdefault(block, len(blocks)))
         zero = blocks.get((0,) * size)
@@ -583,6 +587,15 @@ JOINING_TYPE = ["U", "C", "D", "L", "R", "T"]
 VERTICAL_ORIENTATION = ["U", "R", "Tu", "Tr"]
 
 
+def written_as_is_table(category):
+    """Which code points an encoder may write as they are, four to a value."""
+    unsafe = ("Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn")
+    fours = [sum(1 << i for i in range(4) if category[c + i] not in unsafe) for c in range(0, 0x110000, 4)]
+    return staged_table("writtenAsIs", fours,
+                        "What TextEncoder may write as it is: four code points a value, a bit each "
+                        "(not Cc, Cf, Zl, Zp, Cs, Co or Cn).")
+
+
 def joining_values(ucd, category):
     """Joining_Type of every code point: ArabicShaping.txt's, else T for Mn, Me and Cf, else U."""
     values = [JOINING_TYPE.index("T") if category[c] in ("Mn", "Me", "Cf") else 0 for c in range(0x110000)]
@@ -767,6 +780,7 @@ def text_tables(ucd):
                      "Line_Break (LineBreak.txt) before LB1, as LineBreakClass, + 64 x East_Asian_Width "
                      "(EastAsianWidth.txt), as EastAsianWidth."),
         *bidi_tables(bidi_classes, bidi_mirrors),
+        written_as_is_table(category),
         staged_table("joiningType", joining_values(ucd, category),
                      "Joining_Type (ArabicShaping.txt; T for Mn, Me and Cf it does not list): "
                      "U, C, D, L, R, T as 0 to 5."),

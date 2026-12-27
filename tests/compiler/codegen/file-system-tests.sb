@@ -295,3 +295,100 @@ fn main() {
 }
 //--- real/kept.txt
 Kept.
+
+//=== files-are-locked-mapped-from-within-and-read-by-requests
+// What the interpreter ran with a trap of its own, however the program
+// caught (#4304): locks of a range and of the whole file, a mapping that
+// starts within it, a file read and written by requests, the drive it is on.
+module P
+import Sable.Collections
+import Sable.IO
+import Sable.Process
+
+@main
+fn main() async throws {
+    let directory = try Temp.directory()
+    let path = directory.path.appending("data")
+    try File.write(path, "0123456789")
+
+    var both = OpenOptions.reading
+    both.write = true
+    let first = try File.open(path, options: both)
+    let second = try File.open(path, options: both)
+    try first.lock(range: 0..<4)
+    print("another's range: \(try second.tryLock(range: 2..<6)), beside it: \(try second.tryLock(range: 4..<8))")
+    try first.unlock(range: 0..<4)
+    try second.unlock(range: 4..<8)
+    print("free: \(try second.tryLock())")
+    try second.unlock()
+    do {
+        try first.lock(range: 3..<3)
+    } catch .InvalidInput(_) {
+        print("an empty range is refused")
+    }
+
+    let letters: U8[] = [0x41, 0x42, 0x43, 0x44]
+    let mapped = try MappedFile.open(path, mode: .ReadWrite, offset: 3, count: 4)
+    print("mapped: \(mapped.bytes)")
+    try mapped.write(letters[0..<2], at: 1)
+    try mapped.flush()
+    mapped.close()
+    first.close()
+    second.close()
+    print(try File.read(path))
+
+    let requests = try AsyncFileHandle(taking: try File.open(path, options: both))
+    print("read: \(try await requests.read(upTo: 4))")
+    try await requests.write(at: 8, letters[2...])
+    var end = U8[](repeating: 0, count: 4)
+    let count = try await requests.read(at: 7, into: &end[0...])
+    print("at 7: \(count) \(end)")
+    requests.close()
+
+    let drive = try DriveInfo.of(path)
+    print("a drive: \(drive.totalBytes > 0 && drive.freeBytes <= drive.totalBytes && !drive.format.isEmpty)")
+    do {
+        _ = try DriveInfo.of(directory.path.appending("no/such"))
+        print("a drive of nothing")
+    } catch {
+        print("none of what is not there")
+    }
+
+    print("drives: \(try DriveInfo.all().count > 0)")
+    let own = Process.id()
+    print("itself among the processes: \(try Process.list().contains { $0.id == own })")
+}
+
+//=== what-the-interpreter-has-not-is-thrown
+//@ run: interpret
+//@ agree:
+// Each is an error the program may catch, and no trap (#4304).
+module P
+import Sable.Crypto
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+
+fn tries(_ what: String, _ body: async () throws -> Void) async {
+    do {
+        try await body()
+        print("\(what): done")
+    } catch {
+        // What it names differs from one system to another.
+        let text = "\(error)"
+        print("\(what): \(text.contains(".Unsupported(") || text.contains(".Unavailable(") ? "not here" : text)")
+    }
+}
+
+@main
+fn main() async throws {
+    let file = try Temp.file()
+    await tries("a pipe", { _ = try OsPipe.create() })
+    await tries("output redirected", { _ = try Console.redirectOutput(to: file.file) })
+    await tries("a mutex", { _ = try NamedMutex(name: "sable-interpreted").tryLock() })
+    await tries("shared memory", { _ = try SharedMemory.create(name: "sable-interpreted", size: 64) })
+    await tries("a listener", { _ = try LocalListener.bind(name: "sable-interpreted") })
+    await tries("a semaphore", { _ = try NamedSemaphore.create(name: "sable-interpreted", initialCount: 1) })
+    await tries("a ping", { _ = try await Ping.send(to: .v4Loopback, timeout: .milliseconds(100)) })
+    await tries("a secret", { _ = try SecretStore(service: "sable-interpreted").load(account: "none") })
+}

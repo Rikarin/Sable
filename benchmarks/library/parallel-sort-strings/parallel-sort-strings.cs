@@ -7,7 +7,7 @@ static class LibraryParallelSortStrings {
         return () => {
             own = own.AsParallel().AsOrdered().OrderBy(static word => word.Length).ToArray();
             var sorted = words.AsParallel().AsOrdered().OrderBy(static word => word.Length).ToArray();
-            return $"{own[0]} {sorted[999_999]}";
+            return $"{own[0].Length} {own[999_999].Length} {sorted[0].Length} {sorted[999_999].Length}";
         };
     }
 }

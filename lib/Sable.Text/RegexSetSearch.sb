@@ -1,27 +1,49 @@
 module Sable.Text
 
-/// One pass of a regex set's program over a text: the instructions reached
-/// before each character, and the patterns seen to match. What it holds is
-/// written as it goes, so one thread at a time runs it.
-final class RegexSetSearch {
+/// What a set is made of, which its searches only read: the patterns' trees
+/// and classes, and the program of them all.
+final class RegexSetPatterns {
     let program: RegexProgram
-    let size: Int
-    var dense: Int[]
-    var sparse: Int[]
-    var sizes: Int[] = [0, 0]
-    var stack: Int[] = []
+    let roots: RegexNode[]
+
+    init(_ program: RegexProgram, _ roots: RegexNode[]) {
+        self.program = program
+        self.roots = roots
+    }
+}
+
+/// The searches of a set by one thread at a time, and the patterns the last
+/// saw match. There are two ways to search:
+///
+/// The lazy DFA of all the patterns reads the text once, whatever their
+/// number, a few cycles a byte.
+///
+/// Each pattern's own search, if it knows what its matches start with, passes
+/// over the rest of the text many bytes at a time: a hundred of them in turn
+/// are no slower than the DFA over a long text that has few such places. One
+/// that finds many, matching nothing, gives up, and the DFA goes on for all.
+final class RegexSetSearch {
+    let patterns: RegexSetPatterns
     var matched: Bool[]
     var matchedCount: Int = 0
+    var together: RegexDfa? = none
 
-    init(_ program: RegexProgram, _ patterns: Int) {
-        self.program = program
-        size = program.count
-        dense = filled(0, 2 * size)
-        sparse = filled(0, 2 * size)
-        matched = Bool[](repeating: false, count: patterns)
+    // Each pattern's own engines, made for the first long text.
+    var alone: RegexEngines[] = []
+    var aloneKnown: Bool = false
+
+    // Where each goes on, or -1 for one with nothing left to find.
+    var places: Int[] = []
+
+    // How often one gave up: after a few times none is asked again.
+    var failures: Int = 0
+
+    init(_ patterns: RegexSetPatterns) {
+        self.patterns = patterns
+        matched = Bool[](repeating: false, count: patterns.roots.count)
     }
 
-    /// The indexes of the patterns the pass saw match, in order.
+    /// The indexes of the patterns the search saw match, in order.
     fn found() -> Int[] {
         var indexes: Int[] = []
         for i in 0..<matched.count {
@@ -33,91 +55,105 @@ final class RegexSetSearch {
         return indexes
     }
 
-    fn contains(_ list: Int, _ pc: Int) -> Bool {
-        let i = sparse[list * size + pc]
-        return i < sizes[list] && dense[list * size + i] == pc
-    }
-
-    /// Adds what the empty transitions from the instruction reach, between
-    /// the two characters, to the list; notes the patterns that match.
-    fn follow(_ list: Int, _ from: Int, _ before: Int, _ after: Int) {
-        stack.append(from)
-        while !stack.isEmpty {
-            var pc = stack.removeLast()
-            while !contains(list, pc) {
-                let n = sizes[list]
-                dense[list * size + n] = pc
-                sparse[list * size + pc] = n
-                sizes[list] = n + 1
-                let op = program.ops[pc]
-                if op == opSplit {
-                    stack.append(program.ys[pc])
-                    pc = program.xs[pc]
-                } else if op == opJump {
-                    pc = program.xs[pc]
-                } else if op == opLook {
-                    if !lookHolds(program.xs[pc], before, after) {
-                        break
-                    }
-
-                    pc = program.ys[pc]
-                } else if op == opSave || op == opMark || op == opCheck {
-                    pc = program.ys[pc]
-                } else {
-                    if op == opMatch && !matched[program.xs[pc]] {
-                        matched[program.xs[pc]] = true
-                        matchedCount += 1
-                    }
-
-                    break
-                }
-            }
-        }
-    }
-
-    /// Runs every pattern over the text at once, noting those that match.
+    /// Searches the text for every pattern, noting those that match, or for
+    /// the first seen to.
     fn run(_ text: Substring, stopAtFirst: Bool) {
         let base = text.base
         let start = text.startIndex.utf8Offset
         let end = text.endIndex.utf8Offset
-        var k = 0
-        while k < matched.count {
-            matched[k] = false
-            k += 1
+        for i in 0..<matched.count {
+            matched[i] = false
         }
 
         matchedCount = 0
-        var current = 0
-        sizes[0] = 0
-        var at = start
-        var before = -1
-        var here = at < end ? scalarAt(base, at) : -1
-        while true {
-            let code = here < 0 ? -1 : here & 0x1FFFFF
-            follow(current, regexAnchoredStart, before, code)
-            if matchedCount == matched.count || (stopAtFirst && matchedCount > 0) || at >= end {
-                break
-            }
+        if searchesAlone(end - start) && runAlone(base, start, end, stopAtFirst: stopAtFirst) {
+            return
+        }
 
-            let length = here >> 21
-            let ahead = at + length < end ? scalarAt(base, at + length) : -1
-            let afterCode = ahead < 0 ? -1 : ahead & 0x1FFFFF
-            let next = 1 - current
-            sizes[next] = 0
-            var i = 0
-            while i < sizes[current] {
-                let pc = dense[current * size + i]
-                if program.ops[pc] <= opAnyButNewline && program.takes(pc, code) {
-                    follow(next, program.ys[pc], code, afterCode)
+        if together == none {
+            together = RegexDfa(patterns.program, longest: true, collects: true)
+        }
+
+        together!.collect(base, start, end, start, earliest: stopAtFirst, &matched, &matchedCount)
+    }
+
+    /// Whether to ask each pattern in turn. To ask one costs what the DFA
+    /// takes for some twenty bytes, and then less than a hundredth of what
+    /// the DFA takes for each byte of the text.
+    fn searchesAlone(_ length: Int) -> Bool {
+        let count = matched.count
+        if count == 0 || failures > 8 || count * (2000 + length) >= 100 * length {
+            return false
+        }
+
+        if !aloneKnown {
+            aloneKnown = true
+            let program = patterns.program
+            for root in patterns.roots {
+                let own = try! RegexProgram.compile(root, classes: program.classes, groupCount: 0, names: program.names, reverse: false, limit: .max)
+                let engines = RegexEngines(own, root, .None, none)
+                if !engines.knowsStarts {
+                    alone = []
+                    break
                 }
 
-                i += 1
+                alone.append(engines)
+            }
+        }
+
+        return !alone.isEmpty
+    }
+
+    /// Searches for each pattern in turn; whether that told all there is to
+    /// know. The places a match may start at are tried a part of the text at
+    /// a time, the next eight times as long: so a match early in the
+    /// text is found early, whichever pattern's it is.
+    fn runAlone(_ text: String, _ start: Int, _ end: Int, stopAtFirst: Bool) -> Bool {
+        if places.isEmpty {
+            places.append(repeating: start, count: alone.count)
+        }
+
+        for i in 0..<places.count {
+            places[i] = start
+        }
+
+        var left = alone.count
+        var length = stopAtFirst ? 4096 : end - start
+        while left > 0 {
+            var limit = end
+            if length < end - start {
+                limit = start + length
+                while (text.utf8[limit] & 0xC0) == 0x80 {
+                    limit -= 1
+                }
             }
 
-            current = next
-            before = code
-            at += length
-            here = ahead
+            for i in 0..<alone.count where places[i] >= 0 {
+                let (place, matchEnd) = alone[i].scout(text, start, end, places[i], limit: limit)
+                if matchEnd == -2 {
+                    places[i] = place
+                    continue
+                }
+
+                if matchEnd < 0 && place >= 0 {
+                    failures += 1
+                    return false
+                }
+
+                places[i] = -1
+                left -= 1
+                if matchEnd >= 0 {
+                    matched[i] = true
+                    matchedCount += 1
+                    if stopAtFirst {
+                        return true
+                    }
+                }
+            }
+
+            length *= 8
         }
+
+        return true
     }
 }

@@ -1390,3 +1390,78 @@ fn aClassAddedIsAmongTheSubclasses() {
     silModule.removeType(made)
     expect(silModule.subclasses(of: base).map({ $0.name }) == ["C0", "C1"])
 }
+
+/// 'g[i][j] = v' as j goes, for 'n' of them, with something more done in
+/// each turn.
+fn rowWritten(_ more: String = "") -> SilModule {
+    return passInput("""
+        sil @f : $(*[[Int]], Int, Int, Int, [Int]) -> () {
+        bb0(%0 : $*[[Int]], %1 : $Int, %2 : $Int, %3 : $Int, %4 : $[Int]):
+          %5 = integer_literal $Int, 0
+          br bb1(%5)
+        bb1(%6 : $Int):
+          %7 = builtin "cmp_lt_Int"(%6, %2) : $Bool
+          cond_br %7, bb2, bb3
+        bb2:
+          %8 = builtin "array_element_addr"(%0, %1) : $*[Int]
+          builtin "array_set"(%8, %6, %3) : $()
+          %9 = integer_literal $Int, 1
+          %10 = builtin "add_Int"(%6, %9) : $Int
+        \(more)  br bb1(%10)
+        bb3:
+          return
+        }
+        """)
+}
+
+fn builtinsAfterHoisting(_ silModule: SilModule) -> (loop: String[], before: String[]) {
+    let function = require(silModule.find("f"))
+    let header = function.blocks[1]
+    HoistUniqueness().run(function)
+    let problems = SilVerifier.verify(silModule)
+    expect(problems.isEmpty, problems.joined(separator: "\n"))
+    fn names(_ blocks: SilBlock[]) -> String[] {
+        var found: String[] = []
+        for block in blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name.hasPrefix("array_") {
+                    found.append(builtin.name)
+                }
+            }
+        }
+
+        return found
+    }
+
+    return (loop: names([header, function.blocks[2]]), before: names(function.blocks.filter({ $0 !== header && $0 !== function.blocks[2] })))
+}
+
+// Each write asked of both arrays (#4322).
+@test
+fn aRowIsMadeUniqueBeforeTheLoopThatWritesIt() {
+    let found = builtinsAfterHoisting(rowWritten())
+    expect(found.loop == ["array_element_addr_unique", "array_set_unique"])
+    expect(found.before == ["array_make_unique", "array_count", "array_element_addr_unique", "array_make_unique"])
+}
+
+// Not where the loop may put another row there, or share one.
+@test(arguments: [
+    "  %11 = copy_value %4\n  builtin \"array_set\"(%0, %5, %11) : $()\n",
+    "  %11 = builtin \"array_element_addr\"(%0, %5) : $*[Int]\n  %12 = copy_value %4\n  store %12 to [assign] %11\n",
+])
+fn aRowTheLoopMayReplaceIsAskedAtEachWrite(_ more: String) {
+    let found = builtinsAfterHoisting(rowWritten(more))
+    expect(found.loop.contains("array_element_addr_unique") && found.loop.contains("array_set"), "\(found.loop)")
+}
+
+@test
+fn aRowTheLoopCopiesIsAskedAtEachWrite() {
+    let found = builtinsAfterHoisting(rowWritten("""
+          %11 = load_borrow %0
+          %12 = builtin "array_get"(%11, %5) : $[Int]
+          end_borrow %11
+          destroy_value %12
+
+        """))
+    expect(found.loop.contains("array_set"), "\(found.loop)")
+}

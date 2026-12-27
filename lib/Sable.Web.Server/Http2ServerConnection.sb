@@ -18,6 +18,9 @@ import Sable.Time
 /// What comes to a request's body.
 union Http2BodyEvent: Sendable {
     Data(U8[], Bool)
+
+    /// Small frames of DATA, none of them the last.
+    Joined(Http2JoinedData)
     Trailers(HttpHeaders)
 }
 
@@ -38,8 +41,9 @@ enum HeadersKind {
 final class Http2BodyEvents {
     let channel = ThrowingChannel<Http2BodyEvent, HttpError>()
 
-    /// Whether the stream was let go of, and what is queued with it.
-    let gone = Atomic<Bool>(false)
+    /// How many events of DATA were read, and 'letGo' besides once the
+    /// stream was let go of, and what is queued with it.
+    let taken = Atomic<Int>(0)
 }
 
 /// A stream as the connection keeps it, from its request's HEADERS until
@@ -55,6 +59,9 @@ struct ServerStream {
     /// that were read, or were padding, are not given back to it yet.
     var receiveWindow: Int
     var uncredited: Int = 0
+
+    /// How many events of its DATA were queued.
+    var queued: Int = 0
 
     /// The fewest bytes a second the client must take its response at.
     var responseRate: Int?
@@ -75,6 +82,7 @@ struct ServerStream {
 
 struct Http2ServerState {
     var streams: Dictionary<Int, ServerStream> = Dictionary()
+    var joined: Http2JoinedStreams = Http2JoinedStreams()
 
     /// The streams closed lately, both ends done, to tell a frame of a
     /// closed stream from one of a stream never opened.
@@ -188,6 +196,7 @@ struct Http2ServerState {
         }
 
         streams[id] = none
+        joined.forget(id)
         if stream.remoteClosed {
             Http2ServerState.remember(&closed, id)
         } else {
@@ -325,6 +334,7 @@ final class Http2ServerConnection: ServerConnection {
 
             let live = all.streams
             all.streams = Dictionary()
+            all.joined = Http2JoinedStreams()
             all.wake()
             return live
         }
@@ -908,17 +918,30 @@ final class Http2ServerConnection: ServerConnection {
                 stream.remoteClosed = true
             }
 
-            all.streams[id] = stream
             // A frame of nothing but padding, or of nothing, takes nothing
             // of the windows for long: there may be any number, and none is
             // kept.
-            if end || !data.isEmpty {
-                stream.events.channel.trySend(.Data(data, end))
+            if end {
+                stream.events.channel.trySend(.Data(data, true))
+                stream.events.channel.close()
+            } else if !data.isEmpty && !all.joined.mayJoin(queued: stream.queued) {
+                stream.queued += 1
+                stream.events.channel.trySend(.Data(data, false))
+            } else if !data.isEmpty {
+                match all.joined.queue(data, of: id, queued: stream.queued, read: stream.events.taken.load()) {
+                    case .AsItCame => {
+                        stream.queued += 1
+                        stream.events.channel.trySend(.Data(data, false))
+                    }
+                    case .Joined(let joined) => {
+                        stream.queued += 1
+                        stream.events.channel.trySend(.Joined(joined))
+                    }
+                    case .WithTheLast => { }
+                }
             }
 
-            if end {
-                stream.events.channel.close()
-            }
+            all.streams[id] = stream
 
             return none
         }
@@ -999,11 +1022,13 @@ final class Http2ServerConnection: ServerConnection {
     /// next read fails: what this took is missing from the body, though its
     /// end had come.
     fn creditUnread(_ stream: ServerStream) async {
-        stream.events.gone.store(true)
+        stream.events.taken.bitwiseOr(Http2JoinedStreams.letGo)
         var count = 0
         while let event = stream.events.channel.tryReceive() {
-            if case .Data(let bytes, _) = event {
-                count += bytes.count
+            match event {
+                case .Data(let bytes, _) => count += bytes.count
+                case .Joined(let joined) => count += joined.take().count
+                case .Trailers(_)        => { }
             }
         }
 
@@ -1929,7 +1954,7 @@ final class Http2RequestStream: AsyncReader {
                     throw .Canceled
                 }
 
-                if events.gone.load() {
+                if events.taken.load() >= Http2JoinedStreams.letGo {
                     throw buffer.fail(.Disconnected)
                 }
 
@@ -1937,19 +1962,29 @@ final class Http2RequestStream: AsyncReader {
                 return false
             }
 
-            if events.gone.load() {
-                if case .Data(let bytes, _) = got {
-                    await connection.credit(none, connectionCount: bytes.count, streamCount: 0)
-                }
-
-                continue
-            }
-
             match got {
                 case .Data(let bytes, let end) => {
+                    if events.taken.add(1) >= Http2JoinedStreams.letGo {
+                        await connection.credit(none, connectionCount: bytes.count, streamCount: 0)
+                        continue
+                    }
+
                     buffer.hold(bytes, end: end)
                 }
+                case .Joined(let joined) => {
+                    let bytes = joined.take()
+                    if events.taken.add(1) >= Http2JoinedStreams.letGo {
+                        await connection.credit(none, connectionCount: bytes.count, streamCount: 0)
+                        continue
+                    }
+
+                    buffer.hold(bytes, end: false)
+                }
                 case .Trailers(let fields) => {
+                    if events.taken.load() >= Http2JoinedStreams.letGo {
+                        continue
+                    }
+
                     if let body = trailersTo {
                         body.trailers = fields
                     }

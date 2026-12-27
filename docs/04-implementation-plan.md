@@ -2556,7 +2556,8 @@ object dropped by its spawner while the task ran looked like a race.
 **Debugging** — the fourth stage. An async function's resume function
 declares its frame's fields to the debugger as its variables — its
 parameters and the locals it keeps across its awaits, by their own names,
-through the box of one a closure captures — so lldb shows them in a
+through the box of one a closure captures — and in a closure's, what it
+captured, through its context (#6465), so lldb shows them in a
 suspended-and-resumed function as in any other
 (`DebuggerTests.LldbShowsTheLocalsOfAnAsyncFunction`). A trap's backtrace
 with `SABLE_BACKTRACE` set is followed by the *async backtrace*: the
@@ -3139,9 +3140,9 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   Archives are deterministic ustar; a version is immutable once published;
   yanking hides a version from new resolutions but not from a lock that has
   it. Each entry is signed with ECDSA P-256 (key at `~/.sable/key`, made on
-  first publish, mode 0600); the first publisher's key owns the package, and
-  fetching verifies the owner, the signature and the checksum. `publish`
-  type-checks first, refuses path-only dependencies and a dirty git tree,
+  first publish, mode 0600 from the start, one key where two are made at
+  once); the first publisher's key owns the package, and fetching verifies
+  the owner, the signature and the checksum. `publish` type-checks first, refuses path-only dependencies and a dirty git tree,
   and `--dry-run` lists every file, its size and the checksum. Fetched
   packages are unpacked into `~/.sable/cache`; `vendor` copies them into
   `vendor/`, which builds read first; with the cache or `vendor/` holding
@@ -3694,7 +3695,9 @@ a `$payload` C union, where a case that holds the union itself is
 `T?$optional` (an optional class is the nullable reference); a union or an
 optional whose other cases are values its payload never has (`Bool?`,
 `Char?`, #4238) → `U$niche`, a C union of the payload, named for its case,
-and `$tag`, an enumeration of the others' values; a closure → `$closure` (`$function`, `$context`); `any P` →
+and `$tag`, an enumeration of the others' values; so is a union of one empty
+case and one that holds a `String` or an object, whose empty case is the null
+(#6469); a closure → `$closure` (`$function`, `$context`); `any P` →
 `any P$existential`. An enum without payloads is a DWARF enumeration; a tuple
 a struct with members `0`, `1`, …; `Char` is `char32_t`. Every class's type,
 and every type the program has metadata of, is also a member of an unread
@@ -3858,7 +3861,9 @@ the program's own task, which awaits it:
 
 With `--json` each call has its `"variables"` too, as `sable-eval` says a
 value, those in scope at the await that have been given one; `sable-eval
---call 1 name.count` evaluates in one. It reads the tasks by a constant of the
+--call 1 name.count` evaluates in one. What an async closure captured is
+among them, by the name it has there (#6465): the closure's frame has its
+context, whose type is known as `$captures`. It reads the tasks by a constant of the
 runtime's that says how they are laid out (`sable_debug_tasks`, 88 bytes in
 every program with an executor; the program does nothing for it), each call's
 frame in its task's memory (`runtime/tasks.c`, `slab_frames`), and what is in

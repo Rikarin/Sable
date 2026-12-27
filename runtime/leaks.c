@@ -32,6 +32,11 @@ typedef struct ObjectSet {
 } ObjectSet;
 
 static SpinLock tracked_lock;
+
+// Who asks for retains, releases and bytes to be counted: the program or its
+// run (SABLE_STATS, a benchmark's memory pass), and a tool that looks at it
+// (diagnostics.c), for a while.
+static bool counting_own, counting_lent;
 static ObjectSet leak_set, watch_set, birth_set;
 static uint64_t births;
 #define TRACKED_GONE ((SableObject *)1)
@@ -317,9 +322,19 @@ void sable_runtime_tool(void) {
         set_clear(&birth_set);
     }
 
-    sable_counting = false;
+    counting_own = false;
+    sable_counting = counting_lent;
     tracking = watch_depth > 0 || plugins_tracked();
-    observing = tracking;
+    observing = tracking || sable_counting;
+    spin_unlock(&tracked_lock);
+}
+
+// Counted while either asks: 'which' is counting_own or counting_lent.
+static void counting_set(bool *which, bool on) {
+    spin_lock(&tracked_lock);
+    *which = on;
+    sable_counting = counting_own || counting_lent;
+    observing = tracking || sable_counting;
     spin_unlock(&tracked_lock);
 }
 

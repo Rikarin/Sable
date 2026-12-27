@@ -354,14 +354,15 @@ extension Parser {
                 // colon, where its fix moves it. After a label the word is
                 // where it belongs, whatever follows (#1044).
                 var early: RemovedWord[] = []
-                if name == none && at(.InoutKeyword) && (peekKind(1) == .IdentifierToken || SyntaxFacts.isSoftKeyword(peekKind(1))) && peekKind(2) == .ColonToken {
+                if name == none && (at(.InoutKeyword) || at(.ConsumingKeyword)) && (peekKind(1) == .IdentifierToken || SyntaxFacts.isSoftKeyword(peekKind(1))) && peekKind(2) == .ColonToken {
                     early.append(removedKeyword())
                     name = eatToken()
                     colon = eatToken(.ColonToken)
                 }
 
                 // '(inout Int) -> ()': a parameter changed in place.
-                var modifier = tryEatToken(.InoutKeyword)
+                // '(consuming File) -> ()': one the function takes.
+                var modifier = tryEatToken(.InoutKeyword) ?? tryEatToken(.ConsumingKeyword)
                 let typeStart = currentSpan.start
                 if modifier != none || !early.isEmpty {
                     simple = false
@@ -851,8 +852,14 @@ extension Parser {
     }
 
     /// Whether a closure's capture list starts here: '[weak self] { ... }'.
+    /// '[a, b]' at the end of a line is an array, and the next line a
+    /// statement of its own.
     fn looksLikeCaptureList() -> Bool {
         guard let close = captureListEnd() else {
+            return false
+        }
+
+        if (GreenNode.hasNewLine(peek(close).trailingTrivia) || GreenNode.hasNewLine(peek(close + 1).leadingTrivia)) && !hasCaptureMark(close) {
             return false
         }
 
@@ -896,6 +903,32 @@ extension Parser {
         }
 
         return none
+    }
+
+    /// Whether an item of the brackets that end at 'close' is one only a
+    /// capture list has: 'weak a', 'unowned a' or 'a = value'.
+    fn hasCaptureMark(_ close: Int) -> Bool {
+        var depth = 0
+        for offset in 0..<close {
+            match peekKind(offset) {
+                case .OpenBracketToken, .OpenParenToken, .OpenBraceToken    => depth += 1
+                case .CloseBracketToken, .CloseParenToken, .CloseBraceToken => depth -= 1
+                case .EqualsToken => {
+                    if depth == 1 {
+                        return true
+                    }
+                }
+                case .WeakKeyword, .UnownedKeyword => {
+                    let next = peekKind(offset + 1)
+                    if depth == 1 && (next == .SelfKeyword || SyntaxFacts.canName(next)) {
+                        return true
+                    }
+                }
+                default => { }
+            }
+        }
+
+        return false
     }
 
     /// Whether a balanced ')' followed by '=>' (or '->', 'async', 'throws') is ahead.
@@ -980,14 +1013,14 @@ extension Parser {
         // '(inout v: Int) => ...' is not Sable: 'inout' goes after the colon,
         // where its fix moves it.
         var early: RemovedWord[] = []
-        while at(.InoutKeyword) {
+        while at(.InoutKeyword) || at(.ConsumingKeyword) {
             early.append(removedKeyword())
         }
 
         // '_', of a value the closure is given and does not use.
         let identifier = at(.UnderscoreToken) ? eatToken() : eatDeclaredName()
         let colon = tryEatToken(.ColonToken)
-        var modifier = colon == none ? none : tryEatToken(.InoutKeyword)
+        var modifier = colon == none ? none : (tryEatToken(.InoutKeyword) ?? tryEatToken(.ConsumingKeyword))
         let typeStart = currentSpan.start
         var type: GreenNode? = none
         if colon != none {
@@ -1120,6 +1153,7 @@ extension Parser {
             case .QuestionToken, .QuestionQuestionToken, .BangToken, .AmpersandToken, .PipeToken               => true
             case .OpenBracketToken, .CloseBracketToken, .DotDotToken, .DotDotLessToken                         => true
             case .AsyncKeyword, .SomeKeyword, .AnyKeyword, .RefKeyword, .InoutKeyword, .CapitalSelfKeyword     => true
+            case .ConsumingKeyword                                                                             => true
             case .ThrowsKeyword, .RethrowsKeyword, .AtToken                                                    => true
             // '{ set in ... }': a soft keyword names a parameter.
             default => SyntaxFacts.isSoftKeyword(kind)

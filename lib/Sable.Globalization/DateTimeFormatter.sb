@@ -55,7 +55,14 @@ public struct DateTimeFormatter {
     let systems: String[]
 
     /// The locale's way of writing a date and a time, one or both, each in
-    /// its style, in its calendar.
+    /// its style, in its calendar. Where the locale's `hc` keyword asks for
+    /// another hour than the style's, the time is what the locale has for the
+    /// same fields with that hour, as a skeleton finds it.
+    ///
+    /// ```sable
+    /// let time = TimeOfDay.of(hour: 13, minute: 5)!
+    /// assert(DateTimeFormatter(time: .Short, locale: Locale.of("en-u-hc-h23")!).format(time) == "13:05")
+    /// ```
     public init(date: DateTimeStyle? = none, time: DateTimeStyle? = none, locale: Locale) {
         let data = locale.data
         let calendar = locale.calendar
@@ -66,12 +73,12 @@ public struct DateTimeFormatter {
             pattern = split.0
             numbering = split.1
             if let t = time {
-                let (timePattern, _) = splitNumbering(calendarItems(data, calendar, "times")[t.index])
+                let (timePattern, _) = splitNumbering(stylePattern(t, locale))
                 pattern = filled(calendarItems(data, calendar, "joins")[d.index], timePattern, pattern)
                 numbering = dateNumbering(numbering)
             }
         } else if let t = time {
-            let split = splitNumbering(calendarItems(data, calendar, "times")[t.index])
+            let split = splitNumbering(stylePattern(t, locale))
             pattern = split.0
             numbering = split.1
         }
@@ -121,7 +128,7 @@ public struct DateTimeFormatter {
         self.pattern = pattern
         let tokens = dateTokens(pattern)
         self.tokens = tokens
-        self.digits = (listed(numberingSystems, locale.numberingSystem) ?? "0123456789").toArray()
+        self.digits = locale.numbers.digits
         var names: String[][] = []
         var systems: String[] = []
         for token in tokens {
@@ -195,7 +202,7 @@ public struct DateTimeFormatter {
                         piece = offsetField(token, o, data)
                     } else {
                         skipped = true
-                        text = text.trimmedEnd().trimmingSuffix("(").trimmedEnd().trimmingSuffix(",")
+                        text = beforeOffset(text)
                         i += 1
                         continue
                     }
@@ -223,6 +230,12 @@ public struct DateTimeFormatter {
 
     /// The number in the token's numbering system.
     fn numeral(_ value: Int, _ width: Int, _ at: Int) -> String {
+        if value < 0 {
+            // A year before a calendar's first: the sign, and the magnitude
+            // as wide as any. Hebrew letters have ICU's minus sign.
+            return (systems[at] == "hebr" ? "\u{2212}" : "-") + numeral(0 - value, width, at)
+        }
+
         return match systems[at] {
             case ""         => number(value, width)
             case "jpanyear" => value == 1 ? "元" : number(value, width)
@@ -244,7 +257,7 @@ public struct DateTimeFormatter {
         return match letter {
             case 'G'      => calendar.isChinese || names.isEmpty ? numeral(day.era, 1, at) : names[eraPlace(calendar, day.era)]
             case 'y'      => n == 2 ? numeral(day.year % 100, 2, at) : numeral(day.year, n, at)
-            case 'u'      => (day.extendedYear < 0 ? "-" : "") + numeral(day.extendedYear < 0 ? 0 - day.extendedYear : day.extendedYear, n, at)
+            case 'u'      => numeral(day.extendedYear, n, at)
             case 'U'      => names.isEmpty ? numeral(day.year, n, at) : names[day.year - 1]
             case 'r'      => numeral(day.relatedYear, n, at)
             case 'M', 'L' => monthField(token, at, day)
@@ -333,6 +346,30 @@ public struct DateTimeFormatter {
 
         return formats[0].replacing("{0}", with: pattern)
     }
+}
+
+/// The pattern of a time style, by the hour the `hc` keyword asks for where
+/// it asks for one.
+fn stylePattern(_ style: DateTimeStyle, _ locale: Locale) -> String {
+    let data = locale.data
+    let calendar = locale.calendar
+    let own = calendarItems(data, calendar, "times")[style.index]
+    guard let hour = keywordHour(locale) else {
+        return own
+    }
+
+    // The style's fields, but for the half of the day, which the hour brings.
+    var skeleton = ""
+    for token in dateTokens(splitNumbering(own).0) {
+        match token.letter {
+            case ' ', 'a', 'b', 'B' => { }
+            case hour               => { return own }
+            case 'h', 'H', 'K', 'k' => { skeleton += String.fromChar(hour) }
+            case _                  => { skeleton += repeated(token.letter, token.count) }
+        }
+    }
+
+    return skeletonPattern(skeleton, locale)
 }
 
 /// A piece of a pattern: a letter repeated, or (letter ' ') text.
@@ -530,8 +567,12 @@ const hebrewThousands = "אלפים"
 /// A number in Hebrew letters, as the Hebrew calendar writes its days and
 /// years: ז׳ (7), ט״ו (15), תשפ״ז (787). Thousands go before the rest, with a
 /// geresh, ג׳תש״ס (3760), and by name where there is no rest, ה׳ אלפים (5000),
-/// as ICU writes them.
+/// as ICU writes them. There is no letter for nothing: 0 is its digit.
 fn hebrewNumeral(_ value: Int) -> String {
+    if value == 0 {
+        return "0"
+    }
+
     if value >= 1000 {
         let thousands = value / 1000
         if value % 1000 == 0 {

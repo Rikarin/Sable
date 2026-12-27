@@ -28,11 +28,18 @@ public final class ReadElementReferences: SilFunctionPass {
     public var name: String => "read-element-references"
 
     public fn run(_ function: SilFunction) {
+        run(FunctionEdits(function))
+    }
+
+    /// 'edits' counts the work, which a test bounds.
+    fn run(_ edits: FunctionEdits) {
+        let function = edits.function
         if function.blocks.isEmpty || function.type.isAsync {
             return
         }
 
-        let uses = Uses(function)
+        // Found when a slot of an address is met: most functions have none.
+        var known: Uses? = none
         var slots: AllocStackInst[] = []
         for block in function.blocks {
             for instruction in block.instructions {
@@ -42,11 +49,14 @@ public final class ReadElementReferences: SilFunctionPass {
             }
         }
 
+        let checks = AccessChecks()
         for slot in slots {
             guard !slot.unmanaged, let pointer = slot.elementType as? AddressType else {
                 continue
             }
 
+            let uses = known ?? Uses(function)
+            known = uses
             let elementType = pointer.pointee
             if SilGen.holdsMoveOnly(elementType) {
                 continue
@@ -78,58 +88,49 @@ public final class ReadElementReferences: SilFunctionPass {
                 continue
             }
 
-            if !SilEdit.same(element.block, theStore.block) || uses.of(element).count != 1 || !ReadElementReferences.steady(array, theStore, reads, function) {
+            if !SilEdit.same(element.block, theStore.block) || uses.of(element).count != 1 || !ReadElementReferences.steady(array, theStore, reads, edits) {
                 continue
             }
 
             let storeBlock = theStore.block!
             // The access the element's address was checked for, a read now.
-            var k = SilEdit.indexOf(storeBlock.instructions, element) - 1
-            while k >= 0 && element.name == "array_element_addr" {
-                if let check = storeBlock.instructions[k] as? BuiltinInst, check.name == "access_check_modify", check.operands.count == 1, check.operands[0] === array {
-                    check.rename("access_check_read")
-                    break
-                }
-
-                k -= 1
+            if element.name == "array_element_addr" {
+                checks.rename(array, before: element, edits)
             }
 
             let slotBlock = slot.block!
             let held = SilEdit.placed(AllocStackInst(elementType, variableName: slot.variableName), slotBlock, slot.location)
             held.unmanaged = true
-            slotBlock.instructions[SilEdit.indexOf(slotBlock.instructions, slot)] = held
+            edits.exchange(slot, held)
             let lent = SilEdit.placed(LoadBorrowInst(array), storeBlock, element.location)
             let read = SilEdit.placed(BuiltinInst("array_get_borrowed", elementType, [lent, index]), storeBlock, element.location)
-            let at = SilEdit.indexOf(storeBlock.instructions, element)
-            storeBlock.instructions[at] = read
-            storeBlock.instructions.insert(lent, at: at)
-            theStore.setOperand(0, read)
+            edits.exchange(element, read)
+            edits.insert(lent, before: read)
+            edits.setOperand(theStore, 0, read)
 
             // The array's borrow, and those it is reached through ('s' of
             // 's.items'), last to the store at least.
             var ended: SilInstruction[] = [SilEdit.placed(EndBorrowInst(lent), storeBlock, theStore.location)]
-            var j = SilEdit.indexOf(storeBlock.instructions, read) + 1
-            while j < SilEdit.indexOf(storeBlock.instructions, theStore) {
-                if let end = storeBlock.instructions[j] as? EndBorrowInst {
-                    storeBlock.instructions.remove(at: j)
+            for between in storeBlock.instructions[(edits.index(read, in: storeBlock) + 1)..<edits.index(theStore, in: storeBlock)].toArray() {
+                if let end = between as? EndBorrowInst {
+                    edits.remove(end)
                     ended.append(end)
-                } else {
-                    j += 1
                 }
             }
 
-            var after = SilEdit.indexOf(storeBlock.instructions, theStore) + 1
+            var after: SilInstruction = theStore
             for end in ended {
-                storeBlock.instructions.insert(end, at: after)
-                after += 1
+                edits.insert(end, after: after)
+                after = end
             }
 
             for address in reads {
-                Uses.replace(function, address, held)
-                SilEdit.remove(address.block!, address)
+                edits.replace(address, held)
+                edits.remove(address)
             }
 
-            Uses.replace(function, slot, held)
+            edits.replace(slot, held)
+            edits.commit()
         }
     }
 
@@ -155,9 +156,10 @@ public final class ReadElementReferences: SilFunctionPass {
 
     /// True when the array an element binding reads stays as it is, and
     /// alive, from the binding's store to each read of its slot.
-    static fn steady(_ array: SilValue, _ store: StoreInst, _ reads: LoadInst[], _ function: SilFunction) -> Bool {
+    static fn steady(_ array: SilValue, _ store: StoreInst, _ reads: LoadInst[], _ edits: FunctionEdits) -> Bool {
+        let function = edits.function
         let exclusive = BorrowLoads.exclusiveOf(array)
-        if exclusive == none && !BorrowLets.ofParameter(array, function) {
+        if exclusive == none && !BorrowLets.ofParameter(array, function, edits.uses) {
             return false
         }
 
@@ -179,13 +181,6 @@ public final class ReadElementReferences: SilFunctionPass {
         }
 
         // Back from each read to the store: where the slot holds the element.
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in function.blocks {
-            for successor in block.successors {
-                predecessors[successor, default: []].append(block)
-            }
-        }
-
         var seen = Set<SilBlock>()
         var pending: SilBlock[] = []
         var head = 0
@@ -193,6 +188,7 @@ public final class ReadElementReferences: SilFunctionPass {
             var i = end - 1
             while i >= 0 {
                 let instruction = block.instructions[i]
+                edits.work += 1
                 if instruction === store {
                     return true
                 }
@@ -209,7 +205,7 @@ public final class ReadElementReferences: SilFunctionPass {
                 return false
             }
 
-            for predecessor in predecessors[block] ?? [] {
+            for predecessor in edits.predecessors[block] ?? [] {
                 if seen.insert(predecessor) {
                     pending.append(predecessor)
                 }
@@ -220,7 +216,7 @@ public final class ReadElementReferences: SilFunctionPass {
 
         for read in reads {
             let block = read.block!
-            if !walk(block, SilEdit.indexOf(block.instructions, read)) {
+            if !walk(block, edits.index(read, in: block)) {
                 return false
             }
         }
@@ -234,5 +230,40 @@ public final class ReadElementReferences: SilFunctionPass {
         }
 
         return true
+    }
+}
+
+/// The checks of the access an element's address is for, of each array of a
+/// function asked of: the last before an element's becomes one of a read.
+final class AccessChecks {
+    var byArray: Dictionary<SilValue, SilInstruction[]> = [:]
+
+    fn rename(_ array: SilValue, before element: SilInstruction, _ edits: FunctionEdits) {
+        if byArray[array] == none {
+            edits.work += edits.uses.of(array).count
+            byArray[array] = edits.uses.of(array).filter({ user in
+                user.operands.count == 1 && ((user as? BuiltinInst).map({ $0.name == "access_check_modify" }) ?? false)
+            })
+        }
+
+        // Those of a block are together, and in order.
+        let checks = byArray[array]!
+        let limit = edits.stands(element)
+        var low = 0
+        var high = checks.count
+        while low < high {
+            let middle = (low + high) / 2
+            let there = edits.stands(checks[middle])
+            if there.place < limit.place || there.place == limit.place && there.number < limit.number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low > 0, let check = checks[low - 1] as? BuiltinInst, check.block! === element.block! {
+            check.rename("access_check_read")
+            byArray[array]!.remove(at: low - 1)
+        }
     }
 }

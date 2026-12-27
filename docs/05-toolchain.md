@@ -61,6 +61,21 @@ module `Main`. A file holding only `print("hello")` is a program `sable run`
 runs. Statements at the top level of any other file, or of a library, are
 refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 
+**`sable interpret file.sb`** runs a program without making machine code of
+it, in the interpreter that computes constants and runs manifests and build
+scripts. It has files with their locks and mappings, drives, sockets, other
+programs and the list of the machine's processes, and gives what the native
+program gives. What it has not (`LackedCalls`,
+compiler/src/SIL/SilInterpreterAlone.sb, #4304), the library's functions
+throw as they do on a system without it: `OsPipe` and `Fifo`,
+`Console.redirectOutput`, `TerminalRestoration`, `Sable.IO.Ipc`,
+`Sable.IO.Ports`, `Sable.Audio`, raw sockets, `Ping`, a host's name by its
+address, `NetworkChange`, `NetworkStatistics`, a signal to a process that is no
+child of the program's or to a group, `Process.open`, `SecretStore` and
+plugins. A program that lends C an array's memory or is lent it
+(`withForeignArray`, DLPack), or starts another in a terminal of its own, ends
+with a message that says to build it.
+
 Every command also takes, before or after its name: `-q` (no status lines),
 `-v` (also what a build is doing, step by step, the commands run, and why a
 build fell back to the whole program: "What a build is doing" below; `-vv`,
@@ -257,9 +272,21 @@ given another meaning is, and is said in the release's notes. The types:
 | `unformatted` | `fmt --check` | `file` |
 | `fuzzTarget` | `fuzz --status` | above, "For a program to read" |
 | `dependency` | `outdated` | §5.2.7 |
-| `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name); a line each `--refresh` |
-| `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `canceled`, `calls` (`[{function, await}]`) |
-| `heap`, `retainer` | `diag heap` | a type's `typeName`, `objects`, `bytes`; with `--retained`, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
+| `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |
+| `counters` | `diag counters`, `diag analyze` | `pid`, `counters` (an object of each counter's value by name; with `--uncounted`, only of those that need no counting, without `memory.bytes_allocated`, `memory.retains`, `memory.releases`, `memory.native_allocations`, `memory.native_bytes`, `tasks.most_alive`, `tasks.stolen` and `reactor.wakes`); a line each `--refresh` |
+| `thread` | `diag analyze` | a thread's stack: `number`, `waiting` (blocked in the system, or the runtime's own for `sable diag`), `frames` (the innermost first, `[{name, function, offset, file, line, column}]`): `name` as a backtrace writes it, whole; the `function`, and the `offset` in bytes into it, null where only an image or an address is known; `file` (whole), `line` and `column` from 1, null where there is no debug information, and on Windows no column |
+| `task` | `diag tasks`, `diag analyze` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `canceled`, `calls` (`[{function, await}]`) |
+| `heap`, `retainer` | `diag heap`, `diag analyze` | a type's `typeName`, `objects`, `bytes`; with `--retained`, and from a dump, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
+
+The speedscope file of `sable diag trace` is no message, but a file of
+[speedscope's format](https://www.speedscope.app/file-format-schema.json). Each of
+its `shared.frames` has `name`, the function's alone (on macOS and Linux as its
+symbol, `sable.Main.work`), and, where the program has debug information, `file`
+(whole), `line` and `col` (from 1, none on Windows); without them, `offset`, how
+many bytes into the function the frame is, which the format does not have. A frame
+in no function that is known has a `name` alone, `libc.so.6 + 0x9cb64` (#6475).
+On macOS the debug information is read from the `.dSYM` beside the program: a
+package's build makes one only with `strip = "local"` (§5.2.11).
 
 **A session for an editor** (#1179). `sable repl --json` (or
 `--message-format json`) is the session above with a request in place of an
@@ -693,8 +720,12 @@ has the API):
 3. *Overhead.* An empty body is run as often, five times, when an iteration
    takes under a microsecond; the median is taken from every sample.
 4. *Samples.* 15 at least and 100 at most, until half the mean's 99.9 %
-   confidence interval is within 2 % of it, or `--budget-ms` (3 s) is up;
-   `--samples n` asks for a number.
+   confidence interval is within 2 % of it, or `--budget-ms` (3 s) is up,
+   which it may be from the eighth on; `--samples n` asks for a number. Where a
+   setup before each iteration (`iterate(setup:)`) takes longer than the body,
+   its time is part of the budget: a sample has fewer iterations than its time
+   asks for, so that the benchmark ends within two budgets and three warm-ups,
+   and its line says how long the samples are (#4178).
 5. *Memory.* A run with allocations, bytes, retains and releases counted.
 6. *Counters* (`--counters`): a run with the processor's instructions and
    cycles read either side. macOS gives them to any process, of itself; Linux
@@ -708,7 +739,11 @@ median, the samples that count and their iterations, and what an operation
 allocates. Samples above Tukey's upper fence (the third quartile and one and a
 half interquartile ranges; quartiles interpolated, R's type 7) are left out;
 `--outliers` says otherwise. `--metric processor` is processor time, of every
-thread and of the processes waited for, in place of the clock's.
+thread and of the processes waited for, in place of the clock's; Windows keeps
+no time of the processes waited for, so there theirs is left out. A sample is
+then twenty times as long as the least step that time moves in, where that is
+more than `--sample-ms`: Windows's own moves in ticks of 15.6 ms, and is
+worked out from the processor's cycles on x64, a few microseconds fine (#4179).
 
 `--save-baseline <name>` keeps the samples, and `--baseline` compares with
 them. `--compare <git ref>` builds the benchmarks as they were at a commit
@@ -727,8 +762,11 @@ hardly a rank. A benchmark *regressed* when p < 0.001 — exactly for up to 20
 samples each without ties, else by the normal approximation — and its median
 is slower by more than `--threshold` (5 %): where the linker puts code moves a
 time by a few percent, and samples of one process share that, so a small
-difference may be certain and mean nothing. Only `--fail-on-regression` makes
-the command exit 1 for one. What a benchmark computed (`Bencher.check`) must be
+difference may be certain and mean nothing. Of fewer than seven samples each no
+difference has so small a p, so what is said of them, `--quick`'s or
+`--samples 3`'s, is *too few samples*, never *within noise* (#4174). Only
+`--fail-on-regression` makes the command exit 1 for a regression, or where
+there were too few samples to tell of one. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--apart` builds each benchmark chosen as a program that has no other
@@ -983,8 +1021,10 @@ ignored. (The leak check is the runtime's, not ASan's.)
 
 *Saved inputs are tests.* `sable test` runs every input `sable fuzz` kept, and
 the seeds, once: each failure of a target is a test, `Module.target(crash-…)`,
-and its corpus one more, `Module.target(corpus)`, the smallest first and no
-longer than 20 seconds (2,000 inputs, 4 MB). A target with none has no test.
+whatever its size, and its corpus one more, `Module.target(corpus)`, the
+smallest first and no longer than 20 seconds (2,000 inputs, 4 MB). What of a
+corpus is more than that is left out, which `sable test` says, with the command
+that runs it all (`sable fuzz <target> --replay`). A target with none has no test.
 They are tagged `fuzz`, and `--coverage` counts what they run.
 
 *One instrumentation or two.* `sable test --coverage` counts in SIL, before

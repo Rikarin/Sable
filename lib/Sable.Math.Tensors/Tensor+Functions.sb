@@ -2,130 +2,364 @@ module Sable.Math.Tensors
 
 import Sable.Math
 
-// A tensor's named functions of each element — magnitude, square root,
-// exponential, logarithm, hyperbolic tangent, logistic function — for F32 and
-// F64 elements, by TensorPrimitives' kernels over its elements as they lie: a
-// vector at a time, the same number on every processor, within the units in
-// the last place each kernel states. The result has the tensor's shape and
-// layout. Of any other element type, 'map' with a closure.
+// The functions of each element, of a tensor and of a view of one: Sable.Math's
+// TensorPrimitives over the elements as they lie, a vector at a time where a
+// kernel has one, the same number on every processor. 'applying' is the way
+// in for every kernel; the common ones have a name. A result has the shape,
+// and the layout that the elements lie in: a view whose elements do not lie
+// one after another has them gathered first, row-major. A tensor's are its
+// view's.
+
+extension TensorView {
+    /// A tensor of this shape that the closure makes of the elements: it is
+    /// given them as they lie, and as much room, which holds them too until
+    /// it is written. Any of `TensorPrimitives`' functions of each element is
+    /// one.
+    ///
+    /// ```sable
+    /// import Sable.Math
+    ///
+    /// let t = Tensor<F64>(shape: [2, 2], elements: [0, 0.5, 1, 1.5])
+    /// let column = t.view[.All, .At(1)]
+    /// assert(column.applying { TensorPrimitives.cosPi($0, into: &$1) }.toArray() == [0, 0])
+    /// ```
+    public fn applying(_ kernel: (T[:], inout T[]) -> Void) -> Tensor<T> {
+        let (elements, layout) = self.laid
+        var result = elements.toArray()
+        kernel(elements, &result)
+        precondition(result.count == elements.count, "\(result.count) elements made of \(elements.count)")
+        return Tensor(storage: result, shape: shape, layout: layout)
+    }
+
+    // The elements one after another, and in which layout they are: as they
+    // lie where they lie so, gathered row-major where not.
+    var laid: (T[:], TensorLayout) {
+        get {
+            if let elements = self.contiguousElements {
+                return (elements, .RowMajor)
+            }
+
+            return isColumnMajor ? (storage[offset..<(offset + count)], .ColumnMajor) : (self.toArray()[0...], .RowMajor)
+        }
+    }
+}
+
+extension Tensor {
+    /// A tensor of this shape and layout that the closure makes of the
+    /// elements: it is given them as they lie, and as much room, which holds
+    /// them too until it is written.
+    ///
+    /// ```sable
+    /// import Sable.Math
+    ///
+    /// let t = Tensor<F32>(shape: [2, 2], elements: [1, 2, 3, 4])
+    /// assert(t.applying { TensorPrimitives.exp2($0, into: &$1) }.toArray() == [2, 4, 8, 16])
+    /// ```
+    public fn applying(_ kernel: (T[:], inout T[]) -> Void) -> Tensor<T> => self.view.applying(kernel)
+}
+
+/// What a kernel of the library's own makes of a view's elements, in room it
+/// is the first to write.
+@inline(always)
+fn made<T: SIMDScalar>(_ view: TensorView<T>, _ kernel: (T[:], inout T[]) -> Void) -> Tensor<T> {
+    let (elements, layout) = view.laid
+    var result: T[] = []
+    result.append(holes: elements.count)
+    kernel(elements, &result)
+    return Tensor(storage: result, shape: view.shape, layout: layout)
+}
+
+extension TensorView where T: SIMDScalar & BinaryFloatingPoint {
+    /// Each element's square root, correctly rounded: NaN of less than 0.
+    public fn squareRoot() -> Tensor<T> => made(self) { TensorPrimitives.squareRoot($0, into: &$1) }
+
+    /// The greatest whole number that is not above each element.
+    public fn floor() -> Tensor<T> => made(self) { TensorPrimitives.floor($0, into: &$1) }
+
+    /// The least whole number that is not below each element.
+    public fn ceiling() -> Tensor<T> => made(self) { TensorPrimitives.ceiling($0, into: &$1) }
+
+    /// Each element rounded to a whole number by the rule: the nearest, the
+    /// even one of two as near, unless it says otherwise.
+    public fn round(_ rule: RoundingRule = .ToNearestOrEven) -> Tensor<T> => made(self) { TensorPrimitives.round($0, rule, into: &$1) }
+
+    /// 1 over each element.
+    public fn reciprocal() -> Tensor<T> => made(self) { TensorPrimitives.reciprocal($0, into: &$1) }
+}
+
+extension Tensor where T: SIMDScalar & BinaryFloatingPoint {
+    /// Each element's square root, correctly rounded: NaN of less than 0.
+    public fn squareRoot() -> Tensor<T> => self.view.squareRoot()
+
+    /// The greatest whole number that is not above each element.
+    ///
+    /// ```sable
+    /// let t = Tensor<F64>(shape: [3], elements: [-1.5, 0.5, 2])
+    /// assert(t.floor().toArray() == [-2, 0, 2])
+    /// ```
+    public fn floor() -> Tensor<T> => self.view.floor()
+
+    /// The least whole number that is not below each element.
+    public fn ceiling() -> Tensor<T> => self.view.ceiling()
+
+    /// Each element rounded to a whole number by the rule: the nearest, the
+    /// even one of two as near, unless it says otherwise.
+    ///
+    /// ```sable
+    /// let t = Tensor<F32>(shape: [2, 2], elements: [0.5, 1.5, -0.7, 2.2])
+    /// assert(t.round().toArray() == [0, 2, -1, 2])
+    /// ```
+    public fn round(_ rule: RoundingRule = .ToNearestOrEven) -> Tensor<T> => self.view.round(rule)
+
+    /// 1 over each element.
+    public fn reciprocal() -> Tensor<T> => self.view.reciprocal()
+}
+
+extension TensorView where T: SIMDScalar & SignedNumeric {
+    /// Each element's magnitude. Traps where a number type has none for its
+    /// least, as the element's own does.
+    public fn abs() -> Tensor<T> => made(self) { TensorPrimitives.abs($0, into: &$1) }
+
+    /// -1, 0 or 1, as each element is below, at or above 0.
+    public fn signum() -> Tensor<T> => made(self) { TensorPrimitives.signum($0, into: &$1) }
+}
+
+extension Tensor where T: SIMDScalar & SignedNumeric {
+    /// Each element's magnitude. Traps where a number type has none for its
+    /// least, as the element's own does.
+    ///
+    /// ```sable
+    /// let t = Tensor<Int>(shape: [2], elements: [-3, 2])
+    /// assert(t.abs().toArray() == [3, 2])
+    /// ```
+    public fn abs() -> Tensor<T> => self.view.abs()
+
+    /// -1, 0 or 1, as each element is below, at or above 0.
+    ///
+    /// ```sable
+    /// let t = Tensor<Int>(shape: [3], elements: [-7, 0, 9])
+    /// assert(t.signum().toArray() == [-1, 0, 1])
+    /// ```
+    public fn signum() -> Tensor<T> => self.view.signum()
+}
+
+extension TensorView where T: SIMDScalar & ElementaryFunctions {
+    /// Each element to a power.
+    public fn pow(_ exponent: T) -> Tensor<T> => made(self) { TensorPrimitives.pow($0, exponent, into: &$1) }
+
+    /// Each element to the other's, the two broadcast together.
+    public fn pow(_ exponents: TensorView<T>) -> Tensor<T> => combined(self, exponents, layout: none) { T.pow($0, $1) }
+}
+
+extension Tensor where T: SIMDScalar & ElementaryFunctions {
+    /// Each element to a power.
+    ///
+    /// ```sable
+    /// let t = Tensor<F64>(shape: [3], elements: [1, 2, 3])
+    /// assert(t.pow(2).toArray() == [1, 4, 9])
+    /// ```
+    public fn pow(_ exponent: T) -> Tensor<T> => self.view.pow(exponent)
+
+    /// Each element to the other's, the two broadcast together.
+    public fn pow(_ exponents: Tensor<T>) -> Tensor<T> => self.view.pow(exponents.view)
+}
+
+extension TensorView where T == F32 {
+    /// Each element's magnitude.
+    public fn abs() -> Tensor<F32> => made(self) { TensorPrimitives.abs($0, into: &$1) }
+
+    /// Each element's square root, correctly rounded: NaN of less than 0.
+    public fn squareRoot() -> Tensor<F32> => made(self) { TensorPrimitives.squareRoot($0, into: &$1) }
+
+    /// e to each element, within 2 units in the last place.
+    public fn exp() -> Tensor<F32> => made(self) { TensorPrimitives.exp($0, into: &$1) }
+
+    /// e to each element, less 1, which is exact to the last places near 0
+    /// too.
+    public fn expm1() -> Tensor<F32> => made(self) { TensorPrimitives.expm1($0, into: &$1) }
+
+    /// Each element's natural logarithm, within 2 units in the last place:
+    /// -inf of 0, NaN of less than 0.
+    public fn log() -> Tensor<F32> => made(self) { TensorPrimitives.log($0, into: &$1) }
+
+    /// The natural logarithm of 1 more than each element, which is exact to
+    /// the last places near 0 too.
+    public fn log1p() -> Tensor<F32> => made(self) { TensorPrimitives.log1p($0, into: &$1) }
+
+    /// Each element's logarithm to base 2.
+    public fn log2() -> Tensor<F32> => made(self) { TensorPrimitives.log2($0, into: &$1) }
+
+    /// Each element's logarithm to base 10.
+    public fn log10() -> Tensor<F32> => made(self) { TensorPrimitives.log10($0, into: &$1) }
+
+    /// Each element's sine, of radians.
+    public fn sin() -> Tensor<F32> => made(self) { TensorPrimitives.sin($0, into: &$1) }
+
+    /// Each element's cosine, of radians.
+    public fn cos() -> Tensor<F32> => made(self) { TensorPrimitives.cos($0, into: &$1) }
+
+    /// Each element's tangent, of radians.
+    public fn tan() -> Tensor<F32> => made(self) { TensorPrimitives.tan($0, into: &$1) }
+
+    /// Each element's hyperbolic tangent, within 3 units in the last place.
+    public fn tanh() -> Tensor<F32> => made(self) { TensorPrimitives.tanh($0, into: &$1) }
+
+    /// The logistic function of each element, `1 / (1 + e^-x)`, within 4 units
+    /// in the last place.
+    public fn sigmoid() -> Tensor<F32> => made(self) { TensorPrimitives.sigmoid($0, into: &$1) }
+}
 
 extension Tensor where T == F32 {
-    /// A tensor of each element's magnitude.
+    /// Each element's magnitude.
     ///
     /// ```sable
     /// let t = Tensor<F32>(shape: [2], elements: [-1.5, 2])
     /// assert(t.abs().toArray() == [1.5, 2])
     /// ```
-    public fn abs() -> Tensor<F32> {
-        var result = storage
-        TensorPrimitives.abs(storage, into: &result)
-        return withElements(result)
-    }
+    public fn abs() -> Tensor<F32> => self.view.abs()
 
-    /// A tensor of each element's square root, correctly rounded: NaN of less
-    /// than 0.
-    public fn squareRoot() -> Tensor<F32> {
-        var result = storage
-        TensorPrimitives.squareRoot(storage, into: &result)
-        return withElements(result)
-    }
+    /// Each element's square root, correctly rounded: NaN of less than 0.
+    public fn squareRoot() -> Tensor<F32> => self.view.squareRoot()
 
-    /// A tensor of e to each element, within 2 units in the last place.
+    /// e to each element, within 2 units in the last place.
     ///
     /// ```sable
     /// let t = Tensor<F32>(shape: [1, 2], elements: [0, -200])
     /// assert(t.exp().toArray() == [1, 0])
     /// ```
-    public fn exp() -> Tensor<F32> {
-        var result = storage
-        TensorPrimitives.exp(storage, into: &result)
-        return withElements(result)
-    }
+    public fn exp() -> Tensor<F32> => self.view.exp()
 
-    /// A tensor of each element's natural logarithm, within 2 units in the
-    /// last place: -inf of 0, NaN of less than 0.
-    public fn log() -> Tensor<F32> {
-        var result = storage
-        TensorPrimitives.log(storage, into: &result)
-        return withElements(result)
-    }
+    /// e to each element, less 1, which is exact to the last places near 0
+    /// too.
+    public fn expm1() -> Tensor<F32> => self.view.expm1()
 
-    /// A tensor of each element's hyperbolic tangent, within 3 units in the
-    /// last place.
-    public fn tanh() -> Tensor<F32> {
-        var result = storage
-        TensorPrimitives.tanh(storage, into: &result)
-        return withElements(result)
-    }
+    /// Each element's natural logarithm, within 2 units in the last place:
+    /// -inf of 0, NaN of less than 0.
+    public fn log() -> Tensor<F32> => self.view.log()
 
-    /// A tensor of each element's logistic function, 1 / (1 + e^-x), within 3
-    /// units in the last place.
-    public fn sigmoid() -> Tensor<F32> {
-        var result = storage
-        TensorPrimitives.sigmoid(storage, into: &result)
-        return withElements(result)
-    }
+    /// The natural logarithm of 1 more than each element, which is exact to
+    /// the last places near 0 too.
+    public fn log1p() -> Tensor<F32> => self.view.log1p()
+
+    /// Each element's logarithm to base 2.
+    ///
+    /// ```sable
+    /// let t = Tensor<F32>(shape: [2], elements: [8, 0.5])
+    /// assert(t.log2().toArray() == [3, -1])
+    /// ```
+    public fn log2() -> Tensor<F32> => self.view.log2()
+
+    /// Each element's logarithm to base 10.
+    public fn log10() -> Tensor<F32> => self.view.log10()
+
+    /// Each element's sine, of radians.
+    ///
+    /// ```sable
+    /// let t = Tensor<F32>(shape: [2, 1], elements: [0, 1])
+    /// assert(t.sin().toArray() == [0, F32.sin(1)])
+    /// ```
+    public fn sin() -> Tensor<F32> => self.view.sin()
+
+    /// Each element's cosine, of radians.
+    public fn cos() -> Tensor<F32> => self.view.cos()
+
+    /// Each element's tangent, of radians.
+    public fn tan() -> Tensor<F32> => self.view.tan()
+
+    /// Each element's hyperbolic tangent, within 3 units in the last place.
+    public fn tanh() -> Tensor<F32> => self.view.tanh()
+
+    /// The logistic function of each element, `1 / (1 + e^-x)`, within 4 units
+    /// in the last place.
+    public fn sigmoid() -> Tensor<F32> => self.view.sigmoid()
+}
+
+extension TensorView where T == F64 {
+    /// Each element's magnitude.
+    public fn abs() -> Tensor<F64> => made(self) { TensorPrimitives.abs($0, into: &$1) }
+
+    /// Each element's square root, correctly rounded: NaN of less than 0.
+    public fn squareRoot() -> Tensor<F64> => made(self) { TensorPrimitives.squareRoot($0, into: &$1) }
+
+    /// e to each element, within 2 units in the last place.
+    public fn exp() -> Tensor<F64> => made(self) { TensorPrimitives.exp($0, into: &$1) }
+
+    /// e to each element, less 1, which is exact to the last places near 0
+    /// too.
+    public fn expm1() -> Tensor<F64> => made(self) { TensorPrimitives.expm1($0, into: &$1) }
+
+    /// Each element's natural logarithm, within 2 units in the last place:
+    /// -inf of 0, NaN of less than 0.
+    public fn log() -> Tensor<F64> => made(self) { TensorPrimitives.log($0, into: &$1) }
+
+    /// The natural logarithm of 1 more than each element, which is exact to
+    /// the last places near 0 too.
+    public fn log1p() -> Tensor<F64> => made(self) { TensorPrimitives.log1p($0, into: &$1) }
+
+    /// Each element's logarithm to base 2.
+    public fn log2() -> Tensor<F64> => made(self) { TensorPrimitives.log2($0, into: &$1) }
+
+    /// Each element's logarithm to base 10.
+    public fn log10() -> Tensor<F64> => made(self) { TensorPrimitives.log10($0, into: &$1) }
+
+    /// Each element's sine, of radians.
+    public fn sin() -> Tensor<F64> => made(self) { TensorPrimitives.sin($0, into: &$1) }
+
+    /// Each element's cosine, of radians.
+    public fn cos() -> Tensor<F64> => made(self) { TensorPrimitives.cos($0, into: &$1) }
+
+    /// Each element's tangent, of radians.
+    public fn tan() -> Tensor<F64> => made(self) { TensorPrimitives.tan($0, into: &$1) }
+
+    /// Each element's hyperbolic tangent, within 3 units in the last place.
+    public fn tanh() -> Tensor<F64> => made(self) { TensorPrimitives.tanh($0, into: &$1) }
+
+    /// The logistic function of each element, `1 / (1 + e^-x)`, within 4 units
+    /// in the last place.
+    public fn sigmoid() -> Tensor<F64> => made(self) { TensorPrimitives.sigmoid($0, into: &$1) }
 }
 
 extension Tensor where T == F64 {
-    /// A tensor of each element's magnitude.
-    public fn abs() -> Tensor<F64> {
-        var result = storage
-        TensorPrimitives.abs(storage, into: &result)
-        return withElements(result)
-    }
+    /// Each element's magnitude.
+    public fn abs() -> Tensor<F64> => self.view.abs()
 
-    /// A tensor of each element's square root, correctly rounded: NaN of less
-    /// than 0.
-    ///
-    /// ```sable
-    /// let t = Tensor<F64>(shape: [2], elements: [4, 9])
-    /// assert(t.squareRoot().toArray() == [2, 3])
-    /// ```
-    public fn squareRoot() -> Tensor<F64> {
-        var result = storage
-        TensorPrimitives.squareRoot(storage, into: &result)
-        return withElements(result)
-    }
+    /// Each element's square root, correctly rounded: NaN of less than 0.
+    public fn squareRoot() -> Tensor<F64> => self.view.squareRoot()
 
-    /// A tensor of e to each element, within 2 units in the last place.
-    public fn exp() -> Tensor<F64> {
-        var result = storage
-        TensorPrimitives.exp(storage, into: &result)
-        return withElements(result)
-    }
+    /// e to each element, within 2 units in the last place.
+    public fn exp() -> Tensor<F64> => self.view.exp()
 
-    /// A tensor of each element's natural logarithm, within 2 units in the
-    /// last place: -inf of 0, NaN of less than 0.
-    ///
-    /// ```sable
-    /// let t = Tensor<F64>(shape: [2], elements: [1, 0])
-    /// assert(t.log().toArray() == [0, -F64.infinity])
-    /// ```
-    public fn log() -> Tensor<F64> {
-        var result = storage
-        TensorPrimitives.log(storage, into: &result)
-        return withElements(result)
-    }
+    /// e to each element, less 1, which is exact to the last places near 0
+    /// too.
+    public fn expm1() -> Tensor<F64> => self.view.expm1()
 
-    /// A tensor of each element's hyperbolic tangent, within 3 units in the
-    /// last place.
-    public fn tanh() -> Tensor<F64> {
-        var result = storage
-        TensorPrimitives.tanh(storage, into: &result)
-        return withElements(result)
-    }
+    /// Each element's natural logarithm, within 2 units in the last place:
+    /// -inf of 0, NaN of less than 0.
+    public fn log() -> Tensor<F64> => self.view.log()
 
-    /// A tensor of each element's logistic function, 1 / (1 + e^-x), within 3
-    /// units in the last place.
-    ///
-    /// ```sable
-    /// let t = Tensor<F64>(shape: [3], elements: [0, 800, -800])
-    /// assert(t.sigmoid().toArray() == [0.5, 1, 0])
-    /// ```
-    public fn sigmoid() -> Tensor<F64> {
-        var result = storage
-        TensorPrimitives.sigmoid(storage, into: &result)
-        return withElements(result)
-    }
+    /// The natural logarithm of 1 more than each element, which is exact to
+    /// the last places near 0 too.
+    public fn log1p() -> Tensor<F64> => self.view.log1p()
+
+    /// Each element's logarithm to base 2.
+    public fn log2() -> Tensor<F64> => self.view.log2()
+
+    /// Each element's logarithm to base 10.
+    public fn log10() -> Tensor<F64> => self.view.log10()
+
+    /// Each element's sine, of radians.
+    public fn sin() -> Tensor<F64> => self.view.sin()
+
+    /// Each element's cosine, of radians.
+    public fn cos() -> Tensor<F64> => self.view.cos()
+
+    /// Each element's tangent, of radians.
+    public fn tan() -> Tensor<F64> => self.view.tan()
+
+    /// Each element's hyperbolic tangent, within 3 units in the last place.
+    public fn tanh() -> Tensor<F64> => self.view.tanh()
+
+    /// The logistic function of each element, `1 / (1 + e^-x)`, within 4 units
+    /// in the last place.
+    public fn sigmoid() -> Tensor<F64> => self.view.sigmoid()
 }

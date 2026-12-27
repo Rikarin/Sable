@@ -1205,8 +1205,13 @@ extension FunctionEmitter {
 
             var parts: LlvmValue[] = []
             var inouts = 0
+            var consumed = 0
             for (i, parameter) in parameters.enumerated() {
                 var seen = parameter
+                if signature.isOwned(i) && i < 63 {
+                    consumed |= 1 << i
+                }
+
                 if let changed = parameter as? AddressType {
                     seen = changed.pointee
                     if i < 63 {
@@ -1228,7 +1233,7 @@ extension FunctionEmitter {
             let count = builder.integer(.i64, parameters.count)
             let throwing = builder.integer(.i64, thrown == none ? 0 : 1)
             let changes = builder.integer(.i64, inouts)
-            return builder.atEntry { builder.call("sable_function_type", .pointer, [cache, like, count, list, throwing, changes]) }
+            return builder.atEntry { builder.call("sable_function_type", .pointer, [cache, like, count, list, throwing, changes, builder.integer(.i64, consumed)]) }
         }
 
         return opaqueMetadata(part)
@@ -2020,6 +2025,9 @@ extension FunctionEmitter {
         let line = function.sourceFile == none ? 0 : function.line
         let builder = self.builder
 
+        // An async closure's frame, which has the closure's context.
+        var closureFrame: (LlvmValue, ClassType)? = none
+
         // A field of an object the slot points to, and what the box a field
         // points to holds.
         let field = { (offset: Int) -> LlvmDebugStep[] in [.Dereference, .Offset(offset)] }
@@ -2063,6 +2071,11 @@ extension FunctionEmitter {
                     } else {
                         declarations.append((variable: info.variable(shown, subprogram, file, declared, fieldType), steps: field(offset)))
                     }
+                }
+
+                // What drops the frame has the same, and no use for it.
+                if function.name.hasSuffix(AsyncLowering.resumeName("")) {
+                    closureFrame = (given, frame)
                 }
 
                 info.describes(frame, of: function.header, suffix)
@@ -2120,6 +2133,58 @@ extension FunctionEmitter {
                 for (variable, steps) in declarations {
                     builder.declareVariable(variable!, slot, steps, at: location)
                 }
+            }
+        }
+
+        // After the locals: the first of a name is the one a debugger finds.
+        if let (given, frame) = closureFrame {
+            declareCaptures(given, frame, subprogram, file, line)
+        }
+    }
+
+    /// What an async closure captured, each a variable of its resume
+    /// function by its own name. The closure's context stays where the frame
+    /// has it, and a box where the context has that: each is read as the
+    /// function starts and kept in a slot of its own, as CodeView cannot say
+    /// a place through more than one pointer.
+    fn declareCaptures(_ frameAddress: LlvmValue, _ frame: ClassType, _ subprogram: LlvmMetadata, _ file: LlvmMetadata, _ line: Int) {
+        guard let (heldAs, context) = frame.context, let held = LlvmEmitter.objectFields(frame).first(where: { $0.name == heldAs })?.offset else {
+            return
+        }
+
+        let info = debug!
+        let location = entryLocation
+        let builder = self.builder
+
+        // A slot that holds the pointer that is so far from an address.
+        fn kept(_ address: LlvmValue, _ offset: Int, _ name: String) -> (pointer: LlvmValue, slot: LlvmValue) {
+            let slot = builder.slot(.pointer, as: builder.name(frameAddress, ".\(name).debug"))
+            let pointer = builder.atEntry {
+                let loaded = builder.load(.pointer, builder.advance(address, by: builder.integer(.i64, offset), .i8))
+                builder.store(loaded, slot)
+                return loaded
+            }
+
+            return (pointer: pointer, slot: slot)
+        }
+
+        let object = kept(frameAddress, held, "captures")
+        for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(context) {
+            if DebugInfo.keepsItself(frame, fieldName, fieldType) {
+                continue
+            }
+
+            var slot = object.slot
+            var type = fieldType
+            var place = offset
+            if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
+                slot = kept(object.pointer, offset, fieldName).slot
+                type = inner
+                place = LlvmEmitter.objectHeaderSize
+            }
+
+            if let variable = info.variable(fieldName, subprogram, file, line, type) {
+                builder.atEntry { builder.declareVariable(variable, slot, [.Dereference, .Offset(place)], at: location) }
             }
         }
     }
@@ -2325,13 +2390,7 @@ extension FunctionEmitter {
 
     /// The class a closure's context is, from the cast its code starts with; or none.
     fn contextType(_ context: SilArgument) -> ClassType? {
-        for instruction in function.entry.instructions {
-            if let cast = instruction as? UncheckedRefCastInst, cast.value == context {
-                return cast.type as? ClassType
-            }
-        }
-
-        return none
+        return AsyncLowering.contextType(of: function.entry, context)
     }
 
     /// The function's blocks with each lexical scope's together: a scope's

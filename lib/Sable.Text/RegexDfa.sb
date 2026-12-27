@@ -44,6 +44,10 @@ final class RegexDfa {
     // Keep every thread after a match, rather than only those preferred to
     // it: to find the longest match, as the reverse search wants.
     let longest: Bool
+
+    // Keep which patterns of a set matched, not only that one did: a state
+    // has with it those whose match ended before the character it comes after.
+    let collects: Bool
     let size: Int
 
     // The class of each ASCII byte, and how many classes.
@@ -65,8 +69,19 @@ final class RegexDfa {
     // a match ended before the character in bit 0.
     var steps: Int[] = []
 
-    // Whether a match ends at the end of the text: -1 not worked out yet.
+    // Whether a match ends at the end of the text — for what collects, the
+    // list of the patterns whose does: -1 not worked out yet.
     var atEnd: Int[] = []
+
+    // For what collects: the patterns that match at a time, each list of them
+    // once and the first empty; the last search that has seen each; and the
+    // list of each state. The lists stay when the cache is cleared.
+    var lists: Int[][] = [[]]
+    var listNumbers: [Int[]: Int] = [:]
+    var seenIn: Int[] = [0]
+    var searches: Int = 0
+    var listOf: Int[] = []
+    var hits: Int[] = []
 
     // An open-addressed table of the states, each number plus one.
     var table: Int[] = []
@@ -101,9 +116,10 @@ final class RegexDfa {
     var closed: Int[] = []
     var kernel: Int[] = []
 
-    init(_ program: RegexProgram, longest: Bool) {
+    init(_ program: RegexProgram, longest: Bool, collects: Bool = false) {
         self.program = program
         self.longest = longest
+        self.collects = collects
         size = program.count
         seenDense = filled(0, size)
         seenSparse = filled(0, size)
@@ -206,6 +222,7 @@ final class RegexDfa {
         kernelTo.clear()
         flagsOf.clear()
         isStart.clear()
+        listOf.clear()
         steps.clear()
         atEnd.clear()
         table = filled(0, 1024)
@@ -216,6 +233,10 @@ final class RegexDfa {
         kernelTo.append(0)
         flagsOf.append(0)
         isStart.append(0)
+        if collects {
+            listOf.append(0)
+        }
+
         atEnd.append(0)
         var i = 0
         while i < stride {
@@ -228,13 +249,13 @@ final class RegexDfa {
     var stateCount: Int => flagsOf.count
 
     /// The state for the kernel in the scratch, after a character with
-    /// these flags: found, or made.
-    fn intern(_ flags: Int) -> Int {
+    /// these flags, and with that list of patterns: found, or made.
+    fn intern(_ flags: Int, _ list: Int = 0) -> Int {
         if kernel.isEmpty {
             return 0
         }
 
-        var hash = flags
+        var hash = flags ^ (list << 8)
         for pc in kernel {
             hash = (hash &* 0x100000001B3) ^ pc
         }
@@ -243,7 +264,7 @@ final class RegexDfa {
         var slot = hash & mask
         while table[slot] != 0 {
             let state = table[slot] - 1
-            if flagsOf[state] == flags && sameKernel(state) {
+            if flagsOf[state] == flags && (!collects || listOf[state] == list) && sameKernel(state) {
                 return state
             }
 
@@ -262,6 +283,10 @@ final class RegexDfa {
         kernelTo.append(pool.count)
         flagsOf.append(flags)
         isStart.append(kernel.count == 1 && kernel[0] == 0 ? 1 : 0)
+        if collects {
+            listOf.append(list)
+        }
+
         atEnd.append(-1)
         var i = 0
         while i < stride {
@@ -300,7 +325,7 @@ final class RegexDfa {
         let mask = table.count - 1
         var state = 1
         while state < stateCount {
-            var hash = flagsOf[state]
+            var hash = flagsOf[state] ^ (collects ? listOf[state] << 8 : 0)
             var i = kernelFrom[state]
             while i < kernelTo[state] {
                 hash = (hash &* 0x100000001B3) ^ pool[i]
@@ -347,6 +372,7 @@ final class RegexDfa {
     fn close(_ state: Int, _ next: Int) -> Bool {
         seenCount = 0
         closed.clear()
+        hits.clear()
         let flags = flagsOf[state]
         var matched = false
         var i = kernelFrom[state]
@@ -384,6 +410,10 @@ final class RegexDfa {
                         pc = program.ys[pc]
                     } else if op == opMatch {
                         matched = true
+                        if collects {
+                            hits.append(program.xs[pc])
+                        }
+
                         if !longest {
                             // Every thread still to follow is of lower priority.
                             stack.clear()
@@ -391,7 +421,7 @@ final class RegexDfa {
                         }
 
                         break
-                    } else if op == opSave || op == opMark || op == opCheck {
+                    } else if op == opSave {
                         pc = program.ys[pc]
                     } else {
                         break
@@ -431,8 +461,22 @@ final class RegexDfa {
             flags = flags | contextNewline
         }
 
-        let target = intern(flags & flagMask)
+        let target = intern(flags & flagMask, hits.isEmpty ? 0 : listOfHits())
         return packedRow(target) | (matched ? 1 : 0)
+    }
+
+    /// The number of the list of the patterns that have just matched.
+    fn listOfHits() -> Int {
+        hits.sort()
+        if let known = listNumbers[hits] {
+            return known
+        }
+
+        let number = lists.count
+        lists.append(hits)
+        listNumbers[hits] = number
+        seenIn.append(0)
+        return number
     }
 
     /// The state's row, shifted left twice, with whether it is a start state.
@@ -569,8 +613,12 @@ final class RegexDfa {
     /// (-1, -1) where there is none. Where such places are many and match
     /// nothing — so that a text could be read over and over — or the pattern
     /// says nothing of how it starts, what is left to be searched: from
-    /// where, and -1.
-    fn findByStarts(_ text: String, _ start: Int, _ end: Int, _ from: Int, _ leading: String, _ inner: RegexInner?, earliest: Bool = false) -> (Int, Int) {
+    /// where, and -1. Only the places before 'limit' are tried, if one is
+    /// given, which is where a character starts: where there is no match from
+    /// any, and there are more past it, from where to go on, and -2.
+    fn findByStarts(
+        _ text: String, _ start: Int, _ end: Int, _ from: Int, _ leading: String, _ inner: RegexInner?, earliest: Bool = false, limit: Int = .max
+    ) -> (Int, Int) {
         if tooMany {
             return (from, -1)
         }
@@ -578,19 +626,21 @@ final class RegexDfa {
         // How much reading past a place that matched nothing is let go on.
         var allowed = 64
         var at = from
+        let last = limit < end ? limit : end
         if let around = inner {
             while true {
-                let found = Runtime.findUtf8(text, at, end, around.needle, 0, 1)
+                let found = Runtime.findUtf8(text, at, last, around.needle, 0, 1)
                 if found < 0 {
-                    return (-1, -1)
+                    // A match of the next may start before the limit.
+                    return last < end ? (at, -2) : (-1, -1)
                 }
 
                 let first = around.before.findStart(text, start, end, found, limit: at)
                 if first >= 0 {
-                    let last = matchFrom(text, start, end, first, earliest)
-                    if last >= 0 {
+                    let matchEnd = matchFrom(text, start, end, first, earliest)
+                    if matchEnd >= 0 {
                         failures -= failures > 0 ? 1 : 0
-                        return (first, last)
+                        return (first, matchEnd)
                     }
 
                     allowed += 4 * (found - at) - (stoppedAt - found)
@@ -616,23 +666,24 @@ final class RegexDfa {
         while true {
             let before = at
             if prefixed {
-                let found = Runtime.findUtf8(text, at, end, leading, 0, leading.utf8Count)
+                let to = end - last < leading.utf8Count ? end : last + leading.utf8Count - 1
+                let found = Runtime.findUtf8(text, at, to, leading, 0, leading.utf8Count)
                 if found < 0 {
-                    return (-1, -1)
+                    return last < end ? (at > last ? at : last, -2) : (-1, -1)
                 }
 
                 at = found
             } else {
-                at = starts!.next(text, start, at, end)
-                if at >= end {
-                    return (-1, -1)
+                at = starts!.next(text, start, at, last)
+                if at >= last {
+                    return last < end ? (at, -2) : (-1, -1)
                 }
             }
 
-            let last = matchFrom(text, start, end, at, earliest)
-            if last >= 0 {
+            let matchEnd = matchFrom(text, start, end, at, earliest)
+            if matchEnd >= 0 {
                 failures -= failures > 0 ? 1 : 0
-                return (at, last)
+                return (at, matchEnd)
             }
 
             allowed += 4 * (at + 1 - before) - (stoppedAt - at)
@@ -791,6 +842,76 @@ final class RegexDfa {
         }
 
         return last
+    }
+
+    /// For what collects: notes each pattern that has a match in the text from
+    /// 'start' to 'end' that starts at or after 'from' as matched, or stops at
+    /// the first seen when 'earliest'.
+    fn collect(_ text: String, _ start: Int, _ end: Int, _ from: Int, earliest: Bool, _ matched: inout Bool[], _ matchedCount: inout Int) {
+        let bytes = text.utf8
+        if lists.count > 4096 {
+            lists = [[]]
+            listNumbers = [:]
+            seenIn = [0]
+            reset()
+        }
+
+        searches += 1
+        let classes = classOf
+        let width = stride
+        var row = startRow(flagMask == 0 ? 0 : from > start ? flagsOfCode(scalarBefore(text, from) & 0x1FFFFF) : contextStart, anchored: false) >> 2
+        var table = steps
+        var at = from
+        while at < end {
+            let byte = Int(bytes[at])
+            var packed = 0
+            if byte < 128 {
+                packed = table[row + classes[byte]]
+                if packed < 0 {
+                    table = []
+                    packed = asciiStep(row / width, byte)
+                    table = steps
+                }
+
+                at += 1
+            } else {
+                let scalar = scalarAt(text, at)
+                table = []
+                packed = wideStep(row / width, scalar & 0x1FFFFF)
+                table = steps
+                at += scalar >> 21
+            }
+
+            row = packed >> 2
+            if (packed & 1) != 0 {
+                let list = listOf[row / width]
+                if seenIn[list] != searches {
+                    seenIn[list] = searches
+                    note(lists[list], &matched, &matchedCount)
+                    if earliest || matchedCount == matched.count {
+                        return
+                    }
+                }
+            }
+        }
+
+        table = []
+        var last = atEnd[row / width]
+        if last < 0 {
+            last = close(row / width, -1) ? listOfHits() : 0
+            atEnd[row / width] = last
+        }
+
+        if last > 0 && seenIn[last] != searches {
+            note(lists[last], &matched, &matchedCount)
+        }
+    }
+
+    fn note(_ patterns: Int[], _ matched: inout Bool[], _ matchedCount: inout Int) {
+        for pattern in patterns where !matched[pattern] {
+            matched[pattern] = true
+            matchedCount += 1
+        }
     }
 
     /// Run backwards from 'from' with the reverse program, anchored there:

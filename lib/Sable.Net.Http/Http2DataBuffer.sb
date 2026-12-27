@@ -1,5 +1,6 @@
 module Sable.Net.Http
 
+import Sable.Concurrency
 import Sable.IO
 
 /// The DATA of an HTTP/2 stream as a body's reader has it, at either end of
@@ -80,5 +81,121 @@ package struct Http2DataBuffer {
         room[0..<count] = bytes[at..<at + count]
         at += count
         return count
+    }
+}
+
+/// Small DATA frames of a stream that came one after another and were not
+/// read yet, joined: one event of the stream has them all.
+@immutable
+package final class Http2JoinedData {
+    /// The bytes; none once they were taken.
+    let bytes: Mutex<U8[]?>
+
+    init(_ first: U8[]) {
+        bytes = Mutex(first)
+    }
+
+    /// The bytes put behind those here: false where those were taken, or
+    /// there would be too many, and nothing is done.
+    fn append(_ more: U8[]) -> Bool {
+        return bytes.withLock { held in
+            guard let count = held?.count, count + more.count <= Http2JoinedStreams.most else {
+                return false
+            }
+
+            held?.append(contentsOf: more)
+            return true
+        }
+    }
+
+    /// The bytes, taken by who reads their event: none is put behind them
+    /// from then on.
+    package fn take() -> U8[] {
+        return bytes.withLock { held in
+            let all = held ?? []
+            held = none
+            return all
+        }
+    }
+}
+
+/// How a DATA frame is queued for its stream's reader.
+package union Http2Queued {
+    /// By an event of its own.
+    AsItCame
+
+    /// By an event of bytes joined, which has it already.
+    Joined(Http2JoinedData)
+
+    /// With what is queued already.
+    WithTheLast
+}
+
+/// The DATA of a connection's streams that is joined before it is read. The
+/// windows bound its bytes, but each frame is kept as an array and an event,
+/// some eighty bytes for one of a byte. So a small frame that comes while
+/// many of its stream wait is put behind the one before it. A larger one is
+/// never copied, and a stream whose reader keeps up has nothing joined.
+package struct Http2JoinedStreams {
+    /// The fewest bytes of a frame that is always kept as it came.
+    static var fewest: Int => 1024
+
+    /// The most bytes joined: a frame's.
+    static var most: Int => 16384
+
+    /// How many frames of a stream wait to be read before any is joined.
+    static var spared: Int => 1024
+
+    /// What a stream's count of the events read has besides, once the stream
+    /// was let go of.
+    package static var letGo: Int => 1 << 62
+
+    /// The last joined of each stream, while nothing is queued after it.
+    var last: Dictionary<Int, Http2JoinedData> = Dictionary()
+
+    /// How many there are: most connections never have one, and are asked
+    /// for no more than this.
+    var count: Int = 0
+
+    package init() { }
+
+    /// Whether 'queue' is to be asked how a stream's next frame is queued,
+    /// where so many events of its DATA were: as it came, if not. It saves
+    /// the count of those read, which most streams never need.
+    package fn mayJoin(queued: Int) -> Bool {
+        return count > 0 || queued >= Http2JoinedStreams.spared
+    }
+
+    /// How the bytes of the stream are queued, after those of the calls
+    /// before, where so many events of its DATA were queued, and so many of
+    /// them read.
+    package mutating fn queue(_ bytes: U8[], of id: Int, queued: Int, read: Int) -> Http2Queued {
+        let isSmall = bytes.count < Http2JoinedStreams.fewest
+        if count > 0 {
+            if let joined = last[id] {
+                if isSmall && joined.append(bytes) {
+                    return .WithTheLast
+                }
+
+                forget(id)
+            }
+        }
+
+        if !isSmall || queued - (read & (Http2JoinedStreams.letGo - 1)) < Http2JoinedStreams.spared {
+            return .AsItCame
+        }
+
+        let joined = Http2JoinedData(bytes)
+        last[id] = joined
+        count += 1
+        return .Joined(joined)
+    }
+
+    /// The stream is over: nothing more of it is queued.
+    package mutating fn forget(_ id: Int) {
+        if count > 0 {
+            last[id] = none
+            count = last.count
+        }
     }
 }

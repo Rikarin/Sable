@@ -103,6 +103,214 @@ fn randomEditsAgreeWithAString() {
     }
 }
 
+// The same against an array, with texts long enough to be pieces of their
+// own, to be cut and to be joined (#3310, #3311).
+@test(arguments: [1, 2, 3, 4], ["ab", "aé語😀"])
+fn editsOfLongTextsAgreeWithAnArray(_ seed: Int, _ alphabet: String) {
+    var random = SeededRandomNumberGenerator(seed: U64(seed))
+    let letters = alphabet.toArray()
+    let builder = TextBuilder()
+    var model: Char[] = []
+    for step in 0..<600 {
+        // Mostly a few characters, now and then thousands.
+        let size = [0, 1, 1, 3, 40, 300, 2500, 9000][Int.random(in: 0..<8, using: &random)]
+        var added: Char[] = []
+        for _ in 0..<size {
+            added.append(letters[Int.random(in: 0..<letters.count, using: &random)])
+        }
+
+        let text = String(added)
+        let from = Int.random(in: 0..<model.count + 1, using: &random)
+        let to = min(from + [0, 1, 5, 700, 20_000][Int.random(in: 0..<5, using: &random)], model.count)
+        match Int.random(in: 0..<8, using: &random) {
+            case 0, 1 => {
+                builder.append(text)
+                model.append(contentsOf: added)
+            }
+            case 2 => {
+                builder.insert(text, at: from)
+                model.replaceSubrange(from..<from, with: added)
+            }
+            case 3 => {
+                builder.replace(from..<to, with: text)
+                model.replaceSubrange(from..<to, with: added)
+            }
+            case 4 => {
+                builder.remove(from..<to)
+                model.replaceSubrange(from..<to, with: [])
+            }
+            case 5 => {
+                let kept = max(0, model.count - size)
+                builder.truncate(to: kept)
+                model.removeLast(model.count - kept)
+            }
+            case 6 => {
+                if step % 7 == 0 {
+                    expect(builder.chunks.joined() == String(model))
+                }
+            }
+            case _ => {
+                // Beside each other, as a loop over a text sets them.
+                for at in from..<min(from + 20, model.count) {
+                    let character = letters[at % letters.count]
+                    expect(builder[at] == model[at])
+                    builder[at] = character
+                    model[at] = character
+                }
+            }
+        }
+
+        expect(builder.count == model.count)
+        if !model.isEmpty {
+            for at in [0, model.count / 2, model.count - 1] {
+                expect(builder[at] == model[at])
+            }
+        }
+    }
+
+    let text = String(model)
+    expect(builder.utf8Count == text.utf8Count)
+    expect(builder.chunks.count < 8 + text.utf8Count / 256)
+    expect(builder.build() == text)
+}
+
+fn min(_ a: Int, _ b: Int) -> Int => a < b ? a : b
+
+fn max(_ a: Int, _ b: Int) -> Int => a > b ? a : b
+
+// #3310: reading the last character and taking it off leave the buffer be.
+@test(arguments: ["ab", "é語", "x😀"])
+fn theEndIsReadAndTakenOffInPlace(_ text: String) {
+    let builder = TextBuilder()
+    let last = text.at(index: text.count - 1)
+    for i in 1...3000 {
+        builder.append(text)
+        expect(builder[builder.count - 1] == last)
+        builder.truncate(to: builder.count - 1)
+        expect(builder.count == i)
+    }
+
+    expect(builder.chunks.count == 1)
+    expect(builder.build() == String.fromChar(text.at(index: 0)).repeated(3000))
+
+    // Out of a piece too, and what is left of it goes on as the buffer.
+    let long = TextBuilder(text.repeated(50_000))
+    for _ in 0..<200 {
+        long.truncate(to: long.count - 1)
+    }
+
+    expect(long.chunks.count <= 2)
+    expect(long.build() == text.repeated(49_900))
+}
+
+// #3311
+@test(arguments: ["a", "é"])
+fn manyEditsMakeFewPieces(_ letter: String) {
+    let builder = TextBuilder(letter.repeated(40_000))
+    for i in 0..<40_000 {
+        builder[i] = 'b'
+    }
+
+    expect(builder.chunks.count < 100, "\(builder.chunks.count)")
+    expect(builder.build() == "b".repeated(40_000))
+    let grown = TextBuilder(letter.repeated(5000))
+    for i in 0..<5000 {
+        grown.insert("-", at: 2 * i)
+    }
+
+    expect(grown.chunks.count < 40, "\(grown.chunks.count)")
+    expect(grown.build() == ("-" + letter).repeated(5000))
+    for i in 0..<4999 {
+        grown.remove(i..<i + 1)
+    }
+
+    expect(grown.chunks.count < 20, "\(grown.chunks.count)")
+    expect(grown.build() == letter.repeated(4999) + "-" + letter)
+
+    // The end of it edited while more is added.
+    let ending = TextBuilder()
+    for _ in 0..<3000 {
+        ending.append(letter)
+        ending[0] = 'x'
+        expect(ending.chunks.count <= 4)
+    }
+}
+
+// #6488: the suffix is read over the pieces it is in, and none is joined.
+@test
+fn aSuffixIsReadWithoutJoiningAnything() {
+    let asked = TextBuilder()
+    let quiet = TextBuilder()
+    var model = ""
+    let long = "y".repeated(20_000)
+    for i in 0..<40 {
+        for builder in [asked, quiet] {
+            builder.append("é\(i)")
+        }
+
+        model += "é\(i)"
+        for suffix in ["", "\(i)", "yé\(i)", "xé\(i)", long + "é\(i)", "z" + long + "é\(i)", "é\(i + 1)"] {
+            expect(asked.hasSuffix(suffix) == model.hasSuffix(suffix), "\(i) \(suffix.utf8Count)")
+        }
+
+        for builder in [asked, quiet] {
+            builder.append(long)
+        }
+
+        model += long
+        expect(asked.hasSuffix(long) && asked.hasSuffix("\(i)" + long) && !asked.hasSuffix("z" + long))
+    }
+
+    expect(asked.hasSuffix(model) && !asked.hasSuffix("y" + model))
+    let count = asked.chunks.count
+    expect(count > 30 && count == quiet.chunks.count, "\(count) and \(quiet.chunks.count)")
+}
+
+fn middle(_ text: String, _ from: Int, _ to: Int) -> Substring {
+    return text[text.index(text.startIndex, offsetBy: from)..<text.index(text.startIndex, offsetBy: to)]
+}
+
+// #3312
+@test
+fn aPartOfATextIsAppendedAsItIs() {
+    let text = "aé語😀".repeated(40_000)
+    let builder = TextBuilder()
+    var expected = ""
+    for (from, to) in [(1, 3), (2, 2), (0, 0), (3, 400), (5, 100_001), (7, 9), (0, 160_000), (159_999, 160_000)] {
+        builder.append(middle(text, from, to))
+        builder.append("|")
+        expected += text.slice(from: from, to: to) + "|"
+        expect(builder.count == expected.count && builder.utf8Count == expected.utf8Count)
+    }
+
+    expect(builder.build() == expected)
+}
+
+@test(arguments: ['-', 'é', '語', '😀'], [0, 1, 7, 8, 9, 300, 16_383, 16_384, 100_000])
+fn aCharacterIsAppendedSoManyTimes(_ character: Char, _ count: Int) {
+    let builder = TextBuilder("a")
+    builder.append(repeating: character, count: count)
+    builder.append(repeating: 'b', count: 3)
+    let expected = "a" + String.fromChar(character).repeated(count) + "bbb"
+    expect(builder.count == count + 4 && builder.utf8Count == expected.utf8Count)
+    expect(builder.build() == expected)
+}
+
+@test
+fn aPartOfATextIsAppendedWithNothingAllocated() {
+    let builder = TextBuilder(capacity: 1000)
+    let part = middle("aé語😀", 1, 3)
+    let made = allocations(during: () => {
+        for _ in 0..<50 {
+            builder.append(part)
+            builder.append(repeating: '-', count: 3)
+        }
+    })
+
+    expect(made == 0, "\(made) allocations")
+    expect(builder.build() == "é語---".repeated(50))
+}
+
 @test
 fn manyPiecesAreGatheredIntoFewChunks() {
     let builder = TextBuilder(capacity: 16)

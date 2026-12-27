@@ -256,7 +256,7 @@ extension Binder {
                 return BoundError(node)
             }
 
-            return BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
+            return consumedSelf(node) ?? BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
         }
 
         error(.ERR_SelfOutsideType, node.span, "'self' is only available inside a type")
@@ -816,6 +816,12 @@ extension Binder {
                 return noSelfFor(syntax, functions[0], type)
             }
 
+            // So is 'helper(x)' in a 'consuming' method 'self.helper(x)', which
+            // may take it.
+            if receiver == none, containingType != none, functions.allSatisfy({ !$0.isStatic && $0.functionKind == .Ordinary }), let own = consumedSelf(syntax) {
+                receiver = own
+            }
+
             // In a closure, 'helper(x)' is 'self.helper(x)', and captures it.
             if receiver == none, let type = containingType, let closure = containingSymbol as? FunctionSymbol, Binder.isClosureSymbol(closure),
                 functions.allSatisfy({ !$0.isStatic && $0.functionKind == .Ordinary }) {
@@ -1009,11 +1015,30 @@ extension Binder {
         return BoundError(syntax, [superAccess])
     }
 
+    /// 'self' in a 'consuming' method, or in a closure or a local function in
+    /// one: what a 'consuming' parameter is. None anywhere else.
+    fn consumedSelf(_ syntax: SyntaxNode) -> BoundExpression? {
+        var symbol: Symbol? = containingSymbol
+        while let function = symbol, !(function is NamedTypeSymbol || function is ExtensionSymbol) {
+            if let own = (function as? FunctionSymbol)?.consumedSelf {
+                return BoundParameterAccess(syntax, own, narrowing(of: own))
+            }
+
+            symbol = function.containingSymbol
+        }
+
+        return none
+    }
+
     /// The 'self' a member of a type is reached through, its name written
     /// alone: what 'self' written there is, the enclosing type's, whichever
     /// type the member is declared in. A base class's, a protocol's or an
     /// array extension's own Self is not what a closure captures (#1768).
-    fn implicitSelf(_ syntax: SyntaxNode, _ containingType: NamedTypeSymbol) -> BoundSelfAccess {
+    fn implicitSelf(_ syntax: SyntaxNode, _ containingType: NamedTypeSymbol) -> BoundExpression {
+        if let own = consumedSelf(syntax) {
+            return own
+        }
+
         let selfType = enclosingType().map({ ownSelf($0) }) ?? Binder.selfTypeOf(containingType)
         return BoundSelfAccess(syntax, selfType, isMutable: selfIsMutable(containingType))
     }
@@ -1044,7 +1069,7 @@ extension Binder {
     fn visibleImported(_ name: String, _ hidden: inout Symbol?) -> Symbol[] {
         let (named, whole) = scope.imported(name)
         let seen = visible(named, &hidden)
-        return seen.isEmpty ? visible(whole, &hidden) : seen
+        return Visibility.nearest(seen.isEmpty ? visible(whole, &hidden) : seen, scope, compilation)
     }
 
     /// What the core, which is in scope everywhere, has of a name that this
@@ -1055,6 +1080,12 @@ extension Binder {
     }
 
     fn reportInaccessible(_ member: Symbol, _ syntax: SyntaxNode) {
+        if let made = member as? FunctionSymbol, Binder.isMemberwise(made), let field = unseenField(made, required: true), let type = made.containingSymbol {
+            let ours = Visibility.moduleOf(type) === containingSymbol.containingModule
+            error(.ERR_NotAccessible, syntax.span, "the memberwise initializer of '\(type.name)' takes '\(field.name)', which is \(Visibility.describe(field, field.declaredAccessibility)), so it is not seen here: declare \(ours ? "an 'init'" : "a 'public init'") in '\(type.name)'")
+            return
+        }
+
         error(.ERR_NotAccessible, syntax.span, "\(Binder.unseenName(member)) is \(Visibility.describe(member, member.declaredAccessibility))")
     }
 
@@ -1073,6 +1104,11 @@ extension Binder {
     }
 
     fn isAccessible(_ member: Symbol) -> Bool {
+        // The type is seen: a memberwise initializer is where its fields are.
+        if member.isSynthesized, let made = member as? FunctionSymbol, Binder.isMemberwise(made) {
+            return unseenField(made, required: true) == none
+        }
+
         return isAccessible(member, member.declaredAccessibility)
     }
 
@@ -1105,7 +1141,7 @@ extension Binder {
     fn meant(_ members: Symbol[], _ at: SyntaxNode) -> Symbol? {
         var chosen = members[0]
         for other in members where Visibility.areRivals(chosen, other) && !(other is FunctionSymbol) {
-            guard let own = Visibility.ownOf(chosen, other, scope) else {
+            guard let own = Visibility.ownOf(chosen, other, scope, compilation) else {
                 diagnosticBag.add(Visibility.givenTwice(chosen, other, at.span))
                 return none
             }

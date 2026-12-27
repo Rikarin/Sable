@@ -53,7 +53,15 @@ static int capture_frames(void **frames, int capacity) {
 }
 
 static void name_frame(void *frame, char *text, size_t size) {
+    name_frame_placed(frame, text, size, NULL);
+}
+
+static void name_frame_placed(void *frame, char *text, size_t size, FramePlace *place) {
     (void)symbol_demangle; // no symbols to read back
+    if (place != NULL) {
+        memset(place, 0, sizeof *place);
+    }
+
     snprintf(text, size, "%p", frame);
 }
 
@@ -69,8 +77,12 @@ static bool copy_if_mapped(void *to, const void *from, size_t size) {
     return true;
 }
 
-static void each_thread_frames(void (*told)(void **frames, int count)) {
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
     (void)told;
+}
+
+__attribute__((unused)) static void serves_tool(bool serves) {
+    (void)serves;
 }
 
 _Noreturn static void stop_at_once(int status) {

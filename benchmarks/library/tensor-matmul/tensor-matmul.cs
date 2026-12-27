@@ -7,12 +7,14 @@ using System.Numerics.Tensors;
 // the same loops a Tensor's Add and Multiply make, over spans; broadcast-tensor
 // is the Tensor<T> itself, its Add broadcasting and its Multiply in place.
 // stack is the same product for each pair, max TensorPrimitives' Max and
-// IndexOfMax, and gathered a copy of each row's span.
+// IndexOfMax, max-axis TensorPrimitives' Max of each row and the best so far and
+// a loop for the places, and gathered a copy of each row's span.
 [Benchmark("library/tensor-matmul", "matmul")]
 [Benchmark("library/tensor-matmul", "broadcast")]
 [Benchmark("library/tensor-matmul", "broadcast-tensor")]
 [Benchmark("library/tensor-matmul", "stack")]
 [Benchmark("library/tensor-matmul", "max")]
+[Benchmark("library/tensor-matmul", "max-axis")]
 [Benchmark("library/tensor-matmul", "gathered")]
 static class LibraryTensorMatmul {
     public static Func<string> Setup(string name) =>
@@ -21,6 +23,7 @@ static class LibraryTensorMatmul {
             "broadcast" => Broadcast(),
             "stack" => Stack(),
             "max" => Greatest(),
+            "max-axis" => GreatestOfColumns(),
             "gathered" => Gathered(),
             _ => BroadcastTensor(),
         };
@@ -95,6 +98,34 @@ static class LibraryTensorMatmul {
         }
 
         return () => $"{(long)TensorPrimitives.Max(t)} {TensorPrimitives.IndexOfMax(t)}";
+    }
+
+    static Func<string> GreatestOfColumns() {
+        var t = new float[1_000_000];
+        for (var i = 0; i < t.Length; i++) {
+            t[i] = i * 7919L % 999983;
+        }
+
+        return () => {
+            var values = new ReadOnlySpan<float>(t, 0, 1000).ToArray();
+            for (var r = 1; r < 1000; r++) {
+                TensorPrimitives.Max(values, new ReadOnlySpan<float>(t, r * 1000, 1000), values);
+            }
+
+            var best = new ReadOnlySpan<float>(t, 0, 1000).ToArray();
+            var places = new long[1000];
+            for (var r = 1; r < 1000; r++) {
+                var row = new ReadOnlySpan<float>(t, r * 1000, 1000);
+                for (var c = 0; c < row.Length; c++) {
+                    if (best[c] < row[c]) {
+                        best[c] = row[c];
+                        places[c] = r;
+                    }
+                }
+            }
+
+            return $"{(long)(values[17] + values[999])} {places[17] + places[999]}";
+        };
     }
 
     static Func<string> Gathered() {

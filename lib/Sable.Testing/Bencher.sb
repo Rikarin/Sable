@@ -47,7 +47,32 @@ public class Bencher {
 
     public init(_ name: String, _ settings: BenchSettings = BenchSettings()) {
         self.name = name
-        self.schedule = BenchSchedule(settings)
+        var measured = settings
+        if measured.usesProcessorTime && measured.processorStep == 0 {
+            measured.processorStep = Bencher.processorStep()
+        }
+
+        self.schedule = BenchSchedule(measured)
+    }
+
+    // How far processor time moves at once: from one change of it to the
+    // next, or 0 where it has none in a while.
+    static fn processorStep() -> Int {
+        let end = Runtime.monotonicNanoseconds() + 200_000_000
+
+        fn next(_ from: Int) -> Int {
+            while Runtime.monotonicNanoseconds() < end {
+                let now = Runtime.measurement(0)
+                if now != from {
+                    return now
+                }
+            }
+
+            return from
+        }
+
+        let begun = next(Runtime.measurement(0))
+        return next(begun) - begun
     }
 
     /// What 'iterate' measured; none until it has.
@@ -60,7 +85,7 @@ public class Bencher {
             return BenchMeasurement(
                 name: name, samples: schedule.samples, wallOverhead: schedule.overhead(processor: false),
                 processorOverhead: schedule.overhead(processor: true), memory: memory ?? BenchMemory(), counters: counters, check: checked,
-                operations: max(operationsPerIteration, 1), bytes: bytesPerIteration, items: itemsPerIteration
+                operations: max(operationsPerIteration, 1), bytes: bytesPerIteration, items: itemsPerIteration, isCut: schedule.isCut
             )
         }
     }
@@ -126,7 +151,9 @@ public class Bencher {
     /// As 'iterate', each iteration given a value of its own that 'setup'
     /// makes, and 'cleanup' is given after it, neither of them timed. The
     /// values are made 'batch' at a time, all of them alive at once: fewer
-    /// for large ones.
+    /// for large ones. Where a setup takes much longer than the body, a
+    /// sample has fewer iterations, so that the benchmark ends in a time
+    /// (`BenchSettings.budgetNanoseconds`), and the report says so.
     ///
     /// ```sable
     /// let b = Bencher("sorted", .quick)
@@ -145,6 +172,7 @@ public class Bencher {
         let empty = blackBox({ (value: inout T) in })
         var last: R? = none
         while schedule.phase != .Done {
+            let begun = Runtime.monotonicNanoseconds()
             var left = schedule.iterations
             let overhead = schedule.phase == .Overhead
             while left > 0 {
@@ -175,7 +203,7 @@ public class Bencher {
                 }
             }
 
-            finish()
+            finish(whole: Runtime.monotonicNanoseconds() - begun)
         }
 
         return last!
@@ -193,6 +221,7 @@ public class Bencher {
         let body = blackBox(body)
         var last: R? = none
         while schedule.phase != .Done {
+            let begun = Runtime.monotonicNanoseconds()
             var left = schedule.iterations
             let overhead = schedule.phase == .Overhead
             while left > 0 {
@@ -217,7 +246,7 @@ public class Bencher {
                 }
             }
 
-            finish()
+            finish(whole: Runtime.monotonicNanoseconds() - begun)
         }
 
         return last!
@@ -250,8 +279,8 @@ public class Bencher {
         }
     }
 
-    // The run is over.
-    fn finish() {
+    // The run is over, having taken so long with what is not measured of it.
+    fn finish(whole: Int = 0) {
         if schedule.phase == .Memory {
             memory = memoryTotal.divided(by: F64(schedule.iterations))
         } else if schedule.phase == .Counters && (instructions >= 0 || cycles >= 0) {
@@ -259,7 +288,7 @@ public class Bencher {
             counters = BenchCounters(instructions: instructions < 0 ? -1.0 : F64(instructions) / count, cycles: cycles < 0 ? -1.0 : F64(cycles) / count)
         }
 
-        schedule.record(wall: F64(wall), processor: F64(processor))
+        schedule.record(wall: F64(wall), processor: F64(processor), whole: F64(whole))
         wall = 0
         processor = 0
     }

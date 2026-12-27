@@ -309,6 +309,9 @@ shown to be no part of one, not for silencing it.
 | `x: inout T` | changes it | `f(&x)` |
 | `x: consuming T` | keeps it, or ends it | `f(move x)` |
 
+A method says the same of `self`: `fn` reads it, `mutating fn` changes it, and
+`consuming fn` keeps it or ends it, as `close()` and `unwrap()` do.
+
 **A resource is a `@noncopy` struct.** A file, a lock, a GPU texture, a
 subscription or a transaction exists once. `@noncopy` makes a second owner a
 compile error, and so is using it after it was given away. `deinit` runs on

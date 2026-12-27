@@ -168,6 +168,22 @@ fn escapedTextIsOneAllocationOfTheRoomItTakes(_ context: EscapeContext) {
     }
 }
 
+// #3312
+@test(arguments: [EscapeContext.Html, .JavaScript, .Url, .Css])
+fn aPartOfATextIsEncodedAsATextIs(_ context: EscapeContext) {
+    let encoder = TextEncoder(context, allowing: [.basicLatin, .latin1Supplement])
+    let text = "aé<語😀&" + "b".repeated(300) + "é\"'/ é"
+    for (from, to) in [(0, text.count), (1, 2), (1, 4), (2, 5), (4, 306), (6, 100), (3, 3), (5, text.count)] {
+        let part = text[text.index(text.startIndex, offsetBy: from)..<text.index(text.startIndex, offsetBy: to)]
+        let expected = encoder.encode(text.slice(from: from, to: to))
+        expect(encoder.encode(part) == expected)
+        expect(encoder.encode(part).count == expected.count)
+        let builder = TextBuilder("é")
+        encoder.encode(part, into: builder)
+        expect(builder.count == 1 + expected.count && builder.build() == "é" + expected)
+    }
+}
+
 @test
 fn aBuilderIsWrittenInto() {
     let builder = TextBuilder()
@@ -379,4 +395,56 @@ fn repeated(_ piece: String, _ count: Int) -> String {
     }
 
     return builder.build()
+}
+
+@test
+fn whatIsWrittenAsItIsIsByItsCategory() {
+    // Every code point, by the general category Char has from its own table.
+    let html = TextEncoder(.Html, allowing: [.all])
+    var wrong: String[] = []
+    for code in 0x80..<0x110000 {
+        guard let character = Char.fromCodePoint(value: code) else {
+            continue
+        }
+
+        let isSafe = match character.generalCategory {
+            case .Control, .Format, .LineSeparator, .ParagraphSeparator, .Surrogate, .PrivateUse, .Unassigned => false
+            default                                                                                           => true
+        }
+
+        if html.allows(character) != isSafe && wrong.count < 5 {
+            wrong.append("\(code:X)")
+        }
+    }
+
+    expect(wrong == [])
+}
+
+@test
+fn aTextIsEscapedAsEachOfItsCharactersIs() {
+    // The settings' ranges are searched where the text leaves one: short
+    // ranges and gaps, their first and last, in any order.
+    let settings = Gen.element(of: ["ěš", "čřž", "а-я", "日", "ü"] as String[]).array(count: 0...4)
+    let texts = Gen.element(of: ["a", "<", "ď", "ě", "ę", "š", "Š", "č", "ř", "ž", "а", "я", "ѐ", "日", "旦", "ü", "ý", "😀", "\u{AD}", "\u{2028}", "\u{E000}"] as String[])
+    forAll(settings, texts.array(count: 0...20).map { $0.joined() }, cases: 300) { allowed, text in
+        var given = TextEncoderSettings(allowing: [.basicLatin])
+        for piece in allowed {
+            given.allow(charactersIn: piece)
+        }
+
+        given.allow(UnicodeRange(first: 0x430, length: 0x20))
+        for context in [.Html, .JavaScript, .Url, .Css] as EscapeContext[] {
+            let encoder = TextEncoder(context, allowing: given)
+            var each = ""
+            for character in text {
+                each += encoder.encode(.fromChar(character))
+                expect(encoder.allows(character) == (encoder.firstToEncode(String.fromChar(character)) == none))
+            }
+
+            expect(encoder.encode(text) == each)
+            var bytes: U8[] = []
+            _ = encoder.encode(utf8: text.utf8Bytes(), into: &bytes)
+            expect(.fromUtf8Lossy(bytes) == each)
+        }
+    }
 }

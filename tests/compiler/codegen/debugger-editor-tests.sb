@@ -4,15 +4,17 @@
 // (#1187), and expressions and breakpoints' conditions in Sable (#1174).
 // Through lldb's command line, and at the end through lldb-dap.
 //=== a-breakpoint-on-one-name-stops-at-every-throw
-//@ run: debug {file} --batch -o "b sable_will_throw" -o run -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c'
+//@ run: debug {file} --batch -o "b sable_will_throw" -o run -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'script print("hidden: %s" % sable_lldb.ThrowRecognizer().should_hide(lldb.frame))' -o 'c'
 //@ requires: lldb:python
-//@ stderr: grep -o Traceback.*
-//@ view: grep -o \(Thrown\.\w+(?: \*)?\) error = [^{\n]*?(?= \{|\n|0x)|(?<=`)Thrown\.[^\n]*?\.sb:\d+|exited with status = 0|Traceback
+//@ stderr: grep -o Traceback.*|AttributeError.*
+//@ view: grep -o \(Thrown\.\w+(?: \*)?\) error = [^{\n]*?(?= \{|\n|0x)|(?<=`)Thrown\.[^\n]*?\.sb:\d+|^hidden: \w+|exited with status = 0|Traceback|AttributeError.*
 // Each 'throw' of a build with debug information first calls a runtime
 // function that does nothing, with the error: a typed throw, one of 'any
 // Error', of a value of no bytes (a pointer to it), in a generic function, in
 // an async one. The frame above is the line that throws, and 'error' what it
 // throws. An error a 'try' passes on ('typed' through 'untyped') stops once.
+// Some lldbs ask what recognizes the frame whether to hide it, and write an
+// error where it has no answer (#6470).
 module Thrown
 
 struct Refused: Error {
@@ -257,6 +259,178 @@ fn main() async {
     print("\(direct) \(words.count)")
     print(await task.value)
 }
+//=== the-callers-in-a-package-compiled-in-parts-are-listed
+//@ steps
+//@ env: SABLE_WORKERS=0
+//@ requires: lldb:python
+//@ stderr: grep -o Traceback.*
+//@ timeout: 300
+// Each part of a package is an object file with the types of its own code
+// (#6464): on macOS, where lldb reads each object file by itself, it gave the
+// types of the first alone, and the callers had no line and no variables.
+sable debug --batch -o "b leaf.sb:6" -o run -o sable-async -o "sable-eval --call 0 n" -o "sable-eval --call 1 half" -o "sable-eval --call 2 name" -o "sable-eval --call 3 words" -o c | grep -o (?m)^(?:the program's|task ).*:$|^\x20\x20\d+: .*|\{\"expression.*|exited with status = 0|Traceback
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "parts",
+    version: "1.0.0",
+}
+//--- src/main.sb
+module Parts
+
+@main
+fn main() async {
+    let words = ["one", "two"]
+    let outer = Outer()
+    print("\(await outer.call("hello") + words.count)")
+}
+//--- src/outer.sb
+module Parts
+
+import Parts.Middle
+
+public final class Outer {
+    var count = 0
+
+    init() { }
+
+    fn call(_ name: String) async -> Int {
+        count += 1
+        return await middle(name.count) + count
+    }
+}
+//--- src/Middle/middle.sb
+module Parts.Middle
+
+import Parts.Leaf
+
+public fn middle(_ n: Int) async -> Int {
+    let half = n / 2
+    return await leaf(half) + half
+}
+//--- src/Leaf/leaf.sb
+module Parts.Leaf
+
+public fn leaf(_ n: Int) async -> Int {
+    let box = "n is \(n)"
+    await Task.yield()
+    return n + box.count
+}
+//=== what-an-async-closure-captured-is-there-after-an-await
+//@ env: SABLE_WORKERS=0
+//@ run: debug {file} --batch -o "b what-an-async-closure-captured-is-there-after-an-await.sb:9" -o "b what-an-async-closure-captured-is-there-after-an-await.sb:20" -o "b what-an-async-closure-captured-is-there-after-an-await.sb:33" -o run -o sable-async -o 'sable-eval --call 1 count' -o 'sable-eval --call 1 name' -o 'sable-eval --call 1 seen' -o 'sable-eval --call 1 self' -o 'sable-eval --call 1 got' -o 'sable-async --json' -o c -o 'frame variable' -o 'sable-eval count' -o 'sable-eval name' -o 'sable-eval seen' -o 'sable-eval got + count' -o c -o c -o 'sable-eval kept' -o 'sable-eval count' -o c
+//@ requires: lldb:python
+//@ stderr: grep -o Traceback.*
+//@ view: grep -o (?m)^(?:the program's|task ).*:$|^\x20\x20\d+: .*|\{\"expression.*|"name": "\w+", "expression"[^}]*|^\(\w[^\n]*?\) \w+ = [^\n]*|exited with status = 0|Traceback
+// What a closure captured is in its context, which the frame of an async one
+// has (#6465): by value, by reference (a 'var'), and 'self'; while it waits,
+// and in its own frame once it goes on. A local that has the name of one hides
+// it.
+module Captured
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n + 1
+}
+
+final class Counter {
+    var start = 40
+
+    fn run(_ name: String) async -> Int {
+        let count = name.count
+        var seen = 1
+        let step = { () async -> Int in
+            let got = await work(count + self.start)
+            seen += got
+            return got + count + name.count + seen
+        }
+        return await step() + seen
+    }
+}
+
+fn twice<T>(_ count: Int, _ value: T) async -> T {
+    let step = { () async -> T in
+        let kept = await work(count)
+        do {
+            let count = "inner"
+            await Task.yield()
+            _ = count.count + kept
+        }
+        return value
+    }
+    return await step()
+}
+
+@main
+fn main() async {
+    print("\(await Counter().run("hello"))")
+    print(await twice(3, "text"))
+}
+//=== a-union-of-one-case-that-holds-something-shows-its-case
+//@ run: debug {file} --batch -o "b a-union-of-one-case-that-holds-something-shows-its-case.sb:55" -o "b sable_will_throw" -o run -o 'frame variable' -o 'sable-eval bad' -o 'sable-eval empty' -o 'sable-eval bad.why' -o 'p bad' -o 'p empty' -o 'sable-eval maybe' -o 'sable-eval many' -o 'sable-eval held.box.n' -o 'sable-eval nested' -o c -o 'frame variable' -o 'sable-eval error' -o 'p error' -o c -o 'frame variable' -o 'sable-eval error' -o c -o 'frame variable' -o 'sable-eval error' -o c -o 'frame variable' -o 'sable-eval error' -o c -o 'frame variable' -o 'sable-eval error' -o c
+//@ requires: lldb:python
+//@ stderr: grep -o Traceback.*
+//@ view: grep -o (?m)(?<=\(lldb\) )p \w+\n\([^\n]*|(?<=\(lldb\) )frame variable\n\([^\n]*? error = [^\n]*|^\(\w(?!ldb)[^\n]*?\) \w+ = [^\n]*|^\x20\x20\[[^\n]* = [^\n]*|\{\"expression.*|exited with status = 0|Traceback
+// A union of an empty case and one that holds a String or an object is a
+// pointer, and was shown as what it points to alone (#6469). Beside them
+// those whose payload leaves no value to spare, or another's.
+module Unions
+
+@immutable
+final class Box {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+union ParseError: Error {
+    Empty
+    Bad(why: String)
+}
+
+union Wide: Error { Low(code: Int), High(code: Int), Lost }
+
+union Text { Plain(String), Missing }
+union Held: Error { Nothing, One(box: Box) }
+union Many: Error { Nobody, Some(Int[]) }
+union Maybe { Unknown, Known(Int?) }
+union MaybeText { Unknown, Known(String?) }
+union Flag { Unset, Set(Bool) }
+union Tree { Leaf, Node(value: Int, next: Tree) }
+
+fn fail(_ n: Int) throws {
+    match n {
+        case 0 => throw ParseError.Bad(why: "x")
+        case 1 => throw ParseError.Empty
+        case 2 => throw Held.One(box: Box(7))
+        case 3 => throw Wide.High(code: 9)
+        default => throw Held.Nothing
+    }
+}
+
+@main
+fn main() {
+    let bad = ParseError.Bad(why: "x")
+    let empty = ParseError.Empty
+    let plain = Text.Plain("w")
+    let missing = Text.Missing
+    let held = Held.One(box: Box(4))
+    let nothing = Held.Nothing
+    let list = Many.Some([1, 2])
+    let nobody = Many.Nobody
+    let known = Maybe.Known(none)
+    let unknown = MaybeText.Unknown
+    let flag = Flag.Set(true)
+    let maybe: ParseError? = bad
+    let none1: ParseError? = none
+    let many = [bad, empty]
+    let nested = Tree.Node(value: 1, next: .Node(value: 2, next: .Leaf))
+    let leaf = Tree.Leaf
+    print("\(bad) \(empty) \(plain) \(missing) \(held) \(nothing) \(list) \(nobody) \(known) \(unknown) \(flag) \(maybe) \(none1) \(many) \(nested) \(leaf)")
+    for i in 0..<5 {
+        try? fail(i)
+    }
+}
 //=== an-editor-asks-through-lldb-dap
 //@ steps
 //@ requires: lldb:python lldb-dap
@@ -409,6 +583,8 @@ with open(path, encoding="utf-8") as text:
     print("line %d: %s" % (library["line"], text.read().split("\n")[library["line"] - 1].strip()))
 ask("continue", threadId=thread)
 frames()
+written = [found["body"].get("output", "") for found in events if found["type"] == "event" and found["event"] == "output"]
+print("errors of the plugin's:", [text for text in written if "Error" in text or "Traceback" in text])
 ask("disconnect", terminateDebuggee=True)
 adapter.kill()
 //=== a-condition-on-two-strings-stops-where-they-are-equal

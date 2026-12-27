@@ -282,7 +282,7 @@ extension SilInterpreter {
                 for p in 0..<child.pumps.count {
                     let pump = child.pumps[p]
                     if pump.kept {
-                        (pump.errors ? errorOutput : output).append(.fromUtf8Lossy(child.gathered[p]))
+                        (pump.errors ? errorOutput : output).append(bytes: child.gathered[p])
                     }
 
                     pump.pipe.close()
@@ -728,11 +728,14 @@ extension SilInterpreter {
         // What each stream is: a stream to inherit is a pipe here, read and
         // printed, and standard input inherited is at its end.
         let names = try textsOf(operands[5])
+        try refuseStart(flags, names)
         let kinds = [flags & 3, (flags >> 2) & 3, (flags >> 4) & 3]
         var files = ["", "", ""]
         // That the first argument says which are given unquoted (32768) goes
-        // with the arguments, as they are.
-        var spawned = flags & 32768
+        // with the arguments, as they are; a session of its own (1024), no
+        // window (2048), and what of 'files' comes after the streams' (4096,
+        // and the account of 8192, whose password is given apart) as well.
+        var spawned = flags & (32768 | 1024 | 2048 | 4096)
         for i in 0..<3 {
             var kind = kinds[i]
             if kind == 3 {
@@ -744,7 +747,13 @@ extension SilInterpreter {
             spawned |= kind << (2 * i)
         }
 
-        let native = started(program, arguments, environment, spawned, directory, files)
+        if (flags & 4096) != 0 {
+            files.append(contentsOf: names[3..<8])
+        }
+
+        let native = (flags & 8192) != 0
+            ? try startedAs(program, arguments, environment, spawned | 8192, directory, files, names)
+            : started(program, arguments, environment, spawned, directory, files)
         if native == 0 {
             return 0
         }
@@ -771,6 +780,58 @@ extension SilInterpreter {
         nextSocket += 1
         children[nextSocket] = child
         return nextSocket
+    }
+
+    /// Traps for what a program is started with that is not passed on: the
+    /// flags as runtime/process.c's 'sable_process_spawn' has them.
+    fn refuseStart(_ flags: Int, _ files: String[]) throws(SilTrap) {
+        let streams = ["input", "output", "error"]
+        for i in 0..<3 {
+            if (flags & (128 << i)) != 0 && (flags & 16384) == 0 {
+                throw SilTrap("a program is started with a pipe's end as its standard \(streams[i]), which the interpreter does not have; build the program to run it")
+            }
+        }
+
+        if (flags & 16384) != 0 {
+            throw SilTrap("a program is started in a terminal of its own, which the interpreter does not have; build the program to run it")
+        }
+
+        if sandbox != none {
+            if (flags & 8192) != 0 || (flags & 4096) != 0 && !(files[4].isEmpty && files[5].isEmpty) {
+                throw SilTrap("a build script may not start a program as another user")
+            }
+
+            if (flags & 1024) != 0 {
+                throw SilTrap("a build script may not start a program detached from it")
+            }
+        }
+    }
+
+    /// 'started' as the account whose name, whose password's address and
+    /// whose password's length are the last of 'names'. The password is in
+    /// the interpreter's memory, so it is copied for the runtime, which
+    /// zeroes what it is given; the program's own is zeroed here.
+    fn startedAs(_ program: String, _ arguments: String[], _ environment: String[]?, _ flags: Int, _ directory: String, _ files: String[], _ names: String[]) throws(SilTrap) -> Int {
+        guard names.count >= 11, let address = names[9].toInt(), let count = names[10].toInt() else {
+            throw SilTrap("a program is started as an account with no password's address")
+        }
+
+        let (block, at) = try rawRange(address, count + 1)
+        var password: U8[] = []
+        password.reserveCapacity(count + 1)
+        for i in at..<at + count {
+            password.append(block.bytes[i])
+            block.bytes[i] = 0
+        }
+
+        password.append(0)
+        return password.withMutablePointer { start in
+            var all = files
+            all.append(names[8])
+            all.append("\(start.address)")
+            all.append("\(count)")
+            return self.started(program, arguments, environment, flags, directory, all)
+        }
     }
 
     fn signals(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {

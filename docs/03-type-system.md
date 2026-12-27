@@ -133,6 +133,10 @@ conformance is of. The checker and the code generator ask one rule
   the caller still has the value, and destroys it. (An initializer owns what it
   is given either way.) An override's parameters are
   `inout`, `out` and `consuming` exactly where the base's are (S3065);
+- it is `consuming` where the requirement is not only for a type that can be
+  copied, whose copy it takes. A member that only borrows `self` meets a
+  `consuming` requirement of any type: a call through the protocol takes the
+  value all the same, and ends it after;
 - a closure parameter of it is `@escaping` or `@Sendable` only where the
   requirement's is, and so for an override (S3210). A property that can be set
   through the protocol is not met by a `@Sendable` one;
@@ -651,6 +655,12 @@ beside `extension Box where T: ~Copyable`), a call on a copyable element
 takes the second, which asks more of it, and a call on a move-only one the
 first, written for it.
 
+An extension that asks something of the parameter and does not say `~Copyable` is
+for copyable types alone, so its members use the parameter as one: in
+`extension Box where T: Hashable`, a `T` may be copied, put in a `Set<T>` and
+given to any generic function, and a `Box<File>` has none of them, whatever `File`
+conforms to. `extension Box where T: Hashable, T: ~Copyable` is for both.
+
 ### Types as values
 
 `T.self` is the type `T` as a value, of the metatype `T.Type`, whose one
@@ -969,7 +979,10 @@ The subtyping relation is deliberately small:
 Function variance applies each rule above to the parts: a parameter the
 other way round from the result, and a function type inside another by the
 same rule, so `(() -> Animal) -> ()` is a `(() -> Dog) -> ()` but not the
-reverse. An `inout` parameter is invariant. It composes with the effects:
+reverse. An `inout` parameter is invariant. A `(File) -> Int` is a
+`(consuming File) -> Int`, which ends the file after the call, and the other way
+round where the parameter's type can be copied, which it then is.
+It composes with the effects:
 a `(Animal) throws(E) -> Dog` is an `async (Dog) throws -> Animal?`. A
 function that throws an error of any other type is not one, even where the
 error wanted is `From` it, nor is one with a bare `throws` where `throws(E)`
@@ -1063,7 +1076,9 @@ collection of `Char` at `String.Index`, `Comparable` and `Hashable`, that
 gives itself as a `Substring` (`asSubstring`, a String's whole) and cuts a
 range of itself as its own kind (`piece`). Searching (through `Pattern`,
 whose requirements look inside a `Substring`), splitting, trimming,
-prefixes and parsing are written once over it, and the cuts give back the
+prefixes, parsing, case (`lowercased()`, `equals(_:ignoringCase:)`,
+`compare(_:options:)`), `isAscii`, `utf16` and `scalars` are written once
+over it, and the cuts give back the
 text's own kind: a String's `split` is Strings, each copied; a Substring's
 is Substrings of the same string, none copied. A Substring equals, orders
 as and hashes as the String of its scalars, of whatever string, so:
@@ -1071,9 +1086,17 @@ as and hashes as the String of its scalars, of whatever string, so:
 - a `[String: V]` is looked up by a Substring without making a String
   (`Dictionary+Substring.sb`: the table is probed with the piece's hash and
   its keys compared with the piece's bytes);
+- `piece + text`, either way round, is a String in one allocation, and
+  `text += piece` adds the piece where the text is, as `text += text` does;
 - `Parsable.parse` takes any `StringProtocol`, and the numbers read a piece
   where it lies — an integer, or a float's digits, cut from a line parse
   with no allocation.
+
+`utf8` is each type's own: a String's view reads the string from its start,
+as it always did, and a Substring's `Substring.Utf8View` counts its bytes
+from the piece's. One view for both would keep two bounds more, and check
+them, wherever a String's bytes are read; generic code writes
+`text.asSubstring.utf8`.
 
 A piece is read through forms of a string's calls over a range of its
 bytes: compared and searched, from either end, in Sable (`Runtime`'s

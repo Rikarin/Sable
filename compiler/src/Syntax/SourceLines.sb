@@ -33,6 +33,13 @@ public final class SourceLines {
 
     let starts: Int[]
 
+    /// How many UTF-16 units are before each 'block'th byte, so that a
+    /// column is a subtraction however long its line is; empty where every
+    /// character is ASCII, a unit a byte.
+    let unitsBefore: Int[]
+
+    static let block = 64
+
     public init(_ text: String) {
         SourceLines.made.add(1)
         self.text = text
@@ -40,8 +47,10 @@ public final class SourceLines {
         let bytes = text.utf8
         let count = bytes.count
         var i = 0
+        var all: U8 = 0
         while i < count {
             let byte = bytes[i]
+            all |= byte
             if byte == 0x0D {
                 if i + 1 < count && bytes[i + 1] == 0x0A {
                     i += 1
@@ -56,6 +65,24 @@ public final class SourceLines {
         }
 
         self.starts = starts
+        var unitsBefore: Int[] = []
+        if all >= 0x80 {
+            unitsBefore.reserveCapacity(count / SourceLines.block + 1)
+            var units = 0
+            for at in 0..<count {
+                if at % SourceLines.block == 0 {
+                    unitsBefore.append(units)
+                }
+
+                units += SourceLines.units(bytes[at])
+            }
+
+            if count % SourceLines.block == 0 {
+                unitsBefore.append(units)
+            }
+        }
+
+        self.unitsBefore = unitsBefore
     }
 
     /// The text of a span.
@@ -72,6 +99,28 @@ public final class SourceLines {
     /// The offset a line, from 0, starts at.
     public fn lineStart(_ line: Int) -> Int {
         return starts[line]
+    }
+
+    /// The UTF-16 units of the character a byte starts; none where it goes
+    /// on with one.
+    @inline(always)
+    static fn units(_ byte: U8) -> Int => (byte & 0xC0) == 0x80 ? 0 : (byte >= 0xF0 ? 2 : 1)
+
+    /// How many UTF-16 units are before an offset in the text, and how many
+    /// bytes were read to find it, for the tests.
+    fn units(before offset: Int) -> (units: Int, read: Int) {
+        if unitsBefore.isEmpty {
+            return (units: offset, read: 0)
+        }
+
+        let bytes = text.utf8
+        let from = offset / SourceLines.block
+        var units = unitsBefore[from]
+        for at in from * SourceLines.block..<offset {
+            units += SourceLines.units(bytes[at])
+        }
+
+        return (units: units, read: offset - from * SourceLines.block)
     }
 
     /// GetLinePosition: the line, from 1, and the column, from 1, in UTF-16
@@ -103,17 +152,11 @@ public final class SourceLines {
             index = 0
         }
 
-        let bytes = text.utf8
-        let end = offset.min(other: bytes.count)
+        let end = offset.min(other: text.utf8Count)
+        let start = starts[index]
         var column = 1
-        var at = starts[index]
-        while at < end {
-            let byte = bytes[at]
-            if (byte & 0xC0) != 0x80 {
-                column += byte >= 0xF0 ? 2 : 1
-            }
-
-            at += 1
+        if end > start {
+            column += units(before: end).units - units(before: start).units
         }
 
         if offset > end {
@@ -138,6 +181,10 @@ public final class SourceLines {
 
         let bytes = text.utf8
         let wanted = column > 1 ? column - 1 : 0
+        if unitsBefore.isEmpty {
+            return starts[index] + wanted.min(other: bytes.count - starts[index])
+        }
+
         var units = 0
         var at = starts[index]
         while units < wanted && at < bytes.count {

@@ -137,7 +137,7 @@ with a message that says it is a keyword (S1017).
 Each is reserved because it begins a declaration, a statement, an expression
 or a type (`actor`, `alias`, `module`, `operator`, `region`, `repeat`,
 `using`, `async let`, `async () -> T`, `move x`), or marks a parameter
-(`inout`, `out`, `in`, `consuming`). `public`, `private`, `internal` and
+(`inout`, `out`, `in`, and `consuming`, which marks a method too). `public`, `private`, `internal` and
 `static` are reserved as in Swift.
 
 `sealed` is no keyword: a class with no subclasses is `final`. Written before
@@ -277,13 +277,16 @@ The text of a multi-line string, raw or not, starts on the line after its
 opening `"""` (S0023), and the closing one is the first text of its line.
 Neither line break is in the value, and the closing delimiter's indentation is
 taken off every line; one that is not blank and has less of it is an error
-(S0024). A raw one, `#"""` with any number of `#`, takes the backslash and
+(S0024). Only the source's own white space counts: what an escape writes, `\t`
+or `\n`, and the spaces before a `\` that joins the last line stay. A raw one, `#"""` with any number of `#`, takes the backslash and
 `\(` as they are, so nothing in it joins lines. `#"""#` is not its beginning
 but the raw string of one `"`.
 
 Escapes: `\0 \\ \t \n \r \" \' \u{...}` and `\(expr)` for interpolation.
 Interpolation nests: a hole ends at the `)` that closes it, past the strings
-in it and their own holes, so `"\("x\("a)b")")"` is one string. Each hole is a
+in it and their own holes, so `"\("x\("a)b")")"` is one string, and past its
+`/* */` comments, which end on their line: `"\(a /* ) */)"`. A `//` comment in
+a hole would run over the `)`, and is an error (S0021). Each hole is a
 level of the 256 that a file's text may nest (S1009). The lexer
 keeps the whole string as one token. The parser then takes that token apart so
 that each hole is an ordinary expression in the tree, slicing the original
@@ -361,7 +364,8 @@ configurations. `#else` and `#endif` take nothing: only a comment that ends on
 the line may follow them (S0033), and a branch with a condition is `#elseif`,
 one word. The formatter reads the file once for each branch, whatever the
 conditions say, so `sable fmt` writes the same on every machine; it leaves a
-branch that does not parse as it is, and says so. The directive lines
+branch that does not parse as it is, and says so. A file is refused only where
+it parses with no choice of its branches, and an `#error` refuses none. The directive lines
 themselves are `Directive` trivia.
 
 A directive must be the first thing on its line, which is what separates it

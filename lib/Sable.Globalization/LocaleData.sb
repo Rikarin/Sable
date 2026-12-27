@@ -31,7 +31,6 @@ const invariantRecord = """
     dates=yyyy-MM-dd|yyyy-MM-dd|yyyy-MM-dd|yyyy-MM-dd
     times=HH:mm:ssxxx|HH:mm:ssxxx|HH:mm:ss|HH:mm
     joins={1} {0}|{1} {0}|{1} {0}|{1} {0}
-    week=1|4
     gmt=UTC{0}|UTC|+HH:mm;-HH:mm
     list.and.wide={0}, {1}|{0}, {1}|{0}, {1}|{0}, {1}
     list.and.short={0}, {1}|{0}, {1}|{0}, {1}|{0}, {1}
@@ -55,7 +54,15 @@ final class LocaleData {
     let tag: String
     let fields: [String: String]
 
-    init(_ record: String) {
+    /// The numbering systems of the locale's own numbers: the usual one, and
+    /// its script's.
+    let ownSystem: String
+    let nativeSystem: String
+
+    /// The record's place among all (`localeRecord(at:)`).
+    let place: Int
+
+    init(_ record: String, _ place: Int) {
         var fields: [String: String] = [:]
         for line in record.split('\n') {
             if let (key, value) = line.splitOnce('=') {
@@ -63,8 +70,12 @@ final class LocaleData {
             }
         }
 
+        let systems = (fields["numbers"] ?? "latn|latn").split('|')
         self.tag = fields["tag"] ?? "und"
         self.fields = fields
+        self.ownSystem = systems[0].toString()
+        self.nativeSystem = systems[1].toString()
+        self.place = place
     }
 
     /// The field's text; a field every record has.
@@ -80,25 +91,24 @@ final class LocaleData {
     /// The numbering system of the tag's 'nu' keyword: one by name, or
     /// 'native', or the locale's own.
     fn numberingSystem(_ asked: String?) -> String {
-        let systems = items("numbers")
-        if let name = asked {
-            if name == "native" || name == "traditio" {
-                return systems[1]
-            }
-
-            if listed(numberingSystems, name) != none {
-                return name
-            }
+        guard let name = asked else {
+            return ownSystem
         }
 
-        return systems[0]
+        if name == "native" || name == "traditio" {
+            return nativeSystem
+        }
+
+        return linePlace(numberingSystems, name) == none ? ownSystem : name
     }
 
-    /// The symbols numbers are written with in the system, and their
-    /// patterns: the Latin ones' for a system the locale says nothing of.
-    fn numbers(_ system: String) -> (String[], String[]) {
-        let known = fields["symbols.\(system)"] != none ? system : "latn"
-        return (items("symbols.\(known)"), items("patterns.\(known)"))
+    /// The symbols, digits and patterns numbers are written with in the
+    /// system the tag's 'nu' keyword asks for: the Latin ones' symbols and
+    /// patterns for a system the locale says nothing of.
+    fn numbers(_ asked: String?) -> LocaleNumbers {
+        let system = numberingSystem(asked)
+        let slots = numbersOfRecords.getOrInit(place) { OnceSlots(count: numberingSystems.split('\n').count + 1) }
+        return slots.getOrInit(asked == none ? 0 : linePlace(numberingSystems, system)! + 1) { LocaleNumbers(self, system) }
     }
 }
 
@@ -106,6 +116,11 @@ final class LocaleData {
 /// every locale after, on any task: a place for each record, then the
 /// invariant locale's (`localeRecord(at:)`).
 static let localeDataOfRecords: OnceSlots<LocaleData> = OnceSlots(count: localeRecordCount + 1)
+
+/// What numbers are written with by each record, made the first time a
+/// number is written so: in the record's usual numbering system, then in
+/// each of `numberingSystems`.
+static let numbersOfRecords: OnceSlots<OnceSlots<LocaleNumbers>> = OnceSlots(count: localeRecordCount + 1)
 
 /// The invariant locale, made as the program starts and immortal: nothing
 /// it holds is counted, so that reading `Locale.invariant` costs a copy
@@ -119,31 +134,7 @@ static let recordLocales: OnceSlots<Locale?> = OnceSlots(count: localeRecordCoun
 
 /// The data of the record at a place, read once.
 fn recordData(_ index: Int) -> LocaleData {
-    return localeDataOfRecords.getOrInit(index) { LocaleData(localeRecord(at: index)) }
-}
-
-/// The value a table of 'key=value' lines has for the key. The table is
-/// looked through where it lies: nothing is made but the value found.
-fn listed(_ table: String, _ key: String) -> String? {
-    let bytes = table.utf8
-    let end = bytes.count
-    let length = key.utf8Count
-    var start = 0
-    while start < end {
-        var stop = start
-        while stop < end && bytes[stop] != 0x0A {
-            stop += 1
-        }
-
-        let equals = start + length
-        if equals < stop && bytes[equals] == 0x3D && table.hasUtf8(from: start, to: equals, equalTo: key) {
-            return table[String.Index(utf8Offset: equals + 1)..<String.Index(utf8Offset: stop)].toString()
-        }
-
-        start = stop + 1
-    }
-
-    return none
+    return localeDataOfRecords.getOrInit(index) { LocaleData(localeRecord(at: index), index) }
 }
 
 /// The data a locale is given: its own record or its nearest ancestor's, by
@@ -230,4 +221,39 @@ fn hasScript(_ data: LocaleData, _ script: String?) -> Bool {
     }
 
     return true
+}
+
+/// The script the language is written in where nothing else is said: none
+/// for one the library has no record of.
+fn languageScript(_ language: String) -> String? {
+    return localeRecordIndex(language == "no" ? "nb" : language).map { recordScript($0) }
+}
+
+/// The script of a record's likely subtags, "Hant" of "zh-Hant-TW".
+fn recordScript(_ index: Int) -> String {
+    return recordData(index).text("likely").split('-')[1].toString()
+}
+
+/// The script the language is written in in the region, where it is not the
+/// language's own: "Hant" for Chinese in Taiwan. `localeParents` says it: the
+/// data of such a locale is that of the script's record; or it is the root's,
+/// where there is no such record, as it is of the tag with the script.
+fn regionScript(_ language: String, _ territory: String) -> String? {
+    guard let own = languageScript(language), let parent = listed(localeParents, "\(language)-\(territory)") else {
+        return none
+    }
+
+    if let index = localeRecordIndex(parent) {
+        let written = recordScript(index)
+        return written == own ? none : written
+    }
+
+    for line in localeParents.split('\n') {
+        let parts = line.split('=')[0].split('-')
+        if parts.count == 3 && parts[0] == language && parts[2] == territory {
+            return parts[1].toString()
+        }
+    }
+
+    return none
 }

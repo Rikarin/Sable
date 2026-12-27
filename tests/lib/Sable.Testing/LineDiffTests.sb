@@ -1,0 +1,132 @@
+module LineDiffTests
+
+// What a failed comparison of texts says of their lines (Sable.Testing). Run
+// with
+//     tools/stdlib-coverage.sh Sable.Testing
+
+import Sable.Math
+import Sable.Testing
+import Sable.Text
+
+@test
+fn equalTextsHaveNoChange() {
+    assertEqual(lineDiff([], []), "the text differs (-left +right)")
+    assertEqual(lineDiff(["a", "b"], ["a", "b"]), "the text differs (-left +right)\n… 2 equal lines, 1 to 2")
+}
+
+@test
+fn aLineGoneAndALineComeAreEachShown() {
+    assertEqual(lineDiff(["a", "b", "c"], ["a", "x", "c", "d"]), "the text differs (-left +right)\n  a\n- b\n+ x\n  c\n+ d")
+    assertEqual(lineDiff([], ["a"]), "the text differs (-left +right)\n+ a")
+    assertEqual(lineDiff(["a"], []), "the text differs (-left +right)\n- a")
+    assertEqual(lineDiff(["a", "b"], ["c", "d"]), "the text differs (-left +right)\n- a\n- b\n+ c\n+ d")
+}
+
+@test(arguments: [
+    ("one\ntwo\n", "one\ntwo", "  one\n- two\n+ two\n\\ no line break at the end"),
+    ("one\ntwo", "one\ntwo\n", "  one\n- two\n\\ no line break at the end\n+ two"),
+    ("one\r\ntwo", "one\ntwo", "- one\\r\\n\n+ one\\n\n  two\n\\ no line break at the end"),
+    ("one\r\ntwo\r\n", "one\ntwo\n", "- one\\r\\n\n- two\\r\\n\n+ one\\n\n+ two\\n"),
+    ("a\r\nb\r\n", "a\r\nc\r\n", "  a\n- b\n+ c"),
+    ("a\rb\n", "a\nb\n", "- a\\rb\n+ a\n+ b"),
+    ("", "\n", "+ "),
+])
+fn whatALinesBreakIsIsSaidWhereItDiffers(_ left: String, _ right: String, _ said: String) {
+    expectPanic(said) { assertEqualText(left, right) }
+}
+
+// The issue's (#4177): a table of every line against every line was 3.2 GB.
+@test
+fn oneChangedLineOfManyIsAShortReport() {
+    let left = (1...20000).map { "line \($0)" }.toArray()
+    var right = left
+    right[9999] = "other"
+    assertEqual(
+        lineDiff(left, right),
+        "the text differs (-left +right)\n… 9996 equal lines, 1 to 9996\n  line 9997\n  line 9998\n  line 9999\n- line 10000\n+ other\n"
+        + "  line 10001\n  line 10002\n  line 10003\n… 9997 equal lines, 10004 to 20000"
+    )
+}
+
+@test
+fn theEqualLinesBetweenChangesAreCountedOnBothSides() {
+    let left = (1...100).map { "\($0)" }.toArray()
+    var right = ["first"]
+    right.append(contentsOf: left)
+    right[60] = "changed"
+    let report = lineDiff(left, right)
+    expect(report.hasPrefix("the text differs (-left +right)\n+ first\n  1\n  2\n  3\n… 53 equal lines, 4 to 56, the right's 5 to 57\n  57\n"))
+    expect(report.contains("  59\n- 60\n+ changed\n  61\n"))
+    expect(report.hasSuffix("\n  63\n… 37 equal lines, 64 to 100, the right's 65 to 101"))
+    // A single line is as short as the mark that would stand for it.
+    assertEqual(lineDiff(["1", "2", "3", "4", "a"], ["1", "2", "3", "4", "b"]), "the text differs (-left +right)\n  1\n  2\n  3\n  4\n- a\n+ b")
+}
+
+@test
+fn textsWithNothingInCommonAreCutShort() {
+    let left = (0..<5000).map { "l\($0)" }.toArray()
+    let right = (0..<5000).map { "r\($0)" }.toArray()
+    let report = lineDiff(left, right)
+    expect(report.contains("\n- l199\n- … and 4800 more\n+ r0\n"))
+    expect(report.hasSuffix("\n+ r199\n+ … and 4800 more"))
+    // Every other line changed: 2,500 changes, more than are looked for.
+    var other = left
+    for i in 0..<2500 {
+        other[i * 2] = "x\(i)"
+    }
+
+    expect(lineDiff(left, other).lines().count < 500)
+    // 300 changes, each found, of which the first are shown.
+    var few = left
+    for i in 0..<300 {
+        few[i * 16] = "x\(i)"
+    }
+
+    let many = lineDiff(left, few)
+    expect(many.contains("\n- l16\n+ x1\n"))
+    expect(many.contains("\n… and ") && many.hasSuffix(" more lines"))
+}
+
+// What a report of a few lines says makes the one text the other, by no more
+// lines than the longest common subsequence leaves.
+@test
+fn aReportMakesTheLeftTheRight() {
+    forAll(Gen.number(in: 0...3).array(count: 0...7), Gen.number(in: 0...3).array(count: 0...7)) { a, b in
+        let left = a.map { "\($0)" }
+        let right = b.map { "\($0)" }
+        var old: String[] = []
+        var new: String[] = []
+        var changed = 0
+        for line in lineDiff(left, right).lines().dropFirst(1) {
+            require(!line.hasPrefix("…"))
+            let text = line.slice(from: 2, to: line.count)
+            if !line.hasPrefix("+") {
+                old.append(text)
+            }
+
+            if !line.hasPrefix("-") {
+                new.append(text)
+            }
+
+            changed += line.hasPrefix(" ") ? 0 : 1
+        }
+
+        expect(old == left && new == right)
+        expect(changed == left.count + right.count - 2 * common(left, right))
+    }
+}
+
+// The length of the longest common subsequence.
+fn common(_ a: String[], _ b: String[]) -> Int {
+    var row = Int[](repeating: 0, count: b.count + 1)
+    for x in a {
+        var corner = 0
+        for (j, y) in b.enumerated() {
+            let above = row[j + 1]
+            row[j + 1] = x == y ? corner + 1 : max(above, row[j])
+            corner = above
+        }
+    }
+
+    return row[b.count]
+}

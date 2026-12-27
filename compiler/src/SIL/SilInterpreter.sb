@@ -126,7 +126,7 @@ public final class SilTrap {
 /// 'Char', an array of parts for a struct or tuple, an EnumValue, a storage
 /// reference for an address, and a function's name for a function value.
 /// Integer arithmetic traps on overflow and on division by zero, which is
-/// what the generated code does. A step limit and a depth limit turn a
+/// what the generated code does. A step limit and the stack's end turn a
 /// runaway program into a trap rather than a hung test.
 ///
 /// Strings, objects and arrays are counted heap objects, as they are
@@ -135,7 +135,6 @@ public final class SilTrap {
 /// as it is freed traps, and one that leaks leaves 'liveObjects' above zero.
 public final class SilInterpreter {
     let silModule: SilModule
-    let depthLimit: Int
     var steps: Int = 0
 
     /// How many objects are being written out by their classes' describers,
@@ -150,9 +149,9 @@ public final class SilInterpreter {
 
     /// Where the stack of the thread 'run' runs on began, near enough: the
     /// address of a local of its first frame; 0 before it runs. A call that
-    /// finds less than 'stackReserve' of the stack left traps as one past
-    /// the depth limit does, whatever the depth: the limit counts calls,
-    /// while the stack is what runs out (#685).
+    /// finds less than 'stackReserve' of the stack left traps, however many
+    /// are nested: nothing else limits them, so what nests as deep as a
+    /// program may runs in a constant too (#685, #2260).
     var stackStart: Int = 0
 
     /// The stack of the thread the interpreter runs on.
@@ -189,11 +188,10 @@ public final class SilInterpreter {
     /// past its limit, so that a step makes one comparison for both.
     var stepBound: Int
 
-    public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, _ depthLimit: Int = 2_000, memoryLimit: Int = Int.max) {
+    public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, memoryLimit: Int = Int.max) {
         self.silModule = silModule
         self.memoryLimit = memoryLimit
         stepBound = stepLimit
-        self.depthLimit = depthLimit
 
         // The program's own task is the main actor's.
         mainTask.isolation = SilGen.mainActor
@@ -238,22 +236,22 @@ public final class SilInterpreter {
     var globalsUsedEnded: Bool = false
 
     /// Where 'print' writes: one line per call, as the native runtime does.
-    public let output: TextBuilder = TextBuilder()
+    public let output: InterpretedOutput = InterpretedOutput()
 
     /// What 'Runtime.writeError' writes, as the native runtime writes to
     /// standard error.
-    public let errorOutput: TextBuilder = TextBuilder()
+    public let errorOutput: InterpretedOutput = InterpretedOutput()
 
-    /// Standard input, for 'Runtime.readLine' and reads of handle 0: the
-    /// text, read from 'inputAt' on.
-    public var input: String = ""
+    /// Standard input's bytes, for 'Runtime.readLine' and reads of handle 0,
+    /// read from 'inputAt' on.
+    public var input: U8[] = []
     var inputAt: Int = 0
 
     /// Where standard input comes from when the program first reads it,
     /// in place of 'input': the process's own, read to its end only then,
     /// so that a program that reads none runs whatever its input is — a
     /// pipe left open included.
-    public var readInput: (() -> String)? = none
+    public var readInput: (() -> U8[])? = none
 
     /// The program's arguments, after its own name.
     public var arguments: String[] = []
@@ -419,6 +417,12 @@ public final class SilInterpreter {
     /// count.
     public var allocations: Int = 0
 
+    /// How many bytes 'bytes_find' and 'bytes_find_any' looked at, for a test to count.
+    var bytesRead: Int = 0
+
+    /// How many values were put in memory one at a time to be lent by address, for a test to count.
+    var valuesLent: Int = 0
+
     // What the program set and removed in its environment (a removal is
     // none): over the process's, never written to it.
     var environment: Dictionary<String, String?> = [:]
@@ -460,6 +464,13 @@ public final class SilInterpreter {
     /// does: it still asks for nothing else.
     public var readsInput: Bool = false
 
+    /// Whether what runs so is a program of its own whose answer is what it
+    /// prints, as a generator and a manifest are; anything else may not
+    /// print. Such a program is told that the processor has none of the
+    /// instructions 'Platform.processorHas' names, so that the library's
+    /// code runs alike on every machine.
+    public var printsAnswer: Bool = false
+
     /// Where what runs is given one piece of work after another as lines of
     /// input: what a line that begins one starts with, and the steps that
     /// each may take, counted anew from that line; none for one limit for
@@ -485,6 +496,9 @@ public final class SilInterpreter {
     /// What a trap for that starts with, before what was asked for.
     public static let askedSystem: String = "asked the system for "
 
+    /// The trap of code run while compiling that prints.
+    static let printed: String = "printed while compiling"
+
     /// What a runtime call asks the system for, or does to it; none for one
     /// that only computes.
     static fn asks(_ builtin: String) -> String? {
@@ -509,7 +523,7 @@ public final class SilInterpreter {
         }
 
         if builtin.hasPrefix("system_") || builtin.hasPrefix("process_") || builtin.hasPrefix("terminal_") || builtin.hasPrefix("pty_") || builtin.hasPrefix("signal_") ||
-            builtin.hasPrefix("memory_") || builtin == "heap_report" || builtin == "debugger_attached" || builtin == "thread_topology" {
+            builtin.hasPrefix("memory_") || builtin == "sable_processor_has" || builtin == "heap_report" || builtin == "debugger_attached" || builtin == "thread_topology" {
             return "what differs from one machine or run to another"
         }
 
@@ -730,12 +744,18 @@ public final class SilInterpreter {
     var nextLocal: Int = 0
 
     // SilInterpreterFiles.sb: the files open, by handle; why the last file
-    // call failed; standard input's bytes; the arrays mapped.
+    // call failed; the arrays mapped.
     var openFiles: Dictionary<Int, OpenFile> = [:]
     var nextFile: Int = 3
+
+    // What each request of an AsyncFileHandle's came to, until it is asked
+    // for, and how many there were; how many bytes the runtime holds of the
+    // processes last listed.
+    var fileRequested: Dictionary<Int, (count: Int, error: Int, code: Int)> = [:]
+    var fileRequests: Int = 0
+    var listedProcesses: Int = 0
     var fileError: Int = 0
     var fileErrorCode: Int = 0
-    var inputBytesMade: U8[]? = none
     var mappings: Dictionary<Counted, Mapping> = [:]
 
     // SilInterpreterFileSystem.sb: the directories open, and the watches,
@@ -834,6 +854,8 @@ abstract class Counted: Hashable {
 final class HeapString: Counted {
     var scalarsMade: Char[]? = none
     var utf8Made: U8[]? = none
+    var bytesMade: AnyValue[]? = none
+    var lentMade: HeapArray? = none
     private(set) var value: String
 
     init(_ value: String) {
@@ -848,6 +870,8 @@ final class HeapString: Counted {
         value += piece
         scalarsMade = none
         utf8Made = none
+        bytesMade = none
+        lentMade = none
     }
 
     /// The string's scalars, decoded once: indexing by scalar is then
@@ -879,6 +903,44 @@ final class HeapString: Counted {
 
             let made = value.utf8Bytes()
             utf8Made = made
+            return made
+        }
+    }
+
+    /// The same bytes, each as an array holds it, made once: a buffer made
+    /// with them shares them until it is written.
+    var utf8Values: AnyValue[] {
+        get {
+            if let made = bytesMade {
+                return made
+            }
+
+            let bytes = utf8
+            var made: AnyValue[] = []
+            made.reserveCapacity(bytes.count)
+            for byte in bytes {
+                made.append(Int(byte))
+            }
+
+            bytesMade = made
+            return made
+        }
+    }
+
+    /// The bytes where the string keeps them, as natively: one array for as
+    /// long as the string is what it is, which nothing counts or releases,
+    /// and which a write copies.
+    var lentBytes: HeapArray {
+        get {
+            if let made = lentMade {
+                return made
+            }
+
+            let made = HeapArray(ArrayType(.u8), utf8Values)
+            made.makeImmortal()
+            made.onStack = true
+            made.lentRaw = utf8
+            lentMade = made
             return made
         }
     }
@@ -1029,6 +1091,10 @@ final class HeapArray: Counted {
     /// Let go of by everything while lent: kept, its elements and all, for
     /// the array to take back.
     var orphaned: Bool = false
+
+    /// The elements as they are in memory, of a text's bytes lent where the
+    /// text keeps them (HeapString.lentBytes), which nothing writes there.
+    var lentRaw: U8[]? = none
 
     /// The room it has, as the C#'s List.Capacity (HeapArray.grow).
     var capacity: Int
@@ -2262,8 +2328,8 @@ extension SilInterpreter {
     /// program leaked.
     ///
     /// It runs on a thread of its own, with a stack of 'stackSize' bytes,
-    /// for a deep program; the depth limit, or the stack's end in sight,
-    /// stops a runaway recursion with a trap.
+    /// for a deep program; the stack's end in sight stops a runaway
+    /// recursion with a trap.
     public fn run(_ function: String, _ arguments: AnyValue[] = []) throws(SilTrap) -> AnyValue {
         guard let target = silModule.find(function) else {
             fatalError("no function @\(function)")
@@ -2443,8 +2509,8 @@ extension SilInterpreter {
         // distance is taken either way all the same.
         let distance = stackStart == 0 ? 0 : stackStart - SilInterpreter.stackAddress()
         let used = distance < 0 ? -distance : distance
-        if depth > depthLimit || used > stackAllowed {
-            ranOutOfStack = depth <= depthLimit
+        if used > stackAllowed {
+            ranOutOfStack = true
             throw SilTrap("stack overflow: calls nested too deeply", located: false)
         }
 
@@ -2655,6 +2721,10 @@ extension SilInterpreter {
             frame.values[literal] = allocate(HeapArray(literal.type as! ArrayType, literal.bytes.map { values[Int($0)] }))
         } else if let builtin = instruction as? BuiltinInst {
             if builtin.operation == .Print {
+                if isCompileTime && !printsAnswer {
+                    throw SilTrap(SilInterpreter.printed)
+                }
+
                 output.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
                 output.append("\n")
                 return
@@ -3089,7 +3159,7 @@ extension SilInterpreter {
         }
 
         let name = builtin.name
-        if isCompileTime, let asked = SilInterpreter.asks(name), !(readsInput && (operation == .IoReadLine || operation == .IoSucceeded)) {
+        if isCompileTime, let asked = SilInterpreter.asks(name), !(readsInput && (operation == .IoReadLine || operation == .IoSucceeded)), !(printsAnswer && operation == .ProcessorHas) {
             throw SilTrap(SilInterpreter.askedSystem + asked)
         }
 
@@ -3265,9 +3335,16 @@ extension SilInterpreter {
             case .StringUtf8Slice => return try stringUtf8SliceBuiltin(operands)
 
             case .BytesFind => {
-                let bytes = try SilInterpreter.bytesOf(operands[0])
+                let run = try SilInterpreter.elementsOf(operands[0])
                 let wanted = U8.truncating(SilInterpreter.integer(operands[1]))
-                return bytes.firstIndex(of: wanted) ?? -1
+                for i in 0..<run.count {
+                    bytesRead += 1
+                    if .truncating(SilInterpreter.integer(run.buffer!.elements[run.start + i])) == wanted {
+                        return i
+                    }
+                }
+
+                return -1
             }
 
             case .BytesFindAny => return try bytesFindAnyBuiltin(operands)
@@ -3565,6 +3642,10 @@ extension SilInterpreter {
         // the interpreter computes each of the instructions itself
         // (SilInterpreterInstructions.sb).
         if operation == .ProcessorHas {
+            if isCompileTime {
+                return false
+            }
+
             let families: ProcessorInstructions[] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3, .MultiplyAdd52]
             let which = SilInterpreter.integer(operands[0])
             return which >= 0 && which < families.count && Platform.processorHas(families[which])
@@ -3588,7 +3669,7 @@ extension SilInterpreter {
 
         // The runtime's function of a '@builtin' no table has (#751).
         if operation == .OfRuntimeAlone {
-            throw SilTrap("'\(name)' is the runtime's, which the interpreter does not have; build the program to run it")
+            return try alone(name.dropFirst(SilBuiltins.runtimePrefix.count).toString(), operands)
         }
 
         if operation == .Inline {
@@ -4192,6 +4273,9 @@ extension SilInterpreter {
                     throw SilTrap("division by zero")
                 }
 
+                // The least value by -1 traps for its remainder too, whose
+                // quotient does not fit, though the remainder does.
+                _ = try SilInterpreter.fit(x / y, bits, signed, type)
                 return Answer(try SilInterpreter.fit(op == .Div ? x / y : x % y, bits, signed, type))
             }
             case .Shl, .Shr => {
@@ -4290,6 +4374,7 @@ extension SilInterpreter {
                     throw SilTrap("division by zero")
                 }
 
+                _ = try SilInterpreter.fitBig(x / y, signed, type)
                 return Answer(try SilInterpreter.fitBig(op == .Div ? x / y : x % y, signed, type))
             }
             case .Shl, .Shr => {

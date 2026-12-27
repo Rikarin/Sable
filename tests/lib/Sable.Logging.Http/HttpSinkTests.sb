@@ -9,6 +9,7 @@ import Sable.Diagnostics.OpenTelemetry
 import Sable.IO
 import Sable.Logging
 import Sable.Logging.Http
+import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize.Json
 import Sable.Testing
@@ -188,7 +189,7 @@ fn elasticsearchSendsAgainTheDocumentsItMay() async {
         log.write(event(name, at: day1))
     }
 
-    let flushed = Task.spawn { await log.flush() }
+    let flushed = Task.spawn { await log.flush(timeout: none) }
     for wait in [100, 200] {
         try! await clock.waitForSleepers(2)
         await clock.advance(by: .milliseconds(wait))
@@ -228,6 +229,21 @@ fn theBufferKeepsOnlyWhatElasticsearchMayTake() async {
     expect(served.messages == [["a", "b", "c"], ["b"], ["d"]], "\(served.messages)")
     expect(buffer.pending().isEmpty && log.deliveries[0].emitted == 3)
     await served.stop()
+}
+
+// #6478
+@test
+async fn aSinksErrorHasNotThePasswordOfItsUrl() {
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable, always: true)
+    do {
+        try await ElasticsearchSink("https://u:s3cret@logs.example.com", client: HttpClient(fake)).emit([event("a", at: day1)])
+        fail("no error")
+    } catch {
+        expect(error.reason.hasPrefix("https://u:***@logs.example.com/_bulk: 503"), error.reason)
+    }
+
+    expect(fake.requests[0].url.href == "https://u:s3cret@logs.example.com/_bulk")
 }
 
 @test
@@ -296,6 +312,46 @@ fn otlpIsGivenLogRecords() async throws {
     expect(request.url.href == "http://otel:4318/v1/logs")
     let body = try await request.body!.text()
     expect(body.contains("\"Paid 7\"") && body.contains("4bf92f3577b34da6a3ce929d0e0e4736") && body.contains("\"Order\"") && body.contains("Billing"), body)
+}
+
+// The attributes keep their types, and the error is the conventions' (#4144).
+@test
+fn anOtlpAttributeHasItsType() async throws {
+    let served = fake()
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: Resource([]), pipeline: served)
+    var made = event("m", at: day1, [
+        LogProperty("Id", .Int(7)), LogProperty("Paid", .Bool(true)), LogProperty("Total", .Float(9.5)), LogProperty("Who", .Text("ada")),
+        LogProperty("None", .Null), LogProperty("Tags", .Sequence([.Int(1), .Text("b"), .Null])),
+        LogProperty("Order", .Structure(type: "Order", properties: [LogProperty("Id", .Int(8))])),
+        LogProperty("Map", .Dictionary([LogEntry(.Int(1), .Bool(false))])), LogProperty("event.name", .Text("paid")),
+        LogProperty("SourceContext", .Text("Billing")),
+    ])
+    made.error = LogError(kind: "IoError", message: "it broke", backtrace: ["main"])
+    written(OtlpEventSink(exporter), [made])
+    let body = try await served.requests[0].body!.text()
+    let record = (try JsonValue.parse(body))["resourceLogs"]!.items![0]["scopeLogs"]!.items![0]["logRecords"]!.items![0]
+    let expected = "[{\"key\":\"Id\",\"value\":{\"intValue\":\"7\"}},{\"key\":\"Paid\",\"value\":{\"boolValue\":true}},"
+        + "{\"key\":\"Total\",\"value\":{\"doubleValue\":9.5}},{\"key\":\"Who\",\"value\":{\"stringValue\":\"ada\"}},{\"key\":\"None\",\"value\":{}},"
+        + "{\"key\":\"Tags\",\"value\":{\"arrayValue\":{\"values\":[{\"intValue\":\"1\"},{\"stringValue\":\"b\"},{}]}}},"
+        + "{\"key\":\"Order\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"Id\",\"value\":{\"intValue\":\"8\"}},{\"key\":\"$type\",\"value\":{\"stringValue\":\"Order\"}}]}}},"
+        + "{\"key\":\"Map\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"1\",\"value\":{\"boolValue\":false}}]}}},"
+        + "{\"key\":\"exception.type\",\"value\":{\"stringValue\":\"IoError\"}},{\"key\":\"exception.message\",\"value\":{\"stringValue\":\"it broke\"}},"
+        + "{\"key\":\"exception.stacktrace\",\"value\":{\"stringValue\":\"IoError: it broke\\n   at main\"}}]"
+    expect(record["attributes"]! == (try JsonValue.parse(expected)), body)
+    expect(record["eventName"]?.string == "paid" && body.contains("\"Billing\""), body)
+}
+
+// Of a batch in more than one request each record has its own.
+@test
+fn otlpAttributesFollowTheirRecords() async throws {
+    let served = fake()
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: Resource([]), maxLogBatchSize: 2, pipeline: served)
+    written(OtlpEventSink(exporter), (0..<3).map { event("m {N}", at: day1, [LogProperty("N", .Int($0))]) }.toArray())
+    expect(served.requests.count == 2)
+    let first = try await served.requests[0].body!.text()
+    let second = try await served.requests[1].body!.text()
+    expect(first.contains("\"intValue\":\"0\"") && first.contains("\"intValue\":\"1\"") && !first.contains("\"intValue\":\"2\""), first)
+    expect(second.contains("\"intValue\":\"2\"") && !second.contains("\"intValue\":\"0\""), second)
 }
 
 fn delivering(_ exporter: OtlpExporter, _ files: InMemoryFileSystem) -> LogPipeline {
@@ -468,4 +524,63 @@ fn aBatchTheServerCannotTakeYetIsKept(_ status: HttpStatus) async {
     await log.close()
     expect(served.requests.count == 3 && buffer.pending().isEmpty)
     expect(log.deliveries[0].failed == 0 && log.deliveries[0].emitted == 2)
+}
+
+@test
+fn noDebugTextOfASinkOrAHandlerHasItsCredentials() {
+    let fake = FakeHttpHandler()
+    let client = HttpClient(fake)
+    let url = "https://u:s3cret@h/"
+    let headers = HttpHeaders([HttpField("X-Api-Key", "s3cret")])
+    let exporter = OtlpExporter(endpoint: url, headers: headers, logsEndpoint: url, pipeline: fake)
+    var signal = OtlpSignalOptions()
+    signal.headers = headers
+    let sampler = JaegerRemoteSampler(serviceName: "shop", endpoint: url, pipeline: fake)
+    var options = OpenTelemetryOptions(resource: Resource([]))
+    options.endpoint = url
+    options.tracesEndpoint = url
+    options.metricsEndpoint = url
+    options.logsEndpoint = url
+    options.headers = headers
+    options.tracesOtlp = signal
+    options.remoteSampler = sampler
+    let bearer = BearerTokenHandler(fake, token: "s3cret")
+    var connection = HttpConnectionOptions()
+    connection.proxy = HttpProxy(try! Url.parse(url))
+
+    // What each is, and a part of its text that tells it was not left out.
+    let texts = [
+        ("SeqSink", "\(SeqSink(url, apiKey: "s3cret", client: client):?)"),
+        ("ElasticsearchSink", "\(ElasticsearchSink(url, headers: headers, client: client):?)"),
+        ("LokiSink", "\(LokiSink(url, headers: headers, client: client):?)"),
+        ("SplunkSink", "\(SplunkSink(url, token: "s3cret", client: client):?)"),
+        ("OtlpEventSink", "\(OtlpEventSink(exporter):?)"),
+        ("OtlpExporter", "\(exporter:?)"),
+        ("OtlpSignalOptions", "\(signal:?)"),
+        ("OpenTelemetryOptions", "\(options:?)"),
+        ("JaegerRemoteSampler", "\(sampler:?)"),
+        ("BearerTokenHandler", "\(bearer:?)"),
+        ("BasicAuthHandler", "\(BasicAuthHandler(fake, user: "u", password: "s3cret"):?)"),
+        ("DigestAuthHandler", "\(DigestAuthHandler(fake, user: "u", password: "s3cret"):?)"),
+        ("AccessToken", "\(AccessToken("s3cret"):?)"),
+        ("RetryHandler", "\(RetryHandler(bearer):?)"),
+        ("HttpClientHandler", "\(HttpClientHandler(options: connection):?)"),
+        ("HttpClient", "\(HttpClient(bearer):?)"),
+        ("HttpClient", "\(HttpClient(BasicAuthHandler(fake, user: "u", password: "s3cret")):?)"),
+    ]
+
+    let basic = "\(AuthenticationHeader.basic(user: "u", password: "s3cret"))".split(" ")[1]
+    for (name, text) in texts {
+        expect(text.hasPrefix(name + "("), text)
+        expect(text.contains("***"), text)
+        expect(!text.contains("s3cret") && !text.contains(basic), text)
+    }
+}
+
+@test
+fn aSinksAddressIsStillWhole() {
+    let url = "https://u:s3cret@h"
+    expect(SeqSink(url, client: HttpClient(FakeHttpHandler())).serverUrl == url)
+    expect(OtlpExporter(endpoint: url, pipeline: FakeHttpHandler()).endpoint == url)
+    expect("\(SeqSink(url, client: HttpClient(FakeHttpHandler())):?)".contains("apiKey: none"))
 }

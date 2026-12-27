@@ -1,5 +1,7 @@
 module Sable.Globalization
 
+import Sable.Text
+
 /// A locale's way of writing a list: ECMA-402's Intl.ListFormat.
 ///
 /// ```sable
@@ -17,7 +19,7 @@ public struct ListFormatter {
 
     /// The patterns of two items, of the first two, of those between and of
     /// the last two.
-    let patterns: String[]
+    let patterns: ListPattern[]
 
     /// The locale's way of joining items by the kind.
     public init(_ locale: Locale, kind: ListKind = .And, width: ListWidth = .Wide) {
@@ -35,74 +37,100 @@ public struct ListFormatter {
 
         self.locale = locale
         self.kind = kind
-        self.patterns = locale.data.items("list.\(kindName).\(widthName)")
+        self.patterns = locale.data.items("list.\(kindName).\(widthName)").map { ListPattern($0) }
     }
 
     /// The items joined; nothing for none, and one as it is.
     public fn format<S: Sequence>(_ items: S) throws(S.Failure) -> String where S.Element == String {
-        var all: String[] = []
+        // The item before the last one read, held back: what is put before
+        // an item depends on whether another comes after it.
+        var held = ""
+        var count = 0
+        let text = TextBuilder()
+        // What the patterns have before their first item, the last pattern's
+        // first: nothing in any locale's so far.
+        var front = ""
         for try item in items {
-            all.append(item)
+            if count == 1 {
+                text.append(held)
+            } else if count > 1 {
+                add(patterns[count == 2 ? 1 : 2], held, to: text, &front)
+            }
+
+            held = item
+            count += 1
         }
 
-        if all.count < 2 {
-            return all.isEmpty ? "" : all[0]
+        if count < 2 {
+            return held
         }
 
-        if all.count == 2 {
-            return joined(patterns[0], all[0], all[1])
-        }
-
-        var text = joined(patterns[1], all[0], all[1])
-        var i = 2
-        while i < all.count - 1 {
-            text = joined(patterns[2], text, all[i])
-            i += 1
-        }
-
-        return joined(patterns[3], text, all[i])
+        add(patterns[count == 2 ? 0 : 3], held, to: text, &front)
+        return front.isEmpty ? text.build() : front + text.build()
     }
 
-    /// The pattern with the two texts in it.
-    fn joined(_ pattern: String, _ first: String, _ second: String) -> String {
-        return filled(beforeSound(pattern, second), first, second)
+    /// The pattern around the text so far and the next item.
+    fn add(_ pattern: ListPattern, _ next: String, to text: TextBuilder, _ front: inout String) {
+        if !pattern.before.isEmpty {
+            front = pattern.before + front
+        }
+
+        addBetween(pattern.between, next, to: text)
+        text.append(next)
+        text.append(pattern.after)
     }
 
-    /// The pattern with the word before the second text as that text's
-    /// sound has it: Spanish "y" is "e" before an "i", and "o" is "u"
+    /// What is between two items, with the word before the second as that
+    /// item's sound has it: Spanish "y" is "e" before an "i", and "o" is "u"
     /// before an "o"; Hebrew's "and" takes a hyphen before another script.
-    fn beforeSound(_ pattern: String, _ next: String) -> String {
+    fn addBetween(_ between: String, _ next: String, to text: TextBuilder) {
         if locale.data.tag.hasPrefix("es") {
-            if pattern.contains(" y {1}") && startsWithI(next) {
-                return pattern.replacing(" y {1}", with: " e {1}")
+            let isAnd = between.hasSuffix(" y ")
+            if isAnd && startsWithI(next) || !isAnd && between.hasSuffix(" o ") && startsWithO(next) {
+                text.append(between.slice(from: 0, to: between.count - 2))
+                text.append(isAnd ? "e " : "u ")
+                return
             }
+        }
 
-            if pattern.contains(" o {1}") && startsWithO(next) {
-                return pattern.replacing(" o {1}", with: " u {1}")
-            }
-        } else if locale.data.tag == "he" && pattern.contains(" \u{5D5}{1}") {
+        text.append(between)
+        if locale.data.tag == "he" && between.hasSuffix(" \u{5D5}") {
             if let c = next.first {
                 if c.codePoint < 0x590 || c.codePoint > 0x5FF {
-                    return pattern.replacing(" \u{5D5}{1}", with: " \u{5D5}-{1}")
+                    text.append("-")
                 }
             }
         }
-
-        return pattern
     }
 }
 
-/// Whether Spanish reads the text with an 'i' first: "hielo" is not.
+/// A list's pattern, "{0}, {1}", in what goes before the first of its two
+/// texts, between them and after the second.
+struct ListPattern {
+    let before: String
+    let between: String
+    let after: String
+
+    init(_ pattern: String) {
+        let (before, rest) = pattern.splitOnce("{0}")!
+        let (between, after) = rest.splitOnce("{1}")!
+        self.before = before.toString()
+        self.between = between.toString()
+        self.after = after.toString()
+    }
+}
+
+/// Whether Spanish reads the text with an 'i' first: "hielo" is not. Its
+/// first letters alone are looked at, as the item may be long.
 fn startsWithI(_ text: String) -> Bool {
-    let lower = text.lowercased()
+    let lower = text.prefix(3).toString().lowercased()
     return lower.hasPrefix("i") || lower.hasPrefix("í") || lower.hasPrefix("hi") && !lower.hasPrefix("hia") && !lower.hasPrefix("hie")
 }
 
 /// Whether Spanish reads the text with an 'o' first: "8" and "11" are.
 fn startsWithO(_ text: String) -> Bool {
-    let lower = text.lowercased()
-    return lower.hasPrefix("o") || lower.hasPrefix("ó") || lower.hasPrefix("ho") || lower.hasPrefix("hó") || lower.hasPrefix("8") || lower == "11"
-        || lower.hasPrefix("11 ")
+    let lower = text.prefix(3).toString().lowercased()
+    return lower.hasPrefix("o") || lower.hasPrefix("ó") || lower.hasPrefix("ho") || lower.hasPrefix("hó") || lower.hasPrefix("8") || lower == "11" || lower == "11 "
 }
 
 /// A pattern of "{0}" and "{1}" with the texts in their places, whatever

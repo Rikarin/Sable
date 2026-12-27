@@ -1,0 +1,112 @@
+module Compiler.SIL
+
+// What splitting an async function at its awaits costs, by how many it has:
+// counted, not timed.
+
+import Sable.Collections
+import Sable.Testing
+
+/// A function, 'f', of 'n' awaits, each of what the last gave, and 'each' of whose results are read again at the end.
+fn awaits(_ n: Int, keeping kept: Int = 0) -> SilModule {
+    var text = """
+        sil @step : $(Int) async -> Int {
+        bb0(%0 : $Int):
+          builtin "task_yield"() : $()
+          %1 = integer_literal $Int, 1
+          %2 = builtin "add_Int"(%0, %1) : $Int
+          return %2
+        }
+        sil @f : $(Int) async -> Int {
+        bb0(%0 : $Int):
+          %1 = function_ref @step : $(Int) async -> Int
+
+        """
+    for i in 0..<n {
+        text += "  %\(i + 2) = apply %1(%\(i == 0 ? 0 : i + 1)) : $Int\n"
+    }
+
+    for i in 0..<kept {
+        text += "  %\(n + 2 + i) = builtin \"add_Int\"(%\(n + 1 + i), %\(i + 2)) : $Int\n"
+    }
+
+    return passInput(text + "  return %\(n + 1 + kept)\n}\n")
+}
+
+/// The module's async functions split, by a lowerer that says how much work that was.
+fn split(_ silModule: SilModule) -> Int {
+    silModule.asyncLowered = true
+    let lowerer = AsyncLowerer(silModule)
+    lowerer.run()
+    return lowerer.work
+}
+
+/// How many blocks a run goes through, at most, from the entry to the one 'state' goes on in.
+fn comparesTo(_ function: SilFunction) -> Int {
+    var most = 0
+    var pending = [(block: function.entry, depth: 1)]
+    while let (block, depth) = pending.popLast() {
+        most = most.max(other: depth)
+        for next in block.successors where next.instructions.count <= 3 && next.instructions.contains(where: { ($0 as? BuiltinInst)?.name.hasPrefix("cmp_") ?? false }) {
+            pending.append((block: next, depth: depth + 1))
+        }
+    }
+
+    return most
+}
+
+// 9,000 awaits took 34 s and 3 GB (#2050): what follows an await was moved
+// for each before it, every use of a result looked for in the whole
+// function, and what each state needs kept for each block of the dispatch.
+@test
+fn aFunctionOfManyAwaitsIsGoneOverOnce() {
+    var work: Int[] = []
+    for n in [200, 400] {
+        let silModule = awaits(n)
+        work.append(split(silModule))
+        let problems = SilVerifier.verify(silModule)
+        expect(problems.isEmpty, problems.joined(separator: "; "))
+    }
+
+    expect(work[0] > 200, "\(work)")
+    expect(work[1] < work[0] * 21 / 10, "\(work)")
+}
+
+@test
+fn aStateIsFoundByHalvesWhereThereAreMany() {
+    let few = awaits(CoroutineSplit.askedInTurn - 1)
+    _ = split(few)
+    expect(comparesTo(require(few.find(AsyncLowering.resumeName("f")))) == CoroutineSplit.askedInTurn)
+    let many = awaits(1000, keeping: 3)
+    _ = split(many)
+    expect(comparesTo(require(many.find(AsyncLowering.resumeName("f")))) <= CoroutineSplit.askedInTurn + 5)
+    let problems = SilVerifier.verify(many)
+    expect(problems.isEmpty, problems.joined(separator: "; "))
+}
+
+/// The order blocks are printed in, as it is defined: each time the first of the rest whose dominators are all printed.
+fn dominanceOrder(_ function: SilFunction) -> SilBlock[] {
+    let dominators = DominatorTree(function)
+    var ordered: SilBlock[] = []
+    var waiting = function.blocks
+    while let next = waiting.firstIndex(where: { block in
+        dominators.immediateDominator(block).map({ above in ordered.contains(above) }) ?? true
+    }) {
+        ordered.append(waiting.remove(at: next))
+    }
+
+    return ordered
+}
+
+// A build prints a function to know whether it is one it has built: the
+// blocks still to print were gone over for each one printed, which was most
+// of the time of a build of 4,000 awaits (#2050).
+@test
+fn theBlocksOfASplitFunctionArePrintedInTheOrderTheyWere() {
+    let silModule = awaits(150, keeping: 2)
+    _ = split(silModule)
+    for function in [require(silModule.find(AsyncLowering.resumeName("f"))), require(backwards(20).find("f"))] {
+        let ordered = SilPrinter.inDominanceOrder(function)
+        expect(ordered == dominanceOrder(function))
+        expect(ordered.count == function.blocks.count)
+    }
+}

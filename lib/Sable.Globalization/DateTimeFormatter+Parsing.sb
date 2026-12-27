@@ -13,14 +13,19 @@ extension DateTimeFormatter {
     /// pattern says), each name in any case and of any length. A Gregorian
     /// year of two digits is of 1950 to 2049, as it is to
     /// `Date.parse(_:pattern:)`, unless the pattern has an era, and another
-    /// calendar's is of the hundred years about its year of 2000; a year
-    /// with no era is of the calendar's latest era. The year of an era counts
+    /// calendar's is of the hundred years about its year of 2000, unless the
+    /// pattern has an era and writes the whole year (`y`: 民國24年 is 1935); a
+    /// year with no era is of the calendar's latest era. The year of an era counts
     /// on past the era's end, and from before its first day, as documents
     /// have it (Heisei 31 for all of 2019), which `Calendar.date(era:)` does
-    /// not take. A Chinese calendar's
-    /// year is its related Gregorian year (`r`), or where only its year of
-    /// the sixty is written, that of 1984 to 2043; a leap month is read by
-    /// its name. A weekday must be the date's.
+    /// not take. The related Gregorian year (`r`), where it is all there is
+    /// of a year, is the calendar's year that begins in it, the first of two
+    /// Islamic ones; one beside another year must be that year's. A Chinese
+    /// calendar's year of the sixty alone is that of 1984 to 2043; a leap month is read by
+    /// its name. A year of a calendar that counts on below its first has a
+    /// minus sign there, as `u` and `r` have, and one in Hebrew letters below
+    /// a thousand is of the sixth thousand, which the letters leave out. A
+    /// weekday must be the date's.
     ///
     /// ```sable
     /// let french = DateTimeFormatter(date: .Full, locale: Locale.of("fr")!)
@@ -42,7 +47,10 @@ extension DateTimeFormatter {
     }
 
     /// The date and time the text writes as the locale does, its whole. An
-    /// offset the pattern has is passed over, or may be left off.
+    /// offset the pattern has is passed over, or may be left off, and the
+    /// comma or the brackets it stands in with it: one as the locale writes
+    /// it ("GMT+1"), or as ISO 8601 does ("+01:00", "Z"). Another word there
+    /// is an error.
     ///
     /// ```sable
     /// let czech = DateTimeFormatter(date: .Short, time: .Short, locale: Locale.of("cs")!)
@@ -66,6 +74,11 @@ extension DateTimeFormatter {
         // "44 BC" is the year 44.
         let hasEra = tokens.contains(where: { $0.letter == 'G' })
         var index = 0
+        // Whether an offset was left off just before: the bracket after it
+        // goes with it.
+        var skipped = false
+        // The text before an offset that is left off with it.
+        var lead = ""
         for token in tokens {
             let n = token.count
             let start = reader.position
@@ -73,7 +86,22 @@ extension DateTimeFormatter {
             let packed = index + 1 < tokens.count && isNumeric(tokens[index + 1])
             index += 1
             match token.letter {
-                case ' ' => { try reader.literal(token.text) }
+                case ' ' => {
+                    var wanted = token.text
+                    if skipped && wanted.hasPrefix(")") {
+                        wanted = wanted.slice(from: 1, to: wanted.count)
+                    }
+
+                    if index < tokens.count && isOffset(tokens[index]) {
+                        // What the writer leaves off with an offset is read
+                        // with it.
+                        let kept = beforeOffset(wanted)
+                        try reader.literal(kept)
+                        lead = wanted.slice(from: kept.count, to: wanted.count)
+                    } else {
+                        try reader.literal(wanted)
+                    }
+                }
                 case 'G' => {
                     if calendar.isChinese {
                         fields.era = try reader.number(4)
@@ -83,28 +111,35 @@ extension DateTimeFormatter {
                     }
                 }
                 case 'y', 'u' => {
-                    let before = reader.at
                     let system = systems[index - 1]
+                    let isNegative = reader.sign()
+                    let before = reader.at
                     var year = try reader.number(packed && n > 1 ? n : 6, system)
-                    if system == "hebr" && year < 1000 {
+                    if isNegative {
+                        year = 0 - year
+                    } else if system == "hebr" && year > 0 && year < 1000 {
                         // The thousands left out.
                         year += 5000
                     }
 
-                    if calendar.isChinese {
+                    if calendar.isChinese && token.letter == 'y' {
                         // The year of the sixty.
                         fields.cyclicYear = year
                     }
 
-                    let shortened = system.isEmpty && n <= 2 && reader.at - before == 2 && !calendar.isChinese && calendar != .Japanese
+                    // Two digits are a year cut short where two are written,
+                    // and where nothing says of which era they are.
+                    let shortened = system.isEmpty && token.letter == 'y' && (n == 2 || n == 1 && !hasEra) && !isNegative && reader.at - before == 2 && !calendar.isChinese && calendar != .Japanese
                     fields.year = shortened && !hasEra && calendar == .Gregorian ? year + (year < 50 ? 2000 : 1900) : year
                     fields.twoDigits = shortened && calendar != .Gregorian
                     fields.yearAt = start
                     fields.extended = token.letter == 'u'
                 }
                 case 'r' => {
-                    fields.relatedYear = try reader.number(packed && n > 1 ? n : 6)
-                    fields.yearAt = start
+                    let isNegative = reader.sign()
+                    let year = try reader.number(packed && n > 1 ? n : 6)
+                    fields.relatedYear = isNegative ? 0 - year : year
+                    fields.relatedAt = start
                 }
                 case 'U' => {
                     if calendar.isChinese {
@@ -112,7 +147,9 @@ extension DateTimeFormatter {
                         fields.cyclicYear = names.isEmpty ? try reader.number(2) : try reader.name([names, calendarItems(data, calendar, "years.wide")]) + 1
                         fields.yearAt = start
                     } else {
-                        fields.year = try reader.number(6)
+                        let isNegative = reader.sign()
+                        let year = try reader.number(6)
+                        fields.year = isNegative ? 0 - year : year
                         fields.yearAt = start
                     }
                 }
@@ -170,7 +207,12 @@ extension DateTimeFormatter {
                 }
                 case 'E', 'e', 'c' => {
                     if token.letter != 'E' && n <= 2 {
-                        fields.weekday = locale.firstDayOfWeek.adding(try reader.number(1) - 1).number
+                        let number = try reader.number(1)
+                        if number < 1 || number > 7 {
+                            throw .Invalid(at: start)
+                        }
+
+                        fields.weekday = locale.firstDayOfWeek.adding(number - 1).number
                     } else {
                         fields.weekday = try reader.name([data.items("days"), data.items("days.alone"), data.items("days.short"), data.items("days.alone.short"),
                             weekdayNames(data, "days.shorter"), weekdayNames(data, "days.alone.shorter")]) + 1
@@ -211,8 +253,14 @@ extension DateTimeFormatter {
 
                     fields.nanosecond = value
                 }
-                case _ => { reader.skipOffset() }
+                case _ => {
+                    skipped = !reader.offset(after: lead, data.items("gmt"))
+                    lead = ""
+                    continue
+                }
             }
+
+            skipped = false
         }
 
         reader.skipSpaces()
@@ -221,6 +269,13 @@ extension DateTimeFormatter {
         }
 
         return fields
+    }
+
+    fn isOffset(_ token: DateToken) -> Bool {
+        return match token.letter {
+            case 'z', 'Z', 'O', 'x', 'X', 'v', 'V' => true
+            case _                                 => false
+        }
     }
 
     fn isNumeric(_ token: DateToken) -> Bool {
@@ -234,8 +289,13 @@ extension DateTimeFormatter {
 
 /// What the text's fields said.
 struct DateFields {
-    var year: Int = 1
+    /// The year, or none where the text has no field of it.
+    var year: Int? = none
     var yearAt: Int = 0
+
+    /// The related Gregorian year, and where it is.
+    var relatedYear: Int? = none
+    var relatedAt: Int = 0
 
     /// The era named, by the CLDR's number; none for the calendar's latest.
     var era: Int? = none
@@ -246,7 +306,6 @@ struct DateFields {
     /// Whether the year was two digits of another calendar's: of the
     /// hundred years about its year of 2000.
     var twoDigits: Bool = false
-    var relatedYear: Int? = none
 
     /// A Chinese calendar's year in its cycle of sixty, 1 to 60.
     var cyclicYear: Int? = none
@@ -258,7 +317,9 @@ struct DateFields {
     var monthAt: Int = 0
     var day: Int = 1
     var dayAt: Int = 0
-    var dayOfYear: Int = 0
+
+    /// The day of the year, or none where the text has no field of it.
+    var dayOfYear: Int? = none
     var weekday: Int = 0
     var weekdayAt: Int = 0
     var hour: Int = 0
@@ -278,19 +339,8 @@ struct DateFields {
     init() { }
 
     fn date(_ calendar: Calendar) throws(ParseError) -> Date {
-        var found: Date? = none
-        if calendar == .Gregorian {
-            if month < 1 || month > 12 {
-                throw .Invalid(at: monthAt)
-            }
-
-            let astronomical = era == 0 && !extended ? 1 - year : year
-            found = dayOfYear > 0 ? Date.of(year: astronomical, dayOfYear: dayOfYear) : Date.of(year: astronomical, month: month, day: day)
-        } else {
-            found = try otherDate(calendar)
-        }
-
-        guard let date = found else {
+        let y = try countedYear(calendar)
+        guard let date = calendar == .Gregorian ? try gregorianDate(y) : otherDate(calendar, y) else {
             throw .Invalid(at: dayAt)
         }
 
@@ -298,60 +348,96 @@ struct DateFields {
             throw .Invalid(at: weekdayAt)
         }
 
+        if let related = relatedYear {
+            // Beside another year it must be that one's.
+            let counted = calendar.date(date)
+            if counted.relatedYear != related {
+                throw .Invalid(at: relatedAt)
+            }
+
+            if cyclicYear != none && counted.year != cyclicYear! {
+                throw .Invalid(at: yearAt)
+            }
+        }
+
         return date
     }
 
-    /// The date of another calendar's fields.
-    fn otherDate(_ calendar: Calendar) throws(ParseError) -> Date? {
-        let named = era ?? latestEra(calendar)
-        var y = year
+    /// The year the fields say, counted on through the eras.
+    fn countedYear(_ calendar: Calendar) throws(ParseError) -> Int {
+        if calendar.isChinese && !extended {
+            if let related = relatedYear {
+                return related + chineseEpoch(calendar)
+            }
+
+            guard let cyclic = cyclicYear, cyclic >= 1 && cyclic <= 60 else {
+                throw .Invalid(at: yearAt)
+            }
+
+            // Of the cycle of 1984 to 2043.
+            return 1983 + cyclic + chineseEpoch(calendar)
+        }
+
+        if year == none {
+            if let related = relatedYear {
+                guard let counted = calendar.extendedYear(related: related) else {
+                    throw .Invalid(at: relatedAt)
+                }
+
+                return counted
+            }
+        }
+
+        var y = year ?? 1
+        if extended || calendar == .Gregorian && era == none && y == 0 {
+            // The year 0000 of ISO 8601, too.
+            return y
+        }
+
         if twoDigits {
             // Of the era of 2000, about its year then.
             let then = calendar.date(Date.of(year: 2000, month: 1, day: 1)!)
             if era == none || era! == then.era {
                 let base = then.year - 50
-                y = base + (year - base).remEuclid(100)
+                y = base + (y - base).remEuclid(100)
             }
         }
 
-        if calendar.isChinese {
-            var related = 0
-            if let r = relatedYear {
-                related = r
-            } else if let cyclic = cyclicYear {
-                // Of the cycle of 1984 to 2043.
-                related = 1983 + cyclic
-            } else {
-                throw .Invalid(at: yearAt)
-            }
+        // An era's year after it ended, as in "Heisei 31" of December 2019,
+        // is one that is written.
+        guard let counted = calendar.extendedYear(era ?? latestEra(calendar), y) else {
+            throw .Invalid(at: yearAt)
+        }
 
-            y = related + chineseEpoch(calendar)
-        } else if !extended {
-            // An era's year after it ended, as in "Heisei 31" of December
-            // 2019, is one that is written.
-            guard let counted = calendar.extendedYear(named, y) else {
+        return counted
+    }
+
+    fn gregorianDate(_ y: Int) throws(ParseError) -> Date? {
+        if month < 1 || month > 12 {
+            throw .Invalid(at: monthAt)
+        }
+
+        if let place = dayOfYear {
+            return Date.of(year: y, dayOfYear: place)
+        }
+
+        return Date.of(year: y, month: month, day: day)
+    }
+
+    /// The date of another calendar's fields.
+    fn otherDate(_ calendar: Calendar, _ y: Int) -> Date? {
+        if let place = dayOfYear {
+            guard place > 0, let (first, _) = calendar.day(y, 1, false, 1) else {
                 return none
             }
 
-            y = counted
+            let date = first.adding(days: place - 1)
+            return calendar.date(date).dayOfYear == place ? date : none
         }
 
-        var m = month
         // A common year has no Adar I: its sixth month is Adar.
-        if calendar == .Hebrew && ordinalMonth && m >= 6 && !hebrewIsLeap(y) {
-            m += 1
-        }
-
-        if dayOfYear > 0 {
-            guard let (first, _) = calendar.day(y, 1, false, 1) else {
-                return none
-            }
-
-            let date = first.adding(days: dayOfYear - 1)
-            return calendar.date(date).dayOfYear == dayOfYear ? date : none
-        }
-
-        return calendar.day(y, m, isLeapMonth, day)?.0
+        let isPastAdar = calendar == .Hebrew && ordinalMonth && month >= 6 && !hebrewIsLeap(y)
+        return calendar.day(y, isPastAdar ? month + 1 : month, isLeapMonth, day)?.0
     }
 
     fn time() throws(ParseError) -> TimeOfDay {
@@ -431,11 +517,6 @@ struct DateReader {
             }
 
             skipSpaces()
-            if at >= chars.count && (wanted.char == ')' || wanted.char == '(') {
-                // The brackets of an offset left off.
-                continue
-            }
-
             if at >= chars.count || chars[at].char != wanted.char {
                 throw .Invalid(at: position)
             }
@@ -452,6 +533,17 @@ struct DateReader {
         }
 
         at = saved
+        return false
+    }
+
+    /// Whether a minus sign comes next, read if it does.
+    mutating fn sign() -> Bool {
+        skipSpaces()
+        if at < chars.count && chars[at].char == '-' {
+            at += 1
+            return true
+        }
+
         return false
     }
 
@@ -494,9 +586,14 @@ struct DateReader {
 
     /// A number in Hebrew letters, as `hebrewNumeral` writes it: those before
     /// a geresh with letters after it are thousands, and its other marks are
-    /// passed over.
+    /// passed over; or in digits. As any other number, it has six digits at most: letters
+    /// that would make it more, or a second group of thousands, are none of it.
     mutating fn hebrew() throws(ParseError) -> Int {
         skipSpaces()
+        if at < chars.count && digit(chars[at].char) >= 0 {
+            return try number(6)
+        }
+
         if optional(hebrewTwoThousand) {
             return 2000
         }
@@ -510,6 +607,7 @@ struct DateReader {
         var value = 0
         var count = 0
         var afterGeresh = false
+        let start = position
         while at < chars.count {
             let c = chars[at].char
             if c == '\u{5F3}' || c == '\u{5F4}' || c == '"' || c == '\'' {
@@ -533,7 +631,11 @@ struct DateReader {
             }
 
             if afterGeresh {
-                thousands = (thousands + value) * 1000
+                if thousands > 0 || value > 999 {
+                    throw .InvalidDigit(at: position)
+                }
+
+                thousands = value * 1000
                 value = 0
                 afterGeresh = false
             }
@@ -547,7 +649,26 @@ struct DateReader {
             throw .InvalidDigit(at: position)
         }
 
-        return optional(hebrewThousands) ? (thousands + value) * 1000 : thousands + value
+        skipSpaces()
+        let after = position
+        if optional(hebrewThousands) {
+            if thousands > 0 || value > 999 {
+                throw .InvalidDigit(at: after)
+            }
+
+            return value * 1000
+        }
+
+        if value > 999_999 - thousands {
+            throw .InvalidDigit(at: start)
+        }
+
+        return thousands + value
+    }
+
+    /// What the digit is worth, of the locale's or ASCII's, or -1.
+    fn digit(_ c: Char) -> Int {
+        return c >= '0' && c <= '9' ? c.codePoint - 48 : digits.firstIndex(of: c) ?? -1
     }
 
     /// A number of at most so many digits.
@@ -556,13 +677,12 @@ struct DateReader {
         var value = 0
         var count = 0
         while at < chars.count && count < most {
-            let c = chars[at].char
-            let digit = c >= '0' && c <= '9' ? c.codePoint - 48 : digits.firstIndex(of: c) ?? -1
-            if digit < 0 {
+            let next = digit(chars[at].char)
+            if next < 0 {
                 break
             }
 
-            value = value * 10 + digit
+            value = value * 10 + next
             count += 1
             at += 1
         }
@@ -626,13 +746,104 @@ struct DateReader {
         return true
     }
 
-    /// An offset, up to a bracket, white space or the end.
-    mutating fn skipOffset() {
-        skipSpaces()
-        while at < chars.count && chars[at].char != ' ' && chars[at].char != ')' {
+    /// Reads the text and an offset after it, by the locale's forms ('gmt':
+    /// the offset's place, that of none, and hours and minutes) or ISO 8601's:
+    /// the longest that comes next. Where none does, nothing is read.
+    mutating fn offset(after lead: String, _ forms: String[]) -> Bool {
+        let start = at
+        guard optional(lead) else {
+            return false
+        }
+
+        let from = at
+        var end = -1
+        for form in [forms[1], "Z"] {
+            at = from
+            if word(form) && at > end {
+                end = at
+            }
+        }
+
+        if let (before, after) = forms[0].splitOnce("{0}") {
+            at = from
+            if word(before.toString()) && hoursAndMinutes(forms[2], least: 1) && word(after.toString()) && at > end {
+                end = at
+            }
+        }
+
+        at = from
+        if hoursAndMinutes(forms[2], least: 2) && at > end {
+            end = at
+        }
+
+        at = end < 0 ? start : end
+        return end >= 0
+    }
+
+    /// Whether the text comes next, in any case and with any white space,
+    /// read if it does.
+    mutating fn word(_ text: String) -> Bool {
+        for wanted in readable(text) {
+            skipSpaces()
+            if wanted.char == ' ' {
+                continue
+            }
+
+            if at >= chars.count || !matches([wanted]) {
+                return false
+            }
+
             at += 1
         }
+
+        return true
     }
+
+    /// Whether a sign and hours come next, of so many digits at least, and
+    /// minutes after them where there are any: two digits, after a colon or
+    /// what the locale has between them ("+HH.mm"), or straight after two of
+    /// the hours'.
+    mutating fn hoursAndMinutes(_ forms: String, least: Int) -> Bool {
+        skipSpaces()
+        if at >= chars.count || chars[at].char != '+' && chars[at].char != '-' {
+            return false
+        }
+
+        at += 1
+        let from = at
+        guard let hours = try? number(2) else {
+            return false
+        }
+
+        let count = at - from
+        if hours > 23 || count < least {
+            return false
+        }
+
+        var i = at
+        let between = forms.indexOf('m').map { forms.slice(from: $0 - 1, to: $0) } ?? ":"
+        if i < chars.count && (chars[i].char == ':' || .fromChar(chars[i].char) == between) {
+            i += 1
+        } else if count < 2 {
+            return true
+        }
+
+        if i + 1 < chars.count && digit(chars[i].char) >= 0 && digit(chars[i + 1].char) >= 0 {
+            if digit(chars[i].char) > 5 {
+                return false
+            }
+
+            at = i + 2
+        }
+
+        return true
+    }
+}
+
+/// The pattern's text before an offset without what goes with an offset that
+/// is left off: white space, a bracket, a comma.
+fn beforeOffset(_ text: String) -> String {
+    return text.trimmedEnd().trimmingSuffix("(").trimmedEnd().trimmingSuffix(",").toString()
 }
 
 /// The era a year with no era is of: the calendar's latest.

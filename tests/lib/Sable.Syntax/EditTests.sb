@@ -3,6 +3,7 @@ module EditTests
 // Many edits of a tree in one rebuild, annotations, and finding a node again
 // after edits (tracking), over Calc.
 
+import CalcSupport
 import CalcSyntax
 import Sable.Syntax
 import Sable.Testing
@@ -96,6 +97,109 @@ fn removedTriviaGoesToTheTokenAfterOrBefore() {
     assertEqual(root.removing([b], keeping: .LeadingTrivia).fullText, "# head\na = 1; # tail\n")
 }
 
+// The arguments of the first call in the program, a list.
+fn arguments(_ root: SyntaxNode) -> SyntaxNode {
+    let call = require(root.descendantNodes().first(where: { $0.kind == CalcKind.Call.raw }))
+    return require(call.childNode(2))
+}
+
+@test
+fn whatIsKeptOfTheLastItemOfAListGoesToATokenThatStays() {
+    // The list edited by itself: no token of it is after '2', and the comma
+    // before it goes with it.
+    let root = program("x = f(1, # two\n 2);")
+    let list = arguments(root)
+    let two = require(list.childNode(2))
+    let edited = list.removing([two], keeping: .LeadingTrivia)
+    assertEqual(edited.fullText, "1 # two\n ")
+    assertEqual(edited.root.fullText, "x = f(1 # two\n );")
+    // In the whole tree, to the token after.
+    assertEqual(root.removing([two], keeping: .LeadingTrivia).fullText, "x = f(1 # two\n );")
+    // Of several at the end, to the last that stays, in the text's order.
+    let more = arguments(program("x = f(0, #1\n1, #2\n2);"))
+    assertEqual(more.removing([require(more.childNode(4)), require(more.childNode(2))], keeping: .LeadingTrivia).fullText, "0 #1\n #2\n")
+}
+
+@test
+fn whatIsKeptStaysInTheNodeEdited() {
+    let root = program("# a\na = 1; # b\nb = 2; c = 3;")
+    let list = require(root.childNode(0))
+    let c = statements(root)[2]
+    // The end of the text's token is not in the list.
+    assertEqual(list.removing([c], keeping: .LeadingTrivia).root.fullText, "# a\na = 1; # b\nb = 2; ")
+    let b = statements(root)[1]
+    assertEqual(list.removing([c, b], keeping: .LeadingTrivia).fullText, "# a\na = 1; # b\n ")
+    // Nothing stays that could take it.
+    assertEqual(list.removing(statements(root), keeping: .ExteriorTrivia).fullText, "")
+}
+
+@test
+fn whatIsKeptIsKeptOnce() {
+    let root = program("x = #1\n(1 + 2);")
+    let group = require(root.descendantNodes().first(where: { $0.kind == CalcKind.Group.raw }))
+    let sum = require(group.childNode(1))
+    assertEqual(root.removing([sum, group, group], keeping: .LeadingTrivia).fullText, "x = #1\n;")
+}
+
+@test
+fn whatRemovingKeepsIsInTheTree() {
+    // Statements and arguments with a comment before each; some of a list
+    // taken out, of the tree or of the list by itself. What stays has its
+    // comments, and what goes leaves the one before it, in the text's order.
+    let calls = Gen.number(in: 1...4).array(count: 1...4)
+    forAll(calls, Gen.number(in: 0...255), Gen.number(in: 0...1), cases: 200) { counts, taken, alone in
+        var text = ""
+        for i in 0..<counts.count {
+            text += "#s\(i)\nx = f("
+            for j in 0..<counts[i] {
+                text += (j > 0 ? "," : "") + "#a\(i)\(j)\n\(j)"
+            }
+
+            text += ");"
+        }
+
+        let root = program(text)
+        let lists = root.descendantNodes().filter({ $0.isList })
+        let list = lists[taken % lists.count]
+        let items = list.childNodes
+        var gone: SyntaxNode[] = []
+        for i in 0..<items.count {
+            if ((taken >> i) & 1) == 1 {
+                gone.append(items[i])
+            }
+        }
+
+        if alone == 1 && gone.count == items.count {
+            // No token stays that could take what is kept.
+            return
+        }
+
+        let kept = root.descendantTrivia().filter({ piece in
+            piece.kind == CalcKind.Comment.raw && !gone.contains(where: { $0.span.contains(piece.span) })
+        })
+
+        // Given in the other order, too.
+        let edited = (alone == 1 ? list : root).removing(gone.reversed().toArray(), keeping: .LeadingTrivia).root
+        let comments = edited.descendantTrivia().filter({ $0.kind == CalcKind.Comment.raw })
+        assertEqual(comments.map({ $0.text }), kept.map({ $0.text }))
+    }
+}
+
+@test
+fn aMissingTokenTakesTheTriviaOfWhatIsRemovedAndIsReplaced() {
+    // 'f(1' has no ')', and what is after the argument is the missing one.
+    let root = program("x = f( # one\n 1")
+    let argument = require(root.descendantNodes().first(where: { $0.kind == CalcKind.Literal.raw }))
+    let made = root.removing([argument], keeping: .LeadingTrivia)
+    assertEqual(made.fullText, "x = f( # one\n ")
+    let close = require(made.descendantTokens().first(where: { $0.kind == CalcKind.CloseParen.raw }))
+    expect(close.isMissing)
+    assertEqual(close.leadingTrivia.map({ $0.text }), [" ", "# one", "\n "])
+    // And its trivia is replaced as any other's.
+    let comments = made.descendantTrivia().filter({ $0.kind == CalcKind.Comment.raw })
+    assertEqual(made.replacing(trivia: comments, with: { GreenNode.trivia($0.kind, "# 1") }).fullText, "x = f( # 1\n ")
+}
+
 @test(arguments: [
     (0, "x = f( 2, 3);"),
     (1, "x = f(1, 3);"),
@@ -119,6 +223,25 @@ fn anArgumentIsInsertedWithASeparator() {
 }
 
 @test
+fn anArgumentIsInsertedNextToTheOnlyOne() {
+    let root = program("x = f(1);")
+    let one = require(arguments(root).childNode(0))
+    let two = LiteralSyntax.make(value: .token(CalcKind.Number.raw, "2"))
+    let comma = GreenNode.token(CalcKind.Comma.raw, ",", trailing: [.trivia(CalcKind.Space.raw, " ")])
+    assertEqual(root.inserting([two], before: one, separator: comma).fullText, "x = f(2, 1);")
+    let made = root.inserting([two, two], after: one, separator: comma)
+    assertEqual(made.fullText, "x = f(1, 2, 2);")
+    // A list as it is parsed.
+    expect(made.green.isEquivalent(to: program("x = f(1, 2, 2);").green, ignoringTrivia: true))
+    // A list with separators keeps to its own.
+    let more = program("x = f(1,3);")
+    assertEqual(more.inserting([two], after: require(arguments(more).childNode(0)), separator: comma).fullText, "x = f(1,2,3);")
+    expectPanic("a separator is a token") {
+        _ = root.inserting([two], before: one, separator: two)
+    }
+}
+
+@test
 fn trackedNodesAreFoundAfterEdits() {
     let root = program("a = 1; b = 2; c = 3;")
     let all = statements(root)
@@ -135,6 +258,72 @@ fn trackedNodesAreFoundAfterEdits() {
     assertEqual(require(removed.currentNode(of: all[2])).position, 10)
     assertEqual(removed.currentNodes(of: all[2]).count, 1)
     expect(removed.currentNode(of: all[0]) == none, "an untracked node is not found")
+}
+
+@test
+fn aNodeTrackedLaterIsNotTakenForOneTrackedBefore() {
+    let root = program("a = 1; b = 2;")
+    let b = statements(root)[1]
+    let first = root.tracking([b])
+    // 'z' goes where 'b' was, and is tracked there.
+    let z = AssignmentSyntax.make(name: name("z", " "), value: LiteralSyntax.make(value: .token(CalcKind.Number.raw, "0")))
+    let edited = first.inserting([z], before: require(first.currentNode(of: b)))
+    let inserted = statements(edited)[1]
+    let second = edited.tracking([inserted])
+    assertEqual(second.currentNodes(of: inserted).map({ $0.text }), ["z=0;"])
+    assertEqual(second.currentNodes(of: b).map({ $0.text }), ["b = 2;"])
+    // A node tracked twice has two names, and either finds it.
+    let later = statements(second)[2]
+    let third = second.tracking([later]).removing([require(second.currentNode(of: inserted))])
+    assertEqual(third.currentNodes(of: b).map({ $0.text }), ["b = 2;"])
+    // The tree of the same text parsed again is another.
+    expect(second.currentNode(of: statements(program("a = 1; b = 2;"))[1]) == none)
+    // The same tree walked again is not.
+    assertEqual(second.currentNodes(of: statements(SyntaxNode(root.green))[1]).count, 1)
+}
+
+struct WeakGreen {
+    weak var green: GreenNode?
+}
+
+@test
+fn aTrackedNodesMarkDoesNotKeepTheTreeItWasIn() {
+    fn track() -> (SyntaxNode, WeakGreen) {
+        let root = program("a = 1; b = 2;")
+        return (root.tracking([statements(root)[1]]), WeakGreen { green: root.green })
+    }
+
+    let (tracked, old) = track()
+    expect(old.green == none)
+    expect(tracked.currentNode(of: statements(program("a = 1; b = 2;"))[1]) == none)
+}
+
+@test
+fn everyTrackedNodeIsFoundWhateverIsEditedBetween() {
+    // Statements put in at some place, out of a few green nodes shared, and
+    // each tracked in the tree it was first in: every one is found, alone.
+    let steps = Gen.number(in: 0...100).array(count: 1...12)
+    forAll(steps, cases: 100) { steps in
+        let shared = [1, 2].map({ i in PrintSyntax.make(value: LiteralSyntax.make(value: .token(CalcKind.Number.raw, "\(i)"))) })
+        var root = program("x = 0;")
+        var tracked: (SyntaxNode, String)[] = []
+        for step in steps {
+            let all = statements(root)
+            let at = step % all.count
+            root = step % 2 == 0 ? root.inserting([shared[step % 3 % 2]], before: all[at]) : root.inserting([shared[step % 3 % 2]], after: all[at])
+            let new = statements(root)[step % 2 == 0 ? at : at + 1]
+            tracked.append((new, new.text))
+            root = root.tracking([new])
+        }
+
+        var found: Int[] = []
+        for (node, text) in tracked {
+            let now = root.currentNodes(of: node)
+            assertEqual(now.map({ $0.text }), [text])
+            expect(!found.contains(now[0].position), "another's")
+            found.append(now[0].position)
+        }
+    }
 }
 
 @test
@@ -163,4 +352,47 @@ fn annotationsAreKeptByAReparseAndIgnoredByEquivalence() {
     // Kept as the token's trivia changes, and through a rewrite of its node.
     expect(token.withTrivia(leading: [GreenNode.trivia(CalcKind.Space.raw, " ")], trailing: []).hasAnnotation(mark))
     expect(withToken.green.adding(diagnostics: []).containsAnnotations)
+}
+
+@test
+fn anEditedTreeIsTheTreeOfItsText() {
+    // Edits one after another of a program that parses cleanly, each of a
+    // node anywhere in it: the text after each is parsed to an equal tree,
+    // and every token is where it says.
+    let edits = Gen.number(in: 0...4).zip(Gen.number(in: 0...1000)).array(count: 1...6)
+    let space = GreenNode.trivia(CalcKind.Space.raw, " ")
+    let comma = GreenNode.token(CalcKind.Comma.raw, ",")
+    let nine = LiteralSyntax.make(value: .token(CalcKind.Number.raw, "9", leading: [space]))
+    let print = PrintSyntax.make(keyword: .token(CalcKind.PrintKeyword.raw, "print", leading: [space]), value: nine)
+    forAll(CalcText.statements(), edits, cases: 200) { statements, edits in
+        var root = program(statements.joined(separator: ""))
+        for (kind, pick) in edits {
+            let isStatement = kind < 2
+            let items = root.descendantNodes().filter({ node in
+                let up = require(node.parent)
+                return !node.isList && (kind == 4 ? up.kind != CalcKind.Program.raw && StatementSyntax.cast(node) == none : up.isList && (StatementSyntax.cast(node) != none) == isStatement)
+            }).toArray()
+
+            if items.isEmpty {
+                continue
+            }
+
+            let item = items[pick % items.count]
+            let keeping = [SyntaxRemoveOptions.None, .LeadingTrivia, .ExteriorTrivia][pick % 3]
+            root = match kind {
+                case 0  => root.inserting([print], before: item)
+                case 1  => root.removing([item], keeping: keeping)
+                case 2  => pick % 2 == 0 ? root.inserting([nine], before: item, separator: comma) : root.inserting([nine], after: item, separator: comma)
+                case 3  => root.removing([item], keeping: keeping)
+                default => root.replacing(nodes: [item], with: { (_, _) in nine })
+            }
+
+            let text = root.fullText
+            assertEqual(root.green.width, text.utf8Count)
+            require(program(text).green.isEquivalent(to: root.green, ignoringTrivia: true), "'\(text)' is another tree")
+            for token in root.descendantTokens() {
+                assertEqual(token.span.of(text), token.text)
+            }
+        }
+    }
 }

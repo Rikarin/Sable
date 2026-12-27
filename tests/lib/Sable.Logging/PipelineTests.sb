@@ -390,7 +390,7 @@ fn aFailedBatchIsTriedAgainAfterABackoff() async {
     }
 
     log.info("one")
-    let flushed = Task.spawn { await log.flush() }
+    let flushed = Task.spawn { await log.flush(timeout: none) }
     try! await clock.waitForSleepers()
     await clock.advance(by: .seconds(1))
     try! await clock.waitForSleepers()
@@ -414,7 +414,7 @@ fn aBatchThatFailsEveryTryIsCountedAsFailed() async {
     batching.retries = 1
     let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: batching).create()
     log.info("lost")
-    let flushed = Task.spawn { await log.flush() }
+    let flushed = Task.spawn { await log.flush(timeout: none) }
     try! await clock.waitForSleepers()
     await clock.advance(by: batching.backoff)
     _ = await flushed.value
@@ -527,6 +527,35 @@ fn aFullBatchShipsAtOnce() {
     log.info("b")
     log.flushNow()
     expect(sink.messages == ["a", "b"])
+}
+
+// A full queue is sent, though a batch might be larger and the period has not
+// passed (#4316).
+@test(arguments: [1, 5, 100])
+fn aQueueSmallerThanABatchIsSentOnceItIsFull(_ limit: Int) async {
+    let sink = InMemoryEventSink()
+    var batching = LogBatching.size(1000, every: .seconds(1))
+    batching.queueLimit = limit
+    let log = LoggerConfiguration().sleeping(on: TestClock()).writeTo(sink, batching: batching).create()
+    for i in 0..<3 {
+        for j in 0..<limit {
+            log.info("{N}", i * limit + j)
+        }
+
+        // No tick comes; a bounded wait, for a sink that is given nothing.
+        for _ in 0..<10_000 {
+            if sink.events.count == (i + 1) * limit {
+                break
+            }
+
+            await Task.settle()
+        }
+
+        expect(sink.events.count == (i + 1) * limit)
+    }
+
+    expect(log.deliveries[0].dropped == 0)
+    await log.close()
 }
 
 @test
@@ -1123,7 +1152,7 @@ fn theWaitsBetweenTriesAreDrawn(_ drawn: F64, _ milliseconds: Int[]) async {
     batching.backoff = .seconds(1)
     let log = LoggerConfiguration().sleeping(on: clock, random: { drawn }).writeTo(sink, batching: batching).create()
     log.info("one")
-    let flushed = Task.spawn { await log.flush() }
+    let flushed = Task.spawn { await log.flush(timeout: none) }
     for (i, wait) in milliseconds.enumerated() {
         try! await clock.waitForSleepers()
         await clock.advance(by: .milliseconds(wait - 1))
@@ -1133,4 +1162,97 @@ fn theWaitsBetweenTriesAreDrawn(_ drawn: F64, _ milliseconds: Int[]) async {
 
     expect(await flushed.value)
     expect(sink.events.count == 1 && sink.calls.load() == 4)
+}
+
+// ---- Sinks that take nothing (#4134) -----------------------------------------
+
+// A sink that never takes a batch, but ends once it is canceled, or, where it
+// is deaf, once it is let go.
+@immutable
+final class Silent: LogEventSink {
+    let isDeaf: Bool
+    let entered: Channel<Bool> = Channel()
+    let gate: Channel<Bool> = Channel()
+
+    init(deaf: Bool = false) {
+        isDeaf = deaf
+    }
+
+    fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
+        entered.trySend(true)
+        if isDeaf {
+            let gate = self.gate
+            _ = await Task.detached { await gate.receive() }.value
+        } else {
+            _ = await gate.receive()
+        }
+
+        throw LogSinkError("nothing taken")
+    }
+}
+
+@test
+fn aFlushAndACloseEndThoughASinkTakesNothing() async {
+    let clock = TestClock()
+    let silent = Silent()
+    let kept = InMemoryEventSink()
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(silent).writeTo(subLogger: { $0.writeTo(kept) }).create()
+    log.info("one")
+    _ = await silent.entered.receive()
+    log.info("two")
+    let flushed = Task.spawn { await log.flush() }
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(30))
+    expect(!(await flushed.value))
+    // The other sink had its events all the same.
+    expect(kept.messages == ["one", "two"], "\(kept.messages)")
+    let closing = Task.spawn { await log.close(timeout: .seconds(5)) }
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(5))
+    await closing.value
+    SelfLog.disable()
+    // The one it had and the one behind it.
+    let delivery = log.deliveries[0]
+    expect(delivery.failed == 2 && delivery.emitted == 0 && delivery.dropped == 0, "\(delivery.failed) failed")
+    let lines = said.withLock { $0 }
+    expect(lines.contains { $0.contains("after a flush") } && lines.contains { $0.contains("after its pipeline was closed") }, "\(lines)")
+}
+
+@test
+fn aCloseDoesNotWaitForASinkThatIsDeaf() async {
+    let clock = TestClock()
+    let sink = Silent(deaf: true)
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink).create()
+    log.info("one")
+    _ = await sink.entered.receive()
+    log.info("two")
+    let closing = Task.spawn { await log.close() }
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(30))
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(1))
+    await closing.value
+    expect(log.deliveries[0].dropped == 1)
+    sink.gate.close()
+}
+
+@test
+fn whatACloseGivesUpStaysInTheBuffer() async {
+    let clock = TestClock()
+    let sink = Silent()
+    let files = InMemoryFileSystem()
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, durable: DurableLogBuffer("b", files: files)).create()
+    log.info("one")
+    _ = await sink.entered.receive()
+    log.info("two")
+    let closing = Task.spawn { await log.close() }
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(30))
+    await closing.value
+    expect(DurableLogBuffer("b", files: files).pending().count == 2 && log.deliveries[0].failed == 0)
 }

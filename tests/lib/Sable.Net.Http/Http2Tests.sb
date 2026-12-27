@@ -358,6 +358,83 @@ fn dataPastTheStreamsWindowResetsIt() async throws {
     await server.value
 }
 
+/// Answers a request with DATA frames of the sizes, a byte's value its place
+/// in the body, and then a PING, whose answer 'come' is told of; the
+/// stream's end once 'gate' is open.
+fn inFrames(_ listener: TcpListener, _ sizes: Int[], _ come: Promise<Bool, Never>, _ gate: Promise<Bool, Never>) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let frames = Http2FrameReader(tcp)
+    do {
+        _ = try await frames.readPreface()
+        try await tcp.write(Http2Settings().frame().encoded())
+        while let frame = try await frames.next() {
+            if frame.type == .headers {
+                var bytes = Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded()
+                var at = 0
+                for size in sizes {
+                    bytes.append(contentsOf: Http2Frame(.data, streamId: 1, payload: (at..<at + size).map { U8($0 & 255) }.toArray()).encoded())
+                    at += size
+                }
+
+                bytes.append(contentsOf: Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)).encoded())
+                try await tcp.write(bytes)
+            } else if frame.type == .ping {
+                come.succeed(true)
+                _ = await gate.value()
+                try await tcp.write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1).encoded())
+            }
+        }
+    } catch { }
+
+    tcp.close()
+}
+
+// #5025: what is kept of a body nobody has read yet is bounded by its window,
+// not by how many frames it came in: the small ones are read many at once,
+// in their order among the others.
+@test(arguments: [
+    (100_000, [], 1100),
+    (30_000, [2000, 1, 1, 16384, 1], 1100),
+    (0, [1023, 1023, 1024, 1, 16384, 5], 6),
+])
+fn framesOfAByteAreJoinedUntilTheyAreRead(_ ofAByte: Int, _ others: Int[], _ most: Int) async throws {
+    var sizes = Int[](repeating: 1, count: ofAByte)
+    sizes.append(contentsOf: others)
+    sizes.append(contentsOf: Int[](repeating: 1, count: ofAByte))
+    let (sent, total) = (sizes, sizes.reduce(0) { $0 + $1 })
+    let listener = listen()
+    let come = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let server = Task.spawn { await inFrames(listener, sent, come, gate) }
+    let connections = directHandler()
+    let body = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")).body
+    _ = await come.value()
+    gate.succeed(true)
+    var (at, reads, isInOrder) = (0, 0, true)
+    while true {
+        let part = try await body.read(upTo: 65536)
+        if part.isEmpty {
+            break
+        }
+
+        for byte in part {
+            isInOrder = isInOrder && byte == U8(at & 255)
+            at += 1
+        }
+
+        reads += 1
+    }
+
+    expect(isInOrder && at == total)
+    expect(reads <= most, "\(reads) reads")
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
 // A response's head that came before its stream was reset for a fault of the
 // server's is given, however late it is asked for: its body's read fails, and
 // not the request. The request's own body holds it until the reset is made.

@@ -8,10 +8,10 @@ module Sable.Text
 // between two digits ("3.14", "1,000") join them too; Katakana join each
 // other, and an emoji its modifiers and the emoji a ZWJ joins it to.
 
-extension String {
+extension StringProtocol {
     /// The pieces between word boundaries, each as a Substring: the words,
     /// and the spaces and punctuation between them, every scalar in one of
-    /// them.
+    /// them. Each is found as it is asked for, with nothing allocated.
     ///
     /// ```sable
     /// var pieces: String[] = []
@@ -20,7 +20,7 @@ extension String {
     /// }
     /// assert(pieces == ["It's", " ", "3.14", ",", " ", "ok", "?"])
     /// ```
-    public var words: SegmentView => SegmentView { text: self, boundaries: wordBoundaries }
+    public var words: WordView => WordView { text: self.asSubstring }
 
     /// The string in title case, as Unicode's toTitlecase has it: in each
     /// word (`words`), its first cased letter in title case
@@ -45,53 +45,233 @@ extension String {
     /// letter as it was, and the rest after a cased letter, "a", for its
     /// context.
     package fn titlecasing(_ title: (Char) -> String, _ lower: (Char, String) -> String) -> String {
-        var pieces: String[] = []
-        for word in self.words {
-            var index = word.startIndex
-            while index < word.endIndex && !word[index].isCased {
-                index = word.index(after: index)
+        let piece = self.asSubstring
+        let text = piece.base
+        unsafe {
+            var titled = StringWriter.allocate(capacity: piece.utf8Count)
+            for word in piece.words {
+                var index = word.startIndex
+                while index < word.endIndex && !word[index].isCased {
+                    index = word.index(after: index)
+                }
+
+                titled.append(utf8: text, from: word.startIndex.utf8Offset, to: index.utf8Offset)
+                if index == word.endIndex {
+                    continue
+                }
+
+                let first = title(word[index])
+                titled.append(utf8: first, from: 0, to: first.utf8Count)
+                let after = word.index(after: index)
+                if after < word.endIndex {
+                    let rest = lower(word[index], "a" + word[after...])
+                    titled.append(utf8: rest, from: rest.index(after: rest.startIndex).utf8Offset, to: rest.utf8Count)
+                }
             }
 
-            if index == word.endIndex {
-                pieces.append(word.toString())
-                continue
-            }
-
-            pieces.append(word[word.startIndex..<index].toString())
-            pieces.append(title(word[index]))
-            let after = word.index(after: index)
-            if after < word.endIndex {
-                let rest = lower(word[index], "a" + word[after...].toString())
-                pieces.append(rest[rest.index(after: rest.startIndex)...].toString())
-            }
+            return titled.finish()
         }
-
-        return pieces.joined()
     }
 }
 
-/// The byte offsets of the text's word boundaries, its start and end among
-/// them.
-fn wordBoundaries(_ text: String) -> Int[] {
-    let scalars = ScalarProperties(text, wordBreakOf)
+/// The pieces of a text between its word boundaries: `StringProtocol.words`.
+public struct WordView: Sequence {
+    public alias Element = Substring
+    public alias Iter = WordIterator
+
+    let text: Substring
+
+    public fn makeIterator() -> WordIterator {
+        return WordIterator(text)
+    }
+}
+
+/// Gives the pieces of a text between its word boundaries, from the first,
+/// each found as it is asked for: the rules look back at a few scalars,
+/// which it keeps, and ahead at one past those they ignore. Nothing is
+/// allocated.
+public struct WordIterator: Iterator {
+    let text: String
+    let end: Int
+
+    // Where the piece being read starts, and the first scalar not yet in it.
+    var start: Int
+    var at: Int
+
+    // The kind of the last scalar; that of the last that WB4 leaves to the
+    // rules, and of the one before that (the text's first is one whatever it
+    // is); -1 for none.
+    var last: Int = -1
+    var left: Int = -1
+    var beforeLeft: Int = -1
+
     // WB15, WB16: how many regional indicators in a row, but for what WB4
-    // ignores, are before the place.
-    var indicators = scalars.count > 0 && wordKind(scalars, 0) == wordBreakRegionalIndicator ? 1 : 0
-    return boundariesWhere(scalars) { i in
-        let breaks = wordBreaks(scalars, i, indicators)
-        let kind = wordKind(scalars, i)
-        if kind == wordBreakRegionalIndicator {
-            indicators += 1
-        } else if !wordIgnored(kind) {
-            indicators = 0
+    // ignores, end there.
+    var indicators: Int = 0
+
+    init(_ piece: Substring) {
+        text = piece.base
+        end = piece.endIndex.utf8Offset
+        start = piece.startIndex.utf8Offset
+        at = start
+        if at < end {
+            let (code, width) = scalarIn(text.utf8Window(at))
+            last = wordBreakOf(code) % 32
+            left = last
+            indicators = last == wordBreakRegionalIndicator ? 1 : 0
+            at += width
+        }
+    }
+
+    public mutating fn next() -> Substring? {
+        if start >= end {
+            return none
         }
 
-        return breaks
-    }
-}
+        let from = start
+        var boundary = end
+        while at < end {
+            let place = at
+            let (code, width) = scalarIn(text.utf8Window(place))
+            let value = wordBreakOf(code)
+            at = place + width
+            let breaks = wordBreaks(value, at)
+            read(value % 32)
+            if breaks {
+                boundary = place
+                break
+            }
+        }
 
-fn wordKind(_ scalars: ScalarProperties, _ i: Int) -> Int {
-    return scalars.values[i] % 32
+        start = boundary
+        return text[String.Index(utf8Offset: from)..<String.Index(utf8Offset: boundary)]
+    }
+
+    @inline(always)
+    mutating fn read(_ kind: Int) {
+        last = kind
+        if wordIgnored(kind) {
+            return
+        }
+
+        beforeLeft = left
+        left = kind
+        indicators = kind == wordBreakRegionalIndicator ? indicators + 1 : 0
+    }
+
+    /// The kind of the first scalar from the offset on that WB4 leaves to the
+    /// rules; -1 at the end.
+    fn kindAhead(_ offset: Int) -> Int {
+        var next = offset
+        while next < end {
+            let (code, width) = scalarIn(text.utf8Window(next))
+            let kind = wordBreakOf(code) % 32
+            if !wordIgnored(kind) {
+                return kind
+            }
+
+            next += width
+        }
+
+        return -1
+    }
+
+    /// Whether the rules break between the last scalar and the one of the
+    /// property 'value', which ends at the byte offset 'next'.
+    @inline(always)
+    fn wordBreaks(_ value: Int, _ next: Int) -> Bool {
+        let right = value % 32
+        if ahLetter(last) && ahLetter(right) {
+            return false // WB5, as nearly always.
+        }
+
+        if last == wordBreakCR && right == wordBreakLF {
+            return false // WB3
+        }
+
+        if last == wordBreakNewline || last == wordBreakCR || last == wordBreakLF {
+            return true // WB3a
+        }
+
+        if right == wordBreakNewline || right == wordBreakCR || right == wordBreakLF {
+            return true // WB3b
+        }
+
+        if last == wordBreakZWJ && value >= 32 {
+            return false // WB3c
+        }
+
+        if last == wordBreakWSegSpace && right == wordBreakWSegSpace {
+            return false // WB3d
+        }
+
+        if wordIgnored(right) {
+            return false // WB4
+        }
+
+        if ahLetter(left) && ahLetter(right) {
+            return false // WB5
+        }
+
+        if ahLetter(left) && midLetterOrQuote(right) && ahLetter(kindAhead(next)) {
+            return false // WB6
+        }
+
+        if ahLetter(beforeLeft) && midLetterOrQuote(left) && ahLetter(right) {
+            return false // WB7
+        }
+
+        if left == wordBreakHebrewLetter && right == wordBreakSingleQuote {
+            return false // WB7a
+        }
+
+        if left == wordBreakHebrewLetter && right == wordBreakDoubleQuote && kindAhead(next) == wordBreakHebrewLetter {
+            return false // WB7b
+        }
+
+        if beforeLeft == wordBreakHebrewLetter && left == wordBreakDoubleQuote && right == wordBreakHebrewLetter {
+            return false // WB7c
+        }
+
+        if left == wordBreakNumeric && right == wordBreakNumeric {
+            return false // WB8
+        }
+
+        if ahLetter(left) && right == wordBreakNumeric {
+            return false // WB9
+        }
+
+        if left == wordBreakNumeric && ahLetter(right) {
+            return false // WB10
+        }
+
+        if beforeLeft == wordBreakNumeric && midNumberOrQuote(left) && right == wordBreakNumeric {
+            return false // WB11
+        }
+
+        if left == wordBreakNumeric && midNumberOrQuote(right) && kindAhead(next) == wordBreakNumeric {
+            return false // WB12
+        }
+
+        if left == wordBreakKatakana && right == wordBreakKatakana {
+            return false // WB13
+        }
+
+        if (ahLetter(left) || left == wordBreakNumeric || left == wordBreakKatakana || left == wordBreakExtendNumLet) && right == wordBreakExtendNumLet {
+            return false // WB13a
+        }
+
+        if left == wordBreakExtendNumLet && (ahLetter(right) || right == wordBreakNumeric || right == wordBreakKatakana) {
+            return false // WB13b
+        }
+
+        if left == wordBreakRegionalIndicator && right == wordBreakRegionalIndicator {
+            // WB15, WB16: regional indicators pair off from the first of a run.
+            return indicators % 2 == 0
+        }
+
+        return true // WB999
+    }
 }
 
 /// WB4's characters, which attach to what is before them: Extend, Format, ZWJ.
@@ -109,125 +289,4 @@ fn midLetterOrQuote(_ kind: Int) -> Bool {
 
 fn midNumberOrQuote(_ kind: Int) -> Bool {
     return kind == wordBreakMidNum || kind == wordBreakMidNumLet || kind == wordBreakSingleQuote
-}
-
-/// The scalar before i that WB4 leaves to the rules: the last before it that
-/// is not Extend, Format or ZWJ; -1 at the start.
-fn wordBefore(_ scalars: ScalarProperties, _ i: Int) -> Int {
-    var j = i - 1
-    while j > 0 && wordIgnored(wordKind(scalars, j)) {
-        j = j - 1
-    }
-
-    return j
-}
-
-/// The scalar after i that WB4 leaves to the rules; -1 at the end.
-fn wordAfter(_ scalars: ScalarProperties, _ i: Int) -> Int {
-    var j = i + 1
-    while j < scalars.count && wordIgnored(wordKind(scalars, j)) {
-        j = j + 1
-    }
-
-    return j < scalars.count ? j : -1
-}
-
-/// Whether the rules break between scalar i - 1 and scalar i, with so many
-/// regional indicators in a row before it.
-fn wordBreaks(_ scalars: ScalarProperties, _ i: Int, _ indicators: Int) -> Bool {
-    let rawLeft = wordKind(scalars, i - 1)
-    let right = wordKind(scalars, i)
-    if rawLeft == wordBreakCR && right == wordBreakLF {
-        return false // WB3
-    }
-
-    if rawLeft == wordBreakNewline || rawLeft == wordBreakCR || rawLeft == wordBreakLF {
-        return true // WB3a
-    }
-
-    if right == wordBreakNewline || right == wordBreakCR || right == wordBreakLF {
-        return true // WB3b
-    }
-
-    if rawLeft == wordBreakZWJ && scalars.values[i] >= 32 {
-        return false // WB3c
-    }
-
-    if rawLeft == wordBreakWSegSpace && right == wordBreakWSegSpace {
-        return false // WB3d
-    }
-
-    if wordIgnored(right) {
-        return false // WB4
-    }
-
-    let at = wordBefore(scalars, i)
-    let left = wordKind(scalars, at)
-    let before = at > 0 ? wordBefore(scalars, at) : -1
-    let beforeLeft = before >= 0 ? wordKind(scalars, before) : -1
-    let ahead = wordAfter(scalars, i)
-    let afterRight = ahead >= 0 ? wordKind(scalars, ahead) : -1
-
-    if ahLetter(left) && ahLetter(right) {
-        return false // WB5
-    }
-
-    if ahLetter(left) && midLetterOrQuote(right) && ahLetter(afterRight) {
-        return false // WB6
-    }
-
-    if before >= 0 && ahLetter(beforeLeft) && midLetterOrQuote(left) && ahLetter(right) {
-        return false // WB7
-    }
-
-    if left == wordBreakHebrewLetter && right == wordBreakSingleQuote {
-        return false // WB7a
-    }
-
-    if left == wordBreakHebrewLetter && right == wordBreakDoubleQuote && afterRight == wordBreakHebrewLetter {
-        return false // WB7b
-    }
-
-    if before >= 0 && beforeLeft == wordBreakHebrewLetter && left == wordBreakDoubleQuote && right == wordBreakHebrewLetter {
-        return false // WB7c
-    }
-
-    if left == wordBreakNumeric && right == wordBreakNumeric {
-        return false // WB8
-    }
-
-    if ahLetter(left) && right == wordBreakNumeric {
-        return false // WB9
-    }
-
-    if left == wordBreakNumeric && ahLetter(right) {
-        return false // WB10
-    }
-
-    if before >= 0 && beforeLeft == wordBreakNumeric && midNumberOrQuote(left) && right == wordBreakNumeric {
-        return false // WB11
-    }
-
-    if left == wordBreakNumeric && midNumberOrQuote(right) && afterRight == wordBreakNumeric {
-        return false // WB12
-    }
-
-    if left == wordBreakKatakana && right == wordBreakKatakana {
-        return false // WB13
-    }
-
-    if (ahLetter(left) || left == wordBreakNumeric || left == wordBreakKatakana || left == wordBreakExtendNumLet) && right == wordBreakExtendNumLet {
-        return false // WB13a
-    }
-
-    if left == wordBreakExtendNumLet && (ahLetter(right) || right == wordBreakNumeric || right == wordBreakKatakana) {
-        return false // WB13b
-    }
-
-    if left == wordBreakRegionalIndicator && right == wordBreakRegionalIndicator {
-        // WB15, WB16: regional indicators pair off from the first of a run.
-        return indicators % 2 == 0
-    }
-
-    return true // WB999
 }

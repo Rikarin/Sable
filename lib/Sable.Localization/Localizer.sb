@@ -1,5 +1,6 @@
 module Sable.Localization
 
+import Sable.Concurrency
 import Sable.Globalization
 import Sable.IO
 
@@ -9,7 +10,8 @@ import Sable.IO
 ///
 /// A message is looked for in the locale asked for, then in the locales it
 /// falls back to, and last in the default locale: "sk-SK", then "sk", then
-/// "en" (`fallbackChain`). Each locale's messages are a `ResourceBundle` of
+/// "en" (`fallbackChain`). That way is worked out once for a locale, and only
+/// where the locale asked for has not the message itself. Each locale's messages are a `ResourceBundle` of
 /// Fluent resources, embedded in the program as text (`embedded`, which is
 /// what the typed accessors of `@localizable` use) or read from a directory
 /// beside it (`load`).
@@ -28,11 +30,18 @@ public struct Localizer {
     public let defaultLocale: Locale
     var bundles: ResourceBundle[]
 
+    // The locales every chain ends with, and the chains worked out for these
+    // bundles' locales: others' are other chains.
+    let defaultLocales: Locale[]
+    var chains: ChainCache
+
     /// The bundles, one a locale; a later bundle of a locale already there
     /// takes its place.
     public init(defaultLocale: Locale, bundles: ResourceBundle[] = []) {
         self.defaultLocale = defaultLocale
         self.bundles = []
+        defaultLocales = candidates(defaultLocale)
+        chains = ChainCache()
         for bundle in bundles {
             add(bundle)
         }
@@ -128,6 +137,7 @@ public struct Localizer {
         }
 
         bundles.append(bundle)
+        chains = ChainCache()
     }
 
     /// Adds the resource to its locale's bundle, made if there is none;
@@ -141,6 +151,7 @@ public struct Localizer {
         }
 
         bundles.append(try ResourceBundle(locale: locale, [resource]))
+        chains = ChainCache()
     }
 
     /// The locales it has messages in, in the order they were added.
@@ -148,9 +159,14 @@ public struct Localizer {
 
     /// The bundle of exactly that locale (by its tag), if there is one.
     public fn bundle(for locale: Locale) -> ResourceBundle? {
-        for bundle in bundles {
-            if bundle.locale.tag == locale.tag {
-                return bundle
+        return index(locale.tag).map { bundles[$0] }
+    }
+
+    // Where the bundle of the tag is.
+    fn index(_ tag: String) -> Int? {
+        for i in 0..<bundles.count {
+            if bundles[i].locale.tag == tag {
+                return i
             }
         }
 
@@ -159,8 +175,10 @@ public struct Localizer {
 
     /// The locales a message is looked for in, in order, of those it has
     /// bundles for: the locale and those it falls back to by the CLDR's
-    /// parent locales (`Locale.parent`: "es-MX", "es-419", "es"; "zh-Hant-TW",
-    /// "zh-Hant"), then the default locale and those it falls back to.
+    /// parent locales (`Locale.parent`: "es-MX", "es-419", "es"; "zh-TW",
+    /// "zh-Hant"), then the default locale and those it falls back to. A
+    /// bundle whose tag means the same is one of the locale's: "zh-Hans" of
+    /// "zh", which is written so.
     ///
     /// ```sable
     /// let localizer = try! Localizer.embedded(defaultLocale: "en-US", [("en-US", "a = A"), ("en", "a = A"), ("sk", "a = A")])
@@ -170,25 +188,38 @@ public struct Localizer {
     /// let spanish = try! Localizer.embedded(defaultLocale: "en", [("en", "a = A"), ("es", "a = A"), ("es-419", "a = A")])
     /// assert(spanish.fallbackChain(Locale.of("es-MX")!).map { $0.tag } == ["es-419", "es", "en"])
     /// ```
-    public fn fallbackChain(_ locale: Locale) -> Locale[] {
-        var tags: String[] = []
-        for tag in candidates(locale) {
-            tags.append(tag)
+    public fn fallbackChain(_ locale: Locale) -> Locale[] => chain(locale).map { bundles[$0].locale }
+
+    // The places of the bundles a message is looked for in, in order: worked
+    // out once for a locale.
+    fn chain(_ locale: Locale) -> Int[] {
+        let tag = locale.tag
+        if let kept = chains.kept.withLock({ $0[tag] }) {
+            return kept
         }
 
-        for tag in candidates(defaultLocale) {
-            if !tags.contains(tag) {
-                tags.append(tag)
+        var chain: Int[] = []
+        var fallback = candidates(locale)
+        fallback.append(contentsOf: defaultLocales)
+        for wanted in fallback {
+            if let i = index(wanted.tag), !chain.contains(i) {
+                chain.append(i)
             }
-        }
 
-        var chain: Locale[] = []
-        for tag in tags {
-            for bundle in bundles {
-                if bundle.locale.tag == tag {
-                    chain.append(bundle.locale)
+            for i in 0..<bundles.count {
+                if !chain.contains(i) && meanTheSame(bundles[i].locale, wanted) {
+                    chain.append(i)
                 }
             }
+        }
+
+        chains.kept.withLock { kept in
+            // A server is asked for whatever locale a client names.
+            if kept.count >= 200 {
+                kept = [:]
+            }
+
+            kept[tag] = chain
         }
 
         return chain
@@ -197,9 +228,16 @@ public struct Localizer {
     /// The message (or `id.attribute`) in the first locale of the chain that
     /// has it, with the arguments, and where it was found.
     public fn localize(_ key: String, _ arguments: [String: MessageArgument] = [:], locale: Locale) -> LocalizedString {
-        for found in fallbackChain(locale) {
-            if let value = bundle(for: found)!.format(key, arguments) {
-                return LocalizedString(name: key, value: value, resourceNotFound: false, locale: found)
+        // Most messages are there in the locale asked for. (The root is of no
+        // chain.)
+        let own = locale == .invariant ? none : index(locale.tag)
+        if let i = own, let value = bundles[i].format(key, arguments) {
+            return LocalizedString(name: key, value: value, resourceNotFound: false, locale: bundles[i].locale)
+        }
+
+        for i in chain(locale) where i != own {
+            if let value = bundles[i].format(key, arguments) {
+                return LocalizedString(name: key, value: value, resourceNotFound: false, locale: bundles[i].locale)
             }
         }
 
@@ -213,21 +251,42 @@ public struct Localizer {
     }
 }
 
-// The tags a locale falls back through, most particular first, the root
-// left out.
-fn candidates(_ locale: Locale) -> String[] {
-    var tags: String[] = []
+// The chains worked out, by the tag asked for: a localizer's own, and shared
+// with its copies until one is given another locale's bundle.
+@immutable
+final class ChainCache: Sendable {
+    let kept: Mutex<[String: Int[]]> = Mutex([:])
+}
+
+// The locales a locale falls back through, itself first, the root left out.
+fn candidates(_ locale: Locale) -> Locale[] {
+    var locales: Locale[] = []
     var at: Locale? = locale
     while let found = at {
         if found == .invariant {
             break
         }
 
-        tags.append(found.tag)
+        locales.append(found)
         at = found.parent
     }
 
-    return tags
+    return locales
+}
+
+// Whether two tags mean one locale: they are the same but for a script that
+// one names and the other's language or region implies, as "zh-Hans" and "zh",
+// or "zh-Hant-TW" and "zh-TW".
+fn meanTheSame(_ a: Locale, _ b: Locale) -> Bool {
+    if a.tag == b.tag {
+        return true
+    }
+
+    return a.language == b.language && a.likelyScript == b.likelyScript && withoutScript(a) == withoutScript(b)
+}
+
+fn withoutScript(_ locale: Locale) -> String {
+    return locale.script == none ? locale.tag : locale.tag.replacing("-\(locale.script!)", with: "")
 }
 
 fn listed(_ directory: FilePath) throws(LocalizationError) -> String[] {

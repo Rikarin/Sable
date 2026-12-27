@@ -28,12 +28,10 @@ struct RedundantTypeSpot {
     let edits: RedundantTypeEdit[]
 }
 
-/// What one trial binds: a member, with its spots, and for each the index
-/// of the edit tried, or -1 for a spot left as written.
+/// What one trial binds: a member, and what is taken out of its text.
 struct RedundantTypeTrial {
     let member: SyntaxNode
-    let spots: RedundantTypeSpot[]
-    let chosen: Int[]
+    let deletions: TextSpan[]
 }
 
 /// 'redundant_types': a type written where it would be inferred, the same,
@@ -795,11 +793,14 @@ final class RedundantTypesLint: Lint {
     // -----------------------------------------------------------------------
 
     /// The spots whose edits leave their members meaning what they meant,
-    /// each with the edit taken. A member's spots are tried together first;
-    /// where that changes something, one by one in rank order, each kept if
-    /// it changes nothing with those kept before it, so that the fixes
-    /// together change nothing either.
-    static fn verified(_ context: LintContext, _ spots: RedundantTypeSpot[]) -> (spot: RedundantTypeSpot, edit: RedundantTypeEdit)[] {
+    /// each with the edit taken. A member's spots are tried together first.
+    /// Where that changes something, each statement's own are tried in rank
+    /// order, each kept if it changes nothing with those kept before it, so
+    /// that the fixes together change nothing either; and all statements'
+    /// at once, as what one is bound as follows from what it says and what
+    /// it is given (RedundantTypeSearch): a member is bound as often as one
+    /// of its statements has types, not as often as it has (#2704).
+    static fn verified(_ context: LintContext, _ spots: RedundantTypeSpot[], _ dumps: RedundantTypeDumps = RedundantTypeDumps()) -> (spot: RedundantTypeSpot, edit: RedundantTypeEdit)[] {
         // Each member's spots in rank order, then where they are.
         var members: SyntaxNode[] = []
         var byMember: Dictionary<SyntaxNode, RedundantTypeSpot[]> = [:]
@@ -812,69 +813,29 @@ final class RedundantTypesLint: Lint {
             byMember[spot.member, default: []].append(spot)
         }
 
-        var trials: RedundantTypeTrial[] = []
+        var searches: RedundantTypeSearch[] = []
         for member in members {
             var own = byMember[member]!
             own.sort(by: { a, b in a.rank < b.rank || (a.rank == b.rank && a.node.span.start < b.node.span.start) })
-            trials.append(RedundantTypeTrial(member: member, spots: own, chosen: Int[](repeating: 0, count: own.count)))
+            searches.append(RedundantTypeSearch(member, own))
         }
 
-        // All of them, each by its first edit. Each member's bodies as they
-        // are bound now are written out once, for every attempt.
-        let before = RedundantTypeDumps()
-        let together = RedundantTypesLint.attempt(context, trials, before)
-        var kept: RedundantTypeTrial[] = []
-        var pending: RedundantTypeTrial[] = []
-        for (i, trial) in trials.enumerated() {
-            if together[i] {
-                kept.append(trial)
-            } else if trial.spots.count > 1 || trial.spots[0].edits.count > 1 {
-                pending.append(RedundantTypeTrial(member: trial.member, spots: trial.spots, chosen: Int[](repeating: -1, count: trial.spots.count)))
-            }
-        }
-
-        // One by one: each step tries, in each member still pending, its next
-        // spot's next edit on top of what it has kept.
-        var spotAt = Int[](repeating: 0, count: pending.count)
-        var editAt = Int[](repeating: 0, count: pending.count)
         while true {
-            var stepIndices: Int[] = []
-            var stepTrials: RedundantTypeTrial[] = []
-            for (i, trial) in pending.enumerated() {
-                if spotAt[i] >= trial.spots.count {
-                    continue
-                }
-
-                var chosen = trial.chosen
-                chosen[spotAt[i]] = editAt[i]
-                stepIndices.append(i)
-                stepTrials.append(RedundantTypeTrial(member: trial.member, spots: trial.spots, chosen: chosen))
-            }
-
-            if stepIndices.isEmpty {
+            let asking = searches.filter({ !$0.isDone })
+            if asking.isEmpty {
                 break
             }
 
-            let passed = RedundantTypesLint.attempt(context, stepTrials, before)
-            for (j, i) in stepIndices.enumerated() {
-                if passed[j] {
-                    pending[i] = stepTrials[j]
-                    spotAt[i] += 1
-                    editAt[i] = 0
-                } else if editAt[i] + 1 < pending[i].spots[spotAt[i]].edits.count {
-                    editAt[i] += 1
-                } else {
-                    spotAt[i] += 1
-                    editAt[i] = 0
-                }
+            let outcomes = RedundantTypesLint.attempt(context, asking.map({ $0.trial() }), dumps)
+            for (i, search) in asking.enumerated() {
+                search.learn(outcomes[i], { dumps.of(context, search.member) })
             }
         }
 
-        kept.append(contentsOf: pending)
         var accepted: (spot: RedundantTypeSpot, edit: RedundantTypeEdit)[] = []
-        for trial in kept {
-            for (i, spot) in trial.spots.enumerated() {
-                let chosen = trial.chosen[i]
+        for search in searches {
+            for (i, spot) in search.spots.enumerated() {
+                let chosen = search.kept[i]
                 if chosen >= 0 {
                     accepted.append((spot: spot, edit: spot.edits[chosen]))
                 }
@@ -886,18 +847,13 @@ final class RedundantTypesLint: Lint {
 
     /// Applies each trial's edits to the file, parses it once, binds each
     /// trial's member again from the new text, and says of each whether it
-    /// is bound as it was. The edits are one change of the text, from the
-    /// first deletion to the end of the last, parsed from the file's own
-    /// parse: what lies outside it is taken as it was parsed (#861).
-    static fn attempt(_ context: LintContext, _ trials: RedundantTypeTrial[], _ before: RedundantTypeDumps) -> Bool[] {
+    /// is bound as it was, and where not. The edits are one change of the
+    /// text, from the first deletion to the end of the last, parsed from the
+    /// file's own parse: what lies outside it is taken as it was parsed (#861).
+    static fn attempt(_ context: LintContext, _ trials: RedundantTypeTrial[], _ before: RedundantTypeDumps) -> RedundantTypeOutcome[] {
         var deletions: TextSpan[] = []
         for trial in trials {
-            for (i, spot) in trial.spots.enumerated() {
-                let chosen = trial.chosen[i]
-                if chosen >= 0 {
-                    deletions.append(contentsOf: spot.edits[chosen].deletions)
-                }
-            }
+            deletions.append(contentsOf: trial.deletions)
         }
 
         deletions.sort(by: { $0.start < $1.start })
@@ -905,64 +861,72 @@ final class RedundantTypesLint: Lint {
         let builder = TextBuilder()
         let first = deletions.first?.start ?? 0
         var from = first
-        var overlapping = false
         for deletion in deletions {
-            if deletion.start < from {
-                overlapping = true
-                break
-            }
-
             builder.append(TextSpan(from: from, to: deletion.start).of(text))
             from = deletion.end
-        }
-
-        var results: Bool[] = []
-        if overlapping {
-            for _ in trials {
-                results.append(false)
-            }
-
-            return results
         }
 
         let edit = TextChange(TextSpan(from: first, to: from), builder.build())
         let file = SourceFile(context.tree.path, context.tree.parsed.withChange(edit))
         let map = RedundantTypeMap(deletions)
-        for trial in trials {
-            results.append(RedundantTypesLint.bindsTheSame(context, trial.member, file.root, map, before))
-        }
-
-        return results
+        return trials.map({ RedundantTypesLint.bindsTheSame(context, $0.member, file.root, map, before) })
     }
 
-    static fn bindsTheSame(_ context: LintContext, _ member: SyntaxNode, _ root: SyntaxNode, _ map: RedundantTypeMap, _ dumps: RedundantTypeDumps) -> Bool {
+    static fn bindsTheSame(_ context: LintContext, _ member: SyntaxNode, _ root: SyntaxNode, _ map: RedundantTypeMap, _ dumps: RedundantTypeDumps) -> RedundantTypeOutcome {
         let start = map.start(member.span.start)
         let end = map.end(member.span.end)
         guard let replacement = RedundantTypesLint.nodeAt(root, member.kind, start, end), !replacement.containsDiagnostics else {
-            return false
+            return RedundantTypeOutcome(isSame: false, changed: none)
         }
 
+        dumps.bound += 1
         let speculative = SemanticModel(context.compilation, context.tree, member: replacement, original: member, capturePosition: -1)
-        for diagnostic in speculative.getDiagnostics() {
-            if diagnostic.severity == .Error {
-                return false
+        // Where it says something the member as written does not: an error,
+        // and one more call that only the parameter it is given to settles.
+        var said = speculative.getDiagnostics().filter({ $0.severity == .Error }).map({ $0.span.start })
+        let open = context.model.openCalls.filter({ member.span.contains($0.span.start) }).map({ map.start($0.span.start) })
+        if speculative.openCalls.count > open.count {
+            var unmatched = open
+            for call in speculative.openCalls {
+                if let at = unmatched.firstIndex(of: call.span.start) {
+                    unmatched.remove(at: at)
+                } else {
+                    said.append(call.span.start)
+                }
             }
         }
 
-        let identity = RedundantTypeMap([])
-        var written = dumps.byMember[member]
-        if written == none {
-            written = RedundantTypesLint.dump(context.model, member, member.span, identity)
-            dumps.byMember[member] = written
+        let written = dumps.of(context, member)
+        let after = RedundantTypesLint.dump(speculative, replacement, member.span, RedundantTypeMap([]))
+        if said.isEmpty && map.moved(written.text) == after.text {
+            return RedundantTypeOutcome(isSame: true, changed: none)
         }
 
-        // One more call that only the parameter it is given to settles.
-        if speculative.openCalls.count > context.model.openCalls.count(where: { member.span.contains($0.span.start) }) {
-            return false
+        var changed = Set<RedundantTypeStatement>()
+        var moved: Dictionary<RedundantTypeStatement, RedundantTypeStatement> = [:]
+        let now = after.byStatement
+        for (statement, was) in written.byStatement {
+            let there = RedundantTypeStatement(start: map.start(statement.start), kind: statement.kind)
+            moved[there] = statement
+            if now[there] != map.moved(was) {
+                changed.insert(statement)
+            }
         }
 
-        let after = RedundantTypesLint.dump(speculative, replacement, member.span, identity)
-        return map.moved(written!) == after
+        // One of no statement it had: which it was is not known.
+        for statement in now.keys where moved[statement] == none {
+            return RedundantTypeOutcome(isSame: false, changed: none)
+        }
+
+        for at in said {
+            guard let statement = moved[.of(at, in: replacement)] else {
+                return RedundantTypeOutcome(isSame: false, changed: none)
+            }
+
+            changed.insert(statement)
+        }
+
+        return RedundantTypeOutcome(isSame: false, changed: changed)
     }
 
     /// The node of a kind that spans exactly 'start' to 'end'.
@@ -988,9 +952,10 @@ final class RedundantTypesLint: Lint {
     /// is written; a local's place mapped through 'map' and marked
     /// (RedundantTypeMap.places). A conversion that
     /// changes nothing ('x as Int' of an Int) is left out.
-    static fn dump(_ model: SemanticModel, _ member: SyntaxNode, _ declared: TextSpan, _ map: RedundantTypeMap) -> String {
+    static fn dump(_ model: SemanticModel, _ member: SyntaxNode, _ declared: TextSpan, _ map: RedundantTypeMap) -> RedundantTypeText {
         model.ensureBound()
-        let builder = TextBuilder()
+        let writer = RedundantTypeWriter(member)
+        let builder = writer.builder
         for node in member.descendantNodesAndSelf() {
             if DeclarationSyntax.cast(node) == none && AccessorSyntax.cast(node) == none {
                 continue
@@ -1002,33 +967,40 @@ final class RedundantTypesLint: Lint {
 
             if let body = model.bound[node], body is BoundBlock {
                 builder.append("body\n")
-                RedundantTypesLint.write(builder, body, 1, map)
+                RedundantTypesLint.write(writer, body, 1, map)
             }
         }
 
         for field in model.initializerFields {
             if let owner = field.declarations.first, declared.contains(owner.span.start), let value = model.initializers[field] {
                 builder.append("initializer \(field.name)\n")
-                RedundantTypesLint.write(builder, value, 1, map)
+                RedundantTypesLint.write(writer, value, 1, map)
             }
         }
 
-        return builder.build()
+        return writer.finish()
     }
 
     /// A conversion that changes nothing is left out; so is one that gives
     /// an array or dictionary literal the type wanted of it, the literal
     /// written as made of that type, as it is where that type is wanted to
     /// begin with.
-    static fn write(_ builder: TextBuilder, _ node: BoundNode, _ depth: Int, _ map: RedundantTypeMap, typed: TypeSymbol? = none) {
+    static fn write(_ writer: RedundantTypeWriter, _ node: BoundNode, _ depth: Int, _ map: RedundantTypeMap, typed: TypeSymbol? = none) {
+        let around = writer.enter(node.syntax)
+        RedundantTypesLint.writeNode(writer, node, depth, map, typed: typed)
+        writer.leave(to: around)
+    }
+
+    static fn writeNode(_ writer: RedundantTypeWriter, _ node: BoundNode, _ depth: Int, _ map: RedundantTypeMap, typed: TypeSymbol?) {
+        let builder = writer.builder
         if let conversion = node as? BoundConversion {
             if conversion.conversionKind == .Identity {
-                RedundantTypesLint.write(builder, conversion.operand, depth, map, typed: typed)
+                RedundantTypesLint.write(writer, conversion.operand, depth, map, typed: typed)
                 return
             }
 
             if conversion.conversionKind == .LiteralTyping && (conversion.operand is BoundArray || conversion.operand is BoundDictionary) {
-                RedundantTypesLint.write(builder, conversion.operand, depth, map, typed: typed ?? conversion.type)
+                RedundantTypesLint.write(writer, conversion.operand, depth, map, typed: typed ?? conversion.type)
                 return
             }
         }
@@ -1067,15 +1039,15 @@ final class RedundantTypesLint: Lint {
 
         builder.append("\n")
         if let switchStatement = node as? BoundSwitch {
-            RedundantTypesLint.write(builder, switchStatement.subject, depth + 1, map)
+            RedundantTypesLint.write(writer, switchStatement.subject, depth + 1, map)
             for each in switchStatement.cases {
                 builder.append(each.values.isEmpty ? "default\n" : "case\n")
                 for value in each.values {
-                    RedundantTypesLint.write(builder, value, depth + 2, map)
+                    RedundantTypesLint.write(writer, value, depth + 2, map)
                 }
 
                 for statement in each.statements {
-                    RedundantTypesLint.write(builder, statement, depth + 2, map)
+                    RedundantTypesLint.write(writer, statement, depth + 2, map)
                 }
             }
 
@@ -1083,7 +1055,7 @@ final class RedundantTypesLint: Lint {
         }
 
         if let doStatement = node as? BoundDo {
-            RedundantTypesLint.write(builder, doStatement.body, depth + 1, map)
+            RedundantTypesLint.write(writer, doStatement.body, depth + 1, map)
             for each in doStatement.catches {
                 builder.append("catch")
                 if let error = each.errorLocal {
@@ -1092,21 +1064,21 @@ final class RedundantTypesLint: Lint {
 
                 builder.append("\n")
                 if let pattern = each.pattern {
-                    RedundantTypesLint.write(builder, pattern, depth + 2, map)
+                    RedundantTypesLint.write(writer, pattern, depth + 2, map)
                 }
 
                 if let guardExpression = each.guardExpression {
-                    RedundantTypesLint.write(builder, guardExpression, depth + 2, map)
+                    RedundantTypesLint.write(writer, guardExpression, depth + 2, map)
                 }
 
-                RedundantTypesLint.write(builder, each.body, depth + 2, map)
+                RedundantTypesLint.write(writer, each.body, depth + 2, map)
             }
 
             return
         }
 
         for child in node.children {
-            RedundantTypesLint.write(builder, child, depth + 1, map)
+            RedundantTypesLint.write(writer, child, depth + 1, map)
         }
     }
 }
@@ -1212,10 +1184,363 @@ struct RedundantTypeMap {
     }
 }
 
+/// A statement of a member: where it starts in its text, and its kind, as a
+/// block starts where its first statement may. What is of none, a member's
+/// expression or initial value, is of kind 0 at the member's start.
+@derive(Equatable, Hashable)
+struct RedundantTypeStatement {
+    let start: Int
+    let kind: U16
+
+    /// The innermost statement around a node that is in no expression in the
+    /// member: a closure's statements and those of an 'if' that is a value
+    /// are of the statement the expression is in, as they settle what it is.
+    /// None where the node is not in the member.
+    static fn of(_ node: SyntaxNode, in member: SyntaxNode) -> RedundantTypeStatement? {
+        var found: SyntaxNode? = none
+        var at: SyntaxNode? = node
+        while let current = at {
+            if ExpressionSyntax.cast(current) != none {
+                found = none
+            } else if found == none && current.kind != SableKind.Block.raw && StatementSyntax.cast(current) != none {
+                found = current
+            }
+
+            if current == member {
+                return found.map({ RedundantTypeStatement(start: $0.span.start, kind: $0.kind) }) ?? RedundantTypeStatement(start: member.span.start, kind: 0)
+            }
+
+            at = current.parent
+        }
+
+        return none
+    }
+
+    static fn of(_ offset: Int, in member: SyntaxNode) -> RedundantTypeStatement {
+        let node = member.node(covering: TextSpan(start: offset, length: 1), innermost: true) ?? member
+        return RedundantTypeStatement.of(node, in: member) ?? RedundantTypeStatement(start: member.span.start, kind: 0)
+    }
+}
+
+/// Writes a member's bound tree, and which statement each part of it is of.
+final class RedundantTypeWriter {
+    let builder: TextBuilder = TextBuilder()
+    let member: SyntaxNode
+    var statement: RedundantTypeStatement
+    var runs: (from: Int, statement: RedundantTypeStatement)[]
+
+    init(_ member: SyntaxNode) {
+        self.member = member
+        statement = RedundantTypeStatement(start: member.span.start, kind: 0)
+        runs = [(from: 0, statement: statement)]
+    }
+
+    /// What is written from here on is of the statement the node is in; one
+    /// that is of no text of the member is of the statement around. Gives the
+    /// one it was of.
+    fn enter(_ node: SyntaxNode) -> RedundantTypeStatement {
+        let around = statement
+        leave(to: RedundantTypeStatement.of(node, in: member) ?? around)
+        return around
+    }
+
+    fn leave(to other: RedundantTypeStatement) {
+        if other != statement {
+            statement = other
+            runs.append((from: builder.utf8Count, statement: other))
+        }
+    }
+
+    fn finish() -> RedundantTypeText => RedundantTypeText(text: builder.build(), runs: runs)
+}
+
+/// A member's bound tree as text (RedundantTypesLint.dump), and where in it
+/// each statement's is.
+struct RedundantTypeText {
+    let text: String
+    let runs: (from: Int, statement: RedundantTypeStatement)[]
+
+    /// Each statement's own text.
+    var byStatement: Dictionary<RedundantTypeStatement, String> {
+        get {
+            var builders: Dictionary<RedundantTypeStatement, TextBuilder> = [:]
+            for (i, run) in runs.enumerated() {
+                let to = i + 1 < runs.count ? runs[i + 1].from : text.utf8Count
+                let builder = builders[run.statement] ?? TextBuilder()
+                builders[run.statement] = builder
+                builder.append(TextSpan(from: run.from, to: to).of(text))
+            }
+
+            return builders.mapValues({ $0.build() })
+        }
+    }
+}
+
+/// What came of a trial: whether its member is bound as it was, and else
+/// the statements that are not, none where that is not known.
+struct RedundantTypeOutcome {
+    let isSame: Bool
+    let changed: Set<RedundantTypeStatement>?
+}
+
+/// The spots of one statement, by their index in the member's, and the one
+/// tried next. All of them are tried together first.
+struct RedundantTypeGroup {
+    let statement: RedundantTypeStatement
+    var spots: Int[]
+    var together: Bool = true
+    var spotAt: Int = 0
+    var editAt: Int = 0
+
+    var isDone: Bool => spotAt >= spots.count
+}
+
+/// Finds which of a member's types may be taken out, from one trial after
+/// another.
+///
+/// A trial takes types out of many statements at once. One bound as it was
+/// may go without its own; one that is not may not, but only where what it
+/// goes by is as it was: the statements around it and those that declare the
+/// locals it names. Where one of these changed too it is tried again, once
+/// theirs are settled. In the end all that is kept is tried as a whole. Where
+/// that, or a change nothing explains, says that a statement goes by more
+/// than that, the member's spots are tried one by one.
+final class RedundantTypeSearch {
+    let member: SyntaxNode
+    let spots: RedundantTypeSpot[]
+
+    /// The edit of each spot that is kept, or -1.
+    var kept: Int[]
+    var groups: RedundantTypeGroup[] = []
+    var around: Dictionary<RedundantTypeStatement, Set<RedundantTypeStatement>>? = none
+    var isDone: Bool = false
+
+    /// One by one, where the statements do not tell.
+    var alone: Bool = false
+
+    init(_ member: SyntaxNode, _ spots: RedundantTypeSpot[]) {
+        self.member = member
+        self.spots = spots
+        kept = Int[](repeating: -1, count: spots.count)
+        var found: Dictionary<RedundantTypeStatement, Int> = [:]
+        for (i, spot) in spots.enumerated() {
+            let statement = RedundantTypeStatement.of(spot.node, in: member) ?? RedundantTypeStatement(start: member.span.start, kind: 0)
+            if let at = found[statement] {
+                groups[at].spots.append(i)
+            } else {
+                found[statement] = groups.count
+                groups.append(RedundantTypeGroup(statement: statement, spots: [i]))
+            }
+        }
+
+        for i in 0..<groups.count {
+            if overlaps(tried(groups[i])) {
+                groups[i].together = false
+            }
+        }
+    }
+
+    /// The edits a trial has of a group's spots: what is kept of them, and
+    /// what is tried.
+    fn tried(_ group: RedundantTypeGroup) -> (spot: Int, edit: Int)[] {
+        var edits: (spot: Int, edit: Int)[] = []
+        for (i, spot) in group.spots.enumerated() {
+            if group.together && !group.isDone {
+                edits.append((spot: spot, edit: 0))
+            } else if i == group.spotAt {
+                edits.append((spot: spot, edit: group.editAt))
+            } else if kept[spot] >= 0 {
+                edits.append((spot: spot, edit: kept[spot]))
+            }
+        }
+
+        return edits
+    }
+
+    fn deletions(_ edits: (spot: Int, edit: Int)[]) -> TextSpan[] => edits.flatMap({ spots[$0.spot].edits[$0.edit].deletions })
+
+    fn overlaps(_ edits: (spot: Int, edit: Int)[]) -> Bool {
+        let spans = deletions(edits).sorted(by: { $0.start < $1.start })
+        for i in 1..<spans.count.max(1) {
+            if spans[i].start < spans[i - 1].end {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What to try next: of each group not done its next, of others what is kept.
+    fn trial() -> RedundantTypeTrial {
+        var edits: TextSpan[] = []
+        for i in 0..<groups.count {
+            // One that is within another that is kept cannot be taken out with it.
+            while !groups[i].isDone && overlaps(tried(groups[i])) {
+                step(i)
+            }
+
+            edits.append(contentsOf: deletions(tried(groups[i])))
+        }
+
+        return RedundantTypeTrial(member: member, deletions: edits)
+    }
+
+    /// The group's next edit, or its next spot's first.
+    fn step(_ i: Int) {
+        let spot = spots[groups[i].spots[groups[i].spotAt]]
+        if groups[i].editAt + 1 < spot.edits.count {
+            groups[i].editAt += 1
+        } else {
+            groups[i].spotAt += 1
+            groups[i].editAt = 0
+        }
+    }
+
+    fn passed(_ i: Int) {
+        for (spot, edit) in tried(groups[i]) {
+            kept[spot] = edit
+        }
+
+        if groups[i].together {
+            groups[i].spotAt = groups[i].spots.count
+        } else {
+            groups[i].spotAt += 1
+            groups[i].editAt = 0
+        }
+    }
+
+    fn failed(_ i: Int) {
+        if groups[i].together {
+            groups[i].together = false
+            // One alone was tried by its first edit.
+            if groups[i].spots.count > 1 {
+                return
+            }
+        }
+
+        step(i)
+    }
+
+    /// Goes by what came of the last trial.
+    fn learn(_ outcome: RedundantTypeOutcome, _ written: () -> RedundantTypeText) {
+        let asked = Range(0, groups.count).filter({ !groups[$0].isDone })
+        if outcome.isSame {
+            for i in asked {
+                passed(i)
+            }
+
+            // What is kept is what was tried.
+            isDone = groups.allSatisfy({ $0.isDone })
+            return
+        }
+
+        if alone {
+            for i in asked {
+                failed(i)
+            }
+
+            isDone = groups.allSatisfy({ $0.isDone })
+            return
+        }
+
+        // The whole of what is kept changes something, or nobody knows what.
+        guard let changed = outcome.changed, !asked.isEmpty else {
+            oneByOne()
+            return
+        }
+
+        let around = self.around ?? RedundantTypeSearch.goesBy(member, written())
+        self.around = around
+        var settled = 0
+        for i in asked {
+            let statement = groups[i].statement
+            if let others = around[statement], others.contains(where: { changed.contains($0) }) {
+                continue
+            }
+
+            settled += 1
+            if changed.contains(statement) {
+                failed(i)
+            } else {
+                passed(i)
+            }
+        }
+
+        if settled == 0 {
+            oneByOne()
+        } else if groups.allSatisfy({ $0.isDone }) && kept.allSatisfy({ $0 < 0 }) {
+            isDone = true
+        }
+    }
+
+    /// All spots as one group's, from the start.
+    fn oneByOne() {
+        alone = true
+        kept = Int[](repeating: -1, count: spots.count)
+        groups = [RedundantTypeGroup(statement: RedundantTypeStatement(start: member.span.start, kind: 0), spots: Range(0, spots.count).toArray(), together: false)]
+    }
+
+    /// The statements each goes by: those around it, and those that declare
+    /// the locals its text names (RedundantTypeMap.places).
+    static fn goesBy(_ member: SyntaxNode, _ written: RedundantTypeText) -> Dictionary<RedundantTypeStatement, Set<RedundantTypeStatement>> {
+        var found: Dictionary<RedundantTypeStatement, Set<RedundantTypeStatement>> = [:]
+        var declaring: Dictionary<Int, RedundantTypeStatement> = [:]
+        for (statement, text) in written.byStatement {
+            var others = Set<RedundantTypeStatement>()
+            let bytes = text.utf8
+            var at = 0
+            while at < bytes.count {
+                if bytes[at] != 0x01 {
+                    at += 1
+                    continue
+                }
+
+                at += 1
+                var place = 0
+                while at < bytes.count && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+                    place = place * 10 + Int(bytes[at] - 0x30)
+                    at += 1
+                }
+
+                let declared = declaring[place] ?? RedundantTypeStatement.of(place, in: member)
+                declaring[place] = declared
+                others.insert(declared)
+            }
+
+            var above = member.node(covering: TextSpan(start: statement.start, length: 1), innermost: true)
+            while let node = above, node != member {
+                if let outer = RedundantTypeStatement.of(node, in: member) {
+                    others.insert(outer)
+                }
+
+                above = node.parent
+            }
+
+            others.remove(statement)
+            found[statement] = others
+        }
+
+        return found
+    }
+}
+
 /// Each member's bodies as the file's model bound them, written out once
 /// for every attempt (RedundantTypesLint.dump, no deletions).
 final class RedundantTypeDumps {
-    var byMember: Dictionary<SyntaxNode, String> = [:]
+    var byMember: Dictionary<SyntaxNode, RedundantTypeText> = [:]
+
+    /// How often a member was bound, for the tests.
+    var bound: Int = 0
 
     init() { }
+
+    fn of(_ context: LintContext, _ member: SyntaxNode) -> RedundantTypeText {
+        if let written = byMember[member] {
+            return written
+        }
+
+        let written = RedundantTypesLint.dump(context.model, member, member.span, RedundantTypeMap([]))
+        byMember[member] = written
+        return written
+    }
 }

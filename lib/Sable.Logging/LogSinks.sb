@@ -97,10 +97,11 @@ public enum RollingInterval: Sendable {
 /// path's name has the interval's time put before its extension
 /// ("logs/app-.log" is "logs/app-20261203.log" each day), and a file that
 /// would grow past the size limit is followed by another, "_001", "_002"…
-/// after the time, numbered on from the highest there is. Of the files of
+/// after the time, numbered on from the highest there is: within a batch as
+/// between two, an event longer than the limit alone in a file. Of the files of
 /// the path, the newest `retain` are kept, and the one being written always.
 ///
-/// No file is renamed, and each batch is one append of whole lines: two
+/// No file is renamed, and what a batch adds to a file is one append of whole lines: two
 /// processes, or two pipelines, may write the same path, each finding the
 /// file to write as it is when it writes.
 ///
@@ -178,6 +179,7 @@ public final class FileEventSink: LogEventSink {
         var key: String? = none
         var second = Int.min
         var current = ""
+        var first = 0
         for i in 0..<batch.count {
             if rolling != .Infinite && batch[i].timestamp.secondsSinceEpoch != second {
                 second = batch[i].timestamp.secondsSinceEpoch
@@ -186,8 +188,9 @@ public final class FileEventSink: LogEventSink {
 
             if let last = key {
                 if last != current {
-                    try written(last, text.build())
+                    try written(last, text.build(), batch, first, i)
                     text.clear()
+                    first = i
                 }
             }
 
@@ -196,15 +199,18 @@ public final class FileEventSink: LogEventSink {
         }
 
         if let last = key {
-            try written(last, text.build())
+            try written(last, text.build(), batch, first, batch.count)
         }
     }
 
-    fn written(_ key: String, _ text: String) throws(LogSinkError) {
+    // The batch's events from 'first' up to 'end', and their text: where a
+    // file cannot be written, those no file has are to be given again.
+    fn written(_ key: String, _ text: String, _ batch: LogEvent[], _ first: Int, _ end: Int) throws(LogSinkError) {
+        var next = first
         do {
-            try write(key, text)
+            try write(key, text, batch, &next, end)
         } catch {
-            throw LogSinkError("\(path): \(error.description())")
+            throw .notTaken("\(path): \(error.description())", from: next, of: batch.count)
         }
     }
 
@@ -224,7 +230,7 @@ public final class FileEventSink: LogEventSink {
         return directory.isEmpty ? name : FilePath(directory).appending(name).systemText
     }
 
-    fn write(_ key: String, _ text: String) throws(IoError) {
+    fn write(_ key: String, _ text: String, _ batch: LogEvent[], _ next: inout Int, _ end: Int) throws(IoError) {
         if !directory.isEmpty && !madeDirectory.load() {
             if !files.directoryExists(directory) {
                 try files.createDirectory(directory, recursive: true)
@@ -259,15 +265,54 @@ public final class FileEventSink: LogEventSink {
             size = sizeOf(target)
         }
 
-        var isNew = size == none
-        if let limit = sizeLimit, let had = size {
-            if had > 0 && had + bytes.count > limit {
-                sequence += 1
-                target = name(key, sequence)
-                isNew = true
-            }
+        var had = size ?? 0
+        guard let limit = sizeLimit, had + bytes.count > limit else {
+            try append(bytes, key, target, sequence, isNew: size == none)
+            next = end
+            return
         }
 
+        // Past the limit somewhere: an event at a time, those that fit in a
+        // file written to it at once.
+        var isNew = size == none
+        var chunk: U8[] = []
+        var at = next
+        while at < end {
+            let line = TextBuilder()
+            formatter.writeLine(batch[at], into: line)
+            let more = line.build().utf8.toArray()
+            if had + chunk.count > 0 && had + chunk.count + more.count > limit {
+                if !chunk.isEmpty {
+                    try append(chunk, key, target, sequence, isNew: isNew)
+                    next = at
+                    chunk = []
+                }
+
+                sequence += 1
+                target = name(key, sequence)
+                size = sizeOf(target)
+                // One another process has begun meanwhile may be full too.
+                while let begun = size, begun > 0 && begun + more.count > limit {
+                    sequence += 1
+                    target = name(key, sequence)
+                    size = sizeOf(target)
+                }
+
+                had = size ?? 0
+                isNew = size == none
+            }
+
+            chunk.append(contentsOf: more)
+            at += 1
+        }
+
+        try append(chunk, key, target, sequence, isNew: isNew)
+        next = end
+    }
+
+    // The bytes added to the period's file of the number, the last written
+    // from now on.
+    fn append(_ bytes: U8[], _ key: String, _ target: String, _ sequence: Int, isNew: Bool) throws(IoError) {
         do {
             try files.appendBytes(target, bytes)
         } catch {
@@ -276,8 +321,8 @@ public final class FileEventSink: LogEventSink {
             throw error
         }
 
-        if sequence != last {
-            latest.withLock { held in
+        latest.withLock { held in
+            if held != key || latestSequence.load() != sequence {
                 held = key
                 latestSequence.store(sequence)
             }
@@ -467,6 +512,11 @@ public enum SyslogTransport: Sendable {
     Tcp
 }
 
+// Why a batch was not sent; none where it was.
+struct SyslogFailure: Sendable {
+    let error: LogSinkError?
+}
+
 /// A sink that sends each event to a syslog server as an RFC 5424
 /// message: its priority of the facility and the level, the time, the
 /// host, the application, the process, the template's event id as the
@@ -474,6 +524,20 @@ public enum SyslogTransport: Sendable {
 /// error after it. A control character of any of them is escaped as
 /// Sable.Diagnostics' `LogText` escapes it, a line break as "\n", so that a
 /// server that writes messages to a file writes each on one line.
+///
+/// A batch is sent within the timeout, a connection made for it among that,
+/// or it fails, as with a server that takes a connection and reads nothing.
+/// The connection is then dropped, and the batch tried again on another.
+///
+/// Over UDP an event longer than a datagram may be is cut to fit, as RFC 5424
+/// allows (§6.1), and `SelfLog` says so: its message is cut at the end, its
+/// structured data left out where that alone takes half of the room or more.
+/// Where a send fails, the events sent before it are not sent again.
+///
+/// Over TCP a connection is kept from one batch to the next, and made again
+/// where the server has closed it. Syslog has no acknowledgment: what was
+/// written just before a server went away, or is on its way as it does, is
+/// lost and counted as emitted.
 ///
 /// ```sable
 /// let event = LogEvent(level: .Warning, template: "Disk {Name} low", properties: [LogProperty("Name", .Text("sda"))],
@@ -487,33 +551,77 @@ public final class SyslogSink: LogEventSink {
     public let transport: SyslogTransport
     public let facility: Int
     public let application: String
+
+    /// How long a batch may take; none for as long as it does.
+    public let timeout: Duration?
+
+    // The connection kept for the next batch, away while one is sent.
     let connection: Mutex<TcpStream?> = Mutex(none)
+    let sleep: any LogSleeper
 
     /// To the server; facility 16 is local0, the default of most daemons.
-    public init(_ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable") {
+    public init(
+        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable", timeout: Duration? = Duration.seconds(10)
+    ) {
+        self.init(server, transport: transport, facility: facility, application: application, timeout: timeout, clock: MonotonicClock())
+    }
+
+    /// To the server, the timeout measured on the clock.
+    public init<C: Clock>(
+        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable",
+        timeout: Duration? = Duration.seconds(10), clock: C
+    ) {
         self.server = server
         self.transport = transport
         self.facility = facility
         self.application = application
+        self.timeout = timeout
+        sleep = ClockSleeper(clock, { 1 })
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
-        let host = Platform.hostName
-        let process = Runtime.processId()
-        do {
-            if transport == .Udp {
+        let (failure, isOver) = await limited(timeout, sleep) {
+            do {
+                try await self.send(batch)
+                return SyslogFailure { error: none }
+            } catch {
+                return SyslogFailure { error: error }
+            }
+        }
+
+        if let error = failure.error {
+            if isOver, let most = timeout {
+                let reason = "syslog \(server): the server did not take them within \(most)"
+                throw error.again.map { LogSinkError(reason, again: $0, refused: 0) } ?? LogSinkError(reason)
+            }
+
+            throw error
+        }
+    }
+
+    fn send(_ batch: LogEvent[]) async throws(LogSinkError) {
+        if transport == .Udp {
+            var sent = 0
+            do {
                 let socket = try UdpSocket.bind(SocketAddress(server.ip.family == .V4 ? .v4Any : .v6Any, port: 0))
                 defer {
                     socket.close()
                 }
 
-                for event in batch {
-                    try await socket.send(SyslogSink.message(event, facility: facility, host: host, application: application, process: process).utf8.toArray(), to: server)
+                while sent < batch.count {
+                    try await send(batch[sent], socket)
+                    sent += 1
                 }
-
-                return
+            } catch {
+                throw .notTaken("syslog \(server): \(error.description())", from: sent, of: batch.count)
             }
 
+            return
+        }
+
+        let host = Platform.hostName
+        let process = Runtime.processId()
+        do {
             var framed: U8[] = []
             for event in batch {
                 let bytes = SyslogSink.message(event, facility: facility, host: host, application: application, process: process).utf8.toArray()
@@ -521,31 +629,99 @@ public final class SyslogSink: LogEventSink {
                 framed.append(contentsOf: bytes)
             }
 
-            let stream = try await stream()
-            do {
-                try await stream.write(framed)
-            } catch {
-                // A connection the server closed is made again, once.
-                connection.withLock { $0 = none }
-                try await self.stream().write(framed)
-            }
+            try await write(framed)
         } catch {
             throw LogSinkError("syslog \(server): \(error.description())")
         }
     }
 
-    fn stream() async throws(IoError) -> TcpStream {
-        if let existing = connection.withLock({ $0 }) {
-            return existing
+    // The most bytes a datagram is cut to, the next where the system takes no
+    // more than that: the most of IPv4, macOS' limit unless it is changed
+    // (net.inet.udp.maxdgram), and what every receiver takes (RFC 5426 §3.2).
+    static let datagrams: Int[] = [65_507, 9216, 1180]
+
+    // The event as a datagram, cut where it is too long for one.
+    fn send(_ event: LogEvent, _ socket: UdpSocket) async throws(IoError) {
+        let head = SyslogSink.head(event, facility: facility, host: Platform.hostName, application: application, process: Runtime.processId(), data: true)
+        let text = SyslogSink.text(event)
+        let whole = (head + text).utf8.toArray()
+        var bytes = whole
+        for most in SyslogSink.datagrams {
+            do {
+                try await socket.send(bytes, to: server)
+                return
+            } catch .MessageTooLong { }
+
+            if whole.count > most {
+                let bare = head.utf8.count * 2 < most
+                    ? head
+                    : SyslogSink.head(event, facility: facility, host: Platform.hostName, application: application, process: Runtime.processId(), data: false)
+                bytes = SyslogSink.cut((bare + text).utf8.toArray(), to: most)
+                SelfLog.write("syslog \(server): an event of \(whole.count) bytes is cut to \(bytes.count), as a datagram takes no more")
+            }
+        }
+
+        try await socket.send(bytes, to: server)
+    }
+
+    // The bytes of a text cut to so many, or to the character's start before.
+    static fn cut(_ bytes: U8[], to most: Int) -> U8[] {
+        if bytes.count <= most {
+            return bytes
+        }
+
+        var end = most
+        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+
+        return bytes[0..<end].toArray()
+    }
+
+    // The bytes written to the connection kept, or to one made. One whose
+    // write fails or is canceled holds a part of them, and is not kept. A
+    // server says nothing, so where there is something to read of the one
+    // kept it is the end: what is written then goes nowhere, with no error.
+    fn write(_ framed: U8[]) async throws(IoError) {
+        if let kept = kept(), kept.isQuiet() {
+            do {
+                try await kept.write(framed)
+                keep(kept)
+                return
+            } catch {
+                kept.close()
+                if Task.isCanceled {
+                    throw error
+                }
+
+                // A connection the server closed is made again, once.
+            }
         }
 
         let made = try await TcpStream.connect(server)
-        connection.withLock { $0 = made }
-        return made
+        try await made.write(framed)
+        keep(made)
+    }
+
+    fn kept() -> TcpStream? {
+        return connection.withLock { held in
+            let was = held
+            held = none
+            return was
+        }
+    }
+
+    fn keep(_ stream: TcpStream) {
+        connection.withLock { $0 = stream }
     }
 
     /// The RFC 5424 message of the event.
     public static fn message(_ event: LogEvent, facility: Int, host: String, application: String, process: Int) -> String {
+        return SyslogSink.head(event, facility: facility, host: host, application: application, process: process, data: true) + SyslogSink.text(event)
+    }
+
+    // What is before the message's text, its structured data in it or not.
+    static fn head(_ event: LogEvent, facility: Int, host: String, application: String, process: Int, data isGiven: Bool) -> String {
         let severity = match event.level {
             case .Trace    => 7
             case .Debug    => 7
@@ -556,7 +732,7 @@ public final class SyslogSink: LogEventSink {
         }
 
         let data = TextBuilder()
-        if !event.properties.isEmpty {
+        if isGiven && !event.properties.isEmpty {
             data.append("[meta@32473")
             for property in event.properties {
                 data.append(" ")
@@ -573,6 +749,12 @@ public final class SyslogSink: LogEventSink {
 
         let text = TextBuilder("<\(facility * 8 + severity)>1 " + SyslogSink.time(event.timestamp) + " " + SyslogSink.field(host) + " " + SyslogSink.field(application))
         text.append(" \(process) " + ClefFormatter.eventId(event.template.text) + " " + data.build() + " ")
+        return text.build()
+    }
+
+    // The message's text, the error after it, on one line.
+    static fn text(_ event: LogEvent) -> String {
+        let text = TextBuilder()
         event.template.writeLine(event.properties, format: "l", into: text)
         if let error = event.error {
             LogText.write("\n" + error.description(), into: text)

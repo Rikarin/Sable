@@ -59,7 +59,11 @@ used, as Apple changes its data and its license is not Unicode's.
 `tools/parent-locales.py` writes `ParentLocaleTables.sb`, the CLDR's parent
 locales (`Locale.parent`: "es-MX" falls back to "es-419"), from the CLDR's own
 `supplementalData.xml` of the same release, which it downloads (or reads from
-a directory given) as data and never runs.
+a directory given) as data and never runs. The script a region writes a
+language in where it is not the language's own (`Locale.likelyScript`:
+"zh-TW" is written in "Hant", so its parent is "zh-Hant") is what the locales'
+own data says, so it is known for the languages of `LOCALES` alone: "pa-PK"
+still falls back to "pa".
 
 The data is under the Unicode License V3, which allows copying it as long as
 its notice goes with it. Both generated files begin with the notice, and they
@@ -110,7 +114,7 @@ as a space, which the tests allow for. The UCA's own conformance files
 - **`Locale`**: BCP 47 tags parsed and put in canonical form (case, order of
   variants, extensions and keywords, grandfathered and replaced codes);
   `fromPosix`; `current`, from `LC_ALL`, `LC_MESSAGES` and `LANG`, then what
-  macOS and Windows are set to; the `nu`, `ca`, `hc`, `co`, `kn`, `kf`, `ks`
+  macOS and Windows are set to; the `nu`, `ca`, `hc`, `fw`, `co`, `kn`, `kf`, `ks`
   and `ka` keywords.
 - **Numbers**: plain, percentages, scientific, money, for every integer and
   float, `Decimal` and `BigInt` (`LocalizableNumber`), by a `NumberFormat`, a
@@ -130,7 +134,15 @@ as a space, which the tests allow for. The UCA's own conformance files
   Thailand): the Gregorian, Buddhist, Japanese, Republic of China, Chinese,
   Korean, Hebrew (with its numerals), Islamic (by the moon, civil, tabular,
   Umm al-Qura), Persian, Coptic, Ethiopic and Indian calendars
-  (`Calendar`), counted as ICU counts them.
+  (`Calendar`), counted as ICU counts them; a `CalendarDate` has its
+  month's and year's first days and lengths, and adds months (leap months
+  counted) and years. A time style writes the hour
+  the `hc` keyword asks for, by the locale's own pattern of the same fields
+  with that hour. An offset is read as the locale writes it or as ISO 8601
+  does, or may be left off; `r` is the Gregorian year in which the
+  calendar's year begins, and finds that year when read.
+- **Weeks**: `Locale.firstDayOfWeek` is the `fw` keyword's day, else the
+  region's (the CLDR's weekData), named or likely.
 - **`PluralRules`** (cardinal and ordinal), interpreted from the CLDR's rule
   text; **`ListFormatter`** (and, or, unit; three widths; Spanish *e*/*u* and
   Hebrew's hyphen).

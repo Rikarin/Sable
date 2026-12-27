@@ -190,7 +190,7 @@ fn aProxyIsBypassedForTheHostsItsListNames() throws {
     expect(HttpProxy(try Url.parse("http://p"), bypass: ["*"]).bypasses(try Url.parse("http://anything/")))
 }
 
-@test
+@test(serialized)
 fn theEnvironmentsProxyIsReadWhereItIsSet() throws {
     unsafe {
         Environment.set("https_proxy", "user:pw@secure-proxy.test:3128")
@@ -215,6 +215,112 @@ fn theEnvironmentsProxyIsReadWhereItIsSet() throws {
 
     expect(HttpProxy.fromEnvironment(scheme: "https") == none)
     expect(HttpProxy(try Url.parse("http://p")).bypasses(try Url.parse("data:,x")))
+}
+
+// #5019: a CGI server sets HTTP_PROXY from a request's own `Proxy` field.
+// Each case names what is CGI's in the environment.
+@test(serialized, arguments: ["GATEWAY_INTERFACE", "REQUEST_METHOD"])
+fn aCgiProgramsProxyIsNotWhatARequestNames(_ mark: String) throws {
+    unsafe {
+        for name in ["http_proxy", "all_proxy", "ALL_PROXY", "GATEWAY_INTERFACE", "REQUEST_METHOD"] {
+            Environment.remove(name)
+        }
+
+        Environment.set("HTTP_PROXY", "http://attacker.test:8080")
+    }
+
+    defer {
+        unsafe {
+            for name in ["http_proxy", "HTTP_PROXY", "all_proxy", mark] {
+                Environment.remove(name)
+            }
+        }
+    }
+
+    expect(HttpProxy.fromEnvironment(scheme: "http")?.url.hostname == "attacker.test")
+    unsafe {
+        Environment.set(mark, "GET")
+    }
+
+    expect(HttpProxy.fromEnvironment(scheme: "http") == none)
+    expect(HttpProxy.fromEnvironment(scheme: "ws") == none)
+    unsafe {
+        Environment.set("all_proxy", "http://every.test:8080")
+    }
+
+    expect(HttpProxy.fromEnvironment(scheme: "http")?.url.hostname == "every.test")
+    #if !os(windows)
+    unsafe {
+        Environment.set("http_proxy", "http://own.test:8080")
+    }
+
+    expect(HttpProxy.fromEnvironment(scheme: "http")?.url.hostname == "own.test")
+    #endif
+}
+
+// #5021
+@test(arguments: [
+    ("http://user:s3cret@proxy.local:3128", "HttpProxy(url: Url(\"http://user:***@proxy.local:3128/\"), bypass: [\".corp\"])"),
+    ("socks5h://user:s3cret@proxy.local:1080", "HttpProxy(url: Url(\"socks5h://user:***@proxy.local:1080\"), bypass: [\".corp\"])"),
+    ("http://user@proxy.local:3128", "HttpProxy(url: Url(\"http://user@proxy.local:3128/\"), bypass: [\".corp\"])"),
+])
+fn aProxysDebugTextHasNotItsPassword(_ url: String, _ want: String) throws {
+    let proxy = HttpProxy(try Url.parse(url), bypass: [".corp"])
+    expect("\(proxy:?)" == want)
+    let held: HttpProxy? = proxy
+    expect(!"\(held:?)".contains("s3cret"))
+}
+
+// #6478
+@test
+fn aRequestsTextAndErrorsHaveNotThePasswordOfItsUrl() async throws {
+    let request = HttpRequest(.get, try Url.parse("https://u:s3cret@h/x"))
+    for text in ["\(request:?)", "\(request)"] {
+        expect(text.contains("Url(\"https://u:***@h/x\")") && !text.contains("s3cret"), text)
+    }
+
+    expect(request.url.href == "https://u:s3cret@h/x")
+    var response = HttpResponse(.ok)
+    response.url = request.url
+    expect(!"\(response:?)".contains("s3cret"))
+    let client = HttpClient(HttpClientHandler())
+    let fake = HttpClient(FakeHttpHandler())
+    expect(await errorOf(client, "ftp://u:s3cret@h/x") == "the URL cannot be requested: 'ftp://u:***@h/x' is not http or https")
+    expect(await errorOf(fake, "https://u:s3cret@h/x") == "\(HttpError.InvalidRequest("the fake handler has no answer for GET https://u:***@h/x"))")
+    expect(await errorOf(fake, "https://u:s3cret@h:x/") == "the URL cannot be requested: 'https://u:***@h:x/' is not a URL: a port that is not a number")
+}
+
+// #6479
+@test
+fn theFieldsNamedAsSecretsAreNotInADebugText() throws {
+    let headers = HttpHeaders([HttpField("x-api-key", "s3cret"), HttpField("Accept", "*/*"), HttpField("X-Api-Key", "s3cret too"), HttpField("Cookie", "a=s3cret")])
+    var request = HttpRequest(.get, try Url.parse("https://h/"), headers: headers)
+    request.secretHeaders = ["X-API-Key"]
+    var sockets = WebSocketOptions()
+    sockets.headers = headers
+    sockets.secretHeaders = ["X-API-Key"]
+    var options = HttpClientOptions()
+    options.defaultHeaders = headers
+    options.secretHeaders = ["X-API-Key"]
+    let client = HttpClient(FakeHttpHandler(), defaultHeaders: headers, secretHeaders: ["X-API-Key"])
+    for text in ["\(request)", "\(request:?)", "\([request])", "\(sockets)", "\(sockets:?)", "\(options)", "\(options:?)", "\(client)", "\(client:?)"] {
+        expect(!text.contains("s3cret"), text)
+        expect(text.contains("name: \"x-api-key\", value: \"***\"") && text.contains("name: \"X-Api-Key\", value: \"***\""))
+        expect(text.contains("name: \"Accept\", value: \"*/*\"") && text.contains("secretHeaders: [\"X-API-Key\"]"))
+    }
+
+    expect(request.headers.values(for: "x-api-key") == ["s3cret", "s3cret too"])
+    request.secretHeaders = []
+    expect("\(request)".contains("value: \"s3cret\""))
+}
+
+fn errorOf(_ client: HttpClient, _ url: String) async -> String {
+    do {
+        _ = try await client.get(url)
+        return "none"
+    } catch {
+        return "\(error)"
+    }
 }
 
 @test
@@ -373,6 +479,10 @@ fn sent(_ setCookie: String, from site: String, to url: String, _ suffixes: Publ
     ("a=1; Domain=localhost", "http://localhost/", "http://app.localhost/", ""),
     ("a=1; Domain=co.uk", "https://co.uk/", "https://co.uk/", "a=1"),
     ("a=1; Domain=co.uk", "https://co.uk/", "https://shop.co.uk/", ""),
+    // #5023: a host written with its final dot.
+    ("a=1; Domain=co.uk.; Path=/", "https://evil.co.uk./", "https://bank.co.uk./", ""),
+    ("a=1; Domain=com.; Path=/", "https://evil.com./", "https://bank.com./", ""),
+    ("a=1; Domain=evil.com.; Path=/", "https://www.evil.com./", "https://shop.evil.com./", "a=1"),
     ("a=1; Domain=0.0.1", "http://10.0.0.1/", "http://192.0.0.1/", ""),
     ("a=1; Domain=0.0.1", "http://10.0.0.1/", "http://10.0.0.1/", ""),
     ("a=1; Domain=10.0.0.1", "http://10.0.0.1/", "http://10.0.0.1/", "a=1"),
@@ -386,11 +496,36 @@ fn aCookieIsNotKeptForAPublicSuffixOrPartOfAnAddress(_ setCookie: String, _ site
 fn aListOfPublicSuffixesGivenIsTheOneUsed() {
     let list = PublicSuffixes(list: "// ===BEGIN===\r\n\r\ncom\r\ngithub.io  trailing\r\n*.ck\r\n!www.ck\r\n公司.cn\r\n")
     expect(sent("a=1; Domain=github.io", from: "https://evil.github.io/", to: "https://b.github.io/", list) == "")
+    expect(sent("a=1; Domain=github.io.", from: "https://evil.github.io./", to: "https://b.github.io./", list) == "")
+    expect(sent("a=1; Domain=www.ck.", from: "https://a.www.ck./", to: "https://b.www.ck./", list) == "a=1")
     expect(sent("a=1; Domain=any.ck", from: "https://evil.any.ck/", to: "https://b.any.ck/", list) == "")
     expect(sent("a=1; Domain=www.ck", from: "https://a.www.ck/", to: "https://b.www.ck/", list) == "a=1")
     expect(sent("a=1; Domain=xn--55qx5d.cn", from: "https://a.公司.cn/", to: "https://b.公司.cn/", list) == "")
     expect(sent("a=1; Domain=zz", from: "https://a.zz/", to: "https://b.zz/", list) == "")
     expect(sent("a=1; Domain=example.com", from: "https://a.example.com/", to: "https://b.example.com/", list) == "a=1")
+}
+
+// #4988: what a cookie's name promises (RFC 6265bis §4.1.3).
+@test(arguments: [
+    ("__Secure-a=1; Secure; Domain=example.com; Path=/", "https://sub.example.com/", true),
+    ("__Secure-a=1; Domain=example.com; Path=/", "https://sub.example.com/", false),
+    ("__secure-a=1; Domain=example.com; Path=/", "http://sub.example.com/", false),
+    ("__Secure-a=1; Secure; Domain=example.com; Path=/", "http://sub.example.com/", false),
+    ("__Host-a=1; Secure; Path=/", "https://example.com/a/b", true),
+    ("__Host-a=1; Secure; Domain=; Path=/", "https://example.com/", true),
+    ("__Host-a=1; Path=/", "https://example.com/", false),
+    ("__Host-a=1; Secure; Path=/", "http://example.com/", false),
+    ("__Host-a=1; Secure; Domain=example.com; Path=/", "https://example.com/", false),
+    ("__HOST-a=1; Secure; Domain=example.com; Path=/", "https://sub.example.com/", false),
+    ("__Host-a=1; Secure; Path=/x", "https://example.com/", false),
+    ("__Host-a=1; Secure", "https://example.com/", false),
+    ("__Host-a=1; Secure; Path=/; Path=/x", "https://example.com/", false),
+    ("__Hosta=1; Path=/", "https://example.com/", true),
+])
+fn aCookieIsKeptOnlyAsItsPrefixPromises(_ setCookie: String, _ site: String, _ isKept: Bool) throws {
+    let jar = CookieJar()
+    jar.store(setCookie, from: try Url.parse(site))
+    expect(jar.cookies.count == (isKept ? 1 : 0))
 }
 
 @test
@@ -515,4 +650,41 @@ fn aCookieOfMoreBytesThanTheLimitIsNotKept() {
 ])
 fn anErrorSaysWhatWentWrongAndWhetherToTryAgain(_ error: HttpError, _ transient: Bool, _ said: String) {
     expect(error.isTransient == transient && error.description() == said && error.debugDescription() == said, error.description())
+}
+
+@test(arguments: ["Authorization", "proxy-authorization", "Cookie", "SET-COOKIE"])
+fn theDebugTextOfHeadersHasNoCredentials(_ name: String) {
+    let headers = HttpHeaders([HttpField(name, "s3cret"), HttpField("Accept", "text/html")])
+    let text = "HttpHeaders(fields: [HttpField(name: \"\(name)\", value: \"***\"), HttpField(name: \"Accept\", value: \"text/html\")])"
+    expect("\(headers:?)" == text && "\(headers)" == text)
+    var request = HttpRequest(.get, try! Url.parse("http://example.com/"))
+    request.headers = headers
+    let response = HttpResponse(.ok, headers: headers)
+    for whole in ["\(request:?)", "\(request)", "\(response:?)", "\(response)"] {
+        expect(whole.contains(text) && !whole.contains("s3cret"), whole)
+    }
+
+    expect(headers[name] == "s3cret" && headers != HttpHeaders([HttpField(name, "other"), HttpField("Accept", "text/html")]))
+}
+
+@test
+fn theDebugTextOfAnAuthenticationHeaderHasNoCredentials() throws {
+    let basic = AuthenticationHeader.basic(user: "u", password: "s3cret")
+    expect("\(basic:?)" == "AuthenticationHeader(scheme: \"Basic\", token68: \"***\", parameters: [])")
+    expect("\(basic)" == "Basic dTpzM2NyZXQ=" && basic.basicCredentials! == ("u", "s3cret"))
+    let digest = try AuthenticationHeader.parse("Digest Realm=\"api\", response=\"s3cret\"")
+    let shown = "[HeaderParameter(name: \"Realm\", value: \"api\"), HeaderParameter(name: \"response\", value: \"***\")]"
+    expect("\(digest:?)" == "AuthenticationHeader(scheme: \"Digest\", token68: none, parameters: \(shown))")
+    expect(digest.parameter("response") == "s3cret")
+}
+
+@test
+fn theDebugTextOfACookieHasNoValue() {
+    let url = try! Url.parse("https://example.com/")
+    let jar = CookieJar(time: { UtcDateTime.unixEpoch })
+    jar.store("sid=s3cret; Secure", from: url)
+    let text = "Cookie(name: \"sid\", value: \"***\", domain: \"example.com\", hostOnly: true, path: \"/\", expires: none, secure: true, httpOnly: false)"
+    expect("\(jar.cookies:?)" == "[\(text)]" && "\(jar.cookies[0])" == text)
+    expect(!"\(jar:?)".contains("s3cret") && !"\(jar)".contains("s3cret"))
+    expect(jar.header(for: url) == "sid=s3cret" && jar.cookies[0].value == "s3cret")
 }

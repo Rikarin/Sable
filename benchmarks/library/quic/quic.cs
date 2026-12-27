@@ -9,7 +9,7 @@ using System.Text;
 // on Linux, none on macOS) over loopback, the server's certificate of
 // P-256, self-signed and pinned by the client, AES-128-GCM where MsQuic
 // lets it be chosen. Where QuicListener.IsSupported is false the port
-// throws, and has no row.
+// throws, and is left out.
 #pragma warning disable CA1416 // QuicListener.IsSupported is checked.
 [Benchmark("library/quic", "handshakes", 20)]
 [Benchmark("library/quic", "bulk", 4_194_304)]

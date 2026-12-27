@@ -131,11 +131,26 @@ public struct TextEncoder {
             return allows(byte: U8(code))
         }
 
-        if !everyWide && !settings.allows(code: code) {
-            return false
+        var run = AllowedRun()
+        return allows(wide: code, &run)
+    }
+
+    /// Whether a code point past ASCII is written as it is: 'run' is where
+    /// the one before it was found, so that the settings' ranges are searched
+    /// only once the text leaves it.
+    @inline(always)
+    fn allows(wide code: Int, _ run: inout AllowedRun) -> Bool {
+        if !everyWide {
+            if code < run.start || code >= run.end {
+                run = settings.run(of: code)
+            }
+
+            if !run.isAllowed {
+                return false
+            }
         }
 
-        return !checksCategories || isSafe(code)
+        return !checksCategories || isWrittenAsIs(code)
     }
 
     /// Where the first character to be escaped starts, as an offset into
@@ -147,25 +162,36 @@ public struct TextEncoder {
     /// assert(TextEncoder(.Html).firstToEncode("abc") == none)
     /// ```
     public fn firstToEncode(_ text: String) -> Int? {
+        return firstToEncode(text, 0, text.utf8Count)
+    }
+
+    /// The same of the bytes from one offset up to another.
+    fn firstToEncode(_ text: String, _ start: Int, _ end: Int) -> Int? {
         let bytes = text.utf8
-        let end = text.utf8Count
-        var i = 0
+        var allowed = AllowedRun()
+        var i = start
         while i < end {
-            let byte = bytes[i]
-            if byte < 0x80 {
+            // A run of ASCII in a loop of its own, which keeps nothing else.
+            var byte = bytes[i]
+            while byte < 0x80 {
                 if !allows(byte: byte) {
                     return i
                 }
 
                 i += 1
-            } else {
-                let width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
-                if !allows(code: scalarCode(text, i, width)) {
-                    return i
+                if i == end {
+                    return none
                 }
 
-                i += width
+                byte = bytes[i]
             }
+
+            let width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
+            if !allows(wide: scalarCode(text, i, width), &allowed) {
+                return i
+            }
+
+            i += width
         }
 
         return none
@@ -181,20 +207,42 @@ public struct TextEncoder {
             return text
         }
 
+        return encoded(text, 0, text.utf8Count, from: first)
+    }
+
+    /// The part of a text encoded: a copy of it, when nothing is to be
+    /// escaped.
+    ///
+    /// ```sable
+    /// let line = "name = <b>"
+    /// let value = line[line.firstIndex(of: "<")!...]
+    /// assert(TextEncoder(.Html).encode(value) == "&lt;b&gt;")
+    /// ```
+    public fn encode(_ text: Substring) -> String {
+        let start = text.startIndex.utf8Offset
+        let end = text.endIndex.utf8Offset
+        guard let first = firstToEncode(text.base, start, end) else {
+            return text.toString()
+        }
+
+        return encoded(text.base, start, end, from: first)
+    }
+
+    fn encoded(_ text: String, _ start: Int, _ end: Int, from first: Int) -> String {
         unsafe {
-            var writer = StringWriter.allocate(capacity: encodedCount(text, from: first))
-            let scalars = write(text, from: first, into: &writer)
+            var writer = StringWriter.allocate(capacity: encodedCount(text, start, end, from: first))
+            let scalars = write(text, start, end, from: first, into: &writer)
             return writer.finish(scalars: scalars)
         }
     }
 
-    /// How many bytes the text takes encoded, its bytes before the offset
-    /// written as they are.
-    fn encodedCount(_ text: String, from start: Int) -> Int {
+    /// How many bytes the text's from one offset up to another take encoded,
+    /// those before 'first' written as they are.
+    fn encodedCount(_ text: String, _ start: Int, _ end: Int, from first: Int) -> Int {
         let bytes = text.utf8
-        let end = text.utf8Count
-        var count = start
-        var i = start
+        var allowed = AllowedRun()
+        var count = first - start
+        var i = first
         while i < end {
             let byte = bytes[i]
             if byte < 0x80 {
@@ -203,7 +251,7 @@ public struct TextEncoder {
             } else {
                 let width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
                 let code = scalarCode(text, i, width)
-                count += allows(code: code) ? width : escapedCount(code)
+                count += allows(wide: code, &allowed) ? width : escapedCount(code)
                 i += width
             }
         }
@@ -245,7 +293,20 @@ public struct TextEncoder {
             return
         }
 
-        builder.appendEncoded(text, from: first, self)
+        builder.appendEncoded(text, 0, text.utf8Count, from: first, self)
+    }
+
+    /// The part of a text encoded, added at the builder's end: no String is
+    /// made of it.
+    public fn encode(_ text: Substring, into builder: TextBuilder) {
+        let start = text.startIndex.utf8Offset
+        let end = text.endIndex.utf8Offset
+        guard let first = firstToEncode(text.base, start, end) else {
+            builder.append(text)
+            return
+        }
+
+        builder.appendEncoded(text.base, start, end, from: first, self)
     }
 
     /// The UTF-8 bytes encoded onto the end of the output, a chunk at a
@@ -263,6 +324,7 @@ public struct TextEncoder {
     /// ```
     public fn encode(utf8 bytes: U8[:], into output: inout U8[], isFinalBlock: Bool = true) -> (status: OperationStatus, read: Int) {
         let end = bytes.count
+        var allowed = AllowedRun()
         var i = 0
         var run = 0
         while i < end {
@@ -286,7 +348,7 @@ public struct TextEncoder {
                 return (status: .NeedMoreData, read: i)
             }
 
-            if code >= 0 && allows(code: code) {
+            if code >= 0 && allows(wide: code, &allowed) {
                 i += width
                 continue
             }
@@ -325,19 +387,19 @@ public struct TextEncoder {
         return escaped.count
     }
 
-    /// The text, whose bytes before the offset are written as they are,
-    /// encoded at the writer's end: how
-    /// many characters were written.
-    fn write(_ text: String, from start: Int, into writer: inout StringWriter) -> Int {
+    /// The text's bytes from one offset up to another, those before 'first'
+    /// written as they are, encoded at the writer's end: how many characters
+    /// were written.
+    fn write(_ text: String, _ start: Int, _ end: Int, from first: Int, into writer: inout StringWriter) -> Int {
         let bytes = text.utf8
-        let end = text.utf8Count
         var scalars = 0
-        for i in 0..<start {
+        for i in start..<first {
             scalars += (bytes[i] & 0xC0) != 0x80 ? 1 : 0
         }
 
-        var i = start
-        var run = 0
+        var allowed = AllowedRun()
+        var i = first
+        var run = start
         while i < end {
             let byte = bytes[i]
             var width = 1
@@ -351,7 +413,7 @@ public struct TextEncoder {
             } else {
                 width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
                 code = scalarCode(text, i, width)
-                if allows(code: code) {
+                if allows(wide: code, &allowed) {
                     i += width
                     scalars += 1
                     continue
@@ -458,18 +520,13 @@ fn forcedEscapes(_ context: EscapeContext) -> (U64, U64) {
     }
 }
 
-// Whether a code point past ASCII may be written as it is where it is
-// allowed: not a control, a format character, a separator of lines or of
-// paragraphs, private use or unassigned.
-fn isSafe(_ code: Int) -> Bool {
-    guard let character = Char.fromCodePoint(value: code) else {
-        return false
-    }
-
-    return match character.generalCategory {
-        case .Control, .Format, .LineSeparator, .ParagraphSeparator, .Surrogate, .PrivateUse, .Unassigned => false
-        default                                                                                           => true
-    }
+// Whether a code point may be written as it is where it is allowed: not a
+// control, a format character, a separator of lines or of paragraphs,
+// private use or unassigned. One read of a table of a bit each.
+@inline(always)
+fn isWrittenAsIs(_ code: Int) -> Bool {
+    let four = textStaged(writtenAsIsIndex, writtenAsIsBlocks, shift: writtenAsIsShift, limit: writtenAsIsLimit, width: 1, code >> 2)
+    return ((four >> U64(code & 3)) & 1) != 0
 }
 
 // The code point of the scalar of so many bytes at the text's offset.

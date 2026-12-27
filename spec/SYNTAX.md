@@ -90,7 +90,10 @@ Among the imports none comes before another: functions two modules have by one
 name overload one another (§5), and a call that fits both alike is an error
 (S3008), as is naming any type, alias, constant or variable that two have
 (S2003). It is said where the name is used, not where the modules are imported;
-`A.f` says which, and so does importing the one by its name.
+`A.f` says which, and so does importing the one by its name. What another package
+of the workspace declares `package` is that package's own, and comes last: it is
+meant only where no other import has the name, or none with a function that fits
+as well.
 
 What a module does not declare `public` (or `package`, within the workspace) has
 no name outside it. An import cannot name it (S3040), and as Sable.Core is
@@ -157,6 +160,10 @@ let { name: n } = person   // ...with rename
 static let MaxUsers = 10_000      // module-level, set once, as the program starts
 const Pi: F64 = 3.14159265358979  // compile-time constant, inlined
 ```
+
+A pattern takes a value apart in a body, or in a script's code. A property and
+a global are declared by one name each: `private let (lo, hi) = …` and a
+member `let _ = …` are errors (S1004).
 
 A name a binding, a declaration, a parameter, a pattern or a label writes is
 an identifier or a soft keyword: `let open = 1`, `var lazy: Int`, `case let
@@ -638,6 +645,15 @@ apply { (v: inout Int) in v += 1 }   // 2
 apply { $0 *= 7 }                     // 7: '$0' is inout as the type says
 ```
 
+Or `consuming`, where the function takes the value from its caller, as a declared
+one does: a `@noncopy` value given to it is dead after the call.
+
+```sable
+fn end(_ file: consuming File, with close: (consuming File) -> Int) -> Int => close(file)
+end(file) { $0.close() }              // '$0' is the closure's own
+end(other) { (f: consuming File) in f.close() }
+```
+
 ### Lazily evaluated parameters
 
 `@autoclosure` on a parameter of type `() -> T` lets the call write a `T`:
@@ -691,7 +707,10 @@ A type or an alias declared in a body is seen in the block that declares it,
 above its line too, and in the blocks inside that one. Two blocks may each
 declare one of a name, and an inner block's hides an outer one's, a type
 parameter and a type of the module. A type parameter hides what the module, its
-imports and Sable.Core declare, in an expression (`T.make()`) as in a type.
+imports and Sable.Core declare, in an expression (`T.make()`) as in a type, and
+the type parameter of a function or of a nested type hides one of its name that
+is declared around it: in `struct Outer<T> { struct In<T> { let v: T } }`, the
+`v` of an `Outer<Int>.In<String>` is a `String`.
 
 A type declared in a body may use the type parameters of the functions around
 it and of the type or the extension they are members of, as a type nested in a
@@ -900,9 +919,25 @@ members on their own lines need no separator. The same holds for union and
 enum cases.
 
 - `mutating` is required on methods that modify `self`.
+- `consuming` marks a method that takes the value it is called on, as a
+  `consuming` parameter takes its argument: `consuming fn close()`. The value ends
+  with the method unless it is moved on, and a `@noncopy` one may not be used
+  after the call ([docs/02 §2.3](../docs/02-memory-model.md)). It stands alone:
+  not with `mutating` or `static`, and not in a class or an actor (S1016).
 - Structs get a memberwise initializer unless they declare their own `init`.
   One whose fields all have initial values, or that has none, is made with
-  `S()`, and so meets a protocol's `init()`.
+  `S()`, and so meets a protocol's `init()`. It takes each stored field by its
+  name, and one with an initial value may be left out. So may a property with
+  observers, one kept in `field` and a `lazy` one, each by the property's name;
+  a `lazy` one given a value holds it, and does not compute its own.
+- The memberwise initializer is seen where each field it must be given is: a
+  struct with a `private` field that has no initial value is made that way in
+  the struct and its extensions alone, and one with an `internal` field in its
+  module alone, however `public` the struct (S3040). To let others make it,
+  declare a `public init`. A field with an initial value does not limit it:
+  where that field is not seen, it is left out, and giving it is an error.
+- An initializer gives a value or throws; there is no failable `init?`
+  (S1023). What may give none is a function: `static fn from(…) -> Self?`.
 - An initializer may be generic, `async`, and throw as a function does:
   `init(_ text: String) throws(ParseError)`, bare `throws`, or `rethrows`. A
   call to one is written with `try`, and a protocol's `init` requirement may
@@ -1060,7 +1095,9 @@ public open class Document: Serializable, Equatable {
   `subscript(index: Int)` for `subscript(i: Int)`, unless the base class has
   several that only the names tell apart. An `abstract` class may leave any of the three without a body, `abstract
   subscript(i: Int) -> Int { get }`, which each class under it that is not
-  `abstract` has overridden (S3676).
+  `abstract` has overridden (S3676). One that says itself what a subclass is to
+  give, by a body, an accessor's body or a value, is an error at `abstract`
+  (S1016), and so is one that is stored, `abstract var n: Int`.
   A class in another module overrides only what is `open` (S3044). A member the
   class does not see, `private` or internal to another module, is not there to
   override: one of its name is another member, which the base class's code does
@@ -1407,6 +1444,9 @@ Outside `@flags` no two cases share a value (S3142).
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the
   integer its value is, described as the case it is exactly,
   `Permissions.Read`, or else as `Permissions(3)`; it is never ordered.
+- A protocol is derived once, however many attributes name it or one that
+  implies it: `@derive(Hashable)` and `@derive(Comparable)` on two lines are
+  `@derive(Hashable, Comparable)`.
 - `@derive(CaseIterable)` lists an enum's cases: `Direction.cases()` is every
   case, in declaration order, a `@flags` enum's too. `@derive(Parsable)` reads
   a case back from its name, `try Direction.parse("East")`, and a `@flags`
@@ -1907,7 +1947,8 @@ var next = run { set(0) }               // and this: 'set' is called
 var last = (run { get })                // and this, in parentheses
 ```
 
-A protocol's requirement stores nothing, so it has no initial value (S3680).
+A computed property and a protocol's requirement store nothing, so they have
+no initial value (S3680).
 
 ### Subscripts
 
@@ -2207,6 +2248,13 @@ return expr
 throw AppError.notFound(id)
 ```
 
+Only a loop has a label: one before a `do`, a block, an `if`, a `match` or a
+`switch` is an error (S3681). A block that is left early is a loop that goes
+round once, `outer: repeat { … } while false`, or a function.
+
+A local variable has no accessors and no observers; only a property has
+(S1024).
+
 ### `using`
 
 ```sable
@@ -2325,7 +2373,9 @@ type or the other of `let` and `var`, is an error (S6010): bind the name the
 same way in each, or give the alternatives arms of their own.
 
 An array pattern has one `...` at most, wherever it stands in it: with two,
-nothing says which elements each is (S6000).
+nothing says which elements each is (S6000). It is of a length its array can
+have (S6000): that of a `T[k]` is `k`, so `[let x, let y, let z]` matches every
+`Int[3]`, as `[let first, ...]` does, and that of a `T[..k]` is `k` at most.
 
 ### Names in a case
 
@@ -3201,10 +3251,15 @@ Three constructs open with `{`, and the rule between them is:
    that it was meant for a closure. The arms of a `match` are in its own
    braces, so in one a brace is as it is anywhere else:
    `if match a { case 1 => xs.contains { $0 > 1 } default => false } { }`.
-2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
+2. After a name (`Point {`, `Geo.Point {`), the contents decide:
    `{ ident: ...` is a **record literal**, anything else is a **trailing
    closure**. An `ident:` that labels a loop, `run { outer: for x in xs { } }`,
-   begins no field: `for`, `while`, `repeat` and `do` begin no value.
+   begins no field: `for`, `while`, `repeat` and `do` begin no value. `{ }` is
+   either, and the name decides: after one that begins with a small letter, as a
+   function's does, it is a closure that does nothing (`group.spawn { }`,
+   `run { }`), and after any other a value with no fields (`Unit { }`,
+   `Geo.Unit { }`). A type whose name begins with a small letter is made by its
+   initializer, `unit()`.
 3. Anywhere else a brace after an expression is a **trailing closure**:
    `items.filter { $0.isActive }`, `withLock(m) { ... }`.
 
@@ -3236,7 +3291,11 @@ let c = [weak self, count = localCount] (x: Int) => {
 The list goes before the closure, before its parameters or its `{`:
 `[n = n] { n + 1 }`. A trailing closure has nowhere to write one, so a
 closure that needs it is passed in the parentheses:
-`Task.spawn([n = n] { n })`. Swift's place for it, after the `{`
+`Task.spawn([n = n] { n })`. What follows the list begins on the line of its
+`]`: `[a]` or `[a, b]` at the end of a line is an array, and a `(`, a `{` or a
+name on the next line begins a statement. A list with a `weak`, an `unowned`
+or a value given, `[weak self]` or `[n = n]`, is no array, and its closure may
+begin on the next line. Swift's place for it, after the `{`
 (`{ [n = n] in n }`), is an error (S1015).
 
 `[weak x]` and `[unowned x]` capture a class instance, or an `any P` of a
@@ -3830,8 +3889,9 @@ fn sizeTable<T>() -> Int => MemoryLayout<T>.size
 ```
 
 `const` declares a compile-time constant on its own (`const Pi = 3.14`) and
-modifies a function in `const fn`, an initializer in `const init`, and a computed property that only
-reads in `const var total: Int => a + b` (S3215 for a stored or writable one). Functions and types may also be declared
+modifies a function in `const fn`, an initializer in `const init`, and a computed property or a
+subscript that only reads in `const var total: Int => a + b` and `const subscript(i: Int) -> Int => a + i`
+(S3215 for a stored or writable one). Functions and types may also be declared
 inside a function body, where they are ordinary statements.
 
 `const fn` bodies run in the compiler's interpreter. They may allocate, loop,
@@ -3842,11 +3902,14 @@ literal, wherever it is read — an array of a great many elements once, in a
 global read there, and an object in a global set as the program starts; its type may be left out when its value is a
 literal, another constant, a call, or arithmetic on those. What a constant's
 value, a `const fn` or a `comptime` block calls must be a `const fn`, a
-`const init` or a `const var`, something the compiler wrote (a memberwise initializer), or a member of
+`const init`, a `const var` or a `const subscript`, something the compiler wrote (a memberwise initializer), or a member of
 `Sable.Core` that neither reads, writes nor waits, and whose answer is the same
 in every run (S3220): not a random number of the system's, though one from a
 `SeededRandomNumberGenerator` is, nor `hashValue` or a `Hasher()`, whose seed is
-each run's own. Its type may not be `@noncopy`, nor hold a `@noncopy` value
+each run's own. An `override` of a `const` member is `const` itself. What only running
+the code shows, a method called through a protocol, a `deinit` or an `==`
+of the program's, may be any, and is an error (S3220) where it prints, reads, writes or asks
+the system for anything. Its type may not be `@noncopy`, nor hold a `@noncopy` value
 (S3058): each read would make another one, with a `deinit` of its own. Declare
 that with `let`. A constant that holds a dictionary with entries is computed
 again as the program starts, since where they lie depends on that seed. A trap while
@@ -3854,7 +3917,8 @@ computing one — overflow, division by zero, a loop past the step limit — is
 an error at compile time (S3201 for arithmetic, S3221 otherwise), and so is reaching `compileError("...")`
 (S3222). A `comptime` block, at the top level or in a body, runs once, while
 compiling, and leaves no code; one in a body cannot see the function's
-parameters or locals. `Platform.os`, `Platform.arch` and
+parameters or locals, nor call a function declared there outside the block
+(S3220). That holds in the body of a `const fn` too. `Platform.os`, `Platform.arch` and
 `Platform.pointerWidth` are the target's, as constants.
 
 A constant may depend on a type parameter: a `static const` of a generic type
@@ -3887,9 +3951,11 @@ let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: 
 each path relative to the directory and written with `/`. With `bytes: true`
 last, a file is its bytes as they are, a `U8[]` of literals (a constant,
 in read-only memory), and a directory's files are `(path: String, bytes:
-U8[])`: what is not text, images and fonts, is embedded so. In the glob, `*` is
-any run of characters but `/`, `?` one of them, and `**/` any number of
-directories. Paths are relative to the directory of the file that embeds them,
+U8[])`: what is not text, images and fonts, is embedded so. The glob is
+`Sable.IO`'s `Glob`, and matches what it matches: `*` is any run of characters
+in a name, `?` any one, `[a-z]` one of those, `{md,txt}` either, and `**` any
+number of directories, or, at the end, everything inside. One that `Glob`
+refuses is S3690, and one that matches no file a warning (S3691). Paths are relative to the directory of the file that embeds them,
 and named by string literals. A file that is not there or is not UTF-8 (where
 its text is embedded), and a
 file that is not on disk itself (one made in memory, or the standard library's,
@@ -4287,8 +4353,8 @@ where the code holds one), `*emphasis*`, `**strong**`, `[text](url)`, and `\`
 before a sign that is meant as it is. A link leads to an `http`, `https` or
 `mailto` URL or a place beside the page; one that leads elsewhere, HTML, and
 whatever else Markdown has are shown as they are typed.
-Fenced `sable` blocks inside doc comments are extracted, compiled and executed
-as tests. The info string after `sable` may say what an example needs, as a
+Fenced `sable` blocks inside doc comments, `///`, `/** */` and `//!`, are
+extracted, compiled and executed as tests. The info string after `sable` may say what an example needs, as a
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and
 `!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
 condition, "why")` (or `skip: "why"`) skips it where the condition holds when

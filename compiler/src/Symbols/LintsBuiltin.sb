@@ -146,6 +146,12 @@ final class BodyFacts {
             if let referenced = BodyFacts.baseBinding(conversion.operand) {
                 changed.insert(referenced)
             }
+        } else if let access = node as? BoundFieldAccess, access.field.isLazy, let receiver = access.receiver, !ClassBound.isObject(receiver.type) {
+            // The first read of a value's 'lazy' property writes it into the
+            // value, which has to be one that can change (S3041, #2646).
+            if let held = BodyFacts.baseBinding(receiver) {
+                changed.insert(held)
+            }
         } else if let closure = node as? BoundClosure {
             for capture in closure.captures {
                 read.insert(capture.symbol)
@@ -344,23 +350,69 @@ final class UnusedLocalLint: Lint {
                     continue
                 }
 
-                // Every binding of it prefixed: the alternatives of a case
-                // each name it (#1099).
                 let message = "\(what) '\(local.name)' is never read; use '_' for a value nobody needs"
-                var changes: TextChange[] = []
-                for declaration in declarations {
-                    if let name = BodyFacts.nameToken(declaration, local.name) {
-                        changes.append(TextChange(TextSpan(start: name.span.start, length: 0), "_"))
-                    }
-                }
-
-                if changes.count == declarations.count {
-                    context.report(declarations[0], message, LintContext.fix("Prefix '\(local.name)' with '_'", changes))
+                if let fix = UnusedLocalLint.fix(local, body.body.syntax) {
+                    context.report(declarations[0], message, fix)
                 } else {
                     context.report(declarations[0], message)
                 }
             }
         }
+    }
+
+    /// The edits that say that a local is not needed: every binding of it
+    /// prefixed, as the alternatives of a case each name it (#1099). Where the
+    /// name also says what is read, that stays (#2688): 'if let x' is 'if x !=
+    /// none', and the field 'y' of '{ x, y }' is matched as 'y: _'. None where
+    /// no edit is known to leave the program as it was.
+    static fn fix(_ local: LocalSymbol, _ body: SyntaxNode) -> DiagnosticFix? {
+        var title = "Prefix '\(local.name)' with '_'"
+        var changes: TextChange[] = []
+        var prefixes = false
+        for declaration in local.declarations {
+            guard let name = BodyFacts.nameToken(declaration, local.name) else {
+                return none
+            }
+
+            if let condition = UnusedLocalLint.conditionReading(name) {
+                // The binding took the value, which a test does not.
+                if condition.declarator.typeAnnotation != none || Copyability.isNoncopyable(local.type) {
+                    return none
+                }
+
+                title = "Use '\(name.text) != none'"
+                changes.append(TextChange(condition.node.span, "\(name.text) != none"))
+            } else if let parent = name.parent, let field = FieldPatternSyntax.cast(parent), field.colonToken == none {
+                title = "Match '\(name.text)' with '_'"
+                changes.append(TextChange(TextSpan(start: name.span.end, length: 0), ": _"))
+            } else {
+                prefixes = true
+                changes.append(TextChange(TextSpan(start: name.span.start, length: 0), "_"))
+            }
+        }
+
+        // Another '_x' that the body names would be hidden, or declared twice.
+        if prefixes && body.descendantTokens().contains(where: { $0.text == "_" + local.name }) {
+            return none
+        }
+
+        return LintContext.fix(title, changes)
+    }
+
+    /// The condition a name is all of, 'if let x', 'guard let x' or 'while
+    /// let x', which reads the 'x' around it too.
+    static fn conditionReading(_ name: SyntaxToken) -> OptionalBindingConditionSyntax? {
+        for around in BodyFacts.ancestorsAndSelf(name.parent) {
+            if let condition = OptionalBindingConditionSyntax.cast(around) {
+                return condition.declarator.initializer == none ? condition : none
+            }
+
+            if StatementSyntax.cast(around) != none {
+                return none
+            }
+        }
+
+        return none
     }
 }
 
@@ -541,7 +593,7 @@ final class UnusedImportLint: Lint {
 
         // And every name its doc examples write, which are compiled with
         // the file's imports.
-        for example in DocExampleBlocks.codes(in: context.tree.text) {
+        for example in DocExampleBlocks.codes(in: context.tree.root) {
             let (tokens, _) = Lexer.tokenize(example, .host)
             for token in tokens {
                 written.insert(token.text)
@@ -1252,17 +1304,22 @@ final class UnusedResultLint: Lint {
                     return
                 }
 
-                // 'try f()' and 'try? f()' discard what f gives as much as
-                // 'f()' does.
-                var expression = statement.expression
-                while let attempt = expression as? BoundTry {
-                    expression = attempt.expression
-                }
-
-                if let call = expression as? BoundCall, UnusedResultLint.discards(context.compilation, call) {
-                    let name = call.function.name
-                    context.report(call.syntax, "the result of '\(name)' is unused; write '_ = ...' if that is meant, or mark '\(name)' '@discardable'",
-                        LintContext.fix("Drop the result with '_ ='", [TextChange(TextSpan(start: statement.syntax.span.start, length: 0), "_ = ")]))
+                // 'try f()', 'await f()' and 'a?.f()' discard what f gives
+                // as much as 'f()' does (#2692).
+                let expression = UnusedResultLint.callee(statement.expression)
+                let fix = LintContext.fix("Drop the result with '_ ='", [TextChange(TextSpan(start: statement.syntax.span.start, length: 0), "_ = ")])
+                if let call = expression as? BoundCall {
+                    if UnusedResultLint.discards(context.compilation, call) {
+                        let name = call.function.name
+                        context.report(call.syntax, "the result of '\(name)' is unused; write '_ = ...' if that is meant, or mark '\(name)' '@discardable'", fix)
+                    }
+                } else if let call = expression as? BoundIndirectCall {
+                    // A closure's type has no place to say that its result
+                    // may be dropped.
+                    let given = (call.callee.type as? OptionalTypeSymbol)?.underlyingType ?? call.callee.type
+                    if let type = given as? FunctionTypeSymbol, UnusedResultLint.isValue(context.compilation, type.returnType) {
+                        context.report(call.syntax, "the result of '\(call.callee.syntax.text.trimmed())' is unused; write '_ = ...' if that is meant", fix)
+                    }
                 }
             }
         }
@@ -1307,19 +1364,46 @@ final class UnusedResultLint: Lint {
         }
     }
 
+    /// The expression a value is the result of, through 'try' in each of its
+    /// forms, 'await' and an optional chain: the call, where it is one's.
+    static fn callee(_ value: BoundExpression) -> BoundExpression {
+        var at = value
+        while true {
+            if let attempt = at as? BoundTry {
+                at = attempt.expression
+            } else if let awaited = at as? BoundUnaryOperator, awaited.operatorKind == .Await {
+                at = awaited.operand
+            } else if let wrap = at as? BoundConversion, wrap.conversionKind == .OptionalWrap, wrap.operand is BoundCall || wrap.operand is BoundIndirectCall,
+                wrap.syntax == wrap.operand.syntax {
+                at = wrap.operand
+            } else {
+                return at
+            }
+        }
+    }
+
     /// Whether leaving the call's result unused loses something: a value,
     /// from a function that does not say it may be dropped.
     static fn discards(_ compilation: Compilation, _ call: BoundCall) -> Bool {
-        let type = call.type
-        if type.isError || type.equals(compilation.core.void) || type.equals(compilation.core.never) || call.function.functionKind == .Initializer {
+        return call.function.functionKind != .Initializer && UnusedResultLint.isValue(compilation, call.type) && !UnusedResultLint.isDiscardable(call.function)
+    }
+
+    /// Whether what a call gives is a value: not 'Void', nor nothing at all,
+    /// nor a 'Void?', as of a chain that calls a function of no result.
+    static fn isValue(_ compilation: Compilation, _ type: TypeSymbol) -> Bool {
+        if type.isError || type.equals(compilation.core.void) || type.equals(compilation.core.never) {
             return false
         }
 
-        if let tuple = type as? TupleTypeSymbol, tuple.elementTypes.isEmpty {
-            return false
+        if let tuple = type as? TupleTypeSymbol {
+            return !tuple.elementTypes.isEmpty
         }
 
-        return !UnusedResultLint.isDiscardable(call.function)
+        if let optional = type as? OptionalTypeSymbol {
+            return UnusedResultLint.isValue(compilation, optional.underlyingType)
+        }
+
+        return true
     }
 
     /// Whether the function says its result may be dropped: '@discardable'.
@@ -1355,7 +1439,7 @@ final class NeedlessDiscardLint: Lint {
             // 'Void': without '_ =' it would give f's result.
             UnusedResultLint.eachStatement(body.body, false) { statement, isValue in
                 if !isValue, let discard = statement.expression as? BoundDiscard, let assignment = AssignmentExpressionSyntax.cast(discard.syntax),
-                    let call = NeedlessDiscardLint.call(discard.value),
+                    !NeedlessDiscardLint.hasFallback(discard.value), let call = UnusedResultLint.callee(discard.value) as? BoundCall,
                     call.function.functionKind == .Ordinary && UnusedResultLint.isDiscardable(call.function) && !NeedlessDiscardLint.isClosureValue(statement.syntax) {
                     let name = call.function.name
                     context.report(discard.syntax, "'\(name)' is '@discardable': its result needs no '_ ='",
@@ -1365,23 +1449,23 @@ final class NeedlessDiscardLint: Lint {
         }
     }
 
-    /// The call a dropped value is the result of, through 'try', 'try?',
-    /// 'try!', 'await' and an optional chain; none for anything else.
-    static fn call(_ value: BoundExpression) -> BoundCall? {
+    /// Whether a value is that of a 'try' with a value for an error, 'try f()
+    /// catch 0', which is not the call's alone.
+    static fn hasFallback(_ value: BoundExpression) -> Bool {
         var at = value
         while true {
-            if let attempt = at as? BoundTry, attempt.fallback == none {
+            if let attempt = at as? BoundTry {
+                if attempt.fallback != none {
+                    return true
+                }
+
                 at = attempt.expression
             } else if let awaited = at as? BoundUnaryOperator, awaited.operatorKind == .Await {
                 at = awaited.operand
-            } else if let wrap = at as? BoundConversion, wrap.conversionKind == .OptionalWrap, wrap.operand is BoundCall, wrap.syntax == wrap.operand.syntax {
-                at = wrap.operand
             } else {
-                break
+                return false
             }
         }
-
-        return at as? BoundCall
     }
 
     /// Whether the statement is the whole body of a brace closure, '{ _ =

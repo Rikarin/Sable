@@ -211,3 +211,145 @@ fn anArrayMadeOfASliceKeepsNoneOfAFramesElements(_ element: String, _ keeps: Boo
         """)
     expect(PromoteToStack.summarize(silModule)["f"] == [keeps])
 }
+
+/// A function, 'f', that puts 'n' new objects one after another in one
+/// variable, each stored over the last and read there, as 'b = Box(i)'
+/// 'n' times over is. Where 'apart', each is in a variable of its own.
+fn objectsInOneVariable(_ n: Int, apart: Bool = false) -> SilModule {
+    let slots = apart ? n : 1
+    var text = "sil_class Box { n: $Int }\n\nsil @f : $(Int) -> () {\nbb0(%0 : $Int):\n"
+    for i in 0..<slots {
+        text += "  %\(i + 1) = alloc_stack $Box\n"
+    }
+
+    var value = slots + 1
+    for i in 0..<n {
+        let slot = apart ? i + 1 : 1
+        text += """
+              %\(value) = alloc_ref $Box
+              %\(value + 1) = ref_element_addr %\(value), #n
+              store %0 to [init] %\(value + 1)
+              store %\(value) to [\(i == 0 || apart ? "init" : "assign")] %\(slot)
+              %\(value + 2) = load_borrow %\(slot)
+              %\(value + 3) = ref_element_addr %\(value + 2), #n
+              %\(value + 4) = load [trivial] %\(value + 3)
+              end_borrow %\(value + 2)
+
+            """
+        value += 5
+    }
+
+    for i in 0..<slots {
+        text += "  destroy_addr %\(slots - i)\n  dealloc_stack %\(slots - i)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+/// Each was followed to every use of the variable they share, by the pass
+/// that makes them in the frame and by the emitter: 4,000 took 6 s and 47 s
+/// (#6449).
+@test
+fn theObjectsPutInOneVariableAreFollowedInWorkThatGrowsWithThem() {
+    var promoting: Int[] = []
+    var emitting: Int[] = []
+    for n in [50, 200] {
+        let silModule = objectsInOneVariable(n)
+        let function = require(silModule.find("f"))
+        let pass = PromoteToStack()
+        pass.run(function)
+        promoting.append(pass.work)
+        let instructions = function.blocks[0].instructions
+        expect(instructions.filter({ ($0 as? AllocRefInst)?.onStack ?? false }).count == n)
+        // Nothing else holds them: the variable's end is uncounted.
+        expect(instructions.contains(where: { ($0 as? DestroyAddrInst)?.uncounted ?? false }))
+
+        let facts = StackHeadersFacts(function)
+        let summaries = StackHeaders.summarize(silModule)
+        let found = StackHeaders.find(facts, { summaries }, { StackHeaders.flagLookers(silModule, summaries) })
+        // Each may be stored over another, whose release reads its header.
+        expect(found.objects.isEmpty)
+        emitting.append(facts.work)
+    }
+
+    expect(promoting[0] > 0 && promoting[1] < 5 * promoting[0], "\(promoting)")
+    expect(emitting[0] > 0 && emitting[1] < 5 * emitting[0], "\(emitting)")
+}
+
+/// Each in a variable of its own is as before: no header.
+@test
+fn anObjectAloneInItsVariableHasNoHeader() {
+    let silModule = objectsInOneVariable(3, apart: true)
+    let function = require(silModule.find("f"))
+    PromoteToStack().run(function)
+    let summaries = StackHeaders.summarize(silModule)
+    let found = StackHeaders.find(StackHeadersFacts(function), { summaries }, { StackHeaders.flagLookers(silModule, summaries) })
+    expect(found.objects.count == 3)
+}
+
+/// What a variable leads to is asked once for all that is put in it: where
+/// it escapes, none of them is made in the frame; and where one is put in
+/// another object besides, that one is followed on its own.
+@test
+fn whatOneVariableLeadsToIsTheSameForAllPutInIt() {
+    let silModule = passInput("""
+        sil_class Box { n: $Int }
+        sil_class Held { b: $Box }
+
+        sil @escapes : $() -> Box {
+        bb0:
+          %0 = alloc_stack $Box
+          %1 = alloc_ref $Box
+          store %1 to [init] %0
+          %2 = alloc_ref $Box
+          store %2 to [assign] %0
+          %3 = load [take] %0
+          dealloc_stack %0
+          return %3
+        }
+
+        sil @copied : $() -> () {
+        bb0:
+          %0 = alloc_stack $Box
+          %1 = alloc_ref $Box
+          store %1 to [init] %0
+          %2 = alloc_ref $Box
+          store %2 to [assign] %0
+          %3 = load [copy] %0
+          destroy_value %3
+          destroy_addr %0
+          dealloc_stack %0
+          return
+        }
+
+        sil @stored : $() -> () {
+        bb0:
+          %0 = alloc_stack $Box
+          %1 = alloc_ref $Box
+          store %1 to [init] %0
+          %2 = alloc_ref $Box
+          store %2 to [assign] %0
+          %3 = alloc_ref $Held
+          %4 = ref_element_addr %3, #b
+          %5 = load [take] %0
+          store %5 to [init] %4
+          destroy_value %3
+          dealloc_stack %0
+          return
+        }
+        """)
+    fn promoted(_ name: String) -> (stack: Int, uncounted: Int) {
+        let function = require(silModule.find(name))
+        PromoteToStack().run(function)
+        let instructions = function.blocks[0].instructions
+        return (
+            stack: instructions.filter({ ($0 as? AllocRefInst)?.onStack ?? false }).count,
+            uncounted: instructions.filter({ ($0 as? DestroyAddrInst)?.uncounted ?? ($0 as? DestroyValueInst)?.uncounted ?? false }).count
+        )
+    }
+
+    expect(promoted("escapes") == (0, 0))
+    // Copied: made in the frame, and counted.
+    expect(promoted("copied") == (2, 0))
+    expect(promoted("stored") == (3, 1))
+}

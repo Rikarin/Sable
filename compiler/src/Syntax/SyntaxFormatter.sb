@@ -38,13 +38,11 @@ public struct SyntaxFormatter {
     /// each branch starts (its directive) that does not parse, which is
     /// left as it is.
     public static fn formatBranches(_ root: SyntaxNode) -> (text: String, unread: Int[]) {
-        let directives = ConditionalDirective.of(root)
-        if !directives.isEmpty, let blocks = ConditionalBlock.of(directives) {
-            var branches = BranchFormatter(root.fullText, directives, blocks)
-            if let formatted = branches.format() {
-                return formatted
-            }
+        if let formatted = BranchFormatter.format(root.fullText) {
+            return formatted
         }
+
+        let directives = ConditionalDirective.of(root)
 
         // A file with an '#if' is read here only where it has none of its
         // branches parse, and its ';'s are left.
@@ -57,6 +55,17 @@ public struct SyntaxFormatter {
         writer.writeNode(tree, tree.kind)
         return (text: writer.finish(), unread: [])
     }
+
+    /// Whether a file can be formatted as it is: it parses, or does with
+    /// some choice of its '#if's branches, whichever the one it was parsed
+    /// for takes (spec/lexical.md §9). An '#error' says what no build
+    /// supports, and nothing about the text.
+    public static fn reads(_ parsed: ParsedFile) -> Bool {
+        return !parsed.diagnostics.contains(where: { SyntaxFormatter.stops($0) }) || BranchFormatter.format(parsed.text) != none
+    }
+
+    /// Whether a parse with this diagnostic is not one to format.
+    public static fn stops(_ diagnostic: SableDiagnostic) -> Bool => diagnostic.severity == .Error && diagnostic.code != .ERR_UserError
 
     /// Source text formatted directly.
     public static fn format(_ text: String, _ options: ParseOptions) -> String {
@@ -158,6 +167,10 @@ final class FormatWriter {
     /// indentation included, in order.
     var directiveLines: TextSpan[] = []
 
+    /// The children gone through, and the bytes written again to line up
+    /// arrows, for the tests.
+    var work: Int = 0
+
     var groups: FormatGroup[] = []
     var braces: OpenBrace[] = []
 
@@ -176,11 +189,12 @@ final class FormatWriter {
         return .fromUtf8Lossy(output)
     }
 
-    fn writeNode(_ node: SyntaxNode, _ parentKind: U16) {
+    /// 'previous' is the node written before it among its parent's, if any.
+    fn writeNode(_ node: SyntaxNode, _ parentKind: U16, after previous: SyntaxNode? = none) {
         let startsLine = Shape.startsOnItsOwnLine(node, parentKind)
         if startsLine && !insideInlineBrace {
             let before = Shape.blankLinesBefore(node, previousEndedLine)
-            let needed = Shape.blankLinesRequiredBefore(node)
+            let needed = Shape.blankLinesRequiredBefore(node, after: previous)
             breakLine(before > needed ? before : needed)
         }
 
@@ -198,11 +212,19 @@ final class FormatWriter {
             matches.append([])
         }
 
+        // A top-level statement is spaced among the file's members as its
+        // statement, as a block's statements are among each other.
+        let isWrapped = node.kind == SableKind.TopLevelStatement.raw
+        var last = isWrapped ? previous : none
         for child in Shape.children(node) {
+            work += 1
             if let token = child.token {
                 writeToken(token, node)
             } else {
-                writeNode(child.node!, node.kind)
+                writeNode(child.node!, node.kind, after: last)
+                if !isWrapped {
+                    last = child.node
+                }
             }
         }
 
@@ -431,9 +453,8 @@ final class FormatWriter {
     /// Lines up the '=>' of a match's arms, as gofmt lines up the values of
     /// consecutive lines: each run of arms written one to a line, with no
     /// blank line or comment between them, has its arrows in one column, the
-    /// one its longest pattern needs. The arms are already written, so their
-    /// arrows are moved in place, last first so the earlier offsets still
-    /// hold.
+    /// one its longest pattern needs. The arms are already written, so what
+    /// is after the first arrow moved is written again.
     fn alignArrows(_ arms: FormattedArm[]) {
         var runs: FormattedArm[][] = []
         var inRun = false
@@ -478,34 +499,46 @@ final class FormatWriter {
             }
         }
 
-        // Stable, by offset, last first.
-        var order: Int[] = []
-        for i in 0..<moves.count {
-            order.append(i)
+        // The runs and their arms are in order, and so are the arrows. What
+        // is after the first is written once more, with the spaces in it.
+        guard let first = moves.first(where: { $0.spaces > 0 }) else {
+            return
         }
 
-        let placed = moves
-        order.sort(by: { a, b in
-            if placed[a].at != placed[b].at {
-                return placed[a].at > placed[b].at
+        var moved: U8[] = []
+        moved.reserveCapacity(output.count - first.at + moves.reduce(0) { $0 + $1.spaces })
+        var directive = directiveLines.count
+        while directive > 0 && directiveLines[directive - 1].start >= first.at {
+            directive -= 1
+        }
+
+        var from = first.at
+        var added = 0
+        for (at, spaces) in moves where spaces > 0 {
+            moved.append(contentsOf: output[from..<at])
+            for _ in 0..<spaces {
+                moved.append(0x20)
             }
 
-            return a < b
-        })
-
-        for i in order {
-            let shift = moves[i]
-            for _ in 0..<(shift.spaces > 0 ? shift.spaces : 0) {
-                output.insert(0x20, at: shift.at)
-            }
-
+            from = at
             // The lines after move with the text.
-            var i = directiveLines.count - 1
-            while i >= 0 && shift.spaces > 0 && directiveLines[i].start >= shift.at {
-                directiveLines[i] = TextSpan(start: directiveLines[i].start + shift.spaces, length: directiveLines[i].length)
-                i -= 1
+            while directive < directiveLines.count && directiveLines[directive].start < at {
+                directiveLines[directive] = TextSpan(start: directiveLines[directive].start + added, length: directiveLines[directive].length)
+                directive += 1
             }
+
+            added += spaces
         }
+
+        while directive < directiveLines.count {
+            directiveLines[directive] = TextSpan(start: directiveLines[directive].start + added, length: directiveLines[directive].length)
+            directive += 1
+        }
+
+        moved.append(contentsOf: output[from...])
+        output.removeLast(output.count - first.at)
+        output.append(contentsOf: moved)
+        work += moved.count
     }
 
     // ---- Trivia --------------------------------------------------------------
@@ -821,10 +854,11 @@ final class FormatWriter {
     /// Whether the lexer would read the token written last and this one, both
     /// of operators' characters, as other tokens with nothing between them:
     /// '?' and '..<' as '?.' and more (#2841). Two '>' that close type
-    /// arguments are told apart by the parser, as '?' and '.' in 'Int?.self'.
+    /// arguments are told apart by the parser, as '?' and '.' in 'Int?.self'
+    /// and the '?'s of 'Int??' (#6492).
     fn runsTogether(_ token: SyntaxToken) -> Bool {
         if pendingSpace || pendingLines > 0 || previousKind == SableKind.GreaterToken.raw && token.kind == SableKind.GreaterToken.raw
-            || previousKind == SableKind.QuestionToken.raw && token.kind == SableKind.DotToken.raw {
+            || previousKind == SableKind.QuestionToken.raw && (token.kind == SableKind.DotToken.raw || token.kind == SableKind.QuestionToken.raw) {
             return false
         }
 
@@ -1065,15 +1099,8 @@ struct Shape {
     /// left: one after a statement that closed an indented body; one after
     /// the module header and after the import list; one between members
     /// where either reads as a paragraph of its own.
-    static fn blankLinesRequiredBefore(_ node: SyntaxNode) -> Int {
-        // A top-level statement is spaced among the file's members as its
-        // statement, as a block's statements are among each other.
-        var at = node
-        if let parent = Shape.parentOf(node), parent.kind == SableKind.TopLevelStatement.raw {
-            at = parent
-        }
-
-        guard let previous = Shape.previousSibling(at) else {
+    static fn blankLinesRequiredBefore(_ node: SyntaxNode, after before: SyntaxNode?) -> Int {
+        guard let previous = before else {
             return 0
         }
 
@@ -1124,24 +1151,6 @@ struct Shape {
         }
 
         return false
-    }
-
-    /// The node written before it among its parent's children, if any.
-    static fn previousSibling(_ node: SyntaxNode) -> SyntaxNode? {
-        guard let parent = Shape.parentOf(node) else {
-            return none
-        }
-
-        var previous: SyntaxNode? = none
-        for child in Shape.childNodes(parent) {
-            if child == node {
-                return previous
-            }
-
-            previous = child
-        }
-
-        return none
     }
 
     /// A member that reads as a paragraph of its own, so the member above it
@@ -1487,6 +1496,12 @@ struct Shape {
     }
 
     static fn isOneLineIf(_ block: BlockSyntax) -> Bool {
+        // Nor is the chain where this block of it is not, which is told
+        // without going through the others.
+        if !Shape.isSimpleBlock(block) || !Shape.writtenOnOneLine(block.node, 0) {
+            return false
+        }
+
         var top = Shape.parentOf(block.node)!
         while let up = Shape.parentOf(top), up.kind == SableKind.IfStatement.raw || up.kind == SableKind.ElseClause.raw {
             top = up

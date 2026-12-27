@@ -108,6 +108,10 @@ public final class Lexer {
     /// Where the token being scanned starts, which its parts' spans are from.
     var tokenStart: Int = 0
 
+    /// How many bytes were written to take the indentation off multi-line
+    /// strings, for the tests.
+    var cutBytes: Int = 0
+
     var conditionals: BranchState[] = []
 
     /// Where the '#if' of each open conditional is.
@@ -1160,6 +1164,7 @@ public final class Lexer {
         // offset there; and where it starts in the source.
         var lineStarts = [(0, 0)]
         var sourceLines = [position]
+        var joined = false
         while !atEnd {
             // A closing delimiter is the first text on its line.
             if matches("\"\"\"") {
@@ -1192,6 +1197,7 @@ public final class Lexer {
 
                     lineStarts.append((parts.count, builder.utf8Count))
                     sourceLines.append(position)
+                    joined = true
                     continue
                 }
 
@@ -1206,6 +1212,7 @@ public final class Lexer {
                 builder.append('\n')
                 lineStarts.append((parts.count, builder.utf8Count))
                 sourceLines.append(position)
+                joined = false
                 continue
             }
 
@@ -1217,7 +1224,7 @@ public final class Lexer {
             flushLiteral(&parts, builder, rawStart)
         }
 
-        dedent(&parts, lineStarts, closingIndent, sourceLines, fromOpening: !opened)
+        dedent(&parts, lineStarts, closingIndent, sourceLines, fromOpening: !opened, joined: joined)
         return Lexer.finish(.MultilineStringLiteralToken, parts)
     }
 
@@ -1253,18 +1260,20 @@ public final class Lexer {
     }
 
     /// Takes the closing delimiter's indentation off every line, and the
-    /// line break before the delimiter. 'sourceLines' is where each line
-    /// starts in the source, for the error of one indented less. The first
-    /// of them is the opening delimiter's own 'fromOpening', which is an
-    /// error already.
-    fn dedent(_ parts: inout StringPart[], _ lineStarts: (Int, Int)[], _ indent: Int, _ sourceLines: Int[], fromOpening: Bool = false) {
+    /// line break before the delimiter unless a '\' 'joined' its line to the
+    /// one before. 'sourceLines' is where each line starts in the source,
+    /// which alone says what is indentation: an escape's white space is the
+    /// value's own. The first of them is the opening delimiter's own
+    /// 'fromOpening', which is an error already.
+    fn dedent(_ parts: inout StringPart[], _ lineStarts: (Int, Int)[], _ indent: Int, _ sourceLines: Int[], fromOpening: Bool = false, joined: Bool = false) {
         if parts.isEmpty {
             return
         }
 
         var short: TextSpan[] = []
-        // The last line first, so that a cut leaves the lines before where
-        // they were.
+        // What is cut from the part looked at, the last of it first.
+        var cuts: TextSpan[] = []
+        var cutPart = 0
         var s = lineStarts.count - 1
         while s >= 0 && indent > 0 {
             let (index, offset) = lineStarts[s]
@@ -1273,47 +1282,59 @@ public final class Lexer {
                 continue
             }
 
-            let nextStart = s + 2 < lineStarts.count ? lineStarts[s + 2] : (parts.count, 0)
-            let blank = Lexer.isBlankLine(parts, (index, offset), nextStart)
+            if index != cutPart {
+                cut(&parts, cutPart, cuts)
+                cuts.removeAll(keepingCapacity: true)
+                cutPart = index
+            }
 
-            // A line that opens with a hole has no indentation.
-            let line = parts[index].kind == .Literal ? parts[index].text : ""
-            let units = line.utf8
+            // White space the source has is in the value as it is.
+            let start = sourceLines[s + 1]
             var removed = 0
-            while removed < indent && offset + removed < units.count && (units[offset + removed] == 0x20 || units[offset + removed] == 0x09) {
+            while removed < indent && start + removed < length && (bytes[start + removed] == 0x20 || bytes[start + removed] == 0x09) {
                 removed += 1
             }
 
-            if removed < indent && !blank && !(fromOpening && s < 0) {
-                short.append(lineText(from: sourceLines[s + 1] + removed))
+            // A line of nothing else need not be indented.
+            let rest = lineText(from: start + removed)
+            if removed < indent && rest.length > 0 && !(fromOpening && s < 0) {
+                short.append(rest)
             }
 
             if removed > 0 {
-                parts[index] = parts[index].with(text: Lexer.slice(line, 0, offset) + Lexer.slice(line, offset + removed, units.count))
+                cuts.append(TextSpan(start: offset, length: removed))
             }
         }
 
+        cut(&parts, cutPart, cuts)
         for span in short.reversed() {
             report(.ERR_InsufficientIndentation, span, "this line is indented less than the closing '\"\"\"' (expected \(indent) columns)")
         }
 
-        // The line break and indentation just before the delimiter go.
+        // The line break just before the delimiter goes.
         let last = parts[parts.count - 1]
-        if last.kind == .Literal {
-            let t = last.text.utf8
-            var cut = t.count
-            var seen = 0
-            while cut > 0 && (t[cut - 1] == 0x20 || t[cut - 1] == 0x09) && seen < indent {
-                cut -= 1
-                seen += 1
-            }
-
-            if cut > 0 && t[cut - 1] == 0x0A {
-                cut -= 1
-            }
-
-            parts[parts.count - 1] = last.with(text: Lexer.slice(last.text, 0, cut))
+        if lineStarts.count > 1 && !joined && last.kind == .Literal && last.text.hasSuffix("\n") {
+            parts[parts.count - 1] = last.with(text: Lexer.slice(last.text, 0, last.text.utf8Count - 1))
         }
+    }
+
+    /// Takes spans out of a part's text, given the last first.
+    fn cut(_ parts: inout StringPart[], _ index: Int, _ cuts: TextSpan[]) {
+        if cuts.isEmpty {
+            return
+        }
+
+        let text = parts[index].text
+        let left = TextBuilder()
+        var at = 0
+        for cut in cuts.reversed() {
+            left.append(Lexer.slice(text, at, cut.start))
+            at = cut.end
+        }
+
+        left.append(Lexer.slice(text, at, text.utf8Count))
+        cutBytes += left.utf8Count
+        parts[index] = parts[index].with(text: left.build())
     }
 
     /// What is on a line from an offset on.
@@ -1324,31 +1345,6 @@ public final class Lexer {
         }
 
         return TextSpan(from: start, to: end)
-    }
-
-    /// Whether the value between two line starts is white space only: no
-    /// hole and nothing else, so it need not be indented.
-    static fn isBlankLine(_ parts: StringPart[], _ from: (Int, Int), _ to: (Int, Int)) -> Bool {
-        var p = from.0
-        while p <= to.0 && p < parts.count {
-            let start = p == from.0 ? from.1 : 0
-            let end = p == to.0 ? to.1 : parts[p].text.utf8Count
-            if start >= end && p == to.0 {
-                break
-            }
-
-            if parts[p].kind != .Literal {
-                return false
-            }
-
-            if start < end && !Lexer.isWhiteSpaceOnly(Lexer.slice(parts[p].text, start, end)) {
-                return false
-            }
-
-            p += 1
-        }
-
-        return true
     }
 
     fn scanRawString() -> Scanned {
@@ -1442,7 +1438,8 @@ public final class Lexer {
     }
 
     /// A '\(…)' hole: its source as it is, which the parser parses again;
-    /// nested strings, their holes and parentheses are only stepped over.
+    /// nested strings, their holes, comments and parentheses are only
+    /// stepped over.
     fn scanInterpolation(_ parts: inout StringPart[]) {
         let start = position
         position += 2
@@ -1498,6 +1495,17 @@ public final class Lexer {
                 diagnostics.removeLast(diagnostics.count - said)
             } else if c == 0x27 {
                 skipNestedChar()
+            } else if c == 0x2F && next == 0x2A {
+                skipCommentInHole()
+            } else if c == 0x2F && next == 0x2F {
+                // It would run over the ')' to the end of the line. One in a
+                // nested string's hole is said as that string is read.
+                if around.isEmpty {
+                    report(.ERR_UnterminatedInterpolation, TextSpan(start: position, length: 2), "a '//' comment runs to the end of its line, over the ')' that ends the interpolation; write it as '/* … */'")
+                }
+
+                // A '/' and a '*' after it open no comment.
+                position += 2
             } else if c == 0x0A || c == 0x0D {
                 return false
             } else {
@@ -1506,6 +1514,26 @@ public final class Lexer {
         }
 
         return false
+    }
+
+    /// Steps over a block comment in a hole and those in it, or to the end
+    /// of the line, which a hole does not go over.
+    fn skipCommentInHole() {
+        var depth = 0
+        while !atEnd && current != 0x0A && current != 0x0D {
+            if current == 0x2F && next == 0x2A {
+                depth += 1
+                position += 2
+            } else if current == 0x2A && next == 0x2F {
+                depth -= 1
+                position += 2
+                if depth == 0 {
+                    return
+                }
+            } else {
+                position += 1
+            }
+        }
     }
 
     /// Steps over the quotes a string in a hole opens with: which they are.
@@ -1693,7 +1721,8 @@ public final class Lexer {
     }
 
     fn question() -> SableKind {
-        if current == 0x2E {
+        // 'Int?...' is an optional and '...': after a '?.' is a name.
+        if current == 0x2E && next != 0x2E {
             position += 1
             return .QuestionDotToken
         }
@@ -2249,16 +2278,6 @@ public final class Lexer {
     /// White_Space.
     public static fn isWhiteSpace(_ c: Char) -> Bool {
         return c.isWhitespace
-    }
-
-    static fn isWhiteSpaceOnly(_ text: String) -> Bool {
-        for c in text {
-            if !c.isWhitespace {
-                return false
-            }
-        }
-
-        return true
     }
 
     /// The text without white space at either end, as .NET's Trim().

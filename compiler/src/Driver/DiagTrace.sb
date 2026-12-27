@@ -11,6 +11,7 @@ module Main
 // A lone surrogate escaped in an event's string is read as U+FFFD, where
 // .NET keeps it and writes it escaped again; the runtime writes none.
 
+import Compiler.CodeGen
 import Compiler.SIL
 import Sable.Collections
 import Sable.Concurrency
@@ -18,23 +19,109 @@ import Sable.IO
 import Sable.Text
 import Sable.Time
 
+/// A frame of a stack, as the program names it (runtime/diagnostics.c's
+/// frame_write): its name, whole; and, where its function is known, that and
+/// how far into it the frame is, with the file, line and column of a build
+/// with debug information (#6475).
+struct DiagFrame {
+    var name: String
+    var function: String? = none
+    var offset: Int = 0
+    var file: String? = none
+    var line: Int = 0
+    var column: Int = 0
+
+    /// Takes the fields of a "place" line, its function the first of them.
+    mutating fn place(_ parts: String[:]) {
+        if parts.count != 5 {
+            return
+        }
+
+        let fields = parts.map { String($0) }
+        function = fields[0]
+        offset = DiagCommand.parseSigned(fields[1]) ?? 0
+        line = DiagCommand.parseDigits(fields[3]) ?? 0
+        column = DiagCommand.parseDigits(fields[4]) ?? 0
+        file = fields[2].isEmpty || line == 0 ? none : DiagFrame.onDisk(fields[2])
+    }
+
+    /// A file of the standard library, which DWARF names under a directory
+    /// that is none, where the compiler wrote it out (LibrarySourceFiles).
+    static fn onDisk(_ file: String) -> String {
+        let root = LibrarySourceFiles.root + "/"
+        if !file.hasPrefix(root) {
+            return file
+        }
+
+        let written = Path.join(Path.join(NativeBuild.sableHome, "sources"), file.slice(from: root.count, to: file.count))
+        return File.exists(written) ? written : file
+    }
+
+    /// As a frame of a speedscope file: the function's name alone, with its
+    /// file, line and column as that format has them, or else the offset.
+    var speedscope: String {
+        get {
+            let json = JsonLine()
+            json.string("name", function ?? name)
+            if let path = file {
+                json.string("file", path)
+                json.number("line", line)
+                if column > 0 {
+                    json.number("col", column)
+                }
+            } else if function != none {
+                json.number("offset", offset)
+            }
+
+            return json.build()
+        }
+    }
+
+    /// As one of a thread's frames in the messages for an editor.
+    var json: String {
+        get {
+            let json = JsonLine()
+            json.string("name", name)
+            PackageOperations.optional(json, "function", function)
+            if function == none {
+                json.null("offset")
+            } else {
+                json.number("offset", offset)
+            }
+
+            PackageOperations.optional(json, "file", file)
+            for (member, value) in [("line", file == none ? 0 : line), ("column", file == none ? 0 : column)] {
+                if value == 0 {
+                    json.null(member)
+                } else {
+                    json.number(member, value)
+                }
+            }
+
+            return json.build()
+        }
+    }
+}
+
 /// The samples of a trace's answer: each named frame, and each sample's
-/// time and frames, the innermost first. TraceSamples.
+/// time and frames, the innermost first, and whether the program says that
+/// the thread waited, or is none of its own. TraceSamples.
 struct DiagTraceSamples {
-    var frames: [String: String] = [:]
-    var samples: (microseconds: Int, frames: String[])[] = []
+    var frames: [String: DiagFrame] = [:]
+    var samples: (microseconds: Int, frames: String[], waits: Bool)[] = []
 
     /// The calls a thread blocks in, waiting: a sample whose innermost
     /// frames are in one is of a thread that does nothing. Windows has two
     /// names for each of its system calls, 'Nt…' and 'Zw…', and gives
-    /// either (#3044): here it is 'Nt…'.
+    /// either (#3044): here it is 'Nt…'. macOS has names of the same calls
+    /// with an underscore or two before them: here there is none.
     static let waits: String[] = [
-        "pthread_cond_wait", "pthread_cond_timedwait", "__psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "clock_nanosleep", "__ulock_wait",
+        "pthread_cond_wait", "pthread_cond_timedwait", "psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "clock_nanosleep", "ulock_wait",
         "sem_wait", "read +", "recv", "SleepConditionVariable", "WaitForSingleObject", "WaitForMultipleObjects", "NtWait",
         "NtDelayExecution", "ConnectNamedPipe", "ReadFile", "NtReadFile", "GetQueuedCompletionStatus", "NtRemoveIoCompletion",
     ]
 
-    /// The "frame" and "sample" lines of a "trace-stop" answer
+    /// The "frame", "place", "sample" and "waiting" lines of a "trace-stop" answer
     /// (runtime/diagnostics.c's samples_write).
     static fn parse(_ answer: String) -> DiagTraceSamples {
         var read = DiagTraceSamples()
@@ -45,38 +132,34 @@ struct DiagTraceSamples {
 
             let parts = line.split("\t", maxSplits: .max, omittingEmpty: false).map { String($0) }
             if parts.count == 3 && parts[0] == "frame" {
-                read.frames[parts[1]] = parts[2]
-            } else if parts.count >= 3 && parts[0] == "sample", let time = DiagCommand.parseDigits(parts[1]) {
+                read.frames[parts[1]] = DiagFrame(name: parts[2])
+            } else if parts.count == 7 && parts[0] == "place", var frame = read.frames[parts[1]] {
+                frame.place(parts[2...])
+                read.frames[parts[1]] = frame
+            } else if parts.count >= 3 && (parts[0] == "sample" || parts[0] == "waiting"), let time = DiagCommand.parseDigits(parts[1]) {
                 var frames: String[] = []
                 for i in 2..<parts.count {
                     frames.append(parts[i])
                 }
 
-                read.samples.append((microseconds: time, frames: frames))
+                read.samples.append((microseconds: time, frames: frames, waits: parts[0] == "waiting"))
             }
         }
 
         return read
     }
 
-    /// Whether a sample is of a thread waiting: one of its three innermost
-    /// frames is a call that blocks.
-    fn isWaiting(_ sample: (microseconds: Int, frames: String[])) -> Bool {
-        var i = 0
-        while i < sample.frames.count && i < 3 {
-            if let named = frames[sample.frames[i]] {
-                let name = named.hasPrefix("Zw") ? "Nt" + String(named.dropFirst(2)) : named
-                for wait in DiagTraceSamples.waits {
-                    if name.hasPrefix(wait) {
-                        return true
-                    }
-                }
-            }
+    /// Whether a sample is of a thread waiting: the program says so, or one
+    /// of its three innermost frames is a call that blocks.
+    fn isWaiting(_ sample: (microseconds: Int, frames: String[], waits: Bool)) -> Bool {
+        return sample.waits || sample.frames.prefix(3).contains { DiagTraceSamples.blocks(frames[$0]?.name ?? "") }
+    }
 
-            i += 1
-        }
-
-        return false
+    /// Whether a frame so named is a call that blocks.
+    static fn blocks(_ named: String) -> Bool {
+        let bare = String(named.drop { $0 == '_' })
+        let name = bare.hasPrefix("Zw") ? "Nt" + String(bare.dropFirst(2)) : bare
+        return DiagTraceSamples.waits.contains { name.hasPrefix($0) }
     }
 
     /// The times samples were taken at, one for all the threads', in order.
@@ -124,7 +207,7 @@ struct DiagTraceSamples {
     /// weighing the time it stands for; those of threads waiting left out
     /// unless 'waiting'.
     fn speedscope(_ pid: Int, _ interval: Int, _ waiting: Bool) -> String {
-        var kept: (microseconds: Int, frames: String[])[] = []
+        var kept: (microseconds: Int, frames: String[], waits: Bool)[] = []
         for sample in samples {
             if waiting || !isWaiting(sample) {
                 kept.append(sample)
@@ -132,20 +215,20 @@ struct DiagTraceSamples {
         }
 
         var index: [String: Int] = [:]
-        var names: String[] = []
+        var written: String[] = []
         var stacks: Int[][] = []
         for sample in kept {
             var stack: Int[] = []
             var i = sample.frames.count - 1
             while i >= 0 {
                 let address = sample.frames[i]
-                let name = frames[address] ?? "0x" + address
-                if let at = index[name] {
+                let frame = (frames[address] ?? DiagFrame(name: "0x" + address)).speedscope
+                if let at = index[frame] {
                     stack.append(at)
                 } else {
-                    index[name] = names.count
-                    stack.append(names.count)
-                    names.append(name)
+                    index[frame] = written.count
+                    stack.append(written.count)
+                    written.append(frame)
                 }
 
                 i -= 1
@@ -156,10 +239,7 @@ struct DiagTraceSamples {
 
         let json = TextBuilder()
         json.append("{\"$schema\":\"https://www.speedscope.app/file-format-schema.json\",\"name\":\(JsonText.quoted("Sable program \(pid)")),\"shared\":{\"frames\":[")
-        for (i, name) in names.enumerated() {
-            json.append(i == 0 ? "" : ",")
-            json.append("{\"name\":\(JsonText.quoted(name))}")
-        }
+        json.append(written.joined(separator: ","))
 
         let standsFor = weights(interval)
         var start = 0
@@ -198,13 +278,14 @@ struct DiagTraceSamples {
 extension DiagCommand {
     /// 'sable diag trace': the program traced for 'duration' seconds, its
     /// counters sampled every 'interval', its threads' stacks every
-    /// 'sampleEvery' milliseconds (none for 0). DiagCommand.Trace.
+    /// 'sampleEvery' milliseconds (none for 0); 'uncounted', only the
+    /// counters that need no counting. DiagCommand.Trace.
     ///
     /// The events and stacks are taken as the counters are ("trace-take"),
     /// so that a program that exits during the trace leaves what it gave
     /// until then written, and the trace ends there (#680). An endpoint
     /// busy with another tool costs a sample, not the trace.
-    static fn trace(_ pid: Int, _ duration: F64, _ interval: F64, _ output: String, _ sampleEvery: F64, _ samplesOutput: String, _ allThreads: Bool) throws(DiagUnavailable) -> Int {
+    static fn trace(_ pid: Int, _ duration: F64, _ interval: F64, _ output: String, _ sampleEvery: F64, _ samplesOutput: String, _ allThreads: Bool, _ uncounted: Bool) throws(DiagUnavailable) -> Int {
         let microseconds = Int.clamping((sampleEvery * 1000.0).rounded(.ToNearestOrEven))
         // An interrupt ends the trace as the end of 'duration' does; a second
         // one, the command (#3045). From before the program traces: it is to
@@ -226,7 +307,7 @@ extension DiagCommand {
         Lines.error("sable diag: tracing \(pid) for \(SilPrinter.roundTrip(duration))s")
         while true {
             do {
-                let counters = DiagCommand.parseCounters(try DiagCommand.ask(pid, "counters"))
+                let counters = DiagCommand.parseCounters(try DiagCommand.ask(pid, DiagCommand.countersRequest(interval, uncounted)))
                 var time = 0
                 var kept: DiagCounter[] = []
                 var timed = false

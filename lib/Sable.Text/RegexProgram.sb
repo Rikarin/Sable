@@ -24,7 +24,7 @@ const opJump = 5 // to x
 const opSave = 6 // the position to slot x, then y
 const opLook = 7 // assertion x, then y
 const opMark = 8 // the position to register x, then y
-const opCheck = 9 // fails unless the position moved since register x was marked
+const opCheck = 9 // to y if the position moved since register x was marked, else to z
 
 // The end.
 const opMatch = 10 // pattern x matched
@@ -32,9 +32,19 @@ const opFail = 11
 
 // The backtracker's own.
 const opBackref = 12 // what group x matched (z: 1 ignoring case), then y
-const opLookAround = 13 // the body at x (z: 1 behind, 2 negated), then y
+const opLookAround = 13 // the body at x (z: `packedLookAround`), then y
 const opAtomic = 14 // the body at x, its first match only, then y
 const opSubMatch = 15 // the end of a lookaround's or an atomic group's body
+
+/// What a turn of a repeat that matches nothing does. For what finds a match's
+/// end, and its groups, it ends the repeat, and there are two ways to know it;
+/// where only which texts match matters (a program run from the end back, a
+/// set's), it is as if there had been none.
+enum RegexTurns {
+    Any,
+    Marked,
+    Copied
+}
 
 /// The most instructions a pattern may compile to.
 const regexProgramLimit = 500000
@@ -60,6 +70,9 @@ final class RegexProgram {
     // match: each has its number among them as its z.
     var waits: Int = 0
 
+    // What a turn of a loop that matches nothing does (`emitTurn`).
+    let turns: RegexTurns
+
     // Registers for opMark and opCheck, after the capture slots.
     var registers: Int = 0
 
@@ -72,11 +85,12 @@ final class RegexProgram {
     // The most instructions it may have.
     let limit: Int
 
-    init(classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool, limit: Int) {
+    init(classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool, turns: RegexTurns, limit: Int) {
         self.classes = classes
         self.groupCount = groupCount
         self.names = names
         self.reverse = reverse
+        self.turns = turns
         self.limit = limit
         // The unanchored prefix: 0 prefers 2, the pattern; 1 takes a character and goes back.
         add(opSplit, regexAnchoredStart, 1, 0)
@@ -87,8 +101,11 @@ final class RegexProgram {
     /// limit once, as the pattern is read: a pattern let through is compiled
     /// again with none, reversed or with an assertion at each end, which may
     /// take a few instructions more.
-    static fn compile(_ root: RegexNode, classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool, limit: Int) throws(RegexError) -> RegexProgram {
-        let program = RegexProgram(classes: classes, groupCount: groupCount, names: names, reverse: reverse, limit: limit)
+    static fn compile(
+        _ root: RegexNode, classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool, backtracking: Bool = false, limit: Int
+    ) throws(RegexError) -> RegexProgram {
+        let turns = reverse ? RegexTurns.Any : backtracking ? .Marked : .Copied
+        let program = RegexProgram(classes: classes, groupCount: groupCount, names: names, reverse: reverse, turns: turns, limit: limit)
         if !reverse {
             program.add(opSave, 0, program.count + 1, 0)
         }
@@ -106,7 +123,7 @@ final class RegexProgram {
     /// The program of several patterns, any of which may match: each
     /// matches as its index.
     static fn compileSet(_ roots: RegexNode[], classes: RegexCharClass[]) throws(RegexError) -> RegexProgram {
-        let program = RegexProgram(classes: classes, groupCount: 0, names: [""], reverse: false, limit: regexProgramLimit)
+        let program = RegexProgram(classes: classes, groupCount: 0, names: [""], reverse: false, turns: .Any, limit: regexProgramLimit)
         if roots.isEmpty {
             program.add(opFail, 0, 0, 0)
         }
@@ -237,7 +254,7 @@ final class RegexProgram {
                 ys[at] = count
             }
             case .LookAround(let inner, let behind, let negated) => {
-                let at = add(opLookAround, count + 1, -1, (behind ? 1 : 0) | (negated ? 2 : 0))
+                let at = add(opLookAround, count + 1, -1, packedLookAround(inner, behind, negated))
                 try emit(inner)
                 add(opSubMatch, 0, 0, 0)
                 ys[at] = count
@@ -259,8 +276,16 @@ final class RegexProgram {
     }
 
     fn emitRepeat(_ inner: RegexNode, _ min: Int, _ max: Int, _ greedy: Bool) throws(RegexError) {
-        let nullable = canBeEmpty(inner)
-        if max < 0 && min > 0 && !nullable {
+        if max == 0 {
+            return
+        }
+
+        if turns != .Any && canBeEmpty(inner) {
+            try emitNullable(inner, min, max, greedy)
+            return
+        }
+
+        if max < 0 && min > 0 {
             // n-1 copies, then one looping back to itself.
             var i = 0
             while i + 1 < min {
@@ -286,24 +311,12 @@ final class RegexProgram {
         }
 
         if max < 0 {
-            // A loop of the body; one that can match empty must move to go round again.
+            // A loop of the body.
             let split = add(opSplit, -1, -1, 0)
-            var register = -1
-            if nullable {
-                register = slotCount + registers
-                registers += 1
-                add(opMark, register, count + 1, 0)
-            }
-
-            let body = split + 1
             try emit(inner)
-            if nullable {
-                add(opCheck, register, count + 1, 0)
-            }
-
             add(opJump, split, 0, 0)
-            xs[split] = greedy ? body : count
-            ys[split] = greedy ? count : body
+            xs[split] = greedy ? split + 1 : count
+            ys[split] = greedy ? count : split + 1
             return
         }
 
@@ -319,6 +332,149 @@ final class RegexProgram {
         for split in splits {
             xs[split] = greedy ? split + 1 : count
             ys[split] = greedy ? count : split + 1
+        }
+    }
+
+    /// A repeat of what can match nothing. A turn that does ends the repeat,
+    /// once there were as many as it must have, and what it matched is what
+    /// its groups did: Perl's rule.
+    fn emitNullable(_ inner: RegexNode, _ min: Int, _ max: Int, _ greedy: Bool) throws(RegexError) {
+        var i = 1
+        while i < min {
+            try emit(inner)
+            i += 1
+        }
+
+        let register = slotCount + registers
+        if turns == .Marked {
+            registers += 1
+        }
+
+        // Where the turns there need not be may stop, and what goes on after
+        // all of them.
+        var splits: Int[] = []
+        var exits: Int[] = []
+        if max < 0 {
+            // The first of `+` goes past the split that the others come by.
+            let first = min > 0 ? add(opJump, -1, 0, 0) : -1
+            let split = add(opSplit, -1, -1, 0)
+            splits.append(split)
+            let turn = try emitTurn(inner, register, next: split, &exits)
+            xs[split] = turn
+            if first >= 0 {
+                xs[first] = turn
+            }
+        } else {
+            i = min > 0 ? min - 1 : 0
+            while i < max {
+                let entry = add(i < min ? opJump : opSplit, -1, -1, 0)
+                if i >= min {
+                    splits.append(entry)
+                }
+
+                // The last goes on to the same place either way.
+                if i + 1 < max {
+                    xs[entry] = try emitTurn(inner, register, next: -1, &exits)
+                } else {
+                    xs[entry] = count
+                    try emit(inner)
+                }
+
+                i += 1
+            }
+        }
+
+        for split in splits {
+            ys[split] = greedy ? count : xs[split]
+            xs[split] = greedy ? xs[split] : count
+        }
+
+        for exit in exits {
+            leave(exit, to: count)
+        }
+    }
+
+    /// One turn of such a repeat: where it is entered. It goes on to 'next',
+    /// or past itself when that is -1; where it matched nothing it leaves the
+    /// repeat, by the instructions added to 'exits' (`leave`).
+    ///
+    /// The backtracker marks where the turn began, and looks whether it
+    /// moved. The automata know a place of the program and not how a thread
+    /// came to it, so for them there are two of all that a turn goes through
+    /// before its first character: the turn is entered by the second, whose
+    /// end is the repeat's; and a character taken in it leads into the first.
+    fn emitTurn(_ inner: RegexNode, _ register: Int, next: Int, _ exits: inout Int[]) throws(RegexError) -> Int {
+        let start = count
+        if turns == .Marked {
+            add(opMark, register, start + 1, 0)
+            try emit(inner)
+            exits.append(add(opCheck, register, count + 1, -1))
+            if next >= 0 {
+                add(opJump, next, 0, 0)
+            }
+
+            return start
+        }
+
+        try emit(inner)
+        let end = count
+        let moved = add(opJump, next, 0, 0)
+
+        // The copy of each instruction, made as it is first come to: 'copies'
+        // has where it is, and 'left' those whose own targets are to be seen to.
+        var copies = filled(-1, end - start + 1)
+        var left: Int[] = []
+        let entry = copy(start, start, end, &copies, &left, &exits)
+        while !left.isEmpty {
+            let made = left.removeLast()
+            let op = ops[made]
+            if op == opSplit {
+                xs[made] = copy(xs[made], start, end, &copies, &left, &exits)
+            }
+
+            if op == opSplit || op == opSave || op == opLook {
+                ys[made] = copy(ys[made], start, end, &copies, &left, &exits)
+            }
+
+            try checkSize()
+        }
+
+        if next < 0 {
+            xs[moved] = count
+        }
+
+        return entry
+    }
+
+    /// Where the copy of the turn's instruction is, for the copy of what goes
+    /// to it: made, if there is none. That of its end is a jump out, and that
+    /// of a jump what it leads to: copied themselves, jumps would grow with
+    /// each repeat around them.
+    fn copy(_ target: Int, _ start: Int, _ end: Int, _ copies: inout Int[], _ left: inout Int[], _ exits: inout Int[]) -> Int {
+        var pc = target
+        while pc < end && ops[pc] == opJump {
+            pc = xs[pc]
+        }
+
+        if copies[pc - start] < 0 {
+            if pc == end {
+                copies[pc - start] = add(opJump, -1, 0, 0)
+                exits.append(copies[pc - start])
+            } else {
+                copies[pc - start] = add(ops[pc], xs[pc], ys[pc], zs[pc])
+                left.append(copies[pc - start])
+            }
+        }
+
+        return copies[pc - start]
+    }
+
+    /// Sends what leaves a repeat to where it goes on.
+    fn leave(_ exit: Int, to target: Int) {
+        if ops[exit] == opCheck {
+            zs[exit] = target
+        } else {
+            xs[exit] = target
         }
     }
 
@@ -399,6 +555,79 @@ fn lookHolds(_ kind: Int, _ before: Int, _ after: Int) -> Bool {
 
     let boundary = (before >= 0 && isWordCharacter(before)) != (after >= 0 && isWordCharacter(after))
     return kind == lookWordBoundary ? boundary : !boundary
+}
+
+/// What a lookaround is: 1 when it looks behind, 2 when it is negated, and,
+/// for one that looks behind, the least number of characters its body can be,
+/// from bit 2, and from bit 32 the greatest and one more, 0 when there is none.
+fn packedLookAround(_ body: RegexNode, _ behind: Bool, _ negated: Bool) -> Int {
+    let kind = (behind ? 1 : 0) | (negated ? 2 : 0)
+    if !behind {
+        return kind
+    }
+
+    let (least, greatest) = lengths(body)
+    return kind | least << 2 | (greatest + 1) << 32
+}
+
+/// No text is so many characters long that a lookbehind is run in.
+const regexLengthLimit = 1 << 29
+
+/// The least and the greatest number of characters the node can match: the
+/// greatest is -1 where there is none, or it is past the limit.
+fn lengths(_ node: RegexNode) -> (Int, Int) {
+    return match node {
+        case .Empty                                  => (0, 0)
+        case .Literal(_)                             => (1, 1)
+        case .Set(_)                                 => (1, 1)
+        case .AnyChar                                => (1, 1)
+        case .AnyButNewline                          => (1, 1)
+        case .Look(_)                                => (0, 0)
+        case .Group(let inner, _)                    => lengths(inner)
+        case .Concat(let items)                      => lengthsInARow(items)
+        case .Alternate(let items)                   => lengthsOfOne(items)
+        case .Repeat(let inner, let min, let max, _) => lengthsRepeated(lengths(inner), min, max)
+        case .Atomic(let inner)                      => lengths(inner)
+        case .LookAround(_, _, _)                    => (0, 0)
+        case .Backref(_, _, _, _)                    => (0, -1)
+    }
+}
+
+fn withinLimit(_ length: Int) -> Int {
+    return length > regexLengthLimit ? regexLengthLimit : length
+}
+
+fn lengthsInARow(_ items: RegexNode[]) -> (Int, Int) {
+    var least = 0
+    var greatest = 0
+    for item in items {
+        let (low, high) = lengths(item)
+        least = withinLimit(least + low)
+        greatest = greatest < 0 || high < 0 || greatest + high > regexLengthLimit ? -1 : greatest + high
+    }
+
+    return (least, greatest)
+}
+
+fn lengthsOfOne(_ items: RegexNode[]) -> (Int, Int) {
+    var (least, greatest) = lengths(items[0])
+    for item in items[1...] {
+        let (low, high) = lengths(item)
+        least = low < least ? low : least
+        greatest = greatest < 0 || high < 0 ? -1 : high > greatest ? high : greatest
+    }
+
+    return (least, greatest)
+}
+
+// A count is 100,000 at most, so no product is past an Int.
+fn lengthsRepeated(_ body: (Int, Int), _ fewest: Int, _ most: Int) -> (Int, Int) {
+    let least = withinLimit(body.0 * fewest)
+    if body.1 == 0 {
+        return (least, 0)
+    }
+
+    return (least, most < 0 || body.1 < 0 || body.1 * most > regexLengthLimit ? -1 : body.1 * most)
 }
 
 /// Whether the node can match the empty string.

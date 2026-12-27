@@ -83,6 +83,54 @@ fn whereInputsAreKept() throws {
     })
 }
 
+/// Every failure is listed for 'sable test', whatever another's size, and
+/// the corpus as far as its limit, which none of them counts for (#4309).
+@test
+fn everySavedFailureIsATest() throws {
+    try withTemporaryDirectory({ root in
+        let target = Path.join(root, "target")
+        let kept = FuzzLayout.of(target, "M.parses")
+        try Directory.create(kept.crashes, recursive: true)
+        try Directory.create(kept.corpus, recursive: true)
+        let large = U8[](repeating: 65, count: FuzzReplays.mostBytes + 1)
+        try File.writeBytes(Path.join(kept.crashes, "crash-a"), large)
+        try File.writeBytes(Path.join(kept.crashes, "crash-b"), [1])
+        try File.writeBytes(Path.join(kept.corpus, "large"), large)
+        try File.writeBytes(Path.join(kept.corpus, "small"), [2, 3])
+        var told: String[] = []
+
+        fn listed(_ whole: String?) -> String[] {
+            guard let lists = FuzzReplays.list(root, target, whole: whole, tell: { told.append($0) }) else {
+                return []
+            }
+
+            defer {
+                _ = try? Directory.remove(lists, recursive: true)
+            }
+
+            let text = (try? File.read(Path.join(lists, "M.parses.inputs"))) ?? ""
+            return text.lines().map({ line in
+                let fields = line.split(separator: '\t')
+                return "\(fields[0]) \(Path.fileName("\(fields[1])")) \(fields[2].count / 2)"
+            }).toArray()
+        }
+
+        assertEqual(listed(none), ["crash crash-a 4194305", "crash crash-b 1", "corpus small 2"])
+        expect(told.count == 1 && told[0].contains("1 of the 2 inputs saved for 'M.parses' is left out") && told[0].contains("sable fuzz M.parses --replay"), "\(told)")
+        told = []
+        assertEqual(listed("M.parses"), ["corpus small 2", "corpus large 4194305"])
+        expect(told.isEmpty)
+
+        // As many as a test runs, and one more.
+        for i in 0..<FuzzReplays.mostInputs {
+            try File.writeBytes(Path.join(kept.corpus, "n\(i)"), [])
+        }
+
+        expect(listed(none).count == FuzzReplays.mostInputs + 2)
+        expect(told.count == 1 && told[0].contains("2 of the 2002 inputs"), "\(told)")
+    })
+}
+
 /// libFuzzer writes what it keeps to the first directory it is given, the
 /// corpus; the package's seeds come after; failures go to 'crashes/'; fork
 /// mode keeps going past one; and what the user passed comes last.

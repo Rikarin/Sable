@@ -136,6 +136,27 @@ void sable_diagnostics_event(const SableString *fields) {
     free(line.bytes);
 }
 
+// without_link, for the tests: the frames as the digits of a hexadecimal
+// number, the innermost first, and those that are left.
+int64_t sable_diagnostics_frames_for_tests(int64_t digits, int64_t link, bool within) {
+    void *frames[16];
+    int count = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        uintptr_t digit = (uintptr_t)((uint64_t)digits >> shift) & 15;
+        if (digit != 0 || count > 0) {
+            frames[count++] = (void *)digit;
+        }
+    }
+
+    count = without_link(frames, count, (const void *)(uintptr_t)link, within);
+    int64_t left = 0;
+    for (int i = 0; i < count; i++) {
+        left = left * 16 + (int64_t)(uintptr_t)frames[i];
+    }
+
+    return left;
+}
+
 #if SABLE_RUNTIME_STANDARD
 // ---- Samples ---------------------------------------------------------------
 
@@ -143,8 +164,10 @@ void sable_diagnostics_event(const SableString *fields) {
 // its own takes the frames of every other thread every so often
 // (each_thread_frames, as the watchdog does) and keeps them as addresses:
 // "sample", the time in microseconds, and the frames, the innermost first,
-// in hexadecimal, tab-separated. They are named once each as the trace
-// stops ("frame", the address, its name). Every thread is sampled, waiting
+// in hexadecimal, tab-separated; "waiting" in place of "sample" for a thread
+// that was blocked in the system, or is the runtime's own for the tool
+// (each_thread_frames). They are named once each as the trace
+// stops (frame_write). Every thread is sampled, waiting
 // or not: what each is in, by the clock.
 //
 // The same thread ends a trace whose tool has gone: one that took what was
@@ -162,10 +185,10 @@ static int64_t trace_taken;            // when what was kept was last taken: 0 f
 
 static int64_t trace_round;            // when the samples being taken were, in microseconds
 
-static void sample_told(void **frames, int count) {
+static void sample_told(void **frames, int count, bool waits) {
     char text[40];
     Buffer line = { 0 };
-    snprintf(text, sizeof text, "sample\t%lld", (long long)trace_round);
+    snprintf(text, sizeof text, "%s\t%lld", waits ? "waiting" : "sample", (long long)trace_round);
     buffer_text(&line, text);
     for (int i = 0; i < count; i++) {
         snprintf(text, sizeof text, "\t%llx", (unsigned long long)(uintptr_t)frames[i]);
@@ -197,6 +220,7 @@ static void trace_forget(void) {
 
 static void trace_run(void *argument) {
     (void)argument;
+    serves_tool(true);
     int64_t next = 0; // the next sample's time
     mutex_lock(&trace_mutex);
     while (__atomic_load_n(&events_on, __ATOMIC_ACQUIRE)) {
@@ -229,6 +253,7 @@ static void trace_run(void *argument) {
         mutex_lock(&trace_mutex);
     }
 
+    serves_tool(false);
     trace_watched = false;
     condition_broadcast(&trace_changed);
     mutex_unlock(&trace_mutex);
@@ -312,8 +337,45 @@ static bool frame_added(NamedFrames *frames, uintptr_t frame) {
     return true;
 }
 
-// The samples kept, each frame they hold named once: "frame", the address
-// in hexadecimal and its name (name_frame's), then the samples.
+// A field of an answer's line: text without the characters that end one.
+static void field_add(Buffer *out, char *text) {
+    for (char *c = text; *c != '\0'; c++) {
+        if (*c == '\t' || *c == '\n') {
+            *c = ' ';
+        }
+    }
+
+    buffer_text(out, text);
+}
+
+// A frame named: "frame", 'key' and its name (name_frame's), and where its
+// function is known, "place", 'key', the function, the offset in it, and its
+// file, line and column, empty and 0 where they are not known (#6475). 'key'
+// ends with a tab, or is empty.
+static void frame_write(Buffer *out, void *frame, const char *key) {
+    char name[600], number[80];
+    FramePlace place;
+    name_frame_placed(frame, name, sizeof name, &place);
+    buffer_text(out, "frame\t");
+    buffer_text(out, key);
+    field_add(out, name);
+    buffer_text(out, "\n");
+    if (place.function[0] == '\0') {
+        return;
+    }
+
+    buffer_text(out, "place\t");
+    buffer_text(out, key);
+    field_add(out, place.function);
+    snprintf(number, sizeof number, "\t%lld\t", (long long)place.offset);
+    buffer_text(out, number);
+    field_add(out, place.file);
+    snprintf(number, sizeof number, "\t%llu\t%llu\n", (unsigned long long)place.line, (unsigned long long)place.column);
+    buffer_text(out, number);
+}
+
+// The samples kept, each frame they hold named once (frame_write, by its
+// address in hexadecimal), then the samples.
 static void samples_write(Buffer *out, Buffer taken) {
     NamedFrames named = { 0 };
     for (size_t at = 0; at < taken.length;) {
@@ -325,19 +387,9 @@ static void samples_write(Buffer *out, Buffer taken) {
         while (field != NULL && field < taken.bytes + stop) {
             void *frame = (void *)(uintptr_t)strtoull(field + 1, NULL, 16);
             if (frame_added(&named, (uintptr_t)frame)) {
-                char name[600];
-                name_frame(frame, name, sizeof name);
-                for (char *c = name; *c != '\0'; c++) {
-                    if (*c == '\t' || *c == '\n') {
-                        *c = ' ';
-                    }
-                }
-
-                char head[48];
-                snprintf(head, sizeof head, "frame\t%llx\t", (unsigned long long)(uintptr_t)frame);
-                buffer_text(out, head);
-                buffer_text(out, name);
-                buffer_text(out, "\n");
+                char key[24];
+                snprintf(key, sizeof key, "%llx\t", (unsigned long long)(uintptr_t)frame);
+                frame_write(out, frame, key);
             }
 
             field = memchr(field + 1, '\t', (size_t)(taken.bytes + stop - field - 1));
@@ -353,26 +405,17 @@ static void samples_write(Buffer *out, Buffer taken) {
 // ---- Threads ---------------------------------------------------------------
 
 // Every thread's frames but the endpoint's, named: "thread" and its number
-// among them, then a "frame" line for each, the innermost first.
+// among them, and "waiting" after it for one that is (each_thread_frames),
+// then each, the innermost first (frame_write).
 static Buffer *threads_out;
 static int threads_told;
 
-static void thread_told(void **frames, int count) {
+static void thread_told(void **frames, int count, bool waits) {
     char line[48];
-    snprintf(line, sizeof line, "thread\t%d\n", threads_told++);
+    snprintf(line, sizeof line, "thread\t%d%s\n", threads_told++, waits ? "\twaiting" : "");
     buffer_text(threads_out, line);
     for (int i = 0; i < count; i++) {
-        char name[600];
-        name_frame(frames[i], name, sizeof name);
-        for (char *c = name; *c != '\0'; c++) {
-            if (*c == '\t' || *c == '\n') {
-                *c = ' ';
-            }
-        }
-
-        buffer_text(threads_out, "frame\t");
-        buffer_text(threads_out, name);
-        buffer_text(threads_out, "\n");
+        frame_write(threads_out, frames[i], "");
     }
 }
 
@@ -403,36 +446,82 @@ static Buffer trace_take(void) {
 
 // ---- Counters --------------------------------------------------------------
 
+// Counting for a tool: from its first "counters" until COUNTING_HOLD, or the
+// seconds it says, after its last, when a thread that waits for that ends it
+// (#6476). Each count is an atomic add at a counter every thread shares, which
+// a program is not to go on paying for once nobody reads it.
+static const int64_t COUNTING_HOLD = 10, COUNTING_MOST = 3600; // seconds
+static PlatformMutex counting_mutex; // made as the endpoint is
+static PlatformCondition counting_changed;
+static int64_t counting_until;
+
+static void counting_run(void *argument) {
+    (void)argument;
+    serves_tool(true);
+    mutex_lock(&counting_mutex);
+    while (sable_time_monotonic() < counting_until) {
+        condition_wait(&counting_changed, &counting_mutex, counting_until);
+    }
+
+    serves_tool(false);
+    counting_set(&counting_lent, false);
+    mutex_unlock(&counting_mutex);
+}
+
+static void counting_ask(int64_t seconds) {
+    seconds = seconds < 1 ? 1 : seconds < COUNTING_MOST ? seconds : COUNTING_MOST;
+    mutex_lock(&counting_mutex);
+    int64_t until = sable_time_monotonic() + seconds * 1000000000;
+    counting_until = !counting_lent || until > counting_until ? until : counting_until;
+    if (!counting_lent) {
+        if (!sable_counting) {
+            tasks_count_from_now();
+        }
+
+        // Where no thread can be had to end it, it goes on.
+        counting_set(&counting_lent, true);
+        (void)thread_start_sized(counting_run, NULL, 64 * 1024);
+    }
+
+    mutex_unlock(&counting_mutex);
+}
+
 // What 'sable diag counters' shows, a "name value" line each: the memory
-// manager's (MemoryStatistics) and the executor's (TaskStatistics).
-static void counters_write(Buffer *out) {
+// manager's (MemoryStatistics) and the executor's (TaskStatistics); not
+// 'counted', those alone that are kept whether or not anything is counted.
+static void counters_write(Buffer *out, bool counted) {
     static const struct {
         const char *name;
         bool memory;
         int which;
+        bool counted; // only while sable_counting
     } counters[] = {
         { "memory.allocations", true, 0 },
         { "memory.live_objects", true, 1 },
-        { "memory.bytes_allocated", true, 7 },
-        { "memory.retains", true, 2 },
-        { "memory.releases", true, 3 },
+        { "memory.bytes_allocated", true, 7, true },
+        { "memory.retains", true, 2, true },
+        { "memory.releases", true, 3, true },
         { "memory.resident_bytes", true, 12 },
         { "memory.peak_resident_bytes", true, 13 },
         { "memory.slabs_held", true, 4 },
-        { "memory.native_allocations", true, 8 },
-        { "memory.native_bytes", true, 9 },
+        { "memory.native_allocations", true, 8, true },
+        { "memory.native_bytes", true, 9, true },
         { "tasks.spawned", false, 0 },
         { "tasks.alive", false, 1 },
-        { "tasks.most_alive", false, 2 },
+        { "tasks.most_alive", false, 2, true },
         { "tasks.workers", false, 3 },
         { "tasks.queued", false, 4 },
-        { "tasks.stolen", false, 5 },
+        { "tasks.stolen", false, 5, true },
         { "tasks.sleeping", false, 9 },
-        { "reactor.wakes", false, 6 },
+        { "reactor.wakes", false, 6, true },
         { "reactor.sources", false, 7 },
         { "reactor.waiting", false, 8 },
     };
     for (size_t i = 0; i < sizeof counters / sizeof counters[0]; i++) {
+        if (counters[i].counted && !counted) {
+            continue;
+        }
+
         int64_t value = counters[i].memory ? sable_memory_statistic(counters[i].which) : sable_task_statistic(counters[i].which);
         char line[96];
         snprintf(line, sizeof line, "%s %lld\n", counters[i].name, (long long)value);
@@ -454,8 +543,12 @@ static void counters_write(Buffer *out) {
 // (diagnostics_listen) — like .NET's diagnostics IPC — and a thread of its
 // own answers one command a connection, a line each, then hangs up:
 //
-//     counters      the counters, a "name value" line each; the first asks
-//                   the memory manager to count retains, releases and bytes
+//     counters      the counters, a "name value" line each. Retains, releases,
+//                   bytes and what the executor does are counted from the
+//                   first until ten seconds after the last (counting_ask);
+//                   with a number after it, that many seconds, as a tool that
+//                   asks seldom gives; "counters uncounted", only those that
+//                   need no counting, which starts none
 //     trace-start   events kept from now on: "ok"; with a number after it,
 //                   every thread's frames sampled every that many
 //                   microseconds too (100 at least). A trace before it that
@@ -504,12 +597,11 @@ static void diagnostics_answer(intptr_t connection) {
     }
 
     Buffer out = { 0 };
-    if (strcmp(command, "counters") == 0) {
-        if (!sable_counting) {
-            sable_memory_counting(true);
-        }
-
-        counters_write(&out);
+    if (strcmp(command, "counters uncounted") == 0) {
+        counters_write(&out, false);
+    } else if (strncmp(command, "counters", 8) == 0 && (command[8] == '\0' || command[8] == ' ')) {
+        counting_ask(command[8] == ' ' ? strtoll(command + 9, NULL, 10) : COUNTING_HOLD);
+        counters_write(&out, true);
     } else if (strncmp(command, "trace-start", 11) == 0 && (command[11] == '\0' || command[11] == ' ')) {
         trace_begin(command[11] == ' ' ? strtoll(command + 12, NULL, 10) : 0);
         buffer_text(&out, "ok\n");
@@ -540,6 +632,7 @@ static void diagnostics_answer(intptr_t connection) {
 // is out of descriptors, it is tried again after a while, longer each time.
 static void diagnostics_serve(void *argument) {
     (void)argument;
+    serves_tool(true);
     const int64_t least = 1000000, most = 1000000000;
     int64_t pause = least;
     for (;;) {
@@ -583,6 +676,8 @@ static void diagnostics_start(void) {
 
     mutex_init(&trace_mutex);
     condition_init(&trace_changed);
+    mutex_init(&counting_mutex);
+    condition_init(&counting_changed);
     atexit(diagnostics_stop);
     if (!thread_start_sized(diagnostics_serve, NULL, 256 * 1024)) {
         diagnostics_stop();

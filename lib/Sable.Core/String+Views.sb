@@ -1,9 +1,138 @@
 module Sable.Core
 
-// A string seen as its encodings: its UTF-8 bytes where they are, its UTF-16
-// code units made as they are asked for, and its Unicode scalars (what the
-// string itself is a collection of). None copies the string. Sable.Text
-// adds the views that need Unicode's tables: graphemes, words, sentences.
+// A text seen as its encodings, a String or a Substring: its UTF-8 bytes
+// where they are, its UTF-16 code units made as they are asked for, and its
+// Unicode scalars (what the text itself is a collection of). None copies the
+// text. Sable.Text adds the views that need Unicode's tables: graphemes,
+// words, sentences.
+
+extension StringProtocol {
+    /// Whether every scalar is ASCII: then each is one byte. Known at once of
+    /// a String, and of a piece of one that is ASCII.
+    ///
+    /// ```sable
+    /// let text = "price: 5 €"
+    /// assert(!text.isAscii && text[..<text.firstIndex(of: '€')!].isAscii)
+    /// ```
+    public var isAscii: Bool => self.utf8Count == self.count
+
+    /// The UTF-16 code units, made one scalar at a time as they are read: a
+    /// scalar past U+FFFF is two, a surrogate pair.
+    ///
+    /// ```sable
+    /// var units: U16[] = []
+    /// for unit in "a😀".utf16 {
+    ///     units.append(unit)
+    /// }
+    /// assert(units == [0x61, 0xD83D, 0xDE00])
+    /// ```
+    public var utf16: Utf16View => Utf16View { text: self.asSubstring }
+
+    /// The Unicode scalars: the text's own characters, by its indices.
+    ///
+    /// ```sable
+    /// let scalars = "e\u{301}".scalars
+    /// assert(scalars.count == 2)
+    /// assert(scalars.last == '\u{301}')
+    /// ```
+    public var scalars: ScalarView => ScalarView { text: self.asSubstring }
+}
+
+extension Substring {
+    /// The UTF-8 bytes of the piece, read where its string keeps them, the
+    /// first at 0.
+    ///
+    /// ```sable
+    /// let line = "id=é!"
+    /// let bytes = line[line.index(atScalar: 3)...].utf8
+    /// assert(bytes.count == 3 && bytes[0] == 0xC3)
+    /// ```
+    public var utf8: Substring.Utf8View => Substring.Utf8View { bytes: base.utf8, start: start, count: end - start }
+
+    // A view of a String's view, not that one with a start and an end: it is
+    // read in every parser's innermost loop, which would add the start to each
+    // offset and check it twice.
+    /// A piece's UTF-8 bytes, by their offsets from its start:
+    /// `Substring.utf8`.
+    public struct Utf8View: RandomAccessCollection {
+        public alias Element = U8
+        public alias Index = Int
+        public alias Iter = Substring.Utf8Iterator
+
+        let bytes: Sable.Core.Utf8View
+        let start: Int
+
+        /// How many bytes the encoding takes.
+        public let count: Int
+
+        public var startIndex: Int => 0
+
+        public var endIndex: Int => count
+
+        /// The byte at an offset; one outside the piece traps.
+        public subscript(position: Int) -> U8 {
+            get {
+                if position < 0 || position >= count {
+                    stringIndexOutOfRange()
+                }
+
+                return bytes[start + position]
+            }
+        }
+
+        /// The U64 the eight bytes from the offset write, as a String's view
+        /// reads one. Traps unless all are in the piece.
+        ///
+        /// ```sable
+        /// let text = "x=abcdefgh!"
+        /// assert(text[text.index(atScalar: 2)...].utf8.readU64(at: 1, endian: .Big) == 0x6263_6465_6667_6821)
+        /// ```
+        public fn readU64(at offset: Int, endian: Endian) -> U64 {
+            if offset < 0 || offset > count - 8 {
+                stringIndexOutOfRange()
+            }
+
+            return bytes.readU64(at: start + offset, endian: endian)
+        }
+
+        public fn index(after position: Int) -> Int {
+            return position + 1
+        }
+
+        public fn index(before position: Int) -> Int {
+            return position - 1
+        }
+
+        public fn index(_ position: Int, offsetBy distance: Int) -> Int {
+            return position + distance
+        }
+
+        public fn distance(from start: Int, to end: Int) -> Int {
+            return end - start
+        }
+
+        public fn makeIterator() -> Substring.Utf8Iterator {
+            return Substring.Utf8Iterator { bytes: bytes, offset: start, end: start + count }
+        }
+    }
+
+    /// Gives a piece's UTF-8 bytes from the first.
+    public struct Utf8Iterator: Iterator {
+        let bytes: Sable.Core.Utf8View
+        var offset: Int
+        let end: Int
+
+        public mutating fn next() -> U8? {
+            if offset >= end {
+                return none
+            }
+
+            let byte = bytes[offset]
+            offset += 1
+            return byte
+        }
+    }
+}
 
 extension String {
     /// The UTF-8 bytes, read where the string keeps them: nothing is
@@ -44,27 +173,6 @@ extension String {
     /// ```
     @builtin
     public fn utf8Slice() -> U8[:]
-
-    /// The UTF-16 code units, made one scalar at a time as they are read: a
-    /// scalar past U+FFFF is two, a surrogate pair.
-    ///
-    /// ```sable
-    /// var units: U16[] = []
-    /// for unit in "a😀".utf16 {
-    ///     units.append(unit)
-    /// }
-    /// assert(units == [0x61, 0xD83D, 0xDE00])
-    /// ```
-    public var utf16: Utf16View => Utf16View { text: self }
-
-    /// The Unicode scalars: the string's own characters, by its indices.
-    ///
-    /// ```sable
-    /// let scalars = "e\u{301}".scalars
-    /// assert(scalars.count == 2)
-    /// assert(scalars.last == '\u{301}')
-    /// ```
-    public var scalars: ScalarView => ScalarView { text: self }
 }
 
 /// A string's UTF-8 bytes, by their offsets: `String.utf8`.
@@ -135,19 +243,19 @@ public struct Utf8Iterator: Iterator {
     }
 }
 
-/// A string's UTF-16 code units, made as they are read: `String.utf16`.
+/// A text's UTF-16 code units, made as they are read: `StringProtocol.utf16`.
 public struct Utf16View: Sequence {
     public alias Element = U16
     public alias Iter = Utf16Iterator
 
-    let text: String
+    let text: Substring
 
     public fn makeIterator() -> Utf16Iterator {
         return Utf16Iterator { scalars: text.makeIterator(), trailing: 0 }
     }
 }
 
-/// Gives a string's UTF-16 code units, a surrogate pair for a scalar past
+/// Gives a text's UTF-16 code units, a surrogate pair for a scalar past
 /// U+FFFF.
 public struct Utf16Iterator: Iterator {
     var scalars: StringIterator
@@ -177,13 +285,13 @@ public struct Utf16Iterator: Iterator {
     }
 }
 
-/// A string's Unicode scalars, by the string's indices: `String.scalars`.
+/// A text's Unicode scalars, by the text's indices: `StringProtocol.scalars`.
 public struct ScalarView: BidirectionalCollection {
     public alias Element = Char
     public alias Index = String.Index
     public alias Iter = StringIterator
 
-    let text: String
+    let text: Substring
 
     /// How many scalars there are.
     public var count: Int => text.count

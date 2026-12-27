@@ -3,6 +3,7 @@ module Sable.Logging.Http
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.Logging
+import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize.Json
 import Sable.Text
@@ -44,7 +45,7 @@ fn posted(
     }
 
     if let reason = failure {
-        throw isRefused ? LogSinkError("\(url): \(reason)", again: [], refused: count) : LogSinkError("\(url): \(reason)")
+        throw isRefused ? LogSinkError("\(Url.redact(url)): \(reason)", again: [], refused: count) : LogSinkError("\(Url.redact(url)): \(reason)")
     }
 
     return answer
@@ -62,7 +63,7 @@ fn posted(
 /// assert(fake.requests[0].url.href == "http://seq:5341/ingest/clef" && fake.requests[0].headers["X-Seq-ApiKey"] == "k")
 /// ```
 @immutable
-public final class SeqSink: LogEventSink {
+public final class SeqSink: Debug, LogEventSink {
     public let serverUrl: String
     let apiKey: String?
     let client: HttpClient
@@ -72,6 +73,9 @@ public final class SeqSink: LogEventSink {
         self.apiKey = apiKey
         self.client = client
     }
+
+    /// What it was made with, `***` for what authenticates it.
+    public fn debugDescription() -> String => "SeqSink(serverUrl: \(Url.redact(serverUrl):?), apiKey: \(apiKey == none ? "none" : "\"***\""), client: \(client:?))"
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
         let text = TextBuilder()
@@ -101,7 +105,7 @@ public final class SeqSink: LogEventSink {
 /// take) never would be taken, so it is dropped, said to `SelfLog` and
 /// counted as failed. The documents taken are not sent again.
 @immutable
-public final class ElasticsearchSink: LogEventSink {
+public final class ElasticsearchSink: Debug, LogEventSink {
     public let url: String
     public let index: String
     let headers: HttpHeaders
@@ -116,6 +120,9 @@ public final class ElasticsearchSink: LogEventSink {
         self.client = client
     }
 
+    /// What it was made with, `***` for what authenticates it.
+    public fn debugDescription() -> String => "ElasticsearchSink(url: \(Url.redact(url):?), index: \(index:?), headers: \(headers.redacted:?), client: \(client:?))"
+
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
         // An item of the reply is some hundred bytes, or an error's reason.
         let reply = try await posted(
@@ -123,7 +130,7 @@ public final class ElasticsearchSink: LogEventSink {
             limit: 65536 + batch.count * 4096
         )
         if let error = ElasticsearchSink.refusals(reply, of: batch.count) {
-            throw LogSinkError("\(url)/_bulk: \(error.reason)", again: error.again ?? [], refused: error.refused)
+            throw LogSinkError("\(Url.redact(url))/_bulk: \(error.reason)", again: error.again ?? [], refused: error.refused)
         }
     }
 
@@ -234,7 +241,7 @@ public final class ElasticsearchSink: LogEventSink {
 /// nearest an I64 holds for a time before 1677 or after 2262
 /// (`UtcDateTime.saturatingUnixNanoseconds`).
 @immutable
-public final class LokiSink: LogEventSink {
+public final class LokiSink: Debug, LogEventSink {
     public let url: String
     public let labels: [String: String]
     let headers: HttpHeaders
@@ -246,6 +253,9 @@ public final class LokiSink: LogEventSink {
         self.headers = headers
         self.client = client
     }
+
+    /// What it was made with, `***` for what authenticates it.
+    public fn debugDescription() -> String => "LokiSink(url: \(Url.redact(url):?), labels: \(labels:?), headers: \(headers.redacted:?), client: \(client:?))"
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
         try await posted(client, url + "/loki/api/v1/push", LokiSink.body(batch, labels: labels).utf8.toArray(), of: batch.count, "application/json", headers)
@@ -315,7 +325,7 @@ public final class LokiSink: LogEventSink {
 /// its token: each an event object of its time in seconds, its host, its
 /// source type and the event as JSON (`JsonEventFormatter`).
 @immutable
-public final class SplunkSink: LogEventSink {
+public final class SplunkSink: Debug, LogEventSink {
     public let url: String
     let token: String
     public let sourceType: String
@@ -327,6 +337,9 @@ public final class SplunkSink: LogEventSink {
         self.sourceType = sourceType
         self.client = client
     }
+
+    /// What it was made with, `***` for what authenticates it.
+    public fn debugDescription() -> String => "SplunkSink(url: \(Url.redact(url):?), token: \"***\", sourceType: \(sourceType:?), client: \(client:?))"
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
         var headers = HttpHeaders()
@@ -359,7 +372,11 @@ public final class SplunkSink: LogEventSink {
 
 /// A sink that gives its events to an OTLP exporter (Sable.Diagnostics.
 /// OpenTelemetry's `OtlpExporter`) as log records: the rendered message
-/// the body, the properties its attributes, the span its context. What the
+/// the body, the properties its attributes, the span its context. A property
+/// keeps its type: a number is one, a sequence an array, a structure or a
+/// dictionary a list of keys and values, a structure's type under `$type`. An
+/// error is `exception.type`, `exception.message` and `exception.stacktrace`,
+/// each where it is known. What the
 /// collector did not take, the exporter having tried again by its own policy,
 /// is given it again as any sink's events are; what it refuses for good
 /// (`OtlpSendResult.refused`) is not.
@@ -372,9 +389,95 @@ public final class OtlpEventSink: LogEventSink {
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
-        let sent = await exporter.send(batch.map { LogRecordSink.record($0) })
+        let sent = await exporter.send(batch.map { OtlpEventSink.record($0) }, attributes: batch.map { OtlpEventSink.attributes($0) })
         if let reason = sent.reason {
             throw LogSinkError(reason, again: sent.unsent, refused: sent.refused)
         }
+    }
+
+    // The properties that are more to a log record than attributes, where
+    // they are texts.
+    static fn isField(_ property: LogProperty) -> Bool {
+        if case .Text(_) = property.value {
+            return property.name == "event.name" || property.name == "trace_id" || property.name == "span_id"
+        }
+
+        return false
+    }
+
+    // The event as a record of its own parts, its attributes left out.
+    static fn record(_ event: LogEvent) -> LogRecord {
+        var own = event
+        own.properties = event.properties.filter { $0.name == "SourceContext" || OtlpEventSink.isField($0) }
+        own.error = none
+        let record = LogRecordSink.record(own)
+        return LogRecord(
+            level: record.level, name: record.name, message: event.template.render(event.properties, format: "l"), fields: record.fields, time: record.time,
+            template: record.template)
+    }
+
+    // The event's properties and its error.
+    static fn attributes(_ event: LogEvent) -> OtlpProto.KeyValue[] {
+        var all: OtlpProto.KeyValue[] = []
+        for property in event.properties {
+            let isErrors = event.error != none && property.name.hasPrefix("exception.")
+            if property.name != "SourceContext" && !isErrors && !OtlpEventSink.isField(property) {
+                all.append(OtlpEventSink.attribute(property.name, property.value))
+            }
+        }
+
+        if let error = event.error {
+            if !error.kind.isEmpty {
+                all.append(OtlpEventSink.attribute("exception.type", .Text(error.kind)))
+            }
+
+            all.append(OtlpEventSink.attribute("exception.message", .Text(error.message)))
+            if !error.backtrace.isEmpty {
+                all.append(OtlpEventSink.attribute("exception.stacktrace", .Text(error.description())))
+            }
+        }
+
+        return all
+    }
+
+    static fn attribute(_ key: String, _ value: LogValue) -> OtlpProto.KeyValue {
+        var made = OtlpProto.KeyValue()
+        made.key = key
+        made.value = OtlpEventSink.any(value)
+        return made
+    }
+
+    // The value with its type; a null is a value that is not set.
+    static fn any(_ value: LogValue) -> OtlpProto.AnyValue {
+        var made = OtlpProto.AnyValue()
+        match value {
+            case .Null           => { }
+            case .Bool(let b)    => { made.value = .BoolValue(b) }
+            case .Int(let n)     => { made.value = .IntValue(n) }
+            case .Float(let x)   => { made.value = .DoubleValue(x) }
+            case .Text(let text) => { made.value = .StringValue(text) }
+            case .Sequence(let all) => {
+                var list = OtlpProto.ArrayValue()
+                list.values = all.map { OtlpEventSink.any($0) }
+                made.value = .ArrayValue(list)
+            }
+            case .Structure(let type, let properties) => {
+                var list = OtlpProto.KeyValueList()
+                list.values = properties.map { OtlpEventSink.attribute($0.name, $0.value) }
+                if let name = type {
+                    list.values.append(OtlpEventSink.attribute("$type", .Text(name)))
+                }
+
+                made.value = .KvlistValue(list)
+            }
+            case .Dictionary(let entries) => {
+                var list = OtlpProto.KeyValueList()
+                list.values = entries.map { OtlpEventSink.attribute($0.key.render(format: "l"), $0.value) }
+                made.value = .KvlistValue(list)
+            }
+            default => { made.value = .StringValue(value.render(format: "l")) }
+        }
+
+        return made
     }
 }

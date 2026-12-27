@@ -2,7 +2,9 @@ module Sable.Localization
 
 import Sable.Collections
 import Sable.Globalization
+import Sable.Math
 import Sable.Text
+import Sable.Time
 
 /// One locale's messages: the Fluent resources read for it, formatted by its
 /// plural rules and its way of writing numbers. Fluent's FluentBundle.
@@ -139,6 +141,7 @@ public struct ResourceBundle {
 union FluentValue {
     Text(String)
     Number(FluentNumber)
+    Moment(FluentMoment)
 
     /// What could not be found, as it is written in its place: `{$name}`.
     Missing(String)
@@ -148,6 +151,45 @@ struct FluentNumber {
     let value: MessageArgument
     var format: NumberFormat
     var ordinal: Bool = false
+}
+
+/// A date, a time of day or both, and how each part is written: none for a
+/// part that is not.
+struct FluentMoment {
+    let value: MessageArgument
+    let date: DateTimeStyle?
+    let time: DateTimeStyle?
+
+    /// All of what is given, in the medium style; none for what is neither a
+    /// date nor a time.
+    static fn whole(_ value: MessageArgument) -> FluentMoment? {
+        return match value {
+            case .Date(_)     => FluentMoment(value, .Medium, none)
+            case .Time(_)     => FluentMoment(value, none, .Medium)
+            case .DateTime(_) => FluentMoment(value, .Medium, .Medium)
+            case _            => none
+        }
+    }
+
+    init(_ value: MessageArgument, _ date: DateTimeStyle?, _ time: DateTimeStyle?) {
+        self.value = value
+        self.date = date
+        self.time = time
+    }
+
+    /// The parts that have a style, in it.
+    fn written(_ locale: Locale) -> String {
+        return match value {
+            case .Date(let day)  => day.format(date ?? .Medium, locale: locale)
+            case .Time(let hour) => hour.format(time ?? .Medium, locale: locale)
+            case .DateTime(let moment) => match (date, time) {
+                case (.Some(let d), .Some(let t)) => moment.format(date: d, time: t, locale: locale)
+                case (.Some(let d), .None)        => moment.date.format(d, locale: locale)
+                case (_, let t)                   => moment.time.format(t ?? .Medium, locale: locale)
+            }
+            case _ => ""
+        }
+    }
 }
 
 /// One formatting: the bundle, the variables in scope (a term's are the
@@ -179,12 +221,14 @@ struct FluentScope {
 
     fn write(_ value: FluentValue) -> String {
         return match value {
-            case .Text(let text)    => text
-            case .Missing(let text) => text
+            case .Text(let text)     => text
+            case .Missing(let text)  => text
+            case .Moment(let moment) => moment.written(bundle.locale)
             case .Number(let number) => match number.value {
                 case .Integer(let n) => n.format(number.format, locale: bundle.locale)
                 case .Float(let x)   => x.format(number.format, locale: bundle.locale)
-                case .Text(let t)    => t
+                case .Decimal(let d) => d.format(number.format, locale: bundle.locale)
+                case _               => ""
             }
         }
     }
@@ -216,6 +260,7 @@ struct FluentScope {
                     match resolve(argument.value) {
                         case .Text(let text)     => { own[argument.name] = .Text(text) }
                         case .Number(let number) => { own[argument.name] = number.value }
+                        case .Moment(let moment) => { own[argument.name] = moment.value }
                         case .Missing(_)         => { }
                     }
                 }
@@ -241,7 +286,7 @@ struct FluentScope {
 
         return match argument {
             case .Text(let text) => .Text(text)
-            case _               => .Number(FluentNumber(value: argument, format: .decimal))
+            case _               => FluentMoment.whole(argument).map({ FluentValue.Moment($0) }) ?? .Number(FluentNumber(value: argument, format: .decimal))
         }
     }
 
@@ -271,40 +316,74 @@ struct FluentScope {
         return FluentNumber(value: .Integer((try? Int.parse(text)) ?? 0), format: format)
     }
 
-    // NUMBER: a number with the options of Intl.NumberFormat that matter
-    // here, and `type: "ordinal"` to choose by the ordinal rules.
+    // The functions there are; what is given one that it cannot take is
+    // written as the call: `{NUMBER()}`.
     mutating fn call(_ function: String, _ positional: FluentExpression[], _ named: FluentArgument[]) -> FluentValue {
-        if function != "NUMBER" || positional.count != 1 {
-            return .Missing("{\(function)()}")
+        if function == "NUMBER" {
+            return number(resolve(positional[0]), named)
         }
 
+        if function == "DATETIME" {
+            return moment(resolve(positional[0]), named)
+        }
+
+        return .Missing("{\(function)()}")
+    }
+
+    // DATETIME: a date, a time or both, in the styles of Intl.DateTimeFormat.
+    fn moment(_ value: FluentValue, _ named: FluentArgument[]) -> FluentValue {
+        if case .Missing(_) = value {
+            return value
+        }
+
+        guard case .Moment(let given) = value else {
+            return .Missing("{DATETIME()}")
+        }
+
+        let date = optionText(named, "dateStyle").map { styleNamed($0) }
+        let time = optionText(named, "timeStyle").map { styleNamed($0) }
+        if date == none && time == none {
+            return value
+        }
+
+        // A part that is not there cannot be written.
+        let hasBoth = match given.value {
+            case .Date(_) => time == none
+            case .Time(_) => date == none
+            case _        => true
+        }
+
+        return hasBoth ? .Moment(FluentMoment(given.value, date, time)) : .Missing("{DATETIME()}")
+    }
+
+    // NUMBER: a number with the options of Intl.NumberFormat that matter
+    // here, and `type: "ordinal"` to choose by the ordinal rules.
+    fn number(_ value: FluentValue, _ named: FluentArgument[]) -> FluentValue {
         var number: FluentNumber
-        match resolve(positional[0]) {
+        match value {
             case .Number(let given) => { number = given }
             case .Text(let text) => {
                 guard let parsed = try? F64.parse(text) else {
-                    return .Missing("{\(function)()}")
+                    return .Missing("{NUMBER()}")
                 }
 
                 number = FluentNumber(value: .Float(parsed), format: .decimal)
             }
+            case .Moment(_)         => return .Missing("{NUMBER()}")
             case .Missing(let text) => return .Missing(text)
         }
 
+        // The options were checked as the resource was read.
         for option in named {
-            let value = match option.value {
-                case .Literal(let text) => text
-                case .Number(let text)  => text
-                case _                  => ""
-            }
-
+            let text = option.text
             match option.name {
-                case "minimumFractionDigits" => { number.format.minimumFractionDigits = try? Int.parse(value) }
-                case "maximumFractionDigits" => { number.format.maximumFractionDigits = try? Int.parse(value) }
-                case "minimumIntegerDigits"  => { number.format.minimumIntegerDigits = (try? Int.parse(value)) ?? 1 }
-                case "useGrouping"           => { number.format.grouping = value == "false" ? .Never : value == "always" ? .Always : .Automatic }
-                case "style"                 => { number.format.kind = value == "percent" ? .Percent : .Decimal }
-                case "type"                  => { number.ordinal = value == "ordinal" }
+                case "minimumFractionDigits" => { number.format.minimumFractionDigits = text.toInt() }
+                case "maximumFractionDigits" => { number.format.maximumFractionDigits = text.toInt() }
+                case "minimumIntegerDigits"  => { number.format.minimumIntegerDigits = text.toInt() ?? 1 }
+                case "useGrouping"           => { number.format.grouping = text == "false" ? .Never : text == "always" ? .Always : .Automatic }
+                case "style"                 => { number.format.kind = text == "percent" ? .Percent : text == "currency" ? .Currency(optionText(named, "currency")!) : .Decimal }
+                case "currencyDisplay"       => { number.format.currencyDisplay = text == "code" ? .Code : text == "narrowSymbol" ? .Narrow : .Symbol }
+                case "type"                  => { number.ordinal = text == "ordinal" }
                 case _                       => { }
             }
         }
@@ -317,14 +396,8 @@ struct FluentScope {
     fn choose(_ value: FluentValue, _ variants: FluentVariant[], _ defaultIndex: Int) -> FluentVariant {
         match value {
             case .Number(let number) => {
-                let amount = match number.value {
-                    case .Integer(let n) => F64(n)
-                    case .Float(let x)   => x
-                    case .Text(_)        => .nan
-                }
-
                 for variant in variants {
-                    if variant.isNumber && (try? F64.parse(variant.key)) == amount {
+                    if variant.isNumber && isNumber(number.value, variant.key) {
                         return variant
                     }
                 }
@@ -333,7 +406,8 @@ struct FluentScope {
                 let category = match number.value {
                     case .Integer(let n) => rules.category(n, format: number.format)
                     case .Float(let x)   => rules.category(x, format: number.format)
-                    case .Text(_)        => .Other
+                    case .Decimal(let d) => rules.category(d, format: number.format)
+                    case _               => .Other
                 }
 
                 for variant in variants {
@@ -349,9 +423,28 @@ struct FluentScope {
                     }
                 }
             }
-            case .Missing(_) => { }
+            case .Moment(_), .Missing(_) => { }
         }
 
         return variants[defaultIndex]
+    }
+}
+
+// Whether the number is the one a variant's key writes.
+fn isNumber(_ value: MessageArgument, _ key: String) -> Bool {
+    return match value {
+        case .Integer(let n) => (try? Decimal.parse(key)) == Decimal(n)
+        case .Float(let x)   => (try? F64.parse(key)) == x
+        case .Decimal(let d) => (try? Decimal.parse(key)) == d
+        case _               => false
+    }
+}
+
+fn styleNamed(_ name: String) -> DateTimeStyle {
+    return match name {
+        case "full"  => .Full
+        case "long"  => .Long
+        case "short" => .Short
+        case _       => .Medium
     }
 }

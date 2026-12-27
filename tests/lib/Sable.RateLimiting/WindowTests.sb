@@ -185,3 +185,38 @@ fn everyLimiterTakesTheMonotonicClockUnlessGivenOne() {
     let perKey = PartitionedRateLimiter<Int, Int>(partition: { $0 % 2 }, limiter: { _key in ConcurrencyLimiter(permitLimit: 1) })
     expect(perKey.tryAcquire(3).isAcquired)
 }
+
+// #4111: a grant made a lease that had nothing to give back.
+@test
+fn aGrantWithNothingToGiveBackMakesNothing() async {
+    let limiters: (any RateLimiter)[] = [
+        FixedWindowRateLimiter(permitLimit: 100, window: .hours(24)),
+        SlidingWindowRateLimiter(permitLimit: 100, window: .hours(24), segmentsPerWindow: 4),
+        TokenBucketRateLimiter(tokenLimit: 100, tokensPerPeriod: 1, replenishmentPeriod: .hours(24)),
+    ]
+    for limiter in limiters {
+        limiter.tryAcquire()
+        let before = Runtime.allocationCount()
+        var granted = 0
+        for _ in 0..<50 {
+            let lease = limiter.tryAcquire()
+            granted += lease.isAcquired ? 1 : 0
+            lease.release()
+        }
+
+        let made = Runtime.allocationCount() - before
+        expect(granted == 50 && made == 0, "\(made) for \(granted)")
+        // Released, a lease that others have still says that it was granted,
+        // and gives nothing back.
+        let queued = try! await limiter.acquire(permits: 9)
+        expect(queued.isAcquired && queued.retryAfter == none && limiter.statistics.availablePermits == 40)
+        expect(limiter.statistics.successfulLeases == 52)
+        let refused = limiter.tryAcquire(permits: 41)
+        expect(!refused.isAcquired && refused.retryAfter != none && limiter.statistics.failedLeases == 1)
+    }
+
+    let limiter = ConcurrencyLimiter(permitLimit: 2)
+    let (first, second) = (limiter.tryAcquire(), limiter.tryAcquire())
+    first.release()
+    expect(second.isAcquired && limiter.statistics.availablePermits == 1)
+}

@@ -360,11 +360,11 @@ extension Parser {
     static fn localModifierRefusal(_ kind: SableKind, _ variable: Bool) -> String? {
         let word = kind.text ?? "\(kind)"
         return match kind {
-            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword, .OpenKeyword                                    => "'\(word)' does not apply to a local declaration: one in a body is seen only there, so it has no access level"
-            case .StaticKeyword                                                                                                      => "'static' does not apply to a local declaration: it belongs to no type"
-            case .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword, .MutatingKeyword, .NonmutatingKeyword, .NonisolatedKeyword => "'\(word)' does not apply to a local declaration: it marks a member of a type"
-            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                                                                         => "'\(word)' does not apply to a local declaration: it marks a stored property of a type"
-            default                                                                                                                  => variable ? "'\(word)' does not apply to a local variable" : none
+            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword, .OpenKeyword                                                       => "'\(word)' does not apply to a local declaration: one in a body is seen only there, so it has no access level"
+            case .StaticKeyword                                                                                                                         => "'static' does not apply to a local declaration: it belongs to no type"
+            case .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword, .MutatingKeyword, .NonmutatingKeyword, .NonisolatedKeyword, .ConsumingKeyword => "'\(word)' does not apply to a local declaration: it marks a member of a type"
+            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                                                                                            => "'\(word)' does not apply to a local declaration: it marks a stored property of a type"
+            default                                                                                                                                     => variable ? "'\(word)' does not apply to a local variable" : none
         }
     }
 
@@ -391,6 +391,7 @@ extension Parser {
         return match kind {
             case .AsyncKeyword                                                   => "'async' does not apply to \(what): its uses do not wait for it; write an 'async fn'"
             case .MutatingKeyword, .NonmutatingKeyword                           => "'\(word)' does not apply to \(what): \(isSubscript ? "its 'get' only reads the value and its 'set' may change it" : "it is static, so it has no 'self' to change")"
+            case .ConsumingKeyword                                               => "'consuming' does not apply to \(what): it marks a method that takes the value it is called on"
             case .RequiredKeyword, .ConvenienceKeyword                           => "'\(word)' does not apply to \(what): it marks an initializer"
             case .LazyKeyword, .WeakKeyword, .UnownedKeyword                     => "'\(word)' does not apply to \(what): it marks a stored property"
             case .OpenKeyword, .FinalKeyword, .OverrideKeyword, .AbstractKeyword => isSubscript ? none : "'\(word)' does not apply to an operator: it is static, so no subclass overrides it"
@@ -424,14 +425,50 @@ extension Parser {
         return Parser.canStartExpression(kind) || (at(.UnderscoreToken) && peekKind(1) == .EqualsToken) || Parser.isPrefixOperator(kind) || Parser.isRangeOperator(kind) || atCompoundTypeExpression()
     }
 
+    /// Whether a label before a statement of this kind is read as one: a
+    /// loop's, or what a 'break' might be meant to leave, which binding
+    /// refuses (Binder.bindLabeled).
     static fn isLabelTarget(_ kind: SableKind) -> Bool {
-        return kind == .ForKeyword || kind == .WhileKeyword || kind == .RepeatKeyword || kind == .OpenBraceToken
+        return match kind {
+            case .ForKeyword, .WhileKeyword, .RepeatKeyword                             => true
+            case .DoKeyword, .OpenBraceToken, .IfKeyword, .SwitchKeyword, .MatchKeyword => true
+            default                                                                     => false
+        }
     }
 
     fn parseLocalDeclaration(_ attributes: GreenNode, _ asyncKeyword: GreenNode?, _ usingKeyword: GreenNode?) -> GreenNode {
         let keyword = currentKind == .LetKeyword || currentKind == .VarKeyword ? eatToken() : eatToken(.LetKeyword)
         let declarator = parseVariableDeclarator()
+        skipLocalAccessors(declarator)
         return LocalDeclarationStatementSyntax.make(attributes: attributes, asyncKeyword: asyncKeyword, usingKeyword: usingKeyword, letOrVarKeyword: keyword, declarator: declarator, semicolonToken: tryEatToken(.SemicolonToken))
+    }
+
+    /// Accessors after a local's declaration, 'var x = 0 { didSet { … } }',
+    /// which only a property has: said once, and skipped.
+    fn skipLocalAccessors(_ declarator: GreenNode) {
+        // Without an initial value nothing else can follow.
+        let isBlock = at(.OpenBraceToken) && (declarator.slot(2) == none || isAccessorBlockAhead())
+        if hasNewLineBeforeCurrent || !isBlock && !(at(.FatArrowToken) && declarator.slot(2) == none) {
+            return
+        }
+
+        let observes = peekKind(1) == .WillSetKeyword || peekKind(1) == .DidSetKeyword
+        let instead = observes ? "do what they would where it is assigned" : "write a local function, 'fn name() -> T'"
+        reportUnexpected(.ERR_LocalAccessors, "a local has no \(observes ? "observers" : "accessors"), only a property has: \(instead), or make it a property of a type")
+        var depth = 0
+        repeat {
+            let kind = currentKind
+            if kind == .OpenBraceToken || kind == .OpenParenToken || kind == .OpenBracketToken {
+                depth += 1
+            } else if kind == .CloseBraceToken || kind == .CloseParenToken || kind == .CloseBracketToken {
+                depth -= 1
+            }
+
+            skipCurrentToken()
+            if isBlock && depth == 0 {
+                return
+            }
+        } while !at(.EndOfFile) && (depth > 0 || !hasNewLineBeforeCurrent && !at(.SemicolonToken) && !at(.CloseBraceToken))
     }
 
     fn parseVariableDeclarator() -> GreenNode {
@@ -713,7 +750,8 @@ extension Parser {
         }
     }
 
-    /// Whether the name here and the ':' after it label a loop or a 'do'.
+    /// Whether the name here and the ':' after it label a loop, or a 'do',
+    /// whose label is an error of its own (S3681).
     fn atTopLevelLabel() -> Bool {
         return isLoopLabel(0)
     }
@@ -1025,9 +1063,10 @@ extension Parser {
         return .list(items)
     }
 
-    /// 'const fn', 'const init' and, of a computed property, 'const var'.
+    /// 'const fn', 'const init', 'const subscript' and, of a computed
+    /// property, 'const var'.
     fn isConstFunctionModifier() -> Bool {
-        return at(.ConstKeyword) && (peekKind(1) == .FnKeyword || peekKind(1) == .InitKeyword || peekKind(1) == .VarKeyword)
+        return at(.ConstKeyword) && (peekKind(1) == .FnKeyword || peekKind(1) == .InitKeyword || peekKind(1) == .VarKeyword || peekKind(1) == .SubscriptKeyword)
     }
 
     /// 'unsafe fn', 'unsafe static fn', 'unsafe init', 'unsafe var': where a
@@ -1046,7 +1085,7 @@ extension Parser {
         return match kind {
             case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword                                                     => true
             case .StaticKeyword, .OpenKeyword, .AbstractKeyword, .FinalKeyword, .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword => true
-            case .MutatingKeyword, .NonmutatingKeyword, .LazyKeyword, .NonisolatedKeyword                                               => true
+            case .MutatingKeyword, .NonmutatingKeyword, .ConsumingKeyword, .LazyKeyword, .NonisolatedKeyword                            => true
             case .WeakKeyword, .UnownedKeyword                                                                                          => true
             case .AsyncKeyword                                                                                                          => true
             default                                                                                                                     => false
@@ -1197,13 +1236,17 @@ extension Parser {
             }
             case .InitKeyword => {
                 let keyword = eatToken()
-                let question = tryEatToken(.QuestionToken)
+                if at(.QuestionToken) {
+                    reportUnexpected(.ERR_NoFailableInitializer, "an initializer gives a value or throws: for one that may give none, write a function that returns an optional, 'static fn from(…) -> Self?'")
+                    skipCurrentToken()
+                }
+
                 let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
                 let parameters = parseParameterList()
                 let throwsSpec = parseThrowsSpecOrNone()
                 let whereClause = at(.WhereKeyword) ? parseWhereClause() : none
                 let body = at(.OpenBraceToken) ? parseBlock() : none
-                return InitDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, initKeyword: keyword, questionToken: question, typeParameters: typeParameters, parameters: parameters, throwsSpec: throwsSpec, whereClause: whereClause, body: body)
+                return InitDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, initKeyword: keyword, typeParameters: typeParameters, parameters: parameters, throwsSpec: throwsSpec, whereClause: whereClause, body: body)
             }
             case .DeinitKeyword => {
                 let keyword = eatToken()

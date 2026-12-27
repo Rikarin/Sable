@@ -5,11 +5,31 @@ module Compiler.SIL
 // call failed from the exception, the port opens the file with the
 // runtime's own calls (Sable.Core's Runtime), which say why as the native
 // program is told: the interpreter's handle is its own, and stands for the
-// runtime's. Standard input is the text the interpreter is given, read as
-// bytes from 'inputAt' on, so that lines and bytes are read from one place.
+// runtime's. Standard input is the bytes the interpreter is given, read
+// from 'inputAt' on, so that lines and bytes are read from one place.
 
 import Sable.Collections
 import Sable.Text
+
+/// What a program run in the interpreter wrote to one of its streams, as
+/// bytes: a character may be written in two calls, and what is written need
+/// be no text.
+public final class InterpretedOutput {
+    public var bytes: U8[] = []
+
+    init() { }
+
+    fn append(_ text: String) {
+        bytes.append(utf8: text, from: 0, to: text.utf8Count)
+    }
+
+    fn append(bytes written: U8[]) {
+        bytes.append(contentsOf: written)
+    }
+
+    /// All of it as text, what is no UTF-8 as U+FFFD.
+    public fn build() -> String => .fromUtf8Lossy(bytes)
+}
 
 /// A file the program opened: the runtime's handle, the path it was opened
 /// by (a mapping to be written opens it again), and whether it is written
@@ -26,15 +46,17 @@ final class OpenFile {
     }
 }
 
-/// What a mapped array was mapped as, and the handle a mapping to be
-/// written writes through.
+/// What a mapped array was mapped as, the handle a mapping to be written
+/// writes through, and where in the file it starts.
 final class Mapping {
     let through: Int?
     let mode: Int
+    let offset: Int
 
-    init(_ through: Int?, _ mode: Int) {
+    init(_ through: Int?, _ mode: Int, _ offset: Int) {
         self.through = through
         self.mode = mode
+        self.offset = offset
     }
 }
 
@@ -45,24 +67,18 @@ final class Mapping {
 /// IoError's kinds (platform.h's FILE_ERROR_), 'file_error_code' by the
 /// system's code. Standard output and error go to 'output' and
 /// 'errorOutput', as everything the program prints does here; standard
-/// input, handle 0, reads 'input' as UTF-8, the same text 'io_read_line'
-/// reads.
+/// input, handle 0, reads 'input', the same bytes 'io_read_line' reads.
 extension SilInterpreter {
-    /// Standard input's bytes, made once.
+    /// Standard input's bytes: the process's own, where it is given those,
+    /// read the first time.
     var inputBytes: U8[] {
         get {
-            if let made = inputBytesMade {
-                return made
-            }
-
-            var text = input
             if let read = readInput {
-                text = read()
+                readInput = none
+                input = read()
             }
 
-            let made = text.utf8Bytes()
-            inputBytesMade = made
-            return made
+            return input
         }
     }
 
@@ -194,6 +210,61 @@ extension SilInterpreter {
         return !mapped.isEmpty
     }
 
+    /// 'length' bytes of the file from 'offset' on, mapped: none where the
+    /// system would not.
+    fn mapped(_ file: OpenFile, _ offset: Int, _ length: Int, _ mode: Int) throws(SilTrap) -> HeapArray? {
+        if offset < 0 || length <= 0 || length > Int.max - offset {
+            fileError = length > 0 || offset < 0 ? 6 : 0
+            return none
+        }
+
+        if mode == SilInterpreter.mapReadWrite && !mapsToWrite(file, offset + length) {
+            return none
+        }
+
+        // A copy of the bytes stands in for the mapping; a mapping to
+        // be written writes through to the file, on a handle of its
+        // own that outlives the one it was made from.
+        var bytes: U8[] = []
+        while bytes.count < length {
+            let read = noted(Runtime.fileRead(file.native, length - bytes.count, offset + bytes.count))
+            if read.isEmpty {
+                if fileError != 0 {
+                    return none
+                }
+
+                break
+            }
+
+            bytes.append(contentsOf: read)
+        }
+
+        while bytes.count < length {
+            bytes.append(0)
+        }
+
+        var through: Int? = none
+        if mode == SilInterpreter.mapReadWrite {
+            // By its path, which may be another file's by now.
+            let path = try checked(file.path, .Write)
+            let opened = noted(Runtime.fileOpen(path, SilInterpreter.fileRead | SilInterpreter.fileWrite, 0))
+            if opened == -1 {
+                return none
+            }
+
+            through = opened
+        }
+
+        var elements: AnyValue[] = []
+        for b in bytes {
+            elements.append(Int(b))
+        }
+
+        let array = allocate(HeapArray(ArrayType(.u8), elements))
+        mappings[array] = Mapping(through, mode, offset)
+        return array
+    }
+
     fn fileCall(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
         match name {
             case "file_open" => {
@@ -239,7 +310,7 @@ extension SilInterpreter {
                 let bytes = try SilInterpreter.bytesOf(operands[1])
                 let offset = SilInterpreter.integer(operands[2])
                 if handle == 1 || handle == 2 {
-                    (handle == 1 ? output : errorOutput).append(.fromUtf8Lossy(bytes))
+                    (handle == 1 ? output : errorOutput).append(bytes: bytes)
                     return bytes.count
                 }
 
@@ -311,51 +382,7 @@ extension SilInterpreter {
                     return none
                 }
 
-                if mode == SilInterpreter.mapReadWrite && !mapsToWrite(file, length) {
-                    return none
-                }
-
-                // A copy of the bytes stands in for the mapping; a mapping to
-                // be written writes through to the file, on a handle of its
-                // own that outlives the one it was made from.
-                var bytes: U8[] = []
-                while bytes.count < length {
-                    let read = noted(Runtime.fileRead(file.native, length - bytes.count, bytes.count))
-                    if read.isEmpty {
-                        if fileError != 0 {
-                            return none
-                        }
-
-                        break
-                    }
-
-                    bytes.append(contentsOf: read)
-                }
-
-                while bytes.count < length {
-                    bytes.append(0)
-                }
-
-                var through: Int? = none
-                if mode == SilInterpreter.mapReadWrite {
-                    // By its path, which may be another file's by now.
-                    let path = try checked(file.path, .Write)
-                    let opened = noted(Runtime.fileOpen(path, SilInterpreter.fileRead | SilInterpreter.fileWrite, 0))
-                    if opened == -1 {
-                        return none
-                    }
-
-                    through = opened
-                }
-
-                var elements: AnyValue[] = []
-                for b in bytes {
-                    elements.append(Int(b))
-                }
-
-                let array = allocate(HeapArray(ArrayType(.u8), elements))
-                mappings[array] = Mapping(through, mode)
-                return array
+                return try mapped(file, 0, length, mode)
             }
 
             case "file_map_store" => {
@@ -371,7 +398,7 @@ extension SilInterpreter {
                 }
 
                 if let through = mapping.through {
-                    _ = noted(Runtime.fileWrite(through, bytes[0...], at))
+                    _ = noted(Runtime.fileWrite(through, bytes[0...], mapping.offset + at))
                 }
 
                 return true

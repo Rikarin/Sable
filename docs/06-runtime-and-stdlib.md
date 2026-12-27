@@ -3747,7 +3747,10 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
 - **Changing trees.** A `SyntaxRewriter` makes a tree again, the nodes on a
   path to a change only; `@syntax` writes `<Language>Rewriter`, a `visit` per
   kind giving the green node to put in its place (none takes it out of a
-  list, a separated list's separator with it). Each view has a `with<Slot>`.
+  list, a separated list's separator with it). Each view has a `with<Slot>`,
+  which, as `make`, ends the program where what it is given is not of the
+  slot's kinds: those of `@tokens`, or of the slot's view (a `GreenNode` does
+  not say its kind in its type; the items of a list are not looked at).
   `replacing(nodes:)`, `replacing(tokens:)`, `replacing(trivia:)`,
   `inserting(_:before:)`/`after:` and `removing(_:keeping:)` make many changes
   in one rebuild, in the trees of structured trivia too. A `SyntaxAnnotation`

@@ -49,8 +49,8 @@ public final class HoistUniqueness: SilFunctionPass {
         }
 
         let dominators = DominatorTree(function)
-        let predecessors = HoistUniqueness.predecessors(function)
-        let loops = HoistUniqueness.loops(function, dominators, predecessors)
+        let predecessors = Predecessors(function)
+        let loops = NaturalLoops.of(function, dominators, predecessors)
         var uses = Uses(function)
         _ = HoistUniqueness.uniqueViews(function, uses)
         uses = Uses(function)
@@ -148,7 +148,7 @@ public final class HoistUniqueness: SilFunctionPass {
     /// The rows of arrays of arrays the loop is to make unique once its test
     /// says it has a turn, their writes in it given in place: of an outer
     /// array that is unique in the loop already, whose writes there are.
-    static fn rowsMadeUnique(_ body: NaturalLoop, _ outsides: SilBlock[], _ uses: Uses, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree) -> ArrayRow[] {
+    static fn rowsMadeUnique(_ body: NaturalLoop, _ outsides: SilBlock[], _ uses: Uses, _ predecessors: Predecessors, _ dominators: DominatorTree) -> ArrayRow[] {
         var rows: ArrayRow[] = []
         for block in body.blocks {
             for instruction in block.instructions {
@@ -204,57 +204,8 @@ public final class HoistUniqueness: SilFunctionPass {
         return ArrayRow(array: array, index: index, elementType: element.type)
     }
 
-    /// The blocks that lead to each block of the function.
-    static fn predecessors(_ function: SilFunction) -> Dictionary<SilBlock, SilBlock[]> {
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in function.blocks {
-            predecessors[block] = []
-        }
-
-        for block in function.blocks {
-            for successor in block.successors {
-                if predecessors[successor] != none {
-                    predecessors[successor, default: []].append(block)
-                }
-            }
-        }
-
-        return predecessors
-    }
-
-    /// The natural loops: a header, and every block that reaches a back edge into it without passing it.
-    static fn loops(_ function: SilFunction, _ dominators: DominatorTree, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> NaturalLoop[] {
-        var loops: NaturalLoop[] = []
-        var known: Dictionary<SilBlock, NaturalLoop> = [:]
-        for block in function.blocks {
-            for header in block.successors {
-                guard dominators.dominates(header, block) else {
-                    continue
-                }
-
-                let body = known[header] ?? NaturalLoop(header)
-                if known[header] == none {
-                    known[header] = body
-                    loops.append(body)
-                }
-
-                var pending = [block]
-                while !pending.isEmpty {
-                    let next = pending.removeLast()
-                    if body.add(next) {
-                        for predecessor in predecessors[next] ?? [] {
-                            pending.append(predecessor)
-                        }
-                    }
-                }
-            }
-        }
-
-        return loops
-    }
-
     /// The blocks that lead into the loop from outside it.
-    static fn outsides(_ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> SilBlock[] => (predecessors[body.header] ?? []).filter({ !body.contains($0) })
+    static fn outsides(_ body: NaturalLoop, _ predecessors: Predecessors) -> SilBlock[] => predecessors.of(body.header).filter({ !body.contains($0) })
 
     /// Whether each block that branches to one place can be made to branch to another there.
     static fn canEnterElsewhere(_ blocks: SilBlock[]) -> Bool {
@@ -303,7 +254,7 @@ public final class HoistUniqueness: SilFunctionPass {
     /// comes after a write. Only then is the array made unique before the
     /// loop, which copies one that another holds: a loop that writes nothing
     /// must not (#2068).
-    static fn surelyWrites(_ place: ArrayPlace, _ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree) -> Writes {
+    static fn surelyWrites(_ place: ArrayPlace, _ body: NaturalLoop, _ predecessors: Predecessors, _ dominators: DominatorTree) -> Writes {
         return HoistUniqueness.surelyWrites(body, predecessors, dominators, { i in
             if let w = i as? BuiltinInst, HoistUniqueness.isCheckedWrite(w.name), let other = HoistUniqueness.placeOf(w.operands[0]) {
                 return place.same(other)
@@ -314,7 +265,7 @@ public final class HoistUniqueness: SilFunctionPass {
     }
 
     /// The same of what 'isWrite' says is a write.
-    static fn surelyWrites(_ body: NaturalLoop, _ predecessors: Dictionary<SilBlock, SilBlock[]>, _ dominators: DominatorTree, _ isWrite: (SilInstruction) -> Bool) -> Writes {
+    static fn surelyWrites(_ body: NaturalLoop, _ predecessors: Predecessors, _ dominators: DominatorTree, _ isWrite: (SilInstruction) -> Bool) -> Writes {
         let header = body.header
         var writes: SilBlock[] = []
         for b in body.blocks {
@@ -327,7 +278,7 @@ public final class HoistUniqueness: SilFunctionPass {
             writes.contains(where: { w in dominators.dominates(w, block) })
         }
 
-        for latch in predecessors[header] ?? [] where body.contains(latch) {
+        for latch in predecessors.of(header) where body.contains(latch) {
             if !writesBefore(latch) {
                 return .No
             }
@@ -1083,30 +1034,6 @@ final class ViewPlaces {
             }
         }
     }
-}
-
-/// A natural loop: its header, and its blocks in the order they were found.
-final class NaturalLoop {
-    let header: SilBlock
-    var blocks: SilBlock[] = []
-    var members = Set<SilBlock>()
-
-    init(_ header: SilBlock) {
-        self.header = header
-        _ = add(header)
-    }
-
-    /// Adds a block; false when it was there.
-    fn add(_ block: SilBlock) -> Bool {
-        if !members.insert(block) {
-            return false
-        }
-
-        blocks.append(block)
-        return true
-    }
-
-    fn contains(_ block: SilBlock) -> Bool => members.contains(block)
 }
 
 /// A place an array is in: a local slot or an inout parameter, or a field of

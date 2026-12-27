@@ -5007,7 +5007,14 @@ that commits across every resource enlisted in it, or across none.
 - **Timeouts are a scope's,** on the clock given (a `TestClock` in tests),
   monotonic otherwise: a timer task rolls the transaction back at the
   deadline, its resources told at once, though the work goes on, and the
-  scope's end checks again. The cause is the library's `TimeoutError`.
+  scope's end checks again. The time runs until the last resource has voted:
+  each prepares in a child task, and at the deadline the one asked is
+  canceled, no other is asked, those there are are told to roll back, and
+  the scope throws without waiting for that one, which is told so once it
+  answers (#4180). `rollback()` from another task does the same. The decision
+  to commit, or asking the only resource for a single phase of its own, a
+  database's COMMIT, is where the timeout stops: nothing can say after it
+  that the work was undone. The cause is the library's `TimeoutError`.
   There is no default timeout (.NET's is a minute), so a scope that asks
   for none starts no task; the default isolation is `ReadCommitted`, not
   .NET's `Serializable`, which deadlocks where most databases would not.

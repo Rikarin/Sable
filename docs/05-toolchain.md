@@ -247,10 +247,9 @@ printed names it after `=`, `--json=<path>`, of `sable test`, `bench` and
 writes to standard output.
 
 **JSON messages** (#1176). With `--message-format json`, every line a
-command writes on standard output is one JSON object (or, for a command
-given `--json` whose answer is one document, that document on one line:
-`tree`, `search`, which `--message-format json` gives as if `--json` were
-given), and every line it would write to standard error is one too, on
+command writes on standard output is one JSON object (an answer that is one
+document, `tree`'s, `doc --json`'s and `test --affected --list`'s, is on one
+line, which `--json` alone writes over several), and every line it would write to standard error is one too, on
 standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
 events, as `--json` does (below), and so do `sable bench` (#4267) and `fuzz`; `dump`, `interpret`, `lsp` and
@@ -292,7 +291,20 @@ given another meaning is, and is said in the release's notes. The types:
 | `benchmarkRunEnded` | `bench` | `measured`, `failed`, `regressed` (slower than what they are compared with), `tooFewSamples` (to tell) |
 | `benchmark` | `bench --list` | `name`, `file`, `line`, `tags` |
 | `benchmarkList` | `bench --list` | the last line: `benchmarks`, `filteredOut` |
-| `fuzzTarget` | `fuzz --status` | above, "For a program to read" |
+| `testRun` | `test` | `count` (of tests): the run starts |
+| `testStarted` | `test` | `name` |
+| `testFinished` | `test` | `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
+| `testRunEnded` | `test` | `passed`, `failed`, `skipped`, `filteredOut`, `milliseconds`, and where there is any, `notBuilt`, `unfinished`, `notRun`, `stopped` |
+| `test` | `test --list` | §5.1, "Only what a filter can select is built" and after: `name`, `file`, `line`, `suite`, `tags`… |
+| `testList` | `test --list` | the last line: `tests`, `filteredOut`, `seed`, `casesScale`, `notBuilt` |
+| `affectedTests` | `test --affected --list` | §5.2.17 |
+| `fuzzRun`, `fuzzStarted`, `fuzzProgress`, `fuzzFailure`, `fuzzRan`, `fuzzFinished`, `fuzzRunEnded` | `fuzz` | "For a program to read" below |
+| `fuzzFunction` | `fuzz --list` | `name`, `file`, `line` |
+| `fuzzTarget` | `fuzz --status` | "For a program to read" below |
+| `packageTree` | `tree` | below |
+| `searchResult` | `search` | `name`, `version`, `description` (or null) |
+| `packageVersion` | `search --versions` | `name`, `version`, `yanked` |
+| `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
 | `dependency` | `outdated` | §5.2.7 |
 | `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |
 | `counters` | `diag counters`, `diag analyze` | `pid`, `counters` (an object of each counter's value by name; with `--uncounted`, only of those that need no counting, without `memory.bytes_allocated`, `memory.retains`, `memory.releases`, `memory.native_allocations`, `memory.native_bytes`, `tasks.most_alive`, `tasks.stolen` and `reactor.wakes`); a line each `--refresh` |
@@ -629,7 +641,7 @@ expressions select must still have one of the names given, if any.
 test files checks the bodies of, and compiles, only what those tests reach: a
 helper, a fixture or an extension comes along from whichever file it is in.
 The result says so: `test result: ok. 164 passed; 0 failed; 52636 filtered
-out, 52636 of them not built` (`notBuilt` in the JSON `ended` event and the
+out, 52636 of them not built` (`notBuilt` in the JSON `testRunEnded` and the
 last line of `--list --json`). What a filter selects is what it would of the
 whole harness:
 
@@ -650,13 +662,11 @@ whole harness:
 
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
 Visual Studio's TRX, for a CI to show; `--json=<path>` as JSON, an object a line
-(`event` is `run`, `started`, `finished` or `ended`; a `finished` has `name`,
-`location`, `outcome` (`passed`, `failed`, `skipped` or `unfinished`), `duration`
-in seconds, and `message`, `output`, `errors`, `reason`, `attempts` and
-`attachments` where there is any). `--json` alone prints
+(`testRun`, `testStarted`, `testFinished` and `testRunEnded` in the table of
+"JSON messages" above). `--json` alone prints
 that as the run goes, in place of its text, and with `--list` the tests there
-are, a JSON object each: `name`, `file`, `line`, `suite` and `tags`, and
-`collection`, `traps`, `timeout` (nanoseconds), `retries`, `explicit`, `skip`,
+are, a JSON object each: `type` (`test`), `name`, `file`, `line`, `suite` and `tags`, and
+`collection`, `traps`, `timeoutMilliseconds`, `retries`, `explicit`, `skip`,
 `group` (what it shares a process with) and `serial` (what it is not run at
 the same time as) where it has them. That is what an editor runs tests by; a
 reader passes over what it does not know. What a test attaches
@@ -969,22 +979,22 @@ the command there. A `sable fuzz` that is killed takes its fuzzer with it.
 *For a program to read.* `--status --json` is all of it, an object a line for
 each target: `type` (`fuzzTarget`), `name`, `function` (whether the program has
 it still), `directory`, `running` (the members of `running.json`: `began`,
-`duration` in seconds or null, `process`, `seconds`, `inputs`, `edges`,
+`durationMilliseconds` or null, `process`, `milliseconds`, `inputs`, `edges`,
 `inputsPerSecond`, `failures`; null where none is under way), `runs` (`[{began,
-seconds, inputs, edges, ended}]`, the last one last), `corpus` (how many
+milliseconds, inputs, edges, ended}]`, the last one last), `corpus` (how many
 inputs), `failures`, `passing` (the inputs that failed once and pass now),
 `slow` (the slow ones) and `bytes`. A failure is `message` and `report` (both
 null for one not run since it was kept), `file`, `line` and `column` where the
 report names a place, `inputs` (their paths), `smallest`, `bytes` (its size)
 and `replay` (the words of the command that runs it again). `--list --json` is
-`name`, `file` and `line` of each target. `--json` on a run prints its events
+`type` (`fuzzFunction`), `name`, `file` and `line` of each target. `--json` on a run prints its events
 in place of its text, as `sable test`'s does (libFuzzer's own lines go to
-standard error still): `run` (`count` targets); then for each, `started` (the
-members of `running` and `directory`), `progress` every two seconds,
-`failure` as each new failing input is found (`input`, `kind`: `crash`,
-`timeout`, `oom`, `leak`; `bytes`), `ran` as the fuzzer ends (a run's
-members) and `finished` once the failures are replayed and minimized
-(`failures`, `passing`, `slow`); and `ended` (`failed`, how many targets have a
+standard error still): `fuzzRun` (`count` targets); then for each, `fuzzStarted`
+(the members of `running` and `directory`), `fuzzProgress` every two seconds,
+`fuzzFailure` as each new failing input is found (`input`, `kind`: `crash`,
+`timeout`, `oom`, `leak`; `bytes`), `fuzzRan` as the fuzzer ends (a run's
+members) and `fuzzFinished` once the failures are replayed and minimized
+(`failures`, `passing`, `slow`); and `fuzzRunEnded` (`failed`, how many targets have a
 failure, and `stopped`, whether a signal ended it). `--message-format json`
 asks for the same of each.
 

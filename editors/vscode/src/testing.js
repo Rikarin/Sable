@@ -1,7 +1,7 @@
 // @ts-check
 // The Test Explorer: each package's tests, under their suites — a module, or
-// a @suite type — as `sable test --list --json -` describes them, run by
-// `sable test <names> --exact --json -`, whose events say how each went,
+// a @suite type — as `sable test --list --json` describes them, run by
+// `sable test <names> --exact --json`, whose events say how each went,
 // debugged one at a time in the harness `sable test -g --harness-out` builds,
 // or run with `--coverage` to show what of the package they ran (coverage.js).
 "use strict";
@@ -14,14 +14,14 @@ const sable = require("./sable");
 const coverage = require("./coverage");
 
 /**
- * A test, as a line of `sable test --list --json -` describes it. What it
+ * A test, as a line of `sable test --list --json` describes it. What it
  * holds besides is passed over.
  * @typedef {{ name: string, file: string, line: number, suite: string, tags: string[], function?: string, skip?: string }} Described
  */
 
 /**
- * Something that happened in a run, a line of `sable test --json -`.
- * @typedef {{ event: string, name: string, outcome?: string, duration?: number, message?: string, output?: string, reason?: string, attempts?: number, attachments?: string[] }} Happened
+ * Something that happened in a run, a line of `sable test --json`.
+ * @typedef {{ type: string, name: string, outcome?: string, milliseconds?: number, message?: string, output?: string, reason?: string, attempts?: number, attachments?: string[] }} Happened
  */
 
 /**
@@ -89,7 +89,7 @@ function register(context) {
 
     item.busy = true;
     try {
-      const { code, stdout, stderr } = await sable.run(["test", "--list", "--json", "-"], { cwd: root });
+      const { code, stdout, stderr } = await sable.run(["test", "--list", "--json"], { cwd: root });
       if (code !== 0) {
         item.error = new vscode.MarkdownString().appendText("sable test --list failed:\n").appendCodeblock(stderr || stdout, "text");
         return;
@@ -356,7 +356,7 @@ async function runTests(controller, packages, request, token, measure = false) {
         continue;
       }
 
-      const args = all ? ["test", "--json", "-"] : ["test", ...byName.keys(), "--exact", "--json", "-"];
+      const args = all ? ["test", "--json"] : ["test", ...byName.keys(), "--exact", "--json"];
       const output = await runPackage(run, root, measure ? [...args, "--coverage"] : args, byName, token);
       if (measure && !token.isCancellationRequested) {
         coverage.report(run, root, output);
@@ -374,7 +374,7 @@ async function runTests(controller, packages, request, token, measure = false) {
  * @param {Happened} happened
  */
 function report(run, test, happened) {
-  const duration = happened.duration === undefined ? undefined : happened.duration * 1000;
+  const duration = happened.milliseconds;
   const location = test.uri && test.range ? new vscode.Location(test.uri, test.range) : undefined;
   /** @param {string} text */
   const write = (text) => run.appendOutput(text.replace(/\r?\n/g, "\r\n"), location, test);
@@ -444,7 +444,7 @@ async function runPackage(run, root, args, byName, token) {
   function consume(line) {
     /** @type {Happened | undefined} */
     const happened = objectIn(line);
-    if (!happened?.event) {
+    if (!happened?.type) {
       // A diagnostic of the build, or the coverage's summary.
       transcript += `${line}\n`;
       run.appendOutput(`${line}\r\n`);
@@ -452,7 +452,7 @@ async function runPackage(run, root, args, byName, token) {
     }
 
     const test = byName.get(happened.name);
-    if (happened.event === "ended") {
+    if (happened.type === "testRunEnded") {
       const { passed, failed, skipped } = /** @type {any} */ (happened);
       run.appendOutput(`test result: ${failed > 0 ? "FAILED" : "ok"}. ${passed} passed; ${failed} failed; ${skipped} skipped\r\n`);
     }
@@ -461,9 +461,9 @@ async function runPackage(run, root, args, byName, token) {
       return;
     }
 
-    if (happened.event === "started") {
+    if (happened.type === "testStarted") {
       run.started(test);
-    } else if (happened.event === "finished") {
+    } else if (happened.type === "testFinished") {
       reported.add(happened.name);
       report(run, test, happened);
     }

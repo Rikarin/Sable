@@ -14,6 +14,7 @@ import Sable.Process
 import Sable.Serialize.Asn1
 import Sable.Testing
 import Sable.Time
+import X509Support
 
 let directory: String = "tests/lib/Sable.Crypto.X509/timestamp"
 
@@ -350,4 +351,27 @@ fn aRequestsExtensionIsWrittenAsItWasRead() throws {
     expect(request.der == der)
     expect(try request != TimestampRequest.parse(der: bytes("request.tsq")))
     expectThrows { _ = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], policy: ObjectIdentifier([1, 2])) }
+}
+
+// RFC 3161 §2.4.2 has the signer name its certificate, by the ESS attribute.
+@test
+fn aTokenThatNamesNoCertificateIsRefused() throws {
+    let key = EcdsaPrivateKey<P256>.generate()
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "TSA"))
+    builder.purposes = [.timeStamping]
+    let certificate = try builder.selfSigned(with: key.anyKey)
+    let request = try TimestampRequest(hashing: content)
+    let honest = try TimestampToken.issue(for: request, key: key.anyKey, certificate: certificate, serialNumber: [1], policy: ObjectIdentifier([1, 2]))
+    let info = honest.signedData.content!
+    let type = honest.signedData.contentType
+    let attributes = try attributesOf(HashAlgorithm.Sha256.digest(of: info).bytes, type)
+    let der = try signedMessage(
+        info, type, key.sign(attributes).der, certificate, hash: sha256Identifier, algorithm: ObjectIdentifier([1, 2, 840, 10045, 4, 3, 2]), attributes: attributes
+    )
+    let token = try TimestampToken.parse(der: der)
+    // It is good but for that.
+    expect(try token.signedData.verify() == [certificate] && honest.verify(request) == certificate)
+    let error = CertificateError.Invalid(reason: "a timestamp whose signer does not say which certificate it signed with")
+    expectThrows(error) { _ = try token.verify(request) }
+    expectThrows(error) { _ = try token.verify(message: content) }
 }

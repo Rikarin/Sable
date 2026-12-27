@@ -7036,7 +7036,7 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   be of the request's digest, nonce and policy (or of the message), that
   its one signer's certificate be for timestamping alone with the purpose
   critical, as OpenSSL asks too, and that the ESS signing certificate
-  attribute, of RFC 2634 or RFC 5816, name it; trusting the certificate is
+  attribute, of RFC 2634 or RFC 5816, be there and name it; trusting the certificate is
   the caller's, by `CertificateVerifier` at the token's time. `issue` makes
   tokens as an authority, with an ESS attribute of SHA-256, and none for a
   request with an extension the caller does not say it understood; `verify`

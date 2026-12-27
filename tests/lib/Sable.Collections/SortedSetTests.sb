@@ -5,6 +5,7 @@ module SortedSetTests
 
 import CollectionsSupport
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Testing
 
 fn elements<S: Sequence>(_ values: S) -> Int[] where S.Element == Int, S.Failure == Never {
@@ -227,4 +228,108 @@ fn whatIsMadeOfElementsInOrderHoldsThemAll() {
     expect(made.count == 2_500 && high.count == 7_500 && high.first == 2_500)
     made.append(contentsOf: elements[2_500...])
     expect(made.toArray() == elements)
+}
+
+// ---- What a Set can do, and ranges (#3274) -----------------------------------------
+
+/// Equal to another of its number, whatever its mark.
+struct Marked: Comparable {
+    let number: Int
+    let mark: String
+
+    operator == (lhs: Marked, rhs: Marked) -> Bool => lhs.number == rhs.number
+    operator < (lhs: Marked, rhs: Marked) -> Bool => lhs.number < rhs.number
+}
+
+@test
+fn anUpdateReplacesTheEqualElement() {
+    var s = SortedSet<Marked>()
+    for i in 0..<100 {
+        expect(s.update(with: Marked { number: i, mark: "a" }) == none)
+    }
+
+    for i in 0..<100 {
+        s.insert(Marked { number: i, mark: "b" })
+        expect(s.update(with: Marked { number: i, mark: "c" })!.mark == "a")
+    }
+
+    expect(s.count == 100 && s.allSatisfy { $0.mark == "c" })
+}
+
+@test
+fn rangesRemovalsAndNeighborsAgreeWithAnArray() {
+    let bound = Gen.number(in: -3...130)
+    forAll(many(Gen.number(in: 0...120), upTo: 150), bound, bound, cases: 60) { values, a, b in
+        let s = SortedSet(values)
+        let all = s.toArray()
+        let low = a < b ? a : b
+        let high = a < b ? b : a
+        let kinds = [
+            (s.range(low..<high), all.filter { $0 >= low && $0 < high }),
+            (s.range(low...high), all.filter { $0 >= low && $0 <= high }),
+            (s.range(low...), all.filter { $0 >= low }),
+            (s.range(..<high), all.filter { $0 < high }),
+            (s.range(...high), all.filter { $0 <= high }),
+        ]
+        for (range, expected) in kinds {
+            expect(elements(range) == expected && range.count == expected.count)
+            expect(range.first == expected.first && range.last == expected.last)
+            expect(range.reversed().toArray() == expected.reversed().toArray())
+            if !range.isEmpty {
+                expect(range[range.index(range.startIndex, offsetBy: range.count - 1)] == expected[^1])
+            }
+        }
+
+        var copies = [s, s, s, s, s, s]
+        copies[0].removeAll(in: low..<high)
+        copies[1].removeAll(in: low...high)
+        copies[2].removeAll(in: low...)
+        copies[3].removeAll(in: ..<high)
+        copies[4].removeAll(in: ...high)
+        copies[5].retain(where: { $0 % 7 != 0 })
+        expect(copies[0].toArray() == all.filter { $0 < low || $0 >= high })
+        expect(copies[1].toArray() == all.filter { $0 < low || $0 > high })
+        expect(copies[2].toArray() == all.filter { $0 < low })
+        expect(copies[3].toArray() == all.filter { $0 >= high })
+        expect(copies[4].toArray() == all.filter { $0 > high })
+        expect(copies[5].toArray() == all.filter { $0 % 7 != 0 })
+        expect(s.element(before: a) == all.last(where: { $0 < a }))
+        expect(s.element(after: a) == all.first(where: { $0 > a }))
+        if !all.isEmpty {
+            expect(copies[5].isEmpty || copies[5].remove(at: copies[5].startIndex) == all.first(where: { $0 % 7 != 0 }))
+        }
+    }
+}
+
+@test
+fn aSortedSetIsAnElementAndIsCollected() {
+    var sets = Set<SortedSet<Int>>()
+    expect(sets.insert(SortedSet([1, 2, 3])))
+    expect(!sets.insert(SortedSet([3, 2, 1])))
+    expect(sets.insert(SortedSet([1, 2])))
+    let collected: SortedSet<Int> = [3, 1, 3].lazy.map { $0 + 1 }.collect()
+    expect(collected.toArray() == [2, 4])
+}
+
+/// Counts how often it is compared.
+struct Weighed: Comparable {
+    static let compared: Atomic<Int> = Atomic(0)
+
+    let number: Int
+
+    operator == (lhs: Weighed, rhs: Weighed) -> Bool => lhs.number == rhs.number
+
+    operator < (lhs: Weighed, rhs: Weighed) -> Bool {
+        Weighed.compared.add(1)
+        return lhs.number < rhs.number
+    }
+}
+
+@test
+fn aRangeIsCountedWithoutGoingThroughIt() {
+    let s = SortedSet((0..<20000).map { Weighed { number: $0 } })
+    let before = Weighed.compared.load()
+    let range = s.range(Weighed { number: 100 }..<Weighed { number: 19000 })
+    expect(range.count == 18900 && range.last!.number == 18999)
+    expect(Weighed.compared.load() - before < 100)
 }

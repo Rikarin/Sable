@@ -2807,7 +2807,7 @@ name.
 | `Set` | distinct values by hash, in the order they were added |
 | `Deque` | adding and taking at both ends in constant time: a queue, at either end |
 | `PriorityQueue` | the least element out first, or, of elements of any type, the first by a closure or a `Comparator`; `Prioritized` for a priority that is not in the element |
-| `SortedSet`, `SortedDictionary` | keys in their order: ranges, ranks, the next above or below (B-trees) |
+| `SortedSet`, `SortedDictionary` | keys in their order: ranks, the next above or below, ranges that are collections and can be counted and removed (B-trees), and the operations of `Set` and `Dictionary` |
 | `OrderedSet`, `OrderedDictionary` | the order of insertion kept whatever is removed, and positions |
 | `FrozenDictionary`, `FrozenSet` | made once, then quicker lookups (below; `FrozenTable` is theirs) |
 | `SmallVec` | elements inline up to a count, spilling to the heap past it |

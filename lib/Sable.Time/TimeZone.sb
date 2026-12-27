@@ -129,51 +129,43 @@ public struct TimeZone: Hashable {
     public fn offsets(for local: LocalDateTime) -> AmbiguousOffset {
         // In seconds as if in UTC, or turns of the calendar from them.
         let l = nearDay(local.date.daysSinceEpoch) * 86400 + local.time.secondOfDay
-        // Every offset the zone has two days either side, with when it
-        // began; the local time is at one of them where that offset is the
-        // zone's at the moment it makes.
-        var starts = [l - 172800]
-        var offsets = [data.offset(at: l - 172800)]
+        // Every offset the zone has two days either side, one after the
+        // other: the local time is at one of them where that offset is the
+        // zone's at the moment it makes, and in the gap between two where it
+        // is after the first's end and before the next's start.
         var at = l - 172800
-        while let next = data.nextChange(after: at) {
+        var offset = data.offset(at: at)
+        var found = false
+        var most = 0
+        var least = 0
+        var gap: AmbiguousOffset? = none
+        while true {
+            if data.offset(at: l - offset) == offset {
+                most = found ? most.max(offset) : offset
+                least = found ? least.min(offset) : offset
+                found = true
+            }
+
+            guard let next = data.nextChange(after: at) else { break }
             if next.at > l + 172800 {
                 break
             }
 
-            starts.append(next.at)
-            offsets.append(next.type.offset)
+            let after = next.type.offset
+            if gap == none && next.at + offset <= l && l < next.at + after {
+                gap = .Gap(before: UtcOffset(seconds: offset), after: UtcOffset(seconds: after))
+            }
+
             at = next.at
+            offset = after
         }
 
-        var valid: Int[] = []
-        for offset in offsets {
-            if data.offset(at: l - offset) == offset && !valid.contains(offset) {
-                valid.append(offset)
-            }
+        if found {
+            return most == least ? .Unambiguous(offset: UtcOffset(seconds: most)) : .Fold(before: UtcOffset(seconds: most), after: UtcOffset(seconds: least))
         }
 
-        if valid.count == 1 {
-            return .Unambiguous(offset: UtcOffset(seconds: valid[0]))
-        }
-
-        if valid.count > 1 {
-            var most = valid[0]
-            var least = valid[0]
-            for offset in valid {
-                most = offset > most ? offset : most
-                least = offset < least ? offset : least
-            }
-
-            return .Fold(before: UtcOffset(seconds: most), after: UtcOffset(seconds: least))
-        }
-
-        var i = 1
-        while i < starts.count {
-            if starts[i] + offsets[i - 1] <= l && l < starts[i] + offsets[i] {
-                return .Gap(before: UtcOffset(seconds: offsets[i - 1]), after: UtcOffset(seconds: offsets[i]))
-            }
-
-            i += 1
+        if let gap = gap {
+            return gap
         }
 
         // Not reached by a zone whose changes are days apart.

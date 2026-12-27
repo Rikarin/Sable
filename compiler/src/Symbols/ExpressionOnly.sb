@@ -1,0 +1,86 @@
+module Compiler.Symbols
+
+// '@expressionOnly' (#6507, SYNTAX.md §21.2): a member that has a meaning only
+// where a closure is read while compiling, a relationship of a query layer's
+// entity or a function that is there in SQL alone. Its use anywhere else is
+// an error, with the message its library wrote.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// The message of a member's '@expressionOnly', "" for one without; none
+    /// for a member that code may use anywhere.
+    static fn expressionOnly(_ symbol: Symbol) -> String? {
+        guard symbol.hasAttribute("expressionOnly"), let declaration = symbol.declaringSyntax.first else {
+            return none
+        }
+
+        for attribute in Compilation.attributesOf(declaration) where Compilation.attributeName(attribute) == "expressionOnly" {
+            return attribute.argumentList?.arguments.first.flatMap({ Compilation.stringLiteral($0.expression.node) }) ?? ""
+        }
+
+        return ""
+    }
+}
+
+extension Binder {
+    /// Notes that code names a member that may be '@expressionOnly': the body
+    /// is looked through for it once it is bound, when it is known which
+    /// closures are read.
+    fn noteExpressionOnly(_ used: Symbol) {
+        namesExpressionOnly = namesExpressionOnly || used.hasAttribute("expressionOnly")
+    }
+
+    /// Reports each use of an '@expressionOnly' member in a body, but in a
+    /// closure read while compiling, or in the body of such a member itself.
+    fn checkExpressionOnly(_ body: BoundNode, _ owner: Symbol) {
+        guard namesExpressionOnly else {
+            return
+        }
+
+        var around: Symbol? = owner
+        while let symbol = around {
+            if symbol.hasAttribute("expressionOnly") {
+                return
+            }
+
+            around = symbol.containingSymbol
+        }
+
+        var said = Set<SyntaxNode>()
+        findExpressionOnly(body, &said)
+    }
+
+    fn findExpressionOnly(_ node: BoundNode, _ said: inout Set<SyntaxNode>) {
+        if let read = node as? BoundFromExpression {
+            // What the closure captures is worked out as the program runs.
+            for value in read.captured {
+                findExpressionOnly(value, &said)
+            }
+
+            return
+        }
+
+        var used: Symbol? = (node as? BoundFieldAccess)?.field
+        if let call = node as? BoundCall {
+            used = call.function
+        } else if let reference = node as? BoundFunctionReference {
+            used = reference.function
+        }
+
+        if let member = used, let message = Compilation.expressionOnly(member) {
+            var at = InvocationExpressionSyntax.cast(node.syntax)?.expression.node ?? node.syntax
+            at = MemberAccessExpressionSyntax.cast(at)?.name.node ?? at
+            if said.insert(at) {
+                let why = message.isEmpty ? ", one given to a 'FromExpression'" : ": \(message)"
+                error(.ERR_ExpressionOnly, at.span, "'\(member.name)' has a meaning only in a closure that is read while compiling\(why)")
+            }
+        }
+
+        for child in node.children {
+            findExpressionOnly(child, &said)
+        }
+    }
+}

@@ -90,7 +90,10 @@ Among the imports none comes before another: functions two modules have by one
 name overload one another (§5), and a call that fits both alike is an error
 (S3008), as is naming any type, alias, constant or variable that two have
 (S2003). It is said where the name is used, not where the modules are imported;
-`A.f` says which, and so does importing the one by its name.
+`A.f` says which, and so does importing the one by its name. What another package
+of the workspace declares `package` is that package's own, and comes last: it is
+meant only where no other import has the name, or none with a function that fits
+as well.
 
 What a module does not declare `public` (or `package`, within the workspace) has
 no name outside it. An import cannot name it (S3040), and as Sable.Core is

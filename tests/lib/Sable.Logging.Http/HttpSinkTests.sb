@@ -298,6 +298,46 @@ fn otlpIsGivenLogRecords() async throws {
     expect(body.contains("\"Paid 7\"") && body.contains("4bf92f3577b34da6a3ce929d0e0e4736") && body.contains("\"Order\"") && body.contains("Billing"), body)
 }
 
+// The attributes keep their types, and the error is the conventions' (#4144).
+@test
+fn anOtlpAttributeHasItsType() async throws {
+    let served = fake()
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: Resource([]), pipeline: served)
+    var made = event("m", at: day1, [
+        LogProperty("Id", .Int(7)), LogProperty("Paid", .Bool(true)), LogProperty("Total", .Float(9.5)), LogProperty("Who", .Text("ada")),
+        LogProperty("None", .Null), LogProperty("Tags", .Sequence([.Int(1), .Text("b"), .Null])),
+        LogProperty("Order", .Structure(type: "Order", properties: [LogProperty("Id", .Int(8))])),
+        LogProperty("Map", .Dictionary([LogEntry(.Int(1), .Bool(false))])), LogProperty("event.name", .Text("paid")),
+        LogProperty("SourceContext", .Text("Billing")),
+    ])
+    made.error = LogError(kind: "IoError", message: "it broke", backtrace: ["main"])
+    written(OtlpEventSink(exporter), [made])
+    let body = try await served.requests[0].body!.text()
+    let record = (try JsonValue.parse(body))["resourceLogs"]!.items![0]["scopeLogs"]!.items![0]["logRecords"]!.items![0]
+    let expected = "[{\"key\":\"Id\",\"value\":{\"intValue\":\"7\"}},{\"key\":\"Paid\",\"value\":{\"boolValue\":true}},"
+        + "{\"key\":\"Total\",\"value\":{\"doubleValue\":9.5}},{\"key\":\"Who\",\"value\":{\"stringValue\":\"ada\"}},{\"key\":\"None\",\"value\":{}},"
+        + "{\"key\":\"Tags\",\"value\":{\"arrayValue\":{\"values\":[{\"intValue\":\"1\"},{\"stringValue\":\"b\"},{}]}}},"
+        + "{\"key\":\"Order\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"Id\",\"value\":{\"intValue\":\"8\"}},{\"key\":\"$type\",\"value\":{\"stringValue\":\"Order\"}}]}}},"
+        + "{\"key\":\"Map\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"1\",\"value\":{\"boolValue\":false}}]}}},"
+        + "{\"key\":\"exception.type\",\"value\":{\"stringValue\":\"IoError\"}},{\"key\":\"exception.message\",\"value\":{\"stringValue\":\"it broke\"}},"
+        + "{\"key\":\"exception.stacktrace\",\"value\":{\"stringValue\":\"IoError: it broke\\n   at main\"}}]"
+    expect(record["attributes"]! == (try JsonValue.parse(expected)), body)
+    expect(record["eventName"]?.string == "paid" && body.contains("\"Billing\""), body)
+}
+
+// Of a batch in more than one request each record has its own.
+@test
+fn otlpAttributesFollowTheirRecords() async throws {
+    let served = fake()
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: Resource([]), maxLogBatchSize: 2, pipeline: served)
+    written(OtlpEventSink(exporter), (0..<3).map { event("m {N}", at: day1, [LogProperty("N", .Int($0))]) }.toArray())
+    expect(served.requests.count == 2)
+    let first = try await served.requests[0].body!.text()
+    let second = try await served.requests[1].body!.text()
+    expect(first.contains("\"intValue\":\"0\"") && first.contains("\"intValue\":\"1\"") && !first.contains("\"intValue\":\"2\""), first)
+    expect(second.contains("\"intValue\":\"2\"") && !second.contains("\"intValue\":\"0\""), second)
+}
+
 fn delivering(_ exporter: OtlpExporter, _ files: InMemoryFileSystem) -> LogPipeline {
     var batching = LogBatching.size(10, every: .hours(1))
     batching.retries = 0

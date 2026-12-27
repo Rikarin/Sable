@@ -87,7 +87,22 @@ public struct Otlp {
     /// is left out (sent as 0, which OTLP reads as unknown), one after
     /// 2262-04-11T23:47:16.854775807Z sent as that, the last an I64 of
     /// nanoseconds holds.
-    public static fn logs(_ records: LogRecord[:], resource: Resource, observed: Int, limits: LogRecordLimits = LogRecordLimits()) -> U8[] {
+    ///
+    /// 'attributes' are more of each record's attributes, by its place, with
+    /// a type each: a number, a list, a structure. A field is always text.
+    ///
+    /// ```sable
+    /// var id = OtlpProto.KeyValue()
+    /// id.key = "Id"
+    /// id.value = OtlpProto.AnyValue()
+    /// id.value!.value = .IntValue(7)
+    /// let bytes = Otlp.logs([LogRecord(level: .Info, name: "", message: "m", fields: [])], resource: Resource([]), observed: 1, attributes: [[id]])
+    /// let read = try! OtlpProto.ExportLogsServiceRequest.parse(bytes)
+    /// assert(read.resourceLogs[0].scopeLogs[0].logRecords[0].attributes == [id])
+    /// ```
+    public static fn logs(
+        _ records: LogRecord[:], resource: Resource, observed: Int, limits: LogRecordLimits = LogRecordLimits(), attributes: OtlpProto.KeyValue[][:] = []
+    ) -> U8[] {
         var w = ProtoWriter()
         w.beginLengthDelimited(1)
         Otlp.resource(&w, 1, resource)
@@ -100,9 +115,9 @@ public struct Otlp {
             scopes.append(record.name)
             w.beginLengthDelimited(2)
             Otlp.scope(&w, record.name, "")
-            for each in records {
+            for (i, each) in records.enumerated() {
                 if each.name == record.name {
-                    Otlp.log(&w, each, observed, limits)
+                    Otlp.log(&w, each, observed, limits, i < attributes.count ? attributes[i] : [])
                 }
             }
 
@@ -429,7 +444,7 @@ public struct Otlp {
 
     // ---- Logs ----------------------------------------------------------------
 
-    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int, _ limits: LogRecordLimits) {
+    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int, _ limits: LogRecordLimits, _ attributes: OtlpProto.KeyValue[]) {
         w.beginLengthDelimited(2)
         var time = observed
         if let stamped = record.time {
@@ -474,6 +489,20 @@ public struct Otlp {
 
             kept += 1
             Otlp.keyValue(&w, 6, KeyValue(f.key, limits.cut(f.value)))
+        }
+
+        for attribute in attributes {
+            if kept >= limits.attributeCount {
+                dropped += 1
+                continue
+            }
+
+            kept += 1
+            if limits.attributeValueLength == none {
+                attribute.serialize(field: 6, into: &w)
+            } else {
+                limits.cut(attribute).serialize(field: 6, into: &w)
+            }
         }
 
         if dropped > 0 {

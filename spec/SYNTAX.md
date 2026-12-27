@@ -1980,6 +1980,10 @@ subscript(key: Key) -> Value? {
 }
 ```
 
+What it yields may be what another such subscript gives, or a part of it:
+`modify { yield &map[key] }` lends the value where `map` keeps it, and copies
+nothing.
+
 It yields once, as a statement of its body — not in a branch or a loop —
 and does not `return` (S3669). A compound assignment goes through it
 (`d[k]! += 1`, `d[k]!.count -= 1`), its right side evaluated before the

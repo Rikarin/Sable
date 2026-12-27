@@ -2576,6 +2576,9 @@ fn digest(_ b: Bencher, _ size: Int) {
 A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
 
 - `assert`, `assertEqual`, `assertEqualText` and `fail` end it, saying why.
+  Two texts of several lines, a snapshot's too, are shown as the lines that
+  differ and three either side: a mark says how many equal ones are left out,
+  and which, and a last line with no line break is said to have none.
   `expect(condition)` fails it and goes on, so that one run says all that does
   not hold; `require(condition)` fails it and ends it, and `require(optional)`
   gives the value there is. Both say what the condition was written as and

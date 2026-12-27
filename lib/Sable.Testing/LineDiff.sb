@@ -1,0 +1,249 @@
+module Sable.Testing
+
+import Sable.Collections
+import Sable.Math
+import Sable.Text
+
+// How two texts differ, line by line, as a failed test says it.
+
+// How many lines equal in both are shown on either side of a change.
+let contextLines = 3
+
+// Past so many lines gone and come, the lines from the first change to the
+// last are said to differ as a whole: finding which of them are equal takes
+// memory by the square of the changes.
+let mostChanges = 1000
+
+// How many lines a report has at most.
+let mostReported = 400
+
+/// A diff of two lists of lines: '-' for the left's, '+' for the right's,
+/// ' ' for lines both have, by the shortest edit between them. Of a long run
+/// of equal lines only those beside a change are shown, and how many are not.
+///
+/// ```sable
+/// assert(lineDiff(["a", "b"], ["a", "c"]) == "the text differs (-left +right)\n  a\n- b\n+ c")
+/// ```
+public fn lineDiff(_ left: String[], _ right: String[]) -> String {
+    return LineDiff(left, right, changes(from: left, to: right), shown: { $0 }).report()
+}
+
+// The same of two texts, whose line breaks are of their lines: a last line
+// with none is said to have none, and where lines differ in nothing else the
+// breaks are written out.
+fn textDiff(_ left: String, _ right: String) -> String {
+    let old = linesWithBreaks(left)
+    let new = linesWithBreaks(right)
+    let runs = changes(from: old, to: new)
+    var gone = Set<String>()
+    for run in runs {
+        for i in run.old where old[i].hasSuffix("\n") {
+            gone.insert(withoutBreak(old[i]))
+        }
+    }
+
+    let byBreak = runs.contains { run in
+        run.new.contains { new[$0].hasSuffix("\n") && gone.contains(withoutBreak(new[$0])) }
+    }
+
+    return LineDiff(old, new, runs, shown: { (line) in
+        let text = withoutBreak(line).replacing("\r", with: "\\r")
+        if !line.hasSuffix("\n") {
+            return text + "\n\\ no line break at the end"
+        }
+
+        return !byBreak ? text : text + (line.hasSuffix("\r\n") ? "\\r\\n" : "\\n")
+    }).report()
+}
+
+fn linesWithBreaks(_ text: String) -> String[] {
+    var lines = text.split('\n')
+    let last = lines.removeLast()
+    lines = lines.map { $0 + "\n" }
+    if !last.isEmpty {
+        lines.append(last)
+    }
+
+    return lines
+}
+
+fn withoutBreak(_ line: String) -> String {
+    return line.hasSuffix("\n") ? line.trimmingSuffix("\n").trimmingSuffix("\r") : line
+}
+
+// Lines of the left's that are not in the right, and those in their place.
+struct LineChange {
+    var old: Range<Int>
+    var new: Range<Int>
+}
+
+// The changes that make the left's lines the right's, in order: Myers's
+// shortest edit, of what is between the lines both begin and end with.
+fn changes(from old: String[], to new: String[]) -> LineChange[] {
+    var head = 0
+    while head < old.count && head < new.count && old[head] == new[head] {
+        head += 1
+    }
+
+    var tail = 0
+    while tail < old.count - head && tail < new.count - head && old[old.count - tail - 1] == new[new.count - tail - 1] {
+        tail += 1
+    }
+
+    let n = old.count - head - tail
+    let m = new.count - head - tail
+    if n == 0 && m == 0 {
+        return []
+    }
+
+    let whole = [LineChange { old: head..<head + n, new: head..<head + m }]
+    if n == 0 || m == 0 {
+        return whole
+    }
+
+    // furthest[k + middle]: how many of the left's lines the furthest edit on
+    // the diagonal k, of so many steps, is past. Kept of each step before.
+    let most = min(n + m, mostChanges)
+    let middle = most + 1
+    var furthest = Int[](repeating: 0, count: 2 * most + 3)
+    var steps: Int[][] = []
+
+    // Whether the step to the diagonal k is a line come: down, not across.
+    fn isDown(_ k: Int, _ d: Int, _ before: (Int) -> Int) -> Bool => k == -d || (k != d && before(k - 1) < before(k + 1))
+
+    var found = false
+    for d in 0...most {
+        // Of the diagonals -d to d.
+        steps.append(furthest[middle - d..<middle + d + 1].toArray())
+        var k = -d
+        while k <= d && !found {
+            var x = isDown(k, d, { furthest[$0 + middle] }) ? furthest[k + 1 + middle] : furthest[k - 1 + middle] + 1
+            while x < n && x - k < m && old[head + x] == new[head + x - k] {
+                x += 1
+            }
+
+            furthest[k + middle] = x
+            found = x >= n && x - k >= m
+            k += 2
+        }
+
+        if found {
+            break
+        }
+    }
+
+    if !found {
+        return whole
+    }
+
+    // Back along the edit, a line gone or come at each step.
+    var runs: LineChange[] = []
+    var x = n
+    var y = m
+    var d = steps.count - 1
+    while d > 0 {
+        let before = steps[d]
+        let from = d
+        let k = x - y
+        let down = isDown(k, d, { before[$0 + from] })
+        let oldX = before[(down ? k + 1 : k - 1) + d]
+        let oldY = oldX - (down ? k + 1 : k - 1)
+        let gone = head + oldX..<head + oldX + (down ? 0 : 1)
+        let come = head + oldY..<head + oldY + (down ? 1 : 0)
+        if let last = runs.last, last.old.lowerBound == gone.upperBound && last.new.lowerBound == come.upperBound {
+            runs[runs.count - 1] = LineChange { old: gone.lowerBound..<last.old.upperBound, new: come.lowerBound..<last.new.upperBound }
+        } else {
+            runs.append(LineChange { old: gone, new: come })
+        }
+
+        x = oldX
+        y = oldY
+        d -= 1
+    }
+
+    return runs.reversed().toArray()
+}
+
+final class LineDiff {
+    let old: String[]
+    let new: String[]
+    let runs: LineChange[]
+    let shown: (String) -> String
+    let text: TextBuilder = TextBuilder()
+    var lines: Int = 0
+
+    init(_ old: String[], _ new: String[], _ runs: LineChange[], shown: @escaping (String) -> String) {
+        self.old = old
+        self.new = new
+        self.runs = runs
+        self.shown = shown
+    }
+
+    fn report() -> String {
+        text.append("the text differs (-left +right)")
+        var x = 0
+        var y = 0
+        for (i, run) in runs.enumerated() {
+            if lines >= mostReported {
+                let left = runs[i...].map { $0.old.count + $0.new.count }.sum()
+                text.append("\n… and \(left) more lines")
+                return text.build()
+            }
+
+            equal(x..<run.old.lowerBound, y, after: i > 0, before: true)
+            changed("- ", old[run.old])
+            changed("+ ", new[run.new])
+            x = run.old.upperBound
+            y = run.new.upperBound
+        }
+
+        equal(x..<old.count, y, after: !runs.isEmpty, before: false)
+        return text.build()
+    }
+
+    // Lines both have, the right's from 'other' on: those after a change and
+    // before the next, and how many are between.
+    fn equal(_ range: Range<Int>, _ other: Int, after: Bool, before: Bool) {
+        let first = after ? contextLines : 0
+        let last = before ? contextLines : 0
+        // The mark would take the place of a single line.
+        if range.count <= first + last + 1 {
+            for i in range {
+                line("  ", old[i])
+            }
+
+            return
+        }
+
+        let hidden = range.lowerBound + first..<range.upperBound - last
+        for i in range.lowerBound..<hidden.lowerBound {
+            line("  ", old[i])
+        }
+
+        let shift = other - range.lowerBound
+        let place = "\(hidden.lowerBound + 1) to \(hidden.upperBound)"
+        let moved = shift == 0 ? "" : ", the right's \(hidden.lowerBound + shift + 1) to \(hidden.upperBound + shift)"
+        text.append("\n… \(hidden.count) equal lines, \(place)\(moved)")
+        lines += 1
+        for i in hidden.upperBound..<range.upperBound {
+            line("  ", old[i])
+        }
+    }
+
+    fn changed(_ sign: String, _ all: String[:]) {
+        for (i, one) in all.enumerated() {
+            if i >= mostReported / 2 {
+                text.append("\n\(sign)… and \(all.count - i) more")
+                lines += 1
+                return
+            }
+
+            line(sign, one)
+        }
+    }
+
+    fn line(_ sign: String, _ line: String) {
+        text.append("\n\(sign)\(shown(line))")
+        lines += 1
+    }
+}

@@ -484,6 +484,11 @@ struct SyslogFailure: Sendable {
 /// or it fails, as with a server that takes a connection and reads nothing.
 /// The connection is then dropped, and the batch tried again on another.
 ///
+/// Over UDP an event longer than a datagram may be is cut to fit, as RFC 5424
+/// allows (§6.1), and `SelfLog` says so: its message is cut at the end, its
+/// structured data left out where that alone takes half of the room or more.
+/// Where a send fails, the events sent before it are not sent again.
+///
 /// Over TCP a connection is kept from one batch to the next, and made again
 /// where the server has closed it. Syslog has no acknowledgment: what was
 /// written just before a server went away, or is on its way as it does, is
@@ -541,7 +546,8 @@ public final class SyslogSink: LogEventSink {
 
         if let error = failure.error {
             if isOver, let most = timeout {
-                throw LogSinkError("syslog \(server): the server did not take them within \(most)")
+                let reason = "syslog \(server): the server did not take them within \(most)"
+                throw error.again.map { LogSinkError(reason, again: $0, refused: 0) } ?? LogSinkError(reason)
             }
 
             throw error
@@ -549,22 +555,28 @@ public final class SyslogSink: LogEventSink {
     }
 
     fn send(_ batch: LogEvent[]) async throws(LogSinkError) {
-        let host = Platform.hostName
-        let process = Runtime.processId()
-        do {
-            if transport == .Udp {
+        if transport == .Udp {
+            var sent = 0
+            do {
                 let socket = try UdpSocket.bind(SocketAddress(server.ip.family == .V4 ? .v4Any : .v6Any, port: 0))
                 defer {
                     socket.close()
                 }
 
-                for event in batch {
-                    try await socket.send(SyslogSink.message(event, facility: facility, host: host, application: application, process: process).utf8.toArray(), to: server)
+                while sent < batch.count {
+                    try await send(batch[sent], socket)
+                    sent += 1
                 }
-
-                return
+            } catch {
+                throw .notTaken("syslog \(server): \(error.description())", from: sent, of: batch.count)
             }
 
+            return
+        }
+
+        let host = Platform.hostName
+        let process = Runtime.processId()
+        do {
             var framed: U8[] = []
             for event in batch {
                 let bytes = SyslogSink.message(event, facility: facility, host: host, application: application, process: process).utf8.toArray()
@@ -576,6 +588,49 @@ public final class SyslogSink: LogEventSink {
         } catch {
             throw LogSinkError("syslog \(server): \(error.description())")
         }
+    }
+
+    // The most bytes a datagram is cut to, the next where the system takes no
+    // more than that: the most of IPv4, macOS' limit unless it is changed
+    // (net.inet.udp.maxdgram), and what every receiver takes (RFC 5426 §3.2).
+    static let datagrams: Int[] = [65_507, 9216, 1180]
+
+    // The event as a datagram, cut where it is too long for one.
+    fn send(_ event: LogEvent, _ socket: UdpSocket) async throws(IoError) {
+        let head = SyslogSink.head(event, facility: facility, host: Platform.hostName, application: application, process: Runtime.processId(), data: true)
+        let text = SyslogSink.text(event)
+        let whole = (head + text).utf8.toArray()
+        var bytes = whole
+        for most in SyslogSink.datagrams {
+            do {
+                try await socket.send(bytes, to: server)
+                return
+            } catch .MessageTooLong { }
+
+            if whole.count > most {
+                let bare = head.utf8.count * 2 < most
+                    ? head
+                    : SyslogSink.head(event, facility: facility, host: Platform.hostName, application: application, process: Runtime.processId(), data: false)
+                bytes = SyslogSink.cut((bare + text).utf8.toArray(), to: most)
+                SelfLog.write("syslog \(server): an event of \(whole.count) bytes is cut to \(bytes.count), as a datagram takes no more")
+            }
+        }
+
+        try await socket.send(bytes, to: server)
+    }
+
+    // The bytes of a text cut to so many, or to the character's start before.
+    static fn cut(_ bytes: U8[], to most: Int) -> U8[] {
+        if bytes.count <= most {
+            return bytes
+        }
+
+        var end = most
+        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+
+        return bytes[0..<end].toArray()
     }
 
     // The bytes written to the connection kept, or to one made. One whose
@@ -617,6 +672,11 @@ public final class SyslogSink: LogEventSink {
 
     /// The RFC 5424 message of the event.
     public static fn message(_ event: LogEvent, facility: Int, host: String, application: String, process: Int) -> String {
+        return SyslogSink.head(event, facility: facility, host: host, application: application, process: process, data: true) + SyslogSink.text(event)
+    }
+
+    // What is before the message's text, its structured data in it or not.
+    static fn head(_ event: LogEvent, facility: Int, host: String, application: String, process: Int, data isGiven: Bool) -> String {
         let severity = match event.level {
             case .Trace    => 7
             case .Debug    => 7
@@ -627,7 +687,7 @@ public final class SyslogSink: LogEventSink {
         }
 
         let data = TextBuilder()
-        if !event.properties.isEmpty {
+        if isGiven && !event.properties.isEmpty {
             data.append("[meta@32473")
             for property in event.properties {
                 data.append(" ")
@@ -644,6 +704,12 @@ public final class SyslogSink: LogEventSink {
 
         let text = TextBuilder("<\(facility * 8 + severity)>1 " + SyslogSink.time(event.timestamp) + " " + SyslogSink.field(host) + " " + SyslogSink.field(application))
         text.append(" \(process) " + ClefFormatter.eventId(event.template.text) + " " + data.build() + " ")
+        return text.build()
+    }
+
+    // The message's text, the error after it, on one line.
+    static fn text(_ event: LogEvent) -> String {
+        let text = TextBuilder()
         event.template.writeLine(event.properties, format: "l", into: text)
         if let error = event.error {
             LogText.write("\n" + error.description(), into: text)

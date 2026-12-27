@@ -436,6 +436,41 @@ fn aSyslogConnectionTheServerClosedIsMadeAgain() async throws {
     listener.close()
 }
 
+// An event too long for a datagram is cut, and those beside it are sent once
+// each (#4131).
+@test(arguments: [("a", "big {Body:l}"), ("\u{20AC}", "big {Body:l}"), ("a", "small {Other}")])
+fn aLongEventIsCutToADatagram(_ letter: String, _ template: String) async throws {
+    let server = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    // Room for the three at once.
+    try server.setReceiveBufferSize(1_000_000)
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    var received: String[] = []
+    let long = event(template, at: 0, [LogProperty("Body", .Text(letter.repeated(70_000))), LogProperty("Other", .Text("x"))])
+    let sink = SyslogSink(server.localAddress)
+    try await sink.emit([event("before", at: 0), long, event("after", at: 0)])
+    for _ in 0..<3 {
+        let bytes = try await server.receive().bytes
+        expect(bytes.count <= 65_507)
+        received.append(try String.fromUtf8(bytes))
+    }
+
+    SelfLog.disable()
+    expect(received[0].hasSuffix(" - before") && received[2].hasSuffix(" - after"))
+    if template.hasPrefix("big") {
+        expect(received[1].contains(" - big " + letter.repeated(100)) && received[1].hasSuffix(letter), "\(received[1].count)")
+    } else {
+        expect(received[1].hasSuffix(" - small x"), "\(received[1].count)")
+    }
+
+    let lines = said.withLock { $0 }
+    expect(!lines.isEmpty && lines[0].contains("is cut to"), "\(lines)")
+    server.close()
+}
+
 // Each event is a line of its own, to a file as to the console, whether or
 // not its formatter ends one.
 @test

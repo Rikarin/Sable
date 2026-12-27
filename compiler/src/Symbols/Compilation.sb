@@ -936,6 +936,7 @@ public final class Compilation {
 
     fn declareMember(_ member: SyntaxNode, _ container: Symbol) {
         checkNonisolated(member, container)
+        checkAbstract(member, container)
         if let declaration = StructDeclarationSyntax.cast(member) {
             declareType(
                 member,
@@ -3136,6 +3137,58 @@ public final class Compilation {
         var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, "'nonisolated' does not apply to \(why)")
         diagnostic.fixes = [DiagnosticFix("Remove 'nonisolated'", [TextChange(TextSpan(start: modifier.span.start, length: modifier.fullSpan.end - modifier.span.start), "")])]
         reportDeclaration(diagnostic, tree)
+    }
+
+    /// Reports an 'abstract' where no subclass gives what it leaves out: on
+    /// anything but a class, and a member of an 'abstract' class that a
+    /// subclass can override (S1016, #2649).
+    fn checkAbstract(_ member: SyntaxNode, _ container: Symbol) {
+        guard let modifiers = Compilation.modifiersOf(member), let modifier = modifiers.toArray().first(where: { $0.kind == SableKind.AbstractKeyword.raw }),
+            let why = Compilation.notLeftToSubclasses(member, modifiers, container) else {
+            return
+        }
+
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, "'abstract' does not apply to \(why)")
+        diagnostic.fixes = [DiagnosticFix("Remove 'abstract'", [TextChange(TextSpan(start: modifier.span.start, length: modifier.fullSpan.end - modifier.span.start), "")])]
+        reportDeclaration(diagnostic, currentScope?.tree)
+    }
+
+    /// Why no subclass gives what a declaration marked 'abstract' leaves
+    /// out, or none where one does.
+    static fn notLeftToSubclasses(_ member: SyntaxNode, _ modifiers: SyntaxTokenList, _ container: Symbol) -> String? {
+        if ClassDeclarationSyntax.cast(member) != none {
+            return none
+        }
+
+        if InitDeclarationSyntax.cast(member) != none {
+            return "an initializer: a subclass declares its own, which each does where it is 'required'"
+        }
+
+        // The parser has refused an operator's.
+        if FunctionDeclarationSyntax.cast(member) == none && FieldDeclarationSyntax.cast(member) == none && SubscriptDeclarationSyntax.cast(member) == none {
+            return OperatorDeclarationSyntax.cast(member) != none ? none : "this declaration: it marks a class, and the members its subclasses give"
+        }
+
+        guard let type = (container as? ExtensionSymbol)?.extendedType.originalDefinition ?? (container as? NamedTypeSymbol) else {
+            return "a declaration of no type: only a member of an 'abstract' class is left to its subclasses"
+        }
+
+        if type.typeKind == .Protocol {
+            return container is ExtensionSymbol ? "what an extension of a protocol gives: write the requirement in '\(type.name)'" : "a requirement: it has no body as it is, and what conforms to '\(type.name)' gives it"
+        }
+
+        // One that has no part in the vtable was told so (checkDispatched).
+        let isStatic = Symbol.hasModifier(modifiers, .StaticKeyword)
+        if type.typeKind == .Class, !isStatic, let ext = container as? ExtensionSymbol, !ext.isAtHome || Compilation.isConstrained(ext) {
+            return none
+        }
+
+        if type.typeKind != .Class || !type.isAbstract {
+            let fix = type.typeKind == .Class ? ": make it an 'abstract class', or give the member a body" : ", which has no subclasses to give it: write its body"
+            return "a member of '\(type.name)'\(fix)"
+        }
+
+        return isStatic ? "a static member: it is called on the class named, and no subclass overrides it" : none
     }
 
     /// Why a member is no actor's without 'nonisolated' either, or none

@@ -190,6 +190,13 @@ class Benchmark:
         self.errors = {}  # language -> what went wrong
         self.unsupported = {}  # language -> what its port needs and this system has not
 
+    def unmeasured(self):
+        """The languages whose time is less than the system can tell, each with which time."""
+        for what, times in (("an operation", self.ns), ("the whole process", self.whole)):
+            for language, time in times.items():
+                if time is None:
+                    yield language, f"the processor time of {what} is less than the step this system counts it in"
+
     @property
     def key(self):
         return f"{self.group}/{self.name}"
@@ -326,7 +333,7 @@ class Runner:
             except Failure as failure:
                 benchmark.errors[language] = str(failure)
                 continue
-            benchmark.ns[language] = statistics.median(samples)
+            benchmark.ns[language] = middle(samples)
             if benchmark.has_wall:
                 benchmark.wall[language] = statistics.median(walls)
             if allocated is not None:
@@ -353,7 +360,14 @@ class Runner:
                     benchmark.errors.setdefault(language, f"failed ({code})")
                     continue
                 times.setdefault(language, []).append(milliseconds)
-        benchmark.whole = {language: statistics.median(each) for language, each in times.items()}
+        benchmark.whole = {language: middle(each) for language, each in times.items()}
+
+
+def middle(times):
+    """Their median, or None where that is 0. No work takes no processor time:
+    the system then counts it in steps longer than what was timed (Windows'
+    are of 15.6 ms), and says 0 of most of the runs or of them all."""
+    return statistics.median(times) or None
 
 
 def duration(ns):
@@ -378,7 +392,7 @@ def count(number):
 
 
 def ratio(values, language):
-    if "sable" in values and values.get(language, 0) > 0:
+    if values.get("sable") is not None and (values.get(language) or 0) > 0:
         return values["sable"] / values[language]
     return None
 
@@ -396,14 +410,18 @@ def table(benchmarks, languages, values, show, columns, extra=(), least=0):
         each = values(benchmark)
         row = [benchmark.title]
         for language in ["sable", *languages]:
-            row.append(show(each[language]) if language in each else benchmark.errors.get(language, "—"))
+            if language not in each:
+                row.append(benchmark.errors.get(language, "—"))
+            else:
+                row.append("not measured" if each[language] is None else show(each[language]))
         for language in languages:
             value = ratio(each, language)
             row.append("—" if value is None else f"{value:.2f}×")
         row += [cell(benchmark) for _, cell in extra]
         rows.append(row)
         ordered = ["sable", *languages]
-        fastest = min(each.values()) if len(each) > 1 else None
+        known = [value for value in each.values() if value is not None]
+        fastest = min(known) if len(known) > 1 else None
         best.append([i + 1 for i, language in enumerate(ordered) if fastest is not None and each.get(language) == fastest])
     means = ["geometric mean", *[""] * (1 + len(languages))]
     for language in languages:
@@ -873,7 +891,8 @@ def main():
         f"Processor time an operation, warm: the median of up to {arguments.samples} samples of {arguments.sample_ms} ms or an iteration, "
         f"after {arguments.warm_up_ms} ms of warm-up, measured the same way in each language. 'vs' is Sable's time over the other's, "
         "so under 1 Sable is faster. "
-        "A dash is a benchmark with no port in that language, or one this system has not what it needs for."
+        "A dash is a benchmark with no port in that language, or one this system has not what it needs for; "
+        "'not measured' is a time shorter than the system can tell."
     )
     print("; ".join(about) + f"\n{notes}")
     heading = "## Sable against .NET, Rust, C and Go" + (f" ({shard} of {shards})" if shards > 1 else "")
@@ -913,12 +932,14 @@ def main():
         left_out = Benchmark(folder)
         left_out.errors["sable"] = why
         benchmarks.append(left_out)
-    if missing := [(b, language, what) for b in benchmarks for language, what in b.unsupported.items()]:
+    missing = [(b, language, what) for b in benchmarks for language, what in b.unsupported.items()]
+    missing += [(b, language, what) for b in [*benchmarks, *startup] for language, what in b.unmeasured()]
+    if missing:
         page += ["", "### Not measured", ""]
         print("\nNot measured")
         for b, language, what in missing:
-            print(f"{b.key} ({LANGUAGES[language]}): {what}")
-            page.append(f"- `{b.key}` ({LANGUAGES[language]}): {what}")
+            print(f"{b.key} ({LANGUAGES.get(language, 'Sable')}): {what}")
+            page.append(f"- `{b.key}` ({LANGUAGES.get(language, 'Sable')}): {what}")
     failures = [(b, language, what) for b in [*benchmarks, *startup] for language, what in b.errors.items()]
     if failures:
         page += ["", "### Failures", ""]

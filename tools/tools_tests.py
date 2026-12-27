@@ -6,8 +6,9 @@ what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
-a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; and what
-tools/conformance/http/run.py makes of a report with nothing in it.
+a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
+tools/conformance/http/run.py makes of a report with nothing in it; and what
+tools/bench/compare.py makes of a time the system measures as 0.
 
     python -I tools/tools_tests.py
 """
@@ -47,6 +48,7 @@ baseline = load("selfhost/baseline.py")
 lsp_bench = load("lsp-bench.py")
 select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
+compare = load("bench/compare.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -561,6 +563,53 @@ class AGrpcClientThatEndsEarly(unittest.TestCase):
         result, said = self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 134)
         self.assertEqual(result, 1)
         self.assertIn("the client ended with 134 after its last case", said)
+
+
+class ATimeTheSystemMeasuresAsNothing(unittest.TestCase):
+    """#6485: processor time that moves in steps longer than the benchmark."""
+
+    # Eight samples of 6 ms, by a clock that moves every 15.6 ms.
+    TICKS = [0.0, 0.0, 15_625_000.0, 0.0, 0.0, 15_625_000.0, 0.0, 0.0]
+
+    def measured(self, sable, dotnet):
+        benchmark = compare.Benchmark(pathlib.Path("library/small"))
+        benchmark.ports["dotnet"] = pathlib.Path("small.cs")
+        runner = compare.Runner({"sable": "sable", "dotnet": "dotnet"}, pathlib.Path("."), mock.MagicMock())
+        with (
+            mock.patch.object(runner, "sable", return_value=(sable, sable, (64, 1), "same")),
+            mock.patch.object(runner, "port", return_value=(dotnet, dotnet, (128, None), "same")),
+        ):
+            runner.measure(benchmark)
+        return benchmark
+
+    def test_it_is_not_a_time_of_0(self):
+        for sable, dotnet, row in (
+            (self.TICKS, [8e6] * 8, ["small", "not measured", "8 ms", "—"]),
+            ([8e6] * 8, self.TICKS, ["small", "8 ms", "not measured", "—"]),
+            ([4e6] * 8, [8e6] * 8, ["small", "4 ms", "8 ms", "0.50×"]),
+        ):
+            with self.subTest(row=row):
+                benchmark = self.measured(sable, dotnet)
+                rows, best = compare.table([benchmark], ["dotnet"], lambda b: b.ns, compare.duration, "")
+                self.assertEqual(rows[1], row)
+                self.assertEqual(best, [[1]] if "0.50×" in row else [[]])
+                self.assertEqual(rows[2][-1], "0.50× of 1" if "0.50×" in row else "—")
+
+    def test_it_is_named_with_the_reason_and_its_memory_kept(self):
+        benchmark = self.measured(self.TICKS, [8e6] * 8)
+        self.assertEqual([language for language, _ in benchmark.unmeasured()], ["sable"])
+        self.assertEqual(benchmark.bytes, {"sable": 64, "dotnet": 128})
+
+    def test_nor_is_a_whole_process(self):
+        benchmark = compare.Benchmark(pathlib.Path("library/startup"))
+        runner = compare.Runner({"sable": "sable"}, pathlib.Path("."), mock.MagicMock())
+        with (
+            mock.patch.object(runner, "executable", return_value=["startup"]),
+            mock.patch.object(compare, "run_timed", return_value=(0, 0.0)),
+        ):
+            runner.whole(benchmark)
+        self.assertEqual(benchmark.whole, {"sable": None})
+        self.assertEqual(len(list(benchmark.unmeasured())), 1)
 
 
 class AnHttpReportWithNothingInIt(unittest.TestCase):

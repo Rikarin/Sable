@@ -22,7 +22,12 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
+using System.Text;
 
+// A pipe is given the console's code page on Windows otherwise, and what that
+// has not as '?'.
+Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 CultureInfo.CurrentCulture = CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
 if (args.Length == 0) {
     foreach (var each in Assembly.GetExecutingAssembly().GetTypes().OrderBy(static t => t.Name, StringComparer.Ordinal)) {
@@ -70,7 +75,8 @@ long Option(string option, long otherwise) =>
 
 void Measure() {
     var warmUp = Option("--warm-up-ms", 100) * 1e6;
-    var sample = Option("--sample-ms", 10) * 1e6;
+    // As long as twenty steps of processor time, where that moves in steps.
+    var sample = Math.Max(Option("--sample-ms", 10) * 1e6, 20 * ProcessorTime.Step);
     var samples = Option("--samples", 20);
     var budget = Option("--budget-ms", 3000) * 1e6;
 
@@ -176,10 +182,63 @@ static class ProcessorTime {
     [DllImport("libc", EntryPoint = "clock_gettime")]
     static extern int GetTime(int clock, out TimeSpec time);
 
+    [DllImport("kernel32")]
+    static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32")]
+    static extern nint GetCurrentThread();
+
+    [DllImport("kernel32")]
+    static extern int QueryProcessCycleTime(nint process, out ulong cycles);
+
+    [DllImport("kernel32")]
+    static extern int QueryThreadCycleTime(nint thread, out ulong cycles);
+
+    /// <summary>
+    ///     The cycles Windows counts in a nanosecond, 0 where they are of no
+    ///     steady rate or it is another system: a processor's time stamp
+    ///     counter's, held against the clock, as Sable's runtime does.
+    /// </summary>
+    static readonly double CyclesPerNanosecond = OperatingSystem.IsWindows() ? CycleRate() : 0;
+
+    /// <summary>
+    ///     The nanoseconds processor time moves by at a time where it is
+    ///     counted in ticks of the system's clock, 15.6 ms on Windows; else 0.
+    /// </summary>
+    public static double Step => OperatingSystem.IsWindows() && CyclesPerNanosecond == 0 ? 15_625_000 : 0;
+
+    static double CycleRate() {
+        // Bit 8 says that the counter keeps its rate.
+        if (!X86Base.IsSupported || (uint)X86Base.CpuId(unchecked((int)0x80000000), 0).Eax < 0x80000007
+            || (X86Base.CpuId(unchecked((int)0x80000007), 0).Edx & (1 << 8)) == 0) {
+            return 0;
+        }
+
+        // A thread that is kept from running is counted fewer cycles than the
+        // clock's time has, never more: the most of a few turns is the rate.
+        double most = 0;
+        for (var turn = 0; turn < 10; turn++) {
+            if (QueryThreadCycleTime(GetCurrentThread(), out var first) == 0) {
+                return 0;
+            }
+
+            var begun = Stopwatch.GetTimestamp();
+            while (Stopwatch.GetElapsedTime(begun).TotalMilliseconds < 1) {
+            }
+
+            _ = QueryThreadCycleTime(GetCurrentThread(), out var last);
+            most = Math.Max(most, (last - first) / Stopwatch.GetElapsedTime(begun).TotalNanoseconds);
+        }
+
+        return most;
+    }
+
     public static double Nanoseconds {
         get {
             if (OperatingSystem.IsWindows()) {
-                return Environment.CpuUsage.TotalTime.TotalNanoseconds;
+                return CyclesPerNanosecond > 0 && QueryProcessCycleTime(GetCurrentProcess(), out var cycles) != 0
+                    ? cycles / CyclesPerNanosecond
+                    : Environment.CpuUsage.TotalTime.TotalNanoseconds;
             }
 
             // CLOCK_PROCESS_CPUTIME_ID, as Sable's runtime has it.

@@ -344,23 +344,69 @@ final class UnusedLocalLint: Lint {
                     continue
                 }
 
-                // Every binding of it prefixed: the alternatives of a case
-                // each name it (#1099).
                 let message = "\(what) '\(local.name)' is never read; use '_' for a value nobody needs"
-                var changes: TextChange[] = []
-                for declaration in declarations {
-                    if let name = BodyFacts.nameToken(declaration, local.name) {
-                        changes.append(TextChange(TextSpan(start: name.span.start, length: 0), "_"))
-                    }
-                }
-
-                if changes.count == declarations.count {
-                    context.report(declarations[0], message, LintContext.fix("Prefix '\(local.name)' with '_'", changes))
+                if let fix = UnusedLocalLint.fix(local, body.body.syntax) {
+                    context.report(declarations[0], message, fix)
                 } else {
                     context.report(declarations[0], message)
                 }
             }
         }
+    }
+
+    /// The edits that say that a local is not needed: every binding of it
+    /// prefixed, as the alternatives of a case each name it (#1099). Where the
+    /// name also says what is read, that stays (#2688): 'if let x' is 'if x !=
+    /// none', and the field 'y' of '{ x, y }' is matched as 'y: _'. None where
+    /// no edit is known to leave the program as it was.
+    static fn fix(_ local: LocalSymbol, _ body: SyntaxNode) -> DiagnosticFix? {
+        var title = "Prefix '\(local.name)' with '_'"
+        var changes: TextChange[] = []
+        var prefixes = false
+        for declaration in local.declarations {
+            guard let name = BodyFacts.nameToken(declaration, local.name) else {
+                return none
+            }
+
+            if let condition = UnusedLocalLint.conditionReading(name) {
+                // The binding took the value, which a test does not.
+                if condition.declarator.typeAnnotation != none || Copyability.isNoncopyable(local.type) {
+                    return none
+                }
+
+                title = "Use '\(name.text) != none'"
+                changes.append(TextChange(condition.node.span, "\(name.text) != none"))
+            } else if let parent = name.parent, let field = FieldPatternSyntax.cast(parent), field.colonToken == none {
+                title = "Match '\(name.text)' with '_'"
+                changes.append(TextChange(TextSpan(start: name.span.end, length: 0), ": _"))
+            } else {
+                prefixes = true
+                changes.append(TextChange(TextSpan(start: name.span.start, length: 0), "_"))
+            }
+        }
+
+        // Another '_x' that the body names would be hidden, or declared twice.
+        if prefixes && body.descendantTokens().contains(where: { $0.text == "_" + local.name }) {
+            return none
+        }
+
+        return LintContext.fix(title, changes)
+    }
+
+    /// The condition a name is all of, 'if let x', 'guard let x' or 'while
+    /// let x', which reads the 'x' around it too.
+    static fn conditionReading(_ name: SyntaxToken) -> OptionalBindingConditionSyntax? {
+        for around in BodyFacts.ancestorsAndSelf(name.parent) {
+            if let condition = OptionalBindingConditionSyntax.cast(around) {
+                return condition.declarator.initializer == none ? condition : none
+            }
+
+            if StatementSyntax.cast(around) != none {
+                return none
+            }
+        }
+
+        return none
     }
 }
 

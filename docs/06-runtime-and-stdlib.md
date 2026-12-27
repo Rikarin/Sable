@@ -4668,7 +4668,8 @@ $row
   Serilog's settings shape (`MinimumLevel`, `Enrich`, `Properties`,
   `Filter`, `Destructure`, `WriteTo` with a sink's `Name` and `Args`) from any
   configuration source, JSON or TOML; `LogSettings` names the sinks and
-  enrichers it knows. A host's `useLogPipeline()` makes the pipeline from
+  enrichers it knows. A key or an argument that nothing reads is an error, as
+  a misspelled one is. A host's `useLogPipeline()` makes the pipeline from
   its configuration, follows `MinimumLevel` on reload, and closes it once
   stopped, or where the host is not run after all
   (`ApplicationBuilder.onAbandoned`: its build failed, or it was disposed),

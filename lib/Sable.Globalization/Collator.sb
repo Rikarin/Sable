@@ -468,11 +468,12 @@ public struct Collator {
         }
 
         var i = 0
+        var state = JoinState()
         while i < codes.count {
             if numeric && isNumber(codes[i]) {
                 i = addNumber(codes, i, into: &all)
             } else {
-                i = addLongest(&codes, i, tailored, into: &all)
+                i = addLongest(&codes, i, tailored, &state, into: &all)
             }
         }
 
@@ -556,59 +557,108 @@ fn placed(_ element: Int, _ moves: CollationMove[]) -> Int {
     return element
 }
 
+/// A run of marks, in the order normalization gives them: by class. Of each
+/// class, only the first mark that no string has taken can go on a string
+/// from before it, as it blocks the others (S2.1.1): the marks taken are
+/// always a class's first ones. Kept so that a run is read once, however
+/// many of its marks begin strings themselves.
+struct MarkRun {
+    /// Where the marks after the run begin.
+    var end: Int = 0
+    var count: Int = 0
+
+    /// The first mark not taken of each class there is, and the class's end.
+    /// Unicode has 54 classes of marks.
+    var heads: Int[64] = Int[64](repeating: 0)
+    var ends: Int[64] = Int[64](repeating: 0)
+
+    init(_ codes: Int[], _ start: Int) {
+        var at = start
+        var last = 0
+        while at < codes.count {
+            let mark = codes[at] < 0 ? last : Char.fromCodePoint(codes[at])!.canonicalCombiningClass
+            if mark == 0 {
+                break
+            }
+
+            if mark != last {
+                heads[count] = at
+                count += 1
+                last = mark
+            }
+
+            at += 1
+            ends[count - 1] = at
+        }
+
+        end = at
+    }
+}
+
+/// What is kept from one string of a text to the next: the run of marks
+/// last looked at, and the strings of the last code point that had any, which
+/// a run of one mark asks for again and again.
+struct JoinState {
+    var marks: MarkRun? = none
+    var code: Int = -1
+    var strings: CollationString[] = []
+}
+
 /// The elements of the longest string from the place on; where the next
-/// begins. Marks a longer string takes from further on are taken out.
-fn addLongest(_ codes: inout Int[], _ start: Int, _ tailored: [Int: CollationString[]], into all: inout Int[]) -> Int {
-    // The strings that begin with the code point, the collation's own before
-    // the root's.
-    var strings = tailored[codes[start]] ?? []
-    for s in rootContractions(codes[start]) {
-        strings.append(s)
+/// begins. Marks a longer string takes from further on become -1, which has
+/// no elements of its own.
+fn addLongest(_ codes: inout Int[], _ start: Int, _ tailored: [Int: CollationString[]], _ state: inout JoinState, into all: inout Int[]) -> Int {
+    if codes[start] < 0 {
+        return start + 1
     }
 
+    // The strings that begin with the code point, the collation's own before
+    // the root's.
+    if state.code != codes[start] {
+        state.code = codes[start]
+        state.strings = tailored[codes[start]] ?? []
+        for s in rootContractions(codes[start]) {
+            state.strings.append(s)
+        }
+    }
+
+    let strings = state.strings
     if strings.isEmpty {
         addRootElements(codes[start], into: &all)
         return start + 1
     }
 
-    // The code points matched so far, and the string they are.
-    var matched: Int[] = []
+    // The string matched so far, if any but the code point alone.
     var best: CollationString? = none
+    var end = start + 1
     for s in strings {
-        if s.codes.count > matched.count && startsAt(codes, start, s.codes) {
-            matched = s.codes
-            best = s
+        if best == none || s.codes.count > best!.codes.count {
+            if let after = endOfString(codes, start, s.codes) {
+                best = s
+                end = after
+            }
         }
     }
 
-    if best == none {
-        matched = [codes[start]]
-    }
-
-    let end = start + matched.count
     // Marks after it, each not blocked by one of as high a class before
     // it (S2.1.1 to S2.1.3).
-    var at = end
-    var lastClass = 0
-    while at < codes.count {
-        let mark = Char.fromCodePoint(codes[at])!.canonicalCombiningClass
-        if mark == 0 {
-            break
-        }
+    if end < codes.count && (state.marks != none && end < state.marks!.end || codes[end] >= 0 && Char.fromCodePoint(codes[end])!.canonicalCombiningClass != 0) {
+        var run = state.marks != none && end < state.marks!.end ? state.marks! : MarkRun(codes, end)
+        for g in 0..<run.count {
+            var at = run.heads[g] < end ? end : run.heads[g]
+            while at < run.ends[g] {
+                guard let found = longer(best, codes[at], strings) else {
+                    break
+                }
 
-        if lastClass < mark {
-            var longer = matched
-            longer.append(codes[at])
-            if let found = known(longer, strings) {
-                matched = longer
                 best = found
-                codes[at..<at + 1] = []
-                continue
+                codes[at] = -1
+                at += 1
+                run.heads[g] = at
             }
         }
 
-        lastClass = mark
-        at += 1
+        state.marks = run
     }
 
     if let found = best {
@@ -622,10 +672,12 @@ fn addLongest(_ codes: inout Int[], _ start: Int, _ tailored: [Int: CollationStr
     return end
 }
 
-/// The string of exactly the code points.
-fn known(_ codes: Int[], _ strings: CollationString[]) -> CollationString? {
+/// The string that goes on from the one matched, or from its first code
+/// point alone, with one more code point.
+fn longer(_ matched: CollationString?, _ last: Int, _ strings: CollationString[]) -> CollationString? {
+    let count = matched == none ? 1 : matched!.codes.count
     for s in strings {
-        if s.codes == codes {
+        if s.codes.count == count + 1 && s.codes[count] == last && (matched == none || endOfString(s.codes, 0, matched!.codes) != none) {
             return s
         }
     }
@@ -633,21 +685,23 @@ fn known(_ codes: Int[], _ strings: CollationString[]) -> CollationString? {
     return none
 }
 
-fn startsAt(_ codes: Int[], _ start: Int, _ wanted: Int[]) -> Bool {
-    if start + wanted.count > codes.count {
-        return false
-    }
-
-    var i = 0
-    while i < wanted.count {
-        if codes[start + i] != wanted[i] {
-            return false
+/// Where the code points wanted end, if they come next from the place on,
+/// but for marks that were taken.
+fn endOfString(_ codes: Int[], _ start: Int, _ wanted: Int[]) -> Int? {
+    var at = start
+    for code in wanted {
+        while at < codes.count && codes[at] < 0 {
+            at += 1
         }
 
-        i += 1
+        if at == codes.count || codes[at] != code {
+            return none
+        }
+
+        at += 1
     }
 
-    return true
+    return at
 }
 
 /// The collation whose tables the locale's order is in.

@@ -22,6 +22,10 @@ struct MemberCheck {
     /// Those of both that the lints said; none ran on what does not compile.
     var lints: String[] = []
 
+    /// The member's library and what it depends on, where it is clean, for
+    /// the check of a member that depends on it (MemberChecks).
+    var library: CheckedProgram? = none
+
     var said: (errors: String[], warnings: String[]) => (errors: errors, warnings: warnings)
 }
 
@@ -161,7 +165,8 @@ extension PackageBuilder {
         }
 
         // Each member is one step of the progress.
-        let selected = try PackageBuilder.selected(workspace, request.packageNames)
+        let selected = MemberChecks.dependenciesFirst(graph, try PackageBuilder.selected(workspace, request.packageNames))
+        let checks = MemberChecks(graph, selected)
         steps.expect(selected.count)
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
         let deniesReflection = PackageBuilder.deniesReflection(workspace, request)
@@ -198,9 +203,16 @@ extension PackageBuilder {
             // What a build with these options refuses, and then what is
             // wrong with the code.
             var errors = try PackageBuilder.denied(graph, member, bins, request, runtime, optimize: false)
-            let (found, warnings) = request.bin == none
-                ? (try PackageBuilder.checkMember(workspace, graph, member, generated, timings)).said
-                : try PackageBuilder.checkBinaries(graph, member, bins, generated, timings)
+            var said: (errors: String[], warnings: String[]) = (errors: [], warnings: [])
+            if request.bin == none {
+                let checked = try PackageBuilder.checkMember(workspace, graph, member, generated, timings, before: checks.before(member.name))
+                checks.checked(member.name, checked.library)
+                said = checked.said
+            } else {
+                said = try PackageBuilder.checkBinaries(graph, member, bins, generated, timings)
+            }
+
+            let (found, warnings) = said
             errors.append(contentsOf: found)
             if found.isEmpty {
                 for bin in bins {
@@ -284,6 +296,8 @@ extension PackageBuilder {
     /// 'sable lint' goes by it too, and says the lints: 'given' is then what
     /// the generators wrote for the tests, run already, and 'levels' the
     /// command line's, over the member's; what is said at those is not kept.
+    ///
+    /// 'before': the check of a member this one depends on (MemberChecks).
     static fn checkMember(
         _ workspace: Workspace,
         _ graph: PackageGraph,
@@ -291,7 +305,8 @@ extension PackageBuilder {
         _ generated: GeneratedSources,
         _ timings: BuildTimings?,
         tests given: GeneratedSources? = none,
-        levels: (name: String, level: LintLevel)[] = []
+        levels: (name: String, level: LintLevel)[] = [],
+        before: CheckedProgram? = none
     ) throws(PackageError) -> MemberCheck {
         // With the dev-dependencies' generators, which may say that the
         // tests are wrong: the rest is checked without them.
@@ -356,10 +371,10 @@ extension PackageBuilder {
         BuildTimings.end(timings, "read", started)
         var whole = {
             let together = plan.together.unread()
-            return Pipeline.checkAndLint(together, lints, asking: targets.map { PackageBuilder.part(of: together.files, $0.files) }, timings: timings)
+            return Pipeline.checkAndLint(together, lints, before: before, asking: targets.map { PackageBuilder.part(of: together.files, $0.files) }, timings: timings)
         }()
 
-        // No later check goes by it.
+        // No later check goes by it, but by its library's.
         whole.checked = none
         // What is linted of each binary compiled apart, by its entry file.
         var apart: Dictionary<String, Set<String>> = [:]
@@ -371,8 +386,8 @@ extension PackageBuilder {
         var warnings: String[] = []
         let say = { (errors: String[], warned: String[]) in
             // The binaries and the tests have the library's files too.
-            let (before, warnedBefore) = (Set(found), Set(warnings))
-            found.append(contentsOf: errors.filter { !before.contains($0) })
+            let (saidBefore, warnedBefore) = (Set(found), Set(warnings))
+            found.append(contentsOf: errors.filter { !saidBefore.contains($0) })
             warnings.append(contentsOf: warned.filter { !warnedBefore.contains($0) })
         }
 
@@ -424,7 +439,7 @@ extension PackageBuilder {
 
             let here = asked.unread()
             let needed = library == none && hasLibrary && i > 0 ? PackageBuilder.part(of: here.files, targets[0].files) : []
-            var checked = Pipeline.checkAndLint(here, lints, before: library, asking: [needed], timings: timings)
+            var checked = Pipeline.checkAndLint(here, lints, before: library ?? before, asking: [needed], timings: timings)
             library = library ?? (hasLibrary && i == 0 ? checked.checked : checked.parts[0])
             checked.checked = none
             checked.parts = []
@@ -457,7 +472,7 @@ extension PackageBuilder {
             BuildTimings.end(timings, "result cache", started)
         }
 
-        return MemberCheck(errors: found, warnings: [warned, warnings].flatMap { $0 }, lints: linted)
+        return MemberCheck(errors: found, warnings: [warned, warnings].flatMap { $0 }, lints: linted, library: library)
     }
 
     /// The files of 'program' that are 'files', read the same; none where

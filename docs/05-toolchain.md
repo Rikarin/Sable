@@ -4929,6 +4929,19 @@ at once (docs/selfhost.md, "A module at a time", has the numbers).
 `--timings` says, beside each phase's times, the most memory the process
 had held when the phase ended.
 
+**A dependency checked once** (#4299). `sable check` and `sable lint` of a
+workspace's members check each after those it depends on, and a member goes
+by what its dependency's library was found to be (`MemberChecks`,
+Driver/CheckedProgram.sb), as a package's binary goes by its library's: of
+the dependency's files no body is bound, lowered or checked again, but where
+what the member adds may change what is said of it, and where the standard
+library's modules it uses are first checked, with it. `sable build` does so
+for its members that are a library alone. `--timings` counts the bodies
+checked and those checked before. What a member's check found is held only
+while a later one needs it, and is not kept from one command to the next: a
+dependency whose answer is read from `target/check/` is bound again by a
+member that is not.
+
 ---
 
 ### When the SIL is verified

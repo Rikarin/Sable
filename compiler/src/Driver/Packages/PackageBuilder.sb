@@ -443,7 +443,8 @@ struct PackageBuilder {
         }
 
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
-        let selected = try PackageBuilder.selected(workspace, request.packageNames)
+        let selected = MemberChecks.dependenciesFirst(graph, try PackageBuilder.selected(workspace, request.packageNames))
+        let checks = MemberChecks(graph, selected.filter { $0.bins.isEmpty })
         try PackageBuilder.checkExecutableNames(selected, request.bin)
         steps.expect(PackageBuilder.programs(selected, request))
         for member in selected {
@@ -502,7 +503,7 @@ struct PackageBuilder {
                     plan.close()
                 }
 
-                let (errors, warnings) = try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan)
+                let (errors, warnings) = try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan, checks, timings)
                 PackageBuilder.report(warnings)
                 if !errors.isEmpty {
                     PackageBuilder.failed(errors, member.name)
@@ -558,7 +559,7 @@ struct PackageBuilder {
     /// entry point. Kept in the build's cache, as 'sable check' keeps what
     /// it says (ResultCache): said again for unchanged files, which are then
     /// not parsed, checked or lowered (#1681).
-    static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ cache: String, _ plan: ProgramPlan) throws(PackageError) -> (errors: String[], warnings: String[]) {
+    static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ cache: String, _ plan: ProgramPlan, _ checks: MemberChecks, _ timings: BuildTimings?) throws(PackageError) -> (errors: String[], warnings: String[]) {
         let trees = try PackageBuilder.program(graph, member.name, none, generated, optimize: !profile.debugAssertions, deferred: true)
         if trees.isEmpty {
             return (errors: [], warnings: [])
@@ -585,7 +586,9 @@ struct PackageBuilder {
         // Checked, and that is all.
         plan.add(0)
         SourceFile.parseAll(trees)
-        let (errors, warnings) = Pipeline.diagnose(trees)
+        let checked = Pipeline.checkAndLint(LintProgram(files: trees, linted: []), .`default`, before: checks.before(member.name), timings: timings)
+        let (errors, warnings) = (checked.errors, checked.warnings)
+        checks.checked(member.name, checked.checked)
         ResultCache.write(kept, key, errors, warnings)
         IncrementalBuild.writeFields(fieldsPath, key, fields)
         return (errors: errors, warnings: warnings)

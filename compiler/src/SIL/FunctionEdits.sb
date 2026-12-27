@@ -1,0 +1,370 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// A function's instructions as a pass changes them one at a time: where
+/// each is, and what uses what, known without going over the function, or a
+/// long block, again after each change (#1939, #2085).
+///
+/// The instructions of a block are numbered when one of them is first asked
+/// for, with room between, so that one put in gets a number of its own: an
+/// instruction is found by its number. 'uses' is what used what when
+/// 'commit' was last called: a pass goes on asking about the function it
+/// began to change until it says that it is done. 'commit' then counts only
+/// the instructions changed since. All of a pass's changes to the
+/// instructions and their operands are made here, and a change to the
+/// blocks is followed by 'reblock'.
+final class FunctionEdits {
+    let function: SilFunction
+
+    /// How many instructions and uses were looked at: what a test bounds a pass's work by.
+    var work: Int = 0
+
+    var found: Uses? = none
+    var numbers: Dictionary<SilInstruction, Int> = [:]
+    var numbered: Set<SilBlock> = Set()
+    var places: Dictionary<SilBlock, Int> = [:]
+
+    /// The instructions changed, put in or taken out since the last
+    /// 'commit', with what each used then and where it was: none for one
+    /// that was nowhere.
+    var changed: SilInstruction[] = []
+    var before: Dictionary<SilInstruction, (operands: SilValue[], at: (place: Int, number: Int)?)> = [:]
+
+    /// Whether what is known of the uses is to be found again.
+    var isStale: Bool = false
+
+    var dominatorsFound: DominatorTree? = none
+    var predecessorsFound: Dictionary<SilBlock, SilBlock[]>? = none
+
+    static let room: Int = 1 << 40
+    static let step: Int = 1 << 20
+
+    init(_ function: SilFunction) {
+        self.function = function
+    }
+
+    /// What used what as of the last 'commit'.
+    var uses: Uses {
+        get {
+            if let known = found {
+                return known
+            }
+
+            let made = Uses(function)
+            for block in function.blocks {
+                work += block.instructions.count
+            }
+
+            found = made
+            isStale = false
+            changed = []
+            before = [:]
+            return made
+        }
+    }
+
+    /// The function's dominators, while its blocks stay as they are.
+    var dominators: DominatorTree {
+        get {
+            if let known = dominatorsFound {
+                return known
+            }
+
+            let made = DominatorTree(function)
+            work += function.blocks.count
+            dominatorsFound = made
+            return made
+        }
+    }
+
+    /// The blocks that lead to each, while the blocks stay as they are.
+    var predecessors: Dictionary<SilBlock, SilBlock[]> {
+        get {
+            if let known = predecessorsFound {
+                return known
+            }
+
+            let made = CanonicalLoops.predecessors(function)
+            work += function.blocks.count
+            predecessorsFound = made
+            return made
+        }
+    }
+
+    fn number(_ block: SilBlock) {
+        if !numbered.insert(block) {
+            return
+        }
+
+        numberAgain(block)
+    }
+
+    fn numberAgain(_ block: SilBlock) {
+        work += block.instructions.count
+        for i in 0..<block.instructions.count {
+            numbers[block.instructions[i]] = (i + 1) * FunctionEdits.room
+        }
+    }
+
+    fn place(_ block: SilBlock) -> Int {
+        if places.isEmpty {
+            for i in 0..<function.blocks.count {
+                places[function.blocks[i]] = i
+            }
+
+            work += function.blocks.count
+        }
+
+        return places[block]!
+    }
+
+    /// Where in its block the instruction is; -1 when it is in none.
+    fn index(_ instruction: SilInstruction) -> Int {
+        guard let block = instruction.block else {
+            return -1
+        }
+
+        number(block)
+        guard let wanted = numbers[instruction] else {
+            return -1
+        }
+
+        var low = 0
+        var high = block.instructions.count
+        while low < high {
+            work += 1
+            let middle = (low + high) / 2
+            if numbers[block.instructions[middle]]! < wanted {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    /// Where in that block the instruction is; -1 when it is in another, or in none.
+    fn index(_ instruction: SilInstruction, in block: SilBlock) -> Int => SilEdit.same(instruction.block, block) ? index(instruction) : -1
+
+    /// The instruction is about to be changed, or taken out.
+    fn note(_ instruction: SilInstruction) {
+        if before[instruction] != none {
+            return
+        }
+
+        let block = instruction.block!
+        number(block)
+        guard let number = numbers[instruction] else {
+            // In no block yet, or no more: nothing is known by it.
+            return
+        }
+
+        before[instruction] = (operands: instruction.operandList, at: (place: place(block), number: number))
+        changed.append(instruction)
+    }
+
+    /// Puts an instruction in the block, where the one now at 'at' is.
+    fn insert(_ made: SilInstruction, _ block: SilBlock, at: Int) {
+        number(block)
+        if before[made] == none {
+            before[made] = (operands: [], at: none)
+            changed.append(made)
+        }
+
+        made.block = block
+        block.instructions.insert(made, at: at)
+        let low = at > 0 ? numbers[block.instructions[at - 1]]! : 0
+        let next = at + 1 < block.instructions.count ? numbers[block.instructions[at + 1]]! : low + 2 * FunctionEdits.room
+        let first = at > 0 ? low : next - 2 * FunctionEdits.step
+        let half = (next - first) / 2
+        if half == 0 {
+            // No room left: what was where before is not known by number any more.
+            isStale = true
+            numberAgain(block)
+            return
+        }
+
+        numbers[made] = first + (half < FunctionEdits.step ? half : FunctionEdits.step)
+    }
+
+    fn insert(_ made: SilInstruction, before other: SilInstruction) {
+        insert(made, other.block!, at: index(other))
+    }
+
+    fn insert(_ made: SilInstruction, after other: SilInstruction) {
+        insert(made, other.block!, at: index(other) + 1)
+    }
+
+    /// Takes the instruction out of its block, if it is in it.
+    fn remove(_ instruction: SilInstruction) {
+        let at = index(instruction)
+        if at < 0 {
+            return
+        }
+
+        note(instruction)
+        instruction.block!.instructions.remove(at: at)
+        numbers.remove(instruction)
+    }
+
+    /// Takes the instruction out of that block, if it is in it.
+    fn remove(_ instruction: SilInstruction, in block: SilBlock) {
+        if SilEdit.same(instruction.block, block) {
+            remove(instruction)
+        }
+    }
+
+    /// Puts an instruction where another was. What used that one still does.
+    fn exchange(_ old: SilInstruction, _ made: SilInstruction) {
+        let block = old.block!
+        let at = index(old)
+        note(old)
+        if before[made] == none {
+            before[made] = (operands: [], at: none)
+            changed.append(made)
+        }
+
+        made.block = block
+        block.instructions[at] = made
+        numbers[made] = numbers.remove(old)
+    }
+
+    fn setOperand(_ user: SilInstruction, _ k: Int, _ value: SilValue) {
+        note(user)
+        user.setOperand(k, value)
+    }
+
+    /// Every operand in the function that is 'from' becomes 'to'.
+    fn replace(_ from: SilValue, _ to: SilValue) {
+        // What uses it was known to, or has changed since.
+        for user in uses.of(from) {
+            redirect(user, from, to)
+        }
+
+        for i in 0..<changed.count {
+            redirect(changed[i], from, to)
+        }
+    }
+
+    fn redirect(_ user: SilInstruction, _ from: SilValue, _ to: SilValue) {
+        work += 1
+        for k in 0..<user.operandList.count {
+            // One taken out keeps what it had.
+            if user.operandList[k] === from && index(user) >= 0 {
+                setOperand(user, k, to)
+            }
+        }
+    }
+
+    /// The blocks have changed: what is known by them is found again.
+    fn reblock() {
+        numbers = [:]
+        numbered = Set()
+        places = [:]
+        dominatorsFound = none
+        predecessorsFound = none
+        changed = []
+        before = [:]
+        isStale = true
+        found = none
+    }
+
+    /// 'uses' is of the function as it is now.
+    fn commit() {
+        if changed.isEmpty && !isStale {
+            return
+        }
+
+        if let known = found, !isStale {
+            for instruction in changed {
+                let was = before[instruction]!
+                if let at = was.at {
+                    for operand in FunctionEdits.distinct(was.operands) {
+                        let k = position(known.of(operand), at, asBefore: true)
+                        known.uses[operand]!.remove(at: k)
+                    }
+                }
+            }
+
+            for instruction in changed where index(instruction) >= 0 {
+                let at = (place: place(instruction.block!), number: numbers[instruction]!)
+                for operand in FunctionEdits.distinct(instruction.operandList) {
+                    let k = position(known.of(operand), at, asBefore: false)
+                    known.insert(instruction, operand, at: k)
+                }
+            }
+        } else {
+            found = none
+        }
+
+        isStale = false
+        changed = []
+        before = [:]
+        #if DEBUG
+        verify()
+        #else
+        if SilPassManager.verificationAsked == .EachPass {
+            verify()
+        }
+        #endif
+    }
+
+    /// Where among a value's users, in order, one that is there comes.
+    fn position(_ users: SilInstruction[], _ at: (place: Int, number: Int), asBefore: Bool) -> Int {
+        var low = 0
+        var high = users.count
+        while low < high {
+            work += 1
+            let middle = (low + high) / 2
+            let there = asBefore ? stood(users[middle]) : stands(users[middle])
+            if there.place < at.place || there.place == at.place && there.number < at.number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    fn stands(_ instruction: SilInstruction) -> (place: Int, number: Int) {
+        let block = instruction.block!
+        number(block)
+        return (place: place(block), number: numbers[instruction]!)
+    }
+
+    /// Where the instruction was at the last 'commit'.
+    fn stood(_ instruction: SilInstruction) -> (place: Int, number: Int) => before[instruction]?.at ?? stands(instruction)
+
+    /// The operands, each once.
+    static fn distinct(_ operands: SilValue[]) -> SilValue[] {
+        if operands.count < 2 {
+            return operands
+        }
+
+        var seen = Set<SilValue>()
+        return operands.filter({ seen.insert($0) })
+    }
+
+    /// Stops where the uses kept are not those of the function: a pass has
+    /// changed it otherwise than here.
+    fn verify() {
+        guard let known = found else {
+            return
+        }
+
+        let now = Uses(function)
+        for (value, users) in now.uses {
+            let kept = known.of(value)
+            if kept.count != users.count || !(0..<users.count).allSatisfy({ kept[$0] === users[$0] }) {
+                fatalError("the uses kept of \(function.name) are not those it has")
+            }
+        }
+
+        for (value, users) in known.uses where !users.isEmpty && now.uses[value] == none {
+            fatalError("the uses kept of \(function.name) have one of a value that nothing uses")
+        }
+    }
+}

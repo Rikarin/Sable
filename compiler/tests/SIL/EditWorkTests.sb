@@ -23,6 +23,45 @@ fn repeated(_ source: String, _ line: String, _ n: Int) -> String {
     return source.replacing("LINES", with: lines)
 }
 
+/// The passes every build runs before borrow-locals.
+var beforeBorrowLocals: (any SilPass)[] => [ShareCleanups(), ReadElementReferences(), PromoteSlots(), InitFields(), TakeAppended(), ForwardCopies(), BorrowLoads(asksFields: true), ReadInPlace(), LendInlineArrays(), BorrowHeld(), BorrowViews(), ForwardCopies(), BorrowFields()]
+
+/// Twice the lines, about twice the work: at most a tenth and a compare
+/// more for each, of finding an instruction by its number.
+fn expectLinear(_ work: Int[], _ what: String) {
+    expect(work[0] > 0, "\(what): nothing was counted")
+    expect(work[1] < work[0] * 5 / 2, "\(what): \(work)")
+}
+
+// 1,600 took 6 s (#1939): the dominators and the uses were found again for
+// each binding, and the store looked for from the block's start at each step.
+@test
+fn whatIsKnownOfAFunctionIsKeptAsItsBindingsChange() {
+    let source = """
+        final class Node { var v: Int = 1; init() {} }
+        struct Big { let a: Node; let b: Int[4]; let c: String }
+        final class T {
+            var items: Big[] = []
+            init() {}
+            fn bump() { items.append(Big(a: Node(), b: [1, 2, 3, 4], c: "x")) }
+        }
+        fn f(_ t: T, _ i: Int) -> Int {
+            var r = 0
+            LINES
+            return r
+        }
+        """
+    var work: Int[] = []
+    for n in [100, 200] {
+        let silModule = lowered(repeated(source, "do { let s = t.items[i]; t.bump(); r += s.b[1] }\n", n))
+        let before = copies(silModule, "M.f")
+        work.append(workOf("borrow-lets", silModule, "M.f", after: [ShareCleanups(), ReadElementReferences(), PromoteSlots(), InitFields(), TakeAppended(), ForwardCopies(), BorrowLoads(asksFields: true)]))
+        expect(copies(silModule, "M.f") < before)
+    }
+
+    expectLinear(work, "borrow-lets")
+}
+
 // Every function lowered so far was asked, for each constant, whether it
 // was looked at already: 16,000 constants asked 128,000,000 times. And each
 // was looked for past every declaration before it (#2113).
@@ -35,4 +74,28 @@ fn evaluatingAConstantLooksAtTheFunctionsLoweredSinceTheLast() {
 
     expect(work[0] >= 100, "\(work)")
     expect(work[1] < work[0] * 21 / 10, "\(work)")
+}
+
+// The borrow is in the block before the one the slot is stored in, where it
+// ends: its end goes after the store, wherever the borrow is.
+@test
+fn aBorrowMadeInTheBlockBeforeLastsToTheStore() {
+    let silModule = lowered("""
+        final class Call { var operands: Int[] = [1, 2, 3]; init() {} }
+        struct References { var calls: Call?[] }
+        fn f(_ index: Int, _ references: References) -> Bool {
+            for found in references.calls {
+                let call = found!
+                let argument = call.operands[index + 1]
+                for k in 0..<call.operands.count {
+                    if k != index + 1 && call.operands[k] == argument { return false }
+                }
+            }
+            return true
+        }
+        """)
+    var before = beforeBorrowLocals
+    before.append(BorrowLocals())
+    _ = workOf("borrow-lets", silModule, "M.f", after: before)
+    expect(unmanagedSlots(silModule, "M.f") >= 1)
 }

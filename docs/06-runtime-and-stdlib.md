@@ -5672,6 +5672,12 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `useGrouping`, `style` (with `currency` and `currencyDisplay`) and `type`;
   any other option, or a value one cannot take, is an error of the file, in
   the reader and in the generator (#4141).
+- **Arguments.** A `MessageArgument` is a text, a number (`Integer`, `Float`
+  or `Decimal`; `MessageArgument.number(_:)` makes one of any number), or a
+  `Date`, a `TimeOfDay` or a `LocalDateTime`, which `{ $day }` writes in the
+  locale's medium style and `DATETIME($day, dateStyle: "long", timeStyle:
+  "short")` in those of `DateTimeStyle`. The field options of ECMA-402's
+  `DateTimeFormat` (`month`, `year`) are not there.
 - **Fallback.** `sk-SK` is looked for, then `sk`, then the default locale
   and those it falls back to, by the CLDR's parent locales
   (`Locale.parent`, ICU's fallback): `es-MX`, `es-419`, `es`; `en-AU`,
@@ -5683,11 +5689,14 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   struct or enum, with the resource directory in the package's
   `[generators] inputs`, has the module's generator write a static function
   for each message and attribute of the default locale, taking its
-  variables by name (a variable chosen by as a number is an `Int`, others a
-  `String`) and the locale, and embeds the files. A message that is not
+  variables by name and the locale, and embeds the files. What a message
+  does with a variable, wherever it does, is its type: chosen by as a number
+  or given to `NUMBER`, it is `some LocalizableNumber`, of any number type;
+  given to `DATETIME`, a `Date`, a `TimeOfDay` or, with both styles, a
+  `LocalDateTime`; else a `String`. One used as two of these is an error. A message that is not
   there or a missing argument does not compile; a translation's message,
   attribute or variable the default locale does not have, a reference to
-  what its locale lacks, a function other than `NUMBER` and a file that is
+  what its locale lacks, a function other than `NUMBER` and `DATETIME` and a file that is
   not Fluent are the generator's errors. The generator is compiled with the
   library's reader of Fluent (docs/08 §8.2), so a file that builds loads.
 - **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
@@ -5704,8 +5713,7 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   fields it may be read from (`Accept-Language`, `Cookie`). An
   `OutputCacheMiddleware` after it keeps each locale's answers apart; one
   before it keeps only those its policy varies by.
-- **What is not here**: Fluent's isolation marks around placeables, and
-  `DATETIME`.
+- **What is not here**: Fluent's isolation marks around placeables.
 
 ### Claims, principals and authorization
 

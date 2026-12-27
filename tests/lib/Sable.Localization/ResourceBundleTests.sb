@@ -4,7 +4,9 @@ module ResourceBundleTests
 
 import Sable.Globalization
 import Sable.Localization
+import Sable.Math
 import Sable.Testing
+import Sable.Time
 
 let files = """
     files = { $count ->
@@ -137,6 +139,64 @@ fn numbersAreWrittenAsTheLocaleWritesThem() {
     assertEqual(bundle("pl", text).format("n", n), "1234 1234,00 1234 25% 25,00%")
     assertEqual(bundle("en", "m = { NUMBER($x, maximumFractionDigits: 1, minimumIntegerDigits: 3) } { NUMBER(\"2.5\") }").format("m", ["x": .Float(1.25)]), "001.2 2.5")
     assertEqual(bundle("en", "t = { $t }").format("t", ["t": .Text("text")]), "text")
+}
+
+// #4142, #4148: a number may be of any type, and a date is no text.
+@test
+fn aDecimalIsWrittenAndChosenByAsItIs() {
+    let messages = bundle("en", """
+        price = { $n } { NUMBER($n, minimumFractionDigits: 2) }
+        files = { $n ->
+            [0] none
+            [1.5] one and a half
+            [one] one
+           *[other] many
+        }
+        """)
+    let decimal = { (text: String) in ["n": MessageArgument.Decimal(try! Decimal.parse(text))] }
+    // More digits than a float has.
+    assertEqual(messages.format("price", decimal("12345678901234567.25")), "12,345,678,901,234,567.25 12,345,678,901,234,567.25")
+    for (text, expected) in [("0", "none"), ("0.00", "none"), ("1.50", "one and a half"), ("1", "one"), ("2", "many")] {
+        assertEqual(messages.format("files", decimal(text)), expected)
+    }
+
+    assertEqual(messages.format("files", ["n": .Float(1.5)]), "one and a half")
+    assertEqual(messages.format("files", ["n": .Integer(1)]), "one")
+}
+
+@test
+fn aNumberOfAnyTypeIsAnArgument() {
+    assertEqual(MessageArgument.number(I8(-3)), .Integer(-3))
+    assertEqual(MessageArgument.number(U64.max), .Decimal(try! Decimal.parse("18446744073709551615")))
+    assertEqual(MessageArgument.number(try! BigInt.parse("-1" + "0".repeated(40))), .Float(-1e40))
+    assertEqual(MessageArgument.number(F32(2.0)), .Float(2.0))
+    assertEqual(MessageArgument.number(F16(0.5)), .Float(0.5))
+    assertEqual(MessageArgument.number(F32.infinity), .Float(.infinity))
+}
+
+let moment: LocalDateTime = LocalDateTime.of(year: 2026, month: 11, day: 17, hour: 9, minute: 5)!
+
+@test(arguments: [
+    ("{ $d }", "Nov 17, 2026", "17. 11. 2026"),
+    ("{ DATETIME($d) }", "Nov 17, 2026", "17. 11. 2026"),
+    ("{ DATETIME($d, dateStyle: \"long\") }", "November 17, 2026", "17. novembra 2026"),
+    ("{ DATETIME($d, dateStyle: \"full\") }", "Tuesday, November 17, 2026", "utorok 17. novembra 2026"),
+    ("{ DATETIME($d, dateStyle: \"short\") }", "11/17/26", "17. 11. 2026"),
+    ("{ $t }", "9:05:00\u{202F}AM", "9:05:00"),
+    ("{ DATETIME($t, timeStyle: \"short\") }", "9:05\u{202F}AM", "9:05"),
+    ("{ $m }", "Nov 17, 2026, 9:05:00\u{202F}AM", "17. 11. 2026, 9:05:00"),
+    ("{ DATETIME($m, dateStyle: \"medium\", timeStyle: \"short\") }", "Nov 17, 2026, 9:05\u{202F}AM", "17. 11. 2026, 9:05"),
+    ("{ DATETIME($m, dateStyle: \"medium\") }", "Nov 17, 2026", "17. 11. 2026"),
+    ("{ DATETIME($m, timeStyle: \"short\") }", "9:05\u{202F}AM", "9:05"),
+    // What a function cannot take is written as its call.
+    ("{ DATETIME($d, timeStyle: \"short\") } { DATETIME($t, dateStyle: \"short\") }", "{DATETIME()} {DATETIME()}", "{DATETIME()} {DATETIME()}"),
+    ("{ DATETIME(5) } { NUMBER($d) } { DATETIME($x) }", "{DATETIME()} {NUMBER()} {$x}", "{DATETIME()} {NUMBER()} {$x}"),
+    ("{ $d ->\n    [one] one\n   *[other] other\n}", "other", "other"),
+])
+fn aDateIsWrittenAsTheLocaleWritesIt(_ pattern: String, _ english: String, _ slovak: String) {
+    let given: [String: MessageArgument] = ["d": .Date(moment.date), "t": .Time(moment.time), "m": .DateTime(moment)]
+    assertEqual(bundle("en", "a = \(pattern)").format("a", given), english)
+    assertEqual(bundle("sk", "a = \(pattern)").format("a", given), slovak)
 }
 
 // #4141: 'style: "currency"' was passed over, and written as a plain number.

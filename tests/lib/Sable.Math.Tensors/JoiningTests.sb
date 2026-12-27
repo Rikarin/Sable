@@ -72,3 +72,48 @@ fn aNegativePartTraps() {
 fn gatheringAPlaceOutsideTraps() {
     _ = Tensor(shape: [3], repeating: 0).gathered([3])
 }
+
+/// What `gathered` gives, an element at a time.
+fn gatheredByIndex(_ t: Tensor<Int>, _ places: Int[], _ axis: Int) -> Tensor<Int> {
+    var shape = t.shape
+    shape[axis] = places.count
+    return Tensor(shape: shape) { index in
+        var from = index.toArray()
+        let place = places[index[axis]]
+        from[axis] = place < 0 ? place + t.shape[axis] : place
+        return t[index: from]
+    }
+}
+
+@test
+fn gatheringAlongEveryAxisOfEitherLayoutTakesTheRuns() {
+    let t = Tensor<Int>(shape: [3, 4, 2]) { $0[0] * 100 + $0[1] * 10 + $0[2] }
+    for each in [t, t.laidOut(.ColumnMajor)] {
+        for (axis, places) in [(0, [2, 0, -1, 2]), (1, [3, -4, 1]), (2, [1, 1, 0, -2, 0])] {
+            let taken = each.gathered(places, axis: axis)
+            expect(taken == gatheredByIndex(t, places, axis) && taken.layout == .RowMajor)
+        }
+    }
+
+    let empty = Tensor<Int>(shape: [0, 3], elements: [])
+    expect(empty.gathered([2, 0], axis: 1).shape == [0, 2])
+    expectPanic("out of range") { _ = empty.gathered([3], axis: 1) }
+}
+
+// #4103: a tensor was made for every place.
+@test
+fn gatheringManyRowsAllocatesNoMoreThanFew() {
+    let t = Tensor<F32>(shape: [50, 8]) { F32($0[0] * 8 + $0[1]) }
+    fn made(_ count: Int) -> Int {
+        let places = (0..<count).map { $0 * 7 % 50 }
+        let before = Runtime.allocationCount()
+        let taken = t.gathered(places)
+        let after = Runtime.allocationCount()
+        expect(taken[count - 1, 3] == F32(places[count - 1] * 8 + 3))
+        return after - before
+    }
+
+    let few = made(2)
+    let many = made(2000)
+    expect(few == many && many < 10, "\(few) allocations for 2 rows and \(many) for 2000")
+}

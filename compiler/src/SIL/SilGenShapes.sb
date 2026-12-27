@@ -435,40 +435,57 @@ extension SilGen {
     /// optional, a tuple, an object, a closure's parameter or result, or
     /// another generic type's arguments, whose bits would be seen as the
     /// other's.
-    static fn holdsClosures(_ type: TypeSymbol, _ depth: Int = 0) -> Bool {
-        if depth > 8 {
-            return false
-        }
+    ///
+    /// However deep: a definition's fields are gone into once, in its own
+    /// type parameters, so that one that holds itself — in an array, or as an
+    /// instance of a larger type each time — ends there (#6355).
+    static fn holdsClosures(_ type: TypeSymbol) -> Bool {
+        var seen = Set<NamedTypeSymbol>()
+        return SilGen.holdsClosures(type, &seen)
+    }
 
+    static fn holdsClosures(_ type: TypeSymbol, _ seen: inout Set<NamedTypeSymbol>) -> Bool {
         if let optional = type as? OptionalTypeSymbol {
-            return SilGen.holdsClosures(optional.underlyingType, depth + 1)
+            return SilGen.holdsClosures(optional.underlyingType, &seen)
         }
 
         if let array = type as? ArrayTypeSymbol {
-            return SilGen.holdsClosures(array.elementType, depth + 1)
+            return SilGen.holdsClosures(array.elementType, &seen)
         }
 
         if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { SilGen.holdsClosures($0, depth + 1) })
+            for element in tuple.elementTypes {
+                if SilGen.holdsClosures(element, &seen) {
+                    return true
+                }
+            }
+
+            return false
         }
 
         guard let named = type as? NamedTypeSymbol, named.isConstructed else {
             return false
         }
 
-        if named.typeArguments.contains(where: { SilGen.holdsClosures($0, depth + 1) }) {
-            return true
+        for argument in named.typeArguments {
+            if SilGen.holdsClosures(argument, &seen) {
+                return true
+            }
         }
 
         let definition = named.originalDefinition
-        if definition.typeKind != .Struct || definition.typeParameters.isEmpty {
+        if definition.typeKind != .Struct || definition.typeParameters.isEmpty || !seen.insert(definition) {
             return false
         }
 
         let own = definition.typeParameters
-        return SilGen.storedFields(definition).contains(where: { f in
-            SilGen.mentions(f.type, own) && (f.type is FunctionTypeSymbol || SilGen.holdsClosures(f.type, depth + 1))
-        })
+        for field in SilGen.storedFields(definition) {
+            if SilGen.mentions(field.type, own) && (field.type is FunctionTypeSymbol || SilGen.holdsClosures(field.type, &seen)) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// A field's or a payload's type: one of the definition's type

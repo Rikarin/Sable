@@ -4615,7 +4615,8 @@ $row
   id, ms)` keeps the template and its values as properties; `{@Order}`
   destructures a `Serializable` value into a structure, `{$X}` stringifies,
   `{X:03}` (Sable's format specs, not .NET's) and `{X,8}` format and align; `{1} {0}`, holes all numbers, take values by position. A template is parsed once and
-  cached by its text. Below the pipeline's level a call costs a load and a
+  cached by its text while it is among the 500 to 1,000 asked for last; a
+  message that a `Logger` gives, which has none, is not parsed or cached. Below the pipeline's level a call costs a load and a
   compare (`benchmarks/library/log-pipeline-disabled`: 2M calls in 1.3 ms
   on Windows, nothing allocated).
 - **Destructuring** is bounded (`maxDepth`, `maxStringLength`,

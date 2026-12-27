@@ -13,7 +13,7 @@ import Sable.Text
 /// Serilog has it: a template never fails to parse.
 ///
 /// Templates are cached by their text (`MessageTemplate.parse`), so an
-/// event's template is parsed once.
+/// event's template is parsed once for as long as it is in use.
 ///
 /// ```sable
 /// let template = MessageTemplate.parse("User {UserId} placed {@Order} in {Elapsed:.1} ms {{x}}")
@@ -22,7 +22,7 @@ import Sable.Text
 /// assert(text == "User 4 placed {@Order} in 12.3 ms {x}")
 /// ```
 public struct MessageTemplate: Sendable, Equatable, Debug {
-    static let cache: Mutex<[String: MessageTemplate]> = Mutex([:])
+    static let cache: Mutex<TemplateCache> = Mutex(TemplateCache())
 
     // What it holds, in one object: an event holds one reference to it,
     // not one to each of its arrays.
@@ -37,21 +37,27 @@ public struct MessageTemplate: Sendable, Equatable, Debug {
     /// Its holes, in order.
     public var holes: TemplateHole[] => storage.holes
 
-    /// The template of the text, parsed once and kept (as many as 1000
-    /// templates; past that, each is parsed as it comes).
+    /// The template of the text, parsed once and kept while it is among the
+    /// 500 to 1000 asked for last.
     public static fn parse(_ text: String) -> MessageTemplate {
-        if let found = MessageTemplate.cache.withLock({ $0[text] }) {
+        if let found = MessageTemplate.cache.withLock({ $0.find(text) }) {
             return found
         }
 
         let made = MessageTemplate(text)
-        MessageTemplate.cache.withLock { cache in
-            if cache.count < 1000 {
-                cache[text] = made
-            }
-        }
-
+        MessageTemplate.cache.withLock { $0.keep(made) }
         return made
+    }
+
+    /// The template of a message that is text alone: its braces are braces, so
+    /// that it has no holes. Nothing is parsed or cached.
+    ///
+    /// ```sable
+    /// let template = MessageTemplate(message: "{x} is unknown")
+    /// assert(template.text == "{{x}} is unknown" && template.holes.isEmpty && template.render([]) == "{x} is unknown")
+    /// ```
+    public init(message: String) {
+        storage = TemplateStorage(message: message)
     }
 
     /// The template of the text, parsed now.
@@ -233,6 +239,36 @@ public struct MessageTemplate: Sendable, Equatable, Debug {
     }
 }
 
+// The templates asked for of late, in two halves: as the newer is full it
+// becomes the older, and what was the older is let go. One that is asked for
+// again moves to the newer, so that those in use stay, whatever else comes.
+struct TemplateCache {
+    var newer: [String: MessageTemplate] = [:]
+    var older: [String: MessageTemplate] = [:]
+
+    mutating fn find(_ text: String) -> MessageTemplate? {
+        if let found = newer[text] {
+            return found
+        }
+
+        guard let found = older[text] else {
+            return none
+        }
+
+        keep(found)
+        return found
+    }
+
+    mutating fn keep(_ template: MessageTemplate) {
+        if newer.count >= 500 {
+            older = newer
+            newer = [:]
+        }
+
+        newer[template.text] = template
+    }
+}
+
 /// A piece of a template: text, or a hole.
 @derive(Equatable, Debug)
 public union TemplateToken: Sendable {
@@ -333,6 +369,17 @@ final class TemplateStorage: Sendable {
     // ("{1} then {0}") as Serilog's positional holes are, the value of an
     // index is that number's.
     let bound: Int[]
+
+    // A text's that has no holes.
+    init(message: String) {
+        text = message.contains("{") || message.contains("}") ? message.replacing("{", with: "{{").replacing("}", with: "}}") : message
+        holes = []
+        bound = []
+        tokens = message.isEmpty ? [] : [.Text(message)]
+        pieces = message.isEmpty ? [] : [-1]
+        texts = message.isEmpty ? [] : [message]
+        lines = message.isEmpty ? [] : [LogText.escaped(message)]
+    }
 
     init(_ text: String) {
         self.text = text

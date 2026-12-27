@@ -442,24 +442,19 @@ public struct TimestampToken: Sendable {
         }
 
         let content = try! TimestampToken.tstInfo(request, serialNumber, time, request.policy ?? policy, accuracy, isOrdered, extensions)
-        let signed = try CmsSignedData.signed(content, key, certificate, chain, false, algorithm, time, TimestampIdentifiers.tstInfo, request.wantsCertificates) { (_) throws(AsnError) in
-            // ESS's SigningCertificateV2, of SHA-256, its default.
-            let writer = AsnWriter(rules: .Der)
-            try writer.beginSequence()
-            try writer.writeObjectIdentifier(TimestampIdentifiers.signingCertificateV2)
-            try writer.beginSetOf()
-            try writer.beginSequence()
-            try writer.beginSequence()
-            try writer.beginSequence()
-            try writer.writeOctetString(certificate.fingerprint(.Sha256).bytes)
-            try writer.endSequence()
-            try writer.endSequence()
-            try writer.endSequence()
-            try writer.endSetOf()
-            try writer.endSequence()
-            return [try writer.bytes()]
+        // ESS's SigningCertificateV2, of SHA-256, its default.
+        let writer = AsnWriter(rules: .Der)
+        try! writer.writeSequence { () throws(AsnError) in
+            try writer.writeSequence { () throws(AsnError) in
+                try writer.writeSequence { () throws(AsnError) in try writer.writeOctetString(certificate.fingerprint(.Sha256).bytes) }
+            }
         }
 
+        let ess = CmsAttribute(TimestampIdentifiers.signingCertificateV2, values: [try! writer.bytes()])
+        let chosen = try SignatureAlgorithm.chosen(algorithm, for: key)
+        let digest = CmsSignedData.digestHash(chosen).digest(of: content).bytes
+        let parts = try! CmsSignedParts(TimestampIdentifiers.tstInfo, content)
+        let signed = try CmsSignedData.signed(parts, TimestampIdentifiers.tstInfo, digest, key, certificate, chain, chosen, time, [ess], withCertificates: request.wantsCertificates)
         return try! TimestampToken(signed, signed.content!)
     }
 
@@ -560,17 +555,15 @@ public struct TimestampToken: Sendable {
             throw .NotForPurpose(reason: "the certificate of \(authority.subject) is not one for timestamping alone, critically")
         }
 
-        if let attributes = signedData.signers[0].signedAttributes {
-            var names = true
-            do {
-                names = try TimestampIdentifiers.namesSigner(attributes, authority)
-            } catch {
-                throw .Malformed(reason: "a timestamp's signing certificate attribute: \(error.description())")
-            }
+        var names = true
+        do {
+            names = try TimestampIdentifiers.namesSigner(signedData.signers[0].signedAttributes, authority)
+        } catch {
+            throw .Malformed(reason: "a timestamp's signing certificate attribute: \(error.description())")
+        }
 
-            if !names {
-                throw .Invalid(reason: "a timestamp whose signer names another certificate than \(authority.subject)")
-            }
+        if !names {
+            throw .Invalid(reason: "a timestamp whose signer names another certificate than \(authority.subject)")
         }
 
         return authority
@@ -618,18 +611,14 @@ struct TimestampIdentifiers {
     /// Whether the signer's ESS signing certificate attribute (RFC 2634's,
     /// of SHA-1, or RFC 5035's) names the certificate first, as the one it
     /// signed with: true too where there is none.
-    static fn namesSigner(_ attributes: U8[:], _ certificate: Certificate) throws(AsnError) -> Bool {
-        var outer = AsnReader(attributes, rules: .Ber)
-        var set = try outer.readSet()
-        while !set.isAtEnd {
-            var attribute = try set.readSequence()
-            let identifier = try attribute.readObjectIdentifier()
-            if identifier == signingCertificate || identifier == signingCertificateV2 {
-                var values = try attribute.readSetOf()
-                var value = try values.readSequence()
+    static fn namesSigner(_ attributes: CmsAttribute[:], _ certificate: Certificate) throws(AsnError) -> Bool {
+        for each in attributes {
+            if (each.type == signingCertificate || each.type == signingCertificateV2) && !each.values.isEmpty {
+                var outer = AsnReader(each.values[0], rules: .Ber)
+                var value = try outer.readSequence()
                 var identifiers = try value.readSequence()
                 var first = try identifiers.readSequence()
-                var hash = identifier == signingCertificate ? HashAlgorithm.Sha1 : .Sha256
+                var hash = each.type == signingCertificate ? HashAlgorithm.Sha1 : .Sha256
                 if first.isNext(.sequence) {
                     hash = try CmsIdentifiers.readHash(&first)
                 }

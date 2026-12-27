@@ -573,3 +573,173 @@ fn oaepOfTheHashesThatAreReadIsDecrypted(_ hash: HashAlgorithm) throws {
     let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate], rsaPadding: .Oaep(hash))
     assertEqual(try CmsEnvelopedData.parse(der: message.der).decrypt(with: rsaKey, certificate: rsaCertificate), content)
 }
+
+let policy: ObjectIdentifier = ObjectIdentifier([1, 2, 3])
+
+/// An authority's key and certificate, for timestamping alone.
+fn timestampAuthority() throws -> (PrivateKey, Certificate) {
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "TSA"))
+    builder.purposes = [.timeStamping]
+    return (key, try builder.selfSigned(with: key))
+}
+
+// OpenSSL's signers' attributes: the content's type and digest, the time,
+// and what it can do, S/MIME's.
+@test
+fn aSignersAttributesAndSignatureAreRead() throws {
+    let message = try CmsSignedData.parse(der: bytes("cms/signed-ec.der"))
+    let signer = message.signers[0]
+    let types = signer.signedAttributes.map(\.type)
+    for last in [3, 4, 5, 15] as U128[] {
+        expect(types.contains(ObjectIdentifier([1, 2, 840, 113549, 1, 9, last])), "\(last)")
+    }
+
+    expect(signer.unsignedAttributes.isEmpty && signer.timestamp == none)
+    let digest = signer.signedAttributes.first(where: { $0.type == ObjectIdentifier([1, 2, 840, 113549, 1, 9, 4]) })
+    var encoded: U8[] = [0x04, 0x20]
+    encoded.append(contentsOf: Sha256.hash(content).bytes)
+    expect(digest?.values == [encoded])
+    guard case .P256(let key) = try ecCertificate.publicKey() else {
+        fatalError("a key of P-256")
+    }
+
+    expect(try EcdsaSignature<P256>(der: signer.signature).bytes.count == 64 && key.bytes.count == 65)
+    expect(try CmsSignedData.parse(der: bytes("cms/signed-rsa-noattr.der")).signers[0].signedAttributes.isEmpty)
+}
+
+@test
+fn aSignerIsAddedToTheOthers() throws {
+    let named = CmsAttribute(ObjectIdentifier([1, 2, 3, 4]), values: [[0x05, 0x00], [0x02, 0x01, 0x07]])
+    let one = try CmsSignedData.sign(content, key: ecKey, certificate: ecCertificate, signedAttributes: [named])
+    let both = try one.addingSigner(key: rsaKey, certificate: rsaCertificate, chain: [root, ecCertificate], algorithm: .RsaPkcs1(.Sha384))
+    let found = try both.verify()
+    expect(found.count == 2 && found.contains(ecCertificate) && found.contains(rsaCertificate))
+
+    // Each certificate once, and the first signer as it was.
+    expect(both.certificates.count == 3 && both.content == content)
+    let first = both.signers.first(where: { $0.certificate == ecCertificate })
+    expect(first?.signature == one.signers[0].signature)
+    expect(first?.signedAttributes.contains(CmsAttribute(named.type, values: [[0x02, 0x01, 0x07], [0x05, 0x00]])) ?? false, "in the order of a set")
+
+    // One whose signature is not of the content is noticed, beside one whose is.
+    let other = try CmsSignedData.sign(content, key: ecKey, certificate: ecCertificate, detached: true).addingSigner(key: rsaKey, certificate: rsaCertificate, content: [1])
+    expectThrows(CertificateError.InvalidSignature(subject: "CN=Sable Test RSA")) { _ = try other.verify(content: content) }
+    expectThrows(CertificateError.InvalidSignature(subject: "CN=Sable Test EC")) { _ = try other.verify(content: [1]) }
+
+    // To OpenSSL's, of two signers already, one more.
+    let theirs = try CmsSignedData.parse(der: bytes("cms/signed-two.der"))
+    let third = Ed25519PrivateKey.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Third")).selfSigned(with: third)
+    let three = try theirs.addingSigner(key: third, certificate: certificate)
+    expect(try three.verify().count == 3)
+}
+
+@test
+fn whatASignerCannotSayIsRefused() throws {
+    let null: U8[] = [0x05, 0x00]
+    let own = CmsAttribute(ObjectIdentifier([1, 2, 3]), values: [null])
+    let digest = CmsAttribute(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 4]), values: [null])
+    let nothing = CmsAttribute(ObjectIdentifier([1, 2, 3]), values: [])
+    let broken = CmsAttribute(ObjectIdentifier([1, 2, 3]), values: [[0x05, 0x01]])
+    let trailing = CmsAttribute(ObjectIdentifier([1, 2, 3]), values: [[0x05, 0x00, 0x05, 0x00]])
+    let message = try CmsSignedData.sign(content, key: ecKey, certificate: ecCertificate, detached: true)
+    for attributes in [[own, own], [digest], [nothing], [broken], [trailing]] {
+        expectThrows { _ = try CmsSignedData.sign(content, key: ecKey, certificate: ecCertificate, signedAttributes: attributes) }
+        expectThrows { _ = try CmsSignedData.sign(digest: U8[](repeating: 0, count: 32), hash: .Sha256, key: ecKey, certificate: ecCertificate, signedAttributes: attributes) }
+        expectThrows { _ = try message.addingSigner(key: ecKey, certificate: ecCertificate, content: content, signedAttributes: attributes) }
+    }
+
+    expectThrows(CertificateError.Invalid(reason: "a detached signature, and no content to sign")) { _ = try message.addingSigner(key: rsaKey, certificate: rsaCertificate) }
+    expectThrows(CertificateError.Invalid(reason: "a key that is not the certificate's")) { _ = try message.addingSigner(key: rsaKey, certificate: ecCertificate, content: content) }
+}
+
+@test
+fn contentIsSignedAndCheckedByItsDigest() throws {
+    var hasher = HashAlgorithm.Sha384.begin()
+    hasher.update(content[..<10])
+    hasher.update(content[10...])
+    let digest = hasher.finalize().bytes
+    let one = try CmsSignedData.sign(digest: digest, hash: .Sha384, key: rsaKey, certificate: rsaCertificate, chain: [root])
+    expect(one.content == none && one.signers[0].signatureAlgorithm == .RsaPkcs1(.Sha384))
+    let both = try one.addingSigner(digest: digest, hash: .Sha384, key: ecKey, certificate: ecCertificate)
+    expect(try both.verify(content: content).count == 2)
+    expect(try both.verify(digest: digest, hash: .Sha384).count == 2)
+    var changed = digest
+    changed[0] ^= 1
+    expectThrows { _ = try both.verify(digest: changed, hash: .Sha384) }
+    expectThrows(CertificateError.Invalid(reason: "a digest by Sha256, where a signer's is by Sha384")) {
+        _ = try one.verify(digest: Sha256.hash(content).bytes, hash: .Sha256)
+    }
+
+    let ed = Ed25519PrivateKey.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Ed")).selfSigned(with: ed)
+    let wide = Sha512.hash(content).bytes
+    expect(try CmsSignedData.sign(digest: wide, hash: .Sha512, key: ed, certificate: certificate).verify(content: content) == [certificate])
+    expectThrows { _ = try CmsSignedData.sign(digest: digest, hash: .Sha384, key: ed, certificate: certificate) }
+    expectThrows { _ = try CmsSignedData.sign(digest: digest, hash: .Sha384, key: ecKey, certificate: ecCertificate, algorithm: .Ecdsa(.Sha256)) }
+    expectThrows { _ = try CmsSignedData.sign(digest: wide, hash: .Sha384, key: ecKey, certificate: ecCertificate) }
+
+    // Of OpenSSL's detached one; and one whose signature is of the content.
+    let theirs = try CmsSignedData.parse(der: bytes("cms/signed-rsa-detached.der"))
+    expect(try theirs.verify(digest: Sha256.hash(content).bytes, hash: .Sha256) == [rsaCertificate])
+    let bare = try CmsSignedData.parse(der: bytes("cms/signed-rsa-noattr.der"))
+    expectThrows { _ = try bare.verify(digest: Sha256.hash(content).bytes, hash: .Sha256) }
+}
+
+@test
+fn aSignatureIsTimestamped() throws {
+    let (authorityKey, authority) = try timestampAuthority()
+    let message = try CmsSignedData.sign(content, key: ecKey, certificate: ecCertificate).addingSigner(key: rsaKey, certificate: rsaCertificate)
+    var stamped = message
+    for certificate in [ecCertificate, rsaCertificate] {
+        let index = stamped.signers.firstIndex(where: { $0.certificate == certificate })!
+        let request = try TimestampRequest(hashing: stamped.signers[index].signature)
+        let token = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], policy: policy)
+        let other = stamped.signers.count - 1 - index
+        expectThrows(CertificateError.Invalid(reason: "a timestamp of something other than the signer's signature")) { _ = try stamped.addingTimestamp(token, toSigner: other) }
+        stamped = try stamped.addingTimestamp(token, toSigner: index)
+    }
+
+    expect(try stamped.verify().count == 2)
+    expect(message.signers.allSatisfy({ $0.timestamp == none }))
+    for signer in try CmsSignedData.parse(der: stamped.der).signers {
+        let timestamp = signer.timestamp
+        require(timestamp != none && signer.unsignedAttributes.count == 1)
+        expect(try timestamp!.verify(message: signer.signature) == authority)
+    }
+
+    // A second is kept beside the first, and signed code's kind is read.
+    let signer = stamped.signers[0]
+    let token = try TimestampToken.issue(for: TimestampRequest(hashing: signer.signature, hash: .Sha512), key: authorityKey, certificate: authority, serialNumber: [2], policy: policy)
+    let twice = try stamped.addingTimestamp(token, toSigner: 0)
+    expect(twice.signers.map(\.unsignedAttributes.count).sorted() == [1, 2])
+    var der = stamped.der
+    let ours = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 2, 14])
+    expect(signer.unsignedAttributes[0].type == ours)
+    // The attribute's identifier made another's of the same length: no timestamp.
+    let identifier: U8[] = [0x06, 0x0B, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02, 0x0E]
+    for at in 0..<der.count - identifier.count {
+        if der[at..<at + identifier.count] == identifier {
+            der[at + 12] = 0x7E
+        }
+    }
+
+    expect(try CmsSignedData.parse(der: der).signers.allSatisfy({ $0.timestamp == none && $0.unsignedAttributes.count == 1 }))
+}
+
+@test
+fn openSslReadsSignersAddedAndTimestamped() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let (authorityKey, authority) = try timestampAuthority()
+    let one = try CmsSignedData.sign(digest: Sha256.hash(content).bytes, hash: .Sha256, key: ecKey, certificate: ecCertificate)
+    let both = try one.addingSigner(key: rsaKey, certificate: rsaCertificate, content: content)
+    let token = try TimestampToken.issue(for: TimestampRequest(hashing: both.signers[1].signature), key: authorityKey, certificate: authority, serialNumber: [1], policy: policy)
+    let directory = try Temp.directory()
+    try File.write("\(directory.path)/root.crt", root.pem)
+    try File.writeBytes("\(directory.path)/content", content)
+    try File.writeBytes("\(directory.path)/signed.der", try both.addingTimestamp(token, toSigner: 1).der)
+    let verified = try Process.run("openssl", ["cms", "-verify", "-binary", "-inform", "DER", "-in", "\(directory.path)/signed.der", "-content", "\(directory.path)/content", "-CAfile", "\(directory.path)/root.crt"])
+    expect(verified.succeeded && verified.output.utf8Bytes() == content)
+}

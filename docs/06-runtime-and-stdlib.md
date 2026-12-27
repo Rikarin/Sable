@@ -7001,8 +7001,12 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   not, and certificates, as `openssl pkcs12` gives them) is read and
   written by the same type.
 - **CMS** (`CmsSignedData`, `CmsEnvelopedData`, RFC 5652) signs with
-  signed attributes, attached or detached, and verifies by issuer and
-  serial or by key identifier; it encrypts by AES-GCM (AuthEnvelopedData,
+  signed attributes, the caller's too (`signedAttributes:`, `CmsAttribute`),
+  attached or detached, of the content or of its digest (`sign(digest:hash:)`,
+  `verify(digest:hash:)`), and verifies by issuer and
+  serial or by key identifier; `addingSigner` signs a message once more, and
+  `addingTimestamp` puts a timestamp of a signature into it, where
+  `CmsSigner.timestamp` has it. It encrypts by AES-GCM (AuthEnvelopedData,
   RFC 5083), or by AES-CBC for a receiver that asks it
   (`contentEncryption:`), and says of a message read which it is
   (`isAuthenticated`), to RSA (OAEP or

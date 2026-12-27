@@ -1678,7 +1678,10 @@ run measured in the other stride, and `xs.bytes` is
 `xs.reinterpreted(as: U8.self)`. It is a slice like any other, kept and
 passed on as one, which holds the buffer. The run's bytes must be a whole
 number of `T`s and start, in their buffer, at a multiple of `T`'s stride,
-or the view traps — an array's first element always does.
+or the view traps — an array's first element always does. Bytes that are
+not aligned for a `T`, as an inline array's or a string's may not be, are
+copied to be seen; those of C's memory (`withForeignArray`,
+`init(adopting:)`) trap.
 
 ```sable
 struct Vector3 { var x: F32; var y: F32; var z: F32 }   // 12 bytes, no padding

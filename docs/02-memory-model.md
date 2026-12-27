@@ -1143,11 +1143,16 @@ each point, and `points.bytes` its `U8[:]`: a slice, the buffer held as any
 slice holds it, its run's start and count measured in the other stride.
 Nothing is copied, either way; the run must be a whole number of the other
 type's values, from a multiple of its stride in the buffer, or the view
-traps. Because neither type has a byte that is no one's or a pattern of
-bits that is no value, every read through the view is of a value, and every
-write leaves the other type's values whole. A buffer gives up its storage
-to an array of another type only where their elements are as large: its
-room is counted in its own elements.
+traps. An address that is not aligned for the other type is never read as
+one that is (#6366): the bytes of an inline array lent, of a string or of a
+small block of the heap that lie so are copied to a buffer that is aligned,
+the one case with a copy, which a write is stored back from as from any view
+given back; C's memory (`withForeignArray`, `init(adopting:)`), where the
+writes must go, traps. Because neither type has a byte that is no one's or
+a pattern of bits that is no value, every read through the view is of a
+value, and every write leaves the other type's values whole. A buffer gives
+up its storage to an array of another type only where their elements are as
+large: its room is counted in its own elements.
 
 The same view of a place, `points.reinterpreted(as: F32.self)[i] = v` or
 `&points.reinterpreted(as: F32.self)` passed inout, changes the elements

@@ -1366,6 +1366,32 @@ SableArray *sable_array_of_slice(SableArray *buffer, int64_t start, int64_t coun
     return copy;
 }
 
+// The run of a slice whose elements' bytes are to be seen as another type's,
+// for which they are not aligned where they are: in a buffer of its own,
+// aligned for any. What is in the frame (an inline array lent), a text's
+// bytes and a small block of the heap may be so; a slice is a value, and one
+// written is stored back. C's memory is refused: what is written through the
+// view is to be written there.
+SableArray *sable_slice_aligned(SableArray *buffer, int64_t start, int64_t count, const SableMetadata *type) {
+    if (is_foreign(buffer) && !((ForeignArray *)buffer)->owned) {
+        trap_here("a slice of C's memory reinterpreted as a type it is not aligned for");
+    }
+
+    // A block of a multiple of 16 bytes is aligned to 16.
+    int64_t size = type->element_size;
+    int64_t capacity = count;
+    while (capacity * size % 16 != 0) {
+        capacity++;
+    }
+
+    SableArray *copy = array_alloc(type);
+    copy->capacity = capacity;
+    copy->count = count;
+    copy->elements = buffer_alloc(capacity * size);
+    memcpy(copy->elements, buffer->elements + start * size, (size_t)(count * size));
+    return copy;
+}
+
 static SableArray *array_of_view(const SableSlice *view, const SableMetadata *type) {
     SableArray *buffer = view->buffer;
     if (buffer == NULL || (view->start == 0 && view->count == buffer->count && buffer->header.type == type)) {

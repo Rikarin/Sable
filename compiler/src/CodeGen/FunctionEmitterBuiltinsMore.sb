@@ -1156,6 +1156,9 @@ extension FunctionEmitter {
             // A slice's bytes as another plain type's slice: the same
             // buffer, retained, the run's bytes measured in the other
             // stride — a whole number of it, from a multiple of it, or a trap.
+            // A buffer whose run is not aligned for the other type is C's
+            // memory, a trap, or the frame's, a text's or a small block of
+            // the heap, and then its run in an aligned one (#6366).
             case "slice_reinterpret" => {
                 let zero = builder.integer(.i64, 0)
                 let (buffer, start, count) = partsOf(given(0))
@@ -1171,14 +1174,57 @@ extension FunctionEmitter {
                 trapIf(builder.compare(.NotEqual, startRest, zero, as: misplacedName), "a slice reinterpreted as a type it does not start at a multiple of the stride of")
                 let first = builder.binary(.DivideUnsigned, firstByte, given(2))
                 let length = builder.binary(.DivideUnsigned, byteCount, given(2))
-                retainBuffer(buffer)
-                define(builtin, makeSlice(builtin.type as! SliceType, buffer, first, length))
+                let from = (builtin.operands[0].type as! SliceType).element
+                let to = (builtin.type as! SliceType).element
+                if let below = unalignedBits(from, to) {
+                    let placed = builder.block("placed")
+                    let kept = builder.block("kept")
+                    let moved = builder.block("moved")
+                    let viewed = builder.block("viewed")
+                    builder.branch(if: builder.compare(.Equal, byteCount, zero), kept, placed)
+                    builder.start(placed)
+                    let at = builder.binary(.Add, builder.convert(.PointerToInteger, elements(buffer), to: .i64), firstByte)
+                    builder.branch(if: builder.compare(.Equal, builder.binary(.And, at, below), zero), kept, moved)
+                    builder.start(kept)
+                    retainBuffer(buffer)
+                    builder.branch(viewed)
+                    builder.start(moved)
+                    let copy = callRuntime("sable_slice_aligned", .pointer, [buffer, start, count, arrayMetadataOf(ArrayType(from))])
+                    builder.branch(viewed)
+                    builder.start(viewed)
+                    let seen = builder.phi(.pointer, [(value: buffer, from: kept), (value: copy, from: moved)])
+                    let begins = builder.phi(.i64, [(value: first, from: kept), (value: zero, from: moved)])
+                    define(builtin, makeSlice(builtin.type as! SliceType, seen, begins, length))
+                } else {
+                    retainBuffer(buffer)
+                    define(builtin, makeSlice(builtin.type as! SliceType, buffer, first, length))
+                }
             }
 
             default => return false
         }
 
         return true
+    }
+
+    /// The bits of an address that are clear where a value of 'to' may be, if
+    /// a value of 'from' may be where they are not; none if each place of the
+    /// one is good for the other.
+    fn unalignedBits(_ from: SilType, _ to: SilType) -> LlvmValue? {
+        if SilType.isIndirect(to) {
+            let field = builder.partAddress(opaqueMetadata(to), emitter.records.type, [LlvmEmitter.metadataAlignmentField])
+            let alignment = builder.load(.i64, field, facts: LoadFacts.metadataField)
+            let block = builder.integer(.i64, LlvmEmitter.heapAlign)
+            let known = builder.select(builder.compare(.UnsignedGreater, alignment, block), block, alignment)
+            return builder.binary(.Subtract, known, builder.integer(.i64, 1))
+        }
+
+        let wanted = LlvmEmitter.align(to).min(other: LlvmEmitter.heapAlign)
+        if !SilType.isIndirect(from) && wanted <= LlvmEmitter.align(from) {
+            return none
+        }
+
+        return wanted == 1 ? none : builder.integer(.i64, wanted - 1)
     }
 
     /// The buffer that a view of an array, or of a slice, holds, retained: an

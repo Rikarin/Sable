@@ -1,0 +1,461 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// Moves a value out of its place around the few calls that may reach the
+/// place, and not around all that the value is lent for (#6461).
+///
+/// 'holder.table.add(i)' is lent the table out of its place where 'add' may
+/// call something that reaches it (HeldStorage.lend). Inlined, 'add' is a few
+/// instructions, and that call one in a branch hardly ever taken: yet the
+/// whole table went into a slot and back for each turn of a loop. What is
+/// left between is what no other code can tell the slot from the place by, as
+/// it is for a call that reaches nothing, which HeldStorage.prune leaves the
+/// place. So the value stays in its place, and each stretch that may reach it
+/// has the move of its own, just as it was: what runs in one finds the place
+/// empty, whatever it stores there is dropped, and a panic or an error out of
+/// it puts the value back.
+///
+/// Where one of those is on every path the move is made anyway, and is left
+/// around all of it; and so it is in a loop within, where it would be made
+/// more often, and over a wait of the task, whose frame puts it back.
+///
+/// Run once the passes are done, which take the value to be the slot's alone,
+/// and before the arrays held within are looked at.
+struct SinkLends {
+    /// The most stretches a move is made anew for.
+    static let most: Int = 4
+
+    let silModule: SilModule
+    let writes: PlaceWrites
+    let uses: Uses
+
+    /// The value moved out of its place, and what of the function is about it.
+    let store: StoreInst
+    let held: LoadInst
+    let slot: AllocStackInst
+    let place: SilValue
+
+    static fn run(_ silModule: SilModule) {
+        var reach: PlaceWrites? = none
+        for function in silModule.functions {
+            var lends: StoreInst[] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let store = instruction as? StoreInst, store.kind == .Init, store.address is AllocStackInst, let held = store.value as? LoadInst, held.isHeld {
+                        lends.append(store)
+                    }
+                }
+            }
+
+            let known = UsesOnce(function)
+            for store in lends {
+                let writes = reach ?? PlaceWrites(silModule)
+                reach = writes
+                let held = store.value as! LoadInst
+                let slot = store.address as! AllocStackInst
+                SinkLends(silModule: silModule, writes: writes, uses: known.get(), store: store, held: held, slot: slot, place: held.address).sink(known)
+            }
+        }
+    }
+
+    /// A stretch of a block that may reach the place: where it starts, and
+    /// what comes after it, in the block or, of a call that may throw, in
+    /// each of the two it goes on to.
+    struct Stretch {
+        let first: SilInstruction
+        let after: SilInstruction[]
+    }
+
+    fn sink(_ known: UsesOnce) {
+        guard let kept = opening(), let (ends, runs) = LentValues.ends(from: kept, { ($0 as? BuiltinInst).map({ $0.name == HeldStorage.back && $0.operands[0] === slot }) ?? false }) else {
+            return
+        }
+
+        let within = Set(runs)
+        guard let closing = closing(ends), isPlain(within, kept, ends, closing), let stretches = stretches(runs, kept) else {
+            return
+        }
+
+        known.forget()
+        for instruction in runs {
+            for i in 0..<instruction.operands.count {
+                if instruction.operands[i] === slot {
+                    instruction.setOperand(i, place)
+                }
+            }
+        }
+
+        // Each marked before anything goes: one may end where the value was put
+        // back, or start where another ends.
+        var marked: (hold: BuiltinInst, ends: BuiltinInst[])[] = []
+        for stretch in stretches {
+            var backs: BuiltinInst[] = []
+            for next in stretch.after {
+                let back = BuiltinInst(HeldStorage.putBackWhole, .unit, [place])
+                HeldStorage.insert([back], before: next)
+                backs.append(back)
+            }
+
+            marked.append((hold: BuiltinInst(HeldStorage.holdWhole, .unit, [place]), ends: backs))
+        }
+
+        for (i, stretch) in stretches.enumerated() {
+            HeldStorage.insert([marked[i].hold], before: stretch.first)
+        }
+
+        var gone = emptying(kept) ?? []
+        gone.append(contentsOf: [store, held, kept])
+        gone.append(contentsOf: ends)
+        gone.append(contentsOf: closing)
+        gone.append(slot)
+        for instruction in gone {
+            SilEdit.remove(instruction.block!, instruction)
+        }
+
+        for (hold, backs) in marked {
+            HeldStorage.lend(silModule, hold, backs)
+            SilEdit.remove(hold.block!, hold)
+            for marker in backs {
+                SilEdit.remove(marker.block!, marker)
+            }
+        }
+    }
+
+    // ---- What HeldStorage.lend made ------------------------------------------
+
+    /// The note that the value is out of its place, right after it was moved.
+    /// None where it holds addresses in itself, which are moved with it, or
+    /// where the task may wait meanwhile, which is not noted.
+    fn opening() -> BuiltinInst? {
+        for use in uses.of(slot) {
+            if let note = use as? BuiltinInst, note.name == HeldStorage.kept, note.operands[1] === place, note.block === store.block {
+                return emptying(note) == none ? none : note
+            }
+        }
+
+        return none
+    }
+
+    /// What leaves the place empty between the move and the note: the empty
+    /// texts put in it, and where. None where anything else is there.
+    fn emptying(_ kept: BuiltinInst) -> SilInstruction[]? {
+        let instructions = store.block!.instructions
+        let from = SilEdit.indexOf(instructions, store) + 1
+        let to = SilEdit.indexOf(instructions, kept)
+        if to < from {
+            return none
+        }
+
+        var found: SilInstruction[] = []
+        for instruction in instructions[from..<to] {
+            if instruction is StringLiteralInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst {
+                // One used elsewhere too stays.
+                if uses.of(instruction).count == 1 {
+                    found.append(instruction)
+                }
+            } else if let filled = instruction as? StoreInst, filled.value is StringLiteralInst, uses.of(filled.value).count == 1, LentAddresses.isPart(filled.address, of: place) {
+                found.append(filled)
+            } else {
+                return none
+            }
+        }
+
+        return found
+    }
+
+    /// What puts the value back at each end: taken out of the slot, stored
+    /// in the place, and the slot gone.
+    fn closing(_ ends: SilInstruction[]) -> SilInstruction[]? {
+        var found: SilInstruction[] = []
+        for end in ends {
+            var parts: SilInstruction[] = []
+            for use in uses.of(slot) where use.block === end.block {
+                if let taken = use as? LoadInst, taken.kind == .Take, uses.of(taken).count == 1, let back = uses.of(taken)[0] as? StoreInst, back.kind == .Assign, back.address === place, back.block === end.block {
+                    parts.append(contentsOf: [taken, back])
+                } else if use is DeallocStackInst {
+                    parts.append(use)
+                }
+            }
+
+            if parts.count != 3 {
+                return none
+            }
+
+            found.append(contentsOf: parts)
+        }
+
+        return found
+    }
+
+    /// Whether all that is done with the slot is done while the value is in
+    /// it, through an address of a part made of it on the spot: one that
+    /// something keeps would go on to be of the place where the value is moved
+    /// out of that. And whether nothing meanwhile is given the place itself.
+    fn isPlain(_ within: Set<SilInstruction>, _ kept: BuiltinInst, _ ends: SilInstruction[], _ closing: SilInstruction[]) -> Bool {
+        var known = Set<SilInstruction>([store, kept])
+        known.formUnion(Set(ends))
+        known.formUnion(Set(closing))
+        var pending: SilValue[] = [slot]
+        while let address = pending.popLast() {
+            for use in uses.of(address) where !known.contains(use) {
+                if !within.contains(use) || !SinkLends.usesNow(use, address) {
+                    return false
+                }
+
+                if HeldStorage.around(use) != none {
+                    pending.append(use)
+                }
+            }
+        }
+
+        pending = [place]
+        while let address = pending.popLast() {
+            for use in uses.of(address) {
+                if HeldStorage.around(use) != none {
+                    pending.append(use)
+                } else if within.contains(use) {
+                    return false
+                }
+            }
+        }
+
+        let addresses = LentAddresses(silModule, slot.block!.function, (slot.type as! AddressType).pointee)
+        for instruction in within {
+            if HeldStorage.around(instruction) == none && !SinkLends.isElsewhere(instruction) && addresses.carries(instruction.type) {
+                return false
+            }
+
+            if !(instruction === instruction.block!.terminator) {
+                continue
+            }
+
+            for target in instruction.block!.successors where target.arguments.contains(where: { addresses.carries($0.type) }) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether an instruction is done with an address once it ran.
+    static fn usesNow(_ use: SilInstruction, _ address: SilValue) -> Bool {
+        if let stored = use as? StoreInst {
+            return !(stored.value === address)
+        }
+
+        if let builtin = use as? BuiltinInst {
+            return !SharedStorage.isMarker(builtin.name) && !HeldStorage.isNote(builtin.name) && (!(builtin.type is AddressType) || SinkLends.isElsewhere(builtin))
+        }
+
+        return use is LoadInst || use is LoadBorrowInst || use is DestroyAddrInst || use is ApplyInst || use is TryApplyInst || use is LoadWeakInst || use is LoadUnownedInst || use is StoreWeakInst
+            || use is StoreUnownedInst || HeldStorage.around(use) != none
+    }
+
+    /// Whether what an instruction gives is an address in what the value
+    /// refers to, which is the same wherever the value is: an element of an
+    /// array's buffer.
+    static fn isElsewhere(_ instruction: SilInstruction) -> Bool {
+        guard let builtin = instruction as? BuiltinInst else {
+            return false
+        }
+
+        return (builtin.name == "array_element_addr" || builtin.name == "array_element_addr_unique") && !ShareStores.inInlineArray(builtin)
+    }
+
+    // ---- What may reach the place --------------------------------------------
+
+    /// The stretches the value is to be out of its place for; none where it is
+    /// to stay out for all of it.
+    fn stretches(_ runs: SilInstruction[], _ kept: BuiltinInst) -> Stretch[]? {
+        var reaching: Dictionary<SilBlock, SilInstruction[]> = [:]
+        var blocks: SilBlock[] = []
+        for instruction in runs {
+            if AsyncLowering.isSuspension(instruction) {
+                return none
+            }
+
+            if writes.may(instruction, reach: place, whole: true) {
+                let block = instruction.block!
+                if reaching[block] == none {
+                    blocks.append(block)
+                }
+
+                reaching[block, default: []].append(instruction)
+            }
+        }
+
+        if blocks.count > SinkLends.most || reaching[kept.block!] != none || !isAvoided(kept, reaching) {
+            return none
+        }
+
+        var found: Stretch[] = []
+        for block in blocks {
+            guard let stretch = stretch(reaching[block]!, runs), !comesAgain(block) else {
+                return none
+            }
+
+            found.append(stretch)
+        }
+
+        return found
+    }
+
+    /// Whether some way from where the value is moved to where it is put
+    /// back goes through none of the blocks.
+    fn isAvoided(_ kept: BuiltinInst, _ reaching: Dictionary<SilBlock, SilInstruction[]>) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending = [kept.block!]
+        while let block = pending.popLast() {
+            if ends(block) {
+                return true
+            }
+
+            for successor in block.successors where reaching[successor] == none && seen.insert(successor) {
+                pending.append(successor)
+            }
+        }
+
+        return false
+    }
+
+    fn ends(_ block: SilBlock) -> Bool {
+        return uses.of(slot).contains(where: { $0.block === block && $0 is DeallocStackInst })
+    }
+
+    /// Whether a block is run again before the value is put back.
+    fn comesAgain(_ block: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending = [block]
+        while let at = pending.popLast() {
+            if ends(at) {
+                continue
+            }
+
+            for successor in at.successors {
+                if successor === block {
+                    return true
+                }
+
+                if !(successor === store.block) && seen.insert(successor) {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The stretch of a block from the first instruction that may reach the
+    /// place to the last, and all of what is borrowed or taken out of the
+    /// value meanwhile: neither is done from the one place and undone in the
+    /// other. None where one of those is longer than the block.
+    fn stretch(_ reaching: SilInstruction[], _ runs: SilInstruction[]) -> Stretch? {
+        let block = reaching[0].block!
+        let instructions = block.instructions
+        var first = SilEdit.indexOf(instructions, reaching[0])
+        var last = first
+        for instruction in reaching {
+            let at = SilEdit.indexOf(instructions, instruction)
+            first = first.min(other: at)
+            last = last.max(other: at)
+        }
+
+        // What the call at the end of the block ends in the ones after it.
+        let throwing = instructions[last] as? TryApplyInst
+        var borrowed: EndBorrowInst[] = []
+        var spans: (from: Int, to: Int)[] = []
+        for instruction in runs {
+            if let borrow = instruction as? LoadBorrowInst, LentAddresses.isPart(borrow.address, of: slot) {
+                guard let (ended, during) = LentValues.ends(from: borrow, { ($0 as? EndBorrowInst)?.operands[0] === borrow }) else {
+                    return none
+                }
+
+                if !during.contains(where: { now in
+                    reaching.contains(where: { $0 === now })
+                }) {
+                    continue
+                }
+
+                if !(borrow.block === block) {
+                    return none
+                }
+
+                let from = SilEdit.indexOf(instructions, borrow)
+                if ended.allSatisfy({ $0.block === block }) {
+                    spans.append((from: from, to: ended.map({ SilEdit.indexOf(instructions, $0) }).max() ?? last))
+                } else if let call = throwing, ended.allSatisfy({ $0.block === call.normal || $0.block === call.error }) {
+                    spans.append((from: from, to: last))
+                    borrowed.append(contentsOf: ended.map { $0 as! EndBorrowInst })
+                } else {
+                    return none
+                }
+            } else if let taken = SinkLends.takenOut(instruction), LentAddresses.isPart(taken, of: slot) {
+                let around = instruction.block!.instructions
+                let from = SilEdit.indexOf(around, instruction)
+                guard let to = (0..<around.count).first(where: { i in
+                    i > from && ((around[i] as? StoreInst).map({ $0.kind == .Init && HeldStorage.isSame($0.address, taken) }) ?? false)
+                }) else {
+                    return none
+                }
+
+                if instruction.block === block {
+                    spans.append((from: from, to: to))
+                }
+            }
+        }
+
+        var grown = true
+        while grown {
+            grown = false
+            for span in spans where span.from <= last && span.to >= first && (span.from < first || span.to > last) {
+                first = first.min(other: span.from)
+                last = last.max(other: span.to)
+                grown = true
+            }
+        }
+
+        if let call = throwing {
+            return after(call, borrowed).map { Stretch(first: instructions[first], after: $0) }
+        }
+
+        // No call that comes back is the last of its block.
+        if last + 1 >= instructions.count {
+            return none
+        }
+
+        return Stretch(first: instructions[first], after: instructions[last + 1] is UnreachableInst ? [] : [instructions[last + 1]])
+    }
+
+    static fn takenOut(_ instruction: SilInstruction) -> SilValue? {
+        if let load = instruction as? LoadInst {
+            return load.kind == .Take ? load.address : none
+        }
+
+        return (instruction as? DestroyAddrInst)?.address
+    }
+
+    /// Where the value goes back after a call that may throw: in each block
+    /// it goes on to, once what the call was lent is ended there.
+    fn after(_ call: TryApplyInst, _ borrowed: EndBorrowInst[]) -> SilInstruction[]? {
+        var found: SilInstruction[] = []
+        for block in [call.normal, call.error] {
+            for other in block.function.blocks where !(other === call.block) && other.successors.contains(where: { $0 === block }) {
+                return none
+            }
+
+            var at = 0
+            for (i, instruction) in block.instructions.enumerated() where borrowed.contains(where: { $0 === instruction }) {
+                at = i + 1
+            }
+
+            for instruction in block.instructions[0..<at] where !(instruction is EndBorrowInst) {
+                return none
+            }
+
+            found.append(block.instructions[at])
+        }
+
+        return call.normal === call.error ? none : found
+    }
+}

@@ -3999,3 +3999,241 @@ fn main() {
 //@ source: an-array-is-out-of-its-place-while-the-elements-it-gives-up-end
 //@ run: run -O3 --exclusivity=unchecked
 //@ env: SABLE_CHECK_LEAKS=1
+//=== a-value-is-out-of-its-place-for-the-calls-that-may-reach-it-alone
+//@ agree: run -O0 --exclusivity=unchecked
+//@ agree: run -O2 --exclusivity=unchecked
+//@ agree: run -O3 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+// A mutating method inlined into a loop calls what is not known in a branch
+// of its own (#6461): the place is empty then, what is stored there is
+// dropped, and what the method had written before is there after; also where
+// that call throws, panics, or is made while a part of the value is read.
+module Test
+
+struct Refused: Error { let at: Int }
+
+@noncopy
+struct Table {
+    var values: Int[]
+    var name: String = "table"
+    var rare: Int = -1
+    var calls: Int = 0
+    var told: ((Int) throws(Refused) -> Void)? = none
+
+    @inline(always)
+    mutating fn add(_ index: Int) {
+        if index == rare { rarely(index) }
+        values[index] &+= 1
+    }
+
+    @inline(always)
+    mutating fn change(_ index: Int) {
+        calls += 1
+        if index == rare { changeRarely(index) }
+        values[index] &+= 1
+    }
+
+    @inline(always)
+    mutating fn give(_ index: Int) throws(Refused) -> Int {
+        calls += 1
+        if index == rare { try refusing(index) }
+        values[index] &+= 1
+        return values[index]
+    }
+
+    @inline(always)
+    mutating fn twice(_ index: Int) {
+        if index == rare { rarely(index) }
+        values[index] &+= 1
+        if index == rare + 1 { changeRarely(index) }
+        name = "table \(index)"
+    }
+
+    // Each turn of a loop of its own may call it.
+    @inline(always)
+    mutating fn all() {
+        for i in 0..<values.count {
+            if i == rare { changeRarely(i) }
+            values[i] &+= 10
+        }
+    }
+
+    @inline(never)
+    fn rarely(_ index: Int) {
+        do { if let told { try told(index) } } catch { print("caught \(error.at)") }
+    }
+
+    @inline(never)
+    mutating fn changeRarely(_ index: Int) {
+        name = "changed \(index)"
+        rarely(index)
+        values[index] &+= 100
+    }
+
+    @inline(never)
+    fn refusing(_ index: Int) throws(Refused) {
+        if let told { try told(index) }
+    }
+
+    @inline(always)
+    mutating fn swapName(_ index: Int, _ other: String) -> String {
+        let was = name
+        if index == rare { rarely(index) }
+        name = other
+        return was
+    }
+}
+
+final class Holder {
+    var table: Table
+    init(_ count: Int, rare: Int) {
+        table = Table(values: Int[](repeating: 0, count: count), rare: rare)
+    }
+
+    // Finds the table empty while it is lent, and puts one there.
+    fn look() {
+        print("finds \(table.values.count) '\(table.name)' \(table.told == none)")
+        table = Table(values: [7, 7, 7], name: "dropped")
+    }
+}
+
+@inline(never)
+fn add(_ holder: Holder, _ count: Int) { for i in 0..<count { holder.table.add(i) } }
+
+@inline(never)
+fn change(_ holder: Holder, _ count: Int) { for i in 0..<count { holder.table.change(i) } }
+
+@inline(never)
+fn twice(_ holder: Holder, _ count: Int) { for i in 0..<count { holder.table.twice(i) } }
+
+@inline(never)
+fn all(_ holder: Holder) { holder.table.all() }
+
+@inline(never)
+fn give(_ holder: Holder, _ count: Int) throws(Refused) -> Int {
+    var sum = 0
+    for i in 0..<count { sum += try holder.table.give(i) }
+    return sum
+}
+
+@inline(never)
+fn swapName(_ holder: Holder, _ index: Int) -> String => holder.table.swapName(index, "other")
+
+fn show(_ holder: Holder) {
+    print("\(holder.table.values) '\(holder.table.name)' \(holder.table.calls)")
+}
+
+fn main() {
+    let holder = Holder(4, rare: 2)
+    holder.table.told = [weak holder] { _ in holder?.look() }
+    add(holder, 4)
+    show(holder)
+    change(holder, 4)
+    show(holder)
+    twice(holder, 4)
+    show(holder)
+    all(holder)
+    show(holder)
+    print(swapName(holder, 2))
+    show(holder)
+
+    let refusing = Holder(4, rare: 2)
+    refusing.table.told = [weak refusing] { at in
+        refusing?.look()
+        throw Refused(at: at)
+    }
+    do { print(try give(refusing, 4)) } catch { print("refused \(error.at)") }
+    show(refusing)
+    refusing.table.rare = -1
+    print((try? give(refusing, 4)) ?? -1)
+    show(refusing)
+}
+//=== a-value-lent-in-a-branch-alone-is-whole-after-a-panic
+//@ agree: run -O0
+//@ agree: run -O2
+//@ agree: run -O3
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+// The call in the branch panics while the value is out (#6461, #3402): it is
+// in its place after, with what the turns before had written.
+module Test
+import Sable.Diagnostics
+
+@noncopy
+struct Table {
+    var values: Int[]
+    var name: String = "table"
+    var rare: Int = -1
+
+    @inline(always)
+    mutating fn add(_ index: Int, _ body: () -> Void) {
+        if index == rare { rarely(body) }
+        values[index] &+= 1
+    }
+
+    @inline(never)
+    mutating fn rarely(_ body: () -> Void) {
+        name = "changed"
+        body()
+        name = "never"
+    }
+}
+
+final class Holder { var table: Table = Table(values: [0, 0, 0, 0], rare: 2) }
+
+@inline(never)
+fn run(_ holder: Holder, _ body: @escaping () -> Void) {
+    do { try Task.catchingPanic { for i in 0..<4 { holder.table.add(i, body) } } } catch { print("caught: \(error.message)") }
+}
+
+fn main() {
+    let holder = Holder()
+    run(holder) { fatalError("in the body") }
+    print("\(holder.table.values) \(holder.table.name)")
+    holder.table.rare = -1
+    run(holder) { fatalError("in the body") }
+    print("\(holder.table.values) \(holder.table.name)")
+}
+//=== a-value-is-moved-out-in-the-branch-that-may-reach-its-place
+//@ run: build {file} --emit sil -O2 --exclusivity=unchecked
+//@ view: grep ^sil @Test\.(?:through|unknown)|^  (?:%\d+ = (?:load \[take\]|alloc_stack)|store|cond_br|br|apply) .*loc (?:30|33):\d+$
+// Where the loop goes round, nothing of the table is moved (#6461). In
+// 'unknown' the call is made each time, and so is the move.
+module Test
+
+@noncopy
+struct Table {
+    var values: Int[]
+    var rare: Int = -1
+    var told: (() -> Void)? = none
+
+    @inline(always)
+    mutating fn add(_ index: Int) {
+        if index == rare { rarely() }
+        values[index] &+= 1
+    }
+
+    @inline(always)
+    mutating fn tell(_ index: Int) {
+        rarely()
+        values[index] &+= 1
+    }
+
+    @inline(never)
+    fn rarely() { if let told { told() } }
+}
+
+final class Holder { var table: Table = Table(values: [0, 0, 0]) }
+
+@inline(never)
+fn through(_ holder: Holder) { for i in 0..<3 { holder.table.add(i) } }
+
+@inline(never)
+fn unknown(_ holder: Holder) { for i in 0..<3 { holder.table.tell(i) } }
+
+fn main() {
+    let holder = Holder()
+    through(holder)
+    unknown(holder)
+    print(holder.table.values)
+}

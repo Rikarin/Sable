@@ -17,6 +17,11 @@ module Sable.Concurrency
 /// .NET's `ConcurrentDictionary`. Its keys and values cross from thread to
 /// thread, so they are Sendable.
 ///
+/// An operation on several keys is one on each, not one step: there is none to
+/// add several at once beside `init(_:shards:)`, as a loop does the same. Its
+/// copy is a `Dictionary`, that of `snapshot()`, where a queue's, a stack's and
+/// a bag's is the array of `toArray()`.
+///
 /// ```sable
 /// let hits = ConcurrentDictionary<String, Int>()
 /// hits.update("home", default: 0) { $0 += 1 }
@@ -54,6 +59,20 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
                 locks.initialize(to: lock, at: i)
                 shard(lock).initialize(to: [:])
             }
+        }
+    }
+
+    /// The dictionary of another's entries, with as many shards as
+    /// `init(shards:)` says.
+    ///
+    /// ```sable
+    /// let ports = ConcurrentDictionary(["http": 80, "https": 443])
+    /// assert(ports["https"] == 443 && ports.count == 2)
+    /// ```
+    public convenience init(_ entries: [Key: Value], shards count: Int = 64) {
+        self.init(shards: count)
+        for (key, value) in entries {
+            updateValue(value, forKey: key)
         }
     }
 
@@ -185,11 +204,39 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
         }
     }
 
+    /// Removes the key if the closure says so of its value, and gives the value
+    /// it had; none where nothing was removed. .NET's `TryRemove` of a key and
+    /// the value seen: `d.remove(key) { $0 == seen }`. The closure must not use
+    /// the dictionary, as that of `update(_:_:)` must not.
+    ///
+    /// ```sable
+    /// let leases = ConcurrentDictionary(["a": 1, "b": 2])
+    /// assert(leases.remove("a", where: { $0 == 2 }) == none)
+    /// assert(leases.remove("b", where: { $0 == 2 }) == 2 && leases.count == 1)
+    /// ```
+    @discardable
+    public fn remove(_ key: Key, where matches: (Value) -> Bool) -> Value? {
+        let lock = acquire(key)
+        unsafe {
+            var entries = shard(lock).move()
+            var removed: (key: Key, value: Value)? = none
+            if let value = entries[key], matches(value) {
+                removed = entries.removeEntry(for: key)
+            }
+
+            Runtime.share(entries)
+            shard(lock).initialize(to: move entries)
+            Runtime.lockRelease(lock)
+            return removed?.value
+        }
+    }
+
     /// The key's value, made by the closure and kept if it has none (.NET's
     /// GetOrAdd). The closure runs with no lock held, so it may take its time
     /// and use the dictionary, the same key included. Two threads that ask
     /// for the same new key at once may each run theirs: the value kept first
-    /// is given to both, and the other dropped.
+    /// is given to both, and the other dropped. What the closure throws this
+    /// throws, and nothing is kept.
     ///
     /// ```sable
     /// @immutable
@@ -212,12 +259,12 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     /// let table = tables.getOrInsert(7, with: { Lazy { made.add(1) + 1 } })
     /// assert(table.value == 1 && tables[7]!.value == 1)
     /// ```
-    public fn getOrInsert(_ key: Key, with make: () -> Value) -> Value {
+    public fn getOrInsert<E: Error>(_ key: Key, with make: () throws(E) -> Value) throws(E) -> Value {
         if let value = self[key] {
             return value
         }
 
-        let value = make()
+        let value = try make()
         Runtime.share(key)
         Runtime.share(value)
         let lock = acquire(key)
@@ -235,48 +282,103 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     /// one to change. The closure must not use the dictionary, nor the
     /// `deinit` of what it replaces in the value: whatever is in the same
     /// shard would wait for this call for ever. It is best short, as other
-    /// threads wait meanwhile, for other keys of the shard too.
-    public fn update(_ key: Key, _ change: (inout Value) -> Void) -> Bool {
+    /// threads wait meanwhile, for other keys of the shard too. What it leaves
+    /// in the value is kept, whether it returns or throws. .NET's `TryUpdate`,
+    /// which replaces a value that is still the one seen, is
+    /// `d.update(key) { if $0 == seen { $0 = new } }`.
+    @discardable
+    public fn update<E: Error>(_ key: Key, _ change: (inout Value) throws(E) -> Void) throws(E) -> Bool {
         let lock = acquire(key)
         unsafe {
             var entries = shard(lock).move()
-            let result = entries.modify(key, change)
-            Runtime.share(entries)
-            shard(lock).initialize(to: move entries)
-            Runtime.lockRelease(lock)
-            return result
+            do {
+                let result = try entries.modify(key, change)
+                putBack(move entries, lock)
+                return result
+            } catch {
+                putBack(move entries, lock)
+                throw error
+            }
         }
     }
 
     /// Changes the key's value in place, starting from the default when it
-    /// has none, holding its shard (.NET's AddOrUpdate). The closure must not
-    /// use the dictionary, as that of `update(_:_:)` must not.
-    public fn update(_ key: Key, default fallback: Value, _ change: (inout Value) -> Void) {
+    /// has none, holding its shard (.NET's AddOrUpdate): what the closure
+    /// gives, such as the value as it left it, which another thread may have
+    /// changed by the time it is read again. The closure must not use the
+    /// dictionary, as that of `update(_:_:)` must not. What it leaves in the
+    /// value is kept, whether it returns or throws, the default of a new key
+    /// included.
+    ///
+    /// ```sable
+    /// let hits = ConcurrentDictionary<String, Int>()
+    /// hits.update("home", default: 0) { $0 += 1 }
+    /// let now = hits.update("home", default: 0) { count in
+    ///     count += 1
+    ///     return count
+    /// }
+    /// assert(now == 2)
+    /// ```
+    @discardable
+    public fn update<R, E: Error>(_ key: Key, default fallback: Value, _ change: (inout Value) throws(E) -> R) throws(E) -> R {
         Runtime.share(key)
         Runtime.share(fallback)
         let lock = acquire(key)
         unsafe {
             var entries = shard(lock).move()
-            entries.modify(key, default: fallback, change)
-            Runtime.share(entries)
-            shard(lock).initialize(to: move entries)
-            Runtime.lockRelease(lock)
+            do {
+                let result = try change(&entries[key, default: fallback])
+                putBack(move entries, lock)
+                return result
+            } catch {
+                putBack(move entries, lock)
+                throw error
+            }
         }
+    }
+
+    // A shard's changed entries back in it, and its lock let go.
+    fn putBack(_ entries: consuming [Key: Value], _ lock: Int) {
+        Runtime.share(entries)
+        unsafe {
+            shard(lock).initialize(to: move entries)
+        }
+
+        Runtime.lockRelease(lock)
     }
 
     /// Removes every entry, one shard after another.
     public fn removeAll() {
-        var i = 0
-        while i <= mask {
+        for i in 0...mask {
             // They go once the lock is let go: a deinit may do anything, and
             // use the dictionary.
-            let _removed = withShard(i) { entries in
-                let all = entries
-                entries = [:]
-                return all
-            }
+            let _removed = takeShard(i)
+        }
+    }
 
-            i = i + 1
+    /// Takes every entry, one shard after another.
+    ///
+    /// ```sable
+    /// let hits = ConcurrentDictionary(["home": 2])
+    /// assert(hits.drain() == ["home": 2] && hits.isEmpty)
+    /// ```
+    public fn drain() -> [Key: Value] {
+        var all: [Key: Value] = [:]
+        for i in 0...mask {
+            for (key, value) in takeShard(i) {
+                all[key] = value
+            }
+        }
+
+        return all
+    }
+
+    // Shard i's entries, taken out.
+    fn takeShard(_ i: Int) -> [Key: Value] {
+        return withShard(i) { entries in
+            let all = entries
+            entries = [:]
+            return all
         }
     }
 

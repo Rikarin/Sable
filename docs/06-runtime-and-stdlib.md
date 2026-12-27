@@ -7849,6 +7849,16 @@ changed.
   (.NET's design, Vyukov's ring), each slot claimed by one compare-and-swap,
   a lock taken only to append a segment, the segments left behind retired
   so. The interpreter, one thread, frees what was retired as it unpins.
+- **The concurrent collections share one set of operations** (#3271).
+  `drain()` takes all there is, `removeAll()` drops it, a `for` loop goes
+  through a copy; the copy is `toArray()`, or a dictionary's `snapshot()`.
+  Several go in with `enqueue(contentsOf:)`, `push(contentsOf:)` and
+  `add(contentsOf:)`, and out with `dequeue(upTo:)`, `pop(upTo:)` and
+  `take(upTo:)`. What goes into a queue or a stack at once stays in a row.
+  A dictionary has none of these two: its operations are atomic a key at a
+  time, so a loop is the same. `update` and `getOrInsert` take closures that
+  throw, and `remove(_:where:)` and `update(_:_:)` do .NET's `TryRemove` of a
+  pair and `TryUpdate`.
 
 ### A library's own executor
 

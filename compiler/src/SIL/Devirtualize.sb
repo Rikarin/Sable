@@ -140,8 +140,12 @@ public final class Devirtualize: SilPass {
     }
 
     static fn runFunction(_ function: SilFunction, _ silModule: SilModule, _ classes: ClassType[]) {
-        var uses: Uses? = none
-        for block in function.blocks {
+        Devirtualize.runFunction(FunctionEdits(function), silModule, classes)
+    }
+
+    /// 'edits' counts the work, which a test bounds.
+    static fn runFunction(_ edits: FunctionEdits, _ silModule: SilModule, _ classes: ClassType[]) {
+        for block in edits.function.blocks {
             var i = 0
             while i < block.instructions.count {
                 guard let dispatch = block.instructions[i] as? ClassMethodInst, let owner = dispatch.reference.type as? ClassType,
@@ -171,20 +175,16 @@ public final class Devirtualize: SilPass {
 
                 // An inherited method takes self as its own class: each call
                 // passes the reference upcast.
-                if uses == none {
-                    uses = Uses(function)
-                }
-
                 let isCast = !(target.type.parameters[0] == type.parameters[0])
-                let calls = uses!.of(dispatch)
+                let calls = edits.uses.of(dispatch)
                 if isCast && (target.type.isOwned(0) || calls.contains(where: { c in Devirtualize.notSelfCall(c, dispatch) })) {
                     i += 1
                     continue
                 }
 
                 let direct = SilEdit.placed(FunctionRefInst(target.name, target.type), block, dispatch.location)
-                block.instructions[i] = direct
-                Uses.replace(function, dispatch, direct)
+                edits.exchange(dispatch, direct)
+                edits.replace(dispatch, direct)
                 if isCast {
                     let selfType = target.type.parameters[0] as! ClassType
                     let isUpcast = (type.parameters[0] as! ClassType).isSubclassOf(selfType)
@@ -192,14 +192,14 @@ public final class Devirtualize: SilPass {
                         let callBlock = call.block!
                         let cast: SilInstruction = isUpcast ? UpcastInst(call.operands[1], selfType) : UncheckedRefCastInst(call.operands[1], selfType)
                         let selfValue = SilEdit.placed(cast, callBlock, call.location)
-                        callBlock.instructions.insert(selfValue, at: SilEdit.indexOf(callBlock.instructions, call))
-                        call.setOperand(1, selfValue)
+                        edits.insert(selfValue, before: call)
+                        edits.setOperand(call, 1, selfValue)
                     }
 
-                    i = SilEdit.indexOf(block.instructions, direct)
+                    i = edits.index(direct, in: block)
                 }
 
-                uses = none
+                edits.commit()
                 i += 1
             }
         }

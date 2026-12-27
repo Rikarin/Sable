@@ -1012,15 +1012,6 @@ static void changes_drain(PlatformSocket socket) {
     }
 }
 
-static void *changes_watch(int64_t event) {
-    (void)event;
-    return NULL;
-}
-
-static void changes_unwatch(void *watch) {
-    (void)watch;
-}
-
 // ---- Connections and counters ------------------------------------------------------
 
 // Sable.Net's TcpState: 1 closed, 2 listening, 3 SYN sent, 4 SYN received,

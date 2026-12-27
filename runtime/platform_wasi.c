@@ -1999,15 +1999,6 @@ static void changes_drain(PlatformSocket socket) {
     (void)socket;
 }
 
-static void *changes_watch(int64_t event) {
-    (void)event;
-    return NULL;
-}
-
-static void changes_unwatch(void *watch) {
-    (void)watch;
-}
-
 static int connections_list(int protocol, PlatformConnection **rows) {
     (void)protocol;
     *rows = NULL;

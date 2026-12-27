@@ -97,7 +97,9 @@ typedef struct LineSections {
     const void *image;
 } LineSections;
 
+#if !defined(_WIN32) && !defined(__wasi__)
 static bool line_sections(LineSections *sections);
+#endif
 
 // Ends the program as a trap does: as an abort is reported, status 134 in
 // a shell, on every platform.
@@ -1341,10 +1343,13 @@ static bool ping_echo(const PlatformAddress *to, int timeout, int hops, bool don
 // Changes to the interfaces and their addresses, as they come: a socket the
 // reactor watches (POSIX), whose messages are drained and only said to have
 // come; or (Windows) the system's callbacks, which tell the event.
-static PlatformSocket changes_open(void);
-static void changes_drain(PlatformSocket socket);
+#ifdef _WIN32
 static void *changes_watch(int64_t event);
 static void changes_unwatch(void *watch);
+#else
+static PlatformSocket changes_open(void);
+static void changes_drain(PlatformSocket socket);
+#endif
 
 // A TCP connection or listener, or a UDP socket, of the system's.
 typedef struct PlatformConnection {

@@ -3930,7 +3930,7 @@ written into the program as a constant is. A parameter may be an
 |---|---|---|
 | `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself, nor one that throws |
 | `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
-| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
+| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Not a BF16's, which is computed as an F32 and rounded back after each operation. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
 | `@inline_layout` | struct, union | Contiguous pointer-free layout |
 | `@noncopy` | struct, union | Move-only |
 | `@reflectable` | type | Conforms it to `Reflectable`: `TypeInfo.of` describes it |

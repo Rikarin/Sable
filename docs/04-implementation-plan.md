@@ -2111,8 +2111,8 @@ call and no trap in the body.
   vectorized, nor one whose result may refer into a parameter. text-shape:
   2.16M instructions to 1.79M.
 - **Float sums** reassociate only when asked: `@reassociate` on a function
-  (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
-  additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
+  (spec/SYNTAX.md §22, the compiler's attribute table) marks its F16, F32 and
+  F64 additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
   kept on each instruction where it is inlined, and `fadd reassoc` in LLVM,
   so that a sum vectorizes with lanes of partial sums. Without it the order
   is the order written: on arm64 LLVM still vectorizes an F64 sum or dot

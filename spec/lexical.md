@@ -277,7 +277,8 @@ The text of a multi-line string, raw or not, starts on the line after its
 opening `"""` (S0023), and the closing one is the first text of its line.
 Neither line break is in the value, and the closing delimiter's indentation is
 taken off every line; one that is not blank and has less of it is an error
-(S0024). A raw one, `#"""` with any number of `#`, takes the backslash and
+(S0024). Only the source's own white space counts: what an escape writes, `\t`
+or `\n`, and the spaces before a `\` that joins the last line stay. A raw one, `#"""` with any number of `#`, takes the backslash and
 `\(` as they are, so nothing in it joins lines. `#"""#` is not its beginning
 but the raw string of one `"`.
 

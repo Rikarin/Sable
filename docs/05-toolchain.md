@@ -5264,6 +5264,10 @@ the declarations but cannot read, write or run anything.
   alone; a name it writes counts as a use of whatever the others declare by
   that name. The language server lints the same files by the same rule
   (`PackageLints`), so an editor and CI report the same.
+- A source file, a manifest or a lock file that is there and cannot be read
+  is an error in every command, `cannot read '<file>': <reason>`, and never
+  taken as empty (#3181). `sable fmt` says so of a folder too, and formats
+  the rest.
 - `sable check`, `sable lint` and `sable fix` take the same options that say
   which code is meant (#2855). `--target <triple>`: the code is checked as it
   is compiled for that target, its `#if os(...)` and `#if arch(...)` branches

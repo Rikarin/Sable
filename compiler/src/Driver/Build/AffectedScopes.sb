@@ -101,7 +101,7 @@ struct AffectedScopes {
     static fn source(_ root: String, _ mergeBase: String, _ file: String) throws(PackageError) -> AffectedChange {
         let path = Path.join(root, file)
         if File.exists(path) {
-            return AffectedChange(path: file, platforms: AffectedTests.platforms(Library.source(path)))
+            return AffectedChange(path: file, platforms: AffectedTests.platforms(try Library.source(path, named: file)))
         }
 
         let (code, text, _) = try GitSource.run(root, ["show", "\(mergeBase):\(file)"])
@@ -122,7 +122,7 @@ struct AffectedScopes {
         let path = Path.join(root, file)
         var now: LockedPackage[] = []
         if File.exists(path) {
-            guard let read = try? LockFile.parse(Library.source(path), file) else {
+            guard let read = try? LockFile.parse(try Library.source(path), file) else {
                 return none
             }
 
@@ -221,7 +221,7 @@ struct AffectedScopes {
     /// manifests, the lock file and the toolchain's pin among them; and
     /// what the generators of a package reach: the packages each depends
     /// on directly, and the files each gives its generators.
-    static fn of(_ root: String, _ workspaceRoot: String, _ packages: LocalPackage[]) -> AffectedScope {
+    static fn of(_ root: String, _ workspaceRoot: String, _ packages: LocalPackage[]) throws(PackageError) -> AffectedScope {
         var units: AffectedUnit[] = []
         var dependencies: Dictionary<String, String[]> = [:]
         var generatorInputs: (packageName: String, patterns: PathPatterns)[] = []
@@ -269,7 +269,7 @@ struct AffectedScopes {
             for listed in owner.manifest.modules {
                 let moduleDirectory = Path.join(owner.directory, listed.name)
                 if Directory.exists(moduleDirectory) {
-                    units.append(AffectedScopes.unit(root, owner, listed.name, .Library, AffectedScopes.sources(moduleDirectory), moduleDirectory, [listed.name], declarations: graphed))
+                    units.append(try AffectedScopes.unit(root, owner, listed.name, .Library, AffectedScopes.sources(moduleDirectory), moduleDirectory, [listed.name], declarations: graphed))
                     kept.append(NativeBuild.fullPath(moduleDirectory) + Workspace.separator)
                 }
             }
@@ -282,28 +282,28 @@ struct AffectedScopes {
                 }
             }
 
-            for (moduleName, files) in AffectedScopes.byModule(rest) {
-                units.append(AffectedScopes.unit(root, owner, moduleName, .Library, files, none, [], declarations: graphed))
+            for (moduleName, files) in try AffectedScopes.byModule(rest) {
+                units.append(try AffectedScopes.unit(root, owner, moduleName, .Library, files, none, [], declarations: graphed))
             }
 
             for bin in bins {
                 if File.exists(bin.path) {
-                    units.append(AffectedScopes.unit(root, owner, bin.name, .Executable, bin.sources.map { NativeBuild.fullPath($0) }, none, [], declarations: graphed))
+                    units.append(try AffectedScopes.unit(root, owner, bin.name, .Executable, bin.sources.map { NativeBuild.fullPath($0) }, none, [], declarations: graphed))
                 }
             }
 
             let testDirectory = Path.join(owner.directory, "tests")
             if Directory.exists(testDirectory) {
-                for (moduleName, files) in AffectedScopes.byModule(AffectedScopes.sources(testDirectory)) {
-                    units.append(AffectedScopes.unit(root, owner, moduleName, .Tests, files, none, []))
+                for (moduleName, files) in try AffectedScopes.byModule(AffectedScopes.sources(testDirectory)) {
+                    units.append(try AffectedScopes.unit(root, owner, moduleName, .Tests, files, none, []))
                 }
             }
 
             for program in AffectedScopes.programs(owner.directory, tests.programs) {
-                units.append(AffectedScopes.unit(root, owner, AffectedScopes.relative(root, program), .Program, AffectedScopes.sources(program), program, []))
+                units.append(try AffectedScopes.unit(root, owner, AffectedScopes.relative(root, program), .Program, AffectedScopes.sources(program), program, []))
             }
 
-            units.append(contentsOf: AffectedScopes.generators(root, owner))
+            units.append(contentsOf: try AffectedScopes.generators(root, owner))
             var direct: String[] = []
             for dependency in owner.manifest.dependencies {
                 direct.append(dependency.name)
@@ -340,13 +340,17 @@ struct AffectedScopes {
     /// A package's generators, a unit of the attributes they answer to, and
     /// each of their snapshot cases, a unit of its directory; none for a
     /// package with no generators.
-    static fn generators(_ root: String, _ owner: LocalPackage) -> AffectedUnit[] {
+    static fn generators(_ root: String, _ owner: LocalPackage) throws(PackageError) -> AffectedUnit[] {
         guard let generatorSet = GeneratorSet.load(owner.name, owner.directory, { $0 }) else {
             return []
         }
 
+        if let problem = generatorSet.unread.first {
+            throw problem
+        }
+
         var found: AffectedUnit[] = []
-        let generators = AffectedScopes.unit(root, owner, SourceGenerators.directoryName, .Generators, generatorSet.files.map { $0.path }, none, [])
+        let generators = try AffectedScopes.unit(root, owner, SourceGenerators.directoryName, .Generators, generatorSet.files.map { $0.path }, none, [])
         let (types, members) = generatorSet.attributes
         var answered = Set<String>()
         for name in types {
@@ -374,7 +378,7 @@ struct AffectedScopes {
 
         cases.sort()
         for path in cases {
-            found.append(AffectedScopes.unit(root, owner, "\(SourceGenerators.directoryName)/tests/\(Path.fileName(path))", .GeneratorCase, AffectedScopes.sources(path), path, []))
+            found.append(try AffectedScopes.unit(root, owner, "\(SourceGenerators.directoryName)/tests/\(Path.fileName(path))", .GeneratorCase, AffectedScopes.sources(path), path, []))
         }
 
         return found
@@ -383,10 +387,10 @@ struct AffectedScopes {
     /// One unit of a package, its files read; with 'declarations' (the
     /// attributes a generator answers to), what each declares and writes
     /// too (TestReaches).
-    static fn unit(_ root: String, _ owner: LocalPackage, _ name: String, _ kind: AffectedKind, _ files: String[], _ owned: String?, _ modules: String[], declarations: Set<String>? = none) -> AffectedUnit {
+    static fn unit(_ root: String, _ owner: LocalPackage, _ name: String, _ kind: AffectedKind, _ files: String[], _ owned: String?, _ modules: String[], declarations: Set<String>? = none) throws(PackageError) -> AffectedUnit {
         var trees: (tree: SourceFile, text: String)[] = []
         for file in files {
-            let text = Library.source(file)
+            let text = try Library.source(file)
             trees.append((tree: SourceFile(file, .parse(text, AffectedScopes.parseOptions)), text: text))
         }
 
@@ -461,11 +465,11 @@ struct AffectedScopes {
     /// Files grouped by the module each declares; one declaring none is a
     /// unit of its own, by its name. The groups by name, each group's files
     /// in the order given.
-    static fn byModule(_ files: String[]) -> (moduleName: String, files: String[])[] {
+    static fn byModule(_ files: String[]) throws(PackageError) -> (moduleName: String, files: String[])[] {
         var groups: Dictionary<String, String[]> = [:]
         var names: String[] = []
         for file in files {
-            let tree = SourceFile(file, .parse(Library.source(file), AffectedScopes.parseOptions))
+            let tree = SourceFile(file, .parse(try Library.source(file), AffectedScopes.parseOptions))
             let name = UnitFacts.of(tree).moduleName ?? Path.withoutExtension(Path.fileName(file))
             if groups[name] == none {
                 names.append(name)

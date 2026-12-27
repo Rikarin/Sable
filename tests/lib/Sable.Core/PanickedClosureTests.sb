@@ -661,7 +661,6 @@ final class Places {
     var optional: Row? = Row { number: Int.max, list: [1] }
     var deque: Deque<Row> = Deque([Row { number: Int.max, list: [1] }, Row { number: 2, list: [2] }])
     var small: SmallVec<Row, 2> = SmallVec([Row { number: Int.max, list: [1] }, Row { number: 2, list: [2] }])
-    var sorted: SortedDictionary<Int, Row> = SortedDictionary([(1, Row { number: Int.max, list: [1] }), (2, Row { number: 2, list: [2] })])
     var slab: SlabPool<Row> = SlabPool()
 }
 
@@ -683,8 +682,6 @@ fn whatIsChangedWhereItIsStaysAfterAPanic() {
     expect(rows.deque.count == 2 && rows.deque[0].list == [1] && rows.deque[1].list == [2])
     expect(stopped { rows.small[0].number += 1 })
     expect(rows.small.count == 2 && rows.small[0].list == [1] && rows.small[1].list == [2])
-    expect(stopped { rows.sorted[1]!.number += 1 })
-    expect(rows.sorted.count == 2 && rows.sorted[1]!.list == [1] && rows.sorted[2]!.list == [2])
     expect(stopped { rows.slab[handle].number += 1 })
     expect(rows.slab.count == 1 && rows.slab.remove(handle)!.list == [1] && rows.slab.count == 0)
 }
@@ -706,4 +703,79 @@ fn aChangeThatThrowsKeepsWhatItMade() {
     }
 
     expect(rows.all.count == 2 && rows.all[1]!.list == [1, 5])
+}
+
+final class SortedRows {
+    var all: SortedDictionary<Int, Row> = SortedDictionary()
+    var few: SortedDictionary<Int, Int> = SortedDictionary([(1, 1), (2, Int.max), (3, 3)])
+}
+
+// Of a tree of one level, and of three: a key of a leaf and one above it.
+@test(leaks: "a caught panic leaks what its calls held", arguments: [1, 2, 15, 60, 400])
+fn aSortedDictionaryLosesAnEntryWhoseChangePanics(_ count: Int) {
+    for key in stride(from: 0, to: count, by: count > 60 ? 13 : 1) {
+        let rows = SortedRows()
+        for i in 0..<count {
+            rows.all[i] = full(i)
+        }
+
+        let others = (0..<count).filter { $0 != key }
+        expect(stopped { rows.all[key]!.number += 1 })
+        let copy = rows.all
+        for all in [rows.all, copy] {
+            expect(all.count == count - 1 && all.isEmpty == others.isEmpty)
+            expect(all[key] == none && !all.contains(key) && all.index(forKey: key) == none)
+            expect(all.keys == others && all.values == others.map { full($0) })
+            expect(all.first?.key == others.first && all.last?.key == others.last)
+            expect(all.floor(key)?.key == (key == 0 ? none : key - 1))
+            expect(all.ceiling(key)?.key == (key == count - 1 ? none : key + 1))
+            expect(all.range(key...).map { $0.key } == others.filter { $0 > key })
+            for (rank, other) in others.enumerated() {
+                expect(all[SortedIndex { rank: rank }].key == other && all.index(forKey: other)!.rank == rank)
+            }
+        }
+
+        // It is a key as new as any other, whatever is changed first.
+        match key % 5 {
+            case 0 => { expect(rows.all.remove(key) == none) }
+            case 1 => { expect(rows.all.popFirst()?.key == others.first) }
+            case 2 => { rows.all[key]?.number = 0 }
+            case 3 => {
+                expect(rows.all.split(at: 1).count == others.filter { $0 >= 1 }.count)
+            }
+            case _ => { rows.all.append(contentsOf: [(key, full(key))]) }
+        }
+
+        rows.all[key] = Row { number: 1, list: [] }
+        rows.all[key]!.number += 1
+        expect(rows.all[key]!.number == 2)
+        expect(copy.keys == others)
+    }
+
+    // A number is changed as a copy of it.
+    let rows = SortedRows()
+    expect(stopped { rows.few[2]! += 1 })
+    expect(rows.few.values == [1, Int.max, 3] && rows.few[2] == Int.max)
+}
+
+final class WeakRows {
+    var all: WeakKeyDictionary<Counts, Row> = WeakKeyDictionary()
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn aWeakKeyDictionaryLosesAnEntryWhoseChangePanics() {
+    let keys = (0..<5).map { _ in Counts() }.toArray()
+    for at in 0..<5 {
+        let rows = WeakRows()
+        for (i, key) in keys.enumerated() {
+            rows.all[key] = full(i)
+        }
+
+        expect(stopped { rows.all[keys[at]]!.number += 1 })
+        expect(rows.all.count == 4 && rows.all[keys[at]] == none && !rows.all.contains(keys[at]))
+        expect(rows.all.map { $0.1.list[0] } == (0..<5).filter { $0 != at })
+        rows.all[keys[at]] = full(at)
+        rows.all[keys[at]]!.number -= 1
+        expect(rows.all.count == 5 && rows.all[keys[at]]!.number == Int.max - 1)
+    }
 }

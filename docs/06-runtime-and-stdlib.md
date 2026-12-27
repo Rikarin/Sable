@@ -7745,8 +7745,8 @@ elements: it counts, finds and iterates what it has, and takes more. What
 became of the element is one rule (#6356):
 
 - A value that had to be taken out for the change is gone, with its key. That
-  is a value of a `Dictionary` or an `OrderedDictionary` that holds a
-  reference, one of whose fields is changed by way of `d[key]!` (`d[key]!.n +=
+  is a value of a `Dictionary`, an `OrderedDictionary` or a `SortedDictionary`
+  that holds a reference, and any of a `WeakKeyDictionary`, one of whose fields is changed by way of `d[key]!` (`d[key]!.n +=
   1`), and of an `OrderedDictionary` by way of `d[key, default: x]` as well.
   An `OrderedDictionary`'s other entries keep their order.
 - Any other is still there, holding what it did before, or what the change had

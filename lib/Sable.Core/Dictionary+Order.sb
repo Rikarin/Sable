@@ -6,6 +6,16 @@ module Sable.Core
 // say. A panic caught in the change of a value may leave one ('hasHoles'),
 // closed before anything else is done by position or a key is added.
 
+/// Where a key's entry is or would be, with its key while its value is lent:
+/// what `lendValue(of:_:)` leaves for `settle`.
+package struct DictionaryLoan<Key> {
+    var found: Int = -1
+    var hash: Int = 0
+    var key: Key? = none
+
+    package init() { }
+}
+
 extension Dictionary {
     /// Where the key's entry is, or -1.
     package fn order(of key: Key) -> Int {
@@ -139,6 +149,55 @@ extension Dictionary {
             _ = closeUp(at: index)
         } else {
             closeHoles()
+        }
+    }
+
+    /// The key's value, to be changed by who then holds it alone and given to
+    /// 'settle', or none: where the key is, or would be added, is found once
+    /// for both. Until then the dictionary is one without it (#6356).
+    package mutating fn lendValue(of key: Key, _ loan: inout DictionaryLoan<Key>) -> Value? {
+        loan.hash = Dictionary.hashOf(key)
+        loan.found = place(key, loan.hash)
+        if loan.found < 0 {
+            return none
+        }
+
+        let index = loan.found >> 32
+        if Dictionary.lendsCopies {
+            return entries[index].value
+        }
+
+        let entry = lend(index, loan.found & 4294967295)
+        loan.key = move entry.key
+        return move entry.value
+    }
+
+    /// What became of the value that 'lendValue(of:_:)' gave: put back, added,
+    /// or, where it is none, the key removed.
+    package mutating fn settle(_ loan: consuming DictionaryLoan<Key>, _ value: consuming Value?, for key: Key) {
+        let found = loan.found
+        let hash = loan.hash
+        let index = found >> 32
+        match move value {
+            case .Some(let changed) => {
+                if found < 0 {
+                    _ = add(-1 &- found, key, move changed, hash)
+                } else if let kept = move loan.key {
+                    entries[index] = DictionaryEntry { key: move kept, value: move changed }
+                    giveBack(index, found & 4294967295, hash)
+                } else {
+                    entries[index].value = move changed
+                }
+            }
+            case .None => {
+                if found >= 0 {
+                    if !Dictionary.lendsCopies {
+                        giveBack(index, found & 4294967295, hash)
+                    }
+
+                    _ = removeEntry(found)
+                }
+            }
         }
     }
 

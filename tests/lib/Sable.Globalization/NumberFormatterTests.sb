@@ -600,3 +600,129 @@ fn aCompactNumbersPluralIsOfItsPower() {
     let english = PluralRules(Locale.of("en")!)
     expect(english.category(1, format: padded) == .Other && english.category(1) == .One)
 }
+
+// #4030: a number with a word for its thousands is the one it stands for.
+@test(arguments: [
+    ("en", "1.2M", 1_200_000.0), ("en", "-1.25K", -1250.0), ("en", "+3 T", 3_000_000_000_000.0), ("en", "1,000T", 1e15), ("en", "999", 999.0),
+    ("en", "0.5K", 500.0), ("de", "1,5 Mio.", 1_500_000.0), ("de", "1234", 1234.0), ("ja", "1.2万", 12000.0), ("en-IN", "2.5L", 250_000.0),
+    ("ar-EG", "١٫٢ مليون", 1_200_000.0),
+])
+fn aCompactNumberIsRead(_ tag: String, _ text: String, _ value: F64) throws(ParseError) {
+    var format = NumberFormat.decimal
+    format.notation = .compact()
+    assertEqual(try F64.parse(text, format: format, locale: Locale.of(tag)!), value)
+}
+
+@test
+fn aCompactNumberIsReadInItsWordsAndItsMoney() throws(ParseError) {
+    let french = Locale.of("fr")!
+    var wide = NumberFormat.decimal
+    wide.notation = .compact(.Wide)
+    assertEqual(try Int.parse("mille", format: wide, locale: french), 1000)
+    assertEqual(try Int.parse("-mille", format: wide, locale: french), -1000)
+    assertEqual(try Int.parse("2,5 millions", format: wide, locale: french), 2_500_000)
+    let english = Locale.of("en")!
+    var money = NumberFormat.currency("USD")
+    money.notation = .compact()
+    for text in ["$1.2M", "USD 1.2M", "1.2M", "+$1.2M"] {
+        assertEqual(try Int.parse(text, format: money, locale: english), 1_200_000, text)
+    }
+
+    assertEqual(try Int.parse("-$3K", format: money, locale: english), -3000)
+    var percent = NumberFormat.percent
+    percent.notation = .compact()
+    assertEqual(12.0.format(percent, locale: english), "1.2K%")
+    assertEqual(try F64.parse("1.2K%", format: percent, locale: english), 12.0)
+}
+
+@test(arguments: ["1.2X", "M", "1.2.3M", "1.2 MM", "$1.2M", "12K3", "∞K"])
+fn whatIsNoCompactNumberIsRefused(_ text: String) {
+    var format = NumberFormat.decimal
+    format.notation = .compact()
+    expect((try? F64.parse(text, format: format, locale: Locale.of("en")!)) == none)
+}
+
+// The plural is that of the digits written, where ICU goes by those before
+// they were rounded: "1.2 thousand kilometers" of 1234 are 1200.
+@test
+fn anAmountsPluralIsOfTheNumberWritten() {
+    let polish = Locale.of("pl")!
+    var length = NumberFormat.unit("kilometer", width: .Wide)
+    assertEqual(1.format(length, locale: polish), "1 kilometr")
+    assertEqual(1.5.format(length, locale: polish), "1,5 kilometra")
+    length.maximumFractionDigits = 0
+    assertEqual(1.6.format(length, locale: polish), "2 kilometry")
+    var many = NumberFormat.unit("kilometer", width: .Wide)
+    many.notation = .compact()
+    assertEqual(1234.format(many, locale: polish), "1,2\u{A0}tys. kilometrów")
+    expect(PluralRules(polish).category(1234, format: many) == .Many)
+    let english = Locale.of("en")!
+    var money = NumberFormat.currency("USD")
+    money.currencyDisplay = .name
+    assertEqual(1.format(money, locale: english), "1.00 US dollars")
+    money.maximumFractionDigits = 0
+    assertEqual(1.format(money, locale: english), "1 US dollar")
+    assertEqual(F64.nan.format(money, locale: english), "NaN US dollars")
+}
+
+@test
+fn anAmountHasTheFormatsOtherOptions() throws(ParseError) {
+    let english = Locale.of("en")!
+    var money = NumberFormat.currency("usd")
+    money.currencyDisplay = .name
+    money.accounting = true
+    money.sign = .Always
+    money.rounding = .ToNearestOrAwayFromZero
+    assertEqual((-0.125).format(money, locale: english), "-0.13 US dollars")
+    assertEqual(2.format(money, locale: english), "+2.00 US dollars")
+    money.sign = .Negative
+    assertEqual(try F64.parse("2 US dollars", format: money, locale: english), 2.0)
+    // Its name may be left off, as a currency's symbol may.
+    assertEqual(try F64.parse("2", format: money, locale: english), 2.0)
+    expect((try? F64.parse("2 euros", format: money, locale: english)) == none)
+    // A currency the tables do not name is its code.
+    assertEqual(2.format({
+        var other = money
+        other.kind = .Currency("XYZ")
+        return other
+    }(), locale: english), "2.00 XYZ")
+
+    // In the invariant locale, the root's.
+    assertEqual(5.format(.unit("kilometer"), locale: .invariant), "5 km")
+    assertEqual(5.format(.unit("fluid-ounce-per-mile", width: .Wide), locale: english), "5 fluid ounces per mile")
+    // Arabic says one liter without the number.
+    let one = 1.format(.unit("liter", width: .Wide), locale: Locale.of("ar")!)
+    expect(!one.contains('1'))
+    assertEqual(try Int.parse(one, format: .unit("liter", width: .Wide), locale: Locale.of("ar")!), 1)
+}
+
+@test
+fn howAnAmountIsWrittenIsCompared() {
+    expect(CurrencyDisplay.name == .name && CurrencyDisplay.name != .symbol && CurrencyDisplay.code != .narrow)
+    expect(NumberUnit("mile") == NumberUnit("mile", width: .Short) && NumberUnit("mile") != NumberUnit("mile", width: .Wide) && NumberUnit("mile") != NumberUnit("meter"))
+    expect(NumberFormat.unit("mile").kind == .Unit(NumberUnit("mile")) && NumberFormat.unit("mile").kind != .Decimal)
+}
+
+// Every locale has each of the units, and each per another.
+@test
+fn everyLocaleWritesEveryUnit() {
+    let units = "acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year".split(' ')
+    require(units.count == 45)
+    for tag in ["en", "pt-PT", "ar", "zh-Hant", "he"] {
+        let locale = Locale.of(tag)!
+        let five = 5.format(.decimal, locale: locale)
+        for unit in units {
+            for width in [NameWidth.Wide, .Short, .Narrow] {
+                let alone = 5.format(.unit(unit, width: width), locale: locale)
+                expect(alone.contains(five) && alone != five, "\(tag) \(unit): \(alone)")
+                let per = 5.format(.unit(unit + "-per-week", width: width), locale: locale)
+                expect(per.contains(five) && per != alone, "\(tag) \(unit): \(per)")
+            }
+        }
+    }
+}
+
+@test(traps: "is no unit of measure this library has")
+fn aUnitThereIsNotTraps() {
+    print(5.format(.unit("furlong"), locale: Locale.of("en")!))
+}

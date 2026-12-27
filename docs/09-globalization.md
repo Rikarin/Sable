@@ -140,7 +140,14 @@ as a space, which the tests allow for. The UCA's own conformance files
   A rule other than ties to even, significant digits and compact notation
   round the digits the number is written with, as ICU does, so that 1.005 is
   1.01 where a half goes away from zero; the default rounds a float's exact
-  value. Units of measure and currencies by name are not there yet (#4030).
+  value. What a compact number's word says is read: 1,200,000 for "1.2M".
+- **Amounts by name**: `NumberFormat.unit(_:width:)` writes "5 km", "5
+  kilometers" or "90 km/h", of ECMA-402's 45 units and any of them per
+  another, and `CurrencyDisplay.name` "5.00 US dollars", each in the plural
+  the number as it is written takes; both are read back. ICU takes the plural
+  of a compact number before it is rounded, so its "1,2 tys." of 1234 is
+  followed by *kilometry*, and here by *kilometrów*. A unit is not converted
+  to the one its region measures by.
 - **Dates and times**: full, long, medium, short, CLDR patterns and
   skeletons (`DateTimeFormatter(skeleton:locale:)`: UTS #35's matching, as
   ICU's DateTimePatternGenerator does it, with the fields' lengths adjusted

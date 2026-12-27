@@ -91,29 +91,122 @@ extension NumberFormatter {
             throw .Empty
         }
 
+        if compact != none || names != none, let plain = wordsRead(read) {
+            return try T.parse(plain)
+        }
+
         for negative in [false, true] {
             for (leading, trailing) in parseAffixes(negative) {
-                let before = trimmedRead(readable(leading))
-                let after = trimmedRead(readable(trailing))
-                let end = read.count - after.count
-                if (before.isEmpty || hasRead(read, 0, before)) && (after.isEmpty || hasRead(read, end, after)) && end > before.count {
-                    var body: ReadChar[] = []
-                    var i = before.count
-                    while i < end {
-                        body.append(read[i])
-                        i += 1
-                    }
-
-                    body = trimmedRead(body)
-                    if let plain = try? plainBody(body) {
-                        return try T.parse(scaled(negative ? "-" + plain : plain))
-                    }
+                if let body = within(read, leading, trailing), let plain = try? plainBody(body) {
+                    return try T.parse(scaled(negative ? "-" + plain : plain))
                 }
             }
         }
 
         // Nothing fits: what is wrong is where its digits stop being a number.
         throw readError(read)
+    }
+
+    /// The plain digits of a number written with a compact notation's word, or
+    /// beside a unit or a currency's name; none for any other text.
+    fn wordsRead(_ read: ReadChar[]) -> String? {
+        guard let beside = names else {
+            return compactRead(read)
+        }
+
+        var forms: (PluralCategory, CountedForm)[] = [(.Other, beside.other)]
+        for (category, form) in beside.forms {
+            forms.append((category, form))
+        }
+
+        for (category, form) in forms {
+            if !form.hasNumber {
+                // One or two of it, which the word itself says.
+                if category != .Other && sameRead(read, trimmedRead(readable(form.before))) {
+                    return category == .Zero ? "0" : category == .Two ? "2" : "1"
+                }
+            } else if let body = within(read, form.before, form.after) {
+                if let plain = compactRead(body) {
+                    return plain
+                }
+
+                for negative in [false, true] {
+                    for (leading, trailing) in parseAffixes(negative) {
+                        if let number = within(body, leading, trailing), let plain = try? plainBody(number) {
+                            return negative ? "-" + plain : plain
+                        }
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The plain digits of a number written with a word for its thousands or
+    /// millions; none for any other text.
+    fn compactRead(_ read: ReadChar[]) -> String? {
+        guard let patterns = compact else {
+            return none
+        }
+
+        for step in patterns.steps where step.other != none {
+            var forms = [step.other!]
+            if let one = step.one {
+                forms.append(one)
+            }
+
+            for (_, form) in step.forms {
+                forms.append(form)
+            }
+
+            for form in forms {
+                for negative in [false, true] {
+                    for (leading, trailing) in compactAffixes(form, negative) {
+                        if let plain = compactDigits(read, form, leading, trailing), let whole = timesTen(plain, step.shift) {
+                            return scaled(negative ? "-" + whole : whole)
+                        }
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The number within the affixes, or one where the word alone says it.
+    fn compactDigits(_ read: ReadChar[], _ form: CompactForm, _ leading: String, _ trailing: String) -> String? {
+        if !form.hasNumber {
+            return sameRead(read, trimmedRead(readable(leading + trailing))) ? "1" : none
+        }
+
+        guard let body = within(read, leading, trailing) else {
+            return none
+        }
+
+        return try? plainBody(body)
+    }
+
+    /// What a compact number of the form and the sign may have around it.
+    fn compactAffixes(_ form: CompactForm, _ negative: Bool) -> (String, String)[] {
+        var all: (String, String)[] = []
+        if which < 3 {
+            let (before, after) = NumberSigns(.Negative, numbers, currency: "", form.pattern).affixes(negative: false, isNaN: false, isFinite: true)
+            for (leading, trailing) in parseAffixes(negative) {
+                all.append((leading + before, after + trailing))
+            }
+
+            return all
+        }
+
+        for name in [currency, currencyText(currencyCode, .Narrow, locale.data), currencyCode, ""] {
+            let signs = NumberSigns(.Negative, numbers, currency: name, form.pattern)
+            let (before, after) = signs.affixes(negative: false, isNaN: false, isFinite: true)
+            all.append(negative ? signs.affixes(negative: true, isNaN: false, isFinite: true) : (before, after))
+            all.append(((negative ? "-" : "+") + before, after))
+        }
+
+        return all
     }
 
     /// The number the text writes, as a whole one divided by a power of ten,
@@ -213,6 +306,40 @@ extension NumberFormatter {
         }
 
         return all
+    }
+
+    /// The text between the two, without white space around it; none where
+    /// they are not there, or nothing is between them.
+    fn within(_ read: ReadChar[], _ leading: String, _ trailing: String) -> ReadChar[]? {
+        let before = trimmedRead(readable(leading))
+        let after = trimmedRead(readable(trailing))
+        let end = read.count - after.count
+        if !before.isEmpty && !hasRead(read, 0, before) || !after.isEmpty && !hasRead(read, end, after) || end <= before.count {
+            return none
+        }
+
+        var body: ReadChar[] = []
+        var i = before.count
+        while i < end {
+            body.append(read[i])
+            i += 1
+        }
+
+        return trimmedRead(body)
+    }
+
+    /// Plain digits times a power of ten; none for what is not finite.
+    fn timesTen(_ text: String, _ power: Int) -> String? {
+        var parts = NumberParts(text)
+        if !parts.isFinite {
+            return none
+        }
+
+        let fraction = parts.fraction.paddedEnd(toWidth: power, with: '0')
+        parts.whole = (parts.whole + fraction.slice(from: 0, to: power)).trimmedStart(where: { $0 == '0' })
+        parts.whole = parts.whole.isEmpty ? "0" : parts.whole
+        parts.fraction = fraction.slice(from: power, to: fraction.count)
+        return parts.text
     }
 
     /// A percentage's digits as the number of one they are.

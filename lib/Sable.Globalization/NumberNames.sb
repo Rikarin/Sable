@@ -1,0 +1,155 @@
+module Sable.Globalization
+
+// What is written beside a number, by the plural it takes: a currency's name
+// and a unit of measure's, "5 US dollars", "1 kilometer". The records are
+// CurrencyFormTables.sb's and UnitTables.sb's, which
+// tools/locale-tables.py --counted generates and describes. They are reached
+// from 'CurrencyDisplay.name' and 'NumberUnit.init' alone.
+
+/// What is written around a number, and whether the number is there: Arabic
+/// says one liter without it.
+struct CountedForm {
+    var before: String
+    var after: String
+    let hasNumber: Bool
+
+    /// The text with its number a '~'.
+    init(_ text: String) {
+        if let (before, after) = text.splitOnce('~') {
+            self.before = before
+            self.after = after
+            self.hasNumber = true
+        } else {
+            self.before = text
+            self.after = ""
+            self.hasNumber = false
+        }
+    }
+
+    fn around(_ number: String) -> String => hasNumber ? before + number + after : before
+}
+
+/// A record's forms, by plural category: "~ miles;o6" is "~ mile" of one. Each
+/// after the first is a category's first letter, how much it keeps of the
+/// first, in base 32, and what comes after that.
+struct RecordForms {
+    let other: String
+    var forms: [PluralCategory: String] = [:]
+
+    init(_ text: String) {
+        let items = text.split(';')
+        self.other = items[0]
+        for item in items[1..<items.count] {
+            let category: PluralCategory = match item.first! {
+                case 'z' => .Zero
+                case 'o' => .One
+                case 't' => .Two
+                case 'f' => .Few
+                case _   => .Many
+            }
+
+            let kept = item.dropFirst(1).first!
+            let count = kept.isDigit ? kept.codePoint - 48 : kept.codePoint - 55
+            forms[category] = String(other.prefix(count)) + String(item.dropFirst(2))
+        }
+    }
+
+    fn of(_ category: PluralCategory) -> String => forms[category] ?? other
+}
+
+/// A currency or a unit as a locale writes it beside a number.
+@immutable
+final class NumberNames {
+    /// The form of each category that differs from the others', then theirs.
+    let forms: [PluralCategory: CountedForm]
+    let other: CountedForm
+    let rules: PluralRule[]
+
+    /// The forms 'make' gives a category.
+    init(_ data: LocaleData, _ make: (PluralCategory) -> CountedForm) {
+        let rules = pluralRules(data, "plurals")
+        var forms: [PluralCategory: CountedForm] = [:]
+        for rule in rules {
+            forms[rule.category] = make(rule.category)
+        }
+
+        self.forms = forms
+        self.other = make(.Other)
+        self.rules = rules
+    }
+
+    /// The form of a number; of one that is not finite, for none.
+    fn form(_ operands: PluralOperands?) -> CountedForm {
+        guard let known = operands else {
+            return other
+        }
+
+        return forms[pluralCategory(rules, known)] ?? other
+    }
+}
+
+/// The first of the locale's records, its own and its parents', that has a line
+/// for the key.
+fn recordLine(_ data: LocaleData, _ record: (Int) -> String, _ key: String) -> String? {
+    for index in recordChain(data.tag) {
+        if let found = listed(record(index), key) {
+            return found
+        }
+    }
+
+    return none
+}
+
+/// A currency's names in a locale; its code where it has none.
+fn currencyNames(_ data: LocaleData, _ code: String) -> NumberNames? {
+    let names = RecordForms(recordLine(data, { currencyFormRecord(at: $0) }, code) ?? code)
+    let joined = RecordForms(recordLine(data, { currencyFormRecord(at: $0) }, "p")!)
+    return NumberNames(data) { category in
+        CountedForm(joined.of(category).replacing("^", with: names.of(category)))
+    }
+}
+
+/// A unit's names in a locale: its own, or what it is per another one
+/// (UTS #35 part 6, §2.4).
+fn unitNames(_ data: LocaleData, _ unit: String, _ width: NameWidth) -> NumberNames {
+    if let line = unitLine(data, unit, width) {
+        let own = RecordForms(line)
+        return NumberNames(data) { CountedForm(own.of($0)) }
+    }
+
+    guard let (first, second) = unit.splitOnce("-per-"), let line = unitLine(data, first, width), let under = unitLine(data, second, width) else {
+        fatalError("'\(unit)' is no unit of measure this library has")
+    }
+
+    let over = RecordForms(line)
+    var around = ""
+    if let known = unitLine(data, "/" + second, width) {
+        around = known
+    } else {
+        // The other unit as it is of one, without its number.
+        let one = CountedForm(RecordForms(under).of(.One))
+        around = unitLine(data, "per", width)!.replacing("^", with: (one.before + one.after).trimmed())
+    }
+
+    let outer = CountedForm(around)
+    return NumberNames(data) { category in
+        var form = CountedForm(over.of(category))
+        form.before = outer.before + form.before + (form.hasNumber ? "" : outer.after)
+        form.after += form.hasNumber ? outer.after : ""
+        return form
+    }
+}
+
+fn unitLine(_ data: LocaleData, _ key: String, _ width: NameWidth) -> String? {
+    let letter = match width {
+        case .Wide   => "w"
+        case .Short  => "s"
+        case .Narrow => "n"
+    }
+
+    if let found = recordLine(data, { unitRecord(at: $0) }, "\(letter).\(key)") {
+        return found
+    }
+
+    return width == .Narrow ? recordLine(data, { unitRecord(at: $0) }, "s.\(key)") : none
+}

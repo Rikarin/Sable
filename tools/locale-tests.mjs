@@ -66,6 +66,35 @@ for (const tag of [...tags, ...others]) {
 }
 write("numbers.txt", numbers);
 
+// ---- Currencies by name, and units -------------------------------------------
+
+// Of a number in compact notation ICU takes the plural of the number before it
+// is rounded, "1,2 tys. kilometry" by 1234, and the library that of the one
+// written: the numbers here are written exactly.
+const amounts = [];
+const widths = { wide: "long", short: "short", narrow: "narrow" };
+for (const tag of ["en", "de", "fr", "es", "pt", "it", "ro", "pl", "cs", "ru", "lt", "lv", "sl", "cy", "ga", "ar", "ar-EG", "he", "hi", "ja", "zh-Hant"]) {
+    const add = (format, values, options) => {
+        for (const value of values) {
+            amounts.push([tag, format, value, new Intl.NumberFormat(tag, { roundingMode: "halfEven", ...options }).format(Number(value))].join("\t"));
+        }
+    };
+    for (const currency of ["USD", "EUR", "JPY"]) {
+        const money = { style: "currency", currency, currencyDisplay: "name" };
+        add(`name:${currency}`, ["1", "-1234.5"], money);
+        add(`whole:${currency}`, ["0", "1", "2", "3", "11"], { ...money, maximumFractionDigits: 0 });
+        add(`million:${currency}`, ["1000000", "2500000"], { ...money, notation: "compact", compactDisplay: "long" });
+    }
+    for (const [width, unitDisplay] of Object.entries(widths)) {
+        // CLDR 49, the tables', has a space in Portuguese "5 km/h", 48 none.
+        for (const unit of tag === "pt" && width === "narrow" ? ["kilometer"] : ["kilometer", "day", "kilometer-per-hour", "gram-per-liter", "kilobyte-per-second", "meter-per-day"]) {
+            add(`${width}:${unit}`, ["1", "2", "5", "-1234.5"], { style: "unit", unit, unitDisplay });
+        }
+    }
+    add("fewest", ["1234", "12345", "999999.9", "1234567"], { notation: "compact", minimumFractionDigits: 1 });
+}
+write("amounts.txt", amounts);
+
 // ---- Plurals -----------------------------------------------------------------
 
 const plurals = [];

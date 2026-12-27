@@ -71,6 +71,7 @@ EXCEPTIONS = [
     ("tests/lib/Sable.Text/ucd/*", None, "Unicode's own files"),
     ("tests/lib/Sable.Drawing/svg/*.svg", None, "resvg's tests"),
     ("lib/Sable.Globalization/*", r"(?m)^.*[^\x00-\x7f].*\|.*$", "the CLDR's names, in every language"),
+    ("lib/Sable.Globalization/UnitTables.sb tests/lib/Sable.Globalization/data/amounts.txt", None, "the CLDR's units, in every language"),
     ("compiler/fuzz/fuzz/* tools/fuzz/targets/fuzz/*", None, "inputs the fuzzers found, kept to the byte"),
 ]
 

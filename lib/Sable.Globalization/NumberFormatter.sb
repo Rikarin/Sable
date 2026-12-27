@@ -43,6 +43,9 @@ public struct NumberFormatter {
     let countsDigits: Bool
     let compact: CompactPatterns?
 
+    /// What is written beside the number: a unit, or a currency by name.
+    let names: NumberNames?
+
     /// What goes before a finite number and after it, and a negative one.
     let positive: (String, String)
     let negative: (String, String)
@@ -53,19 +56,25 @@ public struct NumberFormatter {
         let numbers = locale.numbers
         var code = ""
         var which = 0
+        var names: NumberNames? = none
         match format.kind {
-            case .Decimal    => { }
-            case .Percent    => { which = 1 }
-            case .Scientific => { which = 2 }
+            case .Decimal        => { }
+            case .Percent        => { which = 1 }
+            case .Scientific     => { which = 2 }
+            case .Unit(let unit) => { names = unit.find(locale.data, unit.name, unit.width) }
             case .Currency(let asked) => {
-                which = format.accounting ? 4 : 3
                 code = asked.asciiUppercased()
                 precondition(code.count == 3 && isAlpha(asked.asciiLowercased()), "a currency is three letters, not '\(asked)'")
+                if format.currencyDisplay.kind == .Name {
+                    names = format.currencyDisplay.find(locale.data, code)
+                } else {
+                    which = format.accounting ? 4 : 3
+                }
             }
         }
 
         let money = which >= 3
-        let currency = money ? currencyText(code, format.currencyDisplay, locale.data) : ""
+        let currency = money ? currencyText(code, format.currencyDisplay.kind, locale.data) : ""
         var least = numbers.patterns[which].minimumFraction
         var most = numbers.patterns[which].maximumFraction
         let compact = which == 2 || format.notation.width == none ? none : format.notation.find(locale.data, format.notation.width!, money)
@@ -73,9 +82,10 @@ public struct NumberFormatter {
             least = 0
             most = 3
         } else if compact != none {
+            // As ICU has it, only the fewest is said and three may be written.
             least = 0
-            most = 0
-        } else if money {
+            most = format.minimumFractionDigits == none ? 0 : 3
+        } else if !code.isEmpty {
             least = (listed(currencyDigits, code) ?? "2").toInt() ?? 2
             most = least
         }
@@ -94,8 +104,8 @@ public struct NumberFormatter {
         self.locale = locale
         self.numbers = numbers
         self.which = which
-        self.decimal = money ? numbers.moneyDecimal : numbers.decimal
-        self.group = money ? numbers.moneyGroup : numbers.group
+        self.decimal = code.isEmpty ? numbers.decimal : numbers.moneyDecimal
+        self.group = code.isEmpty ? numbers.group : numbers.moneyGroup
         self.primaryGroup = numbers.patterns[which].primaryGroup
         self.secondaryGroup = numbers.patterns[which].secondaryGroup
         self.currencyCode = code
@@ -103,6 +113,7 @@ public struct NumberFormatter {
         self.minimumFraction = least
         self.maximumFraction = most
         self.compact = compact
+        self.names = names
         self.countsDigits = compact != none || format.rounding != .ToNearestOrEven || format.minimumSignificantDigits != none || format.maximumSignificantDigits != none
         if !money && format.sign == .Negative {
             self.positive = numbers.positives[which]
@@ -116,6 +127,35 @@ public struct NumberFormatter {
 
     /// The number as the locale writes it.
     public fn format<T: LocalizableNumber>(_ value: T) -> String {
+        if let beside = names {
+            return beside.form(operands(value)).around(alone(value))
+        }
+
+        return alone(value)
+    }
+
+    /// What the number as it is written is to plural rules; none for one that
+    /// is not finite.
+    fn operands<T: LocalizableNumber>(_ value: T) -> PluralOperands? {
+        if !countsDigits {
+            let parts = NumberParts(plainText(value))
+            return parts.isFinite ? PluralOperands(parts) : none
+        }
+
+        // A compact number is all it stands for, and says its power.
+        let (rounded, _, power) = roundedParts(value)
+        if !rounded.isFinite {
+            return none
+        }
+
+        var whole = PlainDigits(rounded)
+        whole.scale -= power
+        return PluralOperands(power == 0 ? rounded : whole.parts(minimumFraction: 0), power: power)
+    }
+
+    /// The number as the locale writes it, without a unit or a currency's
+    /// name.
+    fn alone<T: LocalizableNumber>(_ value: T) -> String {
         if countsDigits {
             return counted(value)
         }
@@ -398,7 +438,7 @@ fn putBefore(_ at: inout Int, _ text: String, _ bytes: inout U8[]) {
 }
 
 /// How the locale writes the currency.
-fn currencyText(_ code: String, _ display: CurrencyDisplay, _ data: LocaleData) -> String {
+fn currencyText(_ code: String, _ display: CurrencyDisplayKind, _ data: LocaleData) -> String {
     if code.isEmpty || display == .Code {
         return code
     }

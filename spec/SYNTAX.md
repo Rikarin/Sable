@@ -1886,13 +1886,24 @@ struct Document {
 }
 ```
 
-A brace directly after a field's initializer opens an accessor block, not a
-trailing closure, when its first token is `get`, `set`, `willSet` or `didSet`:
+A brace directly after a property's initial value opens its accessors, not a
+trailing closure, when it begins with `get`, `set`, `willSet` or `didSet`,
+after any attributes and modifiers of its own, and a body (`{` or `=>`) or
+another accessor follows. After a `var`'s, the word may also be all there is,
+`{ get }`. Anywhere else the word is a name, as it is with anything else after
+it:
 
 ```sable
 var tracked: Int = 0 { willSet { } }    // accessors
+var level: Int = 0 { @inline(always) didSet { } }
+var count: Int = 0 { get private set }  // accessors, which want bodies (S3112)
 let handler = makeHandler { }           // trailing closure
+let first = run { get }                 // and so is this: a 'let' has no 'get'
+var next = run { set(0) }               // and this: 'set' is called
+var last = (run { get })                // and this, in parentheses
 ```
+
+A protocol's requirement stores nothing, so it has no initial value (S3680).
 
 ### Subscripts
 

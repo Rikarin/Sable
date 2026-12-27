@@ -2189,3 +2189,232 @@ fn main() {
     print(allocations(during: () => { sum = once(1) &+ again(2) &+ third(3) }))
     print(sum != 0)
 }
+//=== an-array-lent-to-a-loop-that-asks-of-it-stays-in-the-frame-1
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+@inline(never)
+fn clamp(_ v: inout Int[]) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+    }
+}
+
+@inline(never)
+fn fill(_ v: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        v.append(i * i)
+    }
+}
+
+// Lent to a loop that asks whether it is shared, and to one that asks for its room.
+@inline(never)
+fn lent(_ n: Int) -> Int {
+    var few: Int[] = []
+    few.append(n)
+    few.append(-n)
+    clamp(&few)
+    fill(&few, n)
+    return few[0] * 100 + few[1] + few[few.count - 1]
+}
+
+// Filled by a loop of as many turns as another array has elements.
+@inline(never)
+fn doubled(_ xs: Int[]) -> Int {
+    var ys: Int[] = []
+    for x in xs {
+        ys.append(x * 2)
+    }
+
+    var sum = 0
+    for y in ys {
+        sum += y
+    }
+
+    return sum
+}
+
+@inline(never)
+fn texts(_ xs: Int[]) -> Int {
+    var ys: String[] = []
+    for x in xs {
+        ys.append("number \(x), which is a long text")
+    }
+
+    var sum = 0
+    for y in ys {
+        sum += y.count
+    }
+
+    return sum
+}
+
+// Made here and asked nothing: written under a condition after appends of another's elements.
+@inline(never)
+fn marked(_ xs: Int[]) -> Int[] {
+    var ys: Int[] = []
+    ys.append(contentsOf: xs[0..<xs.count])
+    for i in 0..<ys.count {
+        if ys[i] < 0 { ys[i] = 7 }
+    }
+
+    return ys
+}
+
+@main
+fn main() {
+    let xs = [3, -4, 5]
+    var many: Int[] = []
+    for i in 0..<100 { many.append(i) }
+    print("\(lent(3)) \(lent(40))")
+    print("\(doubled([])) \(doubled(xs)) \(doubled(many))")
+    print("\(texts([])) \(texts(xs)) \(texts(many))")
+    print("\(marked(xs)) \(xs)")
+}
+//=== an-array-lent-to-a-loop-that-asks-of-it-stays-in-the-frame-2
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ stderr: grep -o sable: allocations \d+
+module Test
+@inline(never)
+fn clamp(_ v: inout Int[]) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+    }
+}
+
+@inline(never)
+fn fill(_ v: inout Int[], _ n: Int) {
+    for i in 0..<n {
+        v.append(i * i)
+    }
+}
+
+// The loops of both ask whether the array is shared, or for its room, and
+// keep nothing of it: three small arrays a round, none on the heap.
+@inline(never)
+fn lent(_ n: Int) -> Int {
+    var few: Int[] = []
+    few.append(n)
+    few.append(-n)
+    clamp(&few)
+    fill(&few, 2)
+    return few[0] * 100 + few[1] + few[few.count - 1]
+}
+
+@main
+fn main() {
+    var sum = 0
+    for i in 0..<100 { sum += lent(i) }
+    print("\(sum)")
+}
+//=== an-array-made-of-a-frames-elements-outlives-the-frame-1
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Keeper {
+    var ints: Int[] = []
+    var texts: String[] = []
+    init() { }
+}
+
+@inline(never)
+fn keep(_ xs: inout Int[], _ texts: inout String[], _ keeper: Keeper, _ from: Int) {
+    keeper.ints = Int[](xs[from...])
+    keeper.texts = String[](texts[from...])
+}
+
+// The whole of each array, or a part, kept by an object there after the frame is gone.
+@inline(never)
+fn filled(_ keeper: Keeper, _ n: Int, _ from: Int) -> Int {
+    var xs: Int[] = []
+    var texts: String[] = []
+    for i in 0..<n {
+        xs.append(i * 3)
+        texts.append("text \(i), long enough to be on the heap")
+    }
+
+    keep(&xs, &texts, keeper, from)
+    if n > 0 { xs[n - 1] = -1 }
+    return xs.count + texts.count
+}
+
+@inline(never)
+fn returned(_ n: Int) -> Int[] {
+    var xs = [n, n + 1, n + 2]
+    xs[1] = 7
+    let all = xs[0...]
+    return Int[](all)
+}
+
+@inline(never)
+fn overwritten() -> Int {
+    var xs = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9]
+    xs[blackBox(3)] = 8
+    return xs[blackBox(3)] + xs[blackBox(4)]
+}
+
+@main
+fn main() {
+    let keeper = Keeper()
+    for n in [0, 1, 3, 40] {
+        for from in 0..<2 where from <= n {
+            let count = filled(keeper, n, from)
+            print("\(overwritten()) \(count) \(keeper.ints) \(keeper.texts.count) \(keeper.texts.last ?? "none")")
+        }
+    }
+
+    let first = returned(1)
+    let second = returned(5)
+    print("\(overwritten()) \(first) \(second)")
+}
+//=== an-array-made-of-a-frames-elements-outlives-the-frame-2
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ stderr: grep -o sable: allocations \d+
+module Test
+@inline(never)
+fn part(_ xs: inout Int[], _ from: Int) -> Int {
+    let made = Int[](xs[from...])
+    xs[0] = made[0]
+    return made.count
+}
+
+// The callee makes an array of a slice of each: one with room for two or
+// three elements is in the caller's frame all the same, and only the copy
+// of what is read of it is on the heap.
+@inline(never)
+fn lent(_ n: Int) -> Int {
+    var few = [n, n + 1, n + 2]
+    return part(&few, blackBox(1)) + few[0]
+}
+
+@main
+fn main() {
+    var sum = 0
+    for i in 0..<100 { sum += lent(i) }
+    print("\(sum)")
+}
+//=== an-array-made-here-and-handed-out-whole-is-the-one-that-was-made
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ stderr: grep -o sable: allocations \d+, retains \d+, releases \d+
+module Test
+// In the frame it would be copied to the heap at the end, and be released besides.
+@inline(never)
+fn joined(_ xs: U8[], _ ys: U8[]) -> U8[] {
+    var all: U8[] = []
+    all.append(contentsOf: xs)
+    all.append(contentsOf: ys)
+    let whole = all[0...]
+    return U8[](whole)
+}
+
+@main
+fn main() {
+    let xs: U8[] = [1, 2, 3]
+    let ys: U8[] = [4, 5, 6, 7]
+    var sum = 0
+    for i in 0..<100 { sum += Int(joined(xs, ys)[blackBox(i % 7)]) }
+    print("\(sum)")
+}

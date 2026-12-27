@@ -1000,6 +1000,31 @@ void sable_frame_array_append_taken(SableArray **slot, const SableMetadata *type
     sable_release(buffer);
 }
 
+// So many holes added at the end (sable_array_append_holes), which a loop
+// then writes.
+void sable_frame_array_append_holes(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, int64_t count) {
+    if (count < 0) {
+        trap_here("cannot append a negative number of elements");
+    }
+
+    if (count == 0) {
+        return;
+    }
+
+    int64_t size = type->element_size;
+    if (count > INT64_MAX / 4 / (size > 0 ? size : 1) - (*slot)->count) {
+        trap_here("cannot append so many elements");
+    }
+
+    frame_array_make_room(slot, type, frame, room, count);
+    SableArray *array = *slot;
+    if (type->copy_element != NULL) {
+        memset(array->elements + array->count * size, 0, (size_t)(count * size));
+    }
+
+    array->count += count;
+}
+
 // A frame array with no runtime header that its slices hold
 // (StackHeaders.findArrays), in 'slot', written while a slice still does:
 // its elements copied to an array of the heap the slot holds from then on,
@@ -1340,18 +1365,25 @@ void sable_slice_make_unique(SableSlice *slice, const SableMetadata *type) {
     slice->start = 0;
 }
 
+// Whether the run is all a buffer holds, of elements as large as the type's.
+static bool whole_buffer(const SableArray *buffer, int64_t start, int64_t count, const SableMetadata *type) {
+    return start == 0 && count == buffer->count && buffer->header.type->element_size == type->element_size;
+}
+
 // A slice as an array again: the buffer itself, retained, when the slice is
 // the whole of it — what a mutating member of 'Element[:]' hands back to the
 // array it was called on, which costs nothing — else a copy of its run. A
 // slice that sees a buffer's bytes as another type's (Array+Views.sb) is the
 // whole of it only where the two types are as large: a buffer's room is
 // counted in its own elements, which an array of another size would misread.
+// One in a frame goes with the frame, and is not given out: its elements are
+// copied, so that whoever is lent it may keep the array made of it.
 SableArray *sable_array_of_slice(SableArray *buffer, int64_t start, int64_t count, const SableMetadata *type) {
     if (buffer == NULL || count == 0) {
         return NULL;
     }
 
-    if (start == 0 && count == buffer->count && buffer->header.type->element_size == type->element_size) {
+    if (whole_buffer(buffer, start, count, type) && !(object_flags(&buffer->header) & SABLE_STACK)) {
         sable_retain(buffer);
         return buffer;
     }
@@ -1364,6 +1396,17 @@ SableArray *sable_array_of_slice(SableArray *buffer, int64_t start, int64_t coun
     elements_copy(type, copy->elements, buffer->elements + start * size, count);
 
     return copy;
+}
+
+// The same for an array read once and let go of while the slice is there
+// ('array_of_slice_read'): the frame's buffer too, retained.
+SableArray *sable_array_of_slice_read(SableArray *buffer, int64_t start, int64_t count, const SableMetadata *type) {
+    if (buffer != NULL && count != 0 && whole_buffer(buffer, start, count, type)) {
+        sable_retain(buffer);
+        return buffer;
+    }
+
+    return sable_array_of_slice(buffer, start, count, type);
 }
 
 // The run of a slice whose elements' bytes are to be seen as another type's,

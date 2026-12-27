@@ -961,7 +961,7 @@ handed to the runtime other than to read, write, slice, compare or grow
 it as above (`array_get_in_bounds` is an `array_get`, lowered so): `array_address`,
 `array_append_holes`, `array_append_raw`, `array_append_repeating`,
 `array_append_utf8`, `array_capacity`, `array_lend_range`,
-`array_of_slice`, `array_of_slice_take`, `array_return_range`,
+`array_of_slice`, `array_of_slice_read`, `array_of_slice_take`, `array_return_range`,
 `array_store_slice`, `array_take` and `array_unshare`. One
 appended to a counted number of times that also keeps its header is still
 given room in the frame for the appends (`StackHeaders.Room`), its

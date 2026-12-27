@@ -10,6 +10,7 @@ module Compiler.SIL
 //
 //     sable test compiler/src compiler/tests
 
+import Sable.Collections
 import Sable.Testing
 
 @test(arguments: [(8, 16), (4, 16)])
@@ -102,4 +103,111 @@ fn anArrayReadOnceItIsEmptiedKeepsItsHeader() {
     let silModule = arrays(3, read: true)
     let found = StackHeaders.findArrays(StackHeadersFacts(require(silModule.find("f"))), { StackHeaders.summarize(silModule) })
     expect(found.arrays.isEmpty, "\(found.arrays.count)")
+}
+
+/// The array builtins that work on a value or make one, not on an array's place.
+private let ofNoPlace: String[] = [
+    "array_capacity", "array_count", "array_empty", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_init_once", "array_literal", "array_literal_stack", "array_of_slice",
+    "array_of_slice_read", "array_of_slice_take", "array_shares", "array_slice", "array_slice_borrowed",
+]
+
+/// Those that work on an array's place, each with whether the array may be
+/// kept past it, so that one made in the frame goes to the heap, and whether
+/// it reads the array's header, so that one in the frame has one.
+private let ofAPlace: Dictionary<String, (keeps: Bool, reads: Bool)> = [
+    "array_address": (keeps: false, reads: true),
+    "array_address_unique": (keeps: false, reads: true),
+    "array_append": (keeps: false, reads: false),
+    "array_append_all": (keeps: false, reads: false),
+    "array_append_holes": (keeps: false, reads: false),
+    "array_append_raw": (keeps: true, reads: true),
+    "array_append_repeating": (keeps: false, reads: true),
+    "array_append_room": (keeps: false, reads: false),
+    "array_append_taken": (keeps: false, reads: false),
+    "array_append_utf8": (keeps: false, reads: true),
+    "array_clear": (keeps: false, reads: false),
+    "array_element_addr": (keeps: false, reads: false),
+    "array_element_addr_unique": (keeps: true, reads: false),
+    "array_element_ref": (keeps: false, reads: true),
+    "array_end_lend": (keeps: true, reads: true),
+    "array_lend_range": (keeps: false, reads: true),
+    "array_make_unique": (keeps: false, reads: false),
+    "array_remove_last": (keeps: false, reads: false),
+    "array_reserve": (keeps: false, reads: false),
+    "array_return_range": (keeps: false, reads: true),
+    "array_set": (keeps: false, reads: false),
+    "array_set_unique": (keeps: false, reads: false),
+    "array_store_slice": (keeps: false, reads: true),
+    "array_take": (keeps: false, reads: true),
+    "array_take_or_copy": (keeps: false, reads: true),
+    "array_truncate": (keeps: false, reads: false),
+    "array_unshare": (keeps: true, reads: true),
+    "ref_is_unique": (keeps: false, reads: false),
+]
+
+/// A pass that writes an array builtin 'PromoteToStack' or 'StackHeaders'
+/// does not know puts the arrays it is used on back on the heap, and nothing
+/// but a benchmark's allocations says so. One that is new is given its line
+/// above, with what it does.
+@test
+fn whatEachArrayBuiltinDoesToAnArrayOfTheFrameIsKnown() {
+    var names = BuiltinOperation.own.map({ $0.0 }).filter({ $0.hasPrefix("array_") })
+    names.append("ref_is_unique")
+    for name in names {
+        expect(ofNoPlace.contains(name) != (ofAPlace[name] != none), "'\(name)' is in neither list, or in both")
+    }
+
+    expect(ofNoPlace.count + ofAPlace.count == names.count, "a builtin listed is no more")
+    for (name, known) in ofAPlace {
+        // Of an array a caller lends.
+        let lent = passInput("sil @f : $(*[Int], Int) -> () {\nbb0(%0 : $*[Int], %1 : $Int):\n  return\n}\n")
+        let function = require(lent.find("f"))
+        let place = function.entry.arguments[0]
+        let n = function.entry.arguments[1]
+        let user = BuiltinInst(name, .unit, [place, n, n, n])
+        user.block = function.entry
+        function.entry.instructions.insert(user, at: 0)
+        var pending: SilValue[] = []
+        var containers = Set<SilValue>()
+        let keeps = PromoteToStack.escapesThrough(user, place, &pending, Uses(function), [:], true, &containers)
+        expect(keeps == known.keeps, "'\(name)' keeps an array lent: \(keeps)")
+
+        // Of one made in the frame.
+        let made = passInput("""
+            sil @g : $() -> () {
+            bb0:
+              %0 = alloc_stack $[Int]
+              %1 = builtin "array_literal_stack"() : $[Int]
+              store %1 to [assign] %0
+              destroy_addr [uncounted] %0
+              dealloc_stack %0
+              return
+            }
+            """)
+        let block = require(made.find("g")).entry
+        let asked = BuiltinInst(name, .unit, [block.instructions[0]])
+        asked.block = block
+        block.instructions.insert(asked, at: 3)
+        let found = StackHeaders.findArrays(StackHeadersFacts(require(made.find("g"))), { StackHeaders.summarize(made) })
+        expect(found.arrays.isEmpty == known.reads, "'\(name)' reads the header of one in the frame: \(found.arrays.isEmpty)")
+    }
+}
+
+/// An array made of a slice, and kept, holds nothing of an array lent: what
+/// is in a frame is copied. Where an element may hold an object made in the
+/// frame too, that object would be kept.
+@test(arguments: [("Int", false), ("String", true)])
+fn anArrayMadeOfASliceKeepsNoneOfAFramesElements(_ element: String, _ keeps: Bool) {
+    let silModule = passInput("""
+        sil @f : $(*[\(element)]) -> [\(element)] {
+        bb0(%0 : $*[\(element)]):
+          %1 = load_borrow %0
+          %2 = builtin "slice_of"(%1) : $[\(element):]
+          end_borrow %1
+          %3 = builtin "array_of_slice"(%2) : $[\(element)]
+          destroy_value %2
+          return %3
+        }
+        """)
+    expect(PromoteToStack.summarize(silModule)["f"] == [keeps])
 }

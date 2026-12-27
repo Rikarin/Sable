@@ -7,16 +7,17 @@ import Sable.Time
 /// An `HttpHandler` that sends each request through a pipeline to the one it
 /// is in front of: Microsoft.Extensions.Http.Resilience's
 /// `ResilienceHandler`. Each attempt sends the request's body from its
-/// start; a request whose body cannot be sent again (one of a stream) is
-/// sent once, around the pipeline. A response let go — one retried — has
-/// its body closed.
+/// start. A response let go — one retried — has its body closed.
 ///
 /// A request that may not be sent twice (`HttpRequest.isRepeatable`: a POST
 /// or a PATCH without an `Idempotency-Key`) goes through the pipeline once:
 /// its limits, its timeouts and its circuit breaker hold, and its retries
 /// and hedges are passed over, whatever the response's status and its
 /// `Retry-After`. `repeats` says otherwise, for a server that takes some
-/// such requests twice.
+/// such requests twice. So does a request whose body cannot be sent again
+/// (`HttpBody.isReplayable`: one of a stream), whatever `repeats` says; its
+/// time to send the body counts to the pipeline's timeouts, and where the
+/// pipeline refuses it, the body has not been read.
 ///
 /// What the pipeline throws is an `HttpError` as it is; a TimeoutError is
 /// `HttpError.Timeout`, a cancellation `Canceled`, and any other — the
@@ -51,12 +52,8 @@ public final class ResilienceHandler: HttpHandler {
     }
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        if let body = request.body {
-            if !body.isReplayable {
-                return try await inner.send(request)
-            }
-        }
-
+        // A body that cannot be sent again goes once, as it is.
+        let replays = request.body?.isReplayable ?? true
         // Each attempt is made of the request in turn: the pipeline's
         // children (a timeout's, hedging's) share it, so it is lent to them
         // as HttpClient lends its own to a timeout.
@@ -65,9 +62,9 @@ public final class ResilienceHandler: HttpHandler {
         var failure: (any Error)? = none
         unsafe {
             do {
-                response = try await pipeline.execute(repeats: repeats(request)) {
+                response = try await pipeline.execute(repeats: replays && repeats(request)) {
                     var attempt = request
-                    if let body = request.body {
+                    if replays, let body = request.body {
                         attempt.body = body.replayed()
                     }
 

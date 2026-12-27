@@ -5889,8 +5889,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   jitter and chaos draw from `withRandom`, so tests run on a `TestClock`
   with fixed numbers.
 - **HTTP.** `ResilienceHandler` is an `HttpHandler` in front of another,
-  each attempt sending the request's body from its start (a stream's is
-  sent once), responses let go closed; what the pipeline throws becomes an
+  each attempt sending the request's body from its start (a request with a
+  stream's goes through the pipeline once, its limits, timeouts and circuit
+  breaker holding as for any other), responses let go closed; what the pipeline throws becomes an
   `HttpError` (`Timeout`, `Canceled`, or `Rejected` with the strategy's
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and

@@ -420,3 +420,60 @@ fn aFallbackReadsTheResponseItReplaces() async throws {
     await expectThrows(HttpError.self) { _ = try await client.get("https://example.com/") }
     expect(closed.load() == 1)
 }
+
+// #4172: a body that cannot be sent again is no way round the pipeline.
+@test
+fn aStreamedUploadIsRefusedByAnOpenCircuit() async throws {
+    let control = CircuitBreakerControl()
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let pipeline = ResiliencePipelineBuilder<HttpResponse>(clock: TestClock())
+        .addCircuitBreaker(CircuitBreakerOptions(control: control))
+        .build()
+    let sender = ResilienceHandler(fake, pipeline: pipeline, repeats: { _ in true })
+    control.isolate()
+    let pipe = Pipe()
+    try await pipe.writer.write([1, 2])
+    await pipe.writer.complete()
+    let error = await expectThrows(HttpError.self) {
+        _ = try await sender.send(HttpRequest(.put, try Url.parse("https://example.com/"), body: HttpBody(stream: pipe.reader)))
+    }
+
+    if case .Rejected(let why)? = error {
+        expect(why is CircuitBreakerError)
+    } else {
+        expect(false, "\(error:?)")
+    }
+
+    // Not read, and still there to send.
+    expect(fake.requests.isEmpty)
+    expect(try await HttpBody(stream: pipe.reader).bytes() == [1, 2])
+}
+
+@test
+fn aStreamedUploadKeepsToTheTimeoutAndIsSentOnce() async throws {
+    let clock = TestClock()
+    let gate = Channel<Int>()
+    let sender = ResilienceHandler(GatedHandler(gate, FakeHttpHandler()), pipeline: hedging(clock), repeats: { _ in true })
+    let waiting = Task.spawn {
+        do {
+            _ = try await sender.send(HttpRequest(.put, try! Url.parse("https://example.com/"), body: HttpBody(stream: Pipe().reader)))
+            return "answered"
+        } catch {
+            return error.description()
+        }
+    }
+
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(5))
+    expect(await waiting.value == HttpError.Timeout(.seconds(5)).description())
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable, always: true)
+    let pipe = Pipe()
+    try await pipe.writer.write([7])
+    await pipe.writer.complete()
+    let sent = ResilienceHandler(fake, pipeline: hedging(TestClock()), repeats: { _ in true })
+    let response = try await sent.send(HttpRequest(.put, try Url.parse("https://example.com/"), body: HttpBody(stream: pipe.reader)))
+    expect(response.status == .serviceUnavailable && fake.requests.count == 1)
+    expect(try await fake.requests[0].body!.bytes() == [7])
+}

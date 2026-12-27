@@ -415,9 +415,12 @@ gives out an element the array keeps (`first`, `filter`, `sorted`, `toArray`,
 ...) is an error where it is used (S3058); `removeLast()` and `remove(at:)` take
 an element out. Those that put them in another place move them, and destroy
 none: `swapAt`, `reverse`, `rotate`, `insert(_:at:)`, which takes the element it
-is given, and `sort`, which compares the elements where they are and moves them
-once their order is known, so a comparison that throws leaves the array as it
-was.
+is given, `shrinkToFit()`, `makeHeap`, `pushHeap`, `popHeap`, `selectNth` and
+`partialSort`, and `sort`, which compares the elements where they are and moves
+them once their order is known, so a comparison that throws leaves the array as
+it was. `drain(_:)` moves a range out, into the array it gives, and
+`removeAll(where:)`, `retain(where:)` and `replaceSubrange(_:with:)`, which moves
+the elements of the array it is given in, end those they take out.
 
 A slice of them, `files[0..<2]`, may be kept, read, gone over and copied: it
 shares the array's buffer, and the elements end once, with whichever of the two

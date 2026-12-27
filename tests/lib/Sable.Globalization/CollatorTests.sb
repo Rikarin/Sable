@@ -438,3 +438,58 @@ fn aLongRunOfMarksHasTheElementsOfItsPairs(_ long: Int, _ after: Int) {
     let mixed = "\u{FB2}" + "\u{F71}".repeated(long) + "\u{F80}".repeated(after) + "\u{301}".repeated(long)
     expect(root.compare(mixed, mixed + "\u{301}") == .Less && root.sortKey(mixed) < root.sortKey(mixed + "\u{301}"))
 }
+
+// #4002: a collator parsed its tailoring and filled its tables each time.
+@test(arguments: ["en", "hu", "de-DE", "sr-Latn", "de-u-co-phonebk", "fr-CA", "th"])
+fn aSecondCollatorMakesNoTable(_ tag: String) {
+    let locale = Locale.of(tag)!
+    for numeric in [false, true] {
+        for ignored in [false, true] {
+            let first = Collator(locale, numeric: numeric, ignorePunctuation: ignored)
+            let before = Runtime.allocationCount()
+            let second = Collator(locale, strength: .Primary, numeric: numeric, ignorePunctuation: ignored)
+            assertEqual(Runtime.allocationCount() - before, 0)
+            expect(first.compare("a", "b") == .Less && second.compare("a", "b") == .Less)
+        }
+    }
+
+    // One call for the locale allocates what the comparison does: nothing,
+    // but where accents or punctuation are looked at another way, or a
+    // letter may be one of two.
+    let kept = Collator(locale)
+    expect(kept.compare("kava", "koza") == .Less && "kava".compare("koza", locale: locale) == .Less)
+    let start = Runtime.allocationCount()
+    _ = kept.compare("kava", "koza")
+    let between = Runtime.allocationCount()
+    _ = "kava".compare("koza", locale: locale)
+    let end = Runtime.allocationCount()
+    assertEqual(end - between, between - start)
+    expect(between == start || ["hu", "fr-CA", "th"].contains(tag))
+}
+
+@test
+fn manyTasksMakeOneCollatorsTables() async {
+    // No other test orders by these with numbers told apart as numbers.
+    let tags = ["cy", "et", "lv", "is"]
+    let orders = await withTaskGroup(of: String.self) { group in
+        for i in 0..<16 {
+            group.spawn {
+                let collator = Collator(Locale.of(tags[i % 4])!, numeric: true)
+                return ["10", "9", "zz", "ä", "ddu", "dž"].sorted(by: collator.areInIncreasingOrder).joined(separator: " ")
+            }
+        }
+
+        var orders: String[] = []
+        for await order in group {
+            orders.append(order)
+        }
+
+        return orders.sorted()
+    }
+
+    let expected = tags.map { tag in
+        ["10", "9", "zz", "ä", "ddu", "dž"].sorted(by: Collator(Locale.of(tag)!, numeric: true).areInIncreasingOrder).joined(separator: " ")
+    }
+
+    assertEqual(orders, (0..<16).map { expected[$0 % 4] }.sorted())
+}

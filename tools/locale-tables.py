@@ -58,8 +58,8 @@ sort as unassigned.
 - collationTailoring: for a collation, a line per string: the string's
   length (1), its code points (4 each), its elements (8 each). Then
   collationReorder: the runs of primaries (first, after the last, 4 each) in
-  their order, where a locale puts its own script first. collationSettings:
-  'shifted', 'backwards', 'upper'.
+  their order, where a locale puts its own script first. collations: each
+  by name, 'name=settings', which are 'shifted', 'backwards', 'upper'.
 
 --cldr writes lib/Sable.Globalization/CalendarTables.sb alone, from the
 CLDR's own JSON rather than ICU: <directory> is the cldr-json release of the
@@ -1322,8 +1322,10 @@ def write_collation():
         out.append(block(name, lines(records)) + "\n")
     tag_names = list(tailored)
     var = lambda prefix, tag: prefix + "".join(p.capitalize() for p in tag.split("-"))
-    for function, what in (("collationTailoring", "strings a collation orders its own way"), ("collationReorder", "order of scripts a collation has"),
-                           ("collationSettings", "ways a collation differs in its settings")):
+    out.append(f"const collationCount = {len(tag_names)}\n\n")
+    out.append("/// The collations that are not the root's, and the ways each differs in its\n/// settings.\n")
+    out.append(block("collations", [f"{tag}={' '.join(settings[tag])}" for tag in tag_names]) + "\n")
+    for function, what in (("collationTailoring", "strings a collation orders its own way"), ("collationReorder", "order of scripts a collation has")):
         out.append(f"/// The {what}.\nfn {function}(_ tag: String) -> String? {{\n")
         cases = []
         for tag in tag_names:
@@ -1331,8 +1333,6 @@ def write_collation():
                 cases.append((tag, var("tailoring", tag)))
             elif function == "collationReorder" and tag in reorders:
                 cases.append((tag, var("reorder", tag)))
-            elif function == "collationSettings" and settings[tag]:
-                cases.append((tag, '"' + " ".join(settings[tag]) + '"'))
         out.append(matched(cases))
     for tag in tag_names:
         entries = [base32(len(s), 1) + "".join(base32(ord(c), 4) for c in s) + "".join(packed(e) for e in es)

@@ -204,3 +204,111 @@ fn collationMoves(_ table: String) -> CollationMove[] {
 
     return moves
 }
+
+/// What a collator reads of its collation, for the two switches it depends
+/// on. Never changed once made, and made once for each (`collationTables`),
+/// which every collator of the collation shares, on any task.
+@immutable
+final class CollationTables {
+    /// The collation's own strings, by their first code points.
+    let tailored: [Int: CollationString[]]
+
+    /// The runs of primaries in the locale's order of scripts.
+    let moves: CollationMove[]
+
+    /// The elements of the common characters.
+    let common: CollationCommon
+
+    init(_ name: String, numeric: Bool, places: Bool) {
+        let tailored = tailoredStrings(collationTailoring(name) ?? "")
+        let moves = collationMoves(collationReorder(name) ?? "")
+        self.tailored = tailored
+        self.moves = moves
+        self.common = CollationCommon(tailored, places ? moves : [], numeric: numeric)
+    }
+}
+
+/// The tables of each collation of `collations` and of the root, for each
+/// of the four ways its switches may be.
+static let collationTableSlots: OnceSlots<CollationTables> = OnceSlots(count: (collationCount + 1) * 4)
+
+/// The tables of the collation at a place, made the first time any task asks.
+fn collationTables(_ place: Int, numeric: Bool, places: Bool) -> CollationTables {
+    return collationTableSlots.getOrInit(place * 4 + (numeric ? 1 : 0) + (places ? 2 : 0)) {
+        CollationTables(collationKind(place).name, numeric: numeric, places: places)
+    }
+}
+
+/// A collation's name, "" for the root's, and its settings.
+struct CollationKind {
+    let name: String
+    let shifted: Bool
+    let backwards: Bool
+    let upperFirst: Bool
+
+    init(_ line: String) {
+        let (name, settings) = line.splitOnce('=')!
+        self.name = name.toString()
+        self.shifted = settings.contains("shifted")
+        self.backwards = settings.contains("backwards")
+        self.upperFirst = settings.contains("upper")
+    }
+}
+
+static let collationKindSlots: OnceSlots<CollationKind> = OnceSlots(count: collationCount + 1)
+
+/// The collation at a place of `collations`; the root's, after them all.
+fn collationKind(_ place: Int) -> CollationKind {
+    return collationKindSlots.getOrInit(place) {
+        CollationKind(place == collationCount ? "=" : collations.split('\n')[place])
+    }
+}
+
+/// The place in `collations` of the one the locale's order is, or the
+/// root's place. The names are looked for where they lie: nothing is made.
+fn collationPlace(_ locale: Locale) -> Int {
+    let language = locale.language == "no" ? "nb" : locale.language
+    if let kind = locale.keyword("co"), let place = collationNamed(language, "-u-co-", kind) {
+        return place
+    }
+
+    // Serbian in Latin letters is ordered as Croatian.
+    if language == "sr" && (locale.script ?? "Cyrl") == "Latn" {
+        return collationNamed("hr", "", "")!
+    }
+
+    if let territory = locale.region, let place = collationNamed(language, "-", territory) {
+        return place
+    }
+
+    return collationNamed(language, "", "") ?? collationCount
+}
+
+/// The place of the collation whose name is the three texts together.
+fn collationNamed(_ language: String, _ joint: String, _ rest: String) -> Int? {
+    let bytes = collations.utf8
+    let second = language.utf8Count
+    let third = second + joint.utf8Count
+    let length = third + rest.utf8Count
+    var start = 0
+    for place in 0..<collationCount {
+        var equals = start
+        while bytes[equals] != 0x3D {
+            equals += 1
+        }
+
+        if equals - start == length && collations.hasUtf8(from: start, to: start + second, equalTo: language)
+            && collations.hasUtf8(from: start + second, to: start + third, equalTo: joint) && collations.hasUtf8(from: start + third, to: equals, equalTo: rest) {
+            return place
+        }
+
+        start = equals
+        while start < bytes.count && bytes[start] != 0x0A {
+            start += 1
+        }
+
+        start += 1
+    }
+
+    return none
+}

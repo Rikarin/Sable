@@ -5124,7 +5124,12 @@ the query layer, `sable-db`, which no driver is part of.
 - **Cancellation is the task's.** A statement checks for it before it
   starts; canceling the task while it runs calls the driver's `cancel()`
   from the canceling task (Npgsql's cancel request, SQLite's
-  `sqlite3_interrupt`), and the statement throws `CancellationError`. A
+  `sqlite3_interrupt`), and the statement throws `CancellationError`. Its
+  rows are part of it: a cancellation that falls between two of them, or as
+  the rest are skipped, calls `cancel()` too, before the driver closes them,
+  so that a statement is not read to its end for nobody. It is called once
+  for a statement, and the `Canceled` a close then throws says that the
+  statement has ended, so the connection is lent again. A
   rollback runs in a canceled task too. A command timeout is
   `withTimeout` around the work, not a property of each command.
 - **Transactions** are begun on a connection (`begin`, or `transaction {

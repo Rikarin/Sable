@@ -7,8 +7,8 @@ import Sable.Concurrency
 /// statement whose SQL `on` was given answers with those columns, rows and
 /// count; one `fail` was given throws that error (at once, or after so
 /// many rows); one `hold` was given waits until `release`, or until it is
-/// canceled, which throws as a database does (57014); one with no script
-/// changes nothing and gives no rows. Everything its connections do is
+/// canceled, which throws as a database does (57014), and so do the rows
+/// left of one canceled between two of them; one with no script changes nothing and gives no rows. Everything its connections do is
 /// written to `log`, in order — `connect`, each statement's SQL, `begin`
 /// with its isolation level and `read only`, `commit`, `rollback`,
 /// `savepoint name`, `rollback to name`, `release name`,
@@ -251,13 +251,14 @@ public final class TestDriver: DataDriver {
         let goOn = await gate.value()
         connection.pending.withLock { $0 = none }
         if !goOn {
-            throw DataError(sqlState: .queryCanceled, message: "canceling statement due to user request")
+            throw canceledStatement()
         }
     }
 
     // A statement of the SQL run: written down, held where it is to be,
     // then its failure or its script.
     fn run(_ connection: TestConnection, _ sql: String, _ parameters: Parameter[], logged entry: String) async throws -> any DriverResult {
+        connection.isStopped.store(false)
         state.withLock { (state: inout TestDriverState) in
             state.log.append(entry)
             state.statements.append(Statement(sql, named: parameters))
@@ -294,6 +295,11 @@ public final class TestDriver: DataDriver {
 
         return TestResult(connection, TestScript { sql: sql, columns: [], rows: [], affected: 0 }, none)
     }
+}
+
+// What PostgreSQL says of a statement it was asked to stop.
+fn canceledStatement() -> DataError {
+    return DataError(sqlState: .queryCanceled, message: "canceling statement due to user request")
 }
 
 struct TestScript {
@@ -356,6 +362,10 @@ final class TestConnection: DriverConnection {
     let driver: TestDriver
     let id: Int
     let isClosed: Atomic<Bool>
+
+    // Whether cancel() came since the last statement began: its rows not yet
+    // read are not there to read.
+    let isStopped: Atomic<Bool>
     let inTransaction: Atomic<Bool>
 
     // The gate of the statement waiting, which cancel() shuts.
@@ -365,6 +375,7 @@ final class TestConnection: DriverConnection {
         self.driver = driver
         self.id = id
         isClosed = Atomic(false)
+        isStopped = Atomic(false)
         inTransaction = Atomic(false)
         pending = Mutex(none)
     }
@@ -478,6 +489,7 @@ final class TestConnection: DriverConnection {
     }
 
     fn cancel() {
+        isStopped.store(true)
         let gate = pending.withLock { $0 }
         driver.state.withLock { (state: inout TestDriverState) in
             state.log.append("cancel")
@@ -554,6 +566,7 @@ final class TestResult: DriverResult {
 
     async fn next() throws -> DataValue[]? {
         try connection.check()
+        try checkStopped()
         if let failure = failure {
             if read == failure.afterRows {
                 throw failure.error
@@ -570,6 +583,16 @@ final class TestResult: DriverResult {
 
     async fn close() throws {
         try connection.check()
+        try checkStopped()
         read = script.rows.count
+    }
+
+    // Rows left as the statement was stopped are gone, and its error is what
+    // is there instead, once.
+    fn checkStopped() throws {
+        if connection.isStopped.load() && read < script.rows.count {
+            read = script.rows.count
+            throw canceledStatement()
+        }
     }
 }

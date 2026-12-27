@@ -216,3 +216,121 @@ fn aCanceledBatchRunsNoMoreOfItsStatements() async throws {
     expect(await running.value == "canceled")
     expect(driver.written == ["FIRST", "LAST"])
 }
+
+// How a program lets go of rows it has not read to their end.
+enum LettingGo {
+    AskingForTheNext,
+    ClosingThem,
+    Throwing
+}
+
+// #6495: canceled while nothing of the driver runs, between two rows, the
+// statement is stopped all the same, once, before the rest of them are
+// skipped, and its connection is lent again.
+@test(arguments: [LettingGo.AskingForTheNext, .ClosingThem, .Throwing])
+fn rowsLetGoOfByACanceledTaskStopTheirStatement(_ how: LettingGo) async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n", columns: ["n"], rows: [[.Int(1)], [.Int(2)], [.Int(3)]])
+    let pool = DataSource(driver: driver, connectionString: ConnectionString(), options: PoolOptions(maximumCount: 1))
+    let begun = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let task = Task.spawn {
+        await outcome {
+            try await pool.withConnection { connection in
+                let rows = try await connection.query("SELECT n")
+                _ = try await rows.next()
+                begun.succeed(true)
+                _ = await gate.value()
+                match how {
+                    case .AskingForTheNext => _ = try await rows.next()
+                    case .ClosingThem      => try await rows.close()
+                    case .Throwing         => try Task.checkCancellation()
+                }
+            }
+        }
+    }
+
+    _ = await begun.value()
+    task.cancel()
+    gate.succeed(true)
+    expect(await task.value == "canceled")
+    _ = try await pool.execute("NEXT")
+    expect(driver.log.filter { $0 != "reset" } == ["connect", "SELECT n", "cancel", "NEXT"])
+    expect(driver.cancelCount == 1 && driver.connectCount == 1)
+}
+
+@test
+fn rowsLetGoOfByATaskNotCanceledAreSkipped() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    let connection = try await connect(driver)
+    let rows = try await connection.query("SELECT n")
+    _ = try await rows.next()
+    try await rows.close()
+    _ = try await (try await connection.query("SELECT n")).next()
+    _ = try await connection.execute("NEXT")
+    expect(driver.cancelCount == 0 && connection.isOpen)
+}
+
+// The rollback of a transaction waits for no row of a statement that would
+// go on for ever.
+@test
+fn aTransactionCanceledBetweenTwoRowsRollsBack() async throws {
+    let driver = EndlessDriver()
+    let begun = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let running = Task.spawn {
+        await outcome {
+            let connection = try await Connection.open(driver, ConnectionString())
+            let work = await outcome {
+                try await connection.transaction { _ in
+                    let rows = try await connection.query("SELECT n")
+                    _ = try await rows.next()
+                    begun.succeed(true)
+                    _ = await gate.value()
+                    _ = try await rows.next()
+                }
+            }
+
+            expect(work == "canceled" && connection.isOpen)
+        }
+    }
+
+    _ = await begun.value()
+    running.cancel()
+    gate.succeed(true)
+    expect(await running.value == "ok")
+    expect(driver.log == ["begin", "SELECT n", "cancel", "close", "rollback"])
+}
+
+// Canceled while the driver waits, for the next row or as it skips the
+// rest, it is asked once, and its answer breaks nothing.
+@test(arguments: ["next", "close", "rollback"])
+fn aCancellationAsTheRowsAreWaitedForStopsTheStatementOnce(_ how: String) async throws {
+    let driver = EndlessDriver()
+    let running = Task.spawn {
+        await outcome {
+            let connection = try await Connection.open(driver, ConnectionString())
+            let work = await outcome {
+                try await connection.transaction { _ in
+                    let rows = try await connection.query("SELECT n")
+                    _ = try await rows.next()
+                    match how {
+                        case "next"  => _ = try await rows.next()
+                        case "close" => try await rows.close()
+                        default      => throw DataError(.Other, "given up")
+                    }
+                }
+            }
+
+            expect(work == (how == "rollback" ? "given up" : "canceled"))
+            expect(connection.isOpen && !connection.isReading)
+        }
+    }
+
+    _ = await driver.waits.value()
+    running.cancel()
+    expect(await running.value == "ok")
+    let waited = how == "next" ? "next" : "close"
+    expect(driver.log == ["begin", "SELECT n", waited, "cancel", "rollback"])
+}

@@ -85,7 +85,13 @@ public final class RowStream: AsyncSequence {
                 throw DataError(.Closed, "the rows were closed as what they were read in was rolled back")
             }
 
-            try Task.checkCancellation()
+            if Task.isCanceled {
+                // Before the rows left are skipped: no handler was there to
+                // ask as the task was canceled.
+                connection.stopper.stop()
+                throw CancellationError()
+            }
+
             if let values = try await connection.call(cancellable: true, { try await result.next() }) {
                 operation?.rows += 1
                 return Row(shape, values)
@@ -156,7 +162,9 @@ public final class RowStream: AsyncSequence {
     /// The rows not read skipped, and the statement finished, so the
     /// connection can run another. Closing it again does nothing; if it
     /// throws, the database is asked again before the next statement, and a
-    /// connection that throws then too is broken.
+    /// connection that throws then too is broken. In a task that is canceled,
+    /// before or meanwhile, the database is asked to stop the statement; where
+    /// it was stopped so, this throws `CancellationError`, and it is closed.
     public fn close() async throws {
         if done {
             return
@@ -175,16 +183,23 @@ public final class RowStream: AsyncSequence {
         }
 
         let result = self.result
+        var stopped = false
         do {
-            try await connection.call(cancellable: false) { try await result.close() }
+            stopped = try await connection.skipRows(of: result)
         } catch {
             operation?.fail(error)
             abandon()
             throw error
         }
 
-        operation?.end()
         connection.finished(serial)
+        if stopped {
+            let error = CancellationError()
+            operation?.fail(error)
+            throw error
+        }
+
+        operation?.end()
     }
 
     // To be closed again before the connection's next statement.

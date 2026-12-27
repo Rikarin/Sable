@@ -1750,6 +1750,10 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+- A `where` item is a constraint where a type is followed by `:`, or by `==`
+  and a type that ends the item; anything else is a predicate over value
+  parameters: `where N == 4`, `where N == M * 2`, `where (N == 0) || N > 8`.
+  `where N == M` says the same of two values as of two types: they are one.
 - A type parameter has no default: `struct G<T = Int>` is an error (S1022), of
   every declaration that has type parameters. An `alias` names a type with its
   arguments written, `alias IntG = G<Int>`.

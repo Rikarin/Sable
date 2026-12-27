@@ -589,7 +589,7 @@ Mitigations, in the order they should be implemented:
 | `T: Sized` | statically known size (excludes variable-size types) |
 | `T: Copyable` | not `@noncopy` — **implicit unless `~Copyable` is written** |
 | `T: Sendable` | safe to cross an isolation boundary |
-| `where N > 0` | const-generic predicate, evaluated at instantiation |
+| `where N > 0`, `where N == 4` | const-generic predicate, evaluated at instantiation |
 
 A `where` clause is about a type parameter, or an associated type of one. One
 that names none, `where Int: P`, is an error (S3679), as is a function's or a

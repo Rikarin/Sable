@@ -38,6 +38,7 @@ public final class LoggerConfiguration {
     var filters: LogFilter[] = []
     var destinations: LogDestinationSpec[] = []
     package var policy: DestructuringPolicy? = none
+    var redaction: (any Redactor)? = none
     var sleep: any LogSleeper = ClockSleeper(MonotonicClock(), { F64.random(in: 0.0..<1.0) })
 
     // The directories of the buffers settings gave its sinks, one each.
@@ -122,6 +123,28 @@ public final class LoggerConfiguration {
         return self
     }
 
+    /// What a sensitive field of a `Logger.withScope` is written as, where the
+    /// pipeline is enriched `FromContext`: nothing, unless told otherwise, as
+    /// `Logger.redactor` is for what a `Logger` writes.
+    ///
+    /// ```sable
+    /// import Sable.Diagnostics
+    ///
+    /// let sink = InMemoryEventSink()
+    /// let log = LoggerConfiguration().enrich([.FromContext]).redactor(ReplacingRedactor("[card]")).writeTo(sink).create()
+    /// Logger.withScope([sensitive("card", "4111111111111111")]) {
+    ///     log.info("charged")
+    /// }
+    ///
+    /// log.flushNow()
+    /// assert(sink.events[0].property("card") == .Text("[card]"))
+    /// ```
+    @discardable
+    public fn redactor(_ redactor: any Redactor) -> LoggerConfiguration {
+        redaction = redactor
+        return self
+    }
+
     /// What the sinks' tasks wait with between batches and tries: a test's
     /// clock (`TestClock`) in place of the system's. `random` draws how much
     /// of a wait before another try is waited (`LogBatching.backoff`).
@@ -145,8 +168,8 @@ public final class LoggerConfiguration {
     /// A pipeline of its own below this one: it is given every event this
     /// one keeps, enriched, and has its own minimum level, filters,
     /// enrichers and sinks (Serilog's `WriteTo.Logger`). What this one masks
-    /// it masks too, besides what its own policy says; without one it has
-    /// this one's.
+    /// it masks too, besides what its own policy says; without a policy or a
+    /// redactor it has this one's.
     @discardable
     public fn writeTo(subLogger configure: (LoggerConfiguration) -> LoggerConfiguration) -> LoggerConfiguration {
         writeTo(inner: configure(inner()))
@@ -177,11 +200,12 @@ public final class LoggerConfiguration {
 
     /// The pipeline, whose sinks' tasks start now.
     public fn create() -> LogPipeline {
-        return create(under: none)
+        return create(under: none, none)
     }
 
-    // The pipeline, below one of the policy.
-    fn create(under above: DestructuringPolicy?) -> LogPipeline {
+    // The pipeline, below one of the policy and the redactor.
+    fn create(under above: DestructuringPolicy?, _ redactorAbove: (any Redactor)?) -> LogPipeline {
+        let redactor = redaction ?? redactorAbove ?? ErasingRedactor()
         var policy = self.policy ?? above ?? DestructuringPolicy()
         for name in above?.masked ?? [] {
             if !policy.masked.contains(name) {
@@ -196,7 +220,7 @@ public final class LoggerConfiguration {
                     made.append(.Delivery(LogDelivery(sink, batching, level, durable, sleep)))
                 }
                 case .Sub(let inner) => {
-                    made.append(.Sub(inner.create(under: policy).core))
+                    made.append(.Sub(inner.create(under: policy, redactor).core))
                 }
             }
         }
@@ -204,8 +228,15 @@ public final class LoggerConfiguration {
         // The longest source first: the most particular wins.
         var sorted = overrides
         sorted.sort { $0.source.count > $1.source.count }
+        var enriching = enrichers
+        for i in 0..<enriching.count {
+            if let known = enriching[i] as? Enrichment, case .FromContext = known {
+                enriching[i] = ContextEnricher(redactor)
+            }
+        }
+
         let core = LogPipelineCore(
-            root: minimum ?? LevelSwitch(minimumFixed), overrides: sorted, enrichers: enrichers, filters: filters, destinations: made, policy: policy)
+            root: minimum ?? LevelSwitch(minimumFixed), overrides: sorted, enrichers: enriching, filters: filters, destinations: made, policy: policy)
         return LogPipeline(core, core.root, [], none)
     }
 }

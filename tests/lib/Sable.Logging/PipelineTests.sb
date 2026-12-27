@@ -313,6 +313,50 @@ fn aLoggersScopeIsContextToo() {
     expect(sink.events[0].property("tenant") == .Text("t1"))
 }
 
+// A sensitive field of a scope is redacted whichever way the event comes:
+// by a Logger, or written to the pipeline (#6501).
+@test
+fn aScopesSensitiveFieldIsRedactedEitherWay() {
+    let below = InMemoryEventSink()
+    let events = { (configure: (LoggerConfiguration) -> LoggerConfiguration, redactor: (any Redactor)?) in
+        let sink = kept({ configure($0) }) { log in
+            let logger = Logger("shop")
+            logger.sinks = [PipelineLogSink(log)]
+            if let given = redactor {
+                logger.redactor = given
+            }
+
+            Logger.withScope([sensitive("card", "4111"), sensitive("pin", 1234), field("tenant", "t1")]) {
+                logger.info("by a logger")
+                log.info("to the pipeline")
+            }
+        }
+
+        return sink.events
+    }
+
+    for event in events({ $0.enrich([.FromContext]) }, none) {
+        expect(event.property("card") == .Text("") && event.property("pin") == .Text("") && event.property("tenant") == .Text("t1"), "\(event.properties:?)")
+    }
+
+    let mark = ReplacingRedactor("[hidden]")
+    var all = events({ $0.enrich([.FromContext]).redactor(mark) }, mark)
+    // A pipeline below has the redactor of the one above.
+    _ = events({ $0.redactor(mark).writeTo(subLogger: { $0.enrich([.FromContext]).writeTo(below) }) }, mark)
+    all.append(contentsOf: below.events)
+    expect(all.count == 4)
+    for event in all {
+        expect(event.property("card") == .Text("[hidden]") && event.property("pin") == .Text("[hidden]"), "\(event.properties:?)")
+    }
+
+    var direct = LogEvent(level: .Info, template: "m")
+    Logger.withScope([sensitive("card", "4111")]) {
+        Enrichment.FromContext.enrich(&direct)
+    }
+
+    expect(direct.property("card") == .Text(""))
+}
+
 @test
 fn aSubLoggerHasItsOwnLevelFiltersAndSinks() {
     let errors = InMemoryEventSink()

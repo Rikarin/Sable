@@ -5871,6 +5871,10 @@ an `AuthenticationHeader`'s, for its token68 and each parameter but those a
 challenge says of itself (`realm`, `algorithm`, `error`). The values, and an
 `AuthenticationHeader`'s own text, are what is sent.
 
+So are the fields that `secretHeaders` names, whatever their case, in the
+debug text of what names them: an `HttpRequest`, a `WebSocketOptions`, an
+`HttpClientOptions` or an `HttpClient` (#6479).
+
 The password of a `Url` is `***` too (#6478): in its debug text (`"\(url:?)"`,
 and that of what it is in, as a request, a proxy or a list of URLs), in a
 `UrlError`'s text and in the messages of the library that name a URL.

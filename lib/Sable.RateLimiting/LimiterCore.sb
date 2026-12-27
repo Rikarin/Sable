@@ -92,6 +92,30 @@ struct LimiterState<B: PermitBank> {
         self.bank = bank
     }
 
+    // So many permits taken, or refused, and the time until as many might be
+    // had: all that 'tryAcquire' asks, of one state.
+    mutating fn admit(_ permits: Int, _ order: QueueProcessingOrder, at now: Duration) -> Admission {
+        bank.refresh(at: now)
+        return takes(permits, order, at: now) ? .Granted : refuse(permits, at: now)
+    }
+
+    // Whether so many are free and none before them is waiting, and if so
+    // takes them. Zero permits asks for any to be free, and takes none.
+    mutating fn takes(_ permits: Int, _ order: QueueProcessingOrder, at now: Duration) -> Bool {
+        if bank.available < (permits > 0 ? permits : 1) || queued > 0 && order == .OldestFirst {
+            return false
+        }
+
+        bank.take(permits, at: now)
+        succeeded += 1
+        return true
+    }
+
+    mutating fn refuse(_ permits: Int, at now: Duration) -> Admission {
+        failed += 1
+        return .Refused(bank.retryAfter(permits, queued: queued, at: now))
+    }
+
     // Grants the queue, in its order, what the bank has free.
     mutating fn drain(_ order: QueueProcessingOrder, at now: Duration) {
         while !queue.isEmpty {
@@ -128,10 +152,12 @@ struct LimiterState<B: PermitBank> {
     }
 }
 
-// What an acquire comes to at once: a lease, or a place in the queue (and
-// whether it is to start the task that grants it).
+// What an acquire comes to at once: its permits, or none (and when as many
+// might be had), or a place in the queue (and whether it is to start the task
+// that grants it).
 union Admission {
-    Decided(RateLimitLease)
+    Granted
+    Refused(Duration?)
     Queued(Waiter, Bool)
 }
 
@@ -142,24 +168,32 @@ final class LimiterCore<B: PermitBank>: Sendable {
     let queueLimit: Int
     let order: QueueProcessingOrder
 
+    // The bank's, which never change: read without the lock.
+    let limit: Int
+    let givesBack: Bool
+
+    // The lease of every grant that has nothing to give back.
+    let spent: RateLimitLease
+
     init(_ bank: B, queueLimit: Int, order: QueueProcessingOrder, timeline: Timeline) {
         precondition(queueLimit >= 0, "a queue cannot hold \(queueLimit) permits")
         state = Mutex(LimiterState(bank))
+        limit = bank.limit
+        givesBack = bank.givesBackOnRelease
+        spent = RateLimitLease()
         self.queueLimit = queueLimit
         self.order = order
         self.timeline = timeline
     }
 
     fn check(_ permits: Int) {
-        let limit = state.withLock { $0.bank.limit }
         precondition(permits >= 0 && permits <= limit, "\(permits) permits asked of a limiter of \(limit)")
     }
 
     // A lease of so many, given back as it goes where the bank says.
     fn granted(_ count: Int) -> RateLimitLease {
-        let gives = state.withLock { $0.bank.givesBackOnRelease }
-        if !gives || count == 0 {
-            return RateLimitLease()
+        if !givesBack || count == 0 {
+            return spent
         }
 
         return RateLimitLease(onRelease: { self.giveBack(count) })
@@ -177,28 +211,12 @@ final class LimiterCore<B: PermitBank>: Sendable {
     fn tryAcquire(_ permits: Int) -> RateLimitLease {
         check(permits)
         let now = timeline.elapsed()
-        let taken = state.withLock { (s: inout LimiterState<B>) in
-            s.bank.refresh(at: now)
-            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == .NewestFirst) {
-                s.bank.take(permits, at: now)
-                s.succeeded += 1
-                return true
-            }
-
-            s.failed += 1
-            return false
+        let admission = state.withLock { (s: inout LimiterState<B>) in s.admit(permits, order, at: now) }
+        if case .Refused(let after) = admission {
+            return RateLimitLease(failedWithRetryAfter: after)
         }
 
-        if taken {
-            return granted(permits)
-        }
-
-        return refusal(permits, at: now)
-    }
-
-    fn refusal(_ permits: Int, at now: Duration) -> RateLimitLease {
-        let after = state.withLock { $0.bank.retryAfter(permits, queued: $0.queued, at: now) }
-        return RateLimitLease(failedWithRetryAfter: after)
+        return granted(permits)
     }
 
     fn acquire(_ permits: Int, _ cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
@@ -206,17 +224,14 @@ final class LimiterCore<B: PermitBank>: Sendable {
         try Task.checkCancellation()
         try cancellation.throwIfCancellationRequested()
         let now = timeline.elapsed()
-        let admission = state.withLock { (s: inout LimiterState<B>) -> Admission in
-            s.bank.refresh(at: now)
-            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == .NewestFirst) {
-                s.bank.take(permits, at: now)
-                s.succeeded += 1
-                return .Decided(RateLimitLease())
+        let admission = state.withLock { (s: inout LimiterState<B>) in
+            if permits > queueLimit {
+                return s.admit(permits, order, at: now)
             }
 
-            if permits > queueLimit {
-                s.failed += 1
-                return .Decided(RateLimitLease(failedWithRetryAfter: s.bank.retryAfter(permits, queued: s.queued, at: now)))
+            s.bank.refresh(at: now)
+            if s.takes(permits, order, at: now) {
+                return .Granted
             }
 
             if order == .NewestFirst {
@@ -228,8 +243,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
                     oldest.woken.wakeAll()
                 }
             } else if s.queued + permits > queueLimit {
-                s.failed += 1
-                return .Decided(RateLimitLease(failedWithRetryAfter: s.bank.retryAfter(permits, queued: s.queued, at: now)))
+                return s.refuse(permits, at: now)
             }
 
             s.lastId += 1
@@ -246,14 +260,8 @@ final class LimiterCore<B: PermitBank>: Sendable {
         }
 
         match admission {
-            case .Decided(let lease) => {
-                // A lease taken at once, made again to give its permits back.
-                if lease.isAcquired {
-                    return granted(permits)
-                }
-
-                return lease
-            }
+            case .Granted            => return granted(permits)
+            case .Refused(let after) => return RateLimitLease(failedWithRetryAfter: after)
             case .Queued(let waiter, let starts) => {
                 if starts {
                     _ = Task.detached { await self.pump() }
@@ -296,7 +304,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
         let now = timeline.elapsed()
         state.withLock { (s: inout LimiterState<B>) in
             s.bank.refresh(at: now)
-            if !s.withdraw(waiter) && waiter.status.load() == 1 && s.bank.givesBackOnRelease {
+            if !s.withdraw(waiter) && waiter.status.load() == 1 && givesBack {
                 s.bank.giveBack(waiter.permits, at: now)
             }
 

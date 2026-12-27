@@ -8000,9 +8000,11 @@ actor or the task that started them may start or run any.
   `onePerCore(of:)` to choose from. macOS gives it by `hw.perflevel*` (which
   processor is of which level it does not say: the efficiency cores are taken
   to be numbered first, as XNU numbers them), Linux by
-  `/sys/devices/system/cpu` and `/sys/devices/system/node` (a hybrid Intel's
-  kinds from `/sys/devices/cpu_core` and `cpu_atom`, an ARM's from
-  `cpu_capacity`), Windows by `GetLogicalProcessorInformationEx` (a
+  `/sys/devices/system/cpu` and `/sys/devices/system/node` (a core is the
+  processors of one `core_cpus_list`, since clusters may each number their
+  `core_id`s from 0, #2017; a hybrid Intel's kinds are from
+  `/sys/devices/cpu_core` and `cpu_atom`, an ARM's from `cpu_capacity`; a test
+  has another tree read in place of `/sys` with `SABLE_SYSFS`), Windows by `GetLogicalProcessorInformationEx` (a
   processor's id is its group's number times 64 and its own); WASI, and a
   system that says nothing, a core per processor, alike, with no caches.
   The calling thread's `Thread.priority` and `setPriority`, `affinity` and

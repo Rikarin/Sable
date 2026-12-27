@@ -1761,24 +1761,52 @@ static bool sysfs_has(const int32_t *numbers, int32_t count, int32_t number) {
     return false;
 }
 
+// A core's number: the first of its processors, as the kernel lists them. Its
+// core_id may be another core's too, as a machine whose cores are in clusters
+// may number each cluster's from 0 (#2017): it is used only where there is no
+// list, and then out of the way of the processors' numbers.
+static int64_t sysfs_core(const char *sys, int32_t id) {
+    // The second is the first's name before Linux 5.
+    static const char *const lists[] = { "core_cpus_list", "thread_siblings_list" };
+    char path[4096];
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/topology/%s", sys, id, lists[i]);
+        int32_t *siblings;
+        int32_t count = sysfs_list(path, &siblings);
+        int32_t first = count > 0 ? siblings[0] : -1;
+        free(siblings);
+        if (first >= 0) {
+            return first;
+        }
+    }
+
+    snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/topology/core_id", sys, id);
+    int64_t core = sysfs_number(path, -1);
+    return core >= 0 ? (int64_t)1 << 31 | core : id;
+}
+
 // /sys/devices/system/cpu: each online processor's core and package, and its
 // caches; /sys/devices/system/node, which node each is in. A hybrid Intel
 // processor lists its kinds of core in /sys/devices/cpu_core and cpu_atom;
-// an ARM one gives each processor's capacity, 1024 the fastest's.
-static bool topology_read(Topology *topology) {
+// an ARM one gives each processor's capacity, 1024 the fastest's. 'sys' is
+// /sys, or a tree made to be read in its place.
+static bool sysfs_topology(Topology *topology, const char *sys) {
+    char path[4096];
     int32_t *online;
-    int32_t count = sysfs_list("/sys/devices/system/cpu/online", &online);
+    snprintf(path, sizeof path, "%s/devices/system/cpu/online", sys);
+    int32_t count = sysfs_list(path, &online);
     if (count == 0) {
         return false;
     }
 
     int32_t *nodes = calloc((size_t)count, sizeof(int32_t));
     int32_t *fast, *slow;
-    int32_t fast_count = sysfs_list("/sys/devices/cpu_core/cpus", &fast);
-    int32_t slow_count = sysfs_list("/sys/devices/cpu_atom/cpus", &slow);
-    char path[256];
+    snprintf(path, sizeof path, "%s/devices/cpu_core/cpus", sys);
+    int32_t fast_count = sysfs_list(path, &fast);
+    snprintf(path, sizeof path, "%s/devices/cpu_atom/cpus", sys);
+    int32_t slow_count = sysfs_list(path, &slow);
     for (int node = 0; nodes != NULL && node < 1024; node++) {
-        snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", node);
+        snprintf(path, sizeof path, "%s/devices/system/node/node%d/cpulist", sys, node);
         int32_t *in;
         int32_t in_count = sysfs_list(path, &in);
         for (int32_t i = 0; i < count; i++) {
@@ -1792,11 +1820,10 @@ static bool topology_read(Topology *topology) {
 
     for (int32_t i = 0; i < count; i++) {
         int32_t id = online[i];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/core_id", id);
-        int64_t core = sysfs_number(path, id);
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", id);
+        int64_t core = sysfs_core(sys, id);
+        snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/topology/physical_package_id", sys, id);
         int64_t package = sysfs_number(path, 0);
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", id);
+        snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cpu_capacity", sys, id);
         int64_t capacity = sysfs_number(path, -1);
         int32_t efficiency = fast_count > 0 && slow_count > 0 ? (sysfs_has(fast, fast_count, id) ? 1 : 0)
             : capacity >= 0 ? (int32_t)capacity : 0;
@@ -1806,13 +1833,13 @@ static bool topology_read(Topology *topology) {
     for (int32_t i = 0; i < count; i++) {
         for (int index = 0; index < 32; index++) {
             int id = online[i];
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/level", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/level", sys, id, index);
             int64_t level = sysfs_number(path, -1);
             if (level < 0) {
                 break;
             }
 
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/type", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/type", sys, id, index);
             FILE *file = fopen(path, "re");
             char type[32] = "";
             if (file != NULL) {
@@ -1824,11 +1851,11 @@ static bool topology_read(Topology *topology) {
             }
 
             int32_t kind = strncmp(type, "Data", 4) == 0 ? CACHE_DATA : strncmp(type, "Instruction", 11) == 0 ? CACHE_INSTRUCTION : CACHE_UNIFIED;
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/size", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/size", sys, id, index);
             int64_t size = sysfs_number(path, 0);
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/coherency_line_size", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/coherency_line_size", sys, id, index);
             int64_t line = sysfs_number(path, 0);
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", sys, id, index);
             int32_t *shared;
             int32_t shared_count = sysfs_list(path, &shared);
             if (shared_count == 0) {
@@ -1850,6 +1877,12 @@ static bool topology_read(Topology *topology) {
     free(slow);
     free(online);
     return true;
+}
+
+// SABLE_SYSFS names a tree to read in place of /sys, for tests.
+static bool topology_read(Topology *topology) {
+    const char *sys = getenv("SABLE_SYSFS");
+    return sysfs_topology(topology, sys != NULL && *sys != '\0' ? sys : "/sys");
 }
 
 // The processors a control group's quota comes to, rounded up: what the file

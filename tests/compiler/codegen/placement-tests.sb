@@ -76,3 +76,53 @@ fn main() async {
     print("a task: \(await Task.spawn { count() }.value == all)")
     print("blocking work: \(await Task.blocking { count() } == all)")
 }
+//=== a-linux-core-is-what-its-list-of-processors-says
+//@ requires: os:linux
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_SYSFS={case}/sys
+module P
+import Sable.Concurrency
+import Sable.IO
+
+// #2017: made-up machines. A core is what its list of processors says; its
+// core_id, which may be another's too, counts only where there is no list.
+struct Machine {
+    let name: String
+    let cores: Int[]
+    var packages: Int[] = []
+    var lists: String[] = []
+    var file: String = "core_cpus_list"
+}
+
+fn describe(_ machine: Machine) throws {
+    let system = "\(Environment.variable("SABLE_SYSFS")!)/devices/system/cpu"
+    if Directory.exists(system) {
+        try Directory.remove(system, recursive: true)
+    }
+
+    for id in 0..<machine.cores.count {
+        let topology = "\(system)/cpu\(id)/topology"
+        try Directory.create(topology, recursive: true)
+        try File.write("\(topology)/core_id", "\(machine.cores[id])\n")
+        try File.write("\(topology)/physical_package_id", "\(machine.packages.isEmpty ? 0 : machine.packages[id])\n")
+        if !machine.lists.isEmpty {
+            try File.write("\(topology)/\(machine.file)", "\(machine.lists[id])\n")
+        }
+    }
+
+    try File.write("\(system)/online", "0-\(machine.cores.count - 1)\n")
+    let topology = ProcessorTopology.current
+    print("\(machine.name): \(topology.cores.map { $0.processors }.toArray()), sockets \(topology.socketCount), one a core \(topology.onePerCore())")
+}
+
+@main
+fn main() throws {
+    let clusters = [0, 1, 2, 3, 0, 1, 0, 1]
+    let each = (0..<8).map { "\($0)" }.toArray()
+    try describe(Machine { name: "three clusters", cores: clusters, lists: each })
+    try describe(Machine { name: "an older kernel", cores: clusters, lists: each, file: "thread_siblings_list" })
+    try describe(Machine { name: "clusters of two threads a core", cores: [0, 0, 1, 1, 0, 0, 1, 1], lists: ["0-1", "0-1", "2-3", "2-3", "4,5", "4,5", "6-7", "6-7"] })
+    try describe(Machine { name: "threads far apart", cores: [0, 1, 0, 1], lists: ["0,2", "1,3", "0,2", "1,3"] })
+    try describe(Machine { name: "no list", cores: [0, 1, 0, 1] })
+    try describe(Machine { name: "no list, two packages", cores: [0, 0, 1, 1, 0, 0, 1, 1], packages: [0, 0, 0, 0, 1, 1, 1, 1] })
+    try describe(Machine { name: "no numbers", cores: [-1, -1, -1] })
+}

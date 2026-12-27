@@ -290,6 +290,27 @@ final class RecursionWalk {
             return .Continues
         }
 
+        // In an optional chain only what is before the '?' always runs: the
+        // rest does where that has a value (#2647).
+        if let (receiver, rest) = RecursionWalk.chained(node) {
+            let reached = flow(receiver)
+            if reached != .Continues {
+                return reached
+            }
+
+            for part in rest {
+                if sometimes(part) == .MayLeave {
+                    return .MayLeave
+                }
+            }
+
+            if let called = node as? BoundCall {
+                return RecursionWalk.leaves(core, called.function)
+            }
+
+            return RecursionWalk.leaves(core, (node as? BoundIndirectCall)?.callee.type)
+        }
+
         if let called = node as? BoundCall {
             let arguments = sequence(called.children)
             if arguments != .Continues {
@@ -309,16 +330,7 @@ final class RecursionWalk {
                 return arguments
             }
 
-            var callee = called.callee.type
-            if let optional = callee as? OptionalTypeSymbol {
-                callee = optional.underlyingType
-            }
-
-            if let type = callee as? FunctionTypeSymbol, type.thrownType == none && !type.returnType.equals(core.never) {
-                return .Continues
-            }
-
-            return .MayLeave
+            return RecursionWalk.leaves(core, called.callee.type)
         }
 
         if let assignment = node as? BoundAssignment {
@@ -327,7 +339,8 @@ final class RecursionWalk {
                 return reached
             }
 
-            let value = flow(assignment.value)
+            // 'a?.b = f()' calls 'f' where 'a' has a value.
+            let value = RecursionWalk.isChained(assignment.target.syntax) ? sometimes(assignment.value) : flow(assignment.value)
             if value != .Continues {
                 return value
             }
@@ -371,6 +384,74 @@ final class RecursionWalk {
         }
 
         return target is BoundFieldAccess || target is BoundIndexAccess ? sequence(target.children) : flow(target)
+    }
+
+    /// A call or an element read through an optional chain: what it is
+    /// reached through, and what else it works out; none for any other node.
+    static fn chained(_ node: BoundNode) -> (receiver: BoundExpression, rest: BoundExpression[])? {
+        if !RecursionWalk.isChained(node.syntax) {
+            return none
+        }
+
+        if let called = node as? BoundCall, let receiver = called.receiver {
+            return (receiver: receiver, rest: called.arguments)
+        }
+
+        if let called = node as? BoundIndirectCall {
+            return (receiver: called.callee, rest: called.arguments)
+        }
+
+        if let access = node as? BoundIndexAccess {
+            return (receiver: access.receiver, rest: access.indices)
+        }
+
+        return none
+    }
+
+    /// Whether an expression is reached through a '?': 'a?.f(x)', 'a?.b.f(x)',
+    /// 'a?[x]' and 'f?(x)'.
+    static fn isChained(_ expression: SyntaxNode) -> Bool {
+        var at = expression
+        while true {
+            if let access = MemberAccessExpressionSyntax.cast(at) {
+                if access.operatorToken.kind == SableKind.QuestionDotToken.raw {
+                    return true
+                }
+
+                at = access.expression.node
+            } else if let call = InvocationExpressionSyntax.cast(at) {
+                if call.questionToken != none {
+                    return true
+                }
+
+                at = call.expression.node
+            } else if let element = ElementAccessExpressionSyntax.cast(at) {
+                if element.questionToken != none {
+                    return true
+                }
+
+                at = element.expression.node
+            } else {
+                // A '!' ends the chain: 'a?.b!.f(x)' traps where 'a' has no
+                // value.
+                return false
+            }
+        }
+    }
+
+    /// Whether a call of a closure may leave the caller, by its type.
+    static fn leaves(_ core: CoreTypes, _ callee: TypeSymbol?) -> RecursionFlow {
+        var called = callee
+        if let optional = called as? OptionalTypeSymbol {
+            called = optional.underlyingType
+        }
+
+        if let type = called as? FunctionTypeSymbol {
+            return type.thrownType == none && !type.returnType.equals(core.never) ? .Continues : .MayLeave
+        }
+
+        // No call: an element.
+        return callee == none ? .Continues : .MayLeave
     }
 
     /// Whether a call of a function may leave the caller: it throws, or it

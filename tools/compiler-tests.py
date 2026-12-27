@@ -1054,7 +1054,8 @@ class Background:
 def grepped(case, argument, text):
     """`grep <regex>`: the lines of `text` the regular expression matches;
     `grep -o <regex>`: each distinct text it matches, a line each, in the
-    order first found (the expression's words joined by single spaces)."""
+    order first found (the expression's words joined by single spaces).
+    Of LLVM IR, with its metadata numbered as `renumbered` says."""
     argument = argument.strip()
     only = argument == "-o" or argument.startswith("-o ")
     expression = " ".join(argument.split()[1:]) if only else argument
@@ -1066,8 +1067,23 @@ def grepped(case, argument, text):
         found = {}
         for match in pattern.finditer(text):
             found.setdefault(match.group(0), None)
-        return "".join(line + "\n" for line in found)
-    return "".join(line + "\n" for line in text.split("\n") if line and pattern.search(line))
+        shown = "".join(line + "\n" for line in found)
+    else:
+        shown = "".join(line + "\n" for line in text.split("\n") if line and pattern.search(line))
+    return renumbered(shown) if METADATA.search(text) else shown
+
+
+# A line of LLVM IR that defines a numbered metadata node.
+METADATA = re.compile(r"^!\d+ = ", re.MULTILINE)
+
+
+def renumbered(shown):
+    """The lines a view shows of LLVM IR with the numbers of their metadata
+    (`!99`) counted from 0 in the order they first show one: two nodes stay
+    two and a node named twice one, and what else the module has, a new
+    global of the library say, moves none."""
+    numbers = {}
+    return re.sub(r"(?<![\w$!])!\d+\b", lambda m: f"!{numbers.setdefault(m.group(0), len(numbers))}", shown)
 
 
 def counted(case, argument, text):

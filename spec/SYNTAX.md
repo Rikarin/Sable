@@ -3864,8 +3864,9 @@ fn sizeTable<T>() -> Int => MemoryLayout<T>.size
 ```
 
 `const` declares a compile-time constant on its own (`const Pi = 3.14`) and
-modifies a function in `const fn`, an initializer in `const init`, and a computed property that only
-reads in `const var total: Int => a + b` (S3215 for a stored or writable one). Functions and types may also be declared
+modifies a function in `const fn`, an initializer in `const init`, and a computed property or a
+subscript that only reads in `const var total: Int => a + b` and `const subscript(i: Int) -> Int => a + i`
+(S3215 for a stored or writable one). Functions and types may also be declared
 inside a function body, where they are ordinary statements.
 
 `const fn` bodies run in the compiler's interpreter. They may allocate, loop,
@@ -3876,11 +3877,14 @@ literal, wherever it is read — an array of a great many elements once, in a
 global read there, and an object in a global set as the program starts; its type may be left out when its value is a
 literal, another constant, a call, or arithmetic on those. What a constant's
 value, a `const fn` or a `comptime` block calls must be a `const fn`, a
-`const init` or a `const var`, something the compiler wrote (a memberwise initializer), or a member of
+`const init`, a `const var` or a `const subscript`, something the compiler wrote (a memberwise initializer), or a member of
 `Sable.Core` that neither reads, writes nor waits, and whose answer is the same
 in every run (S3220): not a random number of the system's, though one from a
 `SeededRandomNumberGenerator` is, nor `hashValue` or a `Hasher()`, whose seed is
-each run's own. Its type may not be `@noncopy`, nor hold a `@noncopy` value
+each run's own. An `override` of a `const` member is `const` itself. What only running
+the code shows, a method called through a protocol, a `deinit` or an `==`
+of the program's, may be any, and is an error (S3220) where it prints, reads, writes or asks
+the system for anything. Its type may not be `@noncopy`, nor hold a `@noncopy` value
 (S3058): each read would make another one, with a `deinit` of its own. Declare
 that with `let`. A constant that holds a dictionary with entries is computed
 again as the program starts, since where they lie depends on that seed. A trap while

@@ -5919,6 +5919,13 @@ and that of what it is in, as a request, a proxy or a list of URLs), in a
 is sent has not changed. `url.redacted` is the address for a log, and
 `Url.redact(text)` that of a text which may be no URL.
 
+What holds credentials of its own hides them by the same rule (#6487):
+`BearerTokenHandler`, `BasicAuthHandler`, `DigestAuthHandler` and an
+`AccessToken`; the sinks of Sable.Logging.Http, in whose text the password of
+their address, a key or a token, and the value of every field given for that
+server are `***`; and `OtlpExporter`, `OpenTelemetryOptions`,
+`OtlpSignalOptions` and `JaegerRemoteSampler` likewise.
+
 ### Typed fields, and what networking leaves out
 
 `Sable.Net.Http` reads and writes the fields whose values have a grammar

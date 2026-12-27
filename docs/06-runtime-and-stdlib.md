@@ -2728,7 +2728,8 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   coming to an end when it holds its own kind. The built-in types, optionals,
   arrays, dictionaries, sets, ranges and `Outcome` are Arbitrary; `Gen` is for
   anything else (`Gen.number(in: 0...9).array(count: 1...5)`). A body that
-  traps is shrunk by running the test again, a process for each case.
+  traps is shrunk by running the test again, a process for each case, which
+  tears its fixtures down before it ends, whether the case held or not (#4156).
   `--cases-scale <f>` or SABLE_TEST_CASES_SCALE multiplies every `forAll`'s
   `cases`, rounded up (a nightly run's 15×, with the same tests), and is said
   beside the seed in the run's header and in a failure; `maxHeapGrowth:` fails,

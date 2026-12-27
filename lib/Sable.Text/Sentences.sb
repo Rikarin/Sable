@@ -7,9 +7,10 @@ module Sable.Text
 // abbreviation or a number ("e.g. this", "3.5", "U.S.A."). A paragraph
 // separator ends one too.
 
-extension String {
+extension StringProtocol {
     /// The sentences, each as a Substring with the spaces and line breaks
-    /// that follow it: every scalar in one of them.
+    /// that follow it: every scalar in one of them. Each is found as it is
+    /// asked for, with nothing allocated.
     ///
     /// ```sable
     /// var sentences: String[] = []
@@ -18,41 +19,39 @@ extension String {
     /// }
     /// assert(sentences == ["Hi there. ", "It costs 3.50 e.g. today! ", "Ok"])
     /// ```
-    public var sentences: SegmentView => SegmentView { text: self, boundaries: sentenceBoundaries }
+    public var sentences: SentenceView => SentenceView { text: self.asSubstring }
 }
 
-/// The byte offsets of the text's sentence boundaries, its start and end
-/// among them.
-fn sentenceBoundaries(_ text: String) -> Int[] {
-    let scalars = ScalarProperties(text, sentenceBreakOf)
-    if scalars.count == 0 {
-        return []
+/// A text's sentences: `StringProtocol.sentences`.
+public struct SentenceView: Sequence {
+    public alias Element = Substring
+    public alias Iter = SentenceIterator
+
+    let text: Substring
+
+    public fn makeIterator() -> SentenceIterator {
+        return SentenceIterator(text)
     }
-
-    var state = SentenceState(scalars.values[0])
-    return boundariesWhere(scalars, { state.breaks(scalars, $0) })
 }
 
-fn paragraphSeparator(_ kind: Int) -> Bool {
-    return kind == sentenceBreakSep || kind == sentenceBreakCR || kind == sentenceBreakLF
-}
+/// Gives a text's sentences from the first, each found as it is asked for:
+/// the rules look back at what it keeps, and ahead only after a full stop,
+/// at each scalar once. Nothing is allocated.
+public struct SentenceIterator: Iterator {
+    let text: String
+    let end: Int
 
-fn sentenceTerminator(_ kind: Int) -> Bool {
-    return kind == sentenceBreakATerm || kind == sentenceBreakSTerm
-}
+    // Where the sentence being read starts, and the first scalar not yet in
+    // it.
+    var start: Int
+    var at: Int
 
-/// SB5's characters, which attach to what is before them: Extend, Format.
-fn sentenceIgnored(_ kind: Int) -> Bool {
-    return kind == sentenceBreakExtend || kind == sentenceBreakFormat
-}
+    // The kind of the last scalar.
+    var last: Int = -1
 
-/// What is known of the scalars before a place, for the rules that look
-/// further back than the one before it, and of those after, for SB8, which
-/// looks ahead: each scalar is read once for either.
-struct SentenceState {
     // The last scalar, and the one before that, of those SB5 leaves to the
     // rules; the text's first is one whatever it is.
-    var left: Int
+    var left: Int = -1
     var beforeLeft: Int = -1
 
     // SB8 to SB11: the terminator that 'left' follows with nothing but
@@ -62,13 +61,55 @@ struct SentenceState {
     // Whether there are spaces among those.
     var spaces: Bool = false
 
-    // SB8: the first scalar, at the last place it was looked for or past it,
-    // that says whether the sentence goes on.
+    // SB8: where the first scalar is, at the last place it was looked for or
+    // past it, that says whether the sentence goes on, and its kind; -1 at
+    // the end.
     var ahead: Int = -1
+    var aheadKind: Int = -1
 
-    init(_ first: Int) {
-        left = first
-        terminator = sentenceTerminator(first) ? first : -1
+    init(_ piece: Substring) {
+        text = piece.base
+        end = piece.endIndex.utf8Offset
+        start = piece.startIndex.utf8Offset
+        at = start
+        if at < end {
+            let (code, width) = scalarIn(text.utf8Window(at))
+            last = sentenceBreakOf(code)
+            left = last
+            terminator = sentenceTerminator(last) ? last : -1
+            at += width
+        }
+    }
+
+    public mutating fn next() -> Substring? {
+        if start >= end {
+            return none
+        }
+
+        let from = start
+        var boundary = end
+        while at < end {
+            let place = at
+            let (code, width) = scalarIn(text.utf8Window(place))
+            let kind = sentenceBreakOf(code)
+            at = place + width
+            var breaks = false
+            if sentenceIgnored(kind) {
+                breaks = paragraphSeparator(last) // SB4, SB5
+            } else {
+                breaks = breaksBefore(place, kind)
+                read(kind)
+            }
+
+            last = kind
+            if breaks {
+                boundary = place
+                break
+            }
+        }
+
+        start = boundary
+        return text[String.Index(utf8Offset: from)..<String.Index(utf8Offset: boundary)]
     }
 
     mutating fn read(_ kind: Int) {
@@ -86,24 +127,11 @@ struct SentenceState {
         left = kind
     }
 
-    /// Whether the rules break between scalar i - 1 and scalar i, which is
-    /// read: for each i in order, from 1.
-    mutating fn breaks(_ scalars: ScalarProperties, _ i: Int) -> Bool {
-        let rawLeft = scalars.values[i - 1]
-        let right = scalars.values[i]
-        if sentenceIgnored(right) {
-            return paragraphSeparator(rawLeft) // SB4, SB5
-        }
-
-        let breaks = breaksBefore(scalars, i, rawLeft, right)
-        read(right)
-        return breaks
-    }
-
-    /// The same, before a scalar that SB5 leaves to the rules.
-    mutating fn breaksBefore(_ scalars: ScalarProperties, _ i: Int, _ rawLeft: Int, _ right: Int) -> Bool {
-        if paragraphSeparator(rawLeft) {
-            return rawLeft != sentenceBreakCR || right != sentenceBreakLF // SB3, SB4
+    /// Whether the rules break before the scalar at the offset, of the kind
+    /// 'right' and one that SB5 leaves to them.
+    mutating fn breaksBefore(_ place: Int, _ right: Int) -> Bool {
+        if paragraphSeparator(last) {
+            return last != sentenceBreakCR || right != sentenceBreakLF // SB3, SB4
         }
 
         if terminator < 0 {
@@ -120,7 +148,7 @@ struct SentenceState {
             }
         }
 
-        if terminator == sentenceBreakATerm && goesOn(scalars, i) {
+        if terminator == sentenceBreakATerm && goesOn(place) {
             return false // SB8
         }
 
@@ -137,20 +165,36 @@ struct SentenceState {
 
     /// SB8: whether the next scalar that is a letter, ends a paragraph or
     /// is a terminator is a lower-case letter.
-    mutating fn goesOn(_ scalars: ScalarProperties, _ i: Int) -> Bool {
-        if ahead < i {
-            ahead = i
-            while ahead < scalars.count {
-                let kind = scalars.values[ahead]
+    mutating fn goesOn(_ place: Int) -> Bool {
+        if ahead < place {
+            ahead = place
+            aheadKind = -1
+            while ahead < end {
+                let (code, width) = scalarIn(text.utf8Window(ahead))
+                let kind = sentenceBreakOf(code)
                 if kind == sentenceBreakOLetter || kind == sentenceBreakUpper || kind == sentenceBreakLower
                     || paragraphSeparator(kind) || sentenceTerminator(kind) {
+                    aheadKind = kind
                     break
                 }
 
-                ahead += 1
+                ahead += width
             }
         }
 
-        return ahead < scalars.count && scalars.values[ahead] == sentenceBreakLower
+        return aheadKind == sentenceBreakLower
     }
+}
+
+fn paragraphSeparator(_ kind: Int) -> Bool {
+    return kind == sentenceBreakSep || kind == sentenceBreakCR || kind == sentenceBreakLF
+}
+
+fn sentenceTerminator(_ kind: Int) -> Bool {
+    return kind == sentenceBreakATerm || kind == sentenceBreakSTerm
+}
+
+/// SB5's characters, which attach to what is before them: Extend, Format.
+fn sentenceIgnored(_ kind: Int) -> Bool {
+    return kind == sentenceBreakExtend || kind == sentenceBreakFormat
 }

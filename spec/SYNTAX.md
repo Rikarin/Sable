@@ -3533,7 +3533,9 @@ awaited as the scope ends.
   group: `spawn` adds a child, `next()` and `for await` (`for try await`)
   give results in the order the children finish, `cancelAll()` cancels them,
   and the children the body leaves are awaited as it returns — canceled
-  first when a throwing body throws.
+  first when a throwing body throws. A child is kept until its result is
+  taken; `withDiscardingTaskGroup` (Sable.Concurrency) is for children that
+  give none, each let go of as it finishes.
 - Cancellation is cooperative: `task.cancel()` marks the task and its
   children; a task asks `Task.isCanceled` or `try Task.checkCancellation()`,
   a sleep it is in ends at once and throws `CancellationError`, and

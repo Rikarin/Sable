@@ -1,0 +1,234 @@
+module Sable.Concurrency
+
+/// Child tasks spawned together within one scope that give nothing,
+/// 'withDiscardingTaskGroup''s: each is let go of as it finishes, where a
+/// 'TaskGroup' keeps it until its result is taken. So a server may spawn a
+/// child for each connection for as long as it runs. None outlives the
+/// scope: those running as the body returns are waited for there.
+///
+/// ```sable
+/// let sum = Atomic(0)
+/// await withDiscardingTaskGroup { group in
+///     for n in 1...3 {
+///         group.spawn { sum.add(n) }
+///     }
+/// }
+/// assert(sum.load() == 6)
+/// ```
+public final class DiscardingTaskGroup {
+    let children = DiscardedChildren()
+
+    init() { }
+
+    /// Spawns the body as a child of the group, at the running task's
+    /// priority. A group canceled already cancels it at once.
+    public fn spawn(_ body: @Sendable async () -> Void) {
+        let children = self.children
+        children.add {
+            Task.spawn {
+                await body()
+                children.sweep()
+            }
+        }
+    }
+
+    /// Spawns the body as a child of the group, at this priority.
+    public fn spawn(priority: TaskPriority, _ body: @Sendable async () -> Void) {
+        let children = self.children
+        children.add {
+            Task.spawn(priority: priority) {
+                await body()
+                children.sweep()
+            }
+        }
+    }
+
+    /// Cancels every child running, and every child spawned from now on.
+    /// They are still waited for.
+    public fn cancelAll() {
+        children.cancel()
+    }
+
+    /// Whether 'cancelAll()' was called, or the task running the group
+    /// was canceled.
+    public var isCanceled: Bool => children.isCanceled || Task.isCanceled
+}
+
+/// A discarding task group whose children may throw,
+/// 'withThrowingDiscardingTaskGroup''s: the first error one throws cancels
+/// the others, and is thrown as the scope ends.
+///
+/// ```sable
+/// do {
+///     try await withThrowingDiscardingTaskGroup { group in
+///         group.spawn { throw CancellationError() }
+///         group.spawn { try await Task.sleep(nanoseconds: 60_000_000_000) }
+///     }
+/// } catch {
+///     assert(error is CancellationError)
+/// }
+/// ```
+public final class ThrowingDiscardingTaskGroup {
+    let children = DiscardedChildren()
+
+    init() { }
+
+    /// Spawns the body as a child of the group, at the running task's
+    /// priority. A group canceled already cancels it at once.
+    public fn spawn(_ body: @Sendable async () throws -> Void) {
+        let children = self.children
+        children.add {
+            Task.spawn { await children.run(body) }
+        }
+    }
+
+    /// Spawns the body as a child of the group, at this priority.
+    public fn spawn(priority: TaskPriority, _ body: @Sendable async () throws -> Void) {
+        let children = self.children
+        children.add {
+            Task.spawn(priority: priority) { await children.run(body) }
+        }
+    }
+
+    /// Cancels every child running, and every child spawned from now on.
+    /// They are still waited for.
+    public fn cancelAll() {
+        children.cancel()
+    }
+
+    /// Whether 'cancelAll()' was called, a child threw, or the task running
+    /// the group was canceled.
+    public var isCanceled: Bool => children.isCanceled || Task.isCanceled
+}
+
+// The children of either group that have not finished, or not been let go
+// of since: each lets go of those that finished before it, and so does the
+// spawning of one, so that those kept are no more than have run at once.
+// The runtime's group says which have finished. What is taken out of it is
+// taken with the lock held, as the children come to it from their threads;
+// it is added to and waited for by the scope's task alone.
+@immutable
+final class DiscardedChildren {
+    let group: Int = TaskGroup<Void>.made()
+    let state: Mutex<DiscardedState> = Mutex(DiscardedState())
+
+    deinit {
+        TaskGroup<Void>.free(group)
+    }
+
+    // Spawns a child with 'spawn'; in a group canceled already, it starts
+    // canceled, before it can run, on whichever thread it runs.
+    fn add(_ spawn: () -> Task<Void>) {
+        sweep()
+        state.withLock { state in
+            precondition(state.accepting, "a task group's children are spawned within its scope")
+            if state.canceled {
+                TaskGroup<Void>.spawnCanceled()
+            }
+
+            let task = spawn()
+            TaskGroup<Void>.adopt(group, task.handle)
+            state.running[task.handle] = task
+        }
+    }
+
+    // What a child that may throw does: its error, if it is the first, is
+    // kept for the scope, and cancels the others.
+    fn run(_ body: async () throws -> Void) async {
+        do {
+            try await body()
+        } catch {
+            state.withLock { state in
+                if state.error == none {
+                    state.error = error
+                }
+            }
+
+            cancel()
+        }
+
+        sweep()
+    }
+
+    // Lets go of each child that has finished: not with the lock held, as
+    // that may end what its closure had.
+    fn sweep() {
+        while state.withLock({ $0.running.remove(TaskGroup<Void>.take(group)) }) != none { }
+    }
+
+    fn cancel() {
+        let running = state.withLock { state in
+            state.canceled = true
+            return state.running.values.toArray()
+        }
+
+        // Nor these: a cancellation handler runs here.
+        for task in running {
+            task.cancel()
+        }
+    }
+
+    var isCanceled: Bool => state.withLock { $0.canceled }
+
+    // Waits for every child, and ends the scope: no child may be spawned any
+    // more. The first error a child threw, if one did.
+    fn finish() async -> (any Error)? {
+        while !state.withLock({ $0.running.isEmpty }) {
+            await Task<Void>.waitForGroup(group)
+            sweep()
+        }
+
+        return state.withLock { state in
+            state.accepting = false
+            return state.error
+        }
+    }
+}
+
+struct DiscardedState {
+    var running: [Int: Task<Void>] = [:]
+    var canceled: Bool = false
+    var accepting: Bool = true
+    var error: (any Error)? = none
+}
+
+/// Runs the body with a new discarding task group, and waits, as the body
+/// returns, for every child still running: none outlives the call. The
+/// group is made for the call, so no other task has it; one the body gives
+/// out has no children, and traps where another is spawned.
+///
+/// ```sable
+/// let connections = Atomic(0)
+/// await withDiscardingTaskGroup { group in
+///     for _ in 0..<100 {
+///         group.spawn { connections.add(1) }
+///     }
+/// }
+/// assert(connections.load() == 100)
+/// ```
+public async fn withDiscardingTaskGroup<Result>(_ body: async (DiscardingTaskGroup) -> Result) -> Result {
+    let group = DiscardingTaskGroup()
+    let result = await body(group)
+    _ = await group.children.finish()
+    return result
+}
+
+/// Runs the body with a new discarding task group whose children may throw,
+/// and waits for every child still running. If one throws, or the body
+/// does, the others are canceled, and once they have finished the body's
+/// error is thrown, or else the first a child threw.
+public async fn withThrowingDiscardingTaskGroup<Result>(_ body: async (ThrowingDiscardingTaskGroup) throws -> Result) throws -> Result {
+    let group = ThrowingDiscardingTaskGroup()
+    do {
+        let result = try await body(group)
+        if let error = await group.children.finish() {
+            throw error
+        }
+
+        return result
+    } catch {
+        group.cancelAll()
+        _ = await group.children.finish()
+        throw error
+    }
+}

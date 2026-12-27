@@ -1,0 +1,187 @@
+module DiscardingTaskGroupTests
+
+// DiscardingTaskGroup and ThrowingDiscardingTaskGroup
+// (Sable.Concurrency), tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Concurrency
+
+import Sable.Concurrency
+import Sable.Testing
+
+@derive(Equatable)
+enum Refused: Error {
+    First
+    Second
+}
+
+/// Counts itself ended.
+@immutable
+final class Held {
+    let ended: Atomic<Int>
+
+    init(_ ended: Atomic<Int>) {
+        self.ended = ended
+    }
+
+    deinit { ended.add(1) }
+}
+
+@test
+async fn theScopeWaitsForItsChildren() {
+    let gate = WaitList()
+    let done = Atomic(0)
+    let given = await withDiscardingTaskGroup { group in
+        for _ in 0..<10 {
+            group.spawn {
+                await gate.parkForGrant()
+                done.add(1)
+            }
+        }
+
+        await Task.settle()
+        assertEqual(done.load(), 0)
+        for _ in 0..<10 {
+            gate.grant()
+        }
+
+        return "given"
+    }
+
+    assertEqual(given, "given")
+    assertEqual(done.load(), 10)
+}
+
+@test
+async fn aChildIsLetGoOfAsItFinishes() {
+    let ended = Atomic(0)
+    let kept = await withDiscardingTaskGroup { group in
+        await Task.settle()
+        let before = MemoryStatistics.current().liveObjects
+        for _ in 0..<50 {
+            for _ in 0..<100 {
+                let held = Held(ended)
+                group.spawn { expect(held.ended === ended) }
+            }
+
+            await Task.settle()
+        }
+
+        assertEqual(ended.load(), 5000)
+        return MemoryStatistics.current().liveObjects - before
+    }
+
+    // A 'TaskGroup' has 5000 of them.
+    expect(kept < 1000, "\(kept) objects kept")
+}
+
+@test
+async fn cancelingADiscardingGroupCancelsItsChildrenAndThoseSpawnedAfter() {
+    let canceled = Atomic(0)
+    await withDiscardingTaskGroup { group in
+        group.spawn {
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            canceled.add(Task.isCanceled ? 1 : 0)
+        }
+
+        expect(!group.isCanceled)
+        group.cancelAll()
+        expect(group.isCanceled)
+        group.spawn { canceled.add(Task.isCanceled ? 1 : 0) }
+        group.spawn(priority: .low) { canceled.add(Task.isCanceled && Task.currentPriority == .low ? 1 : 0) }
+    }
+
+    assertEqual(canceled.load(), 3)
+}
+
+@test
+async fn aTaskCanceledCancelsItsDiscardingGroup() {
+    let canceled = Atomic(0)
+    let task = Task.spawn {
+        await withDiscardingTaskGroup { group in
+            group.spawn {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                canceled.add(Task.isCanceled ? 1 : 0)
+            }
+
+            await Task.settle()
+            canceled.add(group.isCanceled ? 1 : 0)
+        }
+    }
+
+    task.cancel()
+    await task.value
+    assertEqual(canceled.load(), 2)
+}
+
+@test
+async fn theFirstErrorOfAChildCancelsTheOthersAndIsThrown() async {
+    let canceled = Atomic(0)
+    let gate = WaitList()
+    await expectThrows(Refused.First) {
+        try await withThrowingDiscardingTaskGroup { group in
+            group.spawn {
+                do {
+                    try await Task.sleep(nanoseconds: 60_000_000_000)
+                } catch {
+                    canceled.add(1)
+                    throw Refused.Second
+                }
+            }
+
+            group.spawn(priority: .high) {
+                await gate.parkForGrant()
+                throw Refused.First
+            }
+
+            await Task.settle()
+            expect(!group.isCanceled)
+            gate.grant()
+            await Task.settle()
+            expect(group.isCanceled)
+            // Spawned after it, it starts canceled.
+            group.spawn { canceled.add(Task.isCanceled ? 1 : 0) }
+        }
+    }
+
+    assertEqual(canceled.load(), 2)
+}
+
+@test
+async fn aThrowingDiscardingGroupsBodyThatThrowsCancelsItsChildren() async {
+    let canceled = Atomic(0)
+    await expectThrows(Refused.Second) {
+        try await withThrowingDiscardingTaskGroup { group in
+            group.spawn {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                canceled.add(Task.isCanceled ? 1 : 0)
+            }
+
+            throw Refused.Second
+        }
+    }
+
+    assertEqual(canceled.load(), 1)
+}
+
+@test
+async fn aThrowingDiscardingGroupGivesWhatItsBodyDoes() async throws {
+    let done = Atomic(0)
+    let given = try await withThrowingDiscardingTaskGroup { group in
+        group.spawn { done.add(1) }
+        return 7
+    }
+
+    assertEqual(given + done.load(), 8)
+    let canceled = Atomic(false)
+    try await withThrowingDiscardingTaskGroup { group in
+        group.cancelAll()
+        group.spawn { canceled.store(Task.isCanceled) }
+    }
+
+    expect(canceled.load())
+}
+
+@test(traps: "a task group's children are spawned within its scope")
+async fn aDiscardingGroupTakenOutOfItsScopeTraps() {
+    let group = await withDiscardingTaskGroup { $0 }
+    group.spawn { print("a child") }
+}

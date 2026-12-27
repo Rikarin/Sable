@@ -818,7 +818,7 @@ extension SilInterpreter {
     /// so a lock already held would never be released, and a wait without a
     /// time would never be signaled — each a trap that says so, as a
     /// deadlock natively would hang. A wait with a time is a sleep until
-    /// then.
+    /// then, for a condition as for a lock that is held.
     fn lockBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
         let lockRoom = SilInterpreter.lockRoom
         match builtin.name {
@@ -860,9 +860,10 @@ extension SilInterpreter {
                 return none
             }
 
-            case "lock_try_acquire" => {
+            case "lock_try_acquire", "sable_lock_acquire_within", "sable_rwlock_try_write", "sable_rwlock_write_within" => {
                 let handle = SilInterpreter.integer(operands[0])
-                if locks[handle]! {
+                if locks[handle]! || (readers[handle] ?? 0) > 0 {
+                    waitForLock(operands)
                     return false
                 }
 
@@ -889,7 +890,18 @@ extension SilInterpreter {
                 }
 
                 readers[handle] = (readers[handle] ?? 0) + 1
-                return 0
+                return SilInterpreter.readTicket
+            }
+
+            case "sable_rwlock_try_read", "sable_rwlock_read_within" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if locks[handle]! {
+                    waitForLock(operands)
+                    return 0
+                }
+
+                readers[handle] = (readers[handle] ?? 0) + 1
+                return SilInterpreter.readTicket
             }
 
             case "rwlock_read_done" => {
@@ -923,6 +935,18 @@ extension SilInterpreter {
             }
 
             default => return none
+        }
+    }
+
+    /// What a lock taken to read gives 'rwlock_read_done': any number but 0,
+    /// which says that it was not taken.
+    static var readTicket: Int => 1
+
+    /// The wait for a lock held already, of a call that has a time to wait
+    /// (its second operand): all of it, as nothing else can let the lock go.
+    fn waitForLock(_ operands: AnyValue[]) {
+        if operands.count > 1, SilInterpreter.integer(operands[1]) > 0 {
+            Runtime.sleep(nanoseconds: SilInterpreter.integer(operands[1]))
         }
     }
 

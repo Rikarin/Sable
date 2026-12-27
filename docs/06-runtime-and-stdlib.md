@@ -4778,7 +4778,11 @@ a reference-counted runtime (#244):
   Windows, where no cheap call says the first, `sable diag` tells it by the
   name of the call the stack is in. A walk that begins with the link register, as macOS's does on
   ARM, has it taken out where it is no caller or the caller's frame
-  follows (`without_link`, #6473). A sample weighs the time to the next round,
+  follows (`without_link`, #6473). A frame is
+  given in its parts too: the function, the offset in it, and where the
+  runtime reads the program's debug information (`runtime/lines.c`; the PDB),
+  the file with its directory, the line and the column (`frame_write`,
+  #6475). A sample weighs the time to the next round,
   whatever was asked for: a round is late by what taking it costs. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
   it leaves what it gave until then written, and the trace says it exited.

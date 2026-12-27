@@ -295,6 +295,14 @@ static wchar_t *symbol_path(void) {
 // The return address is looked up one byte back, as on POSIX. DbgHelp is
 // not safe to call from two threads at once, so the lookups take turns.
 static void name_frame(void *frame, char *text, size_t size) {
+    name_frame_placed(frame, text, size, NULL);
+}
+
+static void name_frame_placed(void *frame, char *text, size_t size, FramePlace *parts) {
+    if (parts != NULL) {
+        memset(parts, 0, sizeof *parts);
+    }
+
     static bool started, symbols;
     static SRWLOCK lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lock);
@@ -324,12 +332,22 @@ static void name_frame(void *frame, char *text, size_t size) {
         char demangled[300];
         char *mangled = from_wide_if_room(symbol.info.Name);
         const char *name = mangled == NULL ? "?" : symbol_demangle(mangled, demangled, sizeof demangled);
+        if (parts != NULL) {
+            snprintf(parts->function, sizeof parts->function, "%s", name);
+            parts->offset = (int64_t)offset + 1;
+        }
+
         if (SymGetLineFromAddrW64(process, (DWORD64)(uintptr_t)at, &displacement, &line) && line.FileName != NULL && line.LineNumber != 0) {
             // A file's absolute path by its name, as the trap's own place
             // gives it; a relative one (the library's) as it is.
             char *path = from_wide_if_room(line.FileName);
             bool absolute = path != NULL && (path[0] == '\\' || path[0] == '/' || (path[0] != '\0' && path[1] == ':'));
             snprintf(text, size, "%s at %s:%lu", name, path == NULL ? "?" : absolute ? path_file(path) : path, (unsigned long)line.LineNumber);
+            if (parts != NULL && path != NULL) {
+                snprintf(parts->file, sizeof parts->file, "%s", path);
+                parts->line = line.LineNumber;
+            }
+
             free(path);
         } else {
             snprintf(text, size, "%s + %lld", name, (long long)offset + 1);
@@ -343,6 +361,10 @@ static void name_frame(void *frame, char *text, size_t size) {
         const void *start = NULL;
         if (session_symbol(at, &name, &start)) {
             snprintf(text, size, "%s + %lld", name, (long long)(at + 1 - (const char *)start));
+            if (parts != NULL) {
+                snprintf(parts->function, sizeof parts->function, "%s", name);
+                parts->offset = at + 1 - (const char *)start;
+            }
         } else {
             name_frame_unnamed(frame, text, size);
         }

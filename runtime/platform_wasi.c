@@ -53,7 +53,15 @@ static int capture_frames(void **frames, int capacity) {
 }
 
 static void name_frame(void *frame, char *text, size_t size) {
+    name_frame_placed(frame, text, size, NULL);
+}
+
+static void name_frame_placed(void *frame, char *text, size_t size, FramePlace *place) {
     (void)symbol_demangle; // no symbols to read back
+    if (place != NULL) {
+        memset(place, 0, sizeof *place);
+    }
+
     snprintf(text, size, "%p", frame);
 }
 

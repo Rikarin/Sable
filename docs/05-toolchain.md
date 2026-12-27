@@ -276,6 +276,16 @@ given another meaning is, and is said in the release's notes. The types:
 | `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `canceled`, `calls` (`[{function, await}]`) |
 | `heap`, `retainer` | `diag heap` | a type's `typeName`, `objects`, `bytes`; with `--retained`, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
 
+The speedscope file of `sable diag trace` is no message, but a file of
+[speedscope's format](https://www.speedscope.app/file-format-schema.json). Each of
+its `shared.frames` has `name`, the function's alone (on macOS and Linux as its
+symbol, `sable.Main.work`), and, where the program has debug information, `file`
+(whole), `line` and `col` (from 1, none on Windows); without them, `offset`, how
+many bytes into the function the frame is, which the format does not have. A frame
+in no function that is known has a `name` alone, `libc.so.6 + 0x9cb64` (#6475).
+On macOS the debug information is read from the `.dSYM` beside the program: a
+package's build makes one only with `strip = "local"` (§5.2.11).
+
 **A session for an editor** (#1179). `sable repl --json` (or
 `--message-format json`) is the session above with a request in place of an
 entry: a JSON object on a line of standard input, answered by objects in the

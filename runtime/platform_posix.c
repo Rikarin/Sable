@@ -229,6 +229,14 @@ static bool symbol_holds(const char *at, const Dl_info *info) {
 // inside whatever comes next; one byte back is in the call, whose line is
 // the one that made it.
 static void name_frame(void *frame, char *text, size_t size) {
+    name_frame_placed(frame, text, size, NULL);
+}
+
+static void name_frame_placed(void *frame, char *text, size_t size, FramePlace *parts) {
+    if (parts != NULL) {
+        memset(parts, 0, sizeof *parts);
+    }
+
     const char *at = (const char *)frame - 1;
     Dl_info info;
     char place[300];
@@ -272,7 +280,12 @@ static void name_frame(void *frame, char *text, size_t size) {
     char name[300];
     symbol = symbol_demangle(symbol, name, sizeof name);
     if (symbol != NULL) {
-        if (frame_place(at, image, place, sizeof place)) {
+        if (parts != NULL) {
+            snprintf(parts->function, sizeof parts->function, "%s", symbol);
+            parts->offset = at + 1 - (const char *)start;
+        }
+
+        if (frame_place(at, image, place, sizeof place, parts)) {
             snprintf(text, size, "%s at %s", symbol, place);
         } else {
             snprintf(text, size, "%s + %ld", symbol, (long)(at + 1 - (const char *)start));

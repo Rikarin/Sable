@@ -81,6 +81,20 @@ static int capture_frames(void **frames, int capacity);
 // only the symbol is known, the address otherwise.
 static void name_frame(void *frame, char *text, size_t size);
 
+// The same in its parts, for a tool (diagnostics.c): the function, empty
+// where only the image or the address is known, and how far into it the
+// frame is; its file, whole where the debug information says the directory,
+// empty where there is none, its line, and its column, 0 where none is known.
+typedef struct FramePlace {
+    char function[512];
+    int64_t offset;
+    char file[1024];
+    uint64_t line, column;
+} FramePlace;
+
+// name_frame, with the parts too where 'place' is given.
+static void name_frame_placed(void *frame, char *text, size_t size, FramePlace *place);
+
 // The program's own DWARF line table (lines.c reads it): .debug_line, and
 // the sections its names are in, in memory for as long as the program
 // runs; how far the program was moved from the addresses it gives as it

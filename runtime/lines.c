@@ -221,9 +221,11 @@ static bool line_entries_v4(LineCursor *cursor, bool files, uint64_t wanted, con
 // The file a row names, as a trap's place names it: by its name, under the
 // directory it is in when that is relative ('lib/Sable.Core/Array.sb');
 // the program's own, in the directory it was compiled in, by name alone.
-static bool line_file(const uint8_t *header, const uint8_t *end, int version, int offset_size, const LineSections *sections, uint64_t file, char *text, size_t size) {
+// 'whole', where it is given, is its path with the directory it is in, and,
+// where that is relative, the compilation's, which only version 5 says.
+static bool line_file(const uint8_t *header, const uint8_t *end, int version, int offset_size, const LineSections *sections, uint64_t file, char *text, size_t size, char *whole, size_t whole_size) {
     LineCursor cursor = { header, end, false };
-    const char *name = NULL, *directory_name = NULL;
+    const char *name = NULL, *directory_name = NULL, *compiled_in = NULL;
     uint64_t directory = 0, ignored = 0;
     if (version >= 5) {
         if (!line_entries(&cursor, offset_size, sections, UINT64_MAX, &directory_name, &ignored)) {
@@ -237,6 +239,12 @@ static bool line_file(const uint8_t *header, const uint8_t *end, int version, in
         cursor.at = header;
         cursor.failed = false;
         if (directory != 0 && !line_entries(&cursor, offset_size, sections, directory, &directory_name, &ignored)) {
+            return false;
+        }
+
+        cursor.at = header;
+        cursor.failed = false;
+        if (whole != NULL && !line_entries(&cursor, offset_size, sections, 0, &compiled_in, &ignored)) {
             return false;
         }
     } else {
@@ -271,12 +279,23 @@ static bool line_file(const uint8_t *header, const uint8_t *end, int version, in
         snprintf(text, size, "%s", slash != NULL && directory == 0 ? slash + 1 : name);
     }
 
+    if (whole != NULL) {
+        const char *in = directory != 0 && directory_name != NULL ? directory_name : "";
+        const char *under = compiled_in != NULL && in[0] != '/' ? compiled_in : "";
+        if (name[0] == '/') {
+            in = under = "";
+        }
+
+        snprintf(whole, whole_size, "%s%s%s%s%s", under, under[0] != '\0' ? "/" : "", in, in[0] != '\0' ? "/" : "", name);
+    }
+
     return true;
 }
 
 // One unit's line program run until the row holding 'address': its file,
-// line and column. False when the unit has no such row.
-static bool line_unit(LineCursor *unit, const LineSections *sections, uint64_t address, char *place, size_t size) {
+// line and column, in 'parts' too where it is given. False when the unit
+// has no such row.
+static bool line_unit(LineCursor *unit, const LineSections *sections, uint64_t address, char *place, size_t size, FramePlace *parts) {
     uint64_t length = line_read(unit, 4);
     int offset_size = 4;
     if (length == 0xffffffff) {
@@ -427,8 +446,14 @@ static bool line_unit(LineCursor *unit, const LineSections *sections, uint64_t a
     }
 
     char file_name[256];
-    if (!line_file(entries, program, version, offset_size, sections, found_file, file_name, sizeof file_name)) {
+    if (!line_file(entries, program, version, offset_size, sections, found_file, file_name, sizeof file_name,
+            parts == NULL ? NULL : parts->file, parts == NULL ? 0 : sizeof parts->file)) {
         return false;
+    }
+
+    if (parts != NULL) {
+        parts->line = found_line;
+        parts->column = found_column;
     }
 
     if (found_column != 0) {
@@ -449,8 +474,9 @@ static LineSections line_table;
 // The place in the source of the instruction at 'at' (a return address
 // less one: in the call), as 'file:line:column'; false where the program
 // has no line table, or the address is not in the program itself
-// ('image', where the system's dladdr says it is).
-static bool frame_place(const void *at, const void *image, char *place, size_t size) {
+// ('image', where the system's dladdr says it is). In 'parts' too, where it
+// is given.
+static bool frame_place(const void *at, const void *image, char *place, size_t size, FramePlace *parts) {
     int state = __atomic_load_n(&line_state, __ATOMIC_ACQUIRE);
     if (state == 0) {
         int expected = 0;
@@ -472,7 +498,7 @@ static bool frame_place(const void *at, const void *image, char *place, size_t s
     uint64_t address = (uint64_t)((uintptr_t)at - (uintptr_t)line_table.slide);
     LineCursor units = { line_table.line, line_table.line + line_table.line_size, false };
     while (units.at < units.end && !units.failed) {
-        if (line_unit(&units, &line_table, address, place, size)) {
+        if (line_unit(&units, &line_table, address, place, size, parts)) {
             return true;
         }
     }

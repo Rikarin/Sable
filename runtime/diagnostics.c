@@ -167,7 +167,7 @@ int64_t sable_diagnostics_frames_for_tests(int64_t digits, int64_t link, bool wi
 // in hexadecimal, tab-separated; "waiting" in place of "sample" for a thread
 // that was blocked in the system, or is the runtime's own for the tool
 // (each_thread_frames). They are named once each as the trace
-// stops ("frame", the address, its name). Every thread is sampled, waiting
+// stops (frame_write). Every thread is sampled, waiting
 // or not: what each is in, by the clock.
 //
 // The same thread ends a trace whose tool has gone: one that took what was
@@ -337,8 +337,45 @@ static bool frame_added(NamedFrames *frames, uintptr_t frame) {
     return true;
 }
 
-// The samples kept, each frame they hold named once: "frame", the address
-// in hexadecimal and its name (name_frame's), then the samples.
+// A field of an answer's line: text without the characters that end one.
+static void field_add(Buffer *out, char *text) {
+    for (char *c = text; *c != '\0'; c++) {
+        if (*c == '\t' || *c == '\n') {
+            *c = ' ';
+        }
+    }
+
+    buffer_text(out, text);
+}
+
+// A frame named: "frame", 'key' and its name (name_frame's), and where its
+// function is known, "place", 'key', the function, the offset in it, and its
+// file, line and column, empty and 0 where they are not known (#6475). 'key'
+// ends with a tab, or is empty.
+static void frame_write(Buffer *out, void *frame, const char *key) {
+    char name[600], number[80];
+    FramePlace place;
+    name_frame_placed(frame, name, sizeof name, &place);
+    buffer_text(out, "frame\t");
+    buffer_text(out, key);
+    field_add(out, name);
+    buffer_text(out, "\n");
+    if (place.function[0] == '\0') {
+        return;
+    }
+
+    buffer_text(out, "place\t");
+    buffer_text(out, key);
+    field_add(out, place.function);
+    snprintf(number, sizeof number, "\t%lld\t", (long long)place.offset);
+    buffer_text(out, number);
+    field_add(out, place.file);
+    snprintf(number, sizeof number, "\t%llu\t%llu\n", (unsigned long long)place.line, (unsigned long long)place.column);
+    buffer_text(out, number);
+}
+
+// The samples kept, each frame they hold named once (frame_write, by its
+// address in hexadecimal), then the samples.
 static void samples_write(Buffer *out, Buffer taken) {
     NamedFrames named = { 0 };
     for (size_t at = 0; at < taken.length;) {
@@ -350,19 +387,9 @@ static void samples_write(Buffer *out, Buffer taken) {
         while (field != NULL && field < taken.bytes + stop) {
             void *frame = (void *)(uintptr_t)strtoull(field + 1, NULL, 16);
             if (frame_added(&named, (uintptr_t)frame)) {
-                char name[600];
-                name_frame(frame, name, sizeof name);
-                for (char *c = name; *c != '\0'; c++) {
-                    if (*c == '\t' || *c == '\n') {
-                        *c = ' ';
-                    }
-                }
-
-                char head[48];
-                snprintf(head, sizeof head, "frame\t%llx\t", (unsigned long long)(uintptr_t)frame);
-                buffer_text(out, head);
-                buffer_text(out, name);
-                buffer_text(out, "\n");
+                char key[24];
+                snprintf(key, sizeof key, "%llx\t", (unsigned long long)(uintptr_t)frame);
+                frame_write(out, frame, key);
             }
 
             field = memchr(field + 1, '\t', (size_t)(taken.bytes + stop - field - 1));
@@ -379,7 +406,7 @@ static void samples_write(Buffer *out, Buffer taken) {
 
 // Every thread's frames but the endpoint's, named: "thread" and its number
 // among them, and "waiting" after it for one that is (each_thread_frames),
-// then a "frame" line for each, the innermost first.
+// then each, the innermost first (frame_write).
 static Buffer *threads_out;
 static int threads_told;
 
@@ -388,17 +415,7 @@ static void thread_told(void **frames, int count, bool waits) {
     snprintf(line, sizeof line, "thread\t%d%s\n", threads_told++, waits ? "\twaiting" : "");
     buffer_text(threads_out, line);
     for (int i = 0; i < count; i++) {
-        char name[600];
-        name_frame(frames[i], name, sizeof name);
-        for (char *c = name; *c != '\0'; c++) {
-            if (*c == '\t' || *c == '\n') {
-                *c = ' ';
-            }
-        }
-
-        buffer_text(threads_out, "frame\t");
-        buffer_text(threads_out, name);
-        buffer_text(threads_out, "\n");
+        frame_write(threads_out, frames[i], "");
     }
 }
 

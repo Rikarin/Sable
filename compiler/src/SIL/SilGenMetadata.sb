@@ -530,6 +530,10 @@ extension SilGen {
             describeBoxed(each.type, each.value, each.at)
             i += 1
         }
+
+        for each in objectCasts {
+            describeCast(each.type, each.constraint, each.at)
+        }
     }
 
     /// A type whose values a box may hold: one boxed where its type is
@@ -612,6 +616,50 @@ extension SilGen {
         }
     }
 
+    /// An object a cast puts in an existential, 'root as? any Finder': a
+    /// class that nothing else boxes may be the one found, so each that
+    /// derives from the object's static class and conforms is described as
+    /// one boxed is (#6493). A unit describes the static class for this, with
+    /// all that derive from it (describableObject); a program lowered whole
+    /// knows which of them the cast can find.
+    fn describableCast(_ object: SilType, _ target: TypeSymbol, _ at: SyntaxNode) {
+        guard silModule.unit == none, let known = object as? ClassType, let type = types.firstType(loweredTo: known) as? NamedTypeSymbol else {
+            return
+        }
+
+        if let optional = target as? OptionalTypeSymbol {
+            describableCast(object, optional.underlyingType, at)
+            return
+        }
+
+        if let members = StructuralUnionTypeSymbol.of(target) {
+            for member in members.cases {
+                describableCast(object, member, at)
+            }
+
+            return
+        }
+
+        guard let constraint = (target as? ExistentialTypeSymbol)?.constraint, !objectCasts.contains(where: { $0.type.equals(type) && $0.constraint.equals(constraint) }) else {
+            return
+        }
+
+        objectCasts.append((type: type, constraint: constraint, at: at))
+        if describesHeld {
+            describeCast(type, constraint, at)
+        }
+    }
+
+    /// The describers of the classes a cast finds. Those of the instances of
+    /// generic ones are made once all are known (describeDerivedInstances).
+    fn describeCast(_ type: NamedTypeSymbol, _ constraint: TypeSymbol, _ at: SyntaxNode) {
+        for each in conformingTypes(type) {
+            if isCast(each, constraint), let value = lower(each), !SilType.mentionsOpaque(value) {
+                describable(each, value, at)
+            }
+        }
+    }
+
     /// An 'AnyObject' is boxed: its object may be of any class one was made
     /// of (#966).
     fn boxesAnObject() {
@@ -679,7 +727,8 @@ extension SilGen {
     /// which is written out: no declaration says them (#967). True when one
     /// was made.
     fn describeDerivedInstances() -> Bool {
-        if describedClasses.isEmpty {
+        let casts = describesHeld ? objectCasts : []
+        if describedClasses.isEmpty && casts.isEmpty {
             return false
         }
 
@@ -692,7 +741,7 @@ extension SilGen {
 
             var above = instance.superclass
             while let ancestor = above {
-                if describedClasses.contains(where: { $0.equals(ancestor) }) {
+                if describedClasses.contains(where: { $0.equals(ancestor) }) || casts.contains(where: { $0.type.equals(ancestor) && self.isCast(instance, $0.constraint) }) {
                     describer(instance, metadataType(instance, value), instance.originalDefinition.declarations[0], debug: true)
                     break
                 }

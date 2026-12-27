@@ -35,6 +35,10 @@ public final class LeastSquaresSolver {
     /// Whether the columns are scaled by their norms.
     public let preconditioned: Bool
 
+    // The matrix times a power of two, 1 for nearly all, that the squares of
+    // its products are within the range; and its transpose.
+    let power: F64
+    let inner: SparseMatrix<F64>
     let transpose: SparseMatrix<F64>
     let inverseDiagonal: F64[]
     let columnEnergy: F64
@@ -48,7 +52,9 @@ public final class LeastSquaresSolver {
     public init(_ matrix: SparseMatrix<F64>, preconditioned: Bool = true) {
         self.matrix = matrix
         self.preconditioned = preconditioned
-        transpose = matrix.transposed()
+        power = powerToOne(norm(matrix.value))
+        inner = power == 1 ? matrix : matrix.scaled(by: power)
+        transpose = inner.transposed()
         // Both ways need the columns' norms: the floor is measured in them.
         var scaling = zeros(matrix.columnCount)
         var largest = 0.0
@@ -99,21 +105,25 @@ public final class LeastSquaresSolver {
             return SolveReport(iterations: 0, preconditioner: kind, preconditionerFellBack: false, stoppedEarly: false, converged: tolerance.isSet, residual: left, residualHistory: recordingHistory ? [left] : [])
         }
 
-        let power = powerInRange(norm(right))
+        let times = powerInRange(norm(right))
+        if unlikely(times != 1) {
+            scaleStart(&solution, times)
+            let made = solve(right.map { times * $0 }, &solution, iterations: iterations, tolerance: scaled(tolerance, times), recordingHistory: recordingHistory, degree: degree, grain: grain)
+            return putBack(made, &solution, times)
+        }
+
         if unlikely(power != 1) {
-            scaleStart(&solution, power)
-            let made = solve(right.map { power * $0 }, &solution, iterations: iterations, tolerance: scaled(tolerance, power), recordingHistory: recordingHistory, degree: degree, grain: grain)
-            return putBack(made, &solution, power)
+            scaleStart(&solution, 1 / power)
         }
 
         let floor = ConjugateGradient.exhausted * columnEnergy * dot(right, right)
         var threshold = 0.0
         if tolerance.isSet {
             transpose.multiply(right, into: &gradient, degree: degree, grain: grain)
-            threshold = tolerance.threshold(forRightHandSideNorm: norm(gradient))
+            threshold = scaled(tolerance, power).threshold(forRightHandSideNorm: norm(gradient))
         }
 
-        matrix.multiply(solution, into: &product, degree: degree, grain: grain)
+        inner.multiply(solution, into: &product, degree: degree, grain: grain)
         difference(right, product, into: &residual)
 
         transpose.multiply(residual, into: &gradient, degree: degree, grain: grain)
@@ -140,7 +150,7 @@ public final class LeastSquaresSolver {
                 break
             }
 
-            matrix.multiply(direction, into: &product, degree: degree, grain: grain)
+            inner.multiply(direction, into: &product, degree: degree, grain: grain)
             // ‖Ap‖², which is pᵀAᵀAp with one product fewer. 0 is a
             // direction A takes to nothing: a rank-deficient system.
             let curvature = dot(product, product)
@@ -176,11 +186,15 @@ public final class LeastSquaresSolver {
             converged = true
         }
 
-        matrix.multiply(solution, into: &product, degree: degree, grain: grain)
+        inner.multiply(solution, into: &product, degree: degree, grain: grain)
         difference(right, product, into: &residual)
         if converged {
             transpose.multiply(residual, into: &gradient, degree: degree, grain: grain)
             converged = isConfirmed(true, norm(gradient), threshold)
+        }
+
+        if unlikely(power != 1) {
+            scaleStart(&solution, power)
         }
 
         return SolveReport(iterations: ran, preconditioner: kind, preconditionerFellBack: false, stoppedEarly: stopped, converged: converged, residual: norm(residual), residualHistory: history)

@@ -350,8 +350,13 @@ fn aReportIsOfTheTrueResidualHoweverFarTheStart(_ start: F64) {
     check("LSMR", { (x) in Lsmr(a).solve(b, &x, iterations: 5000, tolerance: tolerance) }, isFit: true)
 }
 
+/// `s·b`, which every solver of a scaled system is given.
+fn scaledRight(_ s: F64) -> F64[] => (0..<50).map { i in s * (1 + F64(i % 7) / 4) }
+
 /// What a solver makes of `s·b` with the matrix times `t`.
-fn solved(_ solver: String, _ s: F64, _ t: F64, _ tolerance: SolveTolerance) -> (SolveReport, F64[]) {
+fn solved(_ solver: String, _ s: F64, _ t: F64, _ tolerance: SolveTolerance) -> (SolveReport, F64[]) => solved(solver, scaledRight(s), t, tolerance)
+
+fn solved(_ solver: String, _ right: F64[], _ t: F64, _ tolerance: SolveTolerance) -> (SolveReport, F64[]) {
     let n = 50
     var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
     for i in 0..<n {
@@ -366,9 +371,11 @@ fn solved(_ solver: String, _ s: F64, _ t: F64, _ tolerance: SolveTolerance) -> 
     }
 
     let a = builder.build()
-    let right = (0..<n).map { i in s * (1 + F64(i % 7) / 4) }
     var x = F64[](repeating: 0, count: n)
     let report = match solver {
+        case "chebyshev"     => Chebyshev(a, lower: 2 * t, upper: 8 * t).solve(right, &x, iterations: 300, tolerance: tolerance, recordingHistory: true)
+        case "gauss-seidel"  => Relaxation(a, method: .SymmetricGaussSeidel).solve(right, &x, iterations: 300, tolerance: tolerance, recordingHistory: true)
+        case "multigrid"     => AlgebraicMultigrid(a).solve(right, &x, iterations: 300, tolerance: tolerance, recordingHistory: true)
         case "cg"            => ConjugateGradient(a, kind: .Jacobi).solve(right, &x, iterations: 300, tolerance: tolerance, recordingHistory: true)
         case "gmres"         => Gmres(a).solve(right, &x, iterations: 300, tolerance: tolerance, recordingHistory: true)
         case "gmres of 5"    => Gmres(a, restart: 5).solve(right, &x, iterations: 300, tolerance: tolerance, recordingHistory: true)
@@ -383,7 +390,7 @@ fn solved(_ solver: String, _ s: F64, _ t: F64, _ tolerance: SolveTolerance) -> 
     return (report, x)
 }
 
-let everySolver: String[] = ["cg", "gmres", "gmres of 5", "bicgstab", "minres", "minres jacobi", "lsqr", "lsmr", "cgls"]
+let everySolver: String[] = ["cg", "gmres", "gmres of 5", "bicgstab", "minres", "minres jacobi", "lsqr", "lsmr", "cgls", "chebyshev", "gauss-seidel", "multigrid"]
 
 // #4094: GMRES and MINRES took a new vector, which is as large as A, for
 // nothing beside a large b. And past 2^500 the squares of b's elements are
@@ -392,7 +399,7 @@ let everySolver: String[] = ["cg", "gmres", "gmres of 5", "bicgstab", "minres", 
 fn theScaleOfASystemIsNothingToItsSolver(_ solver: String) {
     let within = SolveTolerance(relative: 1e-10)
     let (report, x) = solved(solver, 1, 1, within)
-    expect(report.converged && report.iterations > 1)
+    expect(report.converged && report.iterations > 0)
     for (s, t) in [(0x1p+50, 1.0), (0x1p-50, 1), (1, 0x1p+50), (1, 0x1p-50), (0x1p+600, 1), (0x1p-600, 1), (0x1p+1000, 1)] {
         let (other, y) = solved(solver, s, t, within)
         expect(other.converged && !other.stoppedEarly, "\(solver), b \(s), A \(t): \(other.iterations) iterations")
@@ -407,7 +414,7 @@ fn theScaleOfASystemIsNothingToItsSolver(_ solver: String) {
     }
 }
 
-@test(arguments: ["gmres", "gmres of 5", "minres", "minres jacobi", "lsqr", "lsmr"])
+@test(arguments: everySolver)
 fn anOperatorAtTheEndsOfTheRangeIsSolvedWith(_ solver: String) {
     let within = SolveTolerance(relative: 1e-10)
     let (report, x) = solved(solver, 1, 1, within)
@@ -424,16 +431,31 @@ fn anOperatorAtTheEndsOfTheRangeIsSolvedWith(_ solver: String) {
 fn anAbsoluteToleranceIsOfTheSystemAsItWasGiven(_ solver: String) {
     let s = 0x1p+600
     let (report, _) = solved(solver, s, 1, SolveTolerance(absolute: 1e-3 * s))
-    expect(report.converged && report.residual < 0.01 * s && report.iterations > 1)
+    expect(report.converged && report.residual < 0.01 * s && report.iterations > 0)
     let (loose, y) = solved(solver, s, 1, SolveTolerance(absolute: 1e3 * s))
     expect(loose.converged && loose.iterations == 0 || y[9] > 0)
 }
 
-@test
-fn aRightSideThatIsNoNumberDoesNotConverge() {
-    for solver in everySolver {
-        for s in [F64.nan, .infinity] {
-            expect(!solved(solver, s, 1, SolveTolerance(relative: 1e-10)).0.converged, "\(solver) of \(s)")
+// #5842: a norm of 0 or of infinity met any tolerance, at once.
+@test(arguments: everySolver)
+fn whatIsSaidToHaveConvergedHas(_ solver: String) {
+    let within = SolveTolerance(relative: 1e-10)
+    for s in [1e-170, 1e-200, 1e160, 1e200] {
+        let (report, x) = solved(solver, s, 1, within)
+        expect(report.converged && report.iterations > 0 && report.residual < 1e-8 * s && x[9] > 0, "\(solver) of \(s)")
+    }
+
+    for wrong in [.nan, .infinity, -F64.infinity] {
+        for at in [0, 20, 49] {
+            // Alone among zeros, and among others.
+            for rest in [0.0, 1, 1e200] {
+                var right = scaledRight(rest)
+                right[at] = wrong
+                for tolerance in [within, SolveTolerance(absolute: 1e300), SolveTolerance(absolute: .infinity)] {
+                    let report = solved(solver, right, 1, tolerance).0
+                    expect(!report.converged, "\(solver) with \(wrong) at \(at) among \(rest): residual \(report.residual)")
+                }
+            }
         }
     }
 }

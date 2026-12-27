@@ -19,8 +19,8 @@ import Sable.Text
 /// It is a `Pattern`, so String's and Substring's searches take one:
 /// `contains`, `firstRange(of:)`, `hasPrefix`, `hasSuffix`, `split`,
 /// `replacing` and the rest. A search tries the pattern at each cluster, a
-/// few clusters longer than it each time: time in the text's length times
-/// the pattern's, squared.
+/// few clusters longer than it each time: time in the text's length up to the
+/// match times the pattern's, squared.
 ///
 /// ```sable
 /// let loose = Collator(Locale.of("de")!, strength: .Primary)
@@ -65,12 +65,12 @@ public struct CollationPattern: Pattern {
             return low..<low
         }
 
-        let bounds = clusterBounds(text, from: low)
+        var bounds = ClusterBounds(text, from: low)
         var i = 0
-        while i + 1 < bounds.count {
-            if (beginsBare || !isBare(text.base, bounds, i)) && splitsNothing(text.base, bounds, i) {
-                if let j = endOfMatch(text, bounds, i, i + 1) {
-                    return trimmed(text, bounds, i, j)
+        while bounds.has(i + 1) {
+            if (beginsBare || !isBare(bounds, i)) && splitsNothing(&bounds, i) {
+                if let j = endOfMatch(&bounds, i, i + 1) {
+                    return trimmed(&bounds, i, j)
                 }
             }
 
@@ -90,12 +90,11 @@ public struct CollationPattern: Pattern {
             return high..<high
         }
 
-        let bounds = clusterBounds(text, from: text.startIndex)
-        var j = bounds.count - 1
-        while j > 0 {
-            if bounds[j] <= high.utf8Offset && (endsBare || !isBare(text.base, bounds, j - 1)) {
-                if let i = startOfMatch(text, bounds, j) {
-                    return trimmed(text, bounds, i, j)
+        var (bounds, j) = ClusterBounds.around(text, high, splitting: false)
+        while bounds.has(j - 1) {
+            if endsBare || !isBare(bounds, j - 1) {
+                if let i = startOfMatch(&bounds, j) {
+                    return trimmed(&bounds, i, j)
                 }
             }
 
@@ -114,15 +113,15 @@ public struct CollationPattern: Pattern {
             return start
         }
 
-        let bounds = clusterBounds(text, from: start)
+        var bounds = ClusterBounds(text, from: start)
         // No match ends before the first cluster with a weight of the first
         // level.
         var from = 0
-        while from + 1 < bounds.count && isBare(text.base, bounds, from) {
+        while bounds.has(from + 1) && isBare(bounds, from) {
             from += 1
         }
 
-        return endOfMatch(text, bounds, 0, from + 1).map { String.Index(utf8Offset: bounds[$0]) }
+        return endOfMatch(&bounds, 0, from + 1).map { String.Index(utf8Offset: bounds[$0]) }
     }
 
     public fn matchStart(in text: Substring, endingAt end: String.Index) -> String.Index? {
@@ -134,34 +133,24 @@ public struct CollationPattern: Pattern {
             return end
         }
 
-        var bounds = clusterBounds(text, from: text.startIndex)
-        var j = 0
-        while j < bounds.count && bounds[j] < end.utf8Offset {
-            j += 1
-        }
-
-        if j == bounds.count || bounds[j] != end.utf8Offset {
-            // Not between clusters: as if one ended there.
-            bounds.insert(end.utf8Offset, at: j)
-        }
-
-        return startOfMatch(text, bounds, j).map { String.Index(utf8Offset: bounds[$0]) }
+        // Where the end is not between clusters, as if one ended there.
+        var (bounds, j) = ClusterBounds.around(text, end, splitting: true)
+        return startOfMatch(&bounds, j).map { String.Index(utf8Offset: bounds[$0]) }
     }
 
     /// The bound at which the shortest match from the bound 'i' on ends, or
     /// none: the pieces from it to the bound 'from' and on are tried, until
     /// one has more weights of the first level than the pattern.
-    fn endOfMatch(_ text: Substring, _ bounds: Int[], _ i: Int, _ from: Int) -> Int? {
-        let base = text.base
+    fn endOfMatch(_ bounds: inout ClusterBounds, _ i: Int, _ from: Int) -> Int? {
         var j = from
-        while j < bounds.count {
-            let candidate = piece(base, bounds[i], bounds[j])
-            if collator.compare(candidate, self.text) == .Equal && splitsNothing(base, bounds, j) {
+        while bounds.has(j) {
+            let candidate = bounds.piece(i, j)
+            if collator.compare(candidate, self.text) == .Equal && splitsNothing(&bounds, j) {
                 return j
             }
 
             // More characters may join its last ones, and have fewer weights.
-            if collator.primaryCount(candidate) > primaries && splitsNothing(base, bounds, j) {
+            if collator.primaryCount(candidate) > primaries && splitsNothing(&bounds, j) {
                 return none
             }
 
@@ -173,20 +162,19 @@ public struct CollationPattern: Pattern {
 
     /// The bound at which the shortest match that ends at the bound 'j'
     /// starts, or none.
-    fn startOfMatch(_ text: Substring, _ bounds: Int[], _ j: Int) -> Int? {
-        let base = text.base
-        if !splitsNothing(base, bounds, j) {
+    fn startOfMatch(_ bounds: inout ClusterBounds, _ j: Int) -> Int? {
+        if !splitsNothing(&bounds, j) {
             return none
         }
 
         var i = j - 1
-        while i >= 0 {
-            let candidate = piece(base, bounds[i], bounds[j])
-            if collator.compare(candidate, self.text) == .Equal && splitsNothing(base, bounds, i) {
+        while bounds.has(i) {
+            let candidate = bounds.piece(i, j)
+            if collator.compare(candidate, self.text) == .Equal && splitsNothing(&bounds, i) {
                 return i
             }
 
-            if collator.primaryCount(candidate) > primaries && splitsNothing(base, bounds, i) {
+            if collator.primaryCount(candidate) > primaries && splitsNothing(&bounds, i) {
                 return none
             }
 
@@ -198,22 +186,21 @@ public struct CollationPattern: Pattern {
 
     /// The match between the two bounds without the clusters at its ends that
     /// the collator passes over.
-    fn trimmed(_ text: Substring, _ bounds: Int[], _ from: Int, _ to: Int) -> Range<String.Index> {
-        let base = text.base
+    fn trimmed(_ bounds: inout ClusterBounds, _ from: Int, _ to: Int) -> Range<String.Index> {
         var i = from
         var k = from
-        while k + 1 < to && isBare(base, bounds, k) {
+        while k + 1 < to && isBare(bounds, k) {
             k += 1
-            if splitsNothing(base, bounds, k) && collator.compare(piece(base, bounds[k], bounds[to]), self.text) == .Equal {
+            if splitsNothing(&bounds, k) && collator.compare(bounds.piece(k, to), self.text) == .Equal {
                 i = k
             }
         }
 
         var j = to
         k = to
-        while k - 1 > i && isBare(base, bounds, k - 1) {
+        while k - 1 > i && isBare(bounds, k - 1) {
             k -= 1
-            if splitsNothing(base, bounds, k) && collator.compare(piece(base, bounds[i], bounds[k]), self.text) == .Equal {
+            if splitsNothing(&bounds, k) && collator.compare(bounds.piece(i, k), self.text) == .Equal {
                 j = k
             }
         }
@@ -223,47 +210,115 @@ public struct CollationPattern: Pattern {
 
     /// Whether the cluster from the bound 'i' has no weight of the first
     /// level.
-    fn isBare(_ base: String, _ bounds: Int[], _ i: Int) -> Bool {
-        return collator.primaryCount(piece(base, bounds[i], bounds[i + 1])) == 0
+    fn isBare(_ bounds: ClusterBounds, _ i: Int) -> Bool {
+        return collator.primaryCount(bounds.piece(i, i + 1)) == 0
     }
 
     /// Whether the bound 'k' is between the collator's elements, not inside
     /// a contraction: the clusters either side of it have the elements
     /// together that they have apart.
-    fn splitsNothing(_ base: String, _ bounds: Int[], _ k: Int) -> Bool {
-        if k == 0 || k + 1 >= bounds.count {
+    fn splitsNothing(_ bounds: inout ClusterBounds, _ k: Int) -> Bool {
+        if !bounds.has(k - 1) || !bounds.has(k + 1) {
             return true
         }
 
-        let together = collator.elements(piece(base, bounds[k - 1], bounds[k + 1]))
-        var apart = collator.elements(piece(base, bounds[k - 1], bounds[k]))
-        apart.append(contentsOf: collator.elements(piece(base, bounds[k], bounds[k + 1])))
+        let together = collator.elements(bounds.piece(k - 1, k + 1))
+        var apart = collator.elements(bounds.piece(k - 1, k))
+        apart.append(contentsOf: collator.elements(bounds.piece(k, k + 1)))
         return together == apart
     }
 }
 
-/// The text between two byte offsets of the string.
-fn piece(_ base: String, _ from: Int, _ to: Int) -> String {
-    return base[String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)].toString()
-}
+/// The places between a text's grapheme clusters, found as they are asked
+/// for: number 0 is where a search begins, those after it are found going on
+/// from there, and those before it (numbers below 0) going back. A search
+/// that ends early looks at no more of the text than it went through.
+struct ClusterBounds {
+    let base: String
 
-/// The offsets between the grapheme clusters of the text from the index
-/// on, the index and the text's end among them; a cluster that goes on past
-/// the text's end ends there.
-fn clusterBounds(_ text: Substring, from start: String.Index) -> Int[] {
-    let end = text.endIndex.utf8Offset
-    var bounds = [start.utf8Offset]
-    var at = start
-    while at.utf8Offset < end {
-        at = text.base.graphemeEnd(from: at)
-        if at.utf8Offset > end {
-            at = text.endIndex
-        }
+    /// Where the text begins and ends, which are bounds.
+    let low: Int
+    let high: Int
 
-        bounds.append(at.utf8Offset)
+    /// The bounds from number 0 on, and from number -1 back.
+    var after: Int[]
+    var before: Int[] = []
+
+    /// Those from the index on alone, whatever is before it.
+    init(_ text: Substring, from start: String.Index) {
+        base = text.base
+        low = start.utf8Offset
+        high = text.endIndex.utf8Offset
+        after = [low]
     }
 
-    return bounds
+    /// Those either way of the index, and the number of the last one not
+    /// after it: the index itself, where it is one, or is made one
+    /// ('splitting') though it is inside a cluster.
+    static fn around(_ text: Substring, _ index: String.Index, splitting: Bool) -> (ClusterBounds, Int) {
+        var bounds = ClusterBounds(text, from: text.startIndex)
+        let at = index.utf8Offset
+        bounds.after = [text.base.graphemeRestart(before: index, from: text.startIndex).utf8Offset]
+        var i = 0
+        while bounds.has(i + 1) && bounds.after[i + 1] <= at {
+            i += 1
+        }
+
+        if splitting && bounds.after[i] < at {
+            i += 1
+            bounds.after.insert(at, at: i)
+        }
+
+        return (bounds, i)
+    }
+
+    /// The offset of a bound there is.
+    subscript(_ i: Int) -> Int => i < 0 ? before[-1 - i] : after[i]
+
+    /// The text between two bounds there are.
+    fn piece(_ i: Int, _ j: Int) -> String {
+        return base[String.Index(utf8Offset: self[i])..<String.Index(utf8Offset: self[j])].toString()
+    }
+
+    /// Whether there is a bound of the number, found now if it was not yet.
+    mutating fn has(_ i: Int) -> Bool {
+        while i >= after.count {
+            let last = after[after.count - 1]
+            if last >= high {
+                return false
+            }
+
+            after.append(next(last, high))
+        }
+
+        while -i > before.count {
+            let first = before.isEmpty ? after[0] : before[before.count - 1]
+            if first <= low {
+                return false
+            }
+
+            // On from the last place that is sure to be a bound.
+            var found: Int[] = []
+            var at = base.graphemeRestart(before: String.Index(utf8Offset: first), from: String.Index(utf8Offset: low)).utf8Offset
+            while at < first {
+                found.append(at)
+                at = next(at, first)
+            }
+
+            for bound in found.reversed() {
+                before.append(bound)
+            }
+        }
+
+        return true
+    }
+
+    /// Where the cluster from the offset ends; one that goes on past the
+    /// limit ends there.
+    fn next(_ at: Int, _ limit: Int) -> Int {
+        let end = base.graphemeEnd(from: String.Index(utf8Offset: at)).utf8Offset
+        return end > limit ? limit : end
+    }
 }
 
 extension Collator {

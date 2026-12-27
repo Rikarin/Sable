@@ -349,6 +349,70 @@ fn oneMatchIsOneRangeFromEitherEnd(_ tag: String) {
     }
 }
 
+/// The bytes the work allocates.
+fn allocated(_ work: () -> ()) -> Int {
+    Runtime.countMemory(true)
+    let before = Runtime.memoryStatistic(7)
+    work()
+    let bytes = Runtime.memoryStatistic(7) - before
+    Runtime.countMemory(false)
+    return bytes
+}
+
+// #4000: each match worked out the clusters of all the text that was left.
+@test
+fn aSearchLooksAtNoMoreTextThanItGoesThrough() {
+    let loose = Collator(.invariant, strength: .Primary)
+    let pattern = loose.pattern("ab")
+    let comma = loose.pattern(",")
+    let short = "ab,".repeated(500) + "ab"
+    let long = "ab,".repeated(1000) + "ab"
+    expect(short.split(comma).count == 501 && long.split(comma).count == 1001)
+    for work in [
+        { text in _ = text.hasPrefix(pattern) },
+        { text in _ = text.hasSuffix(pattern) },
+        { text in _ = text.firstRange(of: pattern) },
+        { text in _ = text.lastRange(of: pattern) },
+    ] as ((String) -> ())[] {
+        assertEqual(allocated { work(long) }, allocated { work(short) })
+    }
+
+    // Twice the text, twice the work.
+    let once = allocated { _ = short.split(comma) }
+    let twice = allocated { _ = long.split(comma) }
+    expect(once > 0 && 10 * twice <= 21 * once, "\(once), then \(twice)")
+}
+
+@test
+fn clustersFoundFromTheEndAreThoseFoundFromTheStart() {
+    // Flags are paired from the first; marks, joiners and Hangul's letters go
+    // with what is before them; a text may begin or end inside a cluster.
+    let texts = [
+        "", "a", "🇨🇿🇸🇰🇵🇱x🇨🇿🇸", "👩‍👧!👩‍👧‍👦", "e\u{301}\u{302}e\u{301}", "\r\n\r\na\n\r", "각\u{1100}\u{1161}\u{11A8}\u{1100}", "क्षत्रिय क्\u{200D}ष",
+        "\u{600}12 \u{600}\u{301}a", "\u{301}\u{301}a",
+    ]
+    let collator = Collator(.invariant)
+    let nothing = Collator(.invariant, strength: .Primary)
+    for text in texts {
+        for before in ["", "x", "🇸", "\u{301}"] {
+            // Of each start of the text, the last cluster is found.
+            let whole = before + text
+            var start = whole.startIndex
+            for cluster in whole.graphemes {
+                let end = whole.graphemeEnd(from: start)
+                if nothing.compare(cluster.toString(), "") != .Equal {
+                    let part = whole[whole.startIndex..<end]
+                    let pattern = collator.pattern(cluster.toString())
+                    expect(part.lastRange(of: pattern) == start..<end, "\(whole:?), \(cluster.toString():?)")
+                    expect(part.hasSuffix(pattern) && pattern.matchStart(in: whole.asSubstring, endingAt: end) == start, "\(whole:?)")
+                }
+
+                start = end
+            }
+        }
+    }
+}
+
 @test
 fn aMatchHasNothingIgnoredAtItsEnds() {
     let loose = Collator(.invariant, ignorePunctuation: true)

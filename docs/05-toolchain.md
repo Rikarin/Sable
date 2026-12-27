@@ -633,7 +633,11 @@ first that fails, with the same events, reports and `--timeout`: that a test is
 over its time ends the process, and with it the run. A harness for WASI, the
 browser or a phone runs there by itself, and an option that needs `sable test`
 to follow it (`--junit`, `--trx`, `--json`, `--timeout`, `--coverage`,
-`--attachments`, `--bless`) is refused for such a target.
+`--attachments`, `--bless`) is refused for such a target. It runs with the
+shared check on (`SABLE_CHECK_SHARED`), as every test does, and a snapshot is
+compared where the target sees this machine's files: on the iOS simulator, and
+under WASI those in the directory `sable test` runs in; on Android and in the
+browser a test that compares one fails, saying so.
 
 A run's property tests have the same cases each time, so that it fails for what
 was changed and not by chance. `--seed <n>`, or SABLE_TEST_SEED, makes them of
@@ -1790,7 +1794,7 @@ error.
 | `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap, in the standard library's code too, but for the `Int` arithmetic its memory safety rests on (below) |
 | `arc-checks` | `true` / `false` | compiled code's retain and release trap on an object whose count is already zero — whose deinit has run — rather than count freed memory |
 | `debug-assertions` | unoptimized | `DEBUG` rather than `RELEASE` for `#if` (SYNTAX.md §21) in every package's files |
-| `leak-check` | `false` | `sable run` reports what the program leaves alive |
+| `leak-check` | `false` | `sable run` reports what the program leaves alive, on a device too |
 
 With `overflow-checks = false` safe code is memory safe all the same. A size
 or an index that wraps would have the standard library read and write memory

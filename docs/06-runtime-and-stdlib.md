@@ -5693,7 +5693,9 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   does with a variable, wherever it does, is its type: chosen by as a number
   or given to `NUMBER`, it is `some LocalizableNumber`, of any number type;
   given to `DATETIME`, a `Date`, a `TimeOfDay` or, with both styles, a
-  `LocalDateTime`; else a `String`. One used as two of these is an error. A message that is not
+  `LocalDateTime`; else a `String`. One used as two of these is an error. A
+  file or directory whose name is no locale's tag is an error too, and two
+  names of one locale (`iw`, `he`) are one. A message that is not
   there or a missing argument does not compile; a translation's message,
   attribute or variable the default locale does not have, a reference to
   what its locale lacks, a function other than `NUMBER` and `DATETIME` and a file that is

@@ -3182,7 +3182,8 @@ Three constructs open with `{`, and the rule between them is:
    that it was meant for a closure.
 2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
    `{ ident: ...` is a **record literal**, anything else is a **trailing
-   closure**.
+   closure**. An `ident:` that labels a loop, `run { outer: for x in xs { } }`,
+   begins no field: `for`, `while`, `repeat` and `do` begin no value.
 3. Anywhere else a brace after an expression is a **trailing closure**:
    `items.filter { $0.isActive }`, `withLock(m) { ... }`.
 

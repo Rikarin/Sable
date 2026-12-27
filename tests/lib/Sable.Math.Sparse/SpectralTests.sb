@@ -5,6 +5,7 @@ module SpectralTests
 
 import Sable.Math
 import Sable.Math.Sparse
+import Sable.Math.Tensors
 import Sable.Testing
 import SparseSupport
 
@@ -175,4 +176,99 @@ fn badIntervalsAndShapesAreRefused() {
     var x: F64[] = []
     let empty = SparseMatrixBuilder<F64>(rowCount: 0, columnCount: 0).build()
     assertEqual(Chebyshev(empty, lower: 1, upper: 2).solve([], &x, iterations: 3).iterations, 0)
+}
+
+// D^1/2 T D^1/2, T tridiagonal of -1, 2 and -1, and D of 1 and the spread by
+// turns. Jacobi's M^-1 A is similar to T/2, whatever D is: its eigenvalues
+// are 1 - cos(k pi / (n + 1)).
+fn unevenlyScaled(_ n: Int, _ spread: F64) -> SparseMatrix<F64> {
+    var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
+    for i in 0..<n {
+        builder.add(i, i, i % 2 == 0 ? 2 : 2 * spread)
+        if i > 0 {
+            builder.add(i, i - 1, -spread.squareRoot())
+        }
+
+        if i < n - 1 {
+            builder.add(i, i + 1, -spread.squareRoot())
+        }
+    }
+
+    return builder.build()
+}
+
+@test(arguments: [1, 4, 100, 10000])
+fn boundsWithAPreconditionerAreTheEndsOfItsSpectrum(_ spread: F64) {
+    let a = unevenlyScaled(20, spread)
+    let jacobi = Preconditioner(a, kind: .Jacobi)
+    let (least, most) = (1 - F64.cos(F64.pi / 21), 1 + F64.cos(F64.pi / 21))
+    let (lower, upper) = Lanczos.bounds(of: a, preconditioner: jacobi, steps: 20)
+    expect((lower - least).abs() < 1e-12 && (upper - most).abs() < 1e-12, "[\(lower), \(upper)]")
+    expect((Lanczos.conditionNumber(of: a, preconditioner: jacobi) / (most / least) - 1).abs() < 1e-10)
+    // In fewer steps they are within it.
+    let few = Lanczos.bounds(of: a, preconditioner: jacobi, steps: 5)
+    expect(few.lower >= least && few.upper <= most && few.lower < few.upper, "\(few)")
+    let smoother = Chebyshev.smoothing(a, preconditioner: jacobi)
+    expect(smoother.upper <= 1.05 * most && smoother.upper > 0.9 * most, "\(smoother.upper)")
+}
+
+// Each symmetric preconditioner's M^-1 A made dense, a column at a time.
+@test(arguments: [PreconditionerKind.Jacobi, .IncompleteCholesky])
+fn boundsAreWithinTheSpectrumOfTheDenseProduct(_ kind: PreconditionerKind) {
+    let grid = poisson(5)
+    let n = grid.rowCount
+    var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
+    for row in 0..<n {
+        for column in 0..<n {
+            let value = grid[row, column]
+            if value != 0 {
+                builder.add(row, column, value * F64(1 + row % 7) * F64(1 + column % 7))
+            }
+        }
+    }
+
+    let a = builder.build()
+    let m = Preconditioner(a, kind: kind)
+    var elements = F64[](repeating: 0, count: n * n)
+    var product = F64[](repeating: 0, count: n)
+    var image = product
+    for column in 0..<n {
+        var unit = F64[](repeating: 0, count: n)
+        unit[column] = 1
+        a.multiply(unit, into: &product)
+        m.apply(product, into: &image)
+        for row in 0..<n {
+            elements[row * n + column] = image[row]
+        }
+    }
+
+    let values = Tensor<F64>(shape: [n, n], elements: elements).eigenvalues()!.map { $0.real }
+    let (lower, upper) = Lanczos.bounds(of: a, preconditioner: m, steps: n)
+    expect((lower - values[0]).abs() < 1e-9 && (upper - values[n - 1]).abs() < 1e-9, "[\(lower), \(upper)] of [\(values[0]), \(values[n - 1])]")
+}
+
+@test
+fn chebyshevConvergesWithAPreconditionerOfAVaryingDiagonal() {
+    let a = unevenlyScaled(20, 100)
+    let right = exactRight(20)
+    var x = F64[](repeating: 0, count: 20)
+    let report = Chebyshev.estimating(a, preconditioner: Preconditioner(a, kind: .Jacobi)).solve(right, &x, iterations: 1000, tolerance: SolveTolerance(relative: 1e-10))
+    expect(report.converged, "\(report)")
+    var y = F64[](repeating: 0, count: 20)
+    a.multiply(x, into: &y)
+    assertClose(y, right, 1e-8)
+}
+
+// Takes the opposite of what it is given: no inner product.
+struct Opposite: Preconditioning {
+    fn apply(_ r: F64[:], into z: inout F64[:]) {
+        for i in 0..<r.count {
+            z[i] = -r[i]
+        }
+    }
+}
+
+@test
+fn aPreconditionerThatIsNotDefiniteHasNoBounds() {
+    expect(Lanczos.bounds(of: poisson(3), preconditioner: Opposite(), steps: 4) == (lower: 0.0, upper: 0.0))
 }

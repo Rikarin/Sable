@@ -2656,7 +2656,11 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   property is `on.name` and `on.setName(_:)`. A loose mock (the default)
   answers what no stub does with the empty value of its type, where it has
   one; `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
-  be called from any task. A protocol that needs a mock but not in the code
+  be called from any task, by several at once: each call is kept and
+  answered once, a stub's answers going to the calls in the order they are
+  made, and its body and the matchers are run by the caller, outside any
+  lock, so that they may ask and call the mock. They are `@Sendable`: a stub
+  that counts has an `Atomic` or a `Mutex`, not a `var`. A protocol that needs a mock but not in the code
   it is declared in can be refined in the tests: `@mockable protocol
   TestGateway: Gateway { }` makes a `MockTestGateway` that is a `Gateway`.
   What cannot be mocked — a static or generic member, an `inout` or

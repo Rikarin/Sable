@@ -6,6 +6,7 @@ module MockTests
 // Run with
 //     tools/stdlib-coverage.sh Sable.Testing
 
+import Sable.Concurrency
 import Sable.Testing
 
 @derive(Debug, Equatable)
@@ -283,13 +284,17 @@ fn aMocksTypesAreWrittenWhole() {
     })
 
     expectThrows(PaymentError.Limit(3)) { _ = try any.parser()("abc") }
+    let changed = Mutex(0)
     wires.on.watch().does { arguments in
         arguments.0(1)
-        arguments.1(&n)
+        var given = 0
+        arguments.1(&given)
+        let now = given
+        changed.withLock { $0 = now }
     }
 
     any.watch({ _n in }, by: { $0 = 7 })
-    assertEqual(n, 7)
+    assertEqual(changed.withLock { $0 }, 7)
     expect(any.all().isEmpty)
 }
 
@@ -421,4 +426,36 @@ fn aMatcherMayAskAndCallItsMock() {
     mock.on.read(.matching("what 7 is told") { key in key == 8 && mock.read(7) == 1 }).returns(3)
     expect(mock.read(8) == 3)
     expect(mock.on.read(.any).arguments == [5, 6, 8, 7])
+}
+
+// Several tasks may call a mock at once: each call is kept, and answered
+// once (#4153).
+@test
+async fn aMockIsCalledByManyTasks() {
+    let mock = MockShelves()
+    let ran = Atomic(0)
+    let first = Atomic(0)
+    mock.on.read(.any).does { key in
+        ran.add(1)
+        return key
+    }
+
+    mock.on.read(.matching("odd") { $0 % 2 == 1 }).returns(-1).returns(-2)
+    await withTaskGroup(of: Void.self) { group in
+        for _ in 0..<8 {
+            group.spawn {
+                for i in 0..<500 {
+                    if mock.read(i) == -1 {
+                        first.add(1)
+                    }
+                }
+            }
+        }
+
+        while await group.next() != none { }
+    }
+
+    expect(ran.load() == 2000 && first.load() == 1)
+    expect(mock.on.read(.any).arguments.count == 4000)
+    mock.on.read(3).verify(.exactly(8))
 }

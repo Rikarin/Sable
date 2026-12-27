@@ -389,95 +389,31 @@ public final class OtlpEventSink: LogEventSink {
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
-        let sent = await exporter.send(batch.map { OtlpEventSink.record($0) }, attributes: batch.map { OtlpEventSink.attributes($0) })
+        let sent = await exporter.send(batch.map { OtlpEventSink.record($0) })
         if let reason = sent.reason {
             throw LogSinkError(reason, again: sent.unsent, refused: sent.refused)
         }
     }
 
-    // The properties that are more to a log record than attributes, where
-    // they are texts.
-    static fn isField(_ property: LogProperty) -> Bool {
-        if case .Text(_) = property.value {
-            return property.name == "event.name" || property.name == "trace_id" || property.name == "span_id"
-        }
-
-        return false
-    }
-
-    // The event as a record of its own parts, its attributes left out.
+    // The event as a record, its error by OpenTelemetry's conventions.
     static fn record(_ event: LogEvent) -> LogRecord {
         var own = event
-        own.properties = event.properties.filter { $0.name == "SourceContext" || OtlpEventSink.isField($0) }
         own.error = none
         let record = LogRecordSink.record(own)
-        return LogRecord(
-            level: record.level, name: record.name, message: event.template.render(event.properties, format: "l"), fields: record.fields, time: record.time,
-            template: record.template)
-    }
-
-    // The event's properties and its error.
-    static fn attributes(_ event: LogEvent) -> OtlpProto.KeyValue[] {
-        var all: OtlpProto.KeyValue[] = []
-        for property in event.properties {
-            let isErrors = event.error != none && property.name.hasPrefix("exception.")
-            if property.name != "SourceContext" && !isErrors && !OtlpEventSink.isField(property) {
-                all.append(OtlpEventSink.attribute(property.name, property.value))
-            }
+        guard let error = event.error else {
+            return record
         }
 
-        if let error = event.error {
-            if !error.kind.isEmpty {
-                all.append(OtlpEventSink.attribute("exception.type", .Text(error.kind)))
-            }
-
-            all.append(OtlpEventSink.attribute("exception.message", .Text(error.message)))
-            if !error.backtrace.isEmpty {
-                all.append(OtlpEventSink.attribute("exception.stacktrace", .Text(error.description())))
-            }
+        var fields = record.fields.filter { !$0.key.hasPrefix("exception.") }.toArray()
+        if !error.kind.isEmpty {
+            fields.append(field("exception.type", error.kind))
         }
 
-        return all
-    }
-
-    static fn attribute(_ key: String, _ value: LogValue) -> OtlpProto.KeyValue {
-        var made = OtlpProto.KeyValue()
-        made.key = key
-        made.value = OtlpEventSink.any(value)
-        return made
-    }
-
-    // The value with its type; a null is a value that is not set.
-    static fn any(_ value: LogValue) -> OtlpProto.AnyValue {
-        var made = OtlpProto.AnyValue()
-        match value {
-            case .Null           => { }
-            case .Bool(let b)    => { made.value = .BoolValue(b) }
-            case .Int(let n)     => { made.value = .IntValue(n) }
-            case .Float(let x)   => { made.value = .DoubleValue(x) }
-            case .Text(let text) => { made.value = .StringValue(text) }
-            case .Sequence(let all) => {
-                var list = OtlpProto.ArrayValue()
-                list.values = all.map { OtlpEventSink.any($0) }
-                made.value = .ArrayValue(list)
-            }
-            case .Structure(let type, let properties) => {
-                var list = OtlpProto.KeyValueList()
-                list.values = properties.map { OtlpEventSink.attribute($0.name, $0.value) }
-                if let name = type {
-                    list.values.append(OtlpEventSink.attribute("$type", .Text(name)))
-                }
-
-                made.value = .KvlistValue(list)
-            }
-            case .Dictionary(let entries) => {
-                var list = OtlpProto.KeyValueList()
-                list.values = entries.map { OtlpEventSink.attribute($0.key.render(format: "l"), $0.value) }
-                made.value = .KvlistValue(list)
-            }
-            default => { made.value = .StringValue(value.render(format: "l")) }
+        fields.append(field("exception.message", error.message))
+        if !error.backtrace.isEmpty {
+            fields.append(field("exception.stacktrace", error.description()))
         }
 
-        return made
+        return LogRecord(level: record.level, name: record.name, message: record.message, fields: fields, time: record.time, template: record.template)
     }
 }

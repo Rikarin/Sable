@@ -80,29 +80,20 @@ public struct Otlp {
     }
 
     /// The records as an ExportLogsServiceRequest: each logger's category
-    /// its scope, the message its body, its fields its attributes (as many
-    /// as the limits keep), its 'trace_id' and 'span_id' (a record logged in
+    /// its scope, the message its body, its fields its attributes, each with
+    /// its type (as many as the limits keep), its 'trace_id' and 'span_id' (a record logged in
     /// a span) its trace context, and its 'event.name' its event's name. A
     /// record without a time is stamped with 'observed'. A time before 1970
     /// is left out (sent as 0, which OTLP reads as unknown), one after
     /// 2262-04-11T23:47:16.854775807Z sent as that, the last an I64 of
     /// nanoseconds holds.
     ///
-    /// 'attributes' are more of each record's attributes, by its place, with
-    /// a type each: a number, a list, a structure. A field is always text.
-    ///
     /// ```sable
-    /// var id = OtlpProto.KeyValue()
-    /// id.key = "Id"
-    /// id.value = OtlpProto.AnyValue()
-    /// id.value!.value = .IntValue(7)
-    /// let bytes = Otlp.logs([LogRecord(level: .Info, name: "", message: "m", fields: [])], resource: Resource([]), observed: 1, attributes: [[id]])
+    /// let bytes = Otlp.logs([LogRecord(level: .Info, name: "", message: "m", fields: [field("Id", 7)])], resource: Resource([]), observed: 1)
     /// let read = try! OtlpProto.ExportLogsServiceRequest.parse(bytes)
-    /// assert(read.resourceLogs[0].scopeLogs[0].logRecords[0].attributes == [id])
+    /// assert(read.resourceLogs[0].scopeLogs[0].logRecords[0].attributes[0].value!.value == .IntValue(7))
     /// ```
-    public static fn logs(
-        _ records: LogRecord[:], resource: Resource, observed: Int, limits: LogRecordLimits = LogRecordLimits(), attributes: OtlpProto.KeyValue[][:] = []
-    ) -> U8[] {
+    public static fn logs(_ records: LogRecord[:], resource: Resource, observed: Int, limits: LogRecordLimits = LogRecordLimits()) -> U8[] {
         var w = ProtoWriter()
         w.beginLengthDelimited(1)
         Otlp.resource(&w, 1, resource)
@@ -115,9 +106,9 @@ public struct Otlp {
             scopes.append(record.name)
             w.beginLengthDelimited(2)
             Otlp.scope(&w, record.name, "")
-            for (i, each) in records.enumerated() {
+            for each in records {
                 if each.name == record.name {
-                    Otlp.log(&w, each, observed, limits, i < attributes.count ? attributes[i] : [])
+                    Otlp.log(&w, each, observed, limits)
                 }
             }
 
@@ -481,7 +472,7 @@ public struct Otlp {
 
     // ---- Logs ----------------------------------------------------------------
 
-    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int, _ limits: LogRecordLimits, _ attributes: OtlpProto.KeyValue[]) {
+    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int, _ limits: LogRecordLimits) {
         w.beginLengthDelimited(2)
         var time = observed
         if let stamped = record.time {
@@ -500,23 +491,25 @@ public struct Otlp {
         var kept = 0
         var dropped = 0
         for f in record.fields {
-            if f.key == "trace_id" {
-                traceId = TraceId.parse(hex: f.value)
-                if traceId != none {
+            if case .Text(let text) = f.value {
+                if f.key == "trace_id" {
+                    traceId = TraceId.parse(hex: text)
+                    if traceId != none {
+                        continue
+                    }
+                }
+
+                if f.key == "span_id" {
+                    spanId = SpanId.parse(hex: text)
+                    if spanId != none {
+                        continue
+                    }
+                }
+
+                if f.key == "event.name" && eventName == none {
+                    eventName = text
                     continue
                 }
-            }
-
-            if f.key == "span_id" {
-                spanId = SpanId.parse(hex: f.value)
-                if spanId != none {
-                    continue
-                }
-            }
-
-            if f.key == "event.name" && eventName == none {
-                eventName = f.value
-                continue
             }
 
             if kept >= limits.attributeCount {
@@ -525,21 +518,7 @@ public struct Otlp {
             }
 
             kept += 1
-            Otlp.keyValue(&w, 6, KeyValue(f.key, limits.cut(f.value)))
-        }
-
-        for attribute in attributes {
-            if kept >= limits.attributeCount {
-                dropped += 1
-                continue
-            }
-
-            kept += 1
-            if limits.attributeValueLength == none {
-                attribute.serialize(field: 6, into: &w)
-            } else {
-                limits.cut(attribute).serialize(field: 6, into: &w)
-            }
+            Otlp.keyValue(&w, 6, KeyValue(f.key, value: limits.cut(f.value)))
         }
 
         Otlp.dropped(&w, 7, dropped)

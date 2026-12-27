@@ -425,14 +425,50 @@ extension Parser {
         return Parser.canStartExpression(kind) || (at(.UnderscoreToken) && peekKind(1) == .EqualsToken) || Parser.isPrefixOperator(kind) || Parser.isRangeOperator(kind) || atCompoundTypeExpression()
     }
 
+    /// Whether a label before a statement of this kind is read as one: a
+    /// loop's, or what a 'break' might be meant to leave, which binding
+    /// refuses (Binder.bindLabeled).
     static fn isLabelTarget(_ kind: SableKind) -> Bool {
-        return kind == .ForKeyword || kind == .WhileKeyword || kind == .RepeatKeyword || kind == .OpenBraceToken
+        return match kind {
+            case .ForKeyword, .WhileKeyword, .RepeatKeyword                             => true
+            case .DoKeyword, .OpenBraceToken, .IfKeyword, .SwitchKeyword, .MatchKeyword => true
+            default                                                                     => false
+        }
     }
 
     fn parseLocalDeclaration(_ attributes: GreenNode, _ asyncKeyword: GreenNode?, _ usingKeyword: GreenNode?) -> GreenNode {
         let keyword = currentKind == .LetKeyword || currentKind == .VarKeyword ? eatToken() : eatToken(.LetKeyword)
         let declarator = parseVariableDeclarator()
+        skipLocalAccessors(declarator)
         return LocalDeclarationStatementSyntax.make(attributes: attributes, asyncKeyword: asyncKeyword, usingKeyword: usingKeyword, letOrVarKeyword: keyword, declarator: declarator, semicolonToken: tryEatToken(.SemicolonToken))
+    }
+
+    /// Accessors after a local's declaration, 'var x = 0 { didSet { … } }',
+    /// which only a property has: said once, and skipped.
+    fn skipLocalAccessors(_ declarator: GreenNode) {
+        // Without an initial value nothing else can follow.
+        let isBlock = at(.OpenBraceToken) && (declarator.slot(2) == none || isAccessorBlockAhead())
+        if hasNewLineBeforeCurrent || !isBlock && !(at(.FatArrowToken) && declarator.slot(2) == none) {
+            return
+        }
+
+        let observes = peekKind(1) == .WillSetKeyword || peekKind(1) == .DidSetKeyword
+        let instead = observes ? "do what they would where it is assigned" : "write a local function, 'fn name() -> T'"
+        reportUnexpected(.ERR_LocalAccessors, "a local has no \(observes ? "observers" : "accessors"), only a property has: \(instead), or make it a property of a type")
+        var depth = 0
+        repeat {
+            let kind = currentKind
+            if kind == .OpenBraceToken || kind == .OpenParenToken || kind == .OpenBracketToken {
+                depth += 1
+            } else if kind == .CloseBraceToken || kind == .CloseParenToken || kind == .CloseBracketToken {
+                depth -= 1
+            }
+
+            skipCurrentToken()
+            if isBlock && depth == 0 {
+                return
+            }
+        } while !at(.EndOfFile) && (depth > 0 || !hasNewLineBeforeCurrent && !at(.SemicolonToken) && !at(.CloseBraceToken))
     }
 
     fn parseVariableDeclarator() -> GreenNode {
@@ -714,7 +750,8 @@ extension Parser {
         }
     }
 
-    /// Whether the name here and the ':' after it label a loop or a 'do'.
+    /// Whether the name here and the ':' after it label a loop, or a 'do',
+    /// whose label is an error of its own (S3681).
     fn atTopLevelLabel() -> Bool {
         return isLoopLabel(0)
     }

@@ -2237,6 +2237,13 @@ return expr
 throw AppError.notFound(id)
 ```
 
+Only a loop has a label: one before a `do`, a block, an `if`, a `match` or a
+`switch` is an error (S3681). A block that is left early is a loop that goes
+round once, `outer: repeat { … } while false`, or a function.
+
+A local variable has no accessors and no observers; only a property has
+(S1024).
+
 ### `using`
 
 ```sable

@@ -1,10 +1,104 @@
 module Compiler.SIL
 
-// The interpreter's raw memory: work that grows with what is asked
+// The interpreter's texts and raw memory: work that grows with what is asked
 // for, where it grew with all there is for each question. The work is
 // counted, not timed.
 
 import Sable.Testing
+import Sable.Text
+
+fn asked(_ interpreter: SilInterpreter, _ name: String, _ operands: AnyValue[]) -> AnyValue {
+    do {
+        return try interpreter.stringUtf8BytesBuiltin(name, operands)
+    } catch {
+        fail(error.message)
+        return none
+    }
+}
+
+// Each call made a value of each byte of the whole text: 4,000 tests for a
+// prefix of a text of 12,000 bytes took 5.8 s (#2276).
+@test
+fn aTextsBytesAreLentWhereTheTextKeepsThem() {
+    let interpreter = SilInterpreter(SilModule())
+    let text = HeapString("ab,ab")
+    let first = asked(interpreter, "string_utf8_lend", [text]) as! SliceValue
+    let second = asked(interpreter, "string_utf8_lend", [text]) as! SliceValue
+    expect(first.buffer! === second.buffer!)
+    expect(first.count == 5 && (first.buffer!.elements[2] as! Int) == 0x2C)
+    expect(first.buffer!.immortal && first.buffer!.onStack)
+
+    // A buffer of its own is another object each time, whose bytes are the same.
+    let own = asked(interpreter, "string_utf8_bytes", [text]) as! SliceValue
+    let other = asked(interpreter, "string_utf8_bytes", [text]) as! SliceValue
+    expect(!(own.buffer! === other.buffer!) && !own.buffer!.immortal)
+    own.buffer!.elements[0] = 0x7A
+    expect((other.buffer!.elements[0] as! Int) == 0x61 && (first.buffer!.elements[0] as! Int) == 0x61)
+
+    // Added to, the text has other bytes, and what was lent keeps the old.
+    text.append("c")
+    let longer = asked(interpreter, "string_utf8_lend", [text]) as! SliceValue
+    expect(longer.count == 6 && first.buffer!.elements.count == 5)
+}
+
+// So did each one read by address, as 'hasPrefix' reads it.
+@test
+fn aTextsBytesAreInMemoryAsTheTextHasThem() {
+    let interpreter = SilInterpreter(SilModule())
+    let view = asked(interpreter, "string_utf8_lend", [HeapString("ab,ab")]) as! SliceValue
+    let slice = LoadInst(AllocStackInst(SliceType(.u8)), .Copy)
+    do {
+        for part in [view, SliceValue(view.buffer, 1, 3)] {
+            let at = SilInterpreter.integer(try interpreter.lend(BuiltinInst("slice_address", .int, [slice]), [part]))
+            let block = require(interpreter.rawBlocks[at])
+            expect(block.bytes == "ab,ab".utf8Bytes()[part.start..<(part.start + part.count)].toArray())
+            expect(block.allWritten(0, part.count))
+            block.bytes[0] = 0x7A
+            try interpreter.endLoan()
+            expect(block.freed)
+        }
+    } catch {
+        fail(error.message)
+    }
+
+    expect(interpreter.valuesLent == 0)
+    expect((view.buffer!.elements[0] as! Int) == 0x61 && view.buffer!.lentRaw!.first == 0x61)
+}
+
+/// The bytes a program's searches look at, 'n' matches one after another.
+fn bytesLookedAt(_ n: Int, _ search: String) -> Int {
+    let elements: AnyValue[] = Range(0, 2 * n).map({ i in i % 2 == 1 ? 0x2C : 0x61 })
+    let buffer = HeapArray(ArrayType(.u8), elements)
+    let wanted = HeapArray(ArrayType(.u8), [0x3B, 0x2C])
+    let interpreter = SilInterpreter(SilModule())
+    let bytes = IntegerLiteralInst(.int, 0)
+    var at = 0
+    var found = 0
+    do {
+        while at < 2 * n {
+            let rest = SliceValue(buffer, at, 2 * n - at)
+            let answer = search == "bytes_find"
+                ? try interpreter.perform(BuiltinInst(search, .int, [bytes, bytes]), [rest, 0x2C], 0)
+                : try interpreter.perform(BuiltinInst(search, .int, [bytes, bytes]), [rest, wanted], 0)
+            at += (answer as! Int) + 1
+            found += 1
+        }
+
+        let missed = try interpreter.perform(BuiltinInst("bytes_find", .int, [bytes, bytes]), [SliceValue(buffer, 0, 2), 0x7A], 0)
+        expect((missed as! Int) == -1)
+    } catch {
+        fail(error.message)
+    }
+
+    expect(found == n)
+    return interpreter.bytesRead
+}
+
+// Each search copied all that was left first.
+@test(arguments: ["bytes_find", "bytes_find_any"])
+fn aSearchOfBytesStopsAtTheFirstMatch(_ search: String) {
+    expect(bytesLookedAt(100, search) == 202)
+}
 
 // Each value put in or taken out was looked for among all the block held:
 // 8,000 strings took 4.2 s (#2285).

@@ -419,6 +419,12 @@ public final class SilInterpreter {
     /// count.
     public var allocations: Int = 0
 
+    /// How many bytes 'bytes_find' and 'bytes_find_any' looked at, for a test to count.
+    var bytesRead: Int = 0
+
+    /// How many values were put in memory one at a time to be lent by address, for a test to count.
+    var valuesLent: Int = 0
+
     // What the program set and removed in its environment (a removal is
     // none): over the process's, never written to it.
     var environment: Dictionary<String, String?> = [:]
@@ -834,6 +840,8 @@ abstract class Counted: Hashable {
 final class HeapString: Counted {
     var scalarsMade: Char[]? = none
     var utf8Made: U8[]? = none
+    var bytesMade: AnyValue[]? = none
+    var lentMade: HeapArray? = none
     private(set) var value: String
 
     init(_ value: String) {
@@ -848,6 +856,8 @@ final class HeapString: Counted {
         value += piece
         scalarsMade = none
         utf8Made = none
+        bytesMade = none
+        lentMade = none
     }
 
     /// The string's scalars, decoded once: indexing by scalar is then
@@ -879,6 +889,44 @@ final class HeapString: Counted {
 
             let made = value.utf8Bytes()
             utf8Made = made
+            return made
+        }
+    }
+
+    /// The same bytes, each as an array holds it, made once: a buffer made
+    /// with them shares them until it is written.
+    var utf8Values: AnyValue[] {
+        get {
+            if let made = bytesMade {
+                return made
+            }
+
+            let bytes = utf8
+            var made: AnyValue[] = []
+            made.reserveCapacity(bytes.count)
+            for byte in bytes {
+                made.append(Int(byte))
+            }
+
+            bytesMade = made
+            return made
+        }
+    }
+
+    /// The bytes where the string keeps them, as natively: one array for as
+    /// long as the string is what it is, which nothing counts or releases,
+    /// and which a write copies.
+    var lentBytes: HeapArray {
+        get {
+            if let made = lentMade {
+                return made
+            }
+
+            let made = HeapArray(ArrayType(.u8), utf8Values)
+            made.makeImmortal()
+            made.onStack = true
+            made.lentRaw = utf8
+            lentMade = made
             return made
         }
     }
@@ -1029,6 +1077,10 @@ final class HeapArray: Counted {
     /// Let go of by everything while lent: kept, its elements and all, for
     /// the array to take back.
     var orphaned: Bool = false
+
+    /// The elements as they are in memory, of a text's bytes lent where the
+    /// text keeps them (HeapString.lentBytes), which nothing writes there.
+    var lentRaw: U8[]? = none
 
     /// The room it has, as the C#'s List.Capacity (HeapArray.grow).
     var capacity: Int
@@ -3265,9 +3317,16 @@ extension SilInterpreter {
             case .StringUtf8Slice => return try stringUtf8SliceBuiltin(operands)
 
             case .BytesFind => {
-                let bytes = try SilInterpreter.bytesOf(operands[0])
+                let run = try SilInterpreter.elementsOf(operands[0])
                 let wanted = U8.truncating(SilInterpreter.integer(operands[1]))
-                return bytes.firstIndex(of: wanted) ?? -1
+                for i in 0..<run.count {
+                    bytesRead += 1
+                    if .truncating(SilInterpreter.integer(run.buffer!.elements[run.start + i])) == wanted {
+                        return i
+                    }
+                }
+
+                return -1
             }
 
             case .BytesFindAny => return try bytesFindAnyBuiltin(operands)

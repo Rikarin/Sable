@@ -90,20 +90,20 @@ struct LintCommand {
             return 2
         }
 
-        var target: NativeTarget? = none
-        if !LintCommand.target(parsed, &target) {
+        // Its target that is not one is said there.
+        guard let request = PackageCommand.request(parsed) else {
             return 2
         }
 
+        let target = request.target
         let paths = parsed.values("paths")
-        let members = parsed.values("package")
         // '-p' where there is no package is refused for that.
-        if paths.isEmpty && (!members.isEmpty || Workspace.findManifestDirectory(".") != none) {
-            return PackageCommand.guard({ try LintCommand.lintPackage(members, levels, target) })
+        if paths.isEmpty && (PackageCommand.gives(parsed, PackageCommand.selectionOptions) || Workspace.findManifestDirectory(".") != none) {
+            return PackageCommand.guard({ try LintCommand.lintPackage(request, levels) })
         }
 
-        if !members.isEmpty {
-            return ToolCommands.badUsage("lint", "'--package' is for a package, and '\(paths[0])' is linted by itself")
+        if let refused = LintCommand.notOfPaths(parsed, paths, "linted") {
+            return ToolCommands.badUsage("lint", refused)
         }
 
         guard let files = FmtCommand.sourceFiles(named: paths) else {
@@ -119,13 +119,17 @@ struct LintCommand {
         if Workspace.findManifestDirectory(".") != none {
             var code: Int? = none
             let failure = PackageCommand.guard({
-                code = try LintCommand.lintIn(files, levels, target)
+                code = try LintCommand.lintIn(files, request, levels)
                 return 0
             })
 
             if failure != 0 || code != none {
                 return code ?? failure
             }
+        }
+
+        if let option = PackageCommand.firstGiven(parsed, PackageCommand.selectionOptions) {
+            return ToolCommands.badUsage("lint", "'\(option)' is for a package, and '\(paths.first ?? ".")' is linted by itself")
         }
 
         var trees: SourceFile[] = []
@@ -139,6 +143,16 @@ struct LintCommand {
         }
 
         return LintCommand.summarize(outcome.0, outcome.1)
+    }
+
+    /// Why 'lint' or 'fix' does not take paths with the options given: '-p',
+    /// as a file is compiled with the member it is in; none where it does.
+    static fn notOfPaths(_ parsed: ParsedArguments, _ paths: String[], _ done: String) -> String? {
+        guard let path = paths.first, PackageCommand.gives(parsed, ["package"]) else {
+            return none
+        }
+
+        return "'--package' is for a member's own files, and '\(path)' is \(done) with the member it is in, or by itself"
     }
 
     /// The target '--target' names, in 'target' (none: this machine);
@@ -170,14 +184,11 @@ struct LintCommand {
 
     /// The lints of each selected member, over its own files and compiled
     /// with its dependencies as 'sable check' does (PackageLints), at its
-    /// '[lints]' levels with the command line's over them, for 'target'
-    /// (this machine when none).
+    /// '[lints]' levels with the command line's over them, for the request's
+    /// target and features.
     /// LintCommand.LintPackage.
-    static fn lintPackage(_ packageNames: String[], _ levels: (name: String, level: LintLevel)[], _ target: NativeTarget? = none) throws(PackageError) -> Int {
+    static fn lintPackage(_ request: BuildRequest, _ levels: (name: String, level: LintLevel)[]) throws(PackageError) -> Int {
         let workspace = try PackageCommand.loadWorkspace()
-        var request = BuildRequest()
-        request.packageNames = packageNames
-        request.target = target
         // What is said may be kept, and said again as JSON, as a check's is.
         LibraryGenerators.keepsPlaces.store(true)
         let sharing = SilGen.beginSharingConstants()
@@ -190,7 +201,7 @@ struct LintCommand {
         let graph = try PackageBuilder.resolve(workspace, request)
         var found = 0
         var failed = 0
-        for member in try PackageBuilder.selected(workspace, packageNames) {
+        for member in try PackageBuilder.selected(workspace, request.packageNames) {
             guard let (reported, errors) = try LintCommand.lintMember(workspace, graph, member, levels) else {
                 return 1
             }
@@ -205,15 +216,14 @@ struct LintCommand {
     /// The lints of files named in a package: those of the members they are
     /// in, each compiled as its member is, and linted at its levels. None
     /// where one is in no member of the workspace around this directory.
-    static fn lintIn(_ files: String[], _ levels: (name: String, level: LintLevel)[], _ target: NativeTarget?) throws(PackageError) -> Int? {
+    static fn lintIn(_ files: String[], _ given: BuildRequest, _ levels: (name: String, level: LintLevel)[]) throws(PackageError) -> Int? {
         let workspace = try PackageCommand.loadWorkspace()
         guard let groups = PackageLints.byMember(workspace, files) else {
             return none
         }
 
-        var request = BuildRequest()
+        var request = given
         request.packageNames = groups.map { $0.member.name }
-        request.target = target
         let graph = try PackageBuilder.resolve(workspace, request)
         var found = 0
         var failed = 0
@@ -412,24 +422,19 @@ struct FixCommand {
             return 2
         }
 
-        if PackageCommand.gives(parsed, PackageCommand.selectionOptions) {
-            // A package's own files, at its levels with the command line's
-            // over them, as 'sable lint' has them: no paths.
-            if let path = paths.first {
-                return ToolCommands.badUsage("fix", "'\(PackageCommand.firstGiven(parsed, PackageCommand.selectionOptions) ?? "")' is for a package, and '\(path)' is fixed by itself")
-            }
-
-            guard let selected = PackageCommand.request(parsed) else {
-                return ToolCommands.seeHelp("fix")
-            }
-
-            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), selected, check, levels) })
+        guard let request = PackageCommand.request(parsed) else {
+            return 2
         }
 
-        // No paths in a package: its own files, as 'sable lint' takes them
-        // (#805: with a level given, they were the directory's loose files).
-        if paths.isEmpty && Workspace.findManifestDirectory(".") != none {
-            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check, levels) })
+        // No paths in a package: its own files, at its levels with the
+        // command line's over them, as 'sable lint' takes them (#805: with a
+        // level given, they were the directory's loose files).
+        if paths.isEmpty && (PackageCommand.gives(parsed, PackageCommand.selectionOptions) || Workspace.findManifestDirectory(".") != none) {
+            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), request, check, levels) })
+        }
+
+        if let refused = LintCommand.notOfPaths(parsed, paths, "fixed") {
+            return ToolCommands.badUsage("fix", refused)
         }
 
         guard let named = FmtCommand.sourceFiles(named: paths) else {
@@ -447,13 +452,17 @@ struct FixCommand {
         if Workspace.findManifestDirectory(".") != none {
             var code: Int? = none
             let failure = PackageCommand.guard({
-                code = try PackageBuilder.fixIn(try PackageCommand.loadWorkspace(), files, check, levels)
+                code = try PackageBuilder.fixIn(try PackageCommand.loadWorkspace(), files, request, check, levels)
                 return 0
             })
 
             if failure != 0 || code != none {
                 return code ?? failure
             }
+        }
+
+        if let option = PackageCommand.firstGiven(parsed, PackageCommand.selectionOptions) {
+            return ToolCommands.badUsage("fix", "'\(option)' is for a package, and '\(paths.first ?? ".")' is fixed by itself")
         }
 
         // Named as the user would write them; written back by their full path.
@@ -472,11 +481,11 @@ struct FixCommand {
         return LintFixer.run({
             var trees: SourceFile[] = []
             for name in names {
-                trees.append(LintCommand.parse(byName[name]!, name))
+                trees.append(LintCommand.parse(byName[name]!, name, request.target))
             }
 
             return LintProgram(files: trees, linted: trees)
-        }, { byName[$0.path]! }, LintConfiguration.`default`.with(levels), check) ?? 1
+        }, { byName[$0.path]! }, LintConfiguration.`default`.with(levels), check, target: request.target) ?? 1
     }
 
     /// Path.GetFullPath: the system's separators.

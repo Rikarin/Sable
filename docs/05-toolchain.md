@@ -5212,10 +5212,14 @@ the declarations but cannot read, write or run anything.
   alone; a name it writes counts as a use of whatever the others declare by
   that name. The language server lints the same files by the same rule
   (`PackageLints`), so an editor and CI report the same.
-- `sable check` and `sable lint` take `--target <triple>`: the code is
-  checked as it is compiled for that target, its `#if os(...)` and
-  `#if arch(...)` branches and the library's for it, so code only another
-  platform compiles (a `wasm32-browser` program) is linted too.
+- `sable check`, `sable lint` and `sable fix` take the same options that say
+  which code is meant (#2855). `--target <triple>`: the code is checked as it
+  is compiled for that target, its `#if os(...)` and `#if arch(...)` branches
+  and the library's for it, so code only another platform compiles (a
+  `wasm32-browser` program) is linted and fixed too. `--features`,
+  `--all-features` and `--no-default-features`: the code behind
+  `#if feature(...)`; and `--locked`. `lint` and `fix` take them with paths in
+  a package too.
 - The lints are built into the compiler. Third-party lints, as packages
   implementing a `Lint` protocol against the `SemanticModel` API, are not
   offered: the .NET plugins the C# compiler loaded went with it (#496).

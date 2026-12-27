@@ -86,8 +86,11 @@ public final class Inliner: SilPass {
     public var name: String => "inline"
 
     public fn runModule(_ silModule: SilModule) {
+        Inliner.runModule(silModule, KnownCallees())
+    }
+
+    static fn runModule(_ silModule: SilModule, _ known: KnownCallees) {
         let references = Inliner.references(silModule)
-        let known = KnownCallees()
         for function in Inliner.bottomUp(silModule) {
             Inliner.runFunction(function, references, known)
             known.finished.insert(function)
@@ -251,21 +254,51 @@ public final class Inliner: SilPass {
             budget = Inliner.singleCallerThreshold
         }
 
-        budget += Inliner.constantBonus * Inliner.decidingConstants(callee, call)
-
         // Into a class's allocating half, only what leaves that small enough
         // to be inlined where it is called. Else it stays an allocation and a
         // call, which its callers take apart to keep the object in their
         // frames, whatever the initializer costs (PromoteToStack.inlineAllocators).
+        var most = Int.max
         if PromoteToStack.allocator(caller)?.initialize.function == callee.name {
             let calledOnce = (references?[caller.name] ?? 0) == 1
             let own = Inliner.cost(caller) - Inliner.instructionCost(call)
-            let left = (calledOnce ? Inliner.singleCallerThreshold : Inliner.threshold) - own
-            budget = left < budget ? left : budget
+            most = (calledOnce ? Inliner.singleCallerThreshold : Inliner.threshold) - own
         }
 
-        return Inliner.hotCost(callee, budget, Inliner.calledOnlyCold(callee, call) != none) <= budget && facts.mayLoop
+        if !facts.mayLoop {
+            return false
+        }
+
+        // The callee is gone through again, for what the call gives it, only
+        // where that decides: a large one is called from many places.
+        if Inliner.fits(facts.cost, budget, most, callee, call, known) {
+            return true
+        }
+
+        return facts.hotCost < facts.cost && Inliner.fits(facts.hotCost, budget, most, callee, call, known) && Inliner.calledOnlyCold(callee, call, facts.cold, known)
     }
+
+    /// Whether a callee of that cost is within the budget, with what the
+    /// call's literals add to it, and no more than 'most'.
+    static fn fits(_ cost: Int, _ budget: Int, _ most: Int, _ callee: SilFunction, _ call: SilInstruction, _ known: KnownCallees) -> Bool {
+        if cost > most {
+            return false
+        }
+
+        if cost <= budget {
+            return true
+        }
+
+        let literals = call.operands.dropFirst(1).count(where: { Inliner.isLiteral($0) })
+        if cost > budget + Inliner.constantBonus * literals {
+            return false
+        }
+
+        return cost <= budget + Inliner.constantBonus * Inliner.decidingConstants(callee, call, known)
+    }
+
+    /// Whether an argument is one a branch on it is decided by.
+    static fn isLiteral(_ argument: SilValue) -> Bool => argument is IntegerLiteralInst || ((argument as? EnumInst)?.type.isTrivial ?? false)
 
     /// Whether the caller is the initializer of a global set up on first use,
     /// and the callee reaches that global. Reached so, it needs itself, which
@@ -387,41 +420,35 @@ public final class Inliner: SilPass {
     /// message and calls out of line to trap — is cold: it runs once, if
     /// ever, and LLVM lays it out of the way, behind a branch it weights
     /// as never taken. So it costs nothing up to 'coldAllowance', and only
-    /// what passes that counts, as what each copy would add in size; with
-    /// 'everyCold', nothing at all — the closure the call gives the callee,
-    /// which it calls only there, is made only there, inlined.
-    static fn hotCost(_ callee: SilFunction, _ limit: Int, _ everyCold: Bool) -> Int {
+    /// what passes that counts, as what each copy would add in size.
+    static fn hotCost(_ callee: SilFunction, _ limit: Int) -> Int {
         let cold = Inliner.coldBlocks(callee)
         let hot = Inliner.cost(callee, limit, cold)
-        if everyCold || cold.isEmpty || hot > limit {
-            return hot
-        }
-
-        var coldCost = 0
-        for block in callee.blocks {
-            if !cold.contains(block) {
-                continue
-            }
-
-            for instruction in block.instructions {
-                coldCost += Inliner.instructionCost(instruction)
-            }
-        }
-
-        return coldCost > Inliner.coldAllowance ? hot + coldCost - Inliner.coldAllowance : hot
+        return cold.isEmpty || hot > limit ? hot : hot + Inliner.coldCost(callee, cold)
     }
 
-    /// The callee's blocks that never come back — from which no 'return' or
-    /// 'throw' is reached, as a failed 'precondition''s, which traps — when
-    /// the call gives it a closure made for the call that it calls only
-    /// there; none otherwise. Such a call, kept a call, makes the closure's
+    /// What the callee's cold blocks add to what it costs (hotCost).
+    static fn coldCost(_ callee: SilFunction, _ cold: Set<SilBlock>) -> Int {
+        var cost = 0
+        for block in callee.blocks where cold.contains(block) {
+            for instruction in block.instructions {
+                cost += Inliner.instructionCost(instruction)
+            }
+        }
+
+        return cost > Inliner.coldAllowance ? cost - Inliner.coldAllowance : 0
+    }
+
+    /// Whether the call gives the callee a closure made for the call that it
+    /// calls only in its blocks that never come back ('cold'), from which no
+    /// 'return' or 'throw' is reached, as a failed 'precondition''s, which
+    /// traps. Such a call, kept a call, makes the closure's
     /// context and destroys it every time, the condition holding or not;
     /// inlined, the closure is made only where it is called
     /// (InlineClosures), on the cold path. So those blocks do not count in
     /// what the callee costs: the call is what makes the hot path dear, not
     /// them.
-    static fn calledOnlyCold(_ callee: SilFunction, _ call: SilInstruction) -> Set<SilBlock>? {
-        var cold: Set<SilBlock>? = none
+    static fn calledOnlyCold(_ callee: SilFunction, _ call: SilInstruction, _ cold: Set<SilBlock>, _ known: KnownCallees) -> Bool {
         let parameters = callee.entry.arguments
         var i = 0
         while i < parameters.count && i + 1 < call.operands.count {
@@ -430,11 +457,6 @@ public final class Inliner: SilPass {
                 continue
             }
 
-            if cold == none {
-                cold = Inliner.coldBlocks(callee)
-            }
-
-            let coldBlocks = cold!
             let parameter = parameters[i] as SilValue
             var called = false
             var onlyCold = true
@@ -443,12 +465,13 @@ public final class Inliner: SilPass {
                     break
                 }
 
+                known.work += block.instructions.count
                 for instruction in block.instructions {
                     if !instruction.operands.contains(where: { $0 === parameter }) {
                         continue
                     }
 
-                    if let apply = instruction as? ApplyInst, apply.callee === parameter, coldBlocks.contains(instruction.block!),
+                    if let apply = instruction as? ApplyInst, apply.callee === parameter, cold.contains(instruction.block!),
                         !apply.arguments.contains(where: { $0 === parameter }) {
                         called = true
                     } else {
@@ -459,13 +482,13 @@ public final class Inliner: SilPass {
             }
 
             if called && onlyCold {
-                return cold
+                return true
             }
 
             i += 1
         }
 
-        return none
+        return false
     }
 
     /// The function's blocks from which no 'return' or 'throw' is reached.
@@ -662,7 +685,7 @@ public final class Inliner: SilPass {
     public static fn wouldInline(_ callee: SilFunction) -> Bool =>
         callee.inline != .Never && !callee.vectorized
         && !callee.blocks.isEmpty && !callee.isUnspecialized
-        && (callee.inline == .Always || Inliner.hotCost(callee, Inliner.threshold, false) <= Inliner.threshold && !Inliner.loops(callee) && Inliner.instructionsAllow(callee, none))
+        && (callee.inline == .Always || Inliner.hotCost(callee, Inliner.threshold) <= Inliner.threshold && !Inliner.loops(callee) && Inliner.instructionsAllow(callee, none))
 
     /// Whether to inline the code of a closure that is only called and
     /// destroyed where it is made, at each of its calls. What that saves is
@@ -765,18 +788,12 @@ public final class Inliner: SilPass {
 
     /// How many of the call's arguments are literals the callee branches
     /// on, directly or through a comparison.
-    static fn decidingConstants(_ callee: SilFunction, _ call: SilInstruction) -> Int {
+    static fn decidingConstants(_ callee: SilFunction, _ call: SilInstruction, _ known: KnownCallees) -> Int {
         var count = 0
         let parameters = callee.entry.arguments
         var i = 0
         while i < parameters.count && i + 1 < call.operands.count {
-            let argument = call.operands[i + 1]
-            var literal = argument is IntegerLiteralInst
-            if let made = argument as? EnumInst, made.type.isTrivial {
-                literal = true
-            }
-
-            if !literal {
+            if !Inliner.isLiteral(call.operands[i + 1]) {
                 i += 1
                 continue
             }
@@ -788,6 +805,7 @@ public final class Inliner: SilPass {
                     break
                 }
 
+                known.work += block.instructions.count
                 for instruction in block.instructions {
                     if let branch = instruction as? CondBranchInst {
                         if branch.condition === parameter {
@@ -1136,10 +1154,19 @@ final class KnownCallees {
 
         /// Whether it has no loop, or is an adaptor, whose loop is its caller's.
         let mayLoop: Bool
+
+        /// The blocks that never come back, what the others cost, and what
+        /// it costs with those (hotCost).
+        let cold: Set<SilBlock>
+        let hotCost: Int
+        let cost: Int
     }
 
     var finished: Set<SilFunction> = Set()
     var facts: Dictionary<SilFunction, Facts> = [:]
+
+    /// How many instructions of callees were gone through: what a test bounds.
+    var work: Int = 0
 
     init() { }
 
@@ -1148,12 +1175,21 @@ final class KnownCallees {
             return known
         }
 
+        for block in callee.blocks {
+            work += block.instructions.count
+        }
+
+        let cold = Inliner.coldBlocks(callee)
+        let hotCost = Inliner.cost(callee, .max, cold)
         let found = Facts(
             families: Inliner.instructionFamilies(callee),
             callsItself: Inliner.callsItself(callee),
             comesBack: callee.blocks.contains(where: { $0.terminator is ReturnInst || $0.terminator is ThrowInst }),
             allocatesForItself: Inliner.allocatesForItself(callee),
             mayLoop: !Inliner.loops(callee) || Inliner.adaptor(callee),
+            cold: cold,
+            hotCost: hotCost,
+            cost: hotCost + Inliner.coldCost(callee, cold),
         )
         if finished.contains(callee) {
             facts[callee] = found

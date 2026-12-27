@@ -6685,7 +6685,9 @@ table is indexed by a secret anywhere.
   the error is thrown; a tag of another length is refused unread. Every
   failure is the one `AuthenticationFailed`. A random nonce is counted in the
   cipher's state, which its copies share, and refused when n bits of nonce
-  have had 2^((n - 32) / 2); the lengths the ciphers' counters end at are
+  have had 2^((n - 32) / 2) (`randomNonceLimit`), and GCM's 2^32 however long
+  they are, as it hashes a longer one to a counter of 16 bytes (SP 800-38D
+  §8.3); the lengths the ciphers' counters end at are
   errors; that a nonce of the caller's is new, and how many bytes a key has
   enciphered in all, are not known and only documented. Nonces of GCM are of
   12 bytes unless the cipher is made for others. CBC, CTR, CFB and ECB are

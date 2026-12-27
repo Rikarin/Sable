@@ -123,11 +123,14 @@ final class Evaluation {
     var givenUnwritten: Set<FieldSymbol> = Set()
     var demanded: Set<String> = Set()
 
-    /// The functions whose references 'lowerDemanded' has gone through: a
-    /// function is whole once it is in the module, and what it refers to
-    /// has been demanded then, so it is not gone through again for each
-    /// constant (#861).
-    var scanned: Set<SilFunction> = Set()
+    /// How many of the module's functions, the first, 'lowerDemanded' has
+    /// gone through the references of: a function is whole once it is in
+    /// the module, and what it refers to has been demanded then, so it is
+    /// not gone through, nor asked about, again for each constant (#861,
+    /// #2113). What a test bounds is how many were, with the nodes of the
+    /// files gone into for their constants ('scans').
+    var scanned: Int = 0
+    var scans: Int = 0
 
     /// The classes the code lowered makes ('alloc_ref'): only an object of
     /// one of them is dispatched on, so only their methods are lowered for
@@ -239,6 +242,22 @@ extension SilGen {
         return places
     }
 
+    /// Whether one of the places, in order, is in the span.
+    static fn holdsOne(of places: Int[], _ span: TextSpan) -> Bool {
+        var low = 0
+        var high = places.count
+        while low < high {
+            let middle = (low + high) / 2
+            if places[middle] < span.start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < places.count && places[low] < span.end
+    }
+
     static fn isWord(_ byte: U8) -> Bool =>
         byte >= 0x61 && byte <= 0x7A || byte >= 0x41 && byte <= 0x5A || byte >= 0x30 && byte <= 0x39 || byte == 0x5F || byte >= 0x80
 
@@ -286,10 +305,16 @@ extension SilGen {
                 continue
             }
 
+            // One walk down to them all: one for each went past every other
+            // declaration of the file (#2113).
             var declarations: ConstDeclarationSyntax[] = []
-            for start in SilGen.placesOf("const", tree.text) {
-                for node in tree.root.descendantNodes(within: TextSpan(start: start, length: 1)) {
-                    if let declaration = ConstDeclarationSyntax.cast(node), declaration.constKeyword.span.start == start {
+            let places = SilGen.placesOf("const", tree.text)
+            if !places.isEmpty {
+                for node in tree.root.descendantNodes(descendInto: { node in
+                    evaluation.scans += 1
+                    return SilGen.holdsOne(of: places, node.fullSpan)
+                }) {
+                    if let declaration = ConstDeclarationSyntax.cast(node), SilGen.holdsOne(of: places, declaration.constKeyword.span) {
                         declarations.append(declaration)
                     }
                 }
@@ -686,12 +711,11 @@ extension SilGen {
             }
 
             var wanted: String[] = []
-            let functions = silModule.functions
+            // Functions are only added to the module while it is lowered.
+            let functions = silModule.functions[evaluation.scanned...].toArray()
+            evaluation.scanned = silModule.functions.count
+            evaluation.scans += functions.count
             for function in functions {
-                if !evaluation.scanned.insert(function) {
-                    continue
-                }
-
                 for block in function.blocks {
                     for instruction in block.instructions {
                         if let reference = instruction as? FunctionRefInst {

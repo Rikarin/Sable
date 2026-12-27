@@ -3784,7 +3784,9 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   vector too short to have a direction normalizes to zero, and a quaternion to
   the identity, where .NET's are NaN. `inverted()` is an optional, where .NET
   gives a matrix of NaNs and false; so is `decomposed()`, whose mirror is in
-  the scale's x where .NET's is in the greatest. `slerp` and `nlerp` hold the
+  the scale's x where .NET's is in the greatest. A
+  camera or a billboard whose `up`
+  is along its way takes another, where .NET's matrix is flat. `slerp` and `nlerp` hold the
   amount to 0...1. `Plane.transformed(by:)` normalizes. `viewport` is .NET's
   left-handed one, the one that keeps depths as they are. There is no
   left-handed camera.

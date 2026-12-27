@@ -195,6 +195,8 @@ extension Binder {
                 }
             } else if let field = target as? BoundFieldAccess, let around = initializerAround(), initializesLetField(target, in: around) {
                 error(.ERR_NotAssignable, left.node.span, "'\(field.field.name)' is a 'let': the initializer itself gives it its value, not a closure or local function in it, which may run more than once")
+            } else if let unwrapped = Binder.unwrappedChain(target, core.optional) {
+                error(.ERR_NotAssignable, left.node.span, Binder.unwrappedChainMessage(unwrapped))
             } else if let reading = Binder.throughReadingReference(target) {
                 error(.ERR_NotAssignable, left.node.span, "\(reading) only reads: a reference writes where it is '&' of a place that may be written, or what a 'mutating' member returns")
             } else if let named = element {
@@ -516,10 +518,53 @@ extension Binder {
         return place.type
     }
 
+    /// The '!' that a place is reached through whose operand is a chain:
+    /// 'v?.p!' of 'v?.p!.n'. It unwraps the value that the whole chain gives,
+    /// a copy, so nothing in it is a place, except what an object holds.
+    static fn unwrappedChain(_ place: BoundExpression, _ optional: NamedTypeSymbol) -> BoundConversion? {
+        var at = place
+        while true {
+            if let access = at as? BoundFieldAccess {
+                guard !access.field.isStatic, !access.writesObject, let receiver = access.receiver else {
+                    return none
+                }
+
+                at = receiver
+            } else if let index = at as? BoundIndexAccess {
+                if index.writesObject {
+                    return none
+                }
+
+                at = index.receiver
+            } else if let element = at as? BoundTupleElementAccess {
+                at = element.receiver
+            } else if let conversion = at as? BoundConversion, conversion.conversionKind != .Dereference {
+                if conversion.isForceUnwrap && Binder.chainRoot(conversion.operand, optional) != none {
+                    return conversion
+                }
+
+                at = conversion.operand
+            } else {
+                return none
+            }
+        }
+    }
+
+    /// What a change through such a '!' is told.
+    static fn unwrappedChainMessage(_ unwrapped: BoundConversion, isArgument: Bool = false) -> String {
+        let advice = isArgument ? "write" : "write '?' for the '!', to change nothing where there is no value, or"
+        return "nothing can be changed through '\(unwrapped.syntax.text.trimmed())': its '!' unwraps the value the whole chain gives, not the place it was read from; "
+            + "\(advice) '!' for each '?' before it"
+    }
+
     /// Whether what a place holds may be changed there, by an assignment, a
     /// compound one or a call of a 'mutating' member alike (#1033): through
     /// a chain, once that has a value.
     fn isChangeable(_ place: BoundExpression) -> Bool {
+        if Binder.unwrappedChain(place, core.optional) != none {
+            return false
+        }
+
         if let root = Binder.chainRoot(place, core.optional) {
             return Binder.isWritableThroughChain(place, root, core.optional)
         }

@@ -2777,7 +2777,12 @@ be a `var`). A `mutating` member is called by the same rule: `c?.bump()`,
 `box?.items[0].bump()` and `p?.pair.0.bump()` change what the chain reaches
 where an assignment there would (S3041 where it would not). A chain is no
 `inout` argument: the call has one place to write, and a chain may reach none,
-so it is unwrapped first (`&p!.x`). Used as a value, the assignment is what was stored, wrapped:
+so it is unwrapped first (`&p!.x`). A `!` after a `?.` unwraps what the whole
+chain gives: `v?.p!.n` traps where `v` is none, and is a value read, not a
+place, so `v?.p!.n += 3` and `v?.items!.append(3)` are refused (S3010, S3041).
+Write `v?.p?.n += 3`, which does nothing where there is no value, or
+`v!.p!.n += 3`, which traps. What an object holds is changed through one as
+through any reference to it: `v?.object!.n = 1`. Used as a value, the assignment is what was stored, wrapped:
 none when nothing was.
 
 ```sable

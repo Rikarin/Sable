@@ -30,7 +30,7 @@ import Sable.Text
 ///     meter: "web", meterVersion: "", name: "http.server.requests", unit: "", description: "Requests served.",
 ///     kind: .Counter, isInteger: true, points: [MetricPoint { attributes: [KeyValue("route", "/a")], value: .Sum(3.0) }], time: 0,
 /// }
-/// assert(PrometheusText.format([metric]) == "# HELP http_server_requests_total Requests served.\n# TYPE http_server_requests_total counter\nhttp_server_requests_total{route=\"/a\",otel_scope_name=\"web\"} 3\n")
+/// assert(PrometheusText.format([metric]) == "# HELP http_server_requests_total Requests served.\n# TYPE http_server_requests_total counter\nhttp_server_requests_total{otel_scope_name=\"web\",route=\"/a\"} 3\n")
 /// ```
 public struct PrometheusText {
     /// The content type of the text format, or of OpenMetrics'.
@@ -203,7 +203,7 @@ public struct PrometheusText {
     /// ```sable
     /// let context = SpanContext(traceId: TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!)
     /// let kept = [Exemplar(value: 0.5, time: 1_700_000_000_250_000_000, context: context)]
-    /// assert(PrometheusText.exemplar(kept, from: 0.0, to: 1.0) == " # {trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\",span_id=\"00f067aa0ba902b7\"} 0.5 1700000000.25")
+    /// assert(PrometheusText.exemplar(kept, from: 0.0, to: 1.0) == " # {span_id=\"00f067aa0ba902b7\",trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\"} 0.5 1700000000.25")
     /// assert(PrometheusText.exemplar(kept, from: 1.0, to: 2.0) == "")
     /// ```
     public static fn exemplar(_ exemplars: Exemplar[:], from: F64, to: F64) -> String {
@@ -242,9 +242,11 @@ public struct PrometheusText {
         return ""
     }
 
-    // The attributes as the labels between a sample's braces, "" for none.
-    // Of keys that become one label's name, the values are joined by ';' in
-    // the order of the keys as they were, so that no label is written twice.
+    // The attributes as the labels between a sample's braces, "" for none,
+    // sorted by name: one set is one text, in whatever order it was given,
+    // as it is one series to Prometheus. Of keys that become one label's
+    // name, the values are joined by ';' in the order of the keys as they
+    // were, so that no label is written twice.
     // Where the sample is a bucket's family's, the bound's label 'le' is not
     // an attribute's: that is "exported_le", as Prometheus names a label that
     // clashes with one of its own.
@@ -259,29 +261,21 @@ public struct PrometheusText {
             labels.append(PrometheusLabel { name: name, key: attribute.key, value: attribute.value.description() })
         }
 
+        labels.sort(by: (a, b) => a.name == b.name ? a.key < b.key : a.name < b.name)
         let text = TextBuilder()
         for i in 0..<labels.count {
-            var same: PrometheusLabel[] = []
-            var isFirst = true
-            for j in 0..<labels.count {
-                if labels[j].name == labels[i].name {
-                    isFirst = isFirst && j >= i
-                    same.append(labels[j])
-                }
+            if i > 0 && labels[i].name == labels[i - 1].name {
+                text.append(';')
+            } else {
+                text.append(i == 0 ? "" : "\",")
+                text.append(labels[i].name)
+                text.append("=\"")
             }
 
-            if !isFirst {
-                continue
-            }
+            text.append(PrometheusText.escaped(labels[i].value, quote: true))
+        }
 
-            same.sort(by: (a, b) => a.key < b.key)
-            if !text.isEmpty {
-                text.append(',')
-            }
-
-            text.append(labels[i].name)
-            text.append("=\"")
-            text.append(PrometheusText.escaped(same.map { $0.value }.joined(separator: ";"), quote: true))
+        if !labels.isEmpty {
             text.append('"')
         }
 

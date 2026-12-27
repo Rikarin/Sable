@@ -321,3 +321,108 @@ fn aPieceOfAPieceIsInsideIt() {
         _ = text.piece(at(6)..<at(8))
     }
 }
+
+// #3216: what a String has, a Substring has, with the answers of its copy.
+// Around the piece are letters, digits and a sigma, which would change a word's
+// end, a number or a fold if they were read.
+
+let caseTexts: String[] = [
+    "", "a", "Ab,cd", "12", "file09", "ΟΔΟΣ", "ὈΔΥΣΣΕΎΣ ΟΔΟΣ", "Straße", "ǅemal", "ﬁ", "é", "😀A", "content-TYPE", "\u{212A}elvin", "ΐ", "aaaaaaaZ", "aaaaaaaaZ",
+    "A LONG LINE OF ASCII, longer than the hundred and twenty-eight bytes that are written a word at a time, so that the other way is taken: 0123456789",
+    "a long line of ascii with no capital in it, longer than the hundred and twenty-eight bytes that are written a word at a time, as above it is",
+    "É LONG LINE OF WHAT IS NOT ALL ASCII, longer than the hundred and twenty-eight bytes, ending in a word of Greek after so many others: ΛΟΓΟΣ",
+]
+
+fn within(_ text: String, _ before: String, _ after: String) -> Substring {
+    let whole = before + text + after
+    return whole[String.Index(utf8Offset: before.utf8Count)..<String.Index(utf8Offset: before.utf8Count + text.utf8Count)]
+}
+
+fn foldedHash(_ text: some StringProtocol) -> Int {
+    var hasher = Hasher(seed: 7)
+    text.hashIgnoringCase(into: &hasher)
+    return hasher.finalize()
+}
+
+@test
+fn aPieceHasTheCaseOfItsCopy() {
+    for text in caseTexts {
+        for piece in [within(text, "", ""), within(text, "Zé9Σa", "Σz9É"), within(text, "", "ZZZZZZZZZ"), within(text, "AAAAAAA", "")] {
+            expect(piece.uppercased() == text.uppercased(), text)
+            expect(piece.lowercased() == text.lowercased(), text)
+            expect(piece.asciiUppercased() == text.asciiUppercased(), text)
+            expect(piece.asciiLowercased() == text.asciiLowercased(), text)
+            expect(piece.caseFolded() == text.caseFolded(), text)
+            expect(piece.isAscii == text.isAscii, text)
+            expect(foldedHash(piece) == foldedHash(text), text)
+            for other in caseTexts {
+                let around = within(other, "é8", "7Σ")
+                expect(piece.equals(other, ignoringCase: true) == text.equals(other, ignoringCase: true), "\(text) \(other)")
+                expect(piece.equals(around, ignoringCase: false) == (text == other), "\(text) \(other)")
+                expect(text.equals(around, ignoringCase: true) == text.equals(other, ignoringCase: true), "\(text) \(other)")
+                expect(piece.equalsIgnoringAsciiCase(around) == text.equalsIgnoringAsciiCase(other), "\(text) \(other)")
+                let ways: String.CompareOptions[] = [[], .IgnoringCase, .Numeric, [.IgnoringCase, .Numeric]]
+                for options in ways {
+                    expect(piece.compare(around, options: options) == text.compare(other, options: options), "\(text) \(other)")
+                }
+            }
+        }
+    }
+}
+
+@test
+fn aPieceIsSeenInItsEncodings() {
+    for text in caseTexts {
+        let piece = within(text, "é\u{1F600}", "😀é")
+        expect(piece.utf8.toArray() == text.utf8.toArray() && piece.utf8.count == text.utf8.count)
+        expect(piece.utf16.toArray() == text.utf16.toArray())
+        expect(piece.scalars.toArray() == text.scalars.toArray() && piece.scalars.count == text.scalars.count)
+        expect(piece.scalars.reversed().toArray() == text.scalars.reversed().toArray())
+        for i in 0..<text.utf8Count {
+            expect(piece.utf8[i] == text.utf8[i])
+        }
+
+        if text.utf8Count >= 9 {
+            expect(piece.utf8.readU64(at: 1, endian: .Little) == text.utf8.readU64(at: 1, endian: .Little))
+        }
+    }
+}
+
+@test
+fn aByteOutsideThePieceIsNotRead() {
+    expectPanic("string index out of range") { _ = within("abc", "x", "y").utf8[3] }
+    expectPanic("string index out of range") { _ = within("abc", "x", "y").utf8[-1] }
+    expectPanic("string index out of range") { _ = within("abcdefgh", "x", "y").utf8.readU64(at: 1, endian: .Little) }
+}
+
+@test
+fn aPieceIsAddedAndWritten() {
+    let piece = within("é,b", "xx", "yy")
+    expect(piece + "!" == "é,b!" && "<" + piece == "<é,b" && piece + piece == "é,bé,b")
+    expect(within("", "a", "b") + "" == "")
+    var text = "a: "
+    text.write(piece)
+    expect(text == "a: é,b")
+}
+
+@test
+fn aPieceIsReadAndComparedWithoutACopy() {
+    let piece = within("Content-Length ΟΔΟΣ", "é", "Σa")
+    let other = "content-length οδοσ"
+    var count = 0
+    assertNoAllocations {
+        count += piece.isAscii ? 1 : 0
+        count += piece.utf8.count + Int(piece.utf8[0])
+        count += piece.scalars.count
+        for unit in piece.utf16 {
+            count += Int(unit) & 1
+        }
+
+        count += piece.equals(other, ignoringCase: true) ? 1000 : 0
+        count += piece.equalsIgnoringAsciiCase(other) ? 1 : 0
+        count += piece.compare(other, options: [.IgnoringCase, .Numeric]) == .Equal ? 1000 : 0
+        count += foldedHash(piece) & 1
+    }
+
+    expect(count > 2000)
+}

@@ -1076,7 +1076,9 @@ collection of `Char` at `String.Index`, `Comparable` and `Hashable`, that
 gives itself as a `Substring` (`asSubstring`, a String's whole) and cuts a
 range of itself as its own kind (`piece`). Searching (through `Pattern`,
 whose requirements look inside a `Substring`), splitting, trimming,
-prefixes and parsing are written once over it, and the cuts give back the
+prefixes, parsing, case (`lowercased()`, `equals(_:ignoringCase:)`,
+`compare(_:options:)`), `isAscii`, `utf16` and `scalars` are written once
+over it, and the cuts give back the
 text's own kind: a String's `split` is Strings, each copied; a Substring's
 is Substrings of the same string, none copied. A Substring equals, orders
 as and hashes as the String of its scalars, of whatever string, so:
@@ -1084,9 +1086,17 @@ as and hashes as the String of its scalars, of whatever string, so:
 - a `[String: V]` is looked up by a Substring without making a String
   (`Dictionary+Substring.sb`: the table is probed with the piece's hash and
   its keys compared with the piece's bytes);
+- `piece + text`, either way round, is a String in one allocation, and
+  `text += piece` adds the piece where the text is, as `text += text` does;
 - `Parsable.parse` takes any `StringProtocol`, and the numbers read a piece
   where it lies — an integer, or a float's digits, cut from a line parse
   with no allocation.
+
+`utf8` is each type's own: a String's view reads the string from its start,
+as it always did, and a Substring's `Substring.Utf8View` counts its bytes
+from the piece's. One view for both would keep two bounds more, and check
+them, wherever a String's bytes are read; generic code writes
+`text.asSubstring.utf8`.
 
 A piece is read through forms of a string's calls over a range of its
 bytes: compared and searched, from either end, in Sable (`Runtime`'s

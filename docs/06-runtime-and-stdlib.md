@@ -1707,7 +1707,8 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     Stdio.Pipe), Fifo (mkfifo; below), Console (whether a
                     stream is a terminal, size, Style TerminalColor
                     ColorSupport, cursor, clear, alternate screen,
-                    withRawMode, readKey KeyEvent Key KeyModifiers; below)
+                    withRawMode, readLine(echo:), readKey KeyEvent Key
+                    KeyModifiers; below)
 Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     Windows named pipe, by name; LocalAccess, peer
                     credentials, Windows' messages), SharedMemory
@@ -4327,6 +4328,10 @@ terminal does (virtual terminal input); its keys are read as events, UTF-16
 made UTF-8. `KeyEvent.decode` reads what terminals send, xterm's, the Linux
 console's and the kitty protocol's.
 
+- **A line that is not shown** as it is typed, a password's or a token's, is
+  `Console.readLine(echo: false)`: raw mode for as long as it is read, with
+  Backspace, Ctrl+U and Ctrl+D as a terminal has them, and Ctrl+C still the
+  program's interrupt. From a file or a pipe it is `readLine()`.
 - **Raw mode** leaves output as it was (a line feed still starts a line) and
   the interrupt's keys signals unless asked for as keys.
 - **Undone however the program ends.** The runtime notes the mode it found,

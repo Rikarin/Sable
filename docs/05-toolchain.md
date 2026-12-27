@@ -4970,7 +4970,8 @@ POST api/v1/owners                   {name, action: add|remove, owner, key, sign
 ```
 
 Writing takes `Authorization: Bearer <token>` (`sable login` keeps it in
-`~/.sable/credentials.json`, mode 0600), which says who may write to the
+`~/.sable/credentials.json`, mode 0600; it reads it from standard input, and
+at a terminal does not show it as it is typed), which says who may write to the
 server and under which namespaces: a user publishes `user/…` and the `org/…`
 its token names; only a token of the standard ecosystem publishes an
 unprefixed name. The package's own key says who owns the package, and signs

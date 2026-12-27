@@ -63,6 +63,26 @@ struct Scanned {
     }
 }
 
+/// How a string in a hole is quoted.
+@derive(Equatable)
+enum NestedQuotes {
+    One
+
+    /// Three quotes and a line break: three more end it, first on a line.
+    Lines
+
+    /// Three quotes and text after them, an error: the next three end it.
+    Three
+}
+
+/// A string whose hole is being stepped over, in a hole itself.
+struct NestedString {
+    let quotes: NestedQuotes
+
+    /// How many parentheses of the hole it is in are open.
+    let depth: Int
+}
+
 /// What makes two tokens of a file one (Lexer.shareTokens).
 @derive(Equatable, Hashable)
 struct SharedTokenKey {
@@ -1393,32 +1413,12 @@ public final class Lexer {
     }
 
     /// A '\(…)' hole: its source as it is, which the parser parses again;
-    /// nested strings and parentheses are only stepped over.
+    /// nested strings, their holes and parentheses are only stepped over.
     fn scanInterpolation(_ parts: inout StringPart[]) {
         let start = position
         position += 2
         let innerStart = position
-        var depth = 1
-        while !atEnd && depth > 0 {
-            let c = current
-            if c == 0x28 {
-                depth += 1
-                position += 1
-            } else if c == 0x29 {
-                depth -= 1
-                position += 1
-            } else if c == 0x22 {
-                skipNestedString()
-            } else if c == 0x27 {
-                skipNestedChar()
-            } else if c == 0x0A || c == 0x0D {
-                break
-            } else {
-                position += 1
-            }
-        }
-
-        if depth != 0 {
+        if !skipHole() {
             let end = position - start > 2 ? position : start + 2
             report(.ERR_UnterminatedInterpolation, TextSpan(from: start, to: end), "unterminated string interpolation; expected ')'")
             // Still a part, so that the token's text is tiled.
@@ -1429,29 +1429,99 @@ public final class Lexer {
         parts.append(StringPart(.Interpolation, textBetween(innerStart, position - 1), TextSpan(from: start - tokenStart, to: position - tokenStart)))
     }
 
-    fn skipNestedString() {
-        if matches("\"\"\"") {
-            position += 3
-            while !atEnd && !matches("\"\"\"") {
+    /// Steps over a hole's text and the ')' that ends it, or to the line's
+    /// end or the text's where none does: whether one did. The strings and
+    /// holes around where it is are a list, not calls, so that no depth of
+    /// them overflows the stack; the parser has a limit (Parser.maxNesting).
+    fn skipHole() -> Bool {
+        var around: NestedString[] = []
+        var depth = 1
+        while !atEnd {
+            let c = current
+            if c == 0x28 {
+                depth += 1
+                position += 1
+            } else if c == 0x29 {
+                depth -= 1
+                position += 1
+                if depth == 0 {
+                    guard let string = around.popLast() else {
+                        return true
+                    }
+
+                    // On in the string the hole is in.
+                    depth = string.depth
+                    if skipToHole(string.quotes) {
+                        around.append(string)
+                        depth = 1
+                    }
+                }
+            } else if c == 0x22 {
+                let string = NestedString(quotes: openNestedString(), depth: depth)
+                if skipToHole(string.quotes) {
+                    around.append(string)
+                    depth = 1
+                }
+            } else if c == 0x23 && (next == 0x22 || isRawStringStart()) {
+                // The hole's own parser says what is wrong with it.
+                let said = diagnostics.count
+                _ = scanRawString()
+                diagnostics.removeLast(diagnostics.count - said)
+            } else if c == 0x27 {
+                skipNestedChar()
+            } else if c == 0x0A || c == 0x0D {
+                return false
+            } else {
                 position += 1
             }
-
-            if matches("\"\"\"") {
-                position += 3
-            }
-
-            return
         }
 
-        position += 1
-        while !atEnd && current != 0x22 && current != 0x0A && current != 0x0D {
-            position += current == 0x5C ? 2 : 1
-        }
+        return false
+    }
 
-        position = position < length ? position : length
-        if !atEnd && current == 0x22 {
+    /// Steps over the quotes a string in a hole opens with: which they are.
+    fn openNestedString() -> NestedQuotes {
+        if !matches("\"\"\"") {
             position += 1
+            return .One
         }
+
+        position += 3
+        var end = position
+        while end < length && (bytes[end] == 0x20 || bytes[end] == 0x09) {
+            end += 1
+        }
+
+        return end < length && (bytes[end] == 0x0A || bytes[end] == 0x0D) ? .Lines : .Three
+    }
+
+    /// Steps over a nested string's text past the '\(' of its next hole,
+    /// which is true; or past the string's end, or to the end of a line it
+    /// may not go over.
+    fn skipToHole(_ quotes: NestedQuotes) -> Bool {
+        while !atEnd {
+            let c = current
+            if c == 0x5C {
+                if next == 0x28 {
+                    position += 2
+                    return true
+                }
+
+                position += quotes == .One && (next == 0x0A || next == 0x0D) || position + 1 >= length ? 1 : 2
+            } else if c == 0x22 && quotes == .One {
+                position += 1
+                return false
+            } else if c == 0x22 && matches("\"\"\"") && (quotes == .Three || indentBefore(position) >= 0) {
+                position += 3
+                return false
+            } else if quotes == .One && (c == 0x0A || c == 0x0D) {
+                return false
+            } else {
+                position += 1
+            }
+        }
+
+        return false
     }
 
     fn skipNestedChar() {

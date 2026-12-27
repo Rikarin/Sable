@@ -298,7 +298,7 @@ public final class Exhaustiveness {
             return ConstructorPattern(constructor, arguments)
         }
 
-        if let array = pattern as? BoundArrayPattern, let arrayType = pattern.inputType as? ArrayTypeSymbol {
+        if let array = pattern as? BoundArrayPattern, !array.isIncomplete, let arrayType = pattern.inputType as? ArrayTypeSymbol {
             if array.restIndex < 0 {
                 var elements: LoweredPattern[] = []
                 for element in array.elements {
@@ -631,6 +631,30 @@ public final class Exhaustiveness {
         return false
     }
 
+    /// How many elements patterns that all have a '...' name: those before
+    /// it of the one with the most, and those after it. None where one of
+    /// them names every element.
+    static fn named(_ column: LoweredPattern[]) -> Int? {
+        var leading = 0
+        var trailing = 0
+        var found = 0
+        for pattern in column {
+            if let slice = pattern as? SlicePattern {
+                leading = leading.max(other: slice.leading.count)
+                trailing = trailing.max(other: slice.trailing.count)
+            } else if let constructed = pattern as? ConstructorPattern {
+                // A value found missing before is a row too (missing).
+                guard constructed.constructor.kind == .LengthAtLeast else {
+                    return none
+                }
+
+                found = found.max(other: constructed.constructor.length)
+            }
+        }
+
+        return found.max(other: leading + trailing)
+    }
+
     /// Every constructor of a type, or none when there are too many to list
     /// and only a wildcard covers it.
     fn signature(_ type: TypeSymbol, _ column: LoweredPattern[]) -> PatternConstructor[]? {
@@ -723,12 +747,28 @@ public final class Exhaustiveness {
                 return none
             }
 
+            // A 'T[k]' has k elements, whichever of them the patterns name.
+            // Of a long one, only those are looked at.
+            let most = array.capacity.map { Int($0) }
+            if array.arrayKind == .Fixed, let count = most {
+                if let named = Exhaustiveness.named(column), named < count, count > 32 {
+                    return [Exhaustiveness.lengthAtLeastConstructor(array, named)]
+                }
+
+                return [Exhaustiveness.lengthConstructor(array, count)]
+            }
+
             var constructors: PatternConstructor[] = []
-            for n in 0...longest {
+            for n in 0...longest.min(other: most ?? longest) {
                 constructors.append(Exhaustiveness.lengthConstructor(array, n))
             }
 
-            constructors.append(Exhaustiveness.lengthAtLeastConstructor(array, longest + 1))
+            // Nor does a 'T[..k]' have more.
+            if let count = most, longest >= count {
+                return constructors
+            }
+
+            constructors.append(most == longest + 1 ? Exhaustiveness.lengthConstructor(array, longest + 1) : Exhaustiveness.lengthAtLeastConstructor(array, longest + 1))
             return constructors
         }
 

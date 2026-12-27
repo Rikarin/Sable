@@ -2371,7 +2371,9 @@ type or the other of `let` and `var`, is an error (S6010): bind the name the
 same way in each, or give the alternatives arms of their own.
 
 An array pattern has one `...` at most, wherever it stands in it: with two,
-nothing says which elements each is (S6000).
+nothing says which elements each is (S6000). It is of a length its array can
+have (S6000): that of a `T[k]` is `k`, so `[let x, let y, let z]` matches every
+`Int[3]`, as `[let first, ...]` does, and that of a `T[..k]` is `k` at most.
 
 ### Names in a case
 

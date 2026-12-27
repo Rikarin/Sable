@@ -482,3 +482,79 @@ fn aConnectionWhoseTransactionEndedWhileLentIsNotSetAside() async throws {
     _ = try await source.execute("AFTER")
     expect(driver.log.last == "AFTER" && source.count == 1 && driver.openCount == 1)
 }
+
+// A cache that writes back what it holds as it prepares.
+@immutable
+final class WriteBehind: TransactionResource {
+    let pool: DataSource
+
+    init(_ pool: DataSource) {
+        self.pool = pool
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        _ = try await pool.execute("WRITE BACK")
+        return .Prepared
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
+}
+
+/// What a volatile resource writes as it prepares is in the transaction
+/// (#4182), its connection enlisted before or by that write, in a scope or
+/// a transaction made by hand; and rolled back with it.
+@test(arguments: [(true, true), (true, false), (false, true), (false, false)])
+fn whatAVolatileResourceWritesAsItPreparesIsInTheTransaction(_ inScope: Bool, _ isEnlisted: Bool) async throws {
+    let driver = TestDriver()
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString())
+    fn work() async throws {
+        try require(Transaction.current).enlist(WriteBehind(pool))
+        if isEnlisted {
+            _ = try await pool.execute("INSERT")
+        }
+    }
+
+    if inScope {
+        try await Transaction.scope { try await work() }
+    } else {
+        let transaction = Transaction()
+        try await transaction.run { try await work() }
+        try await transaction.commit()
+    }
+
+    expect(steps(driver).filter { $0 != "INSERT" }.toArray() == ["begin read committed", "WRITE BACK", "commit"])
+    expect(steps(driver).count == (isEnlisted ? 4 : 3))
+    expect(driver.connectCount == 1 && pool.idleCount == 1)
+}
+
+@test
+fn whatAVolatileResourceWroteIsRolledBackWhereAnotherRefuses() async throws {
+    let driver = TestDriver()
+    let pool = try DataSource(driver: driver, connectionString: ConnectionString())
+    let thrown = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(WriteBehind(pool))
+            try transaction.enlist(Refusing())
+        }
+    }
+
+    expect(thrown?.cause is Failure)
+    expect(steps(driver) == ["begin read committed", "WRITE BACK", "rollback"])
+    expect(pool.idleCount == 1)
+}
+
+@immutable
+final class Refusing: TransactionResource {
+    init() { }
+
+    fn prepare() async throws -> PrepareVote {
+        throw Failure()
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
+}

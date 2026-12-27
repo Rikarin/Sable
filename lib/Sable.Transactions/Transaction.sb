@@ -98,7 +98,8 @@ public final class Transaction: Sendable {
     /// Enlists the resource, to be asked to prepare and told the outcome
     /// as the transaction ends (`TransactionResource`). Throws
     /// `TransactionError.Aborted` where it has rolled back, with what made
-    /// it, and `InvalidOperation` where it has ended or is ending.
+    /// it, and `InvalidOperation` where it has ended or is ending. While the
+    /// volatile resources prepare it still takes more, those they enlist.
     ///
     /// ```sable
     /// @immutable
@@ -283,19 +284,20 @@ public final class Transaction: Sendable {
         }
     }
 
-    // Phase one and two, or the outcome it had: the resources taken out of
-    // it first, so that no other task enlists meanwhile.
+    // Phase one and two, or the outcome it had.
     fn complete(_ timer: (any ScopeTimer)?) async throws(TransactionError) {
-        let taken = try state.withLock { (s: inout TransactionState) throws(TransactionError) in
+        try state.withLock { (s: inout TransactionState) throws(TransactionError) in
             try s.checkActive()
+            if s.phase != .Running {
+                throw .InvalidOperation("the transaction is ending")
+            }
+
             s.phase = .Preparing
+            s.isOpen = true
             s.timer = timer
-            let enlisted = s.enlistments
-            s.enlistments = []
-            return enlisted
         }
 
-        let outcome = await finish(taken)
+        let outcome = await finish()
         state.withLock { (s: inout TransactionState) in
             s.phase = .Ended
             s.timer = none
@@ -306,29 +308,26 @@ public final class Transaction: Sendable {
         try outcome.check()
     }
 
-    // How the resources end: one alone, or a single durable one after the
-    // volatile ones, commit in one phase; else in two.
-    fn finish(_ enlisted: Enlistment[]) async -> Outcome {
+    // How the resources end: a single durable one, after the volatile ones,
+    // commits in one phase; else in two.
+    fn finish() async -> Outcome {
         var votes = Votes()
-        if enlisted.count == 1 {
-            return await singlePhase(enlisted[0], enlisted, votes)
+        var failed: Outcome? = none
+
+        // The volatile ones prepare with the transaction current, as what
+        // they do then is part of it, and may enlist more.
+        var at = 0
+        while failed == none, let next = nextVolatile(&at) {
+            failed = await Transaction.ambient.withValue(self) { await votes.prepare([next], self) }
         }
 
-        var volatiles: Enlistment[] = []
-        var durables: Enlistment[] = []
-        for enlistment in enlisted {
-            if enlistment.durability == .Durable {
-                durables.append(enlistment)
-            } else {
-                volatiles.append(enlistment)
-            }
-        }
-
-        if let failed = await votes.prepare(volatiles, self) {
+        let enlisted = close()
+        if let failed = failed {
             await votes.rollBack(enlisted)
             return failed
         }
 
+        let durables = enlisted.filter { $0.durability == .Durable }.toArray()
         if durables.count == 1 {
             return await singlePhase(durables[0], enlisted, votes)
         }
@@ -354,6 +353,34 @@ public final class Transaction: Sendable {
         }
 
         return Outcome(.Committed, none)
+    }
+
+    // The next volatile resource not asked to prepare yet, the search going
+    // on from 'at'. None left, the transaction takes no more.
+    fn nextVolatile(_ at: inout Int) -> Enlistment? {
+        return state.withLock { (s: inout TransactionState) in
+            while at < s.enlistments.count {
+                let enlistment = s.enlistments[at]
+                at += 1
+                if enlistment.durability == .Volatile {
+                    return enlistment
+                }
+            }
+
+            s.isOpen = false
+            return none
+        }
+    }
+
+    // Every resource enlisted, taken out of the transaction, which takes no
+    // more.
+    fn close() -> Enlistment[] {
+        return state.withLock { (s: inout TransactionState) in
+            s.isOpen = false
+            let enlisted = s.enlistments
+            s.enlistments = []
+            return enlisted
+        }
     }
 
     // The one resource commits in a single phase; those prepared before it
@@ -574,6 +601,9 @@ struct TransactionState {
     var cause: (any Error)? = none
     var enlistments: Enlistment[] = []
 
+    // While its volatile resources prepare: it takes more.
+    var isOpen: Bool = false
+
     // While its resources are told of a rollback, and who waits for that.
     var telling: Bool = false
     var waiting: Promise<Bool, Never>[] = []
@@ -621,6 +651,10 @@ struct TransactionState {
 
         if status == .Aborted {
             throw .Aborted(cause)
+        }
+
+        if isOpen {
+            return
         }
 
         throw .InvalidOperation("the transaction has ended")

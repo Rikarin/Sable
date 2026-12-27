@@ -4995,15 +4995,16 @@ that commits across every resource enlisted in it, or across none.
   `inDoubt`, which cannot fail, and are told shielded from the task's
   cancellation, as a unit's undos run. They are rolled back the last
   enlisted first, so two units of work in one transaction are undone in
-  that order too. `commitSinglePhase` (by default prepare,
-  then commit) is asked of a resource alone, and of the one durable
-  resource after the volatile ones have prepared, so a transaction of one
-  database is that database's own transaction (#117's connections enlist
-  so). Several durable resources go through both phases. Volatile ones are
-  prepared first, so what they do as they prepare is inside the durable
-  ones' work, and are told the outcome after them. A resource that throws
-  from `prepare` is rolled back with the rest; one that voted `ReadOnly`
-  hears no more.
+  that order too. `commitSinglePhase` (by default prepare, then commit) is
+  asked of the one durable resource, after the volatile ones have prepared,
+  so a transaction of one database is that database's own transaction
+  (#117's connections enlist so). Several durable resources go through both phases. Volatile ones are
+  prepared first, with the transaction current, and may enlist more as they
+  do, so what they write then is inside the durable ones' work, whether the
+  connection was enlisted before or not (#4182); the last of them having
+  voted, the transaction takes no more. They are told the outcome after the
+  durable ones. A resource that throws from `prepare` is rolled back with the
+  rest; one that voted `ReadOnly` hears no more.
 - **Timeouts are a scope's,** on the clock given (a `TestClock` in tests),
   monotonic otherwise: a timer task rolls the transaction back at the
   deadline, its resources told at once, though the work goes on, and the

@@ -6,14 +6,22 @@ using System.Numerics.Tensors;
 // the rows of B times A's elements, added in by MultiplyAdd. The broadcast is
 // the same loops a Tensor's Add and Multiply make, over spans; broadcast-tensor
 // is the Tensor<T> itself, its Add broadcasting and its Multiply in place.
+// stack is the same product for each pair, max TensorPrimitives' Max and
+// IndexOfMax, and gathered a copy of each row's span.
 [Benchmark("library/tensor-matmul", "matmul")]
 [Benchmark("library/tensor-matmul", "broadcast")]
 [Benchmark("library/tensor-matmul", "broadcast-tensor")]
+[Benchmark("library/tensor-matmul", "stack")]
+[Benchmark("library/tensor-matmul", "max")]
+[Benchmark("library/tensor-matmul", "gathered")]
 static class LibraryTensorMatmul {
     public static Func<string> Setup(string name) =>
         name switch {
             "matmul" => Product(512),
             "broadcast" => Broadcast(),
+            "stack" => Stack(),
+            "max" => Greatest(),
+            "gathered" => Gathered(),
             _ => BroadcastTensor(),
         };
 
@@ -49,6 +57,64 @@ static class LibraryTensorMatmul {
             }
 
             return $"{(long)(sums[256 * 256 - 1] * 4)}";
+        };
+    }
+
+    static Func<string> Stack() {
+        const int count = 2000;
+        var x = new float[count * 16];
+        var y = new float[count * 16];
+        for (var s = 0; s < count; s++) {
+            for (var i = 0; i < 4; i++) {
+                for (var j = 0; j < 4; j++) {
+                    x[s * 16 + i * 4 + j] = (s * 5 + i * 7 + j * 3) % 11;
+                    y[s * 16 + i * 4 + j] = (s * 3 + i * 2 + j * 5) % 7;
+                }
+            }
+        }
+
+        return () => {
+            var c = new float[count * 16];
+            for (var s = 0; s < count; s++) {
+                for (var i = 0; i < 4; i++) {
+                    var row = new Span<float>(c, s * 16 + i * 4, 4);
+                    for (var k = 0; k < 4; k++) {
+                        TensorPrimitives.MultiplyAdd(new ReadOnlySpan<float>(y, s * 16 + k * 4, 4), x[s * 16 + i * 4 + k], row, row);
+                    }
+                }
+            }
+
+            return $"{(long)(c[1999 * 16 + 15] + c[7 * 16 + 6])}";
+        };
+    }
+
+    static Func<string> Greatest() {
+        var t = new float[1_000_000];
+        for (var i = 0; i < t.Length; i++) {
+            t[i] = (long)i * 7919 % 999983;
+        }
+
+        return () => $"{(long)TensorPrimitives.Max(t)} {TensorPrimitives.IndexOfMax(t)}";
+    }
+
+    static Func<string> Gathered() {
+        var t = new float[8000];
+        for (var i = 0; i < t.Length; i++) {
+            t[i] = i;
+        }
+
+        var places = new int[10_000];
+        for (var i = 0; i < places.Length; i++) {
+            places[i] = i * 37 % 1000;
+        }
+
+        return () => {
+            var rows = new float[places.Length * 8];
+            for (var i = 0; i < places.Length; i++) {
+                new ReadOnlySpan<float>(t, places[i] * 8, 8).CopyTo(new Span<float>(rows, i * 8, 8));
+            }
+
+            return $"{(long)(rows[9999 * 8 + 7] + rows[5000 * 8])}";
         };
     }
 

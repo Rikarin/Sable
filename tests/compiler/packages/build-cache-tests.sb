@@ -395,18 +395,18 @@ fn main() {
 // (#928) A registry dependency's archive, built for one project that writes
 // out nothing it boxes, is linked with another that does: it has the
 // describers of what it boxes, but of no class of a project, whose own unit
-// describes one that derives from the library's. What registers the
-// describers is linked ('.describers.o') only with the one that writes.
+// describes one that derives from the library's. What registers them is
+// made for each program ('.registers.o'), with no describer in the quiet one.
 cd published/boxes-1.0.0
 sable publish --allow-dirty --no-verify | -
 cd quiet
 sable build --timings | grep Built|whole
 $ target/dev/quiet
-files target/dev/cache/objects *.describers.o | grep -c describers
+files target/dev/cache/objects *.registers.o | grep -c registers
 cd writes
 sable build --timings | grep Built|whole
 $ target/dev/writes
-files target/dev/cache/objects *.describers.o | grep -c describers
+files target/dev/cache/objects *.registers.o | grep -c registers
 //--- published/boxes-1.0.0/package.sb
 import Sable.Build
 
@@ -1795,6 +1795,68 @@ module M
 
 fn main() {
     print([3, 1, 2].sorted().map { "\($0)" }.joined(separator: ","))
+}
+//=== interpret-after-a-packages-build-keeps-the-standard-librarys-symbols
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A package's build records that the library checks, and keeps its symbols
+// elsewhere: the first 'sable interpret' after it makes those a compile of one
+// file reads (Library.symbolsFor), of modules whose symbols no release has, as
+// one in a home of its own does. A file of them that was cut short is made
+// again (#3182). 'sizes.py' says which are there, and which are cut.
+cd app
+sable build --quiet
+cd .
+$ {python} -I sizes.py
+sable interpret main.sb
+$ {python} -I sizes.py
+sable interpret main.sb
+$ {python} -I sizes.py cut
+sable interpret main.sb
+$ {python} -I sizes.py
+sable interpret main.sb
+env SABLE_HOME={case}/other
+sable interpret main.sb
+$ {python} -I sizes.py
+$ {python} -I sizes.py same
+//--- sizes.py
+import glob, os, sys
+
+def kept(home):
+    found = glob.glob(home + "/cache/library-symbols/**", recursive=True)
+    return {os.path.basename(n): n for n in found if os.path.isfile(n)}
+
+here = kept(os.environ["SABLE_HOME"])
+if "same" in sys.argv:
+    print("the same" if set(here) == set(kept("home")) else "others")
+else:
+    if "cut" in sys.argv:
+        for name in here.values():
+            os.truncate(name, 1000)
+    sizes = [os.path.getsize(n) for n in here.values()]
+    print(len(sizes), "kept,", sizes.count(1000), "cut")
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- app/src/main.sb
+module App
+
+import Sable.CommandLine
+import Sable.Text
+
+fn main() {
+    print(ArgumentParser("app").name.uppercased())
+}
+//--- main.sb
+module M
+
+import Sable.CommandLine
+import Sable.Text
+
+fn main() {
+    print(ArgumentParser("one").name.uppercased())
 }
 //=== the-standard-librarys-unit-holds-nothing-of-a-programs-types
 //@ steps
@@ -3625,3 +3687,207 @@ fn main() {
     print((\Circle.fullRadius).serializedPath)
     print((\Circle.centerPoint.x).serializedPath)
 }
+//=== a-program-has-no-type-of-a-library-s-module-it-does-not-use
+//@ steps
+//@ timeout: 1800
+// (#4323) Each unit of the library registered the witness tables and the
+// describers of all its types as the program started, and with them the
+// linker kept the types and their code. Now it keeps a type with what names
+// it. By the names of the types, which their metadata has: of a module
+// imported and not used none; of what is used, its own.
+cd app
+sable build | -
+$ target/dev/app
+sable build --release | -
+$ target/release/app
+$ {python} -I -X utf8 ../names.py target/release
+//--- names.py
+import glob, os, re, sys
+
+# The program, and none of the files beside it: a PDB names every type.
+program = [p for p in glob.glob(sys.argv[1] + "/app*") if os.path.splitext(p)[1] in ("", ".exe")][0]
+with open(program, "rb") as f:
+    held = f.read()
+for module in ("Sable.Hosting", "Sable.Logging", "Sable.Net.Http", "Sable.Collections.Deque", "App"):
+    # A whole string, as a type's name is, and no part of a symbol's.
+    names = set(re.findall(rb"\0(" + re.escape(module.encode()) + rb"[.<][A-Za-z0-9_.<>]*)\0", held))
+    print(module, "-" if not names else " ".join(sorted(n.decode() for n in names)) if module == "App" else "some")
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- app/src/main.sb
+module App
+
+import Sable.Collections
+import Sable.Hosting
+
+protocol Named { fn named() -> String }
+
+public struct Used {
+    public let n: Int = 3
+    public init() { }
+}
+
+extension Used: Named {
+    fn named() -> String => "used \(n)"
+}
+
+struct Unused { let n: Int }
+
+extension Unused: Named {
+    fn named() -> String => "unused \(n)"
+}
+
+fn never() -> any Named => Unused { n: 1 }
+
+@main
+fn main() {
+    let boxed: any Any = Used()
+    print((boxed as? any Named)?.named() ?? "not Named")
+    var waiting = Deque<Int>()
+    waiting.append(4)
+    let queue: any Any = waiting
+    print("\(queue is Deque<Int>)")
+}
+//=== a-dev-program-has-no-type-of-a-library-s-module-it-does-not-use
+//@ steps
+//@ requires: os:windows|macos
+//@ timeout: 1800
+// (#4323) So has a dev build, where the linker drops what nothing reaches: on
+// Linux it keeps all of a program with debug information (docs/05 §5.4).
+cd app
+sable build | -
+$ target/dev/app
+$ {python} -I -X utf8 ../names.py target/dev
+//--- names.py
+import glob, os, re, sys
+
+# The program, and none of the files beside it: a PDB names every type.
+program = [p for p in glob.glob(sys.argv[1] + "/app*") if os.path.splitext(p)[1] in ("", ".exe")][0]
+with open(program, "rb") as f:
+    held = f.read()
+for module in ("Sable.Hosting", "Sable.Logging", "Sable.Net.Http", "Sable.Collections.Deque", "App"):
+    # A whole string, as a type's name is, and no part of a symbol's.
+    names = set(re.findall(rb"\0(" + re.escape(module.encode()) + rb"[.<][A-Za-z0-9_.<>]*)\0", held))
+    print(module, "-" if not names else " ".join(sorted(n.decode() for n in names)) if module == "App" else "some")
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- app/src/main.sb
+module App
+
+import Sable.Collections
+import Sable.Hosting
+
+protocol Named { fn named() -> String }
+
+public struct Used {
+    public let n: Int = 3
+    public init() { }
+}
+
+extension Used: Named {
+    fn named() -> String => "used \(n)"
+}
+
+struct Unused { let n: Int }
+
+extension Unused: Named {
+    fn named() -> String => "unused \(n)"
+}
+
+fn never() -> any Named => Unused { n: 1 }
+
+@main
+fn main() {
+    let boxed: any Any = Used()
+    print((boxed as? any Named)?.named() ?? "not Named")
+    var waiting = Deque<Int>()
+    waiting.append(4)
+    let queue: any Any = waiting
+    print("\(queue is Deque<Int>)")
+}
+//=== what-is-asked-of-a-type-as-it-runs-is-registered
+//@ steps
+//@ timeout: 1800
+// (#4323) What a unit made for a type is found wherever a program can still
+// ask for it: a cast to a protocol of a value boxed in another unit, a
+// describer of what another unit boxed, a conformance no template serves and
+// a describer of an instance made as the program runs, whose own metadata
+// nothing names; and a subclass's, asked by its superclass.
+cd app
+sable build | -
+$ target/dev/app
+sable build --release | -
+$ target/release/app
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("things", "../things")] }
+//--- app/src/main.sb
+module App
+
+import Things
+
+struct Mine: Named {
+    let n: Int
+    fn named() -> String => "mine \(n)"
+}
+
+class Sub: Base { }
+
+@main
+fn main() {
+    print(asked(Mine { n: 1 }))
+    print(asked(hidden()))
+    print(asked(Sub()))
+    print(asked(3))
+    print("\(hidden()) \(hidden():?)")
+    let types: Type[] = [Int.self, String.self, Mine.self]
+    for each in types {
+        print(wrapped(each))
+    }
+}
+//--- things/package.sb
+import Sable.Build
+
+let manifest = Package { name: "things", version: "0.1.0" }
+//--- things/src/lib.sb
+module Things
+
+public protocol Named { fn named() -> String }
+
+public open class Base: Named {
+    public init() { }
+    public open fn named() -> String => "base"
+}
+
+struct Hidden: Named {
+    let text: String
+    fn named() -> String => "hidden \(text)"
+}
+
+public struct Wrapped<T>: Named {
+    let held: T
+    let count: Int
+    public fn named() -> String => "wrapped \(count)"
+}
+
+public fn hidden() -> any Any => Hidden { text: "one" }
+
+public fn asked(_ value: any Any) -> String => (value as? any Named)?.named() ?? "not Named"
+
+fn made<T>(_ type: T.Type) -> any Any {
+    let nothing: T? = none
+    return Wrapped<T?>(held: nothing, count: 2)
+}
+
+/// Of a type known only as the program runs.
+public fn wrapped(_ type: Type) -> String {
+    let value: any Any = opened(type)
+    return "\(asked(value)): \(value)"
+}
+
+fn opened(_ type: Type) -> any Any => made(type)

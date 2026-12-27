@@ -458,3 +458,134 @@ fn replaceSetsEachEqualElementInPlace() {
     empty.replace(1, with: 2)
     expect(empty.isEmpty)
 }
+
+/// What 'body' does to ten tickets, 1 to 10, that are not in order: those
+/// left then, and those that ended meanwhile. Each has ended once when the
+/// array has.
+fn changed(_ body: (inout Ticket[]) -> Void) -> (left: Int[], ended: Int[]) {
+    let gone = Gone()
+    var left: Int[] = []
+    var ended: Int[] = []
+    do {
+        var all: Ticket[] = []
+        for number in [4, 9, 1, 7, 10, 2, 6, 3, 8, 5] {
+            all.append(Ticket { number: number, gone: gone })
+        }
+
+        body(&all)
+        left = all.map { $0.number }
+        ended = gone.numbers
+    }
+
+    assertEqual(gone.numbers.sorted(), (1...10).toArray())
+    return (left, ended)
+}
+
+@test
+fn removeAllAndRetainEndWhatCannotBeCopiedOnce() {
+    let odd = changed { $0.removeAll(where: { $0.number % 2 == 0 }) }
+    assertEqual(odd.left, [9, 1, 7, 3, 5])
+    assertEqual(odd.ended.sorted(), [2, 4, 6, 8, 10])
+    let few = changed { $0.retain(where: { $0.number > 8 }) }
+    assertEqual(few.left, [9, 10])
+    assertEqual(few.ended.count, 8)
+    expect(changed({ $0.retain(where: { _ in true }) }).ended.isEmpty)
+}
+
+@test
+fn drainMovesWhatCannotBeCopiedOut() {
+    var taken: Int[] = []
+    let rest = changed { all in
+        let drained = all.drain(2..<5)
+        taken = drained.map { $0.number }
+        expect(drained[0].gone.numbers.isEmpty)
+    }
+
+    assertEqual(taken, [1, 7, 10])
+    assertEqual(rest.left, [4, 9, 2, 6, 3, 8, 5])
+    assertEqual(rest.ended, [1, 7, 10])
+    expectPanic("slice out of range") { _ = changed { _ = $0.drain(8..<11) } }
+}
+
+@test
+fn replaceSubrangeMovesWhatCannotBeCopiedIn() {
+    let nothing = changed { all in
+        let empty: Ticket[] = []
+        all.replaceSubrange(1..<9, with: empty)
+    }
+
+    assertEqual(nothing.left, [4, 5])
+    assertEqual(nothing.ended.sorted(), [1, 2, 3, 6, 7, 8, 9, 10])
+    let gone = Gone()
+    let more = changed { all in
+        all.replaceSubrange(8..<10, with: tickets(3, gone))
+        assertEqual(all.map { $0.number }, [4, 9, 1, 7, 10, 2, 6, 3, 1, 2, 3])
+        all.replaceSubrange(0..<0, with: tickets(2, gone))
+        assertEqual(all.map { $0.number }.prefix(4).toArray(), [1, 2, 4, 9])
+        expect(gone.numbers.isEmpty)
+    }
+
+    assertEqual(more.left.count, 13)
+    assertEqual(gone.numbers.sorted(), [1, 1, 2, 2, 3])
+}
+
+@test
+fn shrinkToFitMovesWhatCannotBeCopied() {
+    let same = changed { all in
+        all.reserveCapacity(100)
+        all.shrinkToFit()
+        expect(all.capacity < 100)
+    }
+
+    assertEqual(same.left, [4, 9, 1, 7, 10, 2, 6, 3, 8, 5])
+    expect(same.ended.isEmpty)
+}
+
+@test
+fn aHeapOfWhatCannotBeCopiedGivesTheGreatestFirst() {
+    var order: Int[] = []
+    let rest = changed { all in
+        let last = all.removeLast()
+        all.makeHeap(by: { $0.number < $1.number })
+        expect(all.isHeap(by: { $0.number < $1.number }))
+        all.append(last)
+        all.pushHeap(by: { $0.number < $1.number })
+        while !all.isEmpty {
+            all.popHeap(by: { $0.number < $1.number })
+            order.append(all.removeLast().number)
+        }
+    }
+
+    assertEqual(order, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+    assertEqual(rest.ended, order)
+}
+
+@test
+fn selectNthAndPartialSortMoveWhatCannotBeCopied() {
+    let third = changed { $0.selectNth(2, by: { $0.number < $1.number }) }
+    assertEqual(third.left[2], 3)
+    assertEqual(third.left[0] + third.left[1], 3)
+    expect(third.ended.isEmpty)
+    let least = changed { $0.partialSort(4, by: { $0.number < $1.number }) }
+    assertEqual(least.left.prefix(4).toArray(), [1, 2, 3, 4])
+    expect(least.ended.isEmpty)
+    // Enough of them to be partitioned, with many alike.
+    let gone = Gone()
+    {
+        var many: Ticket[] = []
+        for i in 0..<500 {
+            many.append(Ticket { number: i * 7919 % 101, gone: gone })
+        }
+
+        many.selectNth(250, by: { $0.number < $1.number })
+        let middle = many[250].number
+        expect(many[..<250].allSatisfy { $0.number <= middle } && many[250...].allSatisfy { $0.number >= middle })
+        many.partialSort(200, by: { $0.number > $1.number })
+        let first = many[..<200].map { $0.number }
+        assertEqual(first, (0..<500).map({ $0 * 7919 % 101 }).sorted(by: { $0 > $1 }).prefix(200).toArray())
+        expect(gone.numbers.isEmpty)
+    }
+    ()
+
+    assertEqual(gone.numbers.count, 500)
+}

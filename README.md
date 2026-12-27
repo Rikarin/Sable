@@ -152,7 +152,7 @@ In GitHub Actions, the repository is an action that installs the toolchain your
 workspace pins (or the latest), puts `sable` on the path and caches builds:
 
 ```yaml
-- uses: Rikarin/Sable@v0.26.0
+- uses: Rikarin/Sable@v0.27.0
 - run: sable build
 ```
 
@@ -326,3 +326,9 @@ compiler's overview, and issue #1 tracks the standard library.
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md)
 explains how the repository is laid out, how to build and test the compiler,
 and the tools that help when working on it.
+
+## License
+
+Sable is licensed under the [Apache License 2.0](LICENSE). Test data from
+other projects keeps its own license, which lies beside it, as in
+[tests/lib/Sable.Drawing/shaping](tests/lib/Sable.Drawing/shaping/).

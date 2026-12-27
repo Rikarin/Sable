@@ -245,7 +245,7 @@ def cose(root, left):
                 continue
             message = given[kind]
             if "crit" in message.get("protected", {}):
-                left.append(f"{name}: a critical header label the library does not understand")
+                left.append(f"{name}: a critical header label, which a caller has to name")
                 continue
             external = message.get("external", "")
             keys = []

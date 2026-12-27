@@ -633,7 +633,11 @@ first that fails, with the same events, reports and `--timeout`: that a test is
 over its time ends the process, and with it the run. A harness for WASI, the
 browser or a phone runs there by itself, and an option that needs `sable test`
 to follow it (`--junit`, `--trx`, `--json`, `--timeout`, `--coverage`,
-`--attachments`, `--bless`) is refused for such a target.
+`--attachments`, `--bless`) is refused for such a target. It runs with the
+shared check on (`SABLE_CHECK_SHARED`), as every test does, and a snapshot is
+compared where the target sees this machine's files: on the iOS simulator, and
+under WASI those in the directory `sable test` runs in; on Android and in the
+browser a test that compares one fails, saying so.
 
 A run's property tests have the same cases each time, so that it fails for what
 was changed and not by chance. `--seed <n>`, or SABLE_TEST_SEED, makes them of
@@ -1331,6 +1335,11 @@ let manifest = Package {
   (`source = "git+<url>?tag=v2.1.0#<commit>"`); a moving branch stays at
   that commit until `sable update <name>`, or until the manifest names
   another reference. A pinned commit already checked out builds offline.
+  Each package of the lock file is held to what sable writes there: a git
+  source ends in a commit's id (40 or 64 hex digits, not a branch, a short
+  commit or a path), a checksum is `sha256:` and 64 hex digits, a name is a
+  package's. Anything else is an error that names the package and the line,
+  before a path is made of it or git is run.
   With `--offline` nothing is fetched, submodules neither: what the cache has
   is used, and what it has not is an error that names the repository. A
   submodule's relative URL (`../data.git`) is taken from the dependency's.
@@ -1785,7 +1794,7 @@ error.
 | `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap, in the standard library's code too, but for the `Int` arithmetic its memory safety rests on (below) |
 | `arc-checks` | `true` / `false` | compiled code's retain and release trap on an object whose count is already zero — whose deinit has run — rather than count freed memory |
 | `debug-assertions` | unoptimized | `DEBUG` rather than `RELEASE` for `#if` (SYNTAX.md §21) in every package's files |
-| `leak-check` | `false` | `sable run` reports what the program leaves alive |
+| `leak-check` | `false` | `sable run` reports what the program leaves alive, on a device too |
 
 With `overflow-checks = false` safe code is memory safe all the same. A size
 or an index that wraps would have the standard library read and write memory
@@ -2819,6 +2828,75 @@ program's compile (2.4 s) gone, then to 0.15 s with the front key, parsing
 their key (14 ms, one file parsed) left; the build from 42 s to 32 s, then
 to 26–28 s.
 
+**What a program keeps of its types** (#4323). The linker leaves out what
+nothing names, but what a unit makes for a type — witness tables,
+describers, boxers, error erasers, reconveners, casters — is found by the
+runtime, not by a name: each unit had a constructor that registered all of
+its own, so a program that imported a large module kept every type of it,
+with the code its tables name. Now a type's metadata keeps what was made for
+it, and what names the metadata keeps the type:
+
+- In a unit the metadata's last field points at the type's **entry**
+  (`sable.entry.T`): the metadata, what is registered of it, and a generic
+  class's shape. The entries are in a section of their own (`sable_types`;
+  `__DATA,__sable_types` in Mach-O, `.sabtyp$m` in COFF), each in a COMDAT or
+  an atom of its own, so the linker keeps an entry with its metadata and
+  joins those left into one array. Metadata and entry point at one another,
+  which needs neither ELF's link order nor Mach-O's `live_support`.
+- What is registered is another unit's to know, and every unit's copy of the
+  metadata must be the same, so the entry only names it
+  (`sable.registered.<hash>`). Each unit says in its `.abi` what it made for
+  each type (`SilUnitInfo.registers`), and the last object of the link
+  (`<key>.registers.o`, `IncrementalBuild.registrationsObject`) defines the
+  name for each type that has something, the describers only where a unit's
+  code may write a value out by one (#928). Of a type with nothing the name
+  is an empty list: weak, or on Windows `/alternatename`.
+- What is made once for every instance of a generic type, its template
+  tables and what runs a deinit, is found by the generic type's name. It is
+  an entry too, of no type (`sable.generic.<hash>`), which each instance's
+  entry points at.
+- As the program starts that object gives the runtime the array
+  (`sable_register_types`), which fills the same registries as before.
+- A type may also be asked about by an equal one, made as the program runs
+  (`Box<T>` of a `T` opened from a `Type`), though its own metadata is named
+  nowhere. Such a one is only made of its type arguments, and an instance of
+  a generic type only by a shape of it. So the list of a type also names
+  those made of it that something was made for, and the list a shape points
+  at (`sable.shaped.<hash>`) those of its generic type: a type is named by
+  the first of its arguments that is of a module other than Sable.Core, or
+  made of one; an instance with none such by the shape, any other type by
+  its first argument (`LlvmEmitter.keeperOf`).
+
+So a type stays where code of the program names its metadata: makes an
+object of it, boxes a value of it, casts to it, writes `T.self` or gives it
+as a type argument to code compiled once. A cast to a protocol, a `Mirror`
+and a describer looked up by a type known only as the program runs start
+from the metadata of a value or a `Type` the program has, so what they ask
+for is there. A program that loads plugins or is reloaded keeps all of every
+unit's, as the code it loads may name any type: the object calls each unit's
+function that registers all it made (`sable.registers.<hash>`), which in any
+other program nothing calls. A linker that keeps the whole section (GNU ld)
+keeps more, and nothing is lost. Still registered by a constructor, and so
+always kept: the templates of every array, slice, optional and union, the
+conformances no template serves, what a program lists (`@reflectable(callable)` types),
+and the eraser of errors whose type is made as the program runs.
+
+As packages on Windows, in KB, before and after:
+
+| program | dev | release |
+|---|---|---|
+| `print("hello")` | 125 → 150 | 116 → 87 |
+| the same, with `import Sable.Hosting` | 10,553 → 679 | 10,908 → 124 |
+| one text of a `Localizer` | 1,017 → 911 | 1,087 → 720 |
+| one line logged | 12,215 → 1,816 | 12,526 → 1,206 |
+| a small `Sable.Web` server | 19,636 → 14,172 | 15,345 → 11,586 |
+
+What is left of the second in a dev build is `sable.debug.types`, which a
+debugger reads the types by (a word each, and the linker keeps it whole);
+the first has it as well now, because the last object names the library's.
+A dev build for Linux keeps every function whether or not it is used
+(`--no-gc-sections`), and so every type.
+
 **What a rebuild lowers** (#921). The unit of reuse is the unit's object:
 a unit whose key is unchanged is neither checked, lowered, optimized nor
 emitted, and its object is linked as it was (ThinLTO's own cache, at the
@@ -2838,13 +2916,11 @@ by another, which finds its type's describer by the metadata the box holds
 (#928): the boxing unit has the describer of everything it boxes, of each
 type it takes as a `Type`, which another may open to make a value, and of
 each class of its own that derives from another module's, whose objects a
-unit that knows only the base may box. It registers them in a function
-nothing calls (`sable.describers.<hash>`, named in the unit's `.abi`); where
-the `.abi` of any unit of the program says its code may write a value out by
-a describer, the link takes a small object more that calls each unit's
-(`IncrementalBuild.describersObject`), and where none does the linker leaves
-all of them out. A program that loads plugins or is reloaded always has
-them. So neither the keys nor the objects depend on who writes what out.
+unit that knows only the base may box. It says in its `.abi` what it made
+for each type, tables and describers, and the build registers those of the
+types the program has left ("What a program keeps of its types", below); the
+describers only where the `.abi` of a unit of the program says its code may
+write a value out by one. So neither the keys nor the objects depend on who writes what out.
 Caching a unit's optimized SIL or IR
 instead would save less (the object is what clang makes of them) and buy
 nothing in soundness.
@@ -3180,7 +3256,7 @@ every class's description for the formatters, as the unit's did.
 
 Each part is kept as `cache/objects/parts/<key>.o`, with a marker
 `<key>.part` beside it once it is compiled (the shared part's holds the
-unit's describers' registration, which a kept part is not written to
+what the unit registers of its types, which a kept part is not written to
 learn), and the unit's `<key>.parts` lists them for the link. A part's key
 is a hash, after the unit's SIL is lowered and before it is emitted, of:
 the build's settings and the toolchain; the module's own text without its
@@ -3316,7 +3392,7 @@ compiled whole leaves it (`SilUnitInfo.reached`). Its parts are a dev build's
 shared one, keyed in the same way, with each file's text — kept in
 `target/test-parts/objects` (beside the program's `target`, or the
 directory's under `tests/lib/<Module>`), and linked with the object that
-registers their describers and the runtime. The key's salt is the
+registers what they made for their types and the runtime. The key's salt is the
 compiler's executable and the options (`--doc`, `--exclusivity`, the
 target), not a library read from a checkout, whose code the keys already
 have. As with a unit, a harness is built whole the first time, and in parts
@@ -3818,8 +3894,8 @@ each type of its that is one and is not generic — are its units' too
 `try!` does to say it, makes the witness table, whose entries name them, and
 reads neither the error's file nor those of `Error`'s defaults.
 
-What the units' constructors register (witness tables, error erasers; the
-describers where a unit may ask for one, #928) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
+What the units' constructors register (the templates of arrays and
+optionals; no longer what is made for a type of its own, #4323) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs
 no longer link `-rdynamic`, whose exported symbols would all be roots; a
 trap's backtrace names their frames from `.symtab`. Reckoned from the
@@ -3979,8 +4055,9 @@ unspecialized on a loaded M1 Max (clang 10 s and 19 s of it, the passes 4 s
 and 6 s; 4 s is the prepared searches), and each build after it 2.6 s and
 2.0 s.
 
-*Why an unspecialized `-O0` binary is larger* (2.6 MB of `examples/ssg`,
-0.67 MB specialized): what each unit registers as it starts — witness
+*Why an unspecialized `-O0` binary was larger* (2.6 MB of `examples/ssg`,
+0.67 MB specialized; tables and describers are dropped with their types since
+#4323): what each unit registers as it starts — witness
 tables, templates, boxers, describers — is named by its constructor, so the
 linker keeps every table of the library's units, and with them the entries
 (1,300 witnesses, 610 template functions), the code those call and its
@@ -4897,7 +4974,8 @@ POST api/v1/owners                   {name, action: add|remove, owner, key, sign
 ```
 
 Writing takes `Authorization: Bearer <token>` (`sable login` keeps it in
-`~/.sable/credentials.json`, mode 0600), which says who may write to the
+`~/.sable/credentials.json`, mode 0600; it reads it from standard input, and
+at a terminal does not show it as it is typed), which says who may write to the
 server and under which namespaces: a user publishes `user/…` and the `org/…`
 its token names; only a token of the standard ecosystem publishes an
 unprefixed name. The package's own key says who owns the package, and signs
@@ -5123,10 +5201,14 @@ the declarations but cannot read, write or run anything.
   writes the comment for the line, the declaration or the file.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
-- `sable lint` runs the lints without the rest of the check, and
-  `sable lint <paths>` over some files: inside a package its own files are
-  compiled with it and have its manifest's levels (`sable lint tests`), and
-  files outside one, or run from outside it, are a program of their own.
+- `sable lint` in a package is `sable check` with only the lints said: it
+  shares the work between the package's programs and keeps its answer in
+  `target/check/` as the check does, each for the other (#3099). So a package
+  with an error of any kind is not linted. Levels given on the command line
+  are worked out anew. `sable lint <paths>` runs the lints over some files:
+  inside a package its own files are compiled with it and have its manifest's
+  levels (`sable lint tests`), and files outside one, or run from outside it,
+  are a program of their own.
 - The library, the binaries and the tests are linted as one program, so what
   only the tests or one binary uses is not unused. A binary that declares a
   name another binary or a test of its module declares (two with a `main`),
@@ -5134,10 +5216,14 @@ the declarations but cannot read, write or run anything.
   alone; a name it writes counts as a use of whatever the others declare by
   that name. The language server lints the same files by the same rule
   (`PackageLints`), so an editor and CI report the same.
-- `sable check` and `sable lint` take `--target <triple>`: the code is
-  checked as it is compiled for that target, its `#if os(...)` and
-  `#if arch(...)` branches and the library's for it, so code only another
-  platform compiles (a `wasm32-browser` program) is linted too.
+- `sable check`, `sable lint` and `sable fix` take the same options that say
+  which code is meant (#2855). `--target <triple>`: the code is checked as it
+  is compiled for that target, its `#if os(...)` and `#if arch(...)` branches
+  and the library's for it, so code only another platform compiles (a
+  `wasm32-browser` program) is linted and fixed too. `--features`,
+  `--all-features` and `--no-default-features`: the code behind
+  `#if feature(...)`; and `--locked`. `lint` and `fix` take them with paths in
+  a package too.
 - The lints are built into the compiler. Third-party lints, as packages
   implementing a `Lint` protocol against the `SemanticModel` API, are not
   offered: the .NET plugins the C# compiler loaded went with it (#496).
@@ -5523,7 +5609,7 @@ record.close()                      // and the variable is done
 
 `LlvmModule` also defines a struct by its name (`define(_:)`), declares a
 constant of the runtime's (`declareConstant`) and gives a small module as text
-(`text(_:)`: `LlvmEmitter.describersStart`'s, which the build compiles alone).
+(`text(_:)`: `LlvmEmitter.registrationsUnit`'s, which the build compiles alone).
 `slotHere(type)` is storage made where it is asked for, anew each time: only
 the value witnesses' builtins have it, as they had, and it belongs at the
 entry once the IR may change.
@@ -6386,7 +6472,7 @@ and a patch's units are changed on their modules once built: the hot
 stubs, slots and table (`hotStubs`); the plugin's runtime reached through
 slots, copies and thunks, a constant pointing at a runtime variable
 rebuilt to point at its copy (`pluginImports`); the patch's exports and
-its bind. The glue and the describers' unit are built through the API.
+its bind. The glue and the registrations' unit are built through the API.
 A static library's object, `sable debug`'s build, `--emit asm` and `sable
 bench --emit asm` (`LlvmOutput.Assembly`), `dump ir --after-llvm`
 (`LlvmOutput.Text`) and the vectorization report are made in process: the

@@ -445,10 +445,14 @@ final class SessionBus {
                 }
 
                 if reply.kind != 2 || reply.signature != giving {
+                    reply.wipe()
                     throw .Broken(what: "it answered \(member) with '\(reply.signature)', not '\(giving)'")
                 }
 
                 return reply
+            } else {
+                // Of a call whose time was up, a secret's perhaps.
+                reply.wipe()
             }
         }
     }
@@ -463,11 +467,20 @@ final class SessionBus {
         }
     }
 
+    /// The next message, in one array, which its 'wipe' zeroes: it may be
+    /// the answer with a secret.
     fn next(_ until: Int) throws(BusError) -> BusMessage {
-        var bytes = try receive(16, until)
-        let size = try BusMessage.size(bytes)
-        bytes.append(contentsOf: try receive(size.whole - 16, until))
-        return try BusMessage(bytes, bodyStart: size.body)
+        let start = try receive(16, until)
+        let size = try BusMessage.size(start)
+        var bytes = U8[](repeating: 0, count: size.whole)
+        bytes[..<16] = start
+        do {
+            try receive(into: &bytes, from: 16, until)
+            return try BusMessage(bytes, bodyStart: size.body)
+        } catch {
+            secureZero(&bytes)
+            throw error
+        }
     }
 
     // All of the bytes.
@@ -488,7 +501,14 @@ final class SessionBus {
     // As many bytes as asked, and no more read.
     fn receive(_ count: Int, _ until: Int) throws(BusError) -> U8[] {
         var bytes = U8[](repeating: 0, count: count)
-        var got = 0
+        try receive(into: &bytes, from: 0, until)
+        return bytes
+    }
+
+    // As many as fill the array from a place on.
+    fn receive(into bytes: inout U8[], from start: Int, _ until: Int) throws(BusError) {
+        let count = bytes.count
+        var got = start
         while got < count {
             let from = got
             let more = try moved(until) { milliseconds in
@@ -505,8 +525,6 @@ final class SessionBus {
 
             got += more
         }
-
-        return bytes
     }
 
     fn moved(_ until: Int, _ transfer: (Int) -> Int) throws(BusError) -> Int {

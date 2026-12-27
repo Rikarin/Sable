@@ -46,11 +46,21 @@ struct KnownClosure {
 ///
 /// A callee is copied once for each set of closures it is given, and only
 /// one with a loop (another is inlined whole) costing at most 'limit'; one
-/// that is async, generic in how it is called, or calls itself is left
-/// alone. A build for size makes none.
+/// that is async or generic in how it is called is left alone. One that
+/// calls itself, or others, with the closures it was given has those calls
+/// go to copies too, made as the first is: 'maxCopies' of one function at
+/// most for one call in the program, as one that passes them on in another
+/// order would have a copy for each order (#6401). A build for size makes
+/// none.
 public final class SpecializeClosures: SilPass {
     /// The most a looping callee may cost (Inliner.cost) to be copied.
     public static let limit: Int = 2 * Inliner.singleCallerThreshold
+
+    /// The most copies made of one function for a call and all that its
+    /// copies call: one that would need another calls the function as it was
+    /// written. Each call in the program has as many, so that a sort's
+    /// helpers are copied for the hundredth comparison as for the first.
+    public static let maxCopies: Int = 64
 
     public init() { }
 
@@ -92,7 +102,7 @@ public final class SpecializeClosures: SilPass {
 
         let tracers = ClosureTracers()
         for call in SpecializeClosures.callsOf(function) {
-            if SpecializeClosures.specializeCall(function, silModule, call, none, tracers) {
+            if SpecializeClosures.specializeCall(function, silModule, call, none, tracers, ClosureCopies()) {
                 changed = true
             }
         }
@@ -287,7 +297,8 @@ public final class SpecializeClosures: SilPass {
     /// them.
     ///
     /// 'tracers': what the calls of one function share, while it is unchanged.
-    static fn specializeCall(_ function: SilFunction, _ silModule: SilModule, _ call: SilInstruction, _ passed: Dictionary<SilValue, PartialApplyInst>?, _ tracers: ClosureTracers) -> Bool {
+    /// 'total': the copies made so far for the call this one is made for.
+    static fn specializeCall(_ function: SilFunction, _ silModule: SilModule, _ call: SilInstruction, _ passed: Dictionary<SilValue, PartialApplyInst>?, _ tracers: ClosureTracers, _ total: ClosureCopies) -> Bool {
         guard let reference = call.operands[0] as? FunctionRefInst, let callee = silModule.find(reference.function), callee !== function, SpecializeClosures.copyable(callee) else {
             return false
         }
@@ -349,6 +360,12 @@ public final class SpecializeClosures: SilPass {
 
         let name = "\(callee.name)$closures$\(parts.joined(separator: "$"))"
         if silModule.find(name) == none {
+            let copies = total.of[callee.name] ?? 0
+            if copies >= SpecializeClosures.maxCopies {
+                return false
+            }
+
+            total.of[callee.name] = copies + 1
             let copy = SpecializeClosures.copy(callee, name)
             let tracer = ClosureTracer(copy)
             var through: SilInstruction[][] = []
@@ -408,7 +425,7 @@ public final class SpecializeClosures: SilPass {
                 var changed = false
                 let inners = ClosureTracers()
                 for inner in SpecializeClosures.callsOf(copy) {
-                    if SpecializeClosures.specializeCall(copy, silModule, inner, passedOn, inners) {
+                    if SpecializeClosures.specializeCall(copy, silModule, inner, passedOn, inners, total) {
                         changed = true
                     }
                 }
@@ -593,16 +610,9 @@ public final class SpecializeClosures: SilPass {
 
                 let accesses = uses.of(field)
                 // A read's dynamic exclusivity check goes with it, first: nothing writes the field to conflict.
-                for access in accesses {
-                    if let load = access as? LoadInst, load.kind == .Trivial {
-                        continue
-                    }
-
-                    if let check = access as? BuiltinInst, check.name == "access_check_read" {
-                        continue
-                    }
-
-                    return
+                // A field borrowed or copied, as an object is, stays where it is, and says nothing of the others.
+                if !accesses.allSatisfy(SpecializeClosures.isTrivialRead) {
+                    continue
                 }
 
                 reads.append(cast)
@@ -635,6 +645,16 @@ public final class SpecializeClosures: SilPass {
             entry.instructions.insert(read, at: at)
             at += 1
         }
+    }
+
+    /// Whether a use of a field reads a trivial value of it, or checks that
+    /// it may be read.
+    static fn isTrivialRead(_ access: SilInstruction) -> Bool {
+        if let load = access as? LoadInst {
+            return load.kind == .Trivial
+        }
+
+        return (access as? BuiltinInst)?.name == "access_check_read"
     }
 
     /// Whether a callee is one to copy: nothing that makes it unlike any
@@ -904,4 +924,10 @@ final class ClosureTracer {
 
         return (store: found, length: length)
     }
+}
+
+/// How many copies were made of each function for one call in the program.
+final class ClosureCopies {
+    var of: Dictionary<String, Int> = [:]
+    init() { }
 }

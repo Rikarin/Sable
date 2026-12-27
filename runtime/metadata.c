@@ -1499,6 +1499,7 @@ typedef struct SableAggregateShape {
     int64_t vtable_count;      // a class's, in a hierarchy: its methods, in the convention of their slots
     SableRef vtable;           // void *const *
     const SableTypeMetadata *(*superclass)(const SableTypeMetadata *self); // and its superclass's metadata from its own; null for none
+    SableRef instances;       // in a program of units, never read, so that the linker keeps what was made for its instances (sable.shaped.<hash>); else null
 } SableAggregateShape;
 
 // The shape's pointers, read (SableRef).
@@ -3072,6 +3073,87 @@ static void *box_made(void *value, const SableTypeMetadata *type) {
 }
 
 // ---- Images forgotten -----------------------------------------------------------
+
+// What a program built in units registers of a type as it starts (#4323): an
+// entry each unit's copy of the type's metadata points at, in a section the
+// linker joins into one array, so that there is one of each type the program
+// has left and none of any other. 'registered' has what the program's units
+// made for the type, which the object the build links last says
+// (LlvmEmitter.registrationsUnit); 'shape' a generic class's.
+typedef struct SableRegistered {
+    int64_t count;
+    struct {
+        int64_t kind; // SABLE_REGISTERS_*
+        const void *what;
+    } each[];
+} SableRegistered;
+
+typedef struct SableTypeEntry {
+    SableRef type;       // const SableTypeMetadata *; null for a generic type, and in the array's first and last
+    SableRef registered; // const SableRegistered *, or null
+    SableRef shape;      // const SableAggregateShape *, or null
+    SableRef generic;    // const SableTypeEntry *: its generic type's, so that the linker keeps it; or null
+} SableTypeEntry;
+
+// What was made for every instance of a generic type, by the type's name.
+typedef struct SableGenericRecord {
+    const char *name;
+    const void *what;
+    const SableAssociatedAccessor *associated; // a template's, or null
+} SableGenericRecord;
+
+void sable_register_generic(int64_t kind, const SableGenericRecord *made) {
+    if (kind == SABLE_REGISTERS_TEMPLATE) {
+        sable_register_template(made->name, made->what, made->associated);
+    } else {
+        sable_register_generic_deinit(made->name, (void (*)(void *))(uintptr_t)made->what);
+    }
+}
+
+static void register_made(const SableTypeMetadata *type, int64_t kind, const void *what) {
+    uintptr_t function = (uintptr_t)what;
+    switch (kind) {
+    case SABLE_REGISTERS_TABLE:
+        sable_register_witness_table(type, what);
+        break;
+    case SABLE_REGISTERS_DESCRIBER:
+        sable_register_describer(type, (SableDescriber)function);
+        break;
+    case SABLE_REGISTERS_DEBUG_DESCRIBER:
+        sable_register_debug_describer(type, (SableDescriber)function);
+        break;
+    case SABLE_REGISTERS_ERASER:
+        sable_register_error_eraser(type, (SableErrorEraser)function);
+        break;
+    case SABLE_REGISTERS_BOXER:
+        sable_register_boxer(type, (SableBoxer)function);
+        break;
+    case SABLE_REGISTERS_RECONVENER:
+        sable_register_reconvener(type, (SableReconvener)function);
+        break;
+    case SABLE_REGISTERS_CASTER:
+        sable_register_caster(type, (SableCaster)function);
+        break;
+    case SABLE_REGISTERS_KEPT:
+        break;
+    default:
+        sable_register_generic(kind, what);
+        break;
+    }
+}
+
+void sable_register_types(const SableTypeEntry *at, const SableTypeEntry *end) {
+    for (; at < end; at++) {
+        if (SABLE_REF(at->shape) != NULL) {
+            sable_register_generic_class(SABLE_REF(at->shape), SABLE_REF(at->type));
+        }
+
+        const SableRegistered *made = SABLE_REF(at->registered);
+        for (int64_t i = 0; made != NULL && i < made->count; i++) {
+            register_made(SABLE_REF(at->type), made->each[i].kind, made->each[i].what);
+        }
+    }
+}
 
 // What a plugin's image registered here is forgotten as it is unloaded (#243),
 // and what was made of its types never found again: code elsewhere may still

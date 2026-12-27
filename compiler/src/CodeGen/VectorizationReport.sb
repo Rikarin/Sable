@@ -26,7 +26,8 @@ public struct VectorizationReason: Equatable {
 }
 
 /// One loop: where it is, whether it was vectorized, how (width and
-/// interleaving), or the reasons it was not.
+/// interleaving, the latter alone of one only interleaved), and the reasons
+/// it was not.
 public struct VectorizedLoop {
     public let file: String
     public let line: Int
@@ -133,11 +134,18 @@ public struct VectorizationReport {
         return (file: file, line: lineText, column: columnText, text: VectorizationReport.scalarText(line, i, bracket), kind: kind)
     }
 
+    /// What the vectorizer says of a loop it could vectorize, or interleave,
+    /// and that would be no faster for it.
+    static let notWorthVectorizing: String = "the cost-model indicates that vectorization is not beneficial"
+    static let notWorthInterleaving: String = "the cost-model indicates that interleaving is not beneficial"
+
     /// The loops clang's remarks describe. The analysis remarks for a loop
     /// come before the remark that says whether it was vectorized, so each
-    /// loop takes those since the one before. A loop inlined into several
-    /// callers is reported once for each; the same report twice is kept
-    /// once.
+    /// loop takes those since the one before. One that is worth neither
+    /// vectorizing nor interleaving has no such remark: that it is not worth
+    /// interleaving comes last of what is said of it. A loop inlined into
+    /// several callers is reported once for each; the same report twice is
+    /// kept once.
     public static fn parse(_ output: String) -> VectorizedLoop[] {
         var loops: VectorizedLoop[] = []
         var pending: VectorizationReason[] = []
@@ -149,19 +157,26 @@ public struct VectorizationReport {
             let number = (try? Int.parse(found.line)) ?? 0
             let place = number == 0 ? "(no source place)" : "\(found.file):\(found.line):\(found.column)"
             let text = found.text
-            if found.kind == "-analysis" {
+            let isCostly = text.hasPrefix(VectorizationReport.notWorthInterleaving)
+            if isCostly && !pending.contains(where: { $0.place == place && $0.text.hasPrefix(VectorizationReport.notWorthVectorizing) }) {
+                // Of a loop that is vectorized: 'vectorized loop' is next.
+                continue
+            }
+
+            if !isCostly && (found.kind == "-analysis" || text.hasPrefix(VectorizationReport.notWorthVectorizing)) {
                 let lead = "loop not vectorized: "
                 pending.append(VectorizationReason(place, text.hasPrefix(lead) ? text.slice(from: lead.count, to: text.count) : text))
                 continue
             }
 
-            let vectorized = found.kind == ""
-            if vectorized && !text.hasPrefix("vectorized loop") || !vectorized && !text.hasPrefix("loop not vectorized") {
+            let vectorized = text.hasPrefix("vectorized loop")
+            let interleaved = text.hasPrefix("interleaved loop")
+            if !vectorized && !interleaved && !isCostly && !text.hasPrefix("loop not vectorized") {
                 continue
             }
 
             var how: String? = none
-            if vectorized {
+            if vectorized || interleaved {
                 let scalars = SymbolNames.scalarsOf(text)
                 var openAt = -1
                 var closeAt = -1
@@ -251,7 +266,7 @@ public struct VectorizationReport {
                 continue
             }
 
-            text.append("\(loop.place): not vectorized\n")
+            text.append("\(loop.place): not vectorized\(loop.how.map { " (\($0))" } ?? "")\n")
             for reason in loop.reasons {
                 text.append(reason.place == loop.place ? "    \(reason.text)\n" : "    \(reason.text) (at \(reason.place))\n")
             }

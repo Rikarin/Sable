@@ -705,3 +705,253 @@ fn show(_ held: Bool) {
 }
 
 fn main() { show(false); show(true) }
+//=== a-loop-after-another-asks-of-the-array-where-it-was-given-away
+//@ agree: interpret
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_VERIFY_PASSES=1
+module Test
+@inline(never)
+fn clampTwice(_ v: inout Int[]) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+    }
+
+    for i in 0..<v.count {
+        if v[i] > 9 { v[i] = 9 }
+    }
+}
+
+// Each of these gives the array to someone else after the first loop, whose
+// answer is then no longer so.
+@inline(never)
+fn copied(_ v: inout Int[], _ on: Bool) -> Int[] {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+    }
+
+    var saved: Int[] = []
+    if on { saved = v }
+    for i in 0..<v.count {
+        if v[i] > 9 { v[i] = 9 }
+    }
+
+    return saved
+}
+
+@inline(never)
+fn sliced(_ v: inout Int[]) -> Int[:] {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+    }
+
+    let saved = v[1...]
+    for i in 0..<v.count {
+        if v[i] > 9 { v[i] = 9 }
+    }
+
+    return saved
+}
+
+final class Keeper {
+    var kept: Int[] = []
+    init() { }
+    @inline(never)
+    fn keep(_ v: inout Int[]) { kept = v }
+}
+
+@inline(never)
+fn lent(_ v: inout Int[], _ keeper: Keeper) {
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+    }
+
+    keeper.keep(&v)
+    for i in 0..<v.count {
+        if v[i] > 9 { v[i] = 9 }
+    }
+}
+
+@inline(never)
+fn inTurns(_ v: inout Int[], _ keeper: Keeper, _ every: Int) -> Int {
+    var turns = 0
+    for turn in 0..<6 {
+        for i in 0..<v.count {
+            if v[i] == turn { v[i] = turn + 10 }
+        }
+
+        if turn % every == 0 { keeper.kept = v }
+        turns += 1
+    }
+
+    return turns
+}
+
+struct Grid {
+    var cells: Int[]
+    var other: Int[]
+
+    @inline(never)
+    mutating fn settle() -> Grid {
+        for i in 0..<cells.count {
+            if cells[i] < 0 { cells[i] = 0 }
+        }
+
+        let before = self
+        for i in 0..<cells.count {
+            if cells[i] > 9 { cells[i] = 9 }
+        }
+
+        return before
+    }
+
+    @inline(never)
+    mutating fn otherChanged(_ given: Int[]) {
+        for i in 0..<cells.count {
+            if cells[i] < 0 { cells[i] = 0 }
+        }
+
+        other = given
+        for i in 0..<cells.count {
+            if cells[i] > 9 { cells[i] = 9 }
+        }
+    }
+
+    @inline(never)
+    mutating fn replaced(_ given: Int[]) {
+        for i in 0..<cells.count {
+            if cells[i] < 0 { cells[i] = 0 }
+        }
+
+        cells = given
+        for i in 0..<cells.count {
+            if cells[i] > 9 { cells[i] = 9 }
+        }
+    }
+}
+
+@inline(never)
+fn captured(_ given: Int[]) -> Int {
+    var v = given
+    v.append(-1)
+    var saved: Int[] = []
+    let save = { saved = v }
+    for i in 0..<v.count {
+        if v[i] < 0 { v[i] = 0 }
+    }
+
+    save()
+    for i in 0..<v.count {
+        if v[i] > 9 { v[i] = 9 }
+    }
+
+    return saved[1] * 1000 + v[1]
+}
+
+@inline(never)
+fn chosen(_ a: inout Int[], _ b: inout Int[], _ first: Bool) -> Int[] {
+    for i in 0..<a.count {
+        if a[i] < 0 { a[i] = 0 }
+    }
+
+    let either = first ? a : b
+    for i in 0..<a.count {
+        if a[i] > 9 { a[i] = 9 }
+    }
+
+    return either
+}
+
+@main
+fn main() {
+    let original = [5, 40, -3, 12, 2]
+    var v = original
+    clampTwice(&v)
+    print("\(original) \(v)")
+    v = original
+    print("\(copied(&v, true)) \(v)")
+    v = original
+    print("\(copied(&v, false)) \(v)")
+    v = original
+    let rest = sliced(&v)
+    print("\(rest[0]) \(rest[1]) \(v)")
+    let keeper = Keeper()
+    v = original
+    lent(&v, keeper)
+    print("\(keeper.kept) \(v)")
+    for every in 1...3 {
+        v = [0, 1, 2, 3, 4, 5]
+        _ = inTurns(&v, keeper, every)
+        print("\(keeper.kept) \(v)")
+    }
+
+    var grid = Grid(cells: original, other: [])
+    let before = grid.settle()
+    print("\(before.cells) \(grid.cells)")
+    grid = Grid(cells: [-1, 20], other: [])
+    grid.otherChanged(original)
+    print("\(grid.cells) \(grid.other)")
+    grid.replaced(original)
+    print("\(grid.cells) \(original)")
+    print("\(captured(original))")
+    v = original
+    var w = [1]
+    print("\(chosen(&v, &w, true)) \(v)")
+    v = original
+    print("\(chosen(&v, &w, false)) \(v)")
+}
+//=== what-may-do-nothing-to-an-array-leaves-it-shared
+//@ run: run -O2
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+// Given away in each turn, and then nothing appended, or room asked for that is there: shared as before.
+@inline(never)
+fn appended(_ xs: inout Int[], _ more: Int[], _ kept: inout Int[][]) {
+    for k in 1..<4 {
+        for i in 0..<xs.count where xs[i] < k * 10 { xs[i] = k * 10 }
+        kept.append(xs)
+        xs.append(contentsOf: more)
+    }
+}
+
+@inline(never)
+fn repeated(_ xs: inout Int[], _ n: Int, _ kept: inout Int[][]) {
+    for k in 1..<4 {
+        for i in 0..<xs.count where xs[i] < k * 10 { xs[i] = k * 10 }
+        kept.append(xs)
+        xs.append(repeating: k, count: n)
+    }
+}
+
+@inline(never)
+fn reserved(_ xs: inout Int[], _ n: Int, _ kept: inout Int[][]) {
+    for k in 1..<4 {
+        for i in 0..<xs.count where xs[i] < k * 10 { xs[i] = k * 10 }
+        kept.append(xs)
+        xs.reserveCapacity(n)
+    }
+}
+
+@inline(never)
+fn shortened(_ xs: inout Int[], _ kept: inout Int[][]) {
+    for k in 1..<4 {
+        for i in 0..<xs.count where xs[i] < k * 10 { xs[i] = k * 10 }
+        kept.append(xs)
+        _ = xs.removeLast()
+    }
+}
+
+@main
+fn main() {
+    for more in [Int[](), [7, 70]] {
+        for which in 0..<4 {
+            var xs = [5, 40, -3, 12, 2]
+            var kept: Int[][] = []
+            if which == 0 { appended(&xs, more, &kept) }
+            if which == 1 { repeated(&xs, more.count, &kept) }
+            if which == 2 { reserved(&xs, more.count * 20, &kept) }
+            if which == 3 { shortened(&xs, &kept) }
+            print("\(which) \(xs) \(kept)")
+        }
+    }
+}

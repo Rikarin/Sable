@@ -150,7 +150,8 @@ and brainpool P-256, P-384 and P-512 (r1), Ed25519, X25519, RSA signatures (PSS
 and PKCS #1 v1.5), RSA's encryption (OAEP and PKCS #1 v1.5: each ciphertext
 decrypted, and each valid message encrypted and decrypted back) and the keys of
 each in PEM, DER and JWK. What is valid must be taken and what is invalid
-refused; what is "acceptable" may be either. What the library has nothing for,
+refused; what is "acceptable" may be either, but for Ed25519 keys of small
+order, which are refused. What the library has nothing for,
 or another suite asks (JOSE's), is counted as skipped, with what it is: of OAEP, those of SHA-224 and
 SHA-512/t.
 

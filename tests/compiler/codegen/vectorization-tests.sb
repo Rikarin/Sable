@@ -3180,6 +3180,54 @@ fn main() {
     scaled(long([1, 4611686018427387904, 1, 1]), long([1, 2, 1, 1]), long([0, 9223372036854775807, 0, 0]), &c)
     print(c[0])
 }
+//=== element-wise-overflow-traps-at-the-first-with-a-large-addend
+//@ run: run -O2
+//@ agree: run -O0
+// (#6392) 'i + 9223372036854775707' overflows on the way to 1000, but only
+// after the product of element 50 has: the loop whose overflow is checked
+// after it left the addition out of what it looks at, and trapped there.
+module Test
+
+@inline(never)
+fn mixed(_ ys: Int[:], _ m: Int, _ xs: inout Int[]) {
+    var i = 0
+    while i < ys.count {
+        let a = ys[i] * m
+        let b = i + 9223372036854775707
+        xs[i] = a ^ b
+        i = i + 1
+    }
+}
+
+fn main() {
+    var ys = Int[](repeating: 1, count: 1000)
+    ys[50] = 4611686018427387904
+    var xs = Int[](repeating: 0, count: 1000)
+    mixed(ys, blackBox(4), &xs)
+    print(xs[0])
+}
+//=== a-small-addend-to-an-index-is-not-checked-after-the-loop
+//@ run: build {file} --emit sil -O2
+//@ view: grep -o [a-z_]*overflowed_[a-z]+_Int
+// (#6392) One that cannot overflow below an array's count is left out as
+// before: only the product is looked at.
+module Test
+
+@inline(never)
+fn mixed(_ ys: Int[:], _ m: Int, _ xs: inout Int[]) {
+    var i = 0
+    while i < ys.count {
+        xs[i] = (ys[i] * m) ^ (i + 7)
+        i = i + 1
+    }
+}
+
+fn main() {
+    var ys = Int[](repeating: 1, count: 1000)
+    var xs = Int[](repeating: 0, count: 1000)
+    mixed(ys, blackBox(4), &xs)
+    print(xs[0])
+}
 //=== loops-over-fields-trap-where-they-always-did-1
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -5070,6 +5118,44 @@ fn terms() -> F64[] {
 fn main() {
     print("\(loose(terms())) \(strict(terms()))")
 }
+//=== a-half-sum-reassociates-when-asked-to-and-a-bf16-s-does-not
+//@ run: build --emit llvm-ir --exclusivity=unchecked --target aarch64-unknown-linux-gnu
+//@ view: grep -o (?m)^define [^\n]*@sable\.Test\.\w+\(|fadd (?:reassoc )?(?:half|float|bfloat)(?= )
+// A half is added as itself, as an F32 is; a BF16 as the float it widens to,
+// rounded back after each sum, over which none can be regrouped.
+module Test
+@reassociate
+@inline(never)
+fn halves(_ a: F16[:]) -> F16 {
+    var s: F16 = 0.0
+    for x in a {
+        s = s + x
+    }
+    return s
+}
+
+@reassociate
+@inline(never)
+fn brains(_ a: BF16[:]) -> BF16 {
+    var s: BF16 = 0.0
+    for x in a {
+        s = s + x
+    }
+    return s
+}
+
+@inline(never)
+fn strict(_ a: F16[:]) -> F16 {
+    var s: F16 = 0.0
+    for x in a {
+        s = s + x
+    }
+    return s
+}
+@main
+fn main() {
+    print("\(halves([1.0, 2.0])) \(brains([1.0, 2.0])) \(strict([1.0, 2.0]))")
+}
 //=== a-float-sum-reassociates-only-when-asked-to-2
 //@ run: build --vectorize-report --exclusivity=unchecked
 //@ view: grep -o (?m)^[^/\\\s:]+\.sb:(?:5|6|7|8):\d+: vectorized(?= \()
@@ -5621,4 +5707,507 @@ fn main() {
     var xs = Int[](repeating: 255, count: 40)
     xs[33] = 256
     print(narrowed(xs))
+}
+//=== a-narrow-total-of-many-turns-is-what-the-loop-as-written-gives
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+@inline(never)
+fn sum32(_ xs: I32[], _ from: I32) -> I32 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum16(_ xs: I16[], _ from: I16) -> I16 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum8(_ xs: I8[]) -> I8 {
+    var s: I8 = 0
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn backwards(_ xs: I16[], _ from: Int, _ to: Int) -> (I16, Int) {
+    var s: I16 = 0
+    var i = from
+    while i >= to {
+        s -= xs[i]
+        i -= 1
+    }
+
+    return (s, i)
+}
+
+// Two totals of two widths, one of them added to in a choice.
+@inline(never)
+fn both(_ xs: I16[]) -> (I16, Int, Int) {
+    var small: I16 = 0
+    var large = 0
+    var i = 0
+    while i < xs.count {
+        if xs[i] > 0 { small += xs[i] }
+        large += Int(xs[i])
+        i += 1
+    }
+
+    return (small, large, i)
+}
+
+@inline(never)
+fn alternating(_ n: Int, _ by: Int) -> I16[] {
+    var xs: I16[] = []
+    for i in 0..<n { xs.append(I16(i % 2 == 0 ? by : 1 - by)) }
+    return xs
+}
+
+@main
+fn main() {
+    // About the ends of a part: 2^15 - 16 turns of an I32's total, 2^7 - 16 of an I16's.
+    for n in [15, 16, 32751, 32752, 32753, 32768, 65504, 65505, 70000] {
+        var xs = I32[](repeating: 3, count: n)
+        xs[n - 1] = -7
+        print("\(n) \(sum32(xs, 1)) \(sum32(xs, 2_000_000_000)) \(sum32(xs, -2_000_000_000))")
+    }
+
+    for n in [15, 16, 17, 111, 112, 113, 127, 128, 224, 225, 1000] {
+        let xs = alternating(n, 5)
+        print("\(n) \(sum16(xs, 0)) \(sum16(xs, 30000)) \(backwards(xs, n - 1, 0)) \(backwards(xs, n - 1, 1)) \(both(xs))")
+        // Terms too large to be trusted, that overflow nothing.
+        let ys = alternating(n, 20000)
+        print("\(sum16(ys, 0)) \(backwards(ys, n - 1, 0))")
+    }
+
+    print("\(sum8(I8[](repeating: 1, count: 100))) \(sum8(I8[](repeating: -1, count: 128)))")
+}
+//=== a-narrow-total-of-many-turns-traps-where-it-always-did-1
+//@ agree: interpret
+module Test
+@inline(never)
+fn sum32(_ xs: I32[], _ from: I32) -> I32 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum16(_ xs: I16[], _ from: I16) -> I16 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum8(_ xs: I8[]) -> I8 {
+    var s: I8 = 0
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn backwards(_ xs: I16[], _ from: Int, _ to: Int) -> (I16, Int) {
+    var s: I16 = 0
+    var i = from
+    while i >= to {
+        s -= xs[i]
+        i -= 1
+    }
+
+    return (s, i)
+}
+
+// Two totals of two widths, one of them added to in a choice.
+@inline(never)
+fn both(_ xs: I16[]) -> (I16, Int, Int) {
+    var small: I16 = 0
+    var large = 0
+    var i = 0
+    while i < xs.count {
+        if xs[i] > 0 { small += xs[i] }
+        large += Int(xs[i])
+        i += 1
+    }
+
+    return (small, large, i)
+}
+
+@inline(never)
+fn alternating(_ n: Int, _ by: Int) -> I16[] {
+    var xs: I16[] = []
+    for i in 0..<n { xs.append(I16(i % 2 == 0 ? by : 1 - by)) }
+    return xs
+}
+
+@main
+fn main() {
+    var xs = I32[](repeating: 1, count: 40000)
+    xs[39999] = 2_147_450_000
+    xs[39000] = 40000
+    print("before")
+    print("\(sum32(xs, 0))")
+}
+//=== a-narrow-total-of-many-turns-traps-where-it-always-did-2
+//@ agree: interpret
+module Test
+@inline(never)
+fn sum32(_ xs: I32[], _ from: I32) -> I32 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum16(_ xs: I16[], _ from: I16) -> I16 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum8(_ xs: I8[]) -> I8 {
+    var s: I8 = 0
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn backwards(_ xs: I16[], _ from: Int, _ to: Int) -> (I16, Int) {
+    var s: I16 = 0
+    var i = from
+    while i >= to {
+        s -= xs[i]
+        i -= 1
+    }
+
+    return (s, i)
+}
+
+// Two totals of two widths, one of them added to in a choice.
+@inline(never)
+fn both(_ xs: I16[]) -> (I16, Int, Int) {
+    var small: I16 = 0
+    var large = 0
+    var i = 0
+    while i < xs.count {
+        if xs[i] > 0 { small += xs[i] }
+        large += Int(xs[i])
+        i += 1
+    }
+
+    return (small, large, i)
+}
+
+@inline(never)
+fn alternating(_ n: Int, _ by: Int) -> I16[] {
+    var xs: I16[] = []
+    for i in 0..<n { xs.append(I16(i % 2 == 0 ? by : 1 - by)) }
+    return xs
+}
+
+@main
+fn main() {
+    let ys = alternating(1000, 200)
+    print("before")
+    print("\(sum16(ys, 32400))")
+}
+//=== a-narrow-total-of-many-turns-traps-where-it-always-did-3
+//@ agree: interpret
+module Test
+@inline(never)
+fn sum32(_ xs: I32[], _ from: I32) -> I32 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum16(_ xs: I16[], _ from: I16) -> I16 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum8(_ xs: I8[]) -> I8 {
+    var s: I8 = 0
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn backwards(_ xs: I16[], _ from: Int, _ to: Int) -> (I16, Int) {
+    var s: I16 = 0
+    var i = from
+    while i >= to {
+        s -= xs[i]
+        i -= 1
+    }
+
+    return (s, i)
+}
+
+// Two totals of two widths, one of them added to in a choice.
+@inline(never)
+fn both(_ xs: I16[]) -> (I16, Int, Int) {
+    var small: I16 = 0
+    var large = 0
+    var i = 0
+    while i < xs.count {
+        if xs[i] > 0 { small += xs[i] }
+        large += Int(xs[i])
+        i += 1
+    }
+
+    return (small, large, i)
+}
+
+@inline(never)
+fn alternating(_ n: Int, _ by: Int) -> I16[] {
+    var xs: I16[] = []
+    for i in 0..<n { xs.append(I16(i % 2 == 0 ? by : 1 - by)) }
+    return xs
+}
+
+@main
+fn main() {
+    let ys = I16[](repeating: 100, count: 1000)
+    print("before")
+    print("\(sum16(ys, 0))")
+}
+//=== a-narrow-total-of-many-turns-traps-where-it-always-did-4
+//@ agree: interpret
+module Test
+@inline(never)
+fn sum32(_ xs: I32[], _ from: I32) -> I32 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum16(_ xs: I16[], _ from: I16) -> I16 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum8(_ xs: I8[]) -> I8 {
+    var s: I8 = 0
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn backwards(_ xs: I16[], _ from: Int, _ to: Int) -> (I16, Int) {
+    var s: I16 = 0
+    var i = from
+    while i >= to {
+        s -= xs[i]
+        i -= 1
+    }
+
+    return (s, i)
+}
+
+// Two totals of two widths, one of them added to in a choice.
+@inline(never)
+fn both(_ xs: I16[]) -> (I16, Int, Int) {
+    var small: I16 = 0
+    var large = 0
+    var i = 0
+    while i < xs.count {
+        if xs[i] > 0 { small += xs[i] }
+        large += Int(xs[i])
+        i += 1
+    }
+
+    return (small, large, i)
+}
+
+@inline(never)
+fn alternating(_ n: Int, _ by: Int) -> I16[] {
+    var xs: I16[] = []
+    for i in 0..<n { xs.append(I16(i % 2 == 0 ? by : 1 - by)) }
+    return xs
+}
+
+@main
+fn main() {
+    let ys = I16[](repeating: 100, count: 1000)
+    print("before")
+    print("\(backwards(ys, 999, 0))")
+}
+//=== a-narrow-total-of-many-turns-traps-where-it-always-did-5
+//@ agree: interpret
+module Test
+@inline(never)
+fn sum32(_ xs: I32[], _ from: I32) -> I32 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum16(_ xs: I16[], _ from: I16) -> I16 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum8(_ xs: I8[]) -> I8 {
+    var s: I8 = 0
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn backwards(_ xs: I16[], _ from: Int, _ to: Int) -> (I16, Int) {
+    var s: I16 = 0
+    var i = from
+    while i >= to {
+        s -= xs[i]
+        i -= 1
+    }
+
+    return (s, i)
+}
+
+// Two totals of two widths, one of them added to in a choice.
+@inline(never)
+fn both(_ xs: I16[]) -> (I16, Int, Int) {
+    var small: I16 = 0
+    var large = 0
+    var i = 0
+    while i < xs.count {
+        if xs[i] > 0 { small += xs[i] }
+        large += Int(xs[i])
+        i += 1
+    }
+
+    return (small, large, i)
+}
+
+@inline(never)
+fn alternating(_ n: Int, _ by: Int) -> I16[] {
+    var xs: I16[] = []
+    for i in 0..<n { xs.append(I16(i % 2 == 0 ? by : 1 - by)) }
+    return xs
+}
+
+@main
+fn main() {
+    let ys = alternating(1000, 90)
+    print("before")
+    print("\(both(ys))")
+}
+//=== a-narrow-total-of-many-turns-traps-where-it-always-did-6
+//@ agree: interpret
+module Test
+@inline(never)
+fn sum32(_ xs: I32[], _ from: I32) -> I32 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum16(_ xs: I16[], _ from: I16) -> I16 {
+    var s = from
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn sum8(_ xs: I8[]) -> I8 {
+    var s: I8 = 0
+    for x in xs { s += x }
+    return s
+}
+
+@inline(never)
+fn backwards(_ xs: I16[], _ from: Int, _ to: Int) -> (I16, Int) {
+    var s: I16 = 0
+    var i = from
+    while i >= to {
+        s -= xs[i]
+        i -= 1
+    }
+
+    return (s, i)
+}
+
+// Two totals of two widths, one of them added to in a choice.
+@inline(never)
+fn both(_ xs: I16[]) -> (I16, Int, Int) {
+    var small: I16 = 0
+    var large = 0
+    var i = 0
+    while i < xs.count {
+        if xs[i] > 0 { small += xs[i] }
+        large += Int(xs[i])
+        i += 1
+    }
+
+    return (small, large, i)
+}
+
+@inline(never)
+fn alternating(_ n: Int, _ by: Int) -> I16[] {
+    var xs: I16[] = []
+    for i in 0..<n { xs.append(I16(i % 2 == 0 ? by : 1 - by)) }
+    return xs
+}
+
+@main
+fn main() {
+    let zs = I8[](repeating: 1, count: 128)
+    print("before")
+    print("\(sum8(zs))")
+}
+//=== a-loop-not-worth-vectorizing-is-listed-with-why
+//@ run: build {file} --vectorize-report
+//@ requires: arch:x64
+//@ view: grep -o (?m)^a-loop\S+: (?:not )?vectorized|the cost-model indicates that \w+ is not beneficial
+//@ check: clean
+// A loop that LLVM could vectorize and finds not worth it, a division whose
+// divisor is a variable, was not in the report at all (#2395).
+module Test
+@inline(never)
+fn product(_ xs: U64[:]) -> U64 {
+    var s: U64 = 1
+    for x in xs {
+        s = s &* x
+    }
+    return s
+}
+@inline(never)
+fn quotients(_ xs: U64[:], _ by: U64) -> U64 {
+    var s: U64 = 0
+    for x in xs {
+        s = s &+ (x / by)
+    }
+    return s
+}
+@inline(never)
+fn sum(_ xs: U64[:]) -> U64 {
+    var s: U64 = 0
+    for x in xs {
+        s = s &+ x
+    }
+    return s
+}
+@inline(never)
+fn numbers(_ n: Int) -> U64[] => U64[](repeating: 3, count: n)
+@main
+fn main() {
+    let u = numbers(4000)
+    print("\(product(u[1..<u.count])) \(quotients(u[0..<u.count], U64(u.count))) \(sum(u[2..<u.count]))")
 }

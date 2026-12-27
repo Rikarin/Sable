@@ -1070,7 +1070,8 @@ public struct SilVerifier {
         return .Owned
     }
 
-    /// The builtins whose result is borrowed from an operand.
+    /// The builtins whose result is borrowed: from their first operand, but
+    /// for 'no_context', which borrows from nothing.
     static fn givesBorrowed(_ name: String) -> Bool {
         match name {
             case "array_get_borrowed", "slice_of_borrowed", "array_slice_borrowed", "fixed_lend", "fixed_lend_slice", "string_utf8_lend", "no_context", "closure_context_borrowed", "opaque_borrow_as", "box_project", "box_held", "box_innermost", "opaque_held",
@@ -1199,6 +1200,11 @@ public struct SilVerifier {
 
         fn hasRoot(_ value: SilValue) -> Bool => roots[value] != none || rootless.contains(value)
 
+        // What a struct or an enum made of borrowed fields borrows from,
+        // where that is more than one thing: it is its own root then, live
+        // while all of these are.
+        var parts: Dictionary<SilValue, SilValue[]> = [:]
+
         // A load_borrow is its own root, and is tracked like an owned value:
         // live until its end_borrow, which every path must reach.
         fn rootOf(_ value: SilValue) -> SilValue? {
@@ -1213,6 +1219,24 @@ public struct SilVerifier {
             return roots[value]
         }
 
+        fn setRoots(_ aggregate: SilInstruction) {
+            var all: SilValue[] = []
+            for operand in aggregate.operands where !operand.type.isTrivial {
+                if let root = rootOf(operand) {
+                    for each in parts[root] ?? [root] where !all.contains(each) {
+                        all.append(each)
+                    }
+                }
+            }
+
+            if all.count > 1 {
+                parts[aggregate] = all
+                setRoot(aggregate, aggregate)
+            } else {
+                setRoot(aggregate, all.first)
+            }
+        }
+
         fn tracked(_ value: SilValue) -> Bool => SilVerifier.ownershipOf(value) != .Trivial || hasRoot(value)
 
         // What each borrow of a place in an object needs alive too: the
@@ -1220,13 +1244,18 @@ public struct SilVerifier {
         // ended: what it was borrowed from keeps the object. A borrow of a
         // slot has the slot, which nothing writes meanwhile.
         fn deadUnder(_ value: SilValue, _ live: Set<SilValue>) -> SilValue? {
-            var at = value
-            while let borrow = at as? LoadBorrowInst, !borrow.isStill, let kept = roots[borrow.address] {
+            guard let borrow = value as? LoadBorrowInst, !borrow.isStill, let root = roots[borrow.address] else {
+                return none
+            }
+
+            for kept in parts[root] ?? [root] {
                 if !(kept is LoadBorrowInst), !live.contains(kept) {
                     return kept
                 }
 
-                at = kept
+                if let gone = deadUnder(kept, live) {
+                    return gone
+                }
             }
 
             return none
@@ -1254,7 +1283,7 @@ public struct SilVerifier {
                 if argument.isGuaranteed {
                     let root = rootOf(passed[i])
                     if hasRoot(argument) {
-                        if !SilVerifier.sameRoot(roots[argument], root) {
+                        if !SilVerifier.sameRoot(roots[argument], root, parts) {
                             error(target, "a @guaranteed argument borrows from different values on different paths")
                         }
                     } else {
@@ -1290,25 +1319,49 @@ public struct SilVerifier {
                 }
             }
 
+            // Whether what a borrowed operand is borrowed from is live: an
+            // error said where it is not.
+            fn isHeld(_ operand: SilValue, _ root: SilValue, _ instruction: SilInstruction) -> Bool {
+                if !live.contains(root) {
+                    error(block, "'\(instruction.opcode)' uses \(describe(operand)), borrowed from \(describe(root)), which is no longer live")
+                    return false
+                }
+
+                // What a borrow reads must be there as it is used, and ended.
+                if let gone = deadUnder(root, live) {
+                    error(block, "'\(instruction.opcode)' uses \(describe(operand)), borrowed from what \(describe(gone)) keeps, which is no longer live")
+                    return false
+                }
+
+                return true
+            }
+
             for instruction in block.instructions {
                 // Every use needs what it uses alive.
                 var takesCounted = false
                 for operand in instruction.operands {
                     let ownership = SilVerifier.ownershipOf(operand)
                     takesCounted = takesCounted || ownership != .Trivial
-                    if let root = ownership == .Owned || operand is LoadBorrowInst ? operand : roots[operand], !live.contains(root) {
-                        if ownership == .Owned {
+                    if ownership == .Owned {
+                        if !live.contains(operand) {
                             error(block, "'\(instruction.opcode)' uses \(describe(operand)), which is not live: it was consumed, or not on this path")
-                        } else {
-                            error(block, "'\(instruction.opcode)' uses \(describe(operand)), borrowed from \(describe(root)), which is no longer live")
+                            return
                         }
 
-                        return
+                        continue
                     }
 
-                    // What a borrow reads must be there as it is used, and ended.
-                    if let root = ownership == .Owned ? none : operand is LoadBorrowInst ? operand : roots[operand], let gone = deadUnder(root, live) {
-                        error(block, "'\(instruction.opcode)' uses \(describe(operand)), borrowed from what \(describe(gone)) keeps, which is no longer live")
+                    guard let root = operand is LoadBorrowInst ? operand : roots[operand] else {
+                        continue
+                    }
+
+                    if let all = parts.isEmpty ? none : parts[root] {
+                        for each in all {
+                            if !isHeld(operand, each, instruction) {
+                                return
+                            }
+                        }
+                    } else if !isHeld(operand, root, instruction) {
                         return
                     }
                 }
@@ -1316,6 +1369,8 @@ public struct SilVerifier {
                 // What a use derives borrows from the same place.
                 if SilVerifier.derivesBorrow(instruction, tracked) {
                     setRoot(instruction, rootOf(instruction.operands[0]))
+                } else if ((instruction as? StructInst)?.borrowed ?? false) || ((instruction as? EnumInst)?.borrowed ?? false) {
+                    setRoots(instruction)
                 } else if let switchEnum = instruction as? SwitchEnumInst {
                     for (_, target) in switchEnum.cases {
                         if target.arguments.count == 1 && target.arguments[0].isGuaranteed {
@@ -1402,7 +1457,11 @@ public struct SilVerifier {
 
     /// Whether what an instruction makes borrows from where its first
     /// operand does: a part of a borrowed aggregate, a cast, an address
-    /// into tracked storage, an element lent from an array.
+    /// into tracked storage, what a builtin lends of it: an element of an
+    /// array, what a box holds, a closure's context. A 'struct [borrowed]'
+    /// and an 'enum [borrowed]' borrow from each of their operands instead,
+    /// and 'strong_copy_unowned_value [borrowed]' from what no value here
+    /// owns: the program promised that the object is alive.
     static fn derivesBorrow(_ instruction: SilInstruction, _ tracked: (SilValue) -> Bool) -> Bool {
         if (instruction is StructExtractInst || instruction is TupleExtractInst) && !instruction.type.isTrivial {
             return true
@@ -1416,24 +1475,26 @@ public struct SilVerifier {
             return true
         }
 
-        if let builtin = instruction as? BuiltinInst, SilVerifier.lendsElement(builtin.name), !instruction.type.isTrivial && tracked(instruction.operands[0]) {
+        if let builtin = instruction as? BuiltinInst, SilVerifier.givesBorrowed(builtin.name) && builtin.name != "no_context", !instruction.type.isTrivial && tracked(instruction.operands[0]) {
             return true
         }
 
         return false
     }
 
-    static fn lendsElement(_ name: String) -> Bool {
-        match name {
-            case "array_get_borrowed", "slice_of_borrowed", "array_slice_borrowed", "fixed_lend", "fixed_lend_slice", "string_utf8_lend", "object_kept" => return true
-            default                                                                                                                                     => return false
-        }
-    }
-
-    /// The C#'s ReferenceEquals of two roots, either of which may be none.
-    static fn sameRoot(_ a: SilValue?, _ b: SilValue?) -> Bool {
+    /// Whether two roots, either of which may be none, are one, or are of
+    /// aggregates that borrow from the same values ('parts').
+    static fn sameRoot(_ a: SilValue?, _ b: SilValue?, _ parts: Dictionary<SilValue, SilValue[]>) -> Bool {
         if let first = a, let second = b {
-            return first == second
+            if first == second {
+                return true
+            }
+
+            guard let ofFirst = parts[first], let ofSecond = parts[second] else {
+                return false
+            }
+
+            return ofFirst.count == ofSecond.count && ofFirst.allSatisfy({ ofSecond.contains($0) })
         }
 
         return a == none && b == none

@@ -256,6 +256,7 @@ typedef struct SableTypeMetadata {
     int64_t argument_count;
     SableRef arguments;                                           // SableRef[]: type arguments; an optional's, array's, tuple's parts
     SableRef object;                                              // a class's object metadata: vtable, superclass
+    SableRef entry;                                               // in a program of units: what registers it (docs/05 §5.2)
 } SableTypeMetadata;
 ```
 
@@ -530,11 +531,13 @@ same. Which records a type has follows from its declarations alone (a
 built-in type's from Sable.Core's extensions); which tables a unit makes
 depends on what its own code boxes and casts. So in a program built in
 units a record's `witnesses` is null, every unit's copy of it the same as
-`linkonce_odr` requires, and each unit's constructor hands the runtime the
-tables it made (`sable_register_witness_table`), which the lookup consults
-after the records; a program compiled whole points its records at its
-tables and registers nothing. (Swift keeps such records in a section the
-linker gathers; a constructor works on every target Sable has.)
+`linkonce_odr` requires, and the runtime is handed, as the program starts,
+the tables its units made for the types the linker left in it
+(`sable_register_types`; docs/05 §5.2, "What a program keeps of its types"),
+which the lookup consults after the records; a program compiled whole points
+its records at its tables and registers nothing. A type made as the program
+runs is asked about by an equal one, whose own is kept with the types it is
+made of.
 
 **Casts.** `e as? Square` asks the box's class whether it is that type's
 box (or, for an object, a superclass's box, and then the object). `e as?
@@ -1338,9 +1341,9 @@ any class the program made one of (#966), of a base class, whose subclasses
 include the instances of generic ones the program names (#967), or by code
 that opens a `Type` as a `T` of no protocol, of any type taken as a `Type`
 (#970). In a program compiled in units no unit knows whether another does (#928): each has the
-describers of all it boxes, and a function that registers them, which the
-build calls only where one of the units may write a value out by its
-describer (docs/05 §5.4). A type of the library that keeps an array with holes
+describers of all it boxes, and the build registers them, each with its
+type, only where one of the units may write a value out by its describer
+(docs/05 §5.2). A type of the library that keeps an array with holes
 in it (`Deque`, `SlabPool`, the tree of `SortedDictionary` and `SortedSet`)
 has no parts to tell of: which places hold a value only its own code knows, so
 one is written by its name where it has no `debugDescription()` (#2586).
@@ -1704,7 +1707,8 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     Stdio.Pipe), Fifo (mkfifo; below), Console (whether a
                     stream is a terminal, size, Style TerminalColor
                     ColorSupport, cursor, clear, alternate screen,
-                    withRawMode, readKey KeyEvent Key KeyModifiers; below)
+                    withRawMode, readLine(echo:), readKey KeyEvent Key
+                    KeyModifiers; below)
 Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     Windows named pipe, by name; LocalAccess, peer
                     credentials, Windows' messages), SharedMemory
@@ -2113,6 +2117,8 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     linked, cancel(after:), withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
                     withTimeout, race, whenAll/whenAny/whenEach,
+                    withDiscardingTaskGroup (children let go of as they
+                    finish) and its throwing form,
                     Task.sleep(for:) and (until:), Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
                     (Task (isFinished, isCancellationRequested),
@@ -2306,10 +2312,12 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     PasswordEncryption (PBES2); SecretStore (the system's
                     store of secrets)
 Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
-                    thumbprints), JsonWebSignature (RFC 7515, every form),
+                    thumbprints; members that are not known kept and
+                    read by name, x5c by `certificates`), JsonWebSignature (RFC 7515, every form),
                     JsonWebEncryption (RFC 7516: RSA1_5, RSA-OAEP, dir,
                     AES and AES-GCM key wrap, ECDH-ES, PBES2; AES-GCM and
-                    AES-CBC-HMAC), JsonWebToken, JwtClaims and
+                    AES-CBC-HMAC; for one key, or one content for several,
+                    `encrypt(_:for:encryption:)`), JsonWebToken, JwtClaims and
                     JwtValidator (RFC 7519, RFC 8725's checks);
                     OpenIdConfiguration (OpenID Connect Discovery 1.0,
                     the issuer checked) and JsonWebKeySetCache (an
@@ -2619,7 +2627,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   `.matching { … }`, `.equivalent(to:)`, `.not(m)`; or values alone, where
   every parameter is Equatable — to stub them, `.returns(v)`, `.throwing(e)`,
   `.does { arguments in … }` (which may wait), answered in turn, the last
-  again; and to verify them, `.verify(.once)` with `Times`, `.arguments`,
+  again. Of a method overloaded by its parameter's type, a value says which,
+  or a matcher with its type, `on.get(Matcher<Int>.any)`: `on.get()` and
+  `on.get(.any)` are ambiguous. And to verify them, `.verify(.once)` with `Times`, `.arguments`,
   `verifyInOrder(...)` across mocks and `verifyNoOtherCalls(mock)`. A
   property is `on.name` and `on.setName(_:)`. A loose mock (the default)
   answers what no stub does with the empty value of its type, where it has
@@ -3776,7 +3786,9 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   vector too short to have a direction normalizes to zero, and a quaternion to
   the identity, where .NET's are NaN. `inverted()` is an optional, where .NET
   gives a matrix of NaNs and false; so is `decomposed()`, whose mirror is in
-  the scale's x where .NET's is in the greatest. `slerp` and `nlerp` hold the
+  the scale's x where .NET's is in the greatest, and which has a rotation for
+  a sheared matrix, where .NET's is false. A camera or a billboard whose `up`
+  is along its way takes another, where .NET's matrix is flat. `slerp` and `nlerp` hold the
   amount to 0...1. `Plane.transformed(by:)` normalizes. `viewport` is .NET's
   left-handed one, the one that keeps depths as they are. There is no
   left-handed camera.
@@ -4322,6 +4334,10 @@ terminal does (virtual terminal input); its keys are read as events, UTF-16
 made UTF-8. `KeyEvent.decode` reads what terminals send, xterm's, the Linux
 console's and the kitty protocol's.
 
+- **A line that is not shown** as it is typed, a password's or a token's, is
+  `Console.readLine(echo: false)`: raw mode for as long as it is read, with
+  Backspace, Ctrl+U and Ctrl+D as a terminal has them, and Ctrl+C still the
+  program's interrupt. From a file or a pipe it is `readLine()`.
 - **Raw mode** leaves output as it was (a line feed still starts a line) and
   the interrupt's keys signals unless asked for as keys.
 - **Undone however the program ends.** The runtime notes the mode it found,
@@ -6618,8 +6634,14 @@ IFMA (`MontgomeryDigits.sb`, `MontgomeryModulus.powers`), and then not by that
 product; `SABLE_PORTABLE=avx2` turns those off, and `SABLE_PORTABLE=1` with
 `SABLE_CRYPTO_PORTABLE=1` leaves the portable code alone. AES's by instructions, and the widths
 of ChaCha20's and Poly1305's, follow `SABLE_PORTABLE` (`1` none, `avx2` no
-`Aes512` and no AVX-512). Of the rest,
-MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
+`Aes512` and no AVX-512). BLAKE3 hashes whole chunks,
+their parents and the blocks of its output 4, 8 or 16 side by side
+(`Blake3Lanes.sb`), as wide as the `@vectorized` build is, the chunks where
+the message has them; less than four chunks are done a block at a time. ML-KEM's and
+ML-DSA's transforms are done eight coefficients at a time (`Lanes8`), and
+their matrices, most of the work, are sampled from four SHAKE128s side by side
+with AVX2 or AVX-512 (`LatticeSampling.sb`). Of the
+rest, MD5, BLAKE2b, Argon2id and scrypt are portable only.
 
 AES and its modes are Sable's (`AesInstructions.sb`), by the processor's
 instructions (above) where it has AES's and the carry-less product: eight
@@ -6665,7 +6687,9 @@ table is indexed by a secret anywhere.
   the error is thrown; a tag of another length is refused unread. Every
   failure is the one `AuthenticationFailed`. A random nonce is counted in the
   cipher's state, which its copies share, and refused when n bits of nonce
-  have had 2^((n - 32) / 2); the lengths the ciphers' counters end at are
+  have had 2^((n - 32) / 2) (`randomNonceLimit`), and GCM's 2^32 however long
+  they are, as it hashes a longer one to a counter of 16 bytes (SP 800-38D
+  §8.3); the lengths the ciphers' counters end at are
   errors; that a nonce of the caller's is new, and how many bytes a key has
   enciphered in all, are not known and only documented. Nonces of GCM are of
   12 bytes unless the cipher is made for others. CBC, CTR, CFB and ECB are
@@ -6704,7 +6728,8 @@ table is indexed by a secret anywhere.
   curve's are complete, so no point is a special case; inverses are Pornin's
   binary algorithm, of a fixed number of steps; RSA is by the Chinese
   remainder theorem on a number blinded by a random one, checked before it is
-  given out. `sharedSecret` refuses X25519 points of small order, and a short
+  given out. `sharedSecret` refuses X25519 points of small order,
+  `Ed25519PublicKey` the eight of Edwards's curve, and a short
   curve's key is checked to be on its curve when it is made. What ends in
   `Public` — the sums that check signatures — takes a time that depends on
   its numbers, which are not secret. Making an RSA key tells which candidates
@@ -6715,12 +6740,13 @@ table is indexed by a secret anywhere.
   division, and those of `multiplyBase`, `power`, `invert` and the ladder are
   on loop counters, limb counts, allocations and reference counts. It is to be
   looked at again when the barrier or the fields change: `objdump -d` on a
-  program that signs shows it. ML-KEM and ML-DSA were read too, for x86-64
-  (and ML-KEM's encryption for arm64), at `-O2`, `-O3` and `-Os`: what they
-  do to coefficients, to the message's bits and to the hints of a signature
-  not yet given out has no conditional move, no bit test and no branch. The
-  masks there are `Native.maskIfNegative`'s, which hides the number as well as
-  its mask: of `x >> 31` alone, or `0 - bit`, LLVM made a choice. What does
+  program that signs shows it. ML-KEM and ML-DSA were read too, for x86-64 at `-O2`, each
+  build of a `@vectorized` function: what they do to coefficients, to the
+  message's bits and to the hints of a signature not yet given out has no
+  conditional move, no bit test and no branch but on loop counters. It is done
+  in vectors of eight coefficients, whose masks are shifts; where it is of one
+  number, the masks are `Native.maskIfNegative`'s, which hides the number as
+  well as its mask: of `x >> 31` alone, or `0 - bit`, LLVM made a choice. What does
   branch is sampling by rejection, as FIPS 203 and 204 have it, on what is
   thrown away, and writing the hints of a signature that is given out.
 - **ECDSA's nonces** are RFC 6979's with 32 random bytes added (§3.6): neither
@@ -6737,7 +6763,9 @@ table is indexed by a secret anywhere.
   (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
   PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
   on the iterations a file may ask for. Curves by their parameters are not
-  read, nor RSA keys without their primes. An RSA key of three to five primes
+  read, nor RSA keys without their primes, with ones that are none (Miller and
+  Rabin's test of sixteen bases as a key is read, a few milliseconds of 2048
+  bits), or with a private exponent not under the modulus. An RSA key of three to five primes
   is read, written and worked with, in PKCS #1, JWK (`oth`) and COSE; keys are
   made of two. ML-KEM's, ML-DSA's and SLH-DSA's keys are among them, a case
   for each parameter set (`.MlDsa65`), encrypted PKCS #8 with them. As a JWK
@@ -6760,6 +6788,14 @@ table is indexed by a secret anywhere.
   a PHC string strictly — one spelling of each number, the parameters in
   their order, a salt of at least 8 bytes and a hash of at least 16 — and
   refuses one that asks for more memory or work than the caller's limits.
+- **A critical header** (`crit`, of JOSE by name and of COSE by label) is
+  refused, read or written, unless the caller names it: `understood:` of
+  `parse`, `sign`, `unsecured`, `encrypt` and `authenticate`, and
+  `JwtValidator.understood`. COSE's common labels, 1 to 7, need no naming,
+  nor does `b64` of a JWS (RFC 7797): where it is false the payload is signed
+  as it is, detached, or as the text it is in a form that has it; a JWT has
+  none. A `crit` that is no list, names one twice or names what is not there
+  is malformed.
 - **What a JWE asks for** (`JsonWebEncryption`) is held to a limit before it
   is done, since whoever sends it need not know the key (RFC 8725 §3.6):
   PBES2's `p2c` is a whole number from 1000 to 1,000,000
@@ -6949,7 +6985,14 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   signature can be written another way. A store of one's own names some with
   `distrusting`. Windows also has Microsoft's list of distrusted
   certificates, by their hashes (`DisallowedCertEncodedCtl` in the registry,
-  downloaded by the system): it is not read. Both libraries are loaded when
+  downloaded by the system): it is not read. The ROOT store lacks the roots
+  Windows trusts and has not used yet, as Windows fetches each the first
+  time it is asked about a chain that ends there. So where a path ends at an
+  issuer the store does not have, Windows is asked (`CertGetCertificateChain`,
+  given what the server sent; it may ask Microsoft, and the caller's thread
+  waits), and the path is looked for once more with the root it names, if it
+  trusts one; everything else is checked here as before. `TrustStore.asking`
+  is that for a store of one's own. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system. A
@@ -6977,8 +7020,17 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   not, and certificates, as `openssl pkcs12` gives them) is read and
   written by the same type.
 - **CMS** (`CmsSignedData`, `CmsEnvelopedData`, RFC 5652) signs with
-  signed attributes, attached or detached, and verifies by issuer and
-  serial or by key identifier; it encrypts AES-CBC content to RSA (OAEP or
+  signed attributes, the caller's too (`signedAttributes:`, `CmsAttribute`),
+  attached or detached, of the content or of its digest (`sign(digest:hash:)`,
+  `verify(digest:hash:)`), and verifies by issuer and
+  serial or by key identifier; `addingSigner` signs a message once more, and
+  `addingTimestamp` puts a timestamp of a signature into it, where
+  `CmsSigner.timestamp` has it. A signature by SHA-1, the content's digest or
+  its own, is refused unless the caller asks for it (`allowsSha1:`), and so is
+  a timestamp of a digest by it. It encrypts by AES-GCM (AuthEnvelopedData,
+  RFC 5083), or by AES-CBC for a receiver that asks it
+  (`contentEncryption:`), and says of a message read which it is
+  (`isAuthenticated`), to RSA (OAEP or
   PKCS #1 v1.5) and to the short curves (ECDH, X9.63, AES key wrap), and
   decrypts what `openssl cms` writes, a wrong RSA padding giving a
   random key (RFC 3218) wherever a certificate says which recipients are the
@@ -6988,7 +7040,7 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   be of the request's digest, nonce and policy (or of the message), that
   its one signer's certificate be for timestamping alone with the purpose
   critical, as OpenSSL asks too, and that the ESS signing certificate
-  attribute, of RFC 2634 or RFC 5816, name it; trusting the certificate is
+  attribute, of RFC 2634 or RFC 5816, be there and name it; trusting the certificate is
   the caller's, by `CertificateVerifier` at the token's time. `issue` makes
   tokens as an authority, with an ESS attribute of SHA-256, and none for a
   request with an extension the caller does not say it understood; `verify`

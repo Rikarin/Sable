@@ -53,42 +53,121 @@ unsafe fn keccakByInstructions(_ state: Int, _ data: Int, count: Int, rate: Int)
 
 /// Keccak-f[1600] on the 25 words at an address, portably (FIPS 202 §3.3).
 unsafe fn permuteKeccak(_ state: Int) {
-    keccakRounds(state)
+    keccakRounds(state, U64.self)
 }
 
-/// The same, where it is called: in each build of a '@vectorized' function
-/// (keccakVectorized), compiled for its processor.
+/// A word of Keccak's state, or the same word of several states side by side.
+protocol KeccakWord {
+    operator ^ (lhs: Self, rhs: Self) -> Self
+    operator & (lhs: Self, rhs: Self) -> Self
+    prefix operator ~ (operand: Self) -> Self
+    fn rotatedLeft(by count: Int) -> Self
+
+    /// The word at an index of the state, or the states, at an address.
+    unsafe static fn word(_ state: Int, _ index: Int) -> Self
+    unsafe fn store(_ state: Int, _ index: Int)
+
+    /// A round's constant.
+    init(constant: U64)
+}
+
+extension U64: KeccakWord {
+    @inline(always)
+    unsafe static fn word(_ state: Int, _ index: Int) -> U64 {
+        return load64(state &+ 8 &* index)
+    }
+
+    @inline(always)
+    unsafe fn store(_ state: Int, _ index: Int) {
+        store64(self, state &+ 8 &* index)
+    }
+
+    @inline(always)
+    init(constant: U64) {
+        self = constant
+    }
+}
+
+/// The same word of four states, whose words lie side by side.
+struct KeccakFourWords: KeccakWord {
+    let lanes: SIMD<U64, 4>
+
+    @inline(always)
+    init(_ lanes: SIMD<U64, 4>) {
+        self.lanes = lanes
+    }
+
+    @inline(always)
+    init(constant: U64) {
+        lanes = SIMD(repeating: constant)
+    }
+
+    @inline(always)
+    operator ^ (lhs: KeccakFourWords, rhs: KeccakFourWords) -> KeccakFourWords {
+        return KeccakFourWords(lhs.lanes ^ rhs.lanes)
+    }
+
+    @inline(always)
+    operator & (lhs: KeccakFourWords, rhs: KeccakFourWords) -> KeccakFourWords {
+        return KeccakFourWords(lhs.lanes & rhs.lanes)
+    }
+
+    @inline(always)
+    prefix operator ~ (operand: KeccakFourWords) -> KeccakFourWords {
+        return KeccakFourWords(~operand.lanes)
+    }
+
+    @inline(always)
+    fn rotatedLeft(by count: Int) -> KeccakFourWords {
+        let bits = count unchecked as U64
+        return KeccakFourWords((lanes << SIMD(repeating: bits)) | (lanes >> SIMD(repeating: 64 &- bits)))
+    }
+
+    @inline(always)
+    unsafe static fn word(_ state: Int, _ index: Int) -> KeccakFourWords {
+        return KeccakFourWords(RawPtr<U8>(address: state &+ 32 &* index).load(as: SIMD<U64, 4>.self))
+    }
+
+    @inline(always)
+    unsafe fn store(_ state: Int, _ index: Int) {
+        RawPtr<U8>(address: state &+ 32 &* index).storeBytes(of: lanes)
+    }
+}
+
+/// The same of a state, or of four side by side, where it is called: in each
+/// build of a '@vectorized' function (keccakVectorized), compiled for its
+/// processor.
 @inline(always)
-unsafe fn keccakRounds(_ state: Int) {
+unsafe fn keccakRounds<Word: KeccakWord>(_ state: Int, _: Word.Type) {
     // The lanes in an array of their own, as the C this replaced had them:
     // LLVM leaves fewer of them moved between registers each round than
     // as 25 variables.
-    var a: U64[25] = [
-        load64(state),
-        load64(state &+ 8),
-        load64(state &+ 16),
-        load64(state &+ 24),
-        load64(state &+ 32),
-        load64(state &+ 40),
-        load64(state &+ 48),
-        load64(state &+ 56),
-        load64(state &+ 64),
-        load64(state &+ 72),
-        load64(state &+ 80),
-        load64(state &+ 88),
-        load64(state &+ 96),
-        load64(state &+ 104),
-        load64(state &+ 112),
-        load64(state &+ 120),
-        load64(state &+ 128),
-        load64(state &+ 136),
-        load64(state &+ 144),
-        load64(state &+ 152),
-        load64(state &+ 160),
-        load64(state &+ 168),
-        load64(state &+ 176),
-        load64(state &+ 184),
-        load64(state &+ 192),
+    var a: Word[25] = [
+        Word.word(state, 0),
+        Word.word(state, 1),
+        Word.word(state, 2),
+        Word.word(state, 3),
+        Word.word(state, 4),
+        Word.word(state, 5),
+        Word.word(state, 6),
+        Word.word(state, 7),
+        Word.word(state, 8),
+        Word.word(state, 9),
+        Word.word(state, 10),
+        Word.word(state, 11),
+        Word.word(state, 12),
+        Word.word(state, 13),
+        Word.word(state, 14),
+        Word.word(state, 15),
+        Word.word(state, 16),
+        Word.word(state, 17),
+        Word.word(state, 18),
+        Word.word(state, 19),
+        Word.word(state, 20),
+        Word.word(state, 21),
+        Word.word(state, 22),
+        Word.word(state, 23),
+        Word.word(state, 24),
     ]
     // The constants' table asked for once, not each round (its first use
     // makes it), and walked by the address the loop counts with.
@@ -133,7 +212,7 @@ unsafe fn keccakRounds(_ state: Int) {
         let b23 = (a[15] ^ d0).rotatedLeft(by: 41)
         let b24 = (a[21] ^ d1).rotatedLeft(by: 2)
         // Chi, and iota into the first lane.
-        a[0] = b0 ^ (~b1 & b2) ^ load64(constant)
+        a[0] = b0 ^ (~b1 & b2) ^ Word(constant: load64(constant))
         a[1] = b1 ^ (~b2 & b3)
         a[2] = b2 ^ (~b3 & b4)
         a[3] = b3 ^ (~b4 & b0)
@@ -161,31 +240,31 @@ unsafe fn keccakRounds(_ state: Int) {
         constant = constant &+ 8
     }
 
-    store64(a[0], state)
-    store64(a[1], state &+ 8)
-    store64(a[2], state &+ 16)
-    store64(a[3], state &+ 24)
-    store64(a[4], state &+ 32)
-    store64(a[5], state &+ 40)
-    store64(a[6], state &+ 48)
-    store64(a[7], state &+ 56)
-    store64(a[8], state &+ 64)
-    store64(a[9], state &+ 72)
-    store64(a[10], state &+ 80)
-    store64(a[11], state &+ 88)
-    store64(a[12], state &+ 96)
-    store64(a[13], state &+ 104)
-    store64(a[14], state &+ 112)
-    store64(a[15], state &+ 120)
-    store64(a[16], state &+ 128)
-    store64(a[17], state &+ 136)
-    store64(a[18], state &+ 144)
-    store64(a[19], state &+ 152)
-    store64(a[20], state &+ 160)
-    store64(a[21], state &+ 168)
-    store64(a[22], state &+ 176)
-    store64(a[23], state &+ 184)
-    store64(a[24], state &+ 192)
+    a[0].store(state, 0)
+    a[1].store(state, 1)
+    a[2].store(state, 2)
+    a[3].store(state, 3)
+    a[4].store(state, 4)
+    a[5].store(state, 5)
+    a[6].store(state, 6)
+    a[7].store(state, 7)
+    a[8].store(state, 8)
+    a[9].store(state, 9)
+    a[10].store(state, 10)
+    a[11].store(state, 11)
+    a[12].store(state, 12)
+    a[13].store(state, 13)
+    a[14].store(state, 14)
+    a[15].store(state, 15)
+    a[16].store(state, 16)
+    a[17].store(state, 17)
+    a[18].store(state, 18)
+    a[19].store(state, 19)
+    a[20].store(state, 20)
+    a[21].store(state, 21)
+    a[22].store(state, 22)
+    a[23].store(state, 23)
+    a[24].store(state, 24)
 }
 
 /// The round constants, from a linear feedback shift register (FIPS 202 §3.2.5).

@@ -11,7 +11,8 @@ const billboardLimit: F32 = 0.99825466
 
 extension Matrix4x4 {
     /// The view of a camera: from the world to where the camera is the
-    /// origin, looking along -Z with +Y up.
+    /// origin, looking along -Z with +Y up. It is a rotation and a
+    /// translation whatever the directions are, as `lookTo` says.
     ///
     /// ```sable
     /// let view = Matrix4x4.lookAt(eye: Vector3(0, 0, 5), target: .zero, up: .up)
@@ -19,10 +20,19 @@ extension Matrix4x4 {
     /// ```
     public static fn lookAt(eye: Vector3, target: Vector3, up: Vector3) -> Matrix4x4 => lookTo(eye: eye, direction: target - eye, up: up)
 
-    /// The view of a camera that looks in a direction.
+    /// The view of a camera that looks in a direction. Where `up` is along
+    /// the direction, or is zero, another is chosen: the one that `up` nears
+    /// as a camera that looks along -Z is pitched there, so that straight
+    /// down has -Z at the top of the view, and straight up has +Z. A
+    /// direction of zero, as of an eye at its target, is taken for -Z.
+    ///
+    /// ```sable
+    /// let down = Matrix4x4.lookTo(eye: .zero, direction: -Vector3.unitY, up: .up)
+    /// assert(down.transformDirection(.forward) == .up)
+    /// ```
     public static fn lookTo(eye: Vector3, direction: Vector3, up: Vector3) -> Matrix4x4 {
-        let back = (-direction).normalized()
-        let right = up.cross(back).normalized()
+        let back = backward(from: direction)
+        let right = rightward(of: back, up)
         let above = back.cross(right)
         return Matrix4x4(
             right.x, above.x, back.x, 0,
@@ -33,10 +43,11 @@ extension Matrix4x4 {
     }
 
     /// Where something is that stands at the position and faces forward: the
-    /// way back of `lookTo`.
+    /// way back of `lookTo`, which says what is done where `up` is along
+    /// `forward` or either is zero.
     public static fn world(position: Vector3, forward: Vector3, up: Vector3) -> Matrix4x4 {
-        let back = (-forward).normalized()
-        let right = up.cross(back).normalized()
+        let back = backward(from: forward)
+        let right = rightward(of: back, up)
         return Matrix4x4(Vector4(right, 0), Vector4(back.cross(right), 0), Vector4(back, 0), Vector4(position, 1))
     }
 
@@ -167,10 +178,13 @@ extension Matrix4x4 {
     }
 
     /// Where something is that turns its back (its +Z) from the camera
-    /// whichever way it is seen; as the camera's forward has it where it is at the camera.
+    /// whichever way it is seen; as the camera's forward has it where it is
+    /// at the camera. Where `up` is along the way to it another is chosen, as
+    /// `lookTo` does.
     public static fn billboard(position: Vector3, camera: Vector3, up: Vector3, forward: Vector3) -> Matrix4x4 {
-        let away = facing(position, camera, forward)
-        let right = up.cross(away).normalized()
+        let way = facing(position, camera, forward)
+        let away = way.isZero ? .unitZ : way
+        let right = rightward(of: away, up)
         return Matrix4x4(Vector4(right, 0), Vector4(away.cross(right), 0), Vector4(away, 0), Vector4(position, 1))
     }
 
@@ -178,9 +192,9 @@ extension Matrix4x4 {
     /// way it faces where the camera is along the axis.
     public static fn constrainedBillboard(position: Vector3, camera: Vector3, axis: Vector3, cameraForward: Vector3, objectForward: Vector3) -> Matrix4x4 {
         var away = facing(position, camera, cameraForward)
-        if axis.dot(away).abs() > billboardLimit {
+        if away.isZero || axis.dot(away).abs() > billboardLimit {
             away = objectForward
-            if axis.dot(away).abs() > billboardLimit {
+            if away.isZero || axis.dot(away).abs() > billboardLimit {
                 away = axis.z.abs() > billboardLimit ? .unitX : .forward
             }
         }
@@ -194,6 +208,43 @@ extension Matrix4x4 {
     // are a hundredth apart.
     static fn facing(_ position: Vector3, _ camera: Vector3, _ forward: Vector3) -> Vector3 {
         let away = position - camera
-        return away.lengthSquared < 0.0001 ? -forward : away.normalized()
+        return away.lengthSquared < 0.0001 ? (-forward).normalized() : away.normalized()
+    }
+
+    // The unit vector against a direction: +Z for a direction of zero.
+    static fn backward(from direction: Vector3) -> Vector3 => direction.isZero ? .unitZ : (-direction).normalized()
+
+    // The unit vector to the right of what has its back, of length 1, to
+    // there, and that way up.
+    static fn rightward(of back: Vector3, _ up: Vector3) -> Vector3 {
+        let right = up.cross(back)
+        let squared = right.lengthSquared
+        // Within half a degree of one line F32's rounding shows in the
+        // product; so it does in one of a very short `up`.
+        if unlikely(squared < 0.0001 * up.lengthSquared || squared < leastSquare) {
+            return rightwardAlong(back, up)
+        }
+
+        return right.normalized()
+    }
+
+    // The same where the two are near one line: in F64, whose product of two
+    // F32s is exact; and of another way up where they are in one but for
+    // the rounding of what they were made of.
+    @inline(never)
+    static fn rightwardAlong(_ back: Vector3, _ up: Vector3) -> Vector3 {
+        let (x, y, z) = (F64(up.x), F64(up.y), F64(up.z))
+        let (a, b, c) = (F64(back.x), F64(back.y), F64(back.z))
+        let (p, q, r) = (y * c - z * b, z * a - x * c, x * b - y * a)
+        let squared = p * p + q * q + r * r
+        if squared <= 1e-12 * (x * x + y * y + z * z) {
+            // What `up` nears as -Z is pitched to there; Y where it is Z
+            // that they are along.
+            let ahead = back.z.abs() > billboardLimit ? .unitY : back.dot(up) < 0 ? .unitZ : Vector3.forward
+            return ahead.cross(back).normalized()
+        }
+
+        let scale = 1 / squared.squareRoot()
+        return Vector3(F32(p * scale), F32(q * scale), F32(r * scale))
     }
 }

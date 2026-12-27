@@ -715,7 +715,17 @@ extension Parser {
 
     /// Whether the name here and the ':' after it label a loop or a 'do'.
     fn atTopLevelLabel() -> Bool {
-        let labeled = peekKind(2)
+        return isLoopLabel(0)
+    }
+
+    /// Whether what is at an offset labels a loop or a 'do', none of which
+    /// begins a value: 'outer: for'.
+    fn isLoopLabel(_ offset: Int) -> Bool {
+        if !SyntaxFacts.canName(peekKind(offset)) || peekKind(offset + 1) != .ColonToken {
+            return false
+        }
+
+        let labeled = peekKind(offset + 2)
         return labeled == .ForKeyword || labeled == .WhileKeyword || labeled == .RepeatKeyword || labeled == .DoKeyword
     }
 
@@ -1229,7 +1239,9 @@ extension Parser {
             }
         }
 
+        beforeAccessors = keyword?.isKind(.LetKeyword) != true
         let declarator = parseVariableDeclarator()
+        beforeAccessors = false
         var accessors: GreenNode? = none
         if at(.OpenBraceToken) {
             accessors = parseAccessorList()
@@ -1586,11 +1598,37 @@ extension Parser {
     }
 
     /// 'T: P', 'S.Element == T', or a predicate such as 'N > 0': a type
-    /// followed by ':' or '==' is a constraint, anything else an expression.
+    /// followed by ':', or by '==' and a type that ends the item, is a
+    /// constraint, anything else an expression: 'N == 4', 'N == M * 2'.
+    /// 'N == M' is a constraint too, of two values where the names are
+    /// value parameters'.
     fn parseWhereItem() -> GreenNode {
         let isConstraint = lookahead(.WhereConstraint, { parser in
+            let errors = parser.diagnostics.suppressedErrors
             _ = parser.withBracesSuppressed({ parser.parsePostfixType() })
-            return parser.currentKind == .ColonToken || parser.currentKind == .EqualsEqualsToken
+            if !parser.at(.EqualsEqualsToken) {
+                return parser.at(.ColonToken)
+            }
+
+            // '(N == 0) || N > 8', '4 == N'.
+            if parser.diagnostics.suppressedErrors != errors {
+                return false
+            }
+
+            _ = parser.eatToken()
+            let kind = parser.currentKind
+            if SyntaxFacts.isLiteral(kind) || kind == .MinusToken || kind == .BangToken {
+                return false
+            }
+
+            _ = parser.withBracesSuppressed({ parser.parseIntersectionType() })
+            // A type that is not one yet, 'T == ', is said to be missing;
+            // one in parentheses was meant as no type, '(M + 1)'.
+            if parser.diagnostics.suppressedErrors != errors {
+                return kind != .OpenParenToken
+            }
+
+            return parser.atStatementStart || !SyntaxFacts.isBinaryOperator(parser.currentKind) && !SyntaxFacts.isLiteral(parser.currentKind)
         })
 
         if isConstraint {
@@ -2003,11 +2041,14 @@ extension Parser {
     }
 
     /// A hole, by what a lookahead before read of it if one did: a hole's
-    /// text is lexed and parsed by itself, so what it gives does not depend
-    /// on who asks.
+    /// text is lexed and parsed by itself, so what it gives depends on who
+    /// asks only by how deep it is nested, which has one limit for the file.
+    /// Only what is read for good is read again for that: in a lookahead,
+    /// each of a hole in a hole in a hole would double the work.
     fn parseInterpolationHole(_ part: StringPart, _ raw: String, _ tokenTextStart: Int) -> GreenNode {
         let at = tokenTextStart + part.span.start
-        if let known = holes[at] {
+        if let known = holes[at], isLookingAhead || lookahead > 0 || known.holdsAt(nesting) {
+            noteDepth(of: known)
             for diagnostic in known.diagnostics {
                 diagnostics.add(diagnostic)
             }
@@ -2018,6 +2059,7 @@ extension Parser {
         }
 
         let hole = readHole(part, raw, tokenTextStart)
+        noteDepth(of: hole)
         for diagnostic in hole.diagnostics {
             diagnostics.add(diagnostic)
         }
@@ -2032,6 +2074,13 @@ extension Parser {
         return hole.node
     }
 
+    /// How deep a hole reached is how deep what it is in did.
+    fn noteDepth(of hole: ParsedHole) {
+        let reached = hole.deepest + (nesting - hole.nesting)
+        deepest = deepest > reached ? deepest : reached
+        tooDeepCount += hole.tooDeep ? 1 : 0
+    }
+
     fn readHole(_ part: StringPart, _ raw: String, _ tokenTextStart: Int) -> ParsedHole {
         // raw is '\(' + inner + ')', but an unterminated hole has no ')'.
         let rawCount = raw.utf8Count
@@ -2044,6 +2093,8 @@ extension Parser {
 
         let innerParser = Parser.over(inner, options)
         innerParser.inHole = true
+        innerParser.nesting = nesting + 1
+        innerParser.isLookingAhead = isLookingAhead || lookahead > 0
         let expression = innerParser.parseExpression()
         readAgain += innerParser.tokens.count + innerParser.readAgain
         var reported: SableDiagnostic[] = []
@@ -2093,6 +2144,6 @@ extension Parser {
         let openToken = Tokens.make(.InterpolationStartToken, openText, [], [])
         let close = terminated ? Tokens.make(.InterpolationEndToken, ")", closeLeading, []) : Tokens.missing(.InterpolationEndToken, leading: closeLeading)
         let node = InterpolationSyntax.make(openToken: openToken, expression: expression, formatToken: format, closeToken: close)
-        return ParsedHole(node: node, diagnostics: reported)
+        return ParsedHole(node: node, diagnostics: reported, nesting: nesting, deepest: innerParser.deepest, tooDeep: innerParser.tooDeepCount > 0)
     }
 }

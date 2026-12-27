@@ -18,6 +18,7 @@ import Sable.Text
 /// written, and the values in it by offset.
 final class RawBlock {
     let start: Int
+    let size: Int
     var bytes: U8[]
     var written: Bool[]
     var values: Dictionary<Int, (type: SilType, value: AnyValue)> = [:]
@@ -25,11 +26,12 @@ final class RawBlock {
 
     init(_ start: Int, _ size: Int) {
         self.start = start
+        self.size = size
         self.bytes = U8[](repeating: 0, count: size)
         self.written = Bool[](repeating: false, count: size)
     }
 
-    /// The bytes it takes, about: until it is removed, as one freed is kept
+    /// The bytes it takes, about: one freed is kept without what was in it,
     /// to know a use of it by.
     var room: Int => 64 + 2 * bytes.count
 
@@ -113,6 +115,17 @@ extension SilInterpreter {
         rawStarts.remove(at: index)
         memory -= block.room
         return block
+    }
+
+    /// A block's end: what was in it is let go of, and where it was is
+    /// known, so that a use of it after is told as one.
+    fn endRawBlock(_ block: RawBlock) {
+        memory -= block.room
+        block.freed = true
+        block.values = [:]
+        block.bytes = []
+        block.written = []
+        memory += block.room
     }
 
     fn lend(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
@@ -239,8 +252,7 @@ extension SilInterpreter {
             }
         }
 
-        block.freed = true
-        block.values = [:]
+        endRawBlock(block)
     }
 
     fn rawBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
@@ -735,8 +747,13 @@ extension SilInterpreter {
             throw SilTrap("freeing 0x\(SilInterpreter.hex(address)) twice")
         }
 
-        block.freed = true
-        block.values = [:]
+        // What is lent is a variable's or an array's own: natively no
+        // allocation starts there either.
+        if loans.contains(where: { $0.block.map { $0 === block } ?? false }) {
+            throw SilTrap("freeing 0x\(SilInterpreter.hex(address)), which no allocation starts at")
+        }
+
+        endRawBlock(block)
     }
 
     /// A lock or a condition, interpreted: one thread runs every task here,
@@ -759,9 +776,7 @@ extension SilInterpreter {
             case "lock_free" => {
                 let handle = SilInterpreter.integer(operands[0])
                 locks.remove(handle)
-                let block = rawBlocks[handle - lockRoom]!
-                block.freed = true
-                block.values = [:]
+                endRawBlock(rawBlocks[handle - lockRoom]!)
                 return none
             }
 
@@ -867,12 +882,12 @@ extension SilInterpreter {
         }
 
         let at = address - block.start
-        if at + count > block.bytes.count {
+        if at + count > block.size {
             if addressed[address] != none {
                 throw SilTrap("memory is read or written at 0x\(SilInterpreter.hex(address)), the address of an object, a function or a type's metadata, \(SilInterpreter.noBytes)")
             }
 
-            throw SilTrap("\(count) bytes at 0x\(SilInterpreter.hex(address)) run past the end of its allocation of \(block.bytes.count)")
+            throw SilTrap("\(count) bytes at 0x\(SilInterpreter.hex(address)) run past the end of its allocation of \(block.size)")
         }
 
         return (block, at)

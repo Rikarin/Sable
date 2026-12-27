@@ -14,21 +14,22 @@ struct MlKemScheme {
     /// The bytes of the encryption key's part of a private key: ŝ.
     var secretBytes: Int => 384 * rank
 
-    /// The matrix Â, or its transpose, of ρ: rank² transforms at an address.
-    fn expand(_ matrix: Int, _ rho: U8[:], transposed: Bool) {
-        var i = 0
-        while i < rank {
-            var j = 0
-            while j < rank {
-                unsafe {
-                    mlKemSampleNtt(matrix + (i * rank + j) * mlKemPolynomialBytes, rho, transposed ? i : j, transposed ? j : i)
-                }
+    /// The bytes of work 'encrypt' needs, and 'decrypt', which needs fewer.
+    var workBytes: Int => (rank * rank + 3 * rank + 2) * mlKemPolynomialBytes + samplingBytes
 
-                j += 1
+    /// The matrix Â, or its transpose, of ρ at an address: rank² transforms
+    /// at another.
+    unsafe fn expand(_ matrix: Int, _ rho: Int, transposed: Bool, sponge: Int) {
+        let rank = rank
+        sampleTransforms(matrix, count: rank * rank, rho, work: sponge, place: { index in
+            let row = (index / rank) unchecked as U32
+            let column = (index % rank) unchecked as U32
+            return transposed ? row | (column << 8) : column | (row << 8)
+        }, accept: { poly, block, held in
+            unsafe {
+                mlKemAccept(poly, block, held)
             }
-
-            i += 1
-        }
+        })
     }
 
     /// ML-KEM.KeyGen_internal (Algorithm 16) of d and z, 64 bytes at an
@@ -36,39 +37,31 @@ struct MlKemScheme {
     /// key is in it.
     fn generate(_ seed: Int) -> SecretMemory {
         let key = SecretMemory(count: set.expandedKeyByteCount)
-        let polynomials = rank * rank + 3 * rank
-        let work = SecretMemory(count: polynomials * mlKemPolynomialBytes)
+        let work = SecretMemory(count: (rank * rank + 3 * rank) * mlKemPolynomialBytes + samplingBytes + 64)
         let matrix = work.address
         let secret = matrix + rank * rank * mlKemPolynomialBytes
         let noise = secret + rank * mlKemPolynomialBytes
         let product = noise + rank * mlKemPolynomialBytes
-        var input = secretArray(capacity: 33)
-        unsafe {
-            appendBytes(to: &input, from: seed, count: 32)
-        }
+        let sponge = product + rank * mlKemPolynomialBytes
+        let publicKey = key.address + secretBytes
+        let rho = publicKey + 384 * rank
 
-        input.append(rank unchecked as U8)
-        // ρ and the noise's seed σ. No name is given to the slice that is σ:
-        // the array is zeroed in place only while nothing else holds it.
-        var expanded = Sha3_512.hash(input).bytes
-        input.zeroSecurely()
-        let rho = expanded[..<32].toArray()
-        expand(matrix, rho, transposed: false)
-        var encoded = secretArray(capacity: secretBytes)
-        var publicKey: U8[] = []
-        publicKey.reserveCapacity(set.publicKeyByteCount)
+        // ρ and the noise's seed σ.
+        let expanded = sponge + samplingBytes
+        let sigma = expanded + 32
         unsafe {
+            var hash = WorkSponge(at: sponge, rate: 72)
+            hash.absorb(seed, count: 32)
+            hash.absorb(byte: rank unchecked as U8)
+            hash.finish(suffix: 0x06)
+            hash.read(to: expanded, count: 64)
+            NativeMemory.copy(from: RawPtr<U8>(address: expanded), to: RawPtr<U8>(address: rho), byteCount: 32)
+            expand(matrix, rho, transposed: false, sponge: sponge)
             var i = 0
-            while i < rank {
-                mlKemSampleNoise(secret + i * mlKemPolynomialBytes, expanded[32...], i, eta: set.eta1)
-                mlKemNtt(secret + i * mlKemPolynomialBytes)
-                i += 1
-            }
-
-            i = 0
-            while i < rank {
-                mlKemSampleNoise(noise + i * mlKemPolynomialBytes, expanded[32...], rank + i, eta: set.eta1)
-                mlKemNtt(noise + i * mlKemPolynomialBytes)
+            while i < 2 * rank {
+                let row = secret + i * mlKemPolynomialBytes
+                mlKemSampleNoise(row, sigma, i, eta: set.eta1, sponge: sponge)
+                mlKemNtt(row)
                 i += 1
             }
 
@@ -77,22 +70,18 @@ struct MlKemScheme {
                 let t = product + i * mlKemPolynomialBytes
                 mlKemDot(t, matrix + i * rank * mlKemPolynomialBytes, secret, rank: rank)
                 mlKemToMontgomery(t)
-                mlKemAdd(t, t, noise + i * mlKemPolynomialBytes)
+                mlKemAdd(t, noise + i * mlKemPolynomialBytes)
                 mlKemReduce(t)
-                mlKemEncode12(t, into: &publicKey)
-                mlKemEncode12(secret + i * mlKemPolynomialBytes, into: &encoded)
+                mlKemEncode12(t, to: publicKey + 384 * i)
+                mlKemEncode12(secret + i * mlKemPolynomialBytes, to: key.address + 384 * i)
                 i += 1
             }
 
-            publicKey.append(contentsOf: rho)
-            store(encoded, at: key.address)
-            store(publicKey, at: key.address + secretBytes)
-            store(Sha3_256.hash(publicKey).bytes, at: key.address + secretBytes + publicKey.count)
-            NativeMemory.copy(from: RawPtr<U8>(address: seed + 32), to: RawPtr<U8>(address: key.address + secretBytes + publicKey.count + 32), byteCount: 32)
+            let end = publicKey + set.publicKeyByteCount
+            WorkSponge.hash(at: sponge, rate: 136, suffix: 0x06, (publicKey, set.publicKeyByteCount), to: end, count: 32)
+            NativeMemory.copy(from: RawPtr<U8>(address: seed + 32), to: RawPtr<U8>(address: end + 32), byteCount: 32)
         }
 
-        encoded.zeroSecurely()
-        expanded.zeroSecurely()
         return key
     }
 
@@ -108,125 +97,114 @@ struct MlKemScheme {
             work.done()
         }
 
-        var i = 0
-        while i < rank {
-            unsafe {
-                if mlKemDecode12(work.address, bytes, at: 384 * i) != 0 {
-                    return false
+        return bytes.withPointer { first in
+            var i = 0
+            while i < rank {
+                unsafe {
+                    if mlKemDecode12(work.address, first.address + 384 * i) != 0 {
+                        return false
+                    }
                 }
+
+                i += 1
             }
 
-            i += 1
+            return true
         }
-
-        return true
     }
 
-    /// K-PKE.Encrypt (Algorithm 14): the ciphertext of the 32 bytes of a
-    /// message at an address with the 32 of randomness after them.
-    fn encrypt(_ publicKey: U8[:], _ message: Int) -> U8[] {
-        let polynomials = rank * rank + 3 * rank + 3
-        let work = SecretMemory(count: polynomials * mlKemPolynomialBytes)
-        let matrix = work.address
+    /// K-PKE.Encrypt (Algorithm 14) with the public key at an address: the
+    /// ciphertext of the 32 bytes of a message at another with the 32 of
+    /// randomness after them, written at a third; 'workBytes' to work in.
+    unsafe fn encrypt(_ publicKey: Int, _ message: Int, to ciphertext: Int, work: Int) {
+        let matrix = work
         let t = matrix + rank * rank * mlKemPolynomialBytes
         let y = t + rank * mlKemPolynomialBytes
         let u = y + rank * mlKemPolynomialBytes
         let v = u + rank * mlKemPolynomialBytes
         let noise = v + mlKemPolynomialBytes
-        let mu = noise + mlKemPolynomialBytes
-        var randomness: U8[] = []
-        unsafe {
-            appendBytes(to: &randomness, from: message + 32, count: 32)
+        let sponge = noise + mlKemPolynomialBytes
+        let randomness = message + 32
+        expand(matrix, publicKey + secretBytes, transposed: true, sponge: sponge)
+        var i = 0
+        while i < rank {
+            let row = y + i * mlKemPolynomialBytes
+            _ = mlKemDecode12(t + i * mlKemPolynomialBytes, publicKey + 384 * i)
+            mlKemSampleNoise(row, randomness, i, eta: set.eta1, sponge: sponge)
+            mlKemNtt(row)
+            i += 1
         }
 
-        let rho = publicKey[secretBytes...]
-        expand(matrix, rho, transposed: true)
-        var ciphertext: U8[] = []
-        ciphertext.reserveCapacity(set.ciphertextByteCount)
-        unsafe {
-            var i = 0
-            while i < rank {
-                _ = mlKemDecode12(t + i * mlKemPolynomialBytes, publicKey, at: 384 * i)
-                mlKemSampleNoise(y + i * mlKemPolynomialBytes, randomness, i, eta: set.eta1)
-                mlKemNtt(y + i * mlKemPolynomialBytes)
-                i += 1
-            }
-
-            i = 0
-            while i < rank {
-                let row = u + i * mlKemPolynomialBytes
-                mlKemDot(row, matrix + i * rank * mlKemPolynomialBytes, y, rank: rank)
-                mlKemInverseNtt(row)
-                mlKemSampleNoise(noise, randomness, rank + i, eta: 2)
-                mlKemAdd(row, row, noise)
-                mlKemReduce(row)
-                mlKemCompressInto(row, set.compressionU, &ciphertext)
-                i += 1
-            }
-
-            mlKemDot(v, t, y, rank: rank)
-            mlKemInverseNtt(v)
-            mlKemSampleNoise(noise, randomness, 2 * rank, eta: 2)
-            mlKemAdd(v, v, noise)
-            mlKemFromMessage(mu, message)
-            mlKemAdd(v, v, mu)
-            mlKemReduce(v)
-            mlKemCompressInto(v, set.compressionV, &ciphertext)
+        let du = set.compressionU
+        i = 0
+        while i < rank {
+            let row = u + i * mlKemPolynomialBytes
+            mlKemDot(row, matrix + i * rank * mlKemPolynomialBytes, y, rank: rank)
+            mlKemInverseNtt(row)
+            mlKemSampleNoise(noise, randomness, rank + i, eta: 2, sponge: sponge)
+            mlKemAdd(row, noise)
+            mlKemReduce(row)
+            mlKemCompressInto(row, du, to: ciphertext + 32 * du * i)
+            i += 1
         }
 
-        randomness.zeroSecurely()
-        return ciphertext
+        mlKemDot(v, t, y, rank: rank)
+        mlKemInverseNtt(v)
+        mlKemSampleNoise(noise, randomness, 2 * rank, eta: 2, sponge: sponge)
+        mlKemAdd(v, noise)
+        mlKemAddMessage(v, message)
+        mlKemReduce(v)
+        mlKemCompressInto(v, set.compressionV, to: ciphertext + 32 * du * rank)
     }
 
-    /// K-PKE.Decrypt (Algorithm 15) with the private key at an address: the
-    /// message, 32 bytes written at another.
-    fn decrypt(_ key: Int, _ ciphertext: U8[:], to message: Int) {
-        let work = SecretMemory(count: (2 * rank + 2) * mlKemPolynomialBytes)
-        let secret = work.address
+    /// K-PKE.Decrypt (Algorithm 15) with the private key and the ciphertext
+    /// at addresses: the message, 32 bytes written at another.
+    unsafe fn decrypt(_ key: Int, _ ciphertext: Int, to message: Int, work: Int) {
+        let secret = work
         let u = secret + rank * mlKemPolynomialBytes
         let v = u + rank * mlKemPolynomialBytes
         let w = v + mlKemPolynomialBytes
-        var encoded: U8[] = []
-        unsafe {
-            appendBytes(to: &encoded, from: key, count: secretBytes)
-            let du = set.compressionU
-            var i = 0
-            while i < rank {
-                _ = mlKemDecode12(secret + i * mlKemPolynomialBytes, encoded, at: 384 * i)
-                mlKemDecompress(u + i * mlKemPolynomialBytes, ciphertext, at: 32 * du * i, du)
-                mlKemNtt(u + i * mlKemPolynomialBytes)
-                i += 1
-            }
-
-            mlKemDecompress(v, ciphertext, at: 32 * du * rank, set.compressionV)
-            mlKemDot(w, secret, u, rank: rank)
-            mlKemInverseNtt(w)
-            mlKemSubtract(w, v, w)
-            mlKemReduce(w)
-            mlKemToMessage(message, w)
+        let du = set.compressionU
+        var i = 0
+        while i < rank {
+            _ = mlKemDecode12(secret + i * mlKemPolynomialBytes, key + 384 * i)
+            mlKemDecompress(u + i * mlKemPolynomialBytes, ciphertext + 32 * du * i, du)
+            mlKemNtt(u + i * mlKemPolynomialBytes)
+            i += 1
         }
 
-        encoded.zeroSecurely()
+        mlKemDecompress(v, ciphertext + 32 * du * rank, set.compressionV)
+        mlKemDot(w, secret, u, rank: rank)
+        mlKemInverseNtt(w)
+        mlKemSubtract(from: v, w)
+        mlKemReduce(w)
+        mlKemToMessage(message, w)
     }
 
     /// ML-KEM.Encaps_internal (Algorithm 17) of the 32 bytes of m: the shared
     /// secret and the ciphertext.
     fn encapsulate(_ publicKey: U8[:], _ m: U8[:]) -> (SymmetricKey, U8[]) {
-        var input = secretArray(capacity: 64)
-        input.append(contentsOf: m)
-        input.append(contentsOf: Sha3_256.hash(publicKey).bytes)
-        var keyAndRandomness = Sha3_512.hash(input).bytes
-        input.zeroSecurely()
-        let work = SecretMemory(count: 64)
+        let work = SecretMemory(count: workBytes + 96)
         let secret = SecretMemory(count: 32)
-        unsafe {
-            store(m, at: work.address)
-            store(keyAndRandomness[32...], at: work.address + 32)
-            store(keyAndRandomness[..<32], at: secret.address)
+        var ciphertext = U8[](repeating: 0, count: set.ciphertextByteCount)
+
+        // m, then K and r, of which r is after the message 'encrypt' takes.
+        let message = work.address + workBytes
+        let sponge = work.address
+        ciphertext.withMutablePointer { to in
+            publicKey.withPointer { key in
+                unsafe {
+                    store(m, at: message)
+                    WorkSponge.hash(at: sponge, rate: 136, suffix: 0x06, (key.address, publicKey.count), to: message + 32, count: 32)
+                    WorkSponge.hash(at: sponge, rate: 72, suffix: 0x06, (message, 64), to: message + 32, count: 64)
+                    NativeMemory.copy(from: RawPtr<U8>(address: message + 32), to: RawPtr<U8>(address: secret.address), byteCount: 32)
+                    NativeMemory.copy(from: RawPtr<U8>(address: message + 64), to: RawPtr<U8>(address: message + 32), byteCount: 32)
+                    encrypt(key.address, message, to: to.address, work: work.address)
+                }
+            }
         }
 
-        keyAndRandomness.zeroSecurely()
-        return (SymmetricKey(memory: secret), encrypt(publicKey, work.address))
+        return (SymmetricKey(memory: secret), ciphertext)
     }
 
     /// ML-KEM.Decaps_internal (Algorithm 18), with implicit rejection: of a
@@ -234,51 +212,36 @@ struct MlKemScheme {
     /// secret of z and the ciphertext, which no one without the key knows
     /// either; which it was is not told, by a result or by the time taken.
     fn decapsulate(_ key: SecretMemory, _ ciphertext: U8[:]) -> SymmetricKey {
-        let publicKeyAt = key.address + secretBytes
-        let publicKey = key.bytes(from: secretBytes, count: set.publicKeyByteCount)
-        let work = SecretMemory(count: 64)
-        decrypt(key.address, ciphertext, to: work.address)
-        var input = secretArray(capacity: 64)
-        unsafe {
-            appendBytes(to: &input, from: work.address, count: 32)
-            appendBytes(to: &input, from: publicKeyAt + set.publicKeyByteCount, count: 32)
-        }
-
-        var keyAndRandomness = Sha3_512.hash(input).bytes
-        input.zeroSecurely()
-        unsafe {
-            store(keyAndRandomness[32...], at: work.address + 32)
-        }
-
-        let again = encrypt(publicKey, work.address)
-        var rejection = Shake256()
-        var z = key.bytes(from: secretBytes + set.publicKeyByteCount + 32, count: 32)
-        rejection.update(z)
-        z.zeroSecurely()
-        rejection.update(ciphertext)
-        var rejected = rejection.finalize(count: 32)
-
-        // All ones where the ciphertexts are the same.
-        var difference: U32 = 0
-        var i = 0
-        while i < ciphertext.count {
-            difference = blackBox(difference | U32(ciphertext[i] ^ again[i]))
-            i += 1
-        }
-
-        let same = U8((Native.barrier(U64(difference) &- 1) >> 63) unchecked as U8) &* 0xFF
+        let publicKey = key.address + secretBytes
+        let hash = publicKey + set.publicKeyByteCount
+        let z = hash + 32
+        let count = ciphertext.count
+        let work = SecretMemory(count: workBytes + 96 + 32 + count)
         let secret = SecretMemory(count: 32)
-        i = 0
-        while i < 32 {
+        let sponge = work.address
+        let message = work.address + workBytes
+        let rejected = message + 96
+        let again = rejected + 32
+        ciphertext.withPointer { given in
             unsafe {
-                store8((keyAndRandomness[i] & same) | (rejected[i] & ~same), secret.address &+ i)
-            }
+                decrypt(key.address, given.address, to: message, work: work.address)
+                WorkSponge.hash(at: sponge, rate: 72, suffix: 0x06, (message, 32), (hash, 32), to: message + 32, count: 64)
+                NativeMemory.copy(from: RawPtr<U8>(address: message + 32), to: RawPtr<U8>(address: secret.address), byteCount: 32)
+                NativeMemory.copy(from: RawPtr<U8>(address: message + 64), to: RawPtr<U8>(address: message + 32), byteCount: 32)
+                encrypt(publicKey, message, to: again, work: work.address)
+                WorkSponge.hash(at: sponge, rate: 136, suffix: 0x1F, (z, 32), (given.address, count), to: rejected, count: 32)
 
-            i += 1
+                // All ones where the ciphertexts, of a multiple of 32 bytes,
+                // are the same.
+                let same = ~differenceMask(given.address, again, count: count)
+                var i = 0
+                while i < 32 {
+                    store64((load64(secret.address &+ i) & same) | (load64(rejected &+ i) & ~same), secret.address &+ i)
+                    i += 8
+                }
+            }
         }
 
-        keyAndRandomness.zeroSecurely()
-        rejected.zeroSecurely()
         return SymmetricKey(memory: secret)
     }
 }

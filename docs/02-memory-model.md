@@ -399,7 +399,9 @@ meanwhile, `s = .Closed` in the arm, once no name that is lent part of the old
 one is used after it (S3062).
 `move t.0` takes one element, and the others stay usable. `t.0.n` and
 `look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
-A class and a closure share theirs, so it is lent out of them and never taken.
+A class and a closure share theirs, so it is lent out of them and never taken:
+an optional field gives its value away with `file.take()`, which leaves none
+there, or `file.replace(with: other)`.
 An `any P` may be copied, and what it holds with it, so a `@noncopy` value
 cannot be one, nor an `any Error`; a `some P` can have it. A test only borrows:
 `f is any P` and `f is P` answer whether `f`'s type conforms, and `f` keeps its
@@ -413,9 +415,12 @@ gives out an element the array keeps (`first`, `filter`, `sorted`, `toArray`,
 ...) is an error where it is used (S3058); `removeLast()` and `remove(at:)` take
 an element out. Those that put them in another place move them, and destroy
 none: `swapAt`, `reverse`, `rotate`, `insert(_:at:)`, which takes the element it
-is given, and `sort`, which compares the elements where they are and moves them
-once their order is known, so a comparison that throws leaves the array as it
-was.
+is given, `shrinkToFit()`, `makeHeap`, `pushHeap`, `popHeap`, `selectNth` and
+`partialSort`, and `sort`, which compares the elements where they are and moves
+them once their order is known, so a comparison that throws leaves the array as
+it was. `drain(_:)` moves a range out, into the array it gives, and
+`removeAll(where:)`, `retain(where:)` and `replaceSubrange(_:with:)`, which moves
+the elements of the array it is given in, end those they take out.
 
 A slice of them, `files[0..<2]`, may be kept, read, gone over and copied: it
 shares the array's buffer, and the elements end once, with whichever of the two
@@ -587,9 +592,15 @@ each part once, and an access begins after all of it:
    index out of range trap here, once the arguments are evaluated.
 3. The call runs, and the accesses end.
 
+A subscript that is read is such a call, and its base a value: in `items[f()]`
+`items` is read before `f` is called. Where `f` adds to that array, or stores in
+it, the element is that of the array as it was, and the index of the one just
+added traps. `let i = f()` on a line before reads the new one.
+
 An assignment is the same: the target's objects and indices, the right side,
 then the place, which is stored to. A compound one reads the place after the
-right side as well.
+right side as well. So `items[f()] = x` and `items[f()] += 1`, whose target is a
+place, find the element in the array that `f` leaves.
 
 A place reached through `?.` is asked for its value before anything after the
 `?.` is evaluated: `o?.give(f())` and `d[k]?.append(f())` do not call `f` where

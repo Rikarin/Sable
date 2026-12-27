@@ -451,6 +451,7 @@ typedef struct SableTypeMetadata {
     int64_t argument_count;
     SableRef arguments; // SableRef[]: each const SableTypeMetadata *
     SableRef object;    // const SableMetadata *: a class's object metadata: its vtable, its superclass's; else null
+    SableRef entry;     // const SableTypeEntry *: in a program of units, so that the linker keeps it with the type (metadata.c); else null
 } SableTypeMetadata;
 
 // What a counted object is (docs/06 §6.2): how to destroy what it holds,
@@ -566,6 +567,25 @@ typedef struct SableTableRecord {
 } SableTableRecord;
 
 static SableRegistry registered_tables = { NULL, sizeof(SableTableRecord) };
+
+// What is registered of a type a program built in units has left (metadata.c).
+enum {
+    SABLE_REGISTERS_TABLE = 0,           // const SableWitnessTable *
+    SABLE_REGISTERS_DESCRIBER = 1,       // SableDescriber
+    SABLE_REGISTERS_DEBUG_DESCRIBER = 2, // SableDescriber
+    SABLE_REGISTERS_ERASER = 3,          // SableErrorEraser
+    SABLE_REGISTERS_BOXER = 4,           // SableBoxer
+    SABLE_REGISTERS_RECONVENER = 5,      // SableReconvener
+    SABLE_REGISTERS_CASTER = 6,          // SableCaster
+    SABLE_REGISTERS_TEMPLATE = 7,        // const SableGenericRecord *: its table
+    SABLE_REGISTERS_DEINIT = 8,          // const SableGenericRecord *: its function
+    SABLE_REGISTERS_KEPT = 9,            // const SableTypeMetadata *: nothing to register, named for the linker
+};
+
+// What a type nothing was made for is given: Windows' objects have no weak
+// definition of their own.
+extern const int64_t sable_nothing_registered;
+const int64_t sable_nothing_registered = 0;
 
 void sable_register_witness_table(const SableTypeMetadata *type, const SableWitnessTable *table) {
     registry_add(&registered_tables, &(SableTableRecord){ .type = type, .table = table });

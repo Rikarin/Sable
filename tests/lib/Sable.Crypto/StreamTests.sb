@@ -112,3 +112,118 @@ fn aReadersKmacIsThatOfItsBytes() async throws {
     expect(try await Kmac256.isValid(long.bytes, reading: AsyncTrickle(message()), using: key, customization: customization))
     expect(!(try await Kmac256.isValid(short.bytes, reading: AsyncTrickle(message()), using: key, customization: customization)))
 }
+
+/// Where a reader was told to put its bytes, for a test to look at what is
+/// there once it is over.
+@immutable
+final class Place: Sendable {
+    let address: Atomic<Int> = Atomic(0)
+
+    /// How many of the ones read are still at the place, but for the first,
+    /// where the heap writes what it needs of free memory. The array read
+    /// into is gone, and one as long is made until it is the memory that had;
+    /// none if it never is.
+    fn left() -> Int? {
+        var held: (U8[])[] = []
+        for _ in 0..<64 {
+            var made: U8[] = []
+            made.reserveCapacity(65536)
+            let at = made.withPointer { (p) in p.address }
+            if at == address.load() {
+                var found = 0
+                unsafe {
+                    for i in 64..<300 {
+                        found += RawPtr<U8>(address: at).load(at: i) == 1 ? 1 : 0
+                    }
+                }
+
+                return found
+            }
+
+            held.append(made)
+        }
+
+        return none
+    }
+}
+
+/// Gives 300 bytes of ones, and then its end or an error.
+struct Placed: Reader {
+    let place: Place
+    var gave: Bool = false
+    let fails: Bool
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        place.address.store(buffer.withPointer { (p) in p.address })
+        if gave {
+            if fails {
+                throw .UnexpectedEof
+            }
+
+            return 0
+        }
+
+        gave = true
+        buffer[0..<300] = U8[](repeating: 1, count: 300)
+        return 300
+    }
+}
+
+/// The same of a task's.
+final class AsyncPlaced: AsyncReader {
+    let place: Place
+    let gave: Atomic<Bool>
+    let fails: Bool
+
+    init(_ place: Place, fails: Bool) {
+        self.place = place
+        self.fails = fails
+        gave = Atomic(false)
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return []
+    }
+
+    fn read(into buffer: inout U8[:]) async throws(IoError) -> Int {
+        await Task.yield()
+        place.address.store(buffer.withPointer { (p) in p.address })
+        if gave.exchange(true) {
+            if fails {
+                throw .UnexpectedEof
+            }
+
+            return 0
+        }
+
+        buffer[0..<300] = U8[](repeating: 1, count: 300)
+        return 300
+    }
+}
+
+// What is authenticated may be a secret, and what it was read into is
+// zeroed, after an error too.
+@test(arguments: [false, true])
+fn whatAReaderWasReadIntoIsZeroed(_ fails: Bool) async {
+    let place = Place()
+    var reader = Placed(place: place, fails: fails)
+    _ = try? Sha256.hash(reading: &reader)
+    expect((place.left() ?? 0) == 0, "Sha256")
+    reader = Placed(place: place, fails: fails)
+    _ = try? Hmac<Sha256>.authenticationCode(reading: &reader, using: key)
+    expect((place.left() ?? 0) == 0, "Hmac")
+    reader = Placed(place: place, fails: fails)
+    _ = try? Kmac128.isValid([], reading: &reader, using: key)
+    expect((place.left() ?? 0) == 0, "Kmac128")
+    reader = Placed(place: place, fails: fails)
+    _ = try? Kmac256.isValid([], reading: &reader, using: key)
+    expect((place.left() ?? 0) == 0, "Kmac256")
+    _ = try? await Sha256.hash(reading: AsyncPlaced(place, fails: fails))
+    expect((place.left() ?? 0) == 0, "Sha256, of a task")
+    _ = try? await Hmac<Sha256>.authenticationCode(reading: AsyncPlaced(place, fails: fails), using: key)
+    expect((place.left() ?? 0) == 0, "Hmac, of a task")
+    _ = try? await Kmac128.isValid([], reading: AsyncPlaced(place, fails: fails), using: key)
+    expect((place.left() ?? 0) == 0, "Kmac128, of a task")
+    _ = try? await Kmac256.isValid([], reading: AsyncPlaced(place, fails: fails), using: key)
+    expect((place.left() ?? 0) == 0, "Kmac256, of a task")
+}

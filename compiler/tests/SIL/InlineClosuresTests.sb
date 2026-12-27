@@ -194,3 +194,59 @@ fn aClosureAnotherHeldGoesOnceThatOneHasGone() {
     expectExact(uses, function)
     expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
 }
+
+/// A closure whose code calls another that may throw, both inlined: the
+/// block for what the second might have thrown came with the first's code,
+/// and goes, as nothing leads to it. Left there, it failed verification
+/// after the pass (`SABLE_VERIFY_PASSES=1`, #2353).
+@test
+fn theErrorBlockOfAnInlinedClosuresCallGoes() throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil_class Message$context { value: $Int }
+        sil_struct M.Odd { code: $Int }
+
+        sil @inner : $(Object) throws(M.Odd) -> Int {
+        bb0(%0 : $Object):
+          %1 = unchecked_ref_cast %0 : $Message$context
+          %2 = ref_element_addr %1, #value
+          %3 = load [trivial] %2
+          return %3
+        }
+
+        sil @outer : $(Object) -> Int {
+        bb0(%0 : $Object):
+          %1 = function_ref @inner : $(Object) throws(M.Odd) -> Int
+          %2 = alloc_ref $Message$context
+          %3 = ref_element_addr %2, #value
+          %4 = integer_literal $Int, 3
+          store %4 to [init] %3
+          %5 = partial_apply %1(%2) : $@thick () throws(M.Odd) -> Int
+          try_apply %5() : $Int, normal bb1, error bb2
+        bb1(%6 : $Int):
+          destroy_value %5
+          return %6
+        bb2(%7 : $M.Odd):
+          destroy_value %5
+          %8 = struct_extract %7, #code
+          return %8
+        }
+
+        sil @f : $() -> Int {
+        bb0:
+          %0 = function_ref @outer : $(Object) -> Int
+          %1 = alloc_ref $Message$context
+          %2 = ref_element_addr %1, #value
+          %3 = integer_literal $Int, 1
+          store %3 to [init] %2
+          %4 = partial_apply %0(%1) : $@thick () -> Int
+          %5 = apply %4() : $Int
+          destroy_value %4
+          return %5
+        }
+        """)
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    let function = require(silModule.find("f"))
+    InlineClosures().run(function)
+    expect(count(function, { $0 is PartialApplyInst || $0 is TryApplyInst }) == 0, SilPrinter.print(silModule))
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+}

@@ -909,14 +909,24 @@ public final class VersionLoops: SilFunctionPass {
     /// the loop ran fewer than 2^31 times and the total started below 2^62,
     /// no partial sum can have overflowed. Of a total of n bits the same
     /// holds with 2^(n/2-2), 2^(n/2-1) and 2^(n-2): 2^14, 2^15 and 2^30 of an
-    /// I32. A total added to in an arm is one too, the arms meeting with it
-    /// added to one way and as it was the other: a filter's total, written
-    /// out. Otherwise, or when anything overflowed, the loop as written runs
-    /// again from its start: it has done nothing to undo, and finds the
-    /// overflow, if there is one, as it always did.
+    /// I32. How often it runs and where the total starts are known before
+    /// the loop, and tested there: an Int's with what else picks the copy.
+    /// The copy of a loop with a narrower total runs in parts of fewer turns
+    /// than that (#2340), each of which tests where the total starts it: a
+    /// long list adds up as fast as a short one. An I8's parts would be of 7
+    /// turns, and it gets no such copy. A total added to in an arm is one
+    /// too, the arms meeting with it added to one way and as it was the
+    /// other: a filter's total, written out. Otherwise, or when anything
+    /// overflowed, the loop as written runs again from its start: it has
+    /// done nothing to undo, and finds the overflow, if there is one, as it
+    /// always did. Gone on with from the part instead, it would start from
+    /// values LLVM does not know, and a loop of a few turns, which is that
+    /// one alone, took 1.6 times as long.
     ///
-    /// Returns what the preheader passes the header's new arguments; empty
-    /// when nothing changed.
+    /// Returns what the preheader passes the header's new arguments, empty
+    /// when nothing changed; the block to go to with the header's others
+    /// instead, where the copy runs in parts; and what must hold for the
+    /// copy to be entered, where the totals ask something.
     static fn deferOverflow(
         _ function: SilFunction,
         _ header: SilBlock,
@@ -929,9 +939,9 @@ public final class VersionLoops: SilFunctionPass {
         _ limit: SilValue,
         _ descending: Bool,
         _ before: @escaping (SilInstruction) -> SilInstruction
-    ) -> SilValue[] {
+    ) -> (passed: SilValue[], parts: SilBlock?, holds: SilValue?) {
         guard let plan = VersionLoops.plan(header, body, first, index, { $0.inBounds }), !plan.sites.isEmpty else {
-            return []
+            return (passed: [], parts: none, holds: none)
         }
 
         let arms = plan.arms
@@ -1174,6 +1184,11 @@ public final class VersionLoops: SilFunctionPass {
             return instruction
         }
 
+        // The copy's test leaves by the block that asks, once all it was handed is known.
+        fn leave() {
+            header.instructions[header.instructions.count - 1] = SilEdit.placed(VersionLoops.leaving(test, descending, check, []), header, test.location)
+        }
+
         // Whether an operation overflowed, from its running 'or': an addition's or a subtraction's sign, a
         // multiplication's bits at all. The site wraps by now.
         fn overflowed(_ site: BuiltinInst, _ bits: SilValue) -> SilValue {
@@ -1241,40 +1256,104 @@ public final class VersionLoops: SilFunctionPass {
                 alsoIf(overflowed(each.site, each.first))
             }
 
-            // Fewer turns than 2^31 for an Int total, 2^15 for an I32, and a start within 2^62 or 2^30 either way.
-            if !totals.isEmpty {
-                // Counting down, the turns are one more than 'start - limit'.
-                let trips = add(BuiltinInst("wrapping_sub_Int", .int, descending ? [start, limit] : [limit, start]))
-                var fewest = Int.max
-                for t in totals {
-                    let b = VersionLoops.bits(t.total.type)
-                    if b < fewest {
-                        fewest = b
-                    }
-                }
-
-                let turns = 1 << (fewest / 2 - 1)
-                let most = add(IntegerLiteralInst(.int, descending ? turns - 1 : turns))
-                let many = add(BuiltinInst("cmp_ge_Int", .bool, [trips, most]))
-                alsoIf(many)
+            guard let turns = VersionLoops.partTurns(totals) else {
+                _ = add(CondBranchInst(again!, original, entry, exit, exitArguments))
+                leave()
+                return (passed: initial, parts: none, holds: totals.isEmpty ? none : VersionLoops.fits(totals, header, entry, start, limit, descending, before))
             }
 
+            // A part of the turns done: the next, from where it left off, or the way out.
+            let part = function.addBlock()
+            let next = function.addBlock()
+            var given: SilValue[] = []
+            var reached: SilValue[] = []
+            for i in 0..<entry.count {
+                given.append(part.addArgument(header.arguments[i].type))
+                reached.append(header.arguments[i])
+            }
+
+            _ = add(CondBranchInst(again!, original, entry, next, []))
+            let more = next.append(SilEdit.placed(BuiltinInst(descending ? "cmp_ge_Int" : "cmp_lt_Int", .bool, [index, limit]), next, test.location))
+            _ = next.append(SilEdit.placed(CondBranchInst(more, part, reached, exit, exitArguments), next, test.location))
+
+            // It starts where no total is so large that so many turns could overflow it.
+            fn begin(_ instruction: SilInstruction) -> SilInstruction => part.append(SilEdit.placed(instruction, part, test.location))
+            var tooLarge: SilValue? = none
             for t in totals {
-                let total = t.total
-                let from = entry[CanonicalLoops.argumentIndex(header.arguments, total)]
-                let reach = 1 << (VersionLoops.bits(total.type) - 2)
-                let high = add(IntegerLiteralInst(total.type, reach))
-                let low = add(IntegerLiteralInst(total.type, -reach))
-                let above = add(BuiltinInst("cmp_ge_\(total.type.description)", .bool, [from, high]))
-                let below = add(BuiltinInst("cmp_le_\(total.type.description)", .bool, [from, low]))
-                alsoIf(add(BuiltinInst("or_Bool", .bool, [above, below])))
+                let beyond = VersionLoops.startsBeyond(t.total.type, given[CanonicalLoops.argumentIndex(header.arguments, t.total)], begin)
+                if let so = tooLarge {
+                    tooLarge = begin(BuiltinInst("or_Bool", .bool, [so, beyond]))
+                } else {
+                    tooLarge = beyond
+                }
             }
 
-            _ = add(CondBranchInst(again!, original, entry, exit, exitArguments))
+            // So many turns, or those left: up to 'from + turns', or down past 'from - turns'.
+            let from = given[CanonicalLoops.argumentIndex(header.arguments, index)]
+            var left = begin(BuiltinInst("wrapping_sub_Int", .int, descending ? [from, limit] : [limit, from]))
+            if descending {
+                left = begin(BuiltinInst("wrapping_add_Int", .int, [left, begin(IntegerLiteralInst(.int, 1))]))
+            }
+
+            let several = begin(BuiltinInst("min_Int", .int, [left, begin(IntegerLiteralInst(.int, turns))]))
+            var end = begin(BuiltinInst(descending ? "wrapping_sub_Int" : "wrapping_add_Int", .int, [from, several]))
+            if descending {
+                end = begin(BuiltinInst("wrapping_add_Int", .int, [end, begin(IntegerLiteralInst(.int, 1))]))
+            }
+
+            (test.condition as! BuiltinInst).setOperand(1, end)
+            var passed = given
+            passed.append(contentsOf: initial)
+            _ = begin(CondBranchInst(tooLarge!, original, entry, header, passed))
+            leave()
+            return (passed: initial, parts: part, holds: none)
         }
 
-        header.instructions[header.instructions.count - 1] = SilEdit.placed(VersionLoops.leaving(test, descending, check, []), header, test.location)
-        return initial
+        leave()
+        return (passed: initial, parts: none, holds: none)
+    }
+
+    /// The fewest bits a total has.
+    static fn fewestBits(_ totals: (site: BuiltinInst, total: SilArgument)[]) -> Int => totals.map({ VersionLoops.bits($0.total.type) }).reduce(64, { $0 < $1 ? $0 : $1 })
+
+    /// How many turns a part of the copy has: fewer than the 2^15 that can
+    /// overflow an I32, or the 2^7 an I16, and vectors' worth of them. None
+    /// where the loop needs no parts: an Int's 2^31 turns are never reached.
+    static fn partTurns(_ totals: (site: BuiltinInst, total: SilArgument)[]) -> Int? {
+        let bits = VersionLoops.fewestBits(totals)
+        return totals.isEmpty || bits == 64 ? none : (1 << (bits / 2 - 1)) - 16
+    }
+
+    /// Whether a total starts at 2^(n-2) or more either way.
+    static fn startsBeyond(_ type: SilType, _ from: SilValue, _ add: (SilInstruction) -> SilInstruction) -> SilValue {
+        let reach = 1 << (VersionLoops.bits(type) - 2)
+        let above = add(BuiltinInst("cmp_ge_\(type.description)", .bool, [from, add(IntegerLiteralInst(type, reach))]))
+        let below = add(BuiltinInst("cmp_le_\(type.description)", .bool, [from, add(IntegerLiteralInst(type, -reach))]))
+        return add(BuiltinInst("or_Bool", .bool, [above, below]))
+    }
+
+    /// Whether the loop has fewer turns than 2^31 and its Int totals start
+    /// within 2^62 either way, asked before it.
+    static fn fits(
+        _ totals: (site: BuiltinInst, total: SilArgument)[],
+        _ header: SilBlock,
+        _ entry: SilValue[],
+        _ start: SilValue,
+        _ limit: SilValue,
+        _ descending: Bool,
+        _ before: (SilInstruction) -> SilInstruction
+    ) -> SilValue {
+        // Counting down, the turns are one more than 'start - limit'.
+        let trips = before(BuiltinInst("wrapping_sub_Int", .int, descending ? [start, limit] : [limit, start]))
+        let turns = 1 << (VersionLoops.fewestBits(totals) / 2 - 1)
+        var fits: SilValue = before(BuiltinInst("cmp_lt_Int", .bool, [trips, before(IntegerLiteralInst(.int, descending ? turns - 1 : turns))]))
+        for t in totals {
+            let from = entry[CanonicalLoops.argumentIndex(header.arguments, t.total)]
+            let beyond = VersionLoops.startsBeyond(t.total.type, from, before)
+            fits = before(BuiltinInst("and_Bool", .bool, [fits, before(BuiltinInst("not_Bool", .bool, [beyond]))]))
+        }
+
+        return fits
     }
 
     /// A value deferOverflow carries round the copy: the header's argument, and where arms meet, what they found and its combination with it.
@@ -1356,6 +1435,20 @@ public final class VersionLoops: SilFunctionPass {
             blocks.append(latch)
         }
 
+        // Whether each turn reads or writes an array at the index, or a little above it: the index is then no
+        // less than -2^32 and below an array's count.
+        let indexes = first.instructions.contains(where: { instruction in
+            guard let access = instruction as? BuiltinInst, access.name == "array_get" || access.name == "array_get_borrowed" || access.name == "array_set_unique" else {
+                return false
+            }
+
+            if let above = access.operands[1] as? BuiltinInst, above.name == "add_Int" || above.name == "wrapping_add_Int", above.operands[0] === index, let by = VersionLoops.literal(above.operands[1]) {
+                return by >= 0 && by <= ProveNoOverflow.small && unchecked(access)
+            }
+
+            return access.operands[1] === index && unchecked(access)
+        })
+
         var sites: BuiltinInst[] = []
         var writes = false
         var instructions = header.instructions
@@ -1365,8 +1458,9 @@ public final class VersionLoops: SilFunctionPass {
 
         for instruction in instructions {
             if let builtin = instruction as? BuiltinInst {
-                // The induction step: one more than an index below the bound, which cannot overflow.
-                if builtin.name == "add_Int" && builtin.operands[0] === index && builtin.operands[1] is IntegerLiteralInst {
+                // The induction step: one more than an index below the bound, which cannot overflow; nor a little
+                // more than one below an array's count. Any other may, after an operation that did (#6392).
+                if builtin.name == "add_Int" && builtin.operands[0] === index, let added = VersionLoops.literal(builtin.operands[1]), added == 1 || indexes && added >= -ProveNoOverflow.small && added <= ProveNoOverflow.small {
                     continue
                 }
 
@@ -1498,6 +1592,11 @@ public final class VersionLoops: SilFunctionPass {
                     }
                 }
             }
+        }
+
+        // An I8 total may overflow in 8 turns: no copy is entered for so few.
+        if totals.contains(where: { VersionLoops.bits($0.total.type) < 16 }) {
+            return none
         }
 
         return Plan(arms: arms, latch: latch, back: latchBranch, sites: sites, totals: totals)
@@ -1827,11 +1926,15 @@ public final class VersionLoops: SilFunctionPass {
         // checked after it pays for that check on the way out however few
         // turns it makes, and a short one has nothing to vectorize (narrowSum's
         // tail, of fewer than 16 I32s and often none, 200,000 times a run).
-        if !deferred.isEmpty {
+        if !deferred.passed.isEmpty {
             let trips = add(BuiltinInst("wrapping_sub_Int", .int, descending ? [start, limit] : [limit, start]))
             let fewest = add(IntegerLiteralInst(.int, descending ? VersionLoops.shortLoop - 1 : VersionLoops.shortLoop))
             let many = add(BuiltinInst("cmp_ge_Int", .bool, [trips, fewest]))
             ok = add(BuiltinInst("and_Bool", .bool, [ok, many]))
+        }
+
+        if let holds = deferred.holds {
+            ok = add(BuiltinInst("and_Bool", .bool, [ok, holds]))
         }
 
         var place = preheader.instructions.count - 1
@@ -1841,9 +1944,13 @@ public final class VersionLoops: SilFunctionPass {
         }
 
         var copyArguments = entry.operands
-        copyArguments.append(contentsOf: deferred)
-        preheader.instructions[preheader.instructions.count - 1] = SilEdit.placed(CondBranchInst(ok, blocks[header]!, copyArguments, header, entry.operands), preheader, at)
-        nest.versioned(loop, blocks, checks, from: known)
+        if deferred.parts == none {
+            copyArguments.append(contentsOf: deferred.passed)
+        }
+
+        let entered = deferred.parts ?? blocks[header]!
+        preheader.instructions[preheader.instructions.count - 1] = SilEdit.placed(CondBranchInst(ok, entered, copyArguments, header, entry.operands), preheader, at)
+        nest.versioned(loop, blocks, checks, entered, from: known)
         return blocks[header]!
     }
 }
@@ -2044,7 +2151,7 @@ final class LoopNest {
     /// The loop has got its copy: each of its blocks' in 'blocks', and
     /// after them, from the place 'from' on, the blocks the two leave by;
     /// 'checks' are before it.
-    fn versioned(_ loop: VersionLoops.Loop, _ blocks: Dictionary<SilBlock, SilBlock>, _ checks: SilInstruction[], from: Int) {
+    fn versioned(_ loop: VersionLoops.Loop, _ blocks: Dictionary<SilBlock, SilBlock>, _ checks: SilInstruction[], _ entered: SilBlock, from: Int) {
         // What leads where: the loop's own way out may be through a block of the new ones.
         let exit = loop.header.successors.first(where: { !loop.body.contains($0) })!
         let left = VersionLoops.left(loop.test, loop.descending)
@@ -2052,7 +2159,7 @@ final class LoopNest {
             predecessors[left]!.removeAll(where: { $0 === loop.header })
         }
 
-        predecessors[blocks[loop.header]!] = [loop.preheader]
+        predecessors[entered] = [loop.preheader]
         let added = function.blocks[from..<function.blocks.count]
         for (i, block) in added.enumerated() {
             work += 1

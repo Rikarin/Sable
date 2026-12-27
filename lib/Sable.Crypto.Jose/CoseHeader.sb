@@ -14,6 +14,23 @@ import Sable.Serialize.Cbor
 /// assert(header.contentType == "application/cbor")
 /// assert(header.entries.count == 3)
 /// ```
+///
+/// A label that 'crit' (2) says must be understood is taken where the caller
+/// names it (`understood:`), and only there; the common ones, 1 to 7, need
+/// no naming.
+///
+/// ```sable
+/// import Sable.Crypto
+/// import Sable.Serialize.Cbor
+///
+/// let key = CoseKey(.Symmetric(.random(byteCount: 32)))
+/// let tenant = CborValue.Text(value: "tenant")
+/// var header = CoseHeader(entries: [CborEntry(key: tenant, value: .integer(7))])
+/// header[2] = .Array(items: [tenant])
+/// let made = try! CoseMac0.authenticate([1], with: key, algorithm: .Hmac256, protectedHeader: header, understood: [tenant])
+/// assert((try? CoseMac0.parse(made.bytes)) == none)
+/// try! CoseMac0.parse(made.bytes, understood: [tenant]).verify(with: key, algorithms: [.Hmac256])
+/// ```
 public struct CoseHeader {
     /// The entries, in order.
     public var entries: CborEntry[]
@@ -140,8 +157,9 @@ public struct CoseHeader {
     var encoded: U8[] => entries.isEmpty ? [] : try! value.bytes()
 
     /// Throws unless the protected and unprotected headers share no label,
-    /// and every label the protected says is critical (2) is understood.
-    static fn check(_ protectedHeader: CoseHeader, _ unprotectedHeader: CoseHeader, _ what: String) throws(JoseError) {
+    /// and every label the protected says is critical (2) is there and
+    /// understood, by the library or the caller.
+    static fn check(_ protectedHeader: CoseHeader, _ unprotectedHeader: CoseHeader, _ what: String, understood: CborValue[:]) throws(JoseError) {
         // By a set of the one's labels where they are more than a few, as
         // whoever sends a message chooses how many there are.
         if protectedHeader.entries.count > 16 {
@@ -164,7 +182,46 @@ public struct CoseHeader {
         }
 
         if let critical = protectedHeader[2] {
-            throw .Unsupported(reason: "a critical header label the library does not understand: \(critical.diagnostic())")
+            try protectedHeader.checkCritical(critical, what, understood)
+        }
+    }
+
+    /// RFC 9052 §3.1: a list of labels, one at least, that are all in the
+    /// protected header. A list that is not one is told from one that is not
+    /// understood.
+    fn checkCritical(_ critical: CborValue, _ what: String, _ understood: CborValue[:]) throws(JoseError) {
+        guard case .Array(let items) = critical, !items.isEmpty else {
+            throw .Malformed(reason: "'crit' of \(what) is not a list of labels")
+        }
+
+        // Sets, as whoever sends a message chooses how many there are.
+        var seen = Set<CoseLabel>()
+        let labels = Set(entries.map({ CoseLabel($0.key) }))
+        for item in items {
+            match item {
+                case .Unsigned(_) | .Negative(_) | .Text(_) => { }
+                default                                     => throw .Malformed(reason: "'crit' of \(what) is not a list of labels")
+            }
+
+            let label = CoseLabel(item)
+            if !labels.contains(label) {
+                throw .Malformed(reason: "'crit' of \(what) names \(item.diagnostic()), which the protected header has not")
+            }
+
+            if !seen.insert(label) {
+                throw .Malformed(reason: "'crit' of \(what) names \(item.diagnostic()) twice")
+            }
+        }
+
+        for item in items {
+            // 'alg' to 'counter signature', which every reader has to know.
+            if case .Unsigned(let number) = item, number >= 1 && number <= 7 {
+                continue
+            }
+
+            if !understood.contains(item) {
+                throw .Unsupported(reason: "a critical header label that is not understood: \(item.diagnostic())")
+            }
         }
     }
 }

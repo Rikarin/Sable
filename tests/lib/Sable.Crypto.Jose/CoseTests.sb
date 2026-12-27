@@ -191,7 +191,12 @@ fn messagesNamingAnotherKindOfAlgorithmAreRefused() throws {
     ("8440A00140", "the payload of a COSE_Sign1 is neither bytes nor nil"),
     ("8443A10126A10126F640", "a COSE_Sign1 has label 1 in both its headers"),
     ("8440A1028101F640", "'crit' is in the unprotected header of a COSE_Sign1"),
-    ("8446A20126028101A0F640", "a critical header label the library does not understand: [1]"),
+    ("8443A10280A0F640", "'crit' of a COSE_Sign1 is not a list of labels"),
+    ("8443A10201A0F640", "'crit' of a COSE_Sign1 is not a list of labels"),
+    ("8444A10281F6A0F640", "'crit' of a COSE_Sign1 is not a list of labels"),
+    ("8444A1028101A0F640", "'crit' of a COSE_Sign1 names 1, which the protected header has not"),
+    ("8447A2012602820101A0F640", "'crit' of a COSE_Sign1 names 1 twice"),
+    ("8446A20028028100A0F640", "a critical header label that is not understood: 0"),
 ])
 fn malformedMessagesAreRefused(_ bytes: String, _ reason: String) {
     expectThrows(saying: reason) { _ = try CoseSign1.parse(hex(bytes)) }
@@ -571,4 +576,92 @@ fn aPostQuantumKeyRoundTripsThroughCborAndJson() throws {
     var map = CoseHeader(entries: entries)
     map[3] = none
     expectThrows(JoseError.self) { _ = try CoseKey(reading: .Map(entries: map.entries)) }
+}
+
+/// A header with a label that is critical: text, or a number of a
+/// program's own.
+fn criticalHeader(_ label: CborValue) -> CoseHeader {
+    var header = CoseHeader(entries: [CborEntry(key: label, value: .Bool(value: false))])
+    header[2] = .Array(items: [label])
+    return header
+}
+
+// RFC 9052 §3.1: what the caller says it understands is written and read,
+// and for whoever does not it is refused, of each kind of message.
+@test(arguments: [.Text(value: "reserved"), .integer(-70001)] as CborValue[])
+fn aCriticalLabelIsForThoseWhoUnderstandIt(_ label: CborValue) throws {
+    let refusal = "a critical header label that is not understood: \(label.diagnostic())"
+    let header = criticalHeader(label)
+    let own = [label]
+    let pair = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))
+    expectThrows(saying: refusal) { _ = try CoseSign1.sign([1], with: pair, algorithm: .EdDsa, protectedHeader: header) }
+    let sign1 = try CoseSign1.sign([1], with: pair, algorithm: .EdDsa, protectedHeader: header, understood: own)
+    expectThrows(saying: refusal) { _ = try CoseSign1.parse(sign1.bytes) }
+    let read = try CoseSign1.parse(sign1.bytes, understood: [.integer(9), label])
+    try read.verify(with: pair, algorithms: [.EdDsa])
+    expect(read.protectedHeader.entries.contains(where: { $0.key == label }))
+
+    let sign = try CoseSign.sign([1], with: [(pair, .EdDsa)], protectedHeader: header, understood: own)
+    expectThrows(saying: refusal) { _ = try CoseSign.parse(sign.bytes) }
+    try CoseSign.parse(sign.bytes, understood: own).verify(with: pair, algorithms: [.EdDsa])
+
+    let secret = CoseKey(.Symmetric(.random(byteCount: 32)))
+    let mac0 = try CoseMac0.authenticate([1], with: secret, algorithm: .Hmac256, protectedHeader: header, understood: own)
+    expectThrows(saying: refusal) { _ = try CoseMac0.parse(mac0.bytes) }
+    try CoseMac0.parse(mac0.bytes, understood: own).verify(with: secret, algorithms: [.Hmac256])
+
+    let mac = try CoseMac.authenticate([1], for: [(secret, .A256Kw)], algorithm: .Hmac256, protectedHeader: header, understood: own)
+    expectThrows(saying: refusal) { _ = try CoseMac.parse(mac.bytes) }
+    try CoseMac.parse(mac.bytes, understood: own).verify(with: secret, algorithms: [.Hmac256, .A256Kw])
+
+    let encrypt0 = try CoseEncrypt0.encrypt([1], with: secret, algorithm: .A256Gcm, protectedHeader: header, understood: own)
+    expectThrows(saying: refusal) { _ = try CoseEncrypt0.parse(encrypt0.bytes) }
+    expect(try CoseEncrypt0.parse(encrypt0.bytes, understood: own).decrypt(with: secret, algorithms: [.A256Gcm]) == [1])
+
+    let encrypt = try CoseEncrypt.encrypt([1], for: [(secret, .A256Kw)], algorithm: .A256Gcm, protectedHeader: header, understood: own)
+    expectThrows(saying: refusal) { _ = try CoseEncrypt.parse(encrypt.bytes) }
+    expect(try CoseEncrypt.parse(encrypt.bytes, understood: own).decrypt(with: secret, algorithms: [.A256Gcm, .A256Kw]) == [1])
+}
+
+// The common labels are understood by the library itself.
+@test
+fn aCommonLabelThatIsCriticalIsUnderstood() throws {
+    let pair = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))
+    var header = CoseHeader(algorithm: .EdDsa, keyId: [1])
+    header[2] = .Array(items: [.integer(1), .integer(4)])
+    let read = try CoseSign1.parse(CoseSign1.sign([1], with: pair, algorithm: .EdDsa, protectedHeader: header).bytes)
+    try read.verify(with: pair, algorithms: [.EdDsa])
+}
+
+// A signer's own protected header, and a recipient's: understood too, or not.
+@test
+fn aCriticalLabelOfASignerOrARecipientIsLookedAt() throws {
+    let label = CborValue.Text(value: "a")
+    let layer = CborValue.Array(items: [.Bytes(value: criticalHeader(label).encodedForTests()), .Map(entries: []), .Bytes(value: [])])
+    let body = [.Bytes(value: []), .Map(entries: [])] as CborValue[]
+    var signed = body
+    signed.append(contentsOf: [.Null, .Array(items: [layer])])
+    let sign = try CborValue.Array(items: signed).bytes()
+    expectThrows(saying: "a critical header label that is not understood: \"a\"") { _ = try CoseSign.parse(sign) }
+    expect(try CoseSign.parse(sign, understood: [label]).signatures.count == 1)
+    var sealed = body
+    sealed.append(contentsOf: [.Bytes(value: []), .Array(items: [layer])])
+    let encrypt = try CborValue.Array(items: sealed).bytes()
+    expectThrows(saying: "a critical header label that is not understood: \"a\"") { _ = try CoseEncrypt.parse(encrypt) }
+    expect(try CoseEncrypt.parse(encrypt, understood: [label]).recipients.count == 1)
+}
+
+extension CoseHeader {
+    fn encodedForTests() -> U8[] => try! CborValue.Map(entries: entries).bytes()
+}
+
+// RFC 9052 Appendix C.1.3: a signature with criticality.
+@test
+fn theRfcsMessageWithCriticalityIsVerified() throws {
+    let message = hex("D8628456A2687265736572766564F40281687265736572766564A054546869732069732074686520636F6E74656E742E818343A10126A1044231315840" +
+        "3FC54702AA56E1B2CB20284294C9106A63F91BAC658D69351210A031D8FC7C5FF3E4BE39445B1A3E83E1510D1ACA2F2E8A7C081C7645042B18ABA9D1FAD1BD9C")
+    let key = try JsonWebKey.parse(#"{"kty":"EC","crv":"P-256","x":"usWxHK2PmfnHKwXPS54m0kTcGJ90UiglWiGahtagnv8","y":"IBOL-C3BttVivg-lSreASjpkttcsz-1rb7btKLv8EX4"}"#)
+    expectThrows(saying: "a critical header label that is not understood: \"reserved\"") { _ = try CoseSign.parse(message) }
+    let read = try CoseSign.parse(message, understood: [.Text(value: "reserved")])
+    try read.verify(with: CoseKey(key.material, keyId: [0x31, 0x31]), algorithms: [.Es256])
 }

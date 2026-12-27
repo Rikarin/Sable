@@ -39,7 +39,7 @@ public struct Lanczos {
     public static fn eigenpairs(of matrix: any LinearOperator, count: Int, largest: Bool, steps: Int, degree: Int = 0, grain: Int = 0) -> (values: F64[], vectors: F64[][]) {
         precondition(matrix.rowCount == matrix.columnCount, "eigenvalues of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
         precondition(count >= 0 && steps >= 0, "\(count) eigenpairs in \(steps) steps")
-        let run = lanczosRun(matrix, steps, degree, grain)
+        let run = lanczosRun(matrix, none, steps, degree, grain)
         let k = run.alpha.count
         var diagonal = run.alpha
         var off = zeros(k)
@@ -77,28 +77,40 @@ public struct Lanczos {
         return (values: values, vectors: vectors)
     }
 
-    /// The least and greatest Ritz values of `steps` Lanczos steps: within
-    /// the spectrum of a symmetric operator, and near its ends.
-    /// `upper / lower` estimates the condition number of a definite one.
     /// The condition number `λmax / λmin` of a symmetric positive-definite
     /// operator, estimated by `bounds`: from below, since both ends are
     /// approached from inside. Infinity where the least Ritz value is not
-    /// above 0 — a singular or indefinite operator.
+    /// above 0 — a singular or indefinite operator. With a preconditioner,
+    /// that of `M⁻¹A`, as `bounds` has it.
     ///
     /// ```sable
     /// let a = SparseMatrix<F64>(diagonal: [1, 4, 100])
     /// assert((Lanczos.conditionNumber(of: a, steps: 3) - 100).abs() < 1e-9)
     /// assert(Lanczos.conditionNumber(of: SparseMatrix<F64>(diagonal: [1, 0]), steps: 2) == .infinity)
     /// ```
-    public static fn conditionNumber(of matrix: any LinearOperator, steps: Int = 20, degree: Int = 0, grain: Int = 0) -> F64 {
-        let (lower, upper) = bounds(of: matrix, steps: steps, degree: degree, grain: grain)
+    public static fn conditionNumber(of matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, steps: Int = 20, degree: Int = 0, grain: Int = 0) -> F64 {
+        let (lower, upper) = bounds(of: matrix, preconditioner: preconditioner, steps: steps, degree: degree, grain: grain)
         return lower > 0 ? upper / lower : .infinity
     }
 
-    public static fn bounds(of matrix: any LinearOperator, steps: Int = 20, degree: Int = 0, grain: Int = 0) -> (lower: F64, upper: F64) {
+    /// The least and greatest Ritz values of `steps` Lanczos steps: within
+    /// the spectrum of a symmetric operator, and near its ends.
+    /// `upper / lower` estimates the condition number of a definite one.
+    ///
+    /// With a preconditioner, those of `M⁻¹A`, whose eigenvalues are as real
+    /// where both are symmetric and it is definite, though the product is not
+    /// symmetric: the vectors are kept orthogonal in `M⁻¹`'s inner product, as
+    /// preconditioned conjugate gradients keep theirs.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 10, 10, 200])
+    /// let (lower, upper) = Lanczos.bounds(of: a, preconditioner: Preconditioner(a, kind: .Jacobi), steps: 2)
+    /// assert((lower - 0.5).abs() < 1e-12 && (upper - 1.5).abs() < 1e-12)
+    /// ```
+    public static fn bounds(of matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, steps: Int = 20, degree: Int = 0, grain: Int = 0) -> (lower: F64, upper: F64) {
         precondition(matrix.rowCount == matrix.columnCount, "eigenvalues of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
         precondition(steps >= 1 || matrix.rowCount == 0, "bounds in \(steps) steps")
-        let run = lanczosRun(matrix, steps, degree, grain)
+        let run = lanczosRun(matrix, preconditioner, steps, degree, grain)
         let k = run.alpha.count
         if k == 0 {
             return (lower: 0, upper: 0)
@@ -142,7 +154,10 @@ fn lanczosStart(_ n: Int) -> F64[] {
     return v
 }
 
-fn lanczosRun(_ matrix: any LinearOperator, _ steps: Int, _ degree: Int, _ grain: Int) -> LanczosRun {
+// With a preconditioner, Lanczos of M⁻¹A: the vectors kept are v, those of
+// the residuals, and M⁻¹v beside them, and vᵢᵀM⁻¹vⱼ is 1 or 0. Without one,
+// M⁻¹v is v, and is not kept twice.
+fn lanczosRun(_ matrix: any LinearOperator, _ preconditioner: (any Preconditioning)?, _ steps: Int, _ degree: Int, _ grain: Int) -> LanczosRun {
     let n = matrix.rowCount
     let k = steps < n ? steps : n
     var run = LanczosRun(alpha: [], beta: [], basis: zeros(k * n))
@@ -151,9 +166,29 @@ fn lanczosRun(_ matrix: any LinearOperator, _ steps: Int, _ degree: Int, _ grain
     }
 
     var v = lanczosStart(n)
-    let first = norm(v)
+    var images: F64[] = []
+    var z: F64[] = []
+    var first = 0.0
+    if let p = preconditioner {
+        images = zeros(k * n)
+        z = zeros(n)
+        p.apply(v, into: &z)
+        first = dot(v, z).squareRoot()
+    } else {
+        first = norm(v)
+    }
+
+    if !(first > 0) {
+        // Not a definite preconditioner's: there is no inner product.
+        return run
+    }
+
     for i in 0..<n {
         v[i] = v[i] / first
+    }
+
+    for i in 0..<z.count {
+        z[i] = z[i] / first
     }
 
     var w = zeros(n)
@@ -162,24 +197,38 @@ fn lanczosRun(_ matrix: any LinearOperator, _ steps: Int, _ degree: Int, _ grain
             run.basis[j * n + i] = v[i]
         }
 
-        matrix.multiply(v, into: &w, degree: degree, grain: grain)
-        let alpha = dot(w, v)
+        for i in 0..<z.count {
+            images[j * n + i] = z[i]
+        }
+
+        var alpha = 0.0
+        if preconditioner == none {
+            matrix.multiply(v, into: &w, degree: degree, grain: grain)
+            alpha = dot(w, v)
+        } else {
+            matrix.multiply(z, into: &w, degree: degree, grain: grain)
+            alpha = dot(w, z)
+        }
+
         run.alpha.append(alpha)
         // Against every vector kept, twice ("twice is enough").
         for _ in 0..<2 {
-            for p in 0...j {
-                var h = 0.0
-                for i in 0..<n {
-                    h = h + w[i] * run.basis[p * n + i]
-                }
-
-                for i in 0..<n {
-                    w[i] = w[i] - h * run.basis[p * n + i]
-                }
+            if preconditioner == none {
+                orthogonalize(&w, run.basis, run.basis, j + 1)
+            } else {
+                orthogonalize(&w, run.basis, images, j + 1)
             }
         }
 
-        let beta = norm(w)
+        var squared = 0.0
+        if let p = preconditioner {
+            p.apply(w, into: &z)
+            squared = dot(w, z)
+        } else {
+            squared = dot(w, w)
+        }
+
+        let beta = squared.squareRoot()
         if j == k - 1 || !(beta > 1e-12 * (alpha.abs() + (!run.beta.isEmpty ? run.beta[run.beta.count - 1] : 0))) {
             break
         }
@@ -188,9 +237,29 @@ fn lanczosRun(_ matrix: any LinearOperator, _ steps: Int, _ degree: Int, _ grain
         for i in 0..<n {
             v[i] = w[i] / beta
         }
+
+        for i in 0..<z.count {
+            z[i] = z[i] / beta
+        }
     }
 
     return run
+}
+
+// Takes from w its share of each of the first so many vectors of the basis,
+// each share told by the vector's image.
+fn orthogonalize(_ w: inout F64[], _ basis: F64[:], _ images: F64[:], _ count: Int) {
+    let n = w.count
+    for p in 0..<count {
+        var h = 0.0
+        for i in 0..<n {
+            h = h + w[i] * images[p * n + i]
+        }
+
+        for i in 0..<n {
+            w[i] = w[i] - h * basis[p * n + i]
+        }
+    }
 }
 
 // The eigenvalues of a symmetric tridiagonal matrix (diagonal d, the one

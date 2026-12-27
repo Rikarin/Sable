@@ -23,21 +23,20 @@ struct MlDsaScheme {
     /// The bytes of z in a signature.
     var zBytes: Int => 32 * columns * (set.gamma1Bits + 1)
 
-    /// ExpandA (Algorithm 32): the rows × columns transforms of Â at an address.
-    fn expand(_ matrix: Int, _ rho: U8[:]) {
-        var i = 0
-        while i < rows {
-            var j = 0
-            while j < columns {
-                unsafe {
-                    mlDsaSampleNtt(matrix + (i * columns + j) * mlDsaPolynomialBytes, rho, j, i)
-                }
+    /// The bytes of a polynomial's coefficients in a public key's w₁.
+    var w1Bytes: Int => 32 * set.w1Bits
 
-                j += 1
+    /// ExpandA (Algorithm 32) of ρ, 32 bytes at an address: the rows ×
+    /// columns transforms of Â at another.
+    unsafe fn expand(_ matrix: Int, _ rho: Int, sponge: Int) {
+        let columns = columns
+        sampleTransforms(matrix, count: rows * columns, rho, work: sponge, place: { index in
+            ((index % columns) unchecked as U32) | (((index / columns) unchecked as U32) << 8)
+        }, accept: { poly, block, held in
+            unsafe {
+                mlDsaAccept(poly, block, held)
             }
-
-            i += 1
-        }
+        })
     }
 
     /// Â times the vector of transforms at an address: 'rows' polynomials at
@@ -48,12 +47,7 @@ struct MlDsaScheme {
             let row = r + i * mlDsaPolynomialBytes
             mlDsaDot(row, matrix + i * columns * mlDsaPolynomialBytes, vector, count: columns)
             mlDsaInverseNtt(row)
-            var j = 0
-            while j < 256 {
-                mlDsaStore(row, j, mlDsaFreeze(mlDsaLoad(row, j)))
-                j += 1
-            }
-
+            mlDsaFreezePolynomial(row)
             i += 1
         }
     }
@@ -71,138 +65,137 @@ struct MlDsaScheme {
     /// private key, expanded, in memory of its own; the public key.
     fn generate(_ seed: U8[:]) -> (SecretMemory, U8[]) {
         let key = SecretMemory(count: set.expandedKeyByteCount)
-        let work = SecretMemory(count: (columns + 2 * rows) * mlDsaPolynomialBytes)
+        let work = SecretMemory(count: (columns + 2 * rows) * mlDsaPolynomialBytes + completeBytes + 128)
         let s1 = work.address
         let s2 = s1 + columns * mlDsaPolynomialBytes
         let t0 = s2 + rows * mlDsaPolynomialBytes
-        var shake = Shake256()
-        shake.update(seed)
-        shake.update([rows unchecked as U8, columns unchecked as U8])
-        var seeds = shake.finalize(count: 128)
-        var encoded = secretArray(capacity: set.expandedKeyByteCount)
-        encoded.append(contentsOf: seeds[..<32])
-        encoded.append(contentsOf: seeds[96...])
-        var publicKey: U8[] = []
-        unsafe {
-            var i = 0
-            while i < columns {
-                mlDsaSampleBounded(s1 + i * mlDsaPolynomialBytes, seeds[32..<96], i, eta: set.eta)
-                i += 1
-            }
+        let rest = t0 + rows * mlDsaPolynomialBytes
 
-            i = 0
-            while i < rows {
-                mlDsaSampleBounded(s2 + i * mlDsaPolynomialBytes, seeds[32..<96], columns + i, eta: set.eta)
-                i += 1
-            }
+        // ρ, ρ′ and K.
+        let seeds = rest + completeBytes
+        var publicKey = U8[](repeating: 0, count: set.publicKeyByteCount)
+        publicKey.withMutablePointer { to in
+            unsafe {
+                var hash = WorkSponge(at: rest, rate: 136)
+                hash.absorb(seed)
+                hash.absorb(byte: rows unchecked as U8)
+                hash.absorb(byte: columns unchecked as U8)
+                hash.finish(suffix: 0x1F)
+                hash.read(to: seeds, count: 128)
+                NativeMemory.copy(from: RawPtr<U8>(address: seeds), to: RawPtr<U8>(address: key.address), byteCount: 32)
+                NativeMemory.copy(from: RawPtr<U8>(address: seeds + 96), to: RawPtr<U8>(address: key.address + 32), byteCount: 32)
+                var i = 0
+                while i < columns + rows {
+                    mlDsaSampleBounded(s1 + i * mlDsaPolynomialBytes, seeds + 32, i, eta: set.eta, sponge: rest)
+                    mlDsaPack(s1 + i * mlDsaPolynomialBytes, I32(set.eta), -1, bits: set.etaBits, to: key.address + s1Offset + 32 * set.etaBits * i)
+                    i += 1
+                }
 
-            publicKey = complete(seeds[..<32], s1, s2, t0)
-            var hash = Shake256()
-            hash.update(publicKey)
-            encoded.append(contentsOf: hash.finalize(count: 64))
-            let eta = I32(set.eta)
-            i = 0
-            while i < columns {
-                mlDsaPack(s1 + i * mlDsaPolynomialBytes, eta, -1, bits: set.etaBits, into: &encoded)
-                i += 1
+                complete(seeds, s1, s2, t0, to: to.address, work: rest)
+                WorkSponge.hash(at: rest, rate: 136, suffix: 0x1F, (to.address, set.publicKeyByteCount), to: key.address + 64, count: 64)
+                i = 0
+                while i < rows {
+                    mlDsaPack(t0 + i * mlDsaPolynomialBytes, 4096, -1, bits: 13, to: key.address + t0Offset + 416 * i)
+                    i += 1
+                }
             }
-
-            i = 0
-            while i < rows {
-                mlDsaPack(s2 + i * mlDsaPolynomialBytes, eta, -1, bits: set.etaBits, into: &encoded)
-                i += 1
-            }
-
-            i = 0
-            while i < rows {
-                mlDsaPack(t0 + i * mlDsaPolynomialBytes, 4096, -1, bits: 13, into: &encoded)
-                i += 1
-            }
-
-            store(encoded, at: key.address)
         }
 
-        encoded.zeroSecurely()
-        seeds.zeroSecurely()
         return (key, publicKey)
     }
 
+    /// The bytes of work 'complete' needs.
+    var completeBytes: Int => (rows * columns + columns + rows) * mlDsaPolynomialBytes + samplingBytes
+
     /// The public key of ρ and of s₁ and s₂ at addresses, t = Â·s₁ + s₂
-    /// rounded (KeyGen_internal's steps 4 to 8): ρ and t₁; t₀ is written at
-    /// an address.
-    unsafe fn complete(_ rho: U8[:], _ s1: Int, _ s2: Int, _ t0: Int) -> U8[] {
-        let work = SecretMemory(count: (rows * columns + columns + rows) * mlDsaPolynomialBytes)
-        let matrix = work.address
+    /// rounded (KeyGen_internal's steps 4 to 8): ρ and t₁ written at one,
+    /// and t₀ at another; 'completeBytes' to work in.
+    unsafe fn complete(_ rho: Int, _ s1: Int, _ s2: Int, _ t0: Int, to publicKey: Int, work: Int) {
+        let matrix = work
         let s1Hat = matrix + rows * columns * mlDsaPolynomialBytes
         let t = s1Hat + columns * mlDsaPolynomialBytes
-        expand(matrix, rho)
-        var publicKey = rho.toArray()
+        expand(matrix, rho, sponge: t + rows * mlDsaPolynomialBytes)
+        NativeMemory.copy(from: RawPtr<U8>(address: rho), to: RawPtr<U8>(address: publicKey), byteCount: 32)
         NativeMemory.copy(from: RawPtr<U8>(address: s1), to: RawPtr<U8>(address: s1Hat), byteCount: columns * mlDsaPolynomialBytes)
         transform(s1Hat, count: columns)
         multiply(t, matrix, s1Hat)
         var i = 0
         while i < rows {
             let row = t + i * mlDsaPolynomialBytes
-            mlDsaAdd(row, row, s2 + i * mlDsaPolynomialBytes)
-            var j = 0
-            while j < 256 {
-                mlDsaStore(row, j, mlDsaFreeze(mlDsaLoad(row, j)))
-                j += 1
-            }
-
-            mlDsaPower2Round(row, t0 + i * mlDsaPolynomialBytes, row)
-            mlDsaPack(row, 0, 1, bits: 10, into: &publicKey)
+            mlDsaAdd(row, s2 + i * mlDsaPolynomialBytes)
+            mlDsaFreezePolynomial(row)
+            mlDsaPower2Round(row, t0 + i * mlDsaPolynomialBytes)
+            mlDsaPack(row, 0, 1, bits: 10, to: publicKey + 32 + 320 * i)
             i += 1
         }
-
-        return publicKey
     }
 
     /// The public key of an expanded private key, if it is one: its s₁ and
     /// s₂ of coefficients from -η to η, and its t₀ and tr those they give.
     /// Which of those it is not shows; nothing else does.
     fn publicKey(of key: U8[:]) -> U8[]? {
-        let work = SecretMemory(count: (columns + 2 * rows) * mlDsaPolynomialBytes)
+        let work = SecretMemory(count: (columns + 2 * rows) * mlDsaPolynomialBytes + completeBytes + 416 * rows)
         let s1 = work.address
         let s2 = s1 + columns * mlDsaPolynomialBytes
         let t0 = s2 + rows * mlDsaPolynomialBytes
+        let rest = t0 + rows * mlDsaPolynomialBytes
+        let encoded = rest + completeBytes
         let eta = I32(set.eta)
-        var over: I32 = 0
-        var encoded = secretArray(capacity: set.expandedKeyByteCount - t0Offset)
-        var publicKey: U8[] = []
-        unsafe {
-            var i = 0
-            while i < rows + columns {
-                over = over | mlDsaUnpack(s1 + i * mlDsaPolynomialBytes, key, at: s1Offset + 32 * set.etaBits * i, eta, -1, bits: set.etaBits, most: 2 &* eta)
-                i += 1
-            }
+        var publicKey = U8[](repeating: 0, count: set.publicKeyByteCount)
+        let same = publicKey.withMutablePointer { to in
+            key.withPointer { given in
+                unsafe {
+                    var over: I32 = 0
+                    var i = 0
+                    while i < rows + columns {
+                        over = over | mlDsaUnpack(s1 + i * mlDsaPolynomialBytes, given.address + s1Offset + 32 * set.etaBits * i, eta, -1, bits: set.etaBits, most: 2 &* eta)
+                        i += 1
+                    }
 
-            if Native.barrier(U64(over unchecked as U32)) != 0 {
-                return none
-            }
+                    if Native.barrier(U64(over unchecked as U32)) != 0 {
+                        return false
+                    }
 
-            publicKey = complete(key[..<32], s1, s2, t0)
-            i = 0
-            while i < rows {
-                mlDsaPack(t0 + i * mlDsaPolynomialBytes, 4096, -1, bits: 13, into: &encoded)
-                i += 1
+                    complete(given.address, s1, s2, t0, to: to.address, work: rest)
+                    i = 0
+                    while i < rows {
+                        mlDsaPack(t0 + i * mlDsaPolynomialBytes, 4096, -1, bits: 13, to: encoded + 416 * i)
+                        i += 1
+                    }
+
+                    if differenceMask(encoded, given.address + t0Offset, count: 416 * rows) != 0 {
+                        return false
+                    }
+
+                    WorkSponge.hash(at: rest, rate: 136, suffix: 0x1F, (to.address, set.publicKeyByteCount), to: encoded, count: 64)
+                    return differenceMask(encoded, given.address + 64, count: 64) == 0
+                }
             }
         }
 
-        var hash = Shake256()
-        hash.update(publicKey)
-        let same = constantTimeEquals(encoded, key[t0Offset...]) && constantTimeEquals(hash.finalize(count: 64), key[64..<128])
-        encoded.zeroSecurely()
         return same ? publicKey : none
     }
 
     /// μ = H(tr ‖ M′, 64), M′ a domain and a message.
     static fn mu(_ tr: U8[:], _ domain: U8[:], _ message: U8[:]) -> U8[] {
-        var hash = Shake256()
-        hash.update(tr)
-        hash.update(domain)
-        hash.update(message)
-        return hash.finalize(count: 64)
+        var mu = U8[](repeating: 0, count: 64)
+        let work = WorkMemory(count: WorkSponge.byteCount)
+        defer {
+            work.done()
+        }
+
+        mu.withMutablePointer { to in
+            unsafe {
+                var hash = WorkSponge(at: work.address, rate: 136)
+                hash.absorb(tr)
+                hash.absorb(domain)
+                hash.absorb(message)
+                hash.finish(suffix: 0x1F)
+                hash.read(to: to.address, count: 64)
+            }
+        }
+
+        return mu
     }
 
     /// ML-DSA.Sign_internal (Algorithm 7) from μ and rnd: the private key's
@@ -212,7 +205,8 @@ struct MlDsaScheme {
         let k = rows
         let l = columns
         let polys = k * l + 3 * l + 7 * k + 1
-        let work = SecretMemory(count: polys * mlDsaPolynomialBytes)
+        let maskBytes = 32 * (set.gamma1Bits + 1)
+        let work = SecretMemory(count: polys * mlDsaPolynomialBytes + samplingBytes + maskBytes + k * w1Bytes + 128)
         let matrix = work.address
         let s1 = matrix + k * l * mlDsaPolynomialBytes
         let y = s1 + l * mlDsaPolynomialBytes
@@ -225,7 +219,11 @@ struct MlDsaScheme {
         let product = w0 + k * mlDsaPolynomialBytes
         let hints = product + k * mlDsaPolynomialBytes
         let challenge = hints + k * mlDsaPolynomialBytes
-        var encoded = key.bytes(from: 0, count: set.expandedKeyByteCount)
+        let sponge = challenge + mlDsaPolynomialBytes
+        let mask = sponge + samplingBytes
+        let packed = mask + maskBytes
+        let seed = packed + k * w1Bytes
+        let commitment = seed + 64
         let eta = I32(set.eta)
         let gamma1: I32 = 1 << I32(set.gamma1Bits)
         let gamma2 = set.gamma2
@@ -233,42 +231,42 @@ struct MlDsaScheme {
         unsafe {
             var i = 0
             while i < l {
-                _ = mlDsaUnpack(s1 + i * mlDsaPolynomialBytes, encoded, at: s1Offset + 32 * set.etaBits * i, eta, -1, bits: set.etaBits, most: 2 &* eta)
+                mlDsaUnpack(s1 + i * mlDsaPolynomialBytes, key.address + s1Offset + 32 * set.etaBits * i, eta, -1, bits: set.etaBits, most: 2 &* eta)
                 i += 1
             }
 
             i = 0
             while i < k {
-                _ = mlDsaUnpack(s2 + i * mlDsaPolynomialBytes, encoded, at: s2Offset + 32 * set.etaBits * i, eta, -1, bits: set.etaBits, most: 2 &* eta)
-                _ = mlDsaUnpack(t0 + i * mlDsaPolynomialBytes, encoded, at: t0Offset + 416 * i, 4096, -1, bits: 13, most: 8191)
+                mlDsaUnpack(s2 + i * mlDsaPolynomialBytes, key.address + s2Offset + 32 * set.etaBits * i, eta, -1, bits: set.etaBits, most: 2 &* eta)
+                mlDsaUnpack(t0 + i * mlDsaPolynomialBytes, key.address + t0Offset + 416 * i, 4096, -1, bits: 13, most: 8191)
                 i += 1
             }
 
             transform(s1, count: l)
             transform(s2, count: k)
             transform(t0, count: k)
+            expand(matrix, key.address, sponge: sponge)
+            var hash = WorkSponge(at: sponge, rate: 136)
+            hash.absorb(key.address + 32, count: 32)
+            hash.absorb(randomness)
+            hash.absorb(mu)
+            hash.finish(suffix: 0x1F)
+            hash.read(to: seed, count: 64)
         }
 
-        expand(matrix, encoded[..<32])
-        var nonceHash = Shake256()
-        nonceHash.update(encoded[32..<64])
-        nonceHash.update(randomness)
-        nonceHash.update(mu)
-        var seed = nonceHash.finalize(count: 64)
-        encoded.zeroSecurely()
-        var signature: U8[] = []
+        var signature = U8[](repeating: 0, count: set.signatureByteCount)
         var kappa = 0
         while true {
-            var commitment: U8[] = []
             unsafe {
                 var i = 0
                 while i < l {
-                    var mask = Shake256()
-                    mask.update(seed)
-                    mask.update([(kappa + i) unchecked as U8, ((kappa + i) >> 8) unchecked as U8])
-                    var bytes = mask.finalize(count: 32 * (set.gamma1Bits + 1))
-                    _ = mlDsaUnpack(y + i * mlDsaPolynomialBytes, bytes, at: 0, gamma1, -1, bits: set.gamma1Bits + 1, most: 2 &* gamma1)
-                    bytes.zeroSecurely()
+                    var hash = WorkSponge(at: sponge, rate: 136)
+                    hash.absorb(seed, count: 64)
+                    hash.absorb(byte: (kappa + i) unchecked as U8)
+                    hash.absorb(byte: ((kappa + i) >> 8) unchecked as U8)
+                    hash.finish(suffix: 0x1F)
+                    hash.read(to: mask, count: maskBytes)
+                    mlDsaUnpack(y + i * mlDsaPolynomialBytes, mask, gamma1, -1, bits: set.gamma1Bits + 1, most: 2 &* gamma1)
                     i += 1
                 }
 
@@ -276,26 +274,19 @@ struct MlDsaScheme {
                 NativeMemory.copy(from: RawPtr<U8>(address: y), to: RawPtr<U8>(address: z), byteCount: l * mlDsaPolynomialBytes)
                 transform(z, count: l)
                 multiply(w, matrix, z)
-                var packed: U8[] = []
-                i = 0
-                while i < k * 256 {
-                    let (high, low) = mlDsaDecompose(mlDsaLoad(w, i), gamma2: gamma2)
-                    mlDsaStore(w1, i, high)
-                    mlDsaStore(w0, i, low)
-                    i += 1
-                }
-
+                mlDsaDecomposeAll(w1, w0, w, count: k, gamma2: gamma2)
                 i = 0
                 while i < k {
-                    mlDsaPack(w1 + i * mlDsaPolynomialBytes, 0, 1, bits: set.w1Bits, into: &packed)
+                    mlDsaPack(w1 + i * mlDsaPolynomialBytes, 0, 1, bits: set.w1Bits, to: packed + w1Bytes * i)
                     i += 1
                 }
 
-                var hash = Shake256()
-                hash.update(mu)
-                hash.update(packed)
-                commitment = hash.finalize(count: set.commitmentByteCount)
-                mlDsaSampleInBall(challenge, commitment, tau: set.tau)
+                var hash = WorkSponge(at: sponge, rate: 136)
+                hash.absorb(mu)
+                hash.absorb(packed, count: k * w1Bytes)
+                hash.finish(suffix: 0x1F)
+                hash.read(to: commitment, count: set.commitmentByteCount)
+                mlDsaSampleInBall(challenge, commitment, count: set.commitmentByteCount, tau: set.tau, sponge: sponge)
                 mlDsaNtt(challenge)
 
                 // z = y + c·s₁, which must not tell s₁.
@@ -304,7 +295,7 @@ struct MlDsaScheme {
                     let row = z + i * mlDsaPolynomialBytes
                     mlDsaPointwise(row, challenge, s1 + i * mlDsaPolynomialBytes)
                     mlDsaInverseNtt(row)
-                    mlDsaAdd(row, row, y + i * mlDsaPolynomialBytes)
+                    mlDsaAdd(row, y + i * mlDsaPolynomialBytes)
                     mlDsaReducePolynomial(row)
                     i += 1
                 }
@@ -317,7 +308,7 @@ struct MlDsaScheme {
                     let row = product + i * mlDsaPolynomialBytes
                     mlDsaPointwise(row, challenge, s2 + i * mlDsaPolynomialBytes)
                     mlDsaInverseNtt(row)
-                    mlDsaSubtract(w0 + i * mlDsaPolynomialBytes, w0 + i * mlDsaPolynomialBytes, row)
+                    mlDsaSubtract(w0 + i * mlDsaPolynomialBytes, row)
                     mlDsaReducePolynomial(w0 + i * mlDsaPolynomialBytes)
                     mlDsaPointwise(row, challenge, t0 + i * mlDsaPolynomialBytes)
                     mlDsaInverseNtt(row)
@@ -326,42 +317,30 @@ struct MlDsaScheme {
                 }
 
                 refused = refused | mlDsaExceeds(w0, count: k, bound: gamma2 &- beta) | mlDsaExceeds(product, count: k, bound: gamma2)
-
-                // The hints (MakeHint, Algorithm 39), of w₀ - c·s₂ + c·t₀ and w₁.
-                var count: I32 = 0
-                i = 0
-                while i < k * 256 {
-                    let low = mlDsaLoad(w0, i) &+ mlDsaLoad(product, i)
-                    let high = mlDsaLoad(w1, i)
-                    let outside = Native.maskIfNegative((gamma2 &- low) | (low &+ gamma2))
-                    let atBound = Native.maskIfNegative(~((low &+ gamma2) | (0 &- (low &+ gamma2))))
-                    let nonzero = Native.maskIfNegative(high | (0 &- high))
-                    let hint = (outside | (atBound & nonzero)) & 1
-                    mlDsaStore(hints, i, hint)
-                    count = count &+ hint
-                    i += 1
-                }
-
+                let count = mlDsaMakeHints(hints, w0, product, w1, count: k, gamma2: gamma2)
                 refused = refused | Native.maskIfNegative(I32(set.omega) &- count)
                 if Native.barrier(U64(refused unchecked as U32)) != 0 {
                     continue
                 }
 
-                signature.append(contentsOf: commitment)
-                i = 0
-                while i < l {
-                    mlDsaPack(z + i * mlDsaPolynomialBytes, gamma1, -1, bits: set.gamma1Bits + 1, into: &signature)
-                    i += 1
+                signature.withMutablePointer { to in
+                    unsafe {
+                        NativeMemory.copy(from: RawPtr<U8>(address: commitment), to: to, byteCount: set.commitmentByteCount)
+                        var j = 0
+                        while j < l {
+                            mlDsaPack(z + j * mlDsaPolynomialBytes, gamma1, -1, bits: set.gamma1Bits + 1, to: to.address + set.commitmentByteCount + maskBytes * j)
+                            j += 1
+                        }
+                    }
                 }
 
-                let start = signature.count
-                signature.append(repeating: 0, count: set.omega + k)
+                let start = set.commitmentByteCount + zBytes
                 var index = 0
                 i = 0
                 while i < k {
                     var j = 0
                     while j < 256 {
-                        if mlDsaLoad(hints, i * 256 + j) != 0 {
+                        if loadCoefficient(hints, i * 256 + j) != 0 {
                             signature[start + index] = j unchecked as U8
                             index += 1
                         }
@@ -374,11 +353,8 @@ struct MlDsaScheme {
                 }
             }
 
-            break
+            return signature
         }
-
-        seed.zeroSecurely()
-        return signature
     }
 
     /// ML-DSA.Verify_internal (Algorithm 8) of μ: whether the signature is
@@ -390,103 +366,106 @@ struct MlDsaScheme {
 
         let k = rows
         let l = columns
-        let work = SecretMemory(count: (k * l + l + 4 * k + 1) * mlDsaPolynomialBytes)
+        let work = SecretMemory(count: (k * l + l + 3 * k + 2) * mlDsaPolynomialBytes + samplingBytes + k * w1Bytes + 64)
         let matrix = work.address
         let z = matrix + k * l * mlDsaPolynomialBytes
         let t1 = z + l * mlDsaPolynomialBytes
         let w = t1 + k * mlDsaPolynomialBytes
-        let product = w + k * mlDsaPolynomialBytes
-        let hints = product + k * mlDsaPolynomialBytes
-        let challenge = hints + k * mlDsaPolynomialBytes
-        let gamma1: I32 = 1 << I32(set.gamma1Bits)
-        let commitment = signature[..<set.commitmentByteCount]
+        let hints = w + k * mlDsaPolynomialBytes
+        let product = hints + k * mlDsaPolynomialBytes
+        let challenge = product + mlDsaPolynomialBytes
+        let sponge = challenge + mlDsaPolynomialBytes
+        let packed = sponge + samplingBytes
+        let commitment = packed + k * w1Bytes
         unsafe {
-            var i = 0
-            while i < l {
-                _ = mlDsaUnpack(z + i * mlDsaPolynomialBytes, signature, at: set.commitmentByteCount + 32 * (set.gamma1Bits + 1) * i, gamma1, -1, bits: set.gamma1Bits + 1, most: 2 &* gamma1)
-                i += 1
+            let bounded = signature.withPointer { given in
+                let gamma1: I32 = 1 << I32(set.gamma1Bits)
+                let start = given.address + set.commitmentByteCount
+                var i = 0
+                while i < l {
+                    mlDsaUnpack(z + i * mlDsaPolynomialBytes, start + 32 * (set.gamma1Bits + 1) * i, gamma1, -1, bits: set.gamma1Bits + 1, most: 2 &* gamma1)
+                    i += 1
+                }
+
+                return mlDsaExceeds(z, count: l, bound: gamma1 &- set.beta) == 0
             }
 
-            if mlDsaExceeds(z, count: l, bound: gamma1 &- set.beta) != 0 {
+            if !bounded || !unpackHints(signature, to: hints) {
                 return false
             }
 
-            // HintBitUnpack (Algorithm 21): positions rising, each row's after
-            // the last's, and zeros after them.
-            let start = set.commitmentByteCount + zBytes
-            Native.zero(hints, k * mlDsaPolynomialBytes)
-            var index = 0
-            i = 0
-            while i < k {
-                let end = Int(signature[start + set.omega + i])
-                if end < index || end > set.omega {
-                    return false
+            store(signature[..<set.commitmentByteCount], at: commitment)
+            publicKey.withPointer { key in
+                expand(matrix, key.address, sponge: sponge)
+                var i = 0
+                while i < k {
+                    let row = t1 + i * mlDsaPolynomialBytes
+                    mlDsaUnpack(row, key.address + 32 + 320 * i, 0, 1 << 13, bits: 10, most: 1023)
+                    mlDsaNtt(row)
+                    i += 1
                 }
-
-                let first = index
-                while index < end {
-                    if index > first && signature[start + index - 1] >= signature[start + index] {
-                        return false
-                    }
-
-                    mlDsaStore(hints, i * 256 + Int(signature[start + index]), 1)
-                    index += 1
-                }
-
-                i += 1
             }
 
-            while index < set.omega {
-                if signature[start + index] != 0 {
-                    return false
-                }
-
-                index += 1
-            }
-
-            i = 0
-            while i < k {
-                let row = t1 + i * mlDsaPolynomialBytes
-                _ = mlDsaUnpack(row, publicKey, at: 32 + 320 * i, 0, 1, bits: 10, most: 1023)
-                var j = 0
-                while j < 256 {
-                    mlDsaStore(row, j, mlDsaLoad(row, j) << 13)
-                    j += 1
-                }
-
-                mlDsaNtt(row)
-                i += 1
-            }
-
-            expand(matrix, publicKey[..<32])
-            mlDsaSampleInBall(challenge, commitment, tau: set.tau)
+            mlDsaSampleInBall(challenge, commitment, count: set.commitmentByteCount, tau: set.tau, sponge: sponge)
             mlDsaNtt(challenge)
             transform(z, count: l)
-            var packed: U8[] = []
-            i = 0
+            var i = 0
             while i < k {
                 let row = w + i * mlDsaPolynomialBytes
                 mlDsaDot(row, matrix + i * l * mlDsaPolynomialBytes, z, count: l)
                 mlDsaPointwise(product, challenge, t1 + i * mlDsaPolynomialBytes)
-                mlDsaSubtract(row, row, product)
+                mlDsaSubtract(row, product)
                 mlDsaReducePolynomial(row)
                 mlDsaInverseNtt(row)
-                var j = 0
-                while j < 256 {
-                    let a = mlDsaFreeze(mlDsaLoad(row, j))
-                    mlDsaStore(row, j, mlDsaUseHint(a, mlDsaLoad(hints, i * 256 + j) != 0, gamma2: set.gamma2))
-                    j += 1
-                }
-
-                mlDsaPack(row, 0, 1, bits: set.w1Bits, into: &packed)
+                mlDsaUseHints(row, hints + i * mlDsaPolynomialBytes, gamma2: set.gamma2)
+                mlDsaPack(row, 0, 1, bits: set.w1Bits, to: packed + w1Bytes * i)
                 i += 1
             }
 
-            var hash = Shake256()
-            hash.update(mu)
-            hash.update(packed)
-            return hash.finalize(count: set.commitmentByteCount) == commitment
+            var hash = WorkSponge(at: sponge, rate: 136)
+            hash.absorb(mu)
+            hash.absorb(packed, count: k * w1Bytes)
+            hash.finish(suffix: 0x1F)
+            hash.read(to: packed, count: set.commitmentByteCount)
+            return differenceMask(packed, commitment, count: set.commitmentByteCount) == 0
         }
+    }
+
+    /// HintBitUnpack (Algorithm 21) of a signature into zeroed polynomials
+    /// at an address: whether its positions rise, each row's after the
+    /// last's, and zeros are after them.
+    unsafe fn unpackHints(_ signature: U8[:], to hints: Int) -> Bool {
+        let start = set.commitmentByteCount + zBytes
+        var index = 0
+        var i = 0
+        while i < rows {
+            let end = Int(signature[start + set.omega + i])
+            if end < index || end > set.omega {
+                return false
+            }
+
+            let first = index
+            while index < end {
+                if index > first && signature[start + index - 1] >= signature[start + index] {
+                    return false
+                }
+
+                storeCoefficient(hints, i * 256 + Int(signature[start + index]), 1)
+                index += 1
+            }
+
+            i += 1
+        }
+
+        while index < set.omega {
+            if signature[start + index] != 0 {
+                return false
+            }
+
+            index += 1
+        }
+
+        return true
     }
 }
 

@@ -71,8 +71,10 @@ public struct VorbisDecoder {
     var interleaved: F32[]
     var noResidue: Bool[]
 
-    // Floor 0's coefficients, coefficientRoom a channel.
+    // Floor 0's coefficients, coefficientRoom a channel, and one channel's
+    // cosines of them.
     var coefficients: F32[]
+    var cosines: F64[]
 
     /// A decoder of the stream the three header packets set up. Its
     /// codebooks' tables may take `maximumCodebookBytes` in all, 16 MiB
@@ -212,6 +214,7 @@ public struct VorbisDecoder {
         interleaved = F32[](repeating: 0, count: count * long / 2)
         noResidue = Bool[](repeating: false, count: count)
         coefficients = F32[](repeating: 0, count: count * VorbisFloor.coefficientRoom)
+        cosines = F64[](repeating: 0, count: VorbisFloor.coefficientRoom)
     }
 
     static fn header(_ bits: inout VorbisBits, type: Int) throws(AudioError) {
@@ -449,7 +452,7 @@ public struct VorbisDecoder {
             }
 
             let f = mapping.submapFloor[mapping.mux[c]]
-            floors[f].apply(floorY, c * 65, coefficients: coefficients, coefficientsAt: c * VorbisFloor.coefficientRoom, n: n, longSize: longSize, to: &spectrum, at: at)
+            floors[f].apply(floorY, c * 65, coefficients: coefficients, coefficientsAt: c * VorbisFloor.coefficientRoom, cosines: &cosines, n: n, longSize: longSize, to: &spectrum, at: at)
         }
     }
 }
@@ -812,6 +815,13 @@ struct VorbisCodebook {
 
 let vorbisRanges: Int[4] = [256, 128, 86, 64]
 
+// A step of floor 0's curve: the end of the lines that the Bark map puts at
+// one place, and the cosine of that place's frequency.
+struct VorbisBarkStep {
+    var end: Int
+    let cosine: F64
+}
+
 struct VorbisFloor {
     // Room for floor 0's coefficients, a channel: its order, 255 at most,
     // and a vector past it.
@@ -828,8 +838,8 @@ struct VorbisFloor {
     var bookList: Int[]
 
     // Its Bark maps, of the short block's half and the long's.
-    var shortMap: Int[]
-    var longMap: Int[]
+    var shortMap: VorbisBarkStep[]
+    var longMap: VorbisBarkStep[]
 
     // Type 1.
     var partitionClass: Int[]
@@ -991,16 +1001,21 @@ struct VorbisFloor {
         return 13.1 * F64.atan(0.00074 * x) + 2.24 * F64.atan(0.0000000185 * x * x) + 0.0001 * x
     }
 
-    fn barkMap(_ n: Int) -> Int[] {
-        var map = Int[](repeating: 0, count: n + 1)
+    fn barkMap(_ n: Int) -> VorbisBarkStep[] {
+        var steps: VorbisBarkStep[] = []
         let scale = F64(barkMapSize) / VorbisFloor.bark(0.5 * F64(rate))
+        var last = -1
         for i in 0..<n {
-            let v = Int(VorbisFloor.bark(F64(rate) * F64(i) / (2 * F64(n))) * scale)
-            map[i] = v.min(other: barkMapSize - 1)
+            let v = Int(VorbisFloor.bark(F64(rate) * F64(i) / (2 * F64(n))) * scale).min(other: barkMapSize - 1)
+            if v == last {
+                steps[steps.count - 1].end = i + 1
+            } else {
+                steps.append(VorbisBarkStep(end: i + 1, cosine: .cos(F64.pi * F64(v) / F64(barkMapSize))))
+                last = v
+            }
         }
 
-        map[n] = -1
-        return map
+        return steps
     }
 
     // The floor of a packet: false where it is unused. Type 1's Y values
@@ -1090,30 +1105,33 @@ struct VorbisFloor {
     }
 
     // The floor's curve times the spectrum of n/2 from `at`.
-    fn apply(_ y: Int[], _ yAt: Int, coefficients: F32[], coefficientsAt: Int, n: Int, longSize: Int, to spectrum: inout F32[], at: Int) {
+    fn apply(_ y: Int[], _ yAt: Int, coefficients: F32[], coefficientsAt: Int, cosines: inout F64[], n: Int, longSize: Int, to spectrum: inout F32[], at: Int) {
         let half = n / 2
         if type == 0 {
             let map = n == longSize ? longMap : shortMap
             let amplitude = F64(y[yAt])
             // As many ones as the amplitude has bits, up to 63.
             let maximum = F64(Int.max >> (63 - amplitudeBits))
+            for j in 0..<order {
+                cosines[j] = .cos(F64(coefficients[coefficientsAt + j]))
+            }
+
             var i = 0
-            while i < half {
-                let omega = F64.pi * F64(map[i]) / F64(barkMapSize)
-                let cosine = F64.cos(omega)
+            for step in map {
+                let cosine = step.cosine
                 var p: F64 = 1
                 var q: F64 = 1
                 var j = 0
                 while j + 1 < order {
-                    let a = F64.cos(F64(coefficients[coefficientsAt + j])) - cosine
-                    let b = F64.cos(F64(coefficients[coefficientsAt + j + 1])) - cosine
+                    let a = cosines[j] - cosine
+                    let b = cosines[j + 1] - cosine
                     q *= 4 * a * a
                     p *= 4 * b * b
                     j += 2
                 }
 
                 if order % 2 == 1 {
-                    let a = F64.cos(F64(coefficients[coefficientsAt + order - 1])) - cosine
+                    let a = cosines[order - 1] - cosine
                     q *= 4 * a * a
                     p *= 1 - cosine * cosine
                     q *= 0.25
@@ -1123,8 +1141,7 @@ struct VorbisFloor {
                 }
 
                 let value = F32(F64.exp(0.11512925 * (amplitude * F64(amplitudeOffset) / (maximum * (p + q).squareRoot()) - F64(amplitudeOffset))))
-                let condition = map[i]
-                while i < half && map[i] == condition {
+                while i < step.end {
                     spectrum[at + i] *= value
                     i += 1
                 }

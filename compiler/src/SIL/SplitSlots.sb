@@ -29,6 +29,11 @@ import Sable.Collections
 /// is, which stay fields of the frame, one each, and give a field
 /// initialized from a borrowed reference its borrow.
 public final class SplitSlots: SilFunctionPass {
+    /// How many instructions were looked at to find the slots and to give
+    /// what used a field's address the field's own slot
+    /// (compiler/tests/SIL/PassWorkTests.sb).
+    public internal(set) var work: Int = 0
+
     public init() { }
 
     public var name: String => "split-slots"
@@ -40,6 +45,7 @@ public final class SplitSlots: SilFunctionPass {
             let uses = Uses(function)
             var slots: AllocStackInst[] = []
             for block in function.blocks {
+                work += block.instructions.count
                 for instruction in block.instructions {
                     if let slot = instruction as? AllocStackInst {
                         slots.append(slot)
@@ -50,7 +56,7 @@ public final class SplitSlots: SilFunctionPass {
             for slot in slots {
                 if let fields = SplitSlots.splittable(slot, uses),
                     !(function.type.isAsync && fields.fields.contains(where: { $0.type.isTrivial }) && SplitSlots.heldAcrossSuspension(slot, uses)) {
-                    SplitSlots.split(function, slot, fields, uses)
+                    split(slot, fields, uses)
                     changed = true
                 }
             }
@@ -143,7 +149,10 @@ public final class SplitSlots: SilFunctionPass {
         return seen
     }
 
-    static fn split(_ function: SilFunction, _ slot: AllocStackInst, _ type: StructType, _ uses: Uses) {
+    /// What uses a field's address is known, and nothing a split makes
+    /// does: it alone is given the field's slot, the function not gone over
+    /// for each address (#6400).
+    fn split(_ slot: AllocStackInst, _ type: StructType, _ uses: Uses) {
         let block = slot.block!
         let at = SilEdit.indexOf(block.instructions, slot)
         block.instructions.remove(at: at)
@@ -159,7 +168,8 @@ public final class SplitSlots: SilFunctionPass {
             let index = SilEdit.indexOf(host.instructions, user)
             if let element = user as? StructElementAddrInst {
                 host.instructions.remove(at: index)
-                Uses.replace(function, element, fields[element.fieldIndex])
+                work += uses.of(element).count
+                uses.redirect(element, fields[element.fieldIndex])
             } else if let store = user as? StoreInst {
                 let made = store.value as! StructInst
                 host.instructions.remove(at: index)

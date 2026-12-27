@@ -1178,3 +1178,215 @@ fn anArrayLetGoOfWhereItWasNotAppendedStaysWhole() {
     _ = TakeAppended.taken(require(silModule.find("f")))
     expect(count(require(silModule.find("f")), { ($0 as? BuiltinInst)?.name == "array_append_taken" }) == 0)
 }
+
+/// A function, 'f', of 'n' slots of a struct of two fields, each given one
+/// and read by its fields 'n' times over in all, as a loop's iterator is.
+fn iterators(_ n: Int) -> SilModule {
+    var text = "sil_struct I { a: $Int, b: $String }\n\nsil @f : $(Int) -> Int {\nbb0(%0 : $Int):\n"
+    var next = 1
+    for _ in 0..<n {
+        let slot = next
+        text += "  %\(slot) = alloc_stack $I\n  %\(slot + 1) = string_literal \"s\"\n  %\(slot + 2) = struct $I (%0, %\(slot + 1))\n"
+        text += "  store %\(slot + 2) to [init] %\(slot)\n  %\(slot + 3) = struct_element_addr %\(slot), #a\n  %\(slot + 4) = load [trivial] %\(slot + 3)\n"
+        text += "  destroy_addr %\(slot)\n  dealloc_stack %\(slot)\n"
+        next += 5
+    }
+
+    return passInput(text + "  return %0\n}\n")
+}
+
+// The function was gone over for each address of a field: 1,000 loops over a text's bytes took 37 s (#6400).
+@test
+fn slotsAreSplitInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [25, 100] {
+        let silModule = iterators(n)
+        let function = require(silModule.find("f"))
+        let pass = SplitSlots()
+        pass.run(function)
+        // A slot for each field, and no address of one left.
+        expect(function.entry.instructions.filter({ $0 is AllocStackInst }).count == 2 * n)
+        expect(!function.entry.instructions.contains(where: { $0 is StructElementAddrInst }))
+        work.append(pass.work)
+    }
+
+    expect(work[0] > 25 && work[1] < 5 * work[0], "\(work)")
+}
+
+/// A function, 'f', that reads an array 'n' times, each through a view made for that.
+fn readViews(_ n: Int) -> SilModule {
+    var text = "sil @f : $([U8], Int) -> Int {\nbb0(%0 : $[U8], %1 : $Int):\n  %2 = alloc_stack $[U8]\n  %3 = copy_value %0\n  store %3 to [init] %2\n"
+    var next = 4
+    for _ in 0..<n {
+        text += "  %\(next) = load_borrow %2\n  %\(next + 1) = builtin \"slice_of\"(%\(next)) : $[U8:]\n"
+        text += "  %\(next + 2) = builtin \"array_count\"(%\(next + 1)) : $Int\n  destroy_value %\(next + 1)\n  end_borrow %\(next)\n"
+        next += 3
+    }
+
+    return passInput(text + "  destroy_addr %2\n  dealloc_stack %2\n  return %1\n}\n")
+}
+
+// All uses of the function were found again after each: 2,000 took 5 s (#6421).
+@test
+fn viewsMadeForAReadGoInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [25, 100] {
+        let function = require(readViews(n).find("f"))
+        let pass = ReadInPlace()
+        pass.run(function)
+        let builtins = function.entry.instructions.map({ $0 as? BuiltinInst }).filter({ $0 != none })
+        expect(builtins.count == n && builtins.allSatisfy({ $0!.operands[0] is LoadBorrowInst }), "\(builtins.count)")
+        expect(!function.entry.instructions.contains(where: { $0 is DestroyValueInst }))
+        work.append(pass.work)
+    }
+
+    expect(work[0] > 25 && work[1] < 5 * work[0], "\(work)")
+}
+
+/// A function, 'f', that passes an object on through 'n' calls of a copy for
+/// its class, each given what the last gave; the copy for another class, 'B',
+/// is alike. In one block, or each call in a block of its own, the blocks
+/// listed last to first: a call's result is then used before it is come to.
+fn passedOn(_ n: Int, _ backwards: Bool) -> SilModule {
+    var text = "sil_class A { n: $Int }\n\nsil_class B { n: $Int }\n\n"
+    for name in ["A", "B"] {
+        text += "sil @same$of$\(name) : $(\(name)) -> \(name) {\nbb0(%0 : $\(name)):\n  %1 = copy_value %0\n  return %1\n}\n\n"
+    }
+
+    text += "sil @f : $(B) -> B {\nbb0(%0 : $B):\n  %1 = function_ref @same$of$B : $(B) -> B\n"
+    if !backwards {
+        for i in 0..<n {
+            text += "  %\(i + 2) = apply %1(%\(i == 0 ? 0 : i + 1)) : $B\n"
+        }
+
+        for i in 0..<(n - 1) {
+            text += "  destroy_value %\(i + 2)\n"
+        }
+
+        return passInput(text + "  return %\(n + 1)\n}\n")
+    }
+
+    text += "  br bb\(n)\n"
+    for i in 1...n {
+        text += "bb\(i):\n  %\(n - i + 2) = apply %1(%\(i == n ? 0 : n - i + 1)) : $B\n"
+        text += i > 1 ? "  br bb\(i - 1)\n" : "  br bb\(n + 1)\n"
+    }
+
+    text += "bb\(n + 1):\n"
+    for i in 0..<(n - 1) {
+        text += "  destroy_value %\(i + 2)\n"
+    }
+
+    return passInput(text + "  return %\(n + 1)\n}\n")
+}
+
+// Each call had its block searched and the function gone over: 4,000 took 5.5 s (#6431).
+@test(arguments: [false, true])
+fn callsOfASharedCopyAreRedirectedInWorkThatGrowsWithThem(_ backwards: Bool) {
+    var work: Int[] = []
+    for n in [25, 100] {
+        let silModule = passedOn(n, backwards)
+        let sharing = LayoutSharing(silModule)
+        sharing.share("same$of$B", "same$of$A", true)
+        sharing.moved.insert("same$of$B")
+        let function = require(silModule.find("f"))
+        sharing.redirectCalls(function)
+        expect(SilVerifier.verify(function, silModule).isEmpty)
+        let calls = function.blocks.flatMap({ $0.instructions }).filter({ $0 is ApplyInst })
+        expect(calls.count == n && calls.allSatisfy({ ($0.operands[0] as! FunctionRefInst).function == "same$of$A" }))
+        expect(!function.blocks.contains(where: { b in
+            b.instructions.contains(where: { ($0 as? FunctionRefInst)?.function == "same$of$B" })
+        }))
+
+        work.append(sharing.work)
+    }
+
+    expect(work[0] > 25 && work[1] < 5 * work[0], "\(work)")
+}
+
+/// A function, 'f', with a loop that gives each of 'n' variables the
+/// reference the next one holds, each at first one to a variable of its own.
+fn shifted(_ n: Int) -> SilModule {
+    var text = "sil @f : $(Bool, Int) -> Int {\nbb0(%0 : $Bool, %1 : $Int):\n"
+    for i in 0..<n {
+        text += "  %\(i + 2) = alloc_stack $Int, var \"v\(i)\"\n  store %1 to [init] %\(i + 2)\n"
+    }
+
+    for i in 0..<n {
+        text += "  %\(n + i + 2) = alloc_stack $*Int, var \"r\(i)\"\n  store %\(i + 2) to [init] %\(n + i + 2)\n"
+    }
+
+    text += "  br bb1\nbb1:\n  cond_br %0, bb2, bb3\nbb2:\n"
+    var next = 2 * n + 2
+    for i in 0..<(n - 1) {
+        text += "  %\(next) = load [trivial] %\(n + i + 3)\n  store %\(next) to [assign] %\(n + i + 2)\n"
+        next += 1
+    }
+
+    text += "  br bb1\nbb3:\n  %\(next) = load [trivial] %\(n + 2)\n  %\(next + 1) = load [trivial] %\(next)\n"
+    for i in 0..<(2 * n) {
+        text += i >= n ? "  destroy_addr %\(2 * n + 1 - i)\n" : ""
+        text += "  dealloc_stack %\(2 * n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return %\(next + 1)\n}\n")
+}
+
+// What each may hold was looked for among all its roots, one after another:
+// 200 took 79 s (#6430). Each may hold what each after it did, so that twice
+// as many is eight times the work, and was sixteen times it.
+@test
+fn whatReferencesPassedAlongALoopHoldIsFoundByTheirRoots() {
+    let few = checkedReferences(shifted(16))
+    let many = checkedReferences(shifted(64))
+    expect(few.errors == 0 && many.errors == 0, "\(few), then \(many)")
+    expect(few.work > 16 * 16 && many.work < 70 * few.work, "\(few), then \(many)")
+    expect(many.work < 4 * 64 * 64 * 64, "\(few), then \(many)")
+}
+
+/// 'n' classes under 'Base', and 'n' functions given one of another each.
+fn classes(_ n: Int) -> SilModule {
+    var text = "sil_class Base { n: $Int }\n\n"
+    for i in 0..<n {
+        text += "sil_class C\(i) : Base { n: $Int }\n\n"
+    }
+
+    for i in 0..<n {
+        text += "sil @f\(i) : $(C\(i)) -> () {\nbb0(%0 : $C\(i)):\n  return\n}\n\n"
+    }
+
+    return passInput(text)
+}
+
+// All types were gone over for each class each move led to: 2,000 moves among 2,000 took 2.5 s (#6375).
+@test
+fn whetherAnObjectMovesUnseenLooksAtTheTypesOnce() {
+    var work: Int[] = []
+    for n in [25, 100] {
+        let silModule = classes(n)
+        for i in 0..<n {
+            let function = require(silModule.find("f\(i)"))
+            expect(ForwardCopies.movesUnseen(function, function.entry.arguments[0].type))
+        }
+
+        // The classes, and the one above each.
+        expect(silModule.heirsWork == 2 * n + 1, "\(silModule.heirsWork)")
+        work.append(silModule.heirsWork)
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+// One with a subclass added since, whose objects go otherwise, is another answer.
+@test
+fn aClassAddedIsAmongTheSubclasses() {
+    let silModule = classes(2)
+    let base = require(silModule.types.first(where: { $0.name == "Base" }) as? ClassType)
+    expect(silModule.subclasses(of: base).map({ $0.name }) == ["C0", "C1"])
+    let made = ClassType("C2")
+    made.superclass = base
+    _ = silModule.addType(made)
+    expect(silModule.subclasses(of: base).map({ $0.name }) == ["C0", "C1", "C2"])
+    silModule.removeType(made)
+    expect(silModule.subclasses(of: base).map({ $0.name }) == ["C0", "C1"])
+}

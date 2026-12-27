@@ -270,7 +270,7 @@ fn anEphemeralKeyThatIsPrivateIsRefused() throws {
     ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0..!..", "the IV of a JWE is not Base64url"),
     ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0...!.", "the ciphertext of a JWE is not Base64url"),
     ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0....!", "the tag of a JWE is not Base64url"),
-    ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIiwiY3JpdCI6WyJ4Il19....", "a critical header member the library does not understand: 'x'"),
+    ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIiwiY3JpdCI6WyJ4Il19....", "a critical header member that is not understood: 'x'"),
 ])
 fn malformedCompactFormsAreRefused(_ text: String, _ reason: String) {
     expectThrows(saying: reason) { _ = try JsonWebEncryption.parse(compact: text) }
@@ -481,5 +481,67 @@ fn severalRecipientsOfOneRsaKeyTellNothingOfAPadding(_ encryption: JweEncryption
         // A good one is found whatever is before it or after it.
         expect(try decrypted([one, right]) == [1, 2, 3])
         expect(try decrypted([right, one]) == [1, 2, 3])
+    }
+}
+
+@test
+fn aCriticalMemberIsForThoseWhoUnderstandIt() throws {
+    let key = JsonWebKey(.random(byteCount: 16))
+    let header = try JoseHeader.parse(json: #"{"x":1,"crit":["x"]}"#)
+    let refusal = "a critical header member that is not understood: 'x'"
+    expectThrows(saying: refusal) { _ = try JsonWebEncryption.encrypt([1], for: key, algorithm: .A128Kw, encryption: .A128Gcm, header: header) }
+    let made = try JsonWebEncryption.encrypt([1], for: key, algorithm: .A128Kw, encryption: .A128Gcm, header: header, understood: ["x"])
+    expectThrows(saying: refusal) { _ = try JsonWebEncryption.parse(compact: made.compact()) }
+    expectThrows(saying: refusal) { _ = try JsonWebEncryption.parse(json: made.json()) }
+    expect(try JsonWebEncryption.parse(compact: made.compact(), understood: ["x"]).decrypt(with: key, algorithms: [.A128Kw], encryptions: [.A128Gcm]) == [1])
+    let read = try JsonWebEncryption.parse(json: made.json(), understood: ["x"])
+    expect(try read.decrypt(with: key, algorithms: [.A128Kw], encryptions: [.A128Gcm]) == [1])
+}
+
+// One content, a key of it for each: RFC 7516 §7.2.1.
+@test
+fn oneMessageIsForSeveralRecipients() throws {
+    let rsa = JsonWebKey(RsaPrivateKey.generate(bits: 2048).anyKey, keyId: "rsa")
+    let ec = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey, keyId: "ec")
+    let secret = JsonWebKey(.random(byteCount: 16), keyId: "aes")
+    let gcm = JsonWebKey(.random(byteCount: 32))
+    let password = JsonWebKey(SymmetricKey("a password".utf8.toArray()), keyId: "password")
+    let recipients: (JsonWebKey, JweAlgorithm)[] = [(rsa.publicJwk!, .RsaOaep256), (ec.publicJwk!, .EcdhEsA128Kw), (secret, .A128Kw), (gcm, .A256GcmKw), (password, .Pbes2Hs256A128Kw)]
+    let header = try JoseHeader.parse(json: #"{"typ":"JOSE","apu":"QQ","p2c":2000}"#)
+    let unprotected = try JoseHeader.parse(json: #"{"x":1}"#)
+    let made = try JsonWebEncryption.encrypt([1, 2, 3], for: recipients, encryption: .A128CbcHs256, header: header, unprotectedHeader: unprotected, compressed: true, additionalData: [9])
+    let json = try made.json()
+    let read = try JsonWebEncryption.parse(json: json)
+    assertEqual(read.protectedHeader.json, #"{"enc":"A128CBC-HS256","typ":"JOSE","apu":"QQ","zip":"DEF"}"#)
+    assertEqual(read.unprotectedHeader?.json, #"{"x":1}"#)
+    expect(read.recipients.map({ $0.header?.algorithm ?? "" }) == recipients.map({ $0.1.name }))
+    expect(read.recipients.map({ $0.header?.keyId ?? "" }) == ["rsa", "ec", "aes", "", "password"])
+    expect(read.recipients[4].header?["p2c"] == .integer(2000))
+    expect(try JsonValue.parse(json)["recipients"]?.items?.count == 5)
+    for (key, algorithm) in [(rsa, .RsaOaep256), (ec, .EcdhEsA128Kw), (secret, .A128Kw), (gcm, .A256GcmKw), (password, .Pbes2Hs256A128Kw)] as (JsonWebKey, JweAlgorithm)[] {
+        expect(try read.decrypt(with: key, algorithms: [algorithm], encryptions: [.A128CbcHs256]) == [1, 2, 3], algorithm.name)
+    }
+
+    expectThrows { _ = try read.decrypt(with: JsonWebKey(.random(byteCount: 16)), algorithms: [.A128Kw], encryptions: [.A128CbcHs256]) }
+    expectThrows(saying: "a JWE in compact form has one recipient, a protected header alone and no additional data") { _ = try made.compact() }
+}
+
+@test
+fn aContentKeyThatIsAgreedOnIsForOneRecipient() throws {
+    let ec = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    let secret = JsonWebKey(.random(byteCount: 16))
+    for (key, algorithm) in [(ec, .EcdhEs), (secret, .Direct)] as (JsonWebKey, JweAlgorithm)[] {
+        for pair in [[(key, algorithm), (secret, .A128Kw)], [(secret, .A128Kw), (key, algorithm)]] as (JsonWebKey, JweAlgorithm)[][] {
+            expectThrows(saying: "a JWE recipient by '\(algorithm.name)' among others") { _ = try JsonWebEncryption.encrypt([1], for: pair, encryption: .A128Gcm) }
+        }
+
+        let alone = try JsonWebEncryption.encrypt([1], for: [(key, algorithm)], encryption: .A128Gcm)
+        expect(try JsonWebEncryption.parse(json: alone.json(flattened: true)).decrypt(with: key, algorithms: [algorithm], encryptions: [.A128Gcm]) == [1])
+    }
+
+    expectThrows(saying: "a JWE without recipients") { _ = try JsonWebEncryption.encrypt([1], for: [], encryption: .A128Gcm) }
+    for (header, reason) in [(#"{"enc":"A256GCM"}"#, "a header that names another encryption than A128GCM"), (#"{"alg":"A128KW"}"#, "a JWE has 'alg' in both its headers")] {
+        let given = try JoseHeader.parse(json: header)
+        expectThrows(saying: reason) { _ = try JsonWebEncryption.encrypt([1], for: [(secret, .A128Kw)], encryption: .A128Gcm, header: given) }
     }
 }

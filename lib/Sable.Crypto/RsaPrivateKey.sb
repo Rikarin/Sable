@@ -44,8 +44,12 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
     /// most significant byte first: the modulus, the exponents, the primes,
     /// the private exponent modulo each prime less one, and the second
     /// prime's inverse modulo the first; then the primes after those two, up
-    /// to three. Whether they go together is checked; whether the primes are
-    /// is not.
+    /// to three. What is checked, and an `InvalidKey` error: that they go
+    /// together, and that the primes are, each by Miller and Rabin's test of
+    /// sixteen random bases, which one in 2^32 of those someone looked for
+    /// passes. That takes a few times as long as a signature. The private
+    /// exponent must be under the modulus, as RFC 8017 has it, or it could
+    /// not be written again.
     public init(modulus: U8[:], exponent: U64, privateExponent: U8[:], prime1: U8[:], prime2: U8[:], exponent1: U8[:], exponent2: U8[:], coefficient: U8[:], otherPrimes: RsaOtherPrime[:] = []) throws(CryptoError) {
         let publicKey = try RsaPublicKey(modulus: modulus, exponent: exponent)
         let first = stripped(prime1)
@@ -82,6 +86,10 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
             Wide.fromBigEndian(d + 8 * n, exponent1, half)
             Wide.fromBigEndian(d + 8 * (n + half), exponent2, half)
             Wide.fromBigEndian(d + 8 * (n + 2 * half), coefficient, half)
+            if Wide.less(d, publicKey.number.address, n) == 0 {
+                throw .InvalidKey(reason: "an RSA private exponent that is not under the modulus")
+            }
+
             if !RsaPrivateKey.agree(publicKey, p, q, memory, others) {
                 throw .InvalidKey(reason: "an RSA key whose numbers do not go together")
             }
@@ -94,6 +102,19 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
         self.init(publicKey: publicKey, p: p, q: q, memory: memory, others: others)
         if !self.works() {
             throw .InvalidKey(reason: "an RSA key whose signatures its public key does not check")
+        }
+
+        // Numbers that are not prime can go together, and give the right
+        // signature but for some messages and blindings (Carmichael's).
+        unsafe {
+            var arePrimes = RsaPrimes.areProbablePrimes(p, q, rounds: RsaPrimes.givenRounds)
+            for prime in others?.primes ?? [] {
+                arePrimes = arePrimes && RsaPrimes.isProbablePrime(prime, rounds: RsaPrimes.givenRounds)
+            }
+
+            if !arePrimes {
+                throw .InvalidKey(reason: "an RSA key of a prime that is none")
+            }
         }
     }
 

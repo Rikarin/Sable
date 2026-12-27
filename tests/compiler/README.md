@@ -213,7 +213,10 @@ Views:
   the rest of the line after `grep`) matches; standard error is not shown
   apart. For a part of a long output: `view: grep ^define|call @sable_retain`
   over `dump ir`, `view: grep allocations` over a program run with
-  `SABLE_STATS=1`. Lines are kept in order, a line once.
+  `SABLE_STATS=1`. Lines are kept in order, a line once. Of LLVM IR, the
+  numbers of the metadata shown (`!99`) are counted from 0 in the order they
+  first show, here and in `grep -o`, so that they say which nodes are one and
+  do not move with what else the module has.
 - `grep -o <regex>`: each distinct text the regular expression matches in
   standard output, a line each, in the order first found (the expression's
   words joined by single spaces: write ` {2}` for two): for `--emit

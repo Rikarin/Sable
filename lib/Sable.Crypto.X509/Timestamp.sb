@@ -162,8 +162,14 @@ public struct TimestampRequest: Sendable {
 ///
 /// `verify` checks that it is of the request or of the message, that its
 /// one signer signed it, with a certificate for timestamping alone (the
-/// purpose critical, as the RFC asks) that the signer's ESS attribute, if
-/// it has one, names. Whether that certificate is to be believed is a
+/// purpose critical, as the RFC asks) that the signer's ESS signing
+/// certificate attribute names. A token without that attribute, which the RFC
+/// asks for (§2.4.2), is an error: nothing would say which of the authority's
+/// certificates it signed with. SHA-1 is Unsupported, of the message's digest
+/// and of the signature, unless `allowsSha1`, as of `CmsSignedData.verify`: a
+/// message could have the timestamp of another. The attribute of RFC 2634,
+/// which has the certificate's SHA-1, is taken, as a digest of what the
+/// authority alone chose. Whether that certificate is to be believed is a
 /// `CertificateVerifier`'s to say, at the timestamp's time, with the
 /// purpose `.timeStamping`.
 ///
@@ -442,24 +448,19 @@ public struct TimestampToken: Sendable {
         }
 
         let content = try! TimestampToken.tstInfo(request, serialNumber, time, request.policy ?? policy, accuracy, isOrdered, extensions)
-        let signed = try CmsSignedData.signed(content, key, certificate, chain, false, algorithm, time, TimestampIdentifiers.tstInfo, request.wantsCertificates) { (_) throws(AsnError) in
-            // ESS's SigningCertificateV2, of SHA-256, its default.
-            let writer = AsnWriter(rules: .Der)
-            try writer.beginSequence()
-            try writer.writeObjectIdentifier(TimestampIdentifiers.signingCertificateV2)
-            try writer.beginSetOf()
-            try writer.beginSequence()
-            try writer.beginSequence()
-            try writer.beginSequence()
-            try writer.writeOctetString(certificate.fingerprint(.Sha256).bytes)
-            try writer.endSequence()
-            try writer.endSequence()
-            try writer.endSequence()
-            try writer.endSetOf()
-            try writer.endSequence()
-            return [try writer.bytes()]
+        // ESS's SigningCertificateV2, of SHA-256, its default.
+        let writer = AsnWriter(rules: .Der)
+        try! writer.writeSequence { () throws(AsnError) in
+            try writer.writeSequence { () throws(AsnError) in
+                try writer.writeSequence { () throws(AsnError) in try writer.writeOctetString(certificate.fingerprint(.Sha256).bytes) }
+            }
         }
 
+        let ess = CmsAttribute(TimestampIdentifiers.signingCertificateV2, values: [try! writer.bytes()])
+        let chosen = try SignatureAlgorithm.chosen(algorithm, for: key)
+        let digest = CmsSignedData.digestHash(chosen).digest(of: content).bytes
+        let parts = try! CmsSignedParts(TimestampIdentifiers.tstInfo, content)
+        let signed = try CmsSignedData.signed(parts, TimestampIdentifiers.tstInfo, digest, key, certificate, chain, chosen, time, [ess], withCertificates: request.wantsCertificates)
         return try! TimestampToken(signed, signed.content!)
     }
 
@@ -513,7 +514,7 @@ public struct TimestampToken: Sendable {
     /// The authority's certificate, if the token is of the request: its
     /// digest, its nonce and the policy it asked for, if it did. A critical
     /// extension of the token's is an Unsupported error.
-    public fn verify(_ request: TimestampRequest, certificates: Certificate[:] = []) throws(CertificateError) -> Certificate {
+    public fn verify(_ request: TimestampRequest, certificates: Certificate[:] = [], allowsSha1: Bool = false) throws(CertificateError) -> Certificate {
         if request.hashAlgorithm != hashAlgorithm || request.digest != digest {
             throw .Invalid(reason: "a timestamp of another digest than the request's")
         }
@@ -528,22 +529,26 @@ public struct TimestampToken: Sendable {
             }
         }
 
-        return try self.verifySigner(certificates)
+        return try self.verifySigner(certificates, allowsSha1)
     }
 
     /// The authority's certificate, if the token is of the message. A
     /// critical extension of the token's is an Unsupported error.
-    public fn verify(message: U8[:], certificates: Certificate[:] = []) throws(CertificateError) -> Certificate {
+    public fn verify(message: U8[:], certificates: Certificate[:] = [], allowsSha1: Bool = false) throws(CertificateError) -> Certificate {
         if hashAlgorithm.digest(of: message).bytes != digest {
             throw .Invalid(reason: "a timestamp of another message")
         }
 
-        return try self.verifySigner(certificates)
+        return try self.verifySigner(certificates, allowsSha1)
     }
 
     /// The signature, which is of signed attributes, as a TSTInfo is not
     /// plain data, and that it is a timestamping authority's.
-    fn verifySigner(_ certificates: Certificate[:]) throws(CertificateError) -> Certificate {
+    fn verifySigner(_ certificates: Certificate[:], _ allowsSha1: Bool) throws(CertificateError) -> Certificate {
+        if hashAlgorithm == .Sha1 && !allowsSha1 {
+            throw .Unsupported(reason: "a timestamp of a digest by SHA-1, which is not taken unless it is asked for")
+        }
+
         for each in extensions {
             if each.isCritical {
                 throw .Unsupported(reason: "a timestamp with a critical extension the library does not know: \(each.identifier)")
@@ -554,23 +559,25 @@ public struct TimestampToken: Sendable {
             throw .Invalid(reason: "a timestamp of \(signedData.signers.count) signers, not one")
         }
 
-        let authority = (try signedData.verify(certificates: certificates))[0]
+        let authority = (try signedData.verify(certificates: certificates, allowsSha1: allowsSha1))[0]
         let purpose = authority.extension(KnownExtensions.extendedKeyUsage)
         if authority.purposes != [.timeStamping] || !(purpose?.isCritical ?? false) {
             throw .NotForPurpose(reason: "the certificate of \(authority.subject) is not one for timestamping alone, critically")
         }
 
-        if let attributes = signedData.signers[0].signedAttributes {
-            var names = true
-            do {
-                names = try TimestampIdentifiers.namesSigner(attributes, authority)
-            } catch {
-                throw .Malformed(reason: "a timestamp's signing certificate attribute: \(error.description())")
-            }
+        var names: Bool? = none
+        do {
+            names = try TimestampIdentifiers.namesSigner(signedData.signers[0].signedAttributes, authority)
+        } catch {
+            throw .Malformed(reason: "a timestamp's signing certificate attribute: \(error.description())")
+        }
 
-            if !names {
-                throw .Invalid(reason: "a timestamp whose signer names another certificate than \(authority.subject)")
-            }
+        guard let isNamed = names else {
+            throw .Invalid(reason: "a timestamp whose signer does not say which certificate it signed with")
+        }
+
+        if !isNamed {
+            throw .Invalid(reason: "a timestamp whose signer names another certificate than \(authority.subject)")
         }
 
         return authority
@@ -617,19 +624,15 @@ struct TimestampIdentifiers {
 
     /// Whether the signer's ESS signing certificate attribute (RFC 2634's,
     /// of SHA-1, or RFC 5035's) names the certificate first, as the one it
-    /// signed with: true too where there is none.
-    static fn namesSigner(_ attributes: U8[:], _ certificate: Certificate) throws(AsnError) -> Bool {
-        var outer = AsnReader(attributes, rules: .Ber)
-        var set = try outer.readSet()
-        while !set.isAtEnd {
-            var attribute = try set.readSequence()
-            let identifier = try attribute.readObjectIdentifier()
-            if identifier == signingCertificate || identifier == signingCertificateV2 {
-                var values = try attribute.readSetOf()
-                var value = try values.readSequence()
+    /// signed with; none where there is no such attribute.
+    static fn namesSigner(_ attributes: CmsAttribute[:], _ certificate: Certificate) throws(AsnError) -> Bool? {
+        for each in attributes {
+            if (each.type == signingCertificate || each.type == signingCertificateV2) && !each.values.isEmpty {
+                var outer = AsnReader(each.values[0], rules: .Ber)
+                var value = try outer.readSequence()
                 var identifiers = try value.readSequence()
                 var first = try identifiers.readSequence()
-                var hash = identifier == signingCertificate ? HashAlgorithm.Sha1 : .Sha256
+                var hash = each.type == signingCertificate ? HashAlgorithm.Sha1 : .Sha256
                 if first.isNext(.sequence) {
                     hash = try CmsIdentifiers.readHash(&first)
                 }
@@ -638,6 +641,6 @@ struct TimestampIdentifiers {
             }
         }
 
-        return true
+        return none
     }
 }

@@ -41,7 +41,20 @@ struct WebPBitWriter {
 /// The VP8L bitstream of the ARGB pixels, which are transformed where they
 /// are.
 fn vp8lEncode(_ argb: inout U32[], _ width: Int, _ height: Int) -> U8[] {
-    let census = WebPCensus(argb, width)
+    var census = WebPCensus(argb, width)
+    if !census.unsure {
+        return vp8lEncode(&argb, width, height, census)
+    }
+
+    var copy = argb
+    let first = vp8lEncode(&copy, width, height, census)
+    census.subtractGreen = !census.subtractGreen
+    let second = vp8lEncode(&argb, width, height, census)
+    return second.count < first.count ? second : first
+}
+
+/// The same with the transforms that a census chose.
+fn vp8lEncode(_ argb: inout U32[], _ width: Int, _ height: Int, _ census: WebPCensus) -> U8[] {
     var w = WebPBitWriter()
     w.write(0x2F, 8)
     w.write(width - 1, 14)
@@ -133,6 +146,14 @@ struct WebPCensus {
     var subtractGreen: Bool = false
     var predict: Bool = false
 
+    /// Whether to encode with green taken away and without, and keep the
+    /// shorter: the entropies do not know what the backward references will
+    /// find after the predictor, which in a small and smooth image is most of
+    /// it. That takes twice the time, so only up to 1 << 17 pixels. A gradient
+    /// of 256 by 256 takes 10,958 bytes so, not 13,556, and one of 300 by 300
+    /// 15,936, not 19,202; past that, at 512 by 512, the entropies are right.
+    var unsure: Bool = false
+
     init(_ argb: U32[:], _ width: Int) {
         // The colors, each at its hash or the first free place after it.
         // Those there is no place for are more than a palette has.
@@ -143,6 +164,12 @@ struct WebPCensus {
         // Of each value: alpha, red, green and blue; red and blue less
         // green; and the same six of each pixel less the one before.
         var seen = Int[](repeating: 0, count: 12 * 256)
+        // How many times a row of one of the predictor's blocks had a pixel
+        // counted, where the last such row of a block ends, and where its row
+        // of the image starts.
+        var spans = 0
+        var spanEnd = 0
+        var start = 0
         var last: U32 = 0
         var slot = 0
         for i in 0..<argb.count {
@@ -180,6 +207,15 @@ struct WebPCensus {
                 uses[Int(places[slot])] += 1
             }
 
+            if i >= spanEnd {
+                while i - start >= width {
+                    start += width
+                }
+
+                spans += 1
+                spanEnd = start + (((i - start) | 15) + 1).min(width)
+            }
+
             let g = Int(p >> 8 & 0xFF)
             let r = Int(p >> 16 & 0xFF)
             let b = Int(p & 0xFF)
@@ -210,8 +246,9 @@ struct WebPCensus {
         for choice in 0..<4 {
             let of = choice >= 2 ? 6 : 0
             let green = (choice & 1) == 1
-            // A block's mode is some 3 bits.
-            let modes = choice >= 2 ? argb.count / 256 * 3 * 256 : 0
+            // The mode of a block of 16 rows is some 3 bits; where a backward
+            // reference is of the block, it is as the one before.
+            let modes = choice >= 2 ? spans / 16 * 3 * 256 : 0
             let cost = bits[of] + bits[of + 2] + (green ? bits[of + 4] + bits[of + 5] : bits[of + 1] + bits[of + 3]) + modes
             if cost < best {
                 best = cost
@@ -220,6 +257,8 @@ struct WebPCensus {
             }
         }
 
+        // Of a gray image, or a plane in green alone, one is certain.
+        unsure = predict && argb.count <= 1 << 17 && bits[7] + bits[9] > 0 && bits[10] + bits[11] > 0
         if count > 256 {
             palette = []
         } else {
@@ -287,6 +326,8 @@ fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) 
 
     var costs = Int[](repeating: 0, count: 1024)
     for by in 0..<rows {
+        // What a pixel takes at the least.
+        var least = 0
         for channel in 0..<4 {
             var total = 0
             for k in 0..<256 {
@@ -294,9 +335,14 @@ fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) 
             }
 
             let all = log2In256ths(total)
+            var fewest = Int.max
             for k in 0..<256 {
-                costs[channel << 8 | k] = all - log2In256ths(counts[channel << 8 | k])
+                let cost = all - log2In256ths(counts[channel << 8 | k])
+                costs[channel << 8 | k] = cost
+                fewest = fewest.min(cost)
             }
+
+            least += fewest
         }
 
         let yEnd = ((by + 1) << bits).min(height)
@@ -305,12 +351,23 @@ fn choosePredictors(_ pixels: U32[:], _ width: Int, _ height: Int, _ bits: Int) 
             let xEnd = ((bx + 1) << bits).min(width)
             var bestMode = 1
             var bestCost = Int.max
+            let floor = least * (yEnd - (by << bits).max(1)) * (xEnd - xStart)
             for mode in 0..<14 {
+                // None is better than the best there can be.
+                if bestCost <= floor {
+                    break
+                }
+
                 var cost = 0
                 for y in (by << bits).max(1)..<yEnd {
                     for at in y * width + xStart..<y * width + xEnd {
                         let d = subtractPixels(pixels[at], predict(mode, pixels, at, width))
                         cost += costs[Int(d & 0xFF)] + costs[256 | Int(d >> 8 & 0xFF)] + costs[512 | Int(d >> 16 & 0xFF)] + costs[768 | Int(d >> 24)]
+                    }
+
+                    // No row makes it less.
+                    if cost >= bestCost {
+                        break
                     }
                 }
 
@@ -402,6 +459,25 @@ fn distanceCode(_ distance: Int, _ width: Int) -> Int {
     return distance + 120
 }
 
+/// What each value of blue, green, red and alpha takes as a literal, in
+/// 256ths of a bit, by how often the pixels have it.
+fn literalCosts(_ pixels: U32[:]) -> Int[] {
+    var counts = Int[](repeating: 0, count: 1024)
+    for p in pixels {
+        counts[Int(p & 0xFF)] += 1
+        counts[256 | Int(p >> 8 & 0xFF)] += 1
+        counts[512 | Int(p >> 16 & 0xFF)] += 1
+        counts[768 | Int(p >> 24)] += 1
+    }
+
+    let all = log2In256ths(pixels.count)
+    for k in 0..<1024 {
+        counts[k] = counts[k] == 0 ? 0 : all - log2In256ths(counts[k])
+    }
+
+    return counts
+}
+
 /// The backward references of an image, found through hash chains of three
 /// pixels.
 struct WebPMatcher {
@@ -420,12 +496,16 @@ struct WebPMatcher {
     var chain: U32[] = []
     let mask: Int
 
+    /// What each value of blue, green, red and alpha takes as a literal, in
+    /// 256ths of a bit, by how often it is there: none until it is asked for.
+    var costs: Int[] = []
+
     /// What `find` found.
     var length: Int = 0
     var distance: Int = 0
 
-    init(count: Int, width: Int) {
-        self.count = count
+    init(_ pixels: U32[:], width: Int) {
+        count = pixels.count
         self.width = width
         var bits = 8
         while bits < 20 && 1 << bits < count {
@@ -514,8 +594,30 @@ struct WebPMatcher {
         }
     }
 
-    /// Whether what was found is less than its pixels as literals.
-    var isWorth: Bool => length >= 4 || (length == 3 && distance < 4096)
+    /// Whether what was found is less than its pixels as literals. Three
+    /// pixels from far back are some 9 bits and the distance's extra ones,
+    /// which in noise is less and in a gradient more: a photograph of 512 by
+    /// 384 takes 179,904 bytes so, and 199,182 where none are taken from
+    /// 4096 pixels back; a gradient of 1024 by 1024 306,308, and 307,210
+    /// where all are.
+    @inline(always)
+    mutating fn isWorth(_ pixels: U32[:], _ i: Int) -> Bool {
+        if length != 3 || distance < 4096 {
+            return length >= 3
+        }
+
+        if costs.isEmpty {
+            costs = literalCosts(pixels)
+        }
+
+        var literals = 0
+        for k in i..<i + 3 {
+            let p = pixels[k]
+            literals += costs[Int(p & 0xFF)] + costs[256 | Int(p >> 8 & 0xFF)] + costs[512 | Int(p >> 16 & 0xFF)] + costs[768 | Int(p >> 24)]
+        }
+
+        return literals >= (9 + prefixOf(distance + 120).1) * 256
+    }
 
     /// The references of the pixels: of each, how many literals are before
     /// it, its length and its distance code. Where there have been hundreds
@@ -534,7 +636,7 @@ struct WebPMatcher {
                 put += 1
             }
 
-            if !isWorth {
+            if !isWorth(pixels, i) {
                 literals += 1
                 i += 1
                 if literals < 256 || (i & 3) == 0 {
@@ -769,7 +871,7 @@ struct WebPCounts {
 /// main one; their codes; and its pixels as backward references, colors of
 /// the cache and literals.
 fn writeEntropyImage(_ w: inout WebPBitWriter, _ pixels: U32[:], _ width: Int, _ caches: Int[:], main: Bool) {
-    var matcher = WebPMatcher(count: pixels.count, width: width)
+    var matcher = WebPMatcher(pixels, width: width)
     let references = matcher.references(pixels)
     let rows = pixels.count / width
     // Bands of 16 rows, or of as many as make 256 of them.

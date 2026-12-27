@@ -81,6 +81,14 @@ public final class PromoteToStack: SilPass {
         PromoteToStack.inlineAllocators(function, silModule)
 
         let uses = Uses(function)
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let made = instruction as? BuiltinInst, made.name == "array_of_slice", made.operands[0].type is SliceType, uses.of(made).allSatisfy({ PromoteToStack.readOnce($0) }) {
+                    made.rename("array_of_slice_read")
+                }
+            }
+        }
+
         let loops = LoopBlocks(function)
         var dominators: DominatorTree? = none
         var cold: Set<SilBlock>? = none
@@ -595,7 +603,7 @@ public final class PromoteToStack: SilPass {
             return true
         }
 
-        if let builtin = h as? BuiltinInst, builtin.name == "array_of_slice" {
+        if let builtin = h as? BuiltinInst, builtin.name == "array_of_slice" || builtin.name == "array_of_slice_read" {
             return true
         }
 
@@ -670,7 +678,7 @@ public final class PromoteToStack: SilPass {
 
             for use in uses.of(slot) {
                 if let fill = use as? BuiltinInst, !fill.operands.isEmpty, fill.operands[0] === slot,
-                    fill.name == "array_append" || fill.name == "array_append_all" || fill.name == "array_append_taken" || fill.name == "array_append_repeating" {
+                    fill.name == "array_append" || fill.name == "array_append_all" || fill.name == "array_append_taken" || fill.name == "array_append_repeating" || fill.name == "array_append_holes" {
                     fills.append(fill)
                 }
             }
@@ -716,7 +724,7 @@ public final class PromoteToStack: SilPass {
     /// 'toArray()'): its buffer retained when the slice is the whole of it,
     /// which of an array in the frame is its header retained and released
     /// for as long as it is kept; followed only where it is read once
-    /// (readOnce, escapesThrough).
+    /// (readOnce, escapesThrough). Another copies what is in a frame.
     static fn isView(_ value: SilValue) -> Bool {
         guard let builtin = value as? BuiltinInst else {
             return false
@@ -1053,7 +1061,7 @@ public final class PromoteToStack: SilPass {
 
             for use in uses.of(slot) {
                 if let change = use as? BuiltinInst, !change.operands.isEmpty, change.operands[0] === slot,
-                    change.name == "array_append" || change.name == "array_reserve" || change.name == "array_append_all" || change.name == "array_append_taken" || change.name == "array_append_repeating",
+                    change.name == "array_append" || change.name == "array_reserve" || change.name == "array_append_all" || change.name == "array_append_taken" || change.name == "array_append_repeating" || change.name == "array_append_holes",
                     PromoteToStack.follows(change, store) {
                     return true
                 }
@@ -1486,6 +1494,10 @@ public final class PromoteToStack: SilPass {
                 let before = pending.count
                 let containing = containers.count
                 if PromoteToStack.escapesThrough(user, current, &pending, uses, summaries, followViews, &containers) {
+                    if value is SilArgument && PromoteToStack.copiesOfAFrame(user, current) {
+                        continue
+                    }
+
                     if let coldBlocks = cold, let at = user.block, coldBlocks.contains(at) {
                         tolerated.append(EscapeAt(user: user, value: current))
                         continue
@@ -1640,6 +1652,19 @@ public final class PromoteToStack: SilPass {
         }
     }
 
+    /// An array made of a slice of what a caller lends: a copy where the
+    /// elements are in a frame (arrays.c's sable_array_of_slice), which holds
+    /// nothing of it where an element holds no object that may be in one too.
+    /// Of an array made here it is as kept as the array is: in the frame, it
+    /// would only be copied to the heap at the end.
+    static fn copiesOfAFrame(_ user: SilInstruction, _ value: SilValue) -> Bool {
+        guard let builtin = user as? BuiltinInst, builtin.name == "array_of_slice", let slice = value.type as? SliceType else {
+            return false
+        }
+
+        return slice.element.isTrivial && builtin.operands[0] === value
+    }
+
     /// True when this use lets the value escape; values it flows on into are pushed to be followed.
     ///
     /// A value stored in a field of an object made here (container) goes
@@ -1738,7 +1763,7 @@ public final class PromoteToStack: SilPass {
             // runtime reads it, as a view is. Not one kept or changed, which
             // of an array in the frame is its header retained and released
             // for as long as it is kept, or a copy as it grows (#710).
-            if builtin.name == "array_of_slice" && followViews && builtin.operands[0] === value && !PromoteToStack.heldPast(builtin, value, 1)
+            if builtin.name == "array_of_slice" || builtin.name == "array_of_slice_read", followViews && builtin.operands[0] === value && !PromoteToStack.heldPast(builtin, value, 1)
                 && uses.of(builtin).allSatisfy({ u in PromoteToStack.readOnce(u) }) {
                 pending.append(user)
                 return false
@@ -2306,6 +2331,10 @@ public final class PromoteToStack: SilPass {
             // Where a slice's elements are, to read (RawMemory.sliceAddress,
             // as an array's 'mismatch' reads them), and the end of that.
             case "slice_address", "slice_end" => return true
+            // What a loop's copy asks of an array's place before it begins
+            // (VersionWrites, VersionLoops): its count and its room, looked
+            // at there.
+            case "ref_is_unique", "array_append_room" => return (value.type as? AddressType)?.pointee is ArrayType
             default => {
                 if builtin.name.hasPrefix("cmp_") {
                     return true

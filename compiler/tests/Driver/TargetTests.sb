@@ -227,6 +227,41 @@ fn aWindowsLinkWithoutTheTargetsBuiltinsSaysWhatIsMissing() throws {
     expect(NativeBuild.crossLinkFlags(target, options) == [file], "\(NativeBuild.crossLinkFlags(target, options))")
 }
 
+/// A link for this machine that finds no C library says what to install
+/// (#2402); any other failure of a link is left as it is, and so is a
+/// library that only the program names.
+@test
+fn aLinkForThisMachineWithoutACLibrarySaysWhatToInstall() {
+    let windows = "lld-link: error: could not open 'msvcrt.lib': no such file or directory\nlld-link: error: could not open 'oldnames.lib': no such file or directory"
+    let linux = "ld.lld: error: cannot open Scrt1.o: No such file or directory\nld.lld: error: unable to find library -lc"
+    let tools = require(NativeBuild.noHostLibrary(.of("x86_64-pc-windows-msvc"), windows))
+    expect(tools.contains("Visual Studio's C++ build tools") && tools.contains("winget install Microsoft.VisualStudio.2022.BuildTools"), tools)
+    let arm = require(NativeBuild.noHostLibrary(.of("aarch64-pc-windows-msvc"), windows))
+    expect(arm.contains("VC.Tools.ARM64"), arm)
+    let files = require(NativeBuild.noHostLibrary(.of("x86_64-unknown-linux-gnu"), linux))
+    expect(files.contains("libc6-dev") && files.contains("glibc-devel"), files)
+
+    for (triple, output) in [
+        ("x86_64-pc-windows-msvc", "lld-link: error: could not open 'mine.lib': no such file or directory"),
+        ("x86_64-pc-windows-msvc", linux),
+        ("x86_64-unknown-linux-gnu", "ld.lld: error: unable to find library -lcurl"),
+        ("x86_64-unknown-linux-gnu", "ld.lld: error: undefined symbol: mine"),
+    ] {
+        expect(NativeBuild.noHostLibrary(.of(triple), output) == none, output)
+    }
+
+    let options = NativeOptions.of(true, false)
+    let host = options.targetOrHost.platform
+    if host == .Windows || host == .Linux {
+        let output = host == .Windows ? windows : linux
+        let failed = NativeBuild.explained(NativeBuildResult(false, output), options)
+        expect(failed.setup && failed.report.contains(output) && !failed.report.contains("internal error"), failed.report)
+    }
+
+    let other = NativeBuild.explained(NativeBuildResult(false, "lld-link: error: undefined symbol: mine"), options)
+    expect(!other.setup && other.output == "lld-link: error: undefined symbol: mine", other.output)
+}
+
 /// A ThinLTO link's cache, as each target's linker spells it (#922): lld's
 /// with a policy that prunes it to a count of entries at every link,
 /// Apple's linker's (ld64, or ld64.lld from another machine) by its path
@@ -302,4 +337,29 @@ fn aTripleHoldsNoPath(_ triple: String) {
     let (parsed, error) = NativeTarget.parse(triple)
     expect(parsed?.given == none)
     expect((error ?? "").contains("is not a target triple"), error ?? "none")
+}
+
+/// A harness on a device has the shared check on, as every test does, and is
+/// told where its files are: where the device sees them, else nowhere, which
+/// a snapshot says (#2317).
+@test
+fn aHarnessOnADeviceIsGivenItsVariables() throws {
+    for (triple, root) in [
+        ("wasm32-wasi", "tests/app"),
+        ("wasm32-wasip1-threads", "tests/app"),
+        ("aarch64-linux-android", ""),
+        ("wasm32-browser", ""),
+        ("aarch64-apple-ios-simulator", NativeBuild.fullPath("tests/app")),
+    ] {
+        let given = TestCommand.deviceEnvironment(.of(triple), "tests/app")
+        expect(given.contains(where: { $0.name == "SABLE_CHECK_SHARED" && $0.value == "1" }), triple)
+        expect(given.contains(where: { $0.name == "SABLE_TEST_ROOT" && $0.value == root }), "\(triple): \(given)")
+    }
+
+    // wasmtime is given this directory alone.
+    let outside = try Temp.directory()
+    let given = TestCommand.deviceEnvironment(.of("wasm32-wasi"), "\(outside.path)")
+    expect(given.contains(where: { $0.name == "SABLE_TEST_ROOT" && $0.value.isEmpty }), "\(given)")
+    let here = TestCommand.deviceEnvironment(.of("wasm32-wasi"), ".")
+    expect(here.contains(where: { $0.name == "SABLE_TEST_ROOT" && $0.value == "." }), "\(here)")
 }

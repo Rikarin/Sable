@@ -1,0 +1,104 @@
+module Sable.Crypto
+
+// The matrices of ML-KEM and ML-DSA, most of the work of either: transforms
+// each sampled from SHAKE128 of ρ and its place, public, by refusing what is
+// not below q. Four are made side by side where the registers are of 32
+// bytes or more, in the time of one and a half.
+
+/// The bytes 'sampleTransforms' works in: a WorkSponge, or four states and
+/// then a block of output of each, eight bytes after each to read past it.
+let samplingBytes = 1504
+
+/// So many transforms, one after another at an address, the one at an index
+/// from SHAKE128 of the 32 bytes of ρ at another and the two bytes 'place'
+/// gives for it, the first the low one. 'accept' is given a transform, a
+/// block of output and how many coefficients the transform has, and says how
+/// many it has after the block.
+unsafe fn sampleTransforms(_ transforms: Int, count: Int, _ rho: Int, work: Int, place: (Int) -> U32, accept: (Int, Int, Int) -> Int) {
+    var done = 0
+    while done < count {
+        let most = count - done < 4 ? count - done : 4
+        if most > 1 && sampleFour(transforms + 1024 * done, count: most, rho, work: work, place: { place(done + $0) }, accept: accept) {
+            done += most
+            continue
+        }
+
+        var shake = WorkSponge(at: work, rate: 168)
+        let tag = place(done)
+        shake.absorb(rho, count: 32)
+        shake.absorb(byte: tag unchecked as U8)
+        shake.absorb(byte: (tag >> 8) unchecked as U8)
+        shake.finish(suffix: 0x1F)
+        var held = accept(transforms + 1024 * done, work, 0)
+        while held < 256 {
+            shake.next()
+            held = accept(transforms + 1024 * done, work, held)
+        }
+
+        done += 1
+    }
+}
+
+/// Up to four of them at once; false, with nothing done, where the registers
+/// are too small for it to be faster.
+unsafe fn sampleFour(_ transforms: Int, count: Int, _ rho: Int, work: Int, place: (Int) -> U32, accept: (Int, Int, Int) -> Int) -> Bool {
+    // The message, its end and the block's in each state.
+    Native.zero(work, 800)
+    var i = 0
+    while i < 4 {
+        var word = 0
+        while word < 4 {
+            store64(load64(rho &+ 8 &* word), work &+ 32 &* word &+ 8 &* i)
+            word += 1
+        }
+
+        store64(U64(place(i < count ? i : 0)) | 0x1F0000, work &+ 128 &+ 8 &* i)
+        store64(1 << 63, work &+ 640 &+ 8 &* i)
+        i += 1
+    }
+
+    var held: Int[4] = [0, 0, 0, 0]
+    var short = count
+    while short > 0 {
+        if !squeezeFour(work, to: work &+ 800) {
+            return false
+        }
+
+        short = 0
+        i = 0
+        while i < count {
+            if held[i] < 256 {
+                held[i] = accept(transforms &+ 1024 &* i, work &+ 800 &+ 176 &* i, held[i])
+                short += held[i] < 256 ? 1 : 0
+            }
+
+            i += 1
+        }
+    }
+
+    return true
+}
+
+/// Four states side by side at an address each permuted, and the first 168
+/// bytes of each written, 176 after the last's; false, with nothing done, in
+/// a build whose registers are of 16 bytes.
+@vectorized
+unsafe fn squeezeFour(_ states: Int, to output: Int) -> Bool {
+    if buildVectorBytes() < 32 {
+        return false
+    }
+
+    keccakRounds(states, KeccakFourWords.self)
+    var word = 0
+    while word < 21 {
+        let from = states &+ 32 &* word
+        let to = output &+ 8 &* word
+        store64(load64(from), to)
+        store64(load64(from &+ 8), to &+ 176)
+        store64(load64(from &+ 16), to &+ 352)
+        store64(load64(from &+ 24), to &+ 528)
+        word = word &+ 1
+    }
+
+    return true
+}

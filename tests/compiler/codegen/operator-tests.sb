@@ -378,7 +378,8 @@ fn main() {
 // (#1122) '>' and '<=' of a type with only '<' pass the operands to it the
 // other way round, and evaluate them in the order written all the same:
 // a struct's, a class's, a generic '<''s, a String's, and an operand tried,
-// awaited or moved, and one whose right side throws.
+// awaited or moved, and one whose right side throws. A `@noncopy` struct's too,
+// each operand ended once (#6384).
 module Test
 enum Failure: Error { Failed }
 struct C {
@@ -429,6 +430,43 @@ fn kt(_ s: String) throws -> K {
     print(s)
     throw Failure.Failed
 }
+@noncopy
+struct M {
+    let n: Int
+    operator < (a: M, b: M) -> Bool => a.n < b.n
+    deinit { print("end \(n)") }
+}
+fn m(_ s: String, _ n: Int) -> M {
+    print(s)
+    return M { n: n }
+}
+fn mt(_ s: String, _ n: Int) throws -> M {
+    print(s)
+    if n < 0 {
+        throw Failure.Failed
+    }
+    return M { n: n }
+}
+fn unique() throws {
+    print(m("left", 1) > m("right", 2))
+    print(m("left", 1) <= m("right", 2))
+    print(m("left", 1) >= m("right", 2))
+    let held = M { n: 5 }
+    print(held > m("right", 2))
+    print(m("left", 9) <= held)
+    print(try mt("left", 1) > mt("right", 2))
+    do {
+        print(m("left", 3) > (try mt("right", -1)))
+    } catch {
+        print("caught")
+    }
+    do {
+        print((try mt("left", -1)) > m("right", 4))
+    } catch {
+        print("caught")
+    }
+    print(move held > m("right", 6))
+}
 fn throwing() throws {
     do {
         print(k("left", 1) > (try kt("right")))
@@ -459,6 +497,7 @@ fn main() async throws {
     print(move held <= k("right", 9))
     try throwing()
     await waiting()
+    try unique()
 }
 //=== an-operator-a-protocol-requires-is-used-on-some-and-any
 //@ agree: interpret
@@ -516,6 +555,83 @@ fn main() {
         let less: any Adds = each - 1
         print("\((each - 2).value) \(less.value)")
     }
+}
+//=== a-subscript-read-reads-its-base-before-its-index
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// docs/02 §2.3, "When a place is evaluated": the base of a subscript that is
+// read is a value, read before the index is evaluated; that of one assigned
+// is a place, found after it.
+module Test
+struct S {
+    var a: Int[] = [10]
+    var texts: String[] = ["old"]
+    mutating fn grown() -> Int {
+        a.append(a.count * 10 + 10)
+        return a.count - 1
+    }
+    mutating fn changed() -> Int {
+        a[0] += 1
+        texts[0] = "new \(a[0])"
+        return 0
+    }
+    mutating fn reads() -> Int => a[changed()]
+    mutating fn readsText() -> String => texts[changed()]
+    mutating fn counts() -> Int => a[changed()...].count + a[0]
+    mutating fn writes() { a[grown()] = 7 }
+    mutating fn adds() { a[grown()] += 1 }
+}
+final class C {
+    var a: Int[] = [10]
+    var d: [Int: Int] = [:]
+    fn changed() -> Int {
+        a[0] += 1
+        d[3] = a[0]
+        return 0
+    }
+    fn grown() -> Int {
+        a.append(a.count * 10 + 10)
+        return a.count - 1
+    }
+    fn reads() -> Int => a[changed()]
+    fn finds() -> Int? => d[changed() + 3]
+    fn writes() { a[grown()] = 7 }
+    fn adds() { a[grown()] += 1 }
+}
+@main
+fn main() {
+    var s = S()
+    print("\(s.reads()) \(s.a)")
+    print("\(s.readsText()) \(s.texts)")
+    print("\(s.counts()) \(s.a)")
+    s.writes()
+    s.adds()
+    print("\(s.a)")
+    let c = C()
+    print("\(c.finds()) \(c.d)")
+    print("\(c.reads()) \(c.a)")
+    c.writes()
+    c.adds()
+    print("\(c.a)")
+}
+//=== a-subscript-read-has-no-element-its-index-adds
+//@ agree: interpret
+// As above: the index is of the array 'grown' leaves, the array read before.
+module Test
+struct S {
+    var a: Int[] = [10]
+    mutating fn grown() -> Int {
+        a.append(20)
+        return a.count - 1
+    }
+    mutating fn reads() -> Int {
+        return a[grown()]
+    }
+}
+@main
+fn main() {
+    var s = S()
+    print(s.reads())
 }
 //=== an-assignment-evaluates-its-place-before-the-right-side
 //@ agree: interpret

@@ -385,6 +385,102 @@ static bool trust_load(TrustBlock *block) {
     return good;
 }
 
+typedef struct {
+    HCERTSTORE (WINAPI *open)(LPCSTR, DWORD, HCRYPTPROV_LEGACY, DWORD, const void *);
+    BOOL (WINAPI *add)(HCERTSTORE, DWORD, const BYTE *, DWORD, DWORD, PCCERT_CONTEXT *);
+    BOOL (WINAPI *chain)(HCERTCHAINENGINE, PCCERT_CONTEXT, LPFILETIME, HCERTSTORE, PCERT_CHAIN_PARA, DWORD, LPVOID, PCCERT_CHAIN_CONTEXT *);
+    void (WINAPI *free_chain)(PCCERT_CHAIN_CONTEXT);
+    BOOL (WINAPI *free_certificate)(PCCERT_CONTEXT);
+} TrustChainCalls;
+
+// Windows does not install every root it trusts: it fetches one the first
+// time a program has it check a chain that ends there, which is asked for
+// here. The certificates are a server's, its own first, each after its count
+// as a uint32_t. What it answers is one root, as trust_load gives it, where
+// Windows trusts what it ends the chain in; the rest of what it finds is not
+// taken, as the library checks the path itself. The chain is checked for a
+// server's certificate, now, without asking who issued it for more
+// (CERT_CHAIN_DISABLE_AIA, which older headers have not).
+static bool trust_ask(TrustBlock *block, const unsigned char *certificates, size_t length) {
+    HMODULE library = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (library == NULL) {
+        return false;
+    }
+
+    TrustCalls calls = {0};
+    TrustChainCalls chains;
+    *(FARPROC *)&calls.close = GetProcAddress(library, "CertCloseStore");
+    *(FARPROC *)&calls.usage = GetProcAddress(library, "CertGetEnhancedKeyUsage");
+    *(FARPROC *)&calls.property = GetProcAddress(library, "CertGetCertificateContextProperty");
+    *(FARPROC *)&chains.open = GetProcAddress(library, "CertOpenStore");
+    *(FARPROC *)&chains.add = GetProcAddress(library, "CertAddEncodedCertificateToStore");
+    *(FARPROC *)&chains.chain = GetProcAddress(library, "CertGetCertificateChain");
+    *(FARPROC *)&chains.free_chain = GetProcAddress(library, "CertFreeCertificateChain");
+    *(FARPROC *)&chains.free_certificate = GetProcAddress(library, "CertFreeCertificateContext");
+    if (calls.close == NULL || calls.usage == NULL || calls.property == NULL || chains.open == NULL || chains.add == NULL || chains.chain == NULL
+        || chains.free_chain == NULL || chains.free_certificate == NULL) {
+        return false;
+    }
+
+    // CERT_STORE_PROV_MEMORY and CERT_STORE_ADD_ALWAYS: in no store of the
+    // system's.
+    HCERTSTORE store = chains.open((LPCSTR)2, 0, 0, 0, NULL);
+    if (store == NULL) {
+        return false;
+    }
+
+    PCCERT_CONTEXT first = NULL;
+    size_t at = 0;
+    while (length - at >= sizeof(uint32_t)) {
+        uint32_t size;
+        memcpy(&size, certificates + at, sizeof size);
+        at += sizeof size;
+        if (size > length - at) {
+            break;
+        }
+
+        // One that Windows cannot read is left out, but the first.
+        bool added = chains.add(store, X509_ASN_ENCODING, certificates + at, size, 4, first == NULL ? &first : NULL) != FALSE;
+        if (!added && first == NULL) {
+            break;
+        }
+
+        at += size;
+    }
+
+    bool good = false;
+    if (first != NULL) {
+        char server[] = "1.3.6.1.5.5.7.3.1";
+        LPSTR usages[] = {server};
+        CERT_CHAIN_PARA parameters;
+        memset(&parameters, 0, sizeof parameters);
+        parameters.cbSize = sizeof parameters;
+        parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+        parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+        parameters.RequestedUsage.Usage.rgpszUsageIdentifier = usages;
+        PCCERT_CHAIN_CONTEXT found = NULL;
+        if (chains.chain(NULL, first, NULL, store, &parameters, 0x00002000, NULL, &found) && found != NULL) {
+            // CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_IS_PARTIAL_CHAIN and
+            // CERT_TRUST_IS_EXPLICIT_DISTRUST.
+            const DWORD untrusted = 0x00000020 | 0x00010000 | 0x04000000;
+            if ((found->TrustStatus.dwErrorStatus & untrusted) == 0 && found->cChain > 0) {
+                PCERT_SIMPLE_CHAIN chain = found->rgpChain[found->cChain - 1];
+                if (chain->cElement > 0) {
+                    PCCERT_CONTEXT root = chain->rgpElement[chain->cElement - 1]->pCertContext;
+                    good = trust_serves(&calls, root) && trust_add_root(&calls, block, root);
+                }
+            }
+
+            chains.free_chain(found);
+        }
+
+        chains.free_certificate(first);
+    }
+
+    calls.close(store, 0);
+    return good;
+}
+
 #else
 
 static bool trust_load(TrustBlock *block) {
@@ -394,10 +490,8 @@ static bool trust_load(TrustBlock *block) {
 
 #endif
 
-// The block's address, to be freed with sable_trust_free, or 0 for none.
-int64_t sable_trust_load(void) {
-    TrustBlock block = {NULL, sizeof(uint64_t), 0};
-    if (!trust_load(&block) || block.bytes == NULL) {
+static int64_t trust_give(TrustBlock block, bool good) {
+    if (!good || block.bytes == NULL) {
         free(block.bytes);
         return 0;
     }
@@ -406,6 +500,26 @@ int64_t sable_trust_load(void) {
     memcpy(block.bytes, &count, sizeof count);
     return (int64_t)(intptr_t)block.bytes;
 }
+
+// The block's address, to be freed with sable_trust_free, or 0 for none.
+int64_t sable_trust_load(void) {
+    TrustBlock block = {NULL, sizeof(uint64_t), 0};
+    bool good = trust_load(&block);
+    return trust_give(block, good);
+}
+
+#if defined(_WIN32)
+
+// The root that Windows ends a server's chain in, a block as
+// sable_trust_load's of one certificate, or 0 where it trusts none: it may
+// ask Microsoft for it, and takes as long as that does.
+int64_t sable_trust_ask(const uint8_t *certificates, int64_t length) {
+    TrustBlock block = {NULL, sizeof(uint64_t), 0};
+    bool good = trust_ask(&block, certificates, (size_t)length);
+    return trust_give(block, good);
+}
+
+#endif
 
 void sable_trust_free(int64_t address) {
     free((void *)(intptr_t)address);

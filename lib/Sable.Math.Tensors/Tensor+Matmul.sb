@@ -19,8 +19,8 @@ extension Tensor where T: Numeric {
     /// assert(Tensor.matmul(a, v).toArray() == [4, 10])
     /// ```
     public static fn matmul(_ a: Tensor<T>, _ b: Tensor<T>) -> Tensor<T> {
-        return matrixProduct(a.view, b.view) { x, y, m, k, n in
-            multiplied(x, y, m, k, n)
+        return matrixProduct(a.view, b.view) { x, y, m, k, n, c, at in
+            multiplied(x, y, m, k, n, &c, at)
         }
     }
 
@@ -49,8 +49,8 @@ extension Tensor where T: Numeric {
 extension Tensor where T == F32 {
     /// The matrix product, as NumPy's `matmul`, by vectors.
     public static fn matmul(_ a: Tensor<F32>, _ b: Tensor<F32>) -> Tensor<F32> {
-        return matrixProduct(a.view, b.view) { x, y, m, k, n in
-            multipliedF32(x, y, m, k, n)
+        return matrixProduct(a.view, b.view) { x, y, m, k, n, c, at in
+            multipliedF32(x, y, m, k, n, &c, at)
         }
     }
 }
@@ -58,15 +58,16 @@ extension Tensor where T == F32 {
 extension Tensor where T == F64 {
     /// The matrix product, as NumPy's `matmul`, by vectors.
     public static fn matmul(_ a: Tensor<F64>, _ b: Tensor<F64>) -> Tensor<F64> {
-        return matrixProduct(a.view, b.view) { x, y, m, k, n in
-            multipliedF64(x, y, m, k, n)
+        return matrixProduct(a.view, b.view) { x, y, m, k, n, c, at in
+            multipliedF64(x, y, m, k, n, &c, at)
         }
     }
 }
 
 /// NumPy's matmul over shapes, each pair of matrices multiplied by the kernel
-/// given the two row-major, their sizes m x k and k x n.
-fn matrixProduct<T>(_ a: TensorView<T>, _ b: TensorView<T>, _ kernel: (T[:], T[:], Int, Int, Int) -> T[]) -> Tensor<T> {
+/// given the two row-major, their sizes m x k and k x n, which adds the
+/// product to the zeros of the result from an offset on.
+fn matrixProduct<T: Numeric>(_ a: TensorView<T>, _ b: TensorView<T>, _ kernel: (T[:], T[:], Int, Int, Int, inout T[], Int) -> ()) -> Tensor<T> {
     if a.rank == 0 || b.rank == 0 {
         preconditionFailure("matmul of shapes \(a.shape) and \(b.shape): neither may be a scalar")
     }
@@ -96,47 +97,32 @@ fn matrixProduct<T>(_ a: TensorView<T>, _ b: TensorView<T>, _ kernel: (T[:], T[:
     // transposes are the two as they lie, row-major; so C is made
     // column-major, nothing copied.
     if batch.isEmpty && a.rank == 2 && b.rank == 2 && laidByColumns(left, m * k) && laidByColumns(right, k * n) {
-        return Tensor(storage: kernel(right.storage, left.storage, n, k, m), shape: [m, n], layout: .ColumnMajor)
+        var made = T[](repeating: T.zero, count: m * n)
+        kernel(right.storage, left.storage, n, k, m, &made, 0)
+        return Tensor(storage: made, shape: [m, n], layout: .ColumnMajor)
     }
 
     let lefts = left.broadcast(to: leftShape)
     let rights = right.broadcast(to: rightShape)
-    var made: T[] = []
-    let stacks = elementCount(batch)
-    var index = Int[](repeating: 0, count: batch.count)
-    var s = 0
-    while s < stacks {
-        var leftIndex: TensorIndex[] = []
-        var rightIndex: TensorIndex[] = []
-        for at in index {
-            leftIndex.append(.At(at))
-            rightIndex.append(.At(at))
-        }
-
-        let x = lefts.sliced(leftIndex)
-        let y = rights.sliced(rightIndex)
-        let product = x.isContiguous && y.isContiguous && x.offset == 0 && y.offset == 0 && x.storage.count == m * k && y.storage.count == k * n
-            ? kernel(x.storage, y.storage, m, k, n)
-            : kernel(x.toArray(), y.toArray(), m, k, n)
-        // One pair of matrices is the whole product, which is not copied.
-        if stacks == 1 {
-            made = product
-        } else {
-            made.append(contentsOf: product)
-        }
-
-        var axis = batch.count - 1
-        while axis >= 0 {
-            index[axis] += 1
-            if index[axis] < batch[axis] {
-                break
+    let size = m * n
+    var made = T[](repeating: T.zero, count: elementCount(batch) * size)
+    if k > 0 && !made.isEmpty {
+        let lead = batch.count
+        var x = PackedMatrices(lefts, m, k)
+        var y = PackedMatrices(rights, k, n)
+        var at = 0
+        var runs = Runs(batch, lefts.strides[..<lead], lefts.offset, rights.strides[..<lead], rights.offset, layout: .RowMajor)
+        while runs.next() {
+            var (p, q) = (runs.a, runs.b)
+            var i = 0
+            while i < runs.length {
+                kernel(x.matrix(at: p), y.matrix(at: q), m, k, n, &made, at)
+                p += runs.aStep
+                q += runs.bStep
+                at += size
+                i += 1
             }
-
-            index[axis] = 0
-            axis -= 1
         }
-
-        s += 1
     }
 
     var shape = batch
@@ -151,14 +137,59 @@ fn matrixProduct<T>(_ a: TensorView<T>, _ b: TensorView<T>, _ kernel: (T[:], T[:
     return Tensor(storage: made, shape: shape, layout: .RowMajor)
 }
 
+/// The matrices of a stack, each row-major and contiguous: the storage's own
+/// elements where they lie so, else copied into one array, which is kept for
+/// the next, and not copied again where that is the same matrix.
+struct PackedMatrices<T> {
+    let storage: T[:]
+    let rows: Int
+    let columns: Int
+    let rowStep: Int
+    let columnStep: Int
+    let lies: Bool
+    var copy: T[] = []
+    var copied = -1
+
+    init(_ stack: TensorView<T>, _ rows: Int, _ columns: Int) {
+        storage = stack.storage
+        self.rows = rows
+        self.columns = columns
+        rowStep = stack.strides[stack.rank - 2]
+        columnStep = stack.strides[stack.rank - 1]
+        lies = (columns == 1 || columnStep == 1) && (rows == 1 || rowStep == columns)
+    }
+
+    /// The matrix whose first element is at an offset.
+    mutating fn matrix(at offset: Int) -> T[:] {
+        if lies {
+            return storage[offset..<offset + rows * columns]
+        }
+
+        if copied != offset {
+            copy.removeAll(keepingCapacity: true)
+            copy.reserveCapacity(rows * columns)
+            for i in 0..<rows {
+                let row = offset + i * rowStep
+                for j in 0..<columns {
+                    copy.append(storage[row + j * columnStep])
+                }
+            }
+
+            copied = offset
+        }
+
+        return copy[0...]
+    }
+}
+
 /// Whether a view is the whole of its storage, column-major and not also
 /// row-major.
 fn laidByColumns<T>(_ view: TensorView<T>, _ count: Int) -> Bool =>
     view.offset == 0 && view.storage.count == count && view.isColumnMajor && !view.isContiguous
 
-/// The product of an m x k and a k x n matrix, row-major, element by element.
-fn multiplied<T: Numeric>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int) -> T[] {
-    var c = T[](repeating: T.zero, count: m * n)
+/// The product of an m x k and a k x n matrix, row-major, element by element,
+/// added to c's zeros from an offset on.
+fn multiplied<T: Numeric>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int, _ c: inout T[], _ start: Int) {
     var i = 0
     while i < m {
         var p = 0
@@ -166,7 +197,7 @@ fn multiplied<T: Numeric>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int) ->
             let x = a[i * k + p]
             var j = 0
             while j < n {
-                c[i * n + j] = c[i * n + j] + x * b[p * n + j]
+                c[start + i * n + j] = c[start + i * n + j] + x * b[p * n + j]
                 j += 1
             }
 
@@ -175,28 +206,30 @@ fn multiplied<T: Numeric>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int) ->
 
         i += 1
     }
-
-    return c
 }
 
 /// The product of F32 matrices, built for AVX2 and AVX-512 as well, where the
 /// fused multiply-add is an instruction: the baseline's (SSE2) is libm's
 /// 'fmaf' a lane, the same number.
 @vectorized
-fn multipliedF32(_ a: F32[:], _ b: F32[:], _ m: Int, _ k: Int, _ n: Int) -> F32[] => multipliedByVectors(a, b, m, k, n, SIMD<F32, 16>())
+fn multipliedF32(_ a: F32[:], _ b: F32[:], _ m: Int, _ k: Int, _ n: Int, _ c: inout F32[], _ start: Int) => multipliedByVectors(a, b, m, k, n, &c, start, SIMD<F32, 16>())
 
 /// The product of F64 matrices, built for AVX2 and AVX-512 as well.
 @vectorized
-fn multipliedF64(_ a: F64[:], _ b: F64[:], _ m: Int, _ k: Int, _ n: Int) -> F64[] => multipliedByVectors(a, b, m, k, n, SIMD<F64, 8>())
+fn multipliedF64(_ a: F64[:], _ b: F64[:], _ m: Int, _ k: Int, _ n: Int, _ c: inout F64[], _ start: Int) => multipliedByVectors(a, b, m, k, n, &c, start, SIMD<F64, 8>())
 
 /// The product of an m x k and a k x n matrix, row-major, a tile of four rows
 /// by N columns at a time in registers: each element of A times a vector of a
 /// row of B, added in as one fused multiply-add. What is left of the rows or
-/// the columns goes a row or an element at a time.
-fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int, _ _zero: SIMD<T, N>) -> T[] {
-    var c = T[](repeating: T.zero, count: m * n)
+/// the columns goes a row or an element at a time. Into c's zeros, from an
+/// offset on.
+fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int, _ c: inout T[], _ start: Int, _ _zero: SIMD<T, N>) {
     if m == 0 || n == 0 || k == 0 {
-        return c
+        return
+    }
+
+    if a.count < m * k || b.count < k * n || start < 0 || c.count < start + m * n {
+        preconditionFailure("a product of \(m) by \(k) and \(k) by \(n) elements out of its arrays")
     }
 
     let size = MemoryLayout<T>.stride
@@ -207,7 +240,7 @@ fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _
                 unsafe {
                     let x = left.address
                     let y = right.address
-                    let z = target.address
+                    let z = target.address &+ start &* size
                     var j = 0
                     while j < wide {
                         var i = 0
@@ -273,6 +306,4 @@ fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _
             }
         }
     }
-
-    return c
 }

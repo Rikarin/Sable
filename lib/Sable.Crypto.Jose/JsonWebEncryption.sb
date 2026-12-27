@@ -57,7 +57,7 @@ public struct JsonWebEncryption {
     /// The most bytes compressed content ('zip') is decompressed to.
     public static var maximumDecompressedByteCount: Int => 16 * 1024 * 1024
 
-    init(encodedHeader: String, unprotectedHeader: JoseHeader?, recipients: JweRecipient[], iv: U8[], ciphertext: U8[], tag: U8[], additionalData: U8[]?) throws(JoseError) {
+    init(encodedHeader: String, unprotectedHeader: JoseHeader?, recipients: JweRecipient[], iv: U8[], ciphertext: U8[], tag: U8[], additionalData: U8[]?, understood: String[:]) throws(JoseError) {
         self.encodedHeader = encodedHeader
         if encodedHeader.isEmpty {
             protectedHeader = JoseHeader()
@@ -73,7 +73,7 @@ public struct JsonWebEncryption {
         self.additionalData = additionalData
         let all = try protectedHeader.joined(unprotectedHeader, "a JWE")
         shared = all.onlyRead
-        try protectedHeader.checkCritical(understood: [])
+        try protectedHeader.checkCritical(understood: understood)
         if unprotectedHeader?.contains("crit") == true {
             throw .Malformed(reason: "'crit' is in a JWE's unprotected header")
         }
@@ -118,19 +118,21 @@ public struct JsonWebEncryption {
         return try protectedHeader.joined(unprotectedHeader, "a JWE").joined(recipient.header, "a JWE")
     }
 
-    /// The JWE of the compact form: five parts of Base64url.
-    public static fn parse(compact: String) throws(JoseError) -> JsonWebEncryption {
+    /// The JWE of the compact form: five parts of Base64url. The names are of
+    /// the critical headers the caller understands, and looks at.
+    public static fn parse(compact: String, understood: String[:] = []) throws(JoseError) -> JsonWebEncryption {
         let parts = compact.split(separator: '.')
         if parts.count != 5 {
             throw .Malformed(reason: "a JWE in compact form has five parts, not \(parts.count)")
         }
 
         let recipient = JweRecipient(header: none, encryptedKey: try Base64Url.decode(parts[1], "the encrypted key of a JWE"))
-        return try JsonWebEncryption(encodedHeader: parts[0], unprotectedHeader: none, recipients: [recipient], iv: try Base64Url.decode(parts[2], "the IV of a JWE"), ciphertext: try Base64Url.decode(parts[3], "the ciphertext of a JWE"), tag: try Base64Url.decode(parts[4], "the tag of a JWE"), additionalData: none)
+        return try JsonWebEncryption(encodedHeader: parts[0], unprotectedHeader: none, recipients: [recipient], iv: try Base64Url.decode(parts[2], "the IV of a JWE"), ciphertext: try Base64Url.decode(parts[3], "the ciphertext of a JWE"), tag: try Base64Url.decode(parts[4], "the tag of a JWE"), additionalData: none, understood: understood)
     }
 
     /// The JWE of either JSON form (RFC 7516 §7.2), general or flattened.
-    public static fn parse(json: String) throws(JoseError) -> JsonWebEncryption {
+    /// The names are of the critical headers the caller understands.
+    public static fn parse(json: String, understood: String[:] = []) throws(JoseError) -> JsonWebEncryption {
         let what = "a JWE"
         let value = try Base64Url.parseObject(text: json, what)
         var recipients: JweRecipient[] = []
@@ -159,7 +161,7 @@ public struct JsonWebEncryption {
             throw .Malformed(reason: "a JWE without 'ciphertext'")
         }
 
-        return try JsonWebEncryption(encodedHeader: try Base64Url.textMember(value, "protected", what) ?? "", unprotectedHeader: shared, recipients: recipients, iv: try Base64Url.bytesMember(value, "iv", what) ?? [], ciphertext: ciphertext, tag: try Base64Url.bytesMember(value, "tag", what) ?? [], additionalData: try Base64Url.bytesMember(value, "aad", what))
+        return try JsonWebEncryption(encodedHeader: try Base64Url.textMember(value, "protected", what) ?? "", unprotectedHeader: shared, recipients: recipients, iv: try Base64Url.bytesMember(value, "iv", what) ?? [], ciphertext: ciphertext, tag: try Base64Url.bytesMember(value, "tag", what) ?? [], additionalData: try Base64Url.bytesMember(value, "aad", what), understood: understood)
     }
 
     static fn recipient(_ value: JsonValue) throws(JoseError) -> JweRecipient {
@@ -184,10 +186,11 @@ public struct JsonWebEncryption {
     /// first if asked ('zip' "DEF"). The header given is the protected one,
     /// which gets 'alg' and 'enc' first, the key's 'kid' unless it has one,
     /// and what the algorithm adds; of it, the algorithm reads 'apu' and
-    /// 'apv' (ECDH-ES) and 'p2c' (PBES2, 600000 if not given).
-    public static fn encrypt(_ plaintext: U8[:], for key: JsonWebKey, algorithm: JweAlgorithm, encryption: JweEncryption, header: JoseHeader = JoseHeader(), compressed: Bool = false, additionalData: U8[]? = none) throws(JoseError) -> JsonWebEncryption {
+    /// 'apv' (ECDH-ES) and 'p2c' (PBES2, 600000 if not given). A header that
+    /// is critical ('crit') must be one the caller says it understands.
+    public static fn encrypt(_ plaintext: U8[:], for key: JsonWebKey, algorithm: JweAlgorithm, encryption: JweEncryption, header: JoseHeader = JoseHeader(), compressed: Bool = false, additionalData: U8[]? = none, understood: String[:] = []) throws(JoseError) -> JsonWebEncryption {
         let (content, encrypted, added) = try algorithm.wrap(for: key, encryption: encryption, header: header)
-        var full = JoseHeader(members: [Member("alg", .Text(value: algorithm.name)), Member("enc", .Text(value: encryption.name))])
+        var full = JoseHeader(algorithm: algorithm.name, encryption: encryption.name)
         for one in header.members {
             if one.key == "alg" && one.value.string != algorithm.name || one.key == "enc" && one.value.string != encryption.name {
                 throw .Malformed(reason: "a header that names another algorithm than \(algorithm.name) with \(encryption.name)")
@@ -208,6 +211,64 @@ public struct JsonWebEncryption {
             full[one.key] = one.value
         }
 
+        return try sealed(plaintext, content, encryption, full, none, [JweRecipient(header: none, encryptedKey: encrypted)], compressed: compressed, additionalData: additionalData, understood: understood)
+    }
+
+    /// The plaintext encrypted once, for several keys, each by an algorithm
+    /// of its own: one content key, random, encrypted for each. It is
+    /// written in the general JSON form. A recipient's header has its 'alg',
+    /// its key's 'kid' and what its algorithm adds, and so is not
+    /// authenticated; the header given is the protected one, which gets
+    /// 'enc' first, and of it every algorithm reads 'apu', 'apv' and 'p2c' as
+    /// it does for one key. `.Direct` and `.EcdhEs`, whose content key is
+    /// what they have, are for a recipient alone.
+    ///
+    /// ```sable
+    /// let rsa = JsonWebKey(RsaPrivateKey.generate(bits: 2048).anyKey, keyId: "ann")
+    /// let secret = JsonWebKey(.random(byteCount: 32), keyId: "archive")
+    /// let made = try! JsonWebEncryption.encrypt([1, 2, 3], for: [(rsa.publicJwk!, .RsaOaep256), (secret, .A256Kw)], encryption: .A256Gcm)
+    /// let read = try! JsonWebEncryption.parse(json: try! made.json())
+    /// assert(try! read.decrypt(with: rsa, algorithms: [.RsaOaep256], encryptions: [.A256Gcm]) == [1, 2, 3])
+    /// assert(try! read.decrypt(with: secret, algorithms: [.A256Kw], encryptions: [.A256Gcm]) == [1, 2, 3])
+    /// ```
+    public static fn encrypt(_ plaintext: U8[:], for recipients: (JsonWebKey, JweAlgorithm)[:], encryption: JweEncryption, header: JoseHeader = JoseHeader(), unprotectedHeader: JoseHeader? = none, compressed: Bool = false, additionalData: U8[]? = none, understood: String[:] = []) throws(JoseError) -> JsonWebEncryption {
+        if recipients.isEmpty {
+            throw .Malformed(reason: "a JWE without recipients")
+        }
+
+        var full = JoseHeader(encryption: encryption.name)
+        for one in header.members {
+            if one.key == "enc" && one.value.string != encryption.name {
+                throw .Malformed(reason: "a header that names another encryption than \(encryption.name)")
+            }
+
+            // The count goes with the salt, into the header of who has one.
+            if one.key != "enc" && one.key != "p2c" {
+                full[one.key] = one.value
+            }
+        }
+
+        let read = try header.joined(unprotectedHeader, "a JWE")
+        var made: SymmetricKey? = none
+        var written: JweRecipient[] = []
+        for (key, algorithm) in recipients {
+            if algorithm.isDirect && recipients.count != 1 {
+                throw .Malformed(reason: "a JWE recipient by '\(algorithm.name)' among others")
+            }
+
+            let (content, encrypted, added) = try algorithm.wrap(made, for: key, encryption: encryption, header: read)
+            made = content
+            var own = JoseHeader(algorithm: algorithm.name, keyId: key.keyId)
+            own.members.append(contentsOf: added)
+            written.append(JweRecipient(header: own, encryptedKey: encrypted))
+        }
+
+        return try sealed(plaintext, made!, encryption, full, unprotectedHeader, written, compressed: compressed, additionalData: additionalData, understood: understood)
+    }
+
+    /// The JWE of a content key that its recipients have.
+    static fn sealed(_ plaintext: U8[:], _ content: SymmetricKey, _ encryption: JweEncryption, _ header: JoseHeader, _ unprotectedHeader: JoseHeader?, _ recipients: JweRecipient[], compressed: Bool, additionalData: U8[]?, understood: String[:]) throws(JoseError) -> JsonWebEncryption {
+        var full = header
         var body = plaintext.toArray()
         if compressed {
             full["zip"] = .Text(value: "DEF")
@@ -217,7 +278,7 @@ public struct JsonWebEncryption {
         let encodedHeader = Base64Url.encode(text: full.json)
         let iv = SecureRandom.bytes(encryption.ivByteCount)
         let (ciphertext, tag) = try encryption.encrypt(body, key: content, iv: iv, additionalData: JsonWebEncryption.authenticated(encodedHeader, additionalData))
-        return try JsonWebEncryption(encodedHeader: encodedHeader, unprotectedHeader: none, recipients: [JweRecipient(header: none, encryptedKey: encrypted)], iv: iv, ciphertext: ciphertext, tag: tag, additionalData: additionalData)
+        return try JsonWebEncryption(encodedHeader: encodedHeader, unprotectedHeader: unprotectedHeader, recipients: recipients, iv: iv, ciphertext: ciphertext, tag: tag, additionalData: additionalData, understood: understood)
     }
 
     /// The additional authenticated data (RFC 7516 §5.1, step 14).

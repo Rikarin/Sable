@@ -4,6 +4,7 @@ module TrustStoreTests
 // tools/stdlib-coverage.sh Sable.Crypto.X509.
 
 import X509Support
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.IO
@@ -118,6 +119,72 @@ fn aBlockThatDoesNotEndIsAnError() throws {
     let file = "\(directory.path)/cut.pem"
     try File.write(file, cut)
     expectThrows(CertificateError.NoRoots(reason: "'\(file)' cannot be read: PEM whose CERTIFICATE does not end")) { _ = try TrustStore.parse(contentsOf: file) }
+}
+
+/// A root and a server's certificate of an authority under it, with the
+/// authority's.
+fn chain() throws -> (root: Certificate, authority: Certificate, leaf: Certificate) {
+    let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let authority = try CertificateBuilder(subject: DistinguishedName(commonName: "Authority"), isAuthority: true).issued(to: key.publicKey, by: root, signingKey: rootKey)
+    let leaf = try CertificateBuilder(subject: DistinguishedName([]), host: "test.example").issued(to: key.publicKey, by: authority, signingKey: key)
+    return (root: root, authority: authority, leaf: leaf)
+}
+
+/// Windows fetches a root as it is needed: here the closure is Windows
+/// (#2021).
+@test
+fn aRootThatTheStoreLacksIsAskedForOnce() throws {
+    let (root, authority, leaf) = try chain()
+    let other = try Certificate.parse(pem: edPem)
+    let asked: Mutex<Certificate[][]> = Mutex([])
+    let store = TrustStore([other]).asking { sent in
+        asked.withLock { $0.append(sent) }
+        return TrustStore([root])
+    }
+
+    let verifier = CertificateVerifier(roots: store)
+    assertEqual(try verifier.verify(leaf, intermediates: [authority], host: "test.example"), [leaf, authority, root])
+    assertEqual(asked.withLock { $0 }, [[leaf, authority]])
+    expect(!store.contains(root))
+    // Only the root is taken on another's word: what is asked of the path is
+    // asked as before.
+    expectThrows(CertificateError.HostMismatch(host: "other.example")) { _ = try verifier.verify(leaf, intermediates: [authority], host: "other.example") }
+    expectThrows { _ = try verifier.verify(leaf, intermediates: [authority], at: leaf.notAfter.adding(.seconds(1))) }
+    // What the store has is asked of nobody.
+    assertEqual(asked.withLock { $0.count }, 1)
+    assertEqual(try CertificateVerifier(roots: store.adding([root])).verify(leaf, intermediates: [authority]).count, 3)
+    assertEqual(asked.withLock { $0.count }, 1)
+    // Nor does a store of no certificate end the search for one.
+    let empty = TrustStore([other]).distrusting([other])
+    assertEqual(try CertificateVerifier(roots: empty.asking { _ in TrustStore([root]) }).verify(leaf, intermediates: [authority]).count, 3)
+}
+
+@test
+fn whatIsAskedForMayBeNoRootOrADistrustedOne() throws {
+    let (root, authority, leaf) = try chain()
+    let unknown = CertificateError.UnknownIssuer(issuer: "CN=Authority")
+    let other = try Certificate.parse(pem: edPem)
+    fn refusal(_ store: TrustStore) -> CertificateError? {
+        do {
+            _ = try CertificateVerifier(roots: store).verify(leaf, intermediates: [authority])
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    assertEqual(refusal(TrustStore([other])), unknown)
+    assertEqual(refusal(TrustStore([other]).asking { _ in none }), unknown)
+    assertEqual(refusal(TrustStore([other]).asking { _ in TrustStore([]) }), unknown)
+    assertEqual(refusal(TrustStore([other]).asking { _ in TrustStore([other]) }), unknown)
+    // The store's word against one stands, and the other's too, and so does
+    // the last time of issue the other has of it.
+    assertEqual(refusal(TrustStore([other]).distrusting([root]).asking { _ in TrustStore([root]) }), .Distrusted(subject: "CN=Root"))
+    assertEqual(refusal(TrustStore([other]).asking { _ in TrustStore([root]).distrusting([authority]) }), .Distrusted(subject: "CN=Authority"))
+    expect(refusal(TrustStore([other]).asking { _ in TrustStore([root]).limiting(root, toIssuedUntil: leaf.notBefore.adding(.seconds(-1))) }) != none)
+    expect(refusal(TrustStore([other]).asking { _ in TrustStore([root]).limiting(root, toIssuedUntil: leaf.notBefore) }) == none)
 }
 
 @test

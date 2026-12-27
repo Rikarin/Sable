@@ -1,0 +1,203 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+
+/// A SignedData taken apart (RFC 5652 §5.1), each part as it is encoded, so
+/// that one changed or added leaves the others, which signatures are of, as
+/// they are.
+struct CmsSignedParts {
+    var version: Int
+    var digestAlgorithms: U8[][]
+
+    // The EncapsulatedContentInfo: the content's type, and the content.
+    let encapsulated: U8[]
+
+    // The certificates, each a CertificateChoices.
+    var certificates: U8[][]
+
+    // The revocation lists, with their tag, or nothing.
+    let revocationLists: U8[]
+    var signers: U8[][]
+
+    /// The parts of a new message of a content, or of one kept apart.
+    init(_ contentType: ObjectIdentifier, _ content: U8[]?) throws(AsnError) {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(contentType)
+        if let content {
+            try writer.beginExplicit(.context(0))
+            try writer.writeOctetString(content)
+            try writer.endExplicit()
+        }
+
+        try writer.endSequence()
+        // 3 for content of another type than plain data.
+        version = contentType == CmsIdentifiers.data ? 1 : 3
+        digestAlgorithms = []
+        encapsulated = try writer.bytes()
+        certificates = []
+        revocationLists = []
+        signers = []
+    }
+
+    init(reading der: U8[:]) throws(AsnError) {
+        var reader = AsnReader(der, rules: .Ber)
+        var info = try reader.readSequence()
+        try reader.finish()
+        if try info.readObjectIdentifier() != CmsIdentifiers.signedData {
+            throw .Malformed(at: 0, reason: "a ContentInfo of another kind than SignedData")
+        }
+
+        var explicit = try info.readExplicit(.context(0))
+        var signed = try explicit.readSequence()
+        version = try signed.readInt()
+        var algorithms = try signed.readSetOf()
+        digestAlgorithms = try CmsSignedParts.each(&algorithms)
+        encapsulated = (try signed.readEncoded()).toArray()
+        var certificates: U8[][] = []
+        if signed.isNext(.context(0)) {
+            var set = try signed.readSequence(tag: .context(0))
+            certificates = try CmsSignedParts.each(&set)
+        }
+
+        var lists: U8[] = []
+        if signed.isNext(.context(1)) {
+            lists = (try signed.readEncoded()).toArray()
+        }
+
+        var infos = try signed.readSetOf()
+        self.certificates = certificates
+        revocationLists = lists
+        signers = try CmsSignedParts.each(&infos)
+    }
+
+    static fn each(_ reader: inout AsnReader) throws(AsnError) -> U8[][] {
+        var found: U8[][] = []
+        while !reader.isAtEnd {
+            found.append((try reader.readEncoded()).toArray())
+        }
+
+        return found
+    }
+
+    /// A signer added, its hash among the message's, and its certificates
+    /// among them.
+    mutating fn add(_ signer: U8[], _ hash: HashAlgorithm, _ added: Certificate[:]) throws(AsnError) {
+        let writer = AsnWriter(rules: .Der)
+        try SignatureAlgorithm.writeHash(writer, hash)
+        let algorithm = try writer.bytes()
+        var isThere = false
+        for each in digestAlgorithms {
+            var reader = AsnReader(each, rules: .Ber)
+            isThere = isThere || (try? CmsIdentifiers.readHash(&reader)) == hash
+        }
+
+        if !isThere {
+            digestAlgorithms.append(algorithm)
+        }
+
+        for certificate in added {
+            if !certificates.contains(certificate.der) {
+                certificates.append(certificate.der)
+            }
+        }
+
+        signers.append(signer)
+    }
+
+    /// The message, in DER where each part is.
+    fn write() -> U8[] {
+        if let der = try? written(.Der) {
+            return der
+        }
+
+        return try! written(.Ber)
+    }
+
+    fn written(_ rules: AsnEncodingRules) throws(AsnError) -> U8[] {
+        let writer = AsnWriter(rules: rules)
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(CmsIdentifiers.signedData)
+        try writer.beginExplicit(.context(0))
+        try writer.beginSequence()
+        try writer.writeInt(version)
+        try writer.beginSetOf()
+        for each in digestAlgorithms {
+            try writer.writeEncoded(each)
+        }
+
+        try writer.endSetOf()
+        try writer.writeEncoded(encapsulated)
+        if !certificates.isEmpty {
+            try writer.beginSetOf(tag: .context(0))
+            for each in certificates {
+                try writer.writeEncoded(each)
+            }
+
+            try writer.endSetOf()
+        }
+
+        if !revocationLists.isEmpty {
+            try writer.writeEncoded(revocationLists)
+        }
+
+        try writer.beginSetOf()
+        for each in signers {
+            try writer.writeEncoded(each)
+        }
+
+        try writer.endSetOf()
+        try writer.endSequence()
+        try writer.endExplicit()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// A SignerInfo named by issuer and serial number.
+    static fn signer(_ certificate: Certificate, _ hash: HashAlgorithm, _ attributes: U8[:], _ algorithm: SignatureAlgorithm, _ signature: U8[:]) throws(AsnError) -> U8[] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeInt(1)
+        try CmsIdentifiers.writeIssuerAndSerial(writer, certificate)
+        try SignatureAlgorithm.writeHash(writer, hash)
+        // The attributes as signed, but for their tag: [0] IMPLICIT.
+        var tagged = attributes.toArray()
+        tagged[0] = 0xA0
+        try writer.writeEncoded(tagged)
+        try algorithm.write(writer)
+        try writer.writeOctetString(signature)
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// A SignerInfo with an unsigned attribute more, all of them in DER where
+    /// each is.
+    static fn signer(_ info: U8[:], adding attribute: CmsAttribute) throws(AsnError) -> U8[] {
+        var outer = AsnReader(info, rules: .Ber)
+        var inner = try outer.readSequence()
+        var kept: U8[][] = []
+        var unsigned: CmsAttribute[] = []
+        while !inner.isAtEnd {
+            // The last of them is [1]; the signed ones are [0].
+            if inner.isNext(.context(1)) {
+                unsigned = try CmsAttribute.readAll(try inner.readEncoded())
+            } else {
+                kept.append((try inner.readEncoded()).toArray())
+            }
+        }
+
+        unsigned.append(attribute)
+        var tagged = (try? CmsAttribute.write(unsigned)) ?? (try CmsAttribute.write(unsigned, .Ber))
+        tagged[0] = 0xA1
+        let writer = AsnWriter(rules: .Ber)
+        try writer.beginSequence()
+        for each in kept {
+            try writer.writeEncoded(each)
+        }
+
+        try writer.writeEncoded(tagged)
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+}

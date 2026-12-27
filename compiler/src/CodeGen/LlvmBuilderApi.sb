@@ -589,6 +589,10 @@ public final class LlvmNative {
                 c.setLinkage(global, 6)
                 c.setVisibility(global, 1)
             }
+            case .HiddenDefault => {
+                c.setLinkage(global, 5)
+                c.setVisibility(global, 1)
+            }
             case .Appending => c.setLinkage(global, 7)
             case .Internal  => c.setLinkage(global, 8)
             case .Private   => c.setLinkage(global, 9)
@@ -838,6 +842,12 @@ public final class LlvmNative {
         c.setLinkage(made, 7)
         "llvm.metadata".withCString { c.setSection(made, $0.pointer) }
         c.setInitializer(made, c.constArray2(pointer, self.list(addresses), U64(addresses.count)))
+    }
+
+    /// LlvmModule.linkerOption: 'llvm.linker.options', a node each.
+    fn linkerOption(_ option: String) {
+        let node = self.node([text(option)])
+        "llvm.linker.options".withCString { self.c.addNamedMetadataOperand(self.llvmModule, $0.pointer, self.c.metadataAsValue(self.context, node)) }
     }
 
     /// LlvmModule.declareConstant and LlvmModule.declareVariable.
@@ -1962,6 +1972,72 @@ struct LlvmNativeLifetimes {
     var successors: Int[][] = []
     var predecessors: Int[][] = []
 
+    /// Of each variable an address was stored in, by its own: whether it is
+    /// only loaded from and written to, and where what it holds is used, or
+    /// that this goes where it cannot be followed. Worked out once, however
+    /// many slots' addresses it holds (#6368).
+    var onlyKeep: Dictionary<Int, Bool> = [:]
+    var heldUses: Dictionary<Int, HeldUses> = [:]
+    var lost: Set<Int> = Set()
+
+    /// What is known of a block for the uses being looked at: each says the
+    /// walk it was last true of.
+    var walk: Int = -1
+    var ranks: Int[] = []
+    var used: Int[] = []
+    var first: Int[] = []
+    var last: Int[] = []
+    var toUse: Int[] = []
+    var liveInto: Int[] = []
+    var looked: Int[] = []
+
+    /// The first and the last use in a block.
+    struct BlockUses {
+        let block: Int
+        let first: Int
+        var last: Int
+    }
+
+    /// The uses of what a variable holds, and once asked where it is live.
+    final class HeldUses {
+        let uses: BlockUses[]
+        let blocks: Set<Int>
+        var marks: Mark[] = []
+
+        init(_ uses: BlockUses[]) {
+            self.uses = uses
+            blocks = Set(uses.map({ $0.block }))
+        }
+    }
+
+    /// Where a marker goes: before the first use of a block, before another
+    /// instruction, or after the last use of a block.
+    enum MarkPlace {
+        First
+        Before
+        After
+    }
+
+    /// Where a slot starts or ends.
+    struct Mark {
+        let place: MarkPlace
+        let block: Int
+        let at: Int
+        let starts: Bool
+
+        /// The same with more uses in blocks that have one.
+        fn with(_ uses: BlockUses[]) -> Mark {
+            var at = self.at
+            if place != .Before {
+                for use in uses where use.block == block {
+                    at = place == .First ? at.min(other: use.first) : at.max(other: use.last)
+                }
+            }
+
+            return Mark { place: place, block: block, at: at, starts: starts }
+        }
+    }
+
     init(_ n: LlvmNative, _ f: LlvmNativeFunction) {
         self.n = n
         self.f = f
@@ -2039,20 +2115,18 @@ struct LlvmNativeLifetimes {
         // alone.
         var before: Dictionary<Int, Int[]> = [:]
         var after: Dictionary<Int, Int[]> = [:]
-        // What is known of a block for the slot being looked at: each says
-        // the slot it was last true of.
-        let ranks = FlowRanks.of(successors)
-        var used = Int[](repeating: -1, count: blocks)
-        var first = Int[](repeating: 0, count: blocks)
-        var last = Int[](repeating: 0, count: blocks)
-        var toUse = Int[](repeating: -1, count: blocks)
-        var liveInto = Int[](repeating: -1, count: blocks)
-        var looked = Int[](repeating: -1, count: blocks)
+        ranks = FlowRanks.of(successors)
+        used = Int[](repeating: -1, count: blocks)
+        first = Int[](repeating: 0, count: blocks)
+        last = Int[](repeating: 0, count: blocks)
+        toUse = Int[](repeating: -1, count: blocks)
+        liveInto = Int[](repeating: -1, count: blocks)
+        looked = Int[](repeating: -1, count: blocks)
         for k in 0..<f.lifetimes.count {
             let slot = f.lifetimes[k]
             let start = k * 3
             let finish = k * 3 + 1
-            guard let uses = self.uses(slot), !uses.isEmpty else {
+            guard let marks = self.marks(of: slot), !marks.isEmpty else {
                 // Escaped, or never used: live throughout, cleared where it is made.
                 if f.cleared[slot.address] != none, let at = index[slot.address], blockOf[at] == 0 {
                     LlvmNativeLifetimes.add(&after, at, k * 3 + 2)
@@ -2061,98 +2135,10 @@ struct LlvmNativeLifetimes {
                 continue
             }
 
-            // The blocks with a use, and the first and the last in each: the uses are in order.
-            var users: Int[] = []
-            var highest = 0
-            for use in uses {
-                let b = blockOf[use]
-                if used[b] != k {
-                    used[b] = k
-                    first[b] = use
-                    toUse[b] = k
-                    users.append(b)
-                    highest = highest.max(other: ranks[b])
-                }
-
-                last[b] = use
-            }
-
-            // Those that can reach a use, but for any ranked above every
-            // use: no use reaches one, so the slot is live into none.
-            var pending = users
-            while let b = pending.popLast() {
-                n.lifetimesWork += 1
-                for p in predecessors[b] {
-                    if toUse[p] != k && ranks[p] <= highest {
-                        toUse[p] = k
-                        pending.append(p)
-                    }
-                }
-            }
-
-            // Of those, the ones a use reaches: the slot is live into them.
-            // Every block on the way from a use to one can reach a use.
-            var live: Int[] = []
-            pending = users
-            while let b = pending.popLast() {
-                n.lifetimesWork += 1
-                for s in successors[b] {
-                    if toUse[s] == k && liveInto[s] != k {
-                        liveInto[s] = k
-                        live.append(s)
-                        pending.append(s)
-                    }
-                }
-            }
-
-            // It starts and ends only in those, the ones with a use and the
-            // ones that lead to one it is live into.
-            var places: Int[] = []
-            for b in users {
-                looked[b] = k
-                places.append(b)
-            }
-
-            for b in live {
-                if looked[b] != k {
-                    looked[b] = k
-                    places.append(b)
-                }
-
-                for p in predecessors[b] {
-                    if looked[p] != k {
-                        looked[p] = k
-                        places.append(p)
-                    }
-                }
-            }
-
-            places.sort()
-            for b in places {
-                n.lifetimesWork += 1
-                let isUsed = used[b] == k
-                let liveIn = liveInto[b] == k
-                let liveOut = (isUsed || liveIn) && successors[b].contains(where: { toUse[$0] == k })
-                if isUsed && !liveIn {
-                    LlvmNativeLifetimes.add(&before, first[b], start)
-                }
-
-                if !isUsed && !liveIn && ends[b] > starts[b] && successors[b].contains(where: { liveInto[$0] == k }) {
-                    LlvmNativeLifetimes.add(&before, ends[b] - 1, start)
-                }
-
-                if isUsed && !liveOut && !successors[b].isEmpty {
-                    LlvmNativeLifetimes.add(&after, last[b], finish)
-                }
-
-                if liveOut {
-                    for s in successors[b] {
-                        if toUse[s] != k && !(successors[s].isEmpty && predecessors[s].count == 1) {
-                            if let at = firstAfterPhis(s) {
-                                LlvmNativeLifetimes.add(&before, at, finish)
-                            }
-                        }
-                    }
+            for mark in marks {
+                match mark.place {
+                    case .After          => { LlvmNativeLifetimes.add(&after, mark.at, finish) }
+                    case .First, .Before => { LlvmNativeLifetimes.add(&before, mark.at, mark.starts ? start : finish) }
                 }
             }
         }
@@ -2184,6 +2170,156 @@ struct LlvmNativeLifetimes {
         }
 
         c.disposeBuilder(builder)
+    }
+
+    /// Where a slot starts and ends; none where its address escapes. Many
+    /// slots may be kept in one variable, one after another: each is live
+    /// where the variable holds an address that is used, so that what is
+    /// worked out of the variable's blocks is so of each, but for where in a
+    /// block a use of its own is the first or the last (#6368).
+    mutating fn marks(of slot: LlvmRef) -> Mark[]? {
+        var variables: LlvmRef[] = []
+        guard var uses = follow(slot, isVariable: false, &variables) else {
+            return none
+        }
+
+        for variable in variables {
+            if lost.contains(variable.address) {
+                return none
+            }
+
+            if !heldUses.contains(variable.address) {
+                var inner: LlvmRef[] = []
+                guard let held = follow(variable, isVariable: true, &inner) else {
+                    lost.insert(variable.address)
+                    return none
+                }
+
+                heldUses[variable.address] = HeldUses(held)
+            }
+        }
+
+        if variables.count == 1, let held = heldUses[variables[0].address], uses.allSatisfy({ held.blocks.contains($0.block) }) {
+            if held.marks.isEmpty {
+                held.marks = marks(held.uses)
+            }
+
+            n.lifetimesWork += held.marks.count
+            return held.marks.map({ $0.with(uses) }).toArray()
+        }
+
+        for variable in variables {
+            uses.append(contentsOf: heldUses[variable.address]!.uses)
+        }
+
+        return marks(uses)
+    }
+
+    /// Where what has the uses is live: over the blocks, from a use to a use.
+    mutating fn marks(_ uses: BlockUses[]) -> Mark[] {
+        walk += 1
+        let k = walk
+
+        // The blocks with a use, and the first and the last in each.
+        var users: Int[] = []
+        var highest = 0
+        for use in uses {
+            n.lifetimesWork += 1
+            let b = use.block
+            if used[b] != k {
+                used[b] = k
+                first[b] = use.first
+                last[b] = use.last
+                toUse[b] = k
+                users.append(b)
+                highest = highest.max(other: ranks[b])
+            } else {
+                first[b] = first[b].min(other: use.first)
+                last[b] = last[b].max(other: use.last)
+            }
+        }
+
+        // Those that can reach a use, but for any ranked above every use: no
+        // use reaches one, so the slot is live into none.
+        var pending = users
+        while let b = pending.popLast() {
+            n.lifetimesWork += 1
+            for p in predecessors[b] {
+                if toUse[p] != k && ranks[p] <= highest {
+                    toUse[p] = k
+                    pending.append(p)
+                }
+            }
+        }
+
+        // Of those, the ones a use reaches: the slot is live into them.
+        // Every block on the way from a use to one can reach a use.
+        var live: Int[] = []
+        pending = users
+        while let b = pending.popLast() {
+            n.lifetimesWork += 1
+            for s in successors[b] {
+                if toUse[s] == k && liveInto[s] != k {
+                    liveInto[s] = k
+                    live.append(s)
+                    pending.append(s)
+                }
+            }
+        }
+
+        // It starts and ends only in those, the ones with a use and the ones
+        // that lead to one it is live into.
+        var places: Int[] = []
+        for b in users {
+            looked[b] = k
+            places.append(b)
+        }
+
+        for b in live {
+            if looked[b] != k {
+                looked[b] = k
+                places.append(b)
+            }
+
+            for p in predecessors[b] {
+                if looked[p] != k {
+                    looked[p] = k
+                    places.append(p)
+                }
+            }
+        }
+
+        places.sort()
+        var marks: Mark[] = []
+        for b in places {
+            n.lifetimesWork += 1
+            let isUsed = used[b] == k
+            let liveIn = liveInto[b] == k
+            let liveOut = (isUsed || liveIn) && successors[b].contains(where: { toUse[$0] == k })
+            if isUsed && !liveIn {
+                marks.append(Mark { place: .First, block: b, at: first[b], starts: true })
+            }
+
+            if !isUsed && !liveIn && ends[b] > starts[b] && successors[b].contains(where: { liveInto[$0] == k }) {
+                marks.append(Mark { place: .Before, block: b, at: ends[b] - 1, starts: true })
+            }
+
+            if isUsed && !liveOut && !successors[b].isEmpty {
+                marks.append(Mark { place: .After, block: b, at: last[b], starts: false })
+            }
+
+            if liveOut {
+                for s in successors[b] {
+                    if toUse[s] != k && !(successors[s].isEmpty && predecessors[s].count == 1) {
+                        if let at = firstAfterPhis(s) {
+                            marks.append(Mark { place: .Before, block: b, at: at, starts: false })
+                        }
+                    }
+                }
+            }
+        }
+
+        return marks
     }
 
     /// A marker, and after a start what empties the slot, copied.
@@ -2257,6 +2393,7 @@ struct LlvmNativeLifetimes {
         var found: Int[] = []
         var use = c.getFirstUse(value)
         while !use.isNull {
+            n.lifetimesWork += 1
             if let i = index[c.getUser(use).address] {
                 found.append(i)
             }
@@ -2276,13 +2413,19 @@ struct LlvmNativeLifetimes {
         return each
     }
 
-    /// The instructions that use a slot, or addresses made from it, or none
-    /// where its address goes where it cannot be followed.
-    fn uses(_ slot: LlvmRef) -> Int[]? {
+    /// The uses of a slot, or of what a variable holds, and of the addresses
+    /// made from them. The variables a slot's address is stored in are told
+    /// apart, not followed; those what a variable holds is stored in are
+    /// followed with it.
+    mutating fn follow(_ from: LlvmRef, isVariable: Bool, _ variables: inout LlvmRef[]) -> BlockUses[]? {
         var uses: Int[] = []
-        var followed = Set([slot.address])
+        var followed = Set([from.address])
         var holders: Set<Int> = Set()
-        var pending = [slot]
+        if isVariable {
+            holders.insert(from.address)
+        }
+
+        var pending = [from]
         while !pending.isEmpty {
             let value = pending.removeLast()
             // What a call kept is used as long as what it put it in is, which
@@ -2312,8 +2455,12 @@ struct LlvmNativeLifetimes {
                         }
 
                         if followed.insert(holder.address) {
-                            holders.insert(holder.address)
-                            pending.append(holder)
+                            if isVariable {
+                                holders.insert(holder.address)
+                                pending.append(holder)
+                            } else {
+                                variables.append(holder)
+                            }
                         }
                     }
                 } else if operation == LlvmNativeLifetimes.elementAddress {
@@ -2340,7 +2487,16 @@ struct LlvmNativeLifetimes {
         }
 
         uses.sort()
-        return uses
+        var each: BlockUses[] = []
+        for use in uses {
+            if !each.isEmpty && each[each.count - 1].block == blockOf[use] {
+                each[each.count - 1].last = use
+            } else {
+                each.append(BlockUses { block: blockOf[use], first: use, last: use })
+            }
+        }
+
+        return each
     }
 
     /// True when the value is an operand once, as the address written to.
@@ -2357,7 +2513,17 @@ struct LlvmNativeLifetimes {
     }
 
     /// True when a slot is only loaded from and written to.
-    fn onlyLoadedAndWritten(_ holder: LlvmRef) -> Bool {
+    mutating fn onlyLoadedAndWritten(_ holder: LlvmRef) -> Bool {
+        if let known = onlyKeep[holder.address] {
+            return known
+        }
+
+        let keeps = looksKept(holder)
+        onlyKeep[holder.address] = keeps
+        return keeps
+    }
+
+    fn looksKept(_ holder: LlvmRef) -> Bool {
         if c.isAAllocaInst(holder).isNull {
             return false
         }

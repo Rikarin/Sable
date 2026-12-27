@@ -1,0 +1,84 @@
+module Sable.Crypto
+
+/// A sponge over Keccak-f[1600] in memory a computation already has, which
+/// allocates nothing: ML-KEM and ML-DSA hash with one some dozens of times.
+/// Its output is read a block at a time where it is, at the memory's start,
+/// or copied. Whoever has the memory zeroes it.
+struct WorkSponge {
+    /// The bytes one needs: the state's 200, then a block's room.
+    static let byteCount = 400
+
+    let address: Int
+    let rate: Int
+    var buffered: Int
+
+    /// Nothing absorbed yet; blocks of 'rate' bytes.
+    unsafe init(at address: Int, rate: Int) {
+        self.address = address
+        self.rate = rate
+        buffered = 0
+        Native.zero(address, WorkSponge.byteCount)
+    }
+
+    unsafe mutating fn absorb(_ bytes: Int, count: Int) {
+        buffered = Sponge.absorb(address, from: bytes, count: count, rate: rate, buffered: buffered)
+    }
+
+    unsafe mutating fn absorb(_ bytes: U8[:]) {
+        buffered = Sponge.absorb(address, bytes, rate: rate, buffered: buffered)
+    }
+
+    unsafe mutating fn absorb(byte: U8) {
+        store8(byte, address &+ 200 &+ buffered)
+        buffered += 1
+        if buffered == rate {
+            Sponge.absorbBlock(address, rate: rate)
+            buffered = 0
+        }
+    }
+
+    /// The message ended by the bits of 'suffix': the first block of output
+    /// is at the memory's start.
+    unsafe mutating fn finish(suffix: U8) {
+        let block = address &+ 200
+        Native.zero(block &+ buffered, rate - buffered)
+        store8(suffix, block &+ buffered)
+        store8(load8(block &+ rate &- 1) | 0x80, block &+ rate &- 1)
+        Sponge.absorbBlock(address, rate: rate)
+
+        // Left zero, so that absorbing it permutes.
+        Native.zero(block, rate)
+        buffered = 0
+    }
+
+    /// The next block of output, where the one before it was.
+    unsafe fn next() {
+        Sponge.absorbBlock(address, rate: rate)
+    }
+
+    /// The first so many bytes of output, copied to an address.
+    unsafe fn read(to output: Int, count: Int) {
+        var done = 0
+        while true {
+            let taken = rate < count - done ? rate : count - done
+            NativeMemory.copy(from: RawPtr<U8>(address: address), to: RawPtr<U8>(address: output + done), byteCount: taken)
+            done += taken
+            if done == count {
+                return
+            }
+
+            next()
+        }
+    }
+
+    /// The output of up to three runs of bytes, one after another, at once:
+    /// SHA-3's, whose suffix is 0x06, or SHAKE's.
+    unsafe static fn hash(at address: Int, rate: Int, suffix: U8, _ first: (Int, Int), _ second: (Int, Int) = (0, 0), _ third: (Int, Int) = (0, 0), to output: Int, count: Int) {
+        var sponge = WorkSponge(at: address, rate: rate)
+        sponge.absorb(first.0, count: first.1)
+        sponge.absorb(second.0, count: second.1)
+        sponge.absorb(third.0, count: third.1)
+        sponge.finish(suffix: suffix)
+        sponge.read(to: output, count: count)
+    }
+}

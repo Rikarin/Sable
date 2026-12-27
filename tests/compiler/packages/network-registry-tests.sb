@@ -255,6 +255,73 @@ files home
 sable logout --registry {url}
 file home/credentials.json | grep -c sbl_
 kill server
+//=== login-does-not-show-the-token-typed-at-a-terminal
+//@ requires: pseudoterminal
+// 'terminal.sb' types at 'sable login' in a pseudoterminal of its own, once it
+// asks: a token with a character taken back, and Ctrl+C in the middle of one
+// (#2858). Offline, so the token goes no further than being read.
+sable build terminal.sb | -
+$ ./terminal {sable} enter
+$ ./terminal {sable} interrupt
+//--- terminal.sb
+import Sable.Collections
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+#if os(windows)
+@extern("c", "SetConsoleCtrlHandler")
+unsafe fn setCtrlHandler(_ routine: Int, _ add: I32) -> I32
+
+// Ctrl+C may be ignored here, and by what is started here, as whoever
+// started the tests left it.
+unsafe {
+    _ = setCtrlHandler(0, 0)
+}
+#endif
+
+fn read(_ pty: Int, _ bytes: inout U8[]) -> Bool {
+    let byte = Runtime.ptyCall(pty, 1, 100)
+    if byte < 0 {
+        return false
+    }
+
+    bytes.append(U8(byte))
+    // A console asks what terminal shows it, and waits to be told.
+    if byte == 0x63 && String.fromUtf8Lossy(bytes).hasSuffix("\u{1B}[c") {
+        type(pty, "\u{1B}[?1;0c")
+    }
+
+    return true
+}
+
+fn type(_ pty: Int, _ text: String) {
+    for byte in text.utf8 {
+        _ = Runtime.ptyCall(pty, 2, Int(byte))
+    }
+}
+
+let given = Environment.arguments()
+let pty = Runtime.ptyOpen()
+_ = Runtime.ptyCall(pty, 3, (100 << 32) | 24)
+var bytes: U8[] = []
+let child = try! Command(given[0]).arguments(["--offline", "login", "--registry", "http://127.0.0.1:9"]).environment("TERM", "xterm").terminal(Runtime.ptyCall(pty, 5, 0)).spawn()
+var ended = child.tryWait()
+var isTyped = false
+while ended == none {
+    _ = read(pty, &bytes)
+    if !isTyped && String.fromUtf8Lossy(bytes).contains("token for http://127.0.0.1:9: ") {
+        isTyped = true
+        type(pty, given[1] == "enter" ? "made-upx\u{7F}\r" : "made-up\u{3}")
+    }
+
+    ended = child.tryWait()
+}
+
+while read(pty, &bytes) { }
+let said = String.fromUtf8Lossy(bytes)
+print("\(isTyped ? "asked" : "not asked"), the token \(said.contains("made") ? "shown" : "not shown"), \(said.contains("--offline keeps") ? "read" : "not read"), exit \(ended!.shellStatus == 0 ? "0" : "not 0")")
+_ = Runtime.ptyCall(pty, 0, 0)
 //=== a-third-party-publishes-and-another-depends-on-it
 // docs/04's exit criterion, end to end: someone outside publishes, someone
 // else depends on it.

@@ -410,3 +410,59 @@ fn nothingComesAfterAnError() async {
     assertEqual(await sixSteps([1, 2].async.flatMap { Flaky { id: $0 } }.makeAsyncIterator()), ends)
     assertEqual(await sixSteps(Flaky { id: 1 }.flatMap { [$0].async }.makeAsyncIterator()), ends)
 }
+
+enum Bad: Error, Equatable {
+    Two
+}
+
+/// The number, but for 2, which it throws at.
+fn loaded(_ n: Int) async throws(Bad) -> Int {
+    if n == 2 {
+        throw .Two
+    }
+
+    return n
+}
+
+@test
+async fn aViewThrowsWhatItsClosureDoesAndGivesNothingAfter() {
+    let numbers = [1, 3, 2, 4].async
+    assertEqual(await sixSteps(numbers.map { try await loaded($0) * 10 }.makeAsyncIterator()), "10 30 threw none none none")
+    assertEqual(await sixSteps(numbers.filter { try await loaded($0) > 1 }.makeAsyncIterator()), "3 threw none none none none")
+    assertEqual(await sixSteps(numbers.compactMap { n in try await loaded(n) == 1 ? none : n }.makeAsyncIterator()), "3 threw none none none none")
+    assertEqual(await sixSteps(numbers.prefix(while: { try await loaded($0) > 0 }).makeAsyncIterator()), "1 3 threw none none none")
+    assertEqual(await sixSteps(numbers.drop(while: { try await loaded($0) > 0 }).makeAsyncIterator()), "threw none none none none none")
+    assertEqual(await sixSteps(numbers.scan(0) { try await loaded($1) + $0 }.makeAsyncIterator()), "1 4 threw none none none")
+    assertEqual(await sixSteps(numbers.flatMap { n in [try await loaded(n), 0].async }.makeAsyncIterator()), "1 0 3 0 threw none")
+    assertEqual(await sixSteps(numbers.distinct(byKey: { try await loaded($0) % 2 }).makeAsyncIterator()), "1 threw none none none none")
+}
+
+@test
+async fn aWaitThrowsWhatItsClosureDoes() {
+    let numbers = [1, 3, 2, 4].async
+    await expectThrows(Bad.Two) { _ = try await numbers.reduce(0) { try await loaded($1) + $0 } }
+    await expectThrows(Bad.Two) { _ = try await numbers.reduce(into: 0) { $0 += try await loaded($1) } }
+    await expectThrows(Bad.Two) { _ = try await numbers.first(where: { try await loaded($0) > 3 }) }
+    await expectThrows(Bad.Two) { _ = try await numbers.contains(where: { try await loaded($0) > 3 }) }
+    await expectThrows(Bad.Two) { _ = try await numbers.allSatisfy { try await loaded($0) > 0 } }
+    await expectThrows(Bad.Two) { _ = try await numbers.count(where: { try await loaded($0) > 0 }) }
+    await expectThrows(Bad.Two) { _ = try await numbers.min(by: { (try await loaded($0)) < $1 }) }
+    await expectThrows(Bad.Two) { _ = try await numbers.max(by: { (try await loaded($0)) < $1 }) }
+    await expectThrows(Bad.Two) { _ = try await numbers.grouped(by: { try await loaded($0) }) }
+    // One it does not come to is not thrown at.
+    expect((try? await numbers.first(where: { try await loaded($0) > 1 })) == 3)
+}
+
+@test
+async fn aViewThrowsWhatItsSequenceOrItsClosureThrows() async throws {
+    let texts = ["1", "x", "2"].async.map { try Int.parse($0) }
+    do {
+        _ = try await texts.map { try await loaded($0) }.collect()
+        fail("a text that is no number was read")
+    } catch {
+        expect(error is ParseError)
+    }
+
+    let early = ["2", "x"].async.map { try Int.parse($0) }.map { try await loaded($0) }
+    await expectThrows(Bad.Two) { _ = try await early.collect() }
+}

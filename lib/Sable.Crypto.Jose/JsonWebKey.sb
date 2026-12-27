@@ -33,6 +33,17 @@ public union JwkMaterial: Sendable {
 /// assert(read == key && read.keyId == "1")
 /// assert(read.publicJwk!.material == .Public(key.publicKey!))
 /// ```
+///
+/// What else a JWK says, its issuer's own members and 'x5c' among them, is
+/// kept, in order, read and set by its name.
+///
+/// ```sable
+/// var key = try! JsonWebKey.parse("{\"kty\":\"oct\",\"k\":\"AQID\",\"issuer\":\"a\"}")
+/// assert(key["issuer"] == .Text(value: "a"))
+/// key["issuer"] = none
+/// key["tenant"] = .integer(7)
+/// assert(key.json == "{\"kty\":\"oct\",\"k\":\"AQID\",\"tenant\":7}")
+/// ```
 @derive(Equatable, Debug)
 public struct JsonWebKey: Sendable {
     /// The key.
@@ -51,6 +62,9 @@ public struct JsonWebKey: Sendable {
 
     /// 'key_ops': the operations it may do, if it says.
     public var operations: KeyOperation[]?
+
+    // The members that are none of these nor the key's, in order.
+    var others: Member[] = []
 
     /// A JWK of the key and what is said of it.
     public init(_ material: JwkMaterial, keyId: String? = none, algorithm: String? = none, use: String? = none, operations: KeyOperation[]? = none) {
@@ -137,9 +151,77 @@ public struct JsonWebKey: Sendable {
         } else {
             operations = none
         }
+
+        for one in value.members ?? [] {
+            if !JsonWebKey.isOwn(one.key) {
+                others.append(one)
+            }
+        }
     }
 
-    /// The key's public JWK, with what is said of it; none of a secret key.
+    /// The members with a meaning of their own here: the key's, of any kind,
+    /// and those with properties.
+    static let ownMembers: String[] = ["kty", "crv", "x", "y", "n", "e", "pub", "kid", "alg", "use", "key_ops"]
+
+    static fn isOwn(_ name: String) -> Bool {
+        return ownMembers.contains(name) || secretMembers.contains(name)
+    }
+
+    /// The value of another member than the key's own and 'kid', 'alg',
+    /// 'use' and 'key_ops', which have properties; none when there is none,
+    /// and setting none takes it out. A new member goes last. Setting one of
+    /// the key's own, or of those four, stops the program: the key is what
+    /// it was made of.
+    public subscript(name: String) -> JsonValue? {
+        get {
+            return valueOf(others, name)
+        }
+        set {
+            precondition(!JsonWebKey.isOwn(name), "a JWK's '\(name)' is not set by its name")
+            others = setting(others, name, newValue)
+        }
+    }
+
+    /// 'x5c': the key's certificate and those after it up to its root's,
+    /// each in DER, as Sable.Crypto.X509 reads them; none where there are
+    /// none, or they are not a list of Base64. The key is not checked to be
+    /// the first one's.
+    public var certificates: U8[][] {
+        get {
+            var found: U8[][] = []
+            for item in self["x5c"]?.items ?? [] {
+                guard let text = item.string, let bytes = try? Base64.decode(text) else {
+                    return []
+                }
+
+                found.append(bytes)
+            }
+
+            return found
+        }
+        set {
+            let items = newValue.map({ JsonValue.Text(value: Base64.encode($0)) })
+            self["x5c"] = items.isEmpty ? none : .Array(items: items)
+        }
+    }
+
+    /// 'x5t#S256': the SHA-256 of the key's certificate in DER, if it says
+    /// one that can be read.
+    public var certificateThumbprint: U8[]? {
+        get {
+            guard let text = self["x5t#S256"]?.string else {
+                return none
+            }
+
+            return try? Base64.decode(text, alphabet: .UrlSafe, padding: .Forbidden)
+        }
+        set {
+            self["x5t#S256"] = newValue.map({ JsonValue.Text(value: Base64Url.encode($0)) })
+        }
+    }
+
+    /// The key's public JWK, with all that is said of it, the members of
+    /// other names too; none of a secret key.
     /// Its operations are the others of the private key's pairs: "verify"
     /// for "sign", "encrypt" for "decrypt", "wrapKey" for "unwrapKey". Of
     /// "deriveKey" and "deriveBits" there is no other, a public key deriving
@@ -152,10 +234,14 @@ public struct JsonWebKey: Sendable {
     /// ```
     public var publicJwk: JsonWebKey? {
         get {
-            return match material {
-                case .Private(let key) => JsonWebKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, use: use, operations: KeyOperation.ofPublicKey(operations))
-                case .Public(_)        => self
-                case .Symmetric(_)     => none
+            match material {
+                case .Private(let key) => {
+                    var theirs = JsonWebKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, use: use, operations: KeyOperation.ofPublicKey(operations))
+                    theirs.others = others
+                    return theirs
+                }
+                case .Public(_)    => return self
+                case .Symmetric(_) => return none
             }
         }
     }
@@ -184,7 +270,7 @@ public struct JsonWebKey: Sendable {
     }
 
     /// The JWK as JSON, on one line: its key's members, then 'kid', 'alg',
-    /// 'use' and 'key_ops' where they are said. Of a secret or private key
+    /// 'use' and 'key_ops' where they are said, and then the others. Of a secret or private key
     /// the string is the key: nothing zeroes it, and its memory keeps it
     /// after the string is gone.
     public var json: String => zeroing(jsonBytes) { (text) in .fromUtf8Lossy(text) }
@@ -210,6 +296,7 @@ public struct JsonWebKey: Sendable {
                 members.append(Member("key_ops", .Array(items: operations.map({ JsonValue.Text(value: $0.name) }))))
             }
 
+            members.append(contentsOf: others)
             // The key's object, then what is said of it, as one.
             return zeroing(keyText) { (key) in
                 let said = JsonValue.Object(members: members).text()

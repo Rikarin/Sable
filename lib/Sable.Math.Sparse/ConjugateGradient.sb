@@ -16,7 +16,9 @@ module Sable.Math.Sparse
 /// dividing noise by noise. A row of the matrix with no entries leaves its
 /// unknown where the warm start put it: its residual is masked, as nothing
 /// the iteration does reaches it. The report's residual is the true one,
-/// such rows included.
+/// such rows included: `b − Ax` worked out again once the iteration ends,
+/// not what the iteration keeps, which drifts from it where the solve
+/// started far from the answer. `converged` is held to it too.
 ///
 /// Built from a `SparseMatrix` with a `PreconditionerKind` (IC(0) by
 /// default, which falls back to Jacobi where it breaks down), or from any
@@ -120,6 +122,13 @@ public final class ConjugateGradient {
             return SolveReport(iterations: 0, preconditioner: preconditionerKind, preconditionerFellBack: preconditionerFellBack, stoppedEarly: false, converged: tolerance.isSet, residual: 0)
         }
 
+        let power = powerInRange(norm(right))
+        if unlikely(power != 1) {
+            scaleStart(&solution, power)
+            let made = solve(right.map { power * $0 }, &solution, iterations: iterations, tolerance: scaled(tolerance, power), recordingHistory: recordingHistory, degree: degree, grain: grain)
+            return putBack(made, &solution, power)
+        }
+
         // What a cold start would have worked through, which the floor is
         // measured against.
         copy(right, into: &residual)
@@ -144,13 +153,8 @@ public final class ConjugateGradient {
 
         var ran = 0
         var stopped = false
-        var converged = false
-        while ran < iterations {
-            if tolerance.isSet && norm(residual) <= threshold {
-                converged = true
-                break
-            }
-
+        var converged = tolerance.isSet && norm(residual) <= threshold
+        while ran < iterations && !converged {
             // Not a convergence test: `!(rho > floor)` is true of 0 and NaN
             // too, and either would put an infinity in the solution.
             if !(rho > floor) {
@@ -170,23 +174,29 @@ public final class ConjugateGradient {
             addScaled(&residual, -step, product)
 
             mask(&residual)
+            ran += 1
+            if recordingHistory {
+                history.append(norm(residual))
+            }
+
+            // The next direction, where there is a next.
+            converged = tolerance.isSet && norm(residual) <= threshold
+            if converged || ran == iterations {
+                break
+            }
+
             applyPreconditioner()
             let next = dot(residual, applied)
             let beta = next / rho
             rho = next
             scaleAndAdd(&direction, beta, applied)
-
-            ran += 1
-            if recordingHistory {
-                history.append(norm(residual))
-            }
         }
 
-        if !converged && !stopped && tolerance.isSet && norm(residual) <= threshold {
-            converged = true
-        }
-
-        return SolveReport(iterations: ran, preconditioner: preconditionerKind, preconditionerFellBack: preconditionerFellBack, stoppedEarly: stopped, converged: converged, residual: trueNorm(right), residualHistory: history)
+        residualOf(matrix, right, solution, &product, &residual, degree, grain)
+        let left = norm(residual)
+        mask(&residual)
+        converged = isConfirmed(converged, norm(residual), threshold)
+        return SolveReport(iterations: ran, preconditioner: preconditionerKind, preconditionerFellBack: preconditionerFellBack, stoppedEarly: stopped, converged: converged, residual: left, residualHistory: history)
     }
 
     // applied = M⁻¹·residual.
@@ -198,14 +208,5 @@ public final class ConjugateGradient {
         for row in unconstrained {
             vector[row] = 0
         }
-    }
-
-    fn trueNorm(_ right: F64[:]) -> F64 {
-        var sum = dot(residual, residual)
-        for row in unconstrained {
-            sum = sum + right[row] * right[row]
-        }
-
-        return sum.squareRoot()
     }
 }

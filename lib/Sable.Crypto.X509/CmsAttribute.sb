@@ -1,0 +1,115 @@
+module Sable.Crypto.X509
+
+import Sable.Serialize.Asn1
+
+/// What a CMS signer says beside its signature: a kind, and one value of it
+/// or more. Signed attributes are of what is signed; the others were added
+/// after, as a timestamp of the signature is.
+///
+/// ```sable
+/// import Sable.Crypto
+///
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).selfSigned(with: key)
+/// // A commitment type indication (RFC 5126 §5.11.1): proof of origin.
+/// let origin: U8[] = [0x30, 0x0D, 0x06, 0x0B, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x06, 0x01]
+/// let commitment = CmsAttribute(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 2, 16]), values: [origin])
+/// let message = try! CmsSignedData.sign([1, 2, 3], key: key, certificate: certificate, signedAttributes: [commitment])
+/// assert(message.signers[0].signedAttributes.contains(commitment))
+/// assert(message.signers[0].unsignedAttributes.isEmpty)
+/// ```
+@derive(Equatable, Debug)
+public struct CmsAttribute: Sendable {
+    /// What kind it is.
+    public let type: ObjectIdentifier
+
+    /// Its values, each in DER, or BER as it was read.
+    public let values: U8[][]
+
+    /// An attribute of a kind, with its values, each in DER.
+    public init(_ type: ObjectIdentifier, values: U8[][]) {
+        self.type = type
+        self.values = values
+    }
+
+    init(reading reader: inout AsnReader) throws(AsnError) {
+        var attribute = try reader.readSequence()
+        type = try attribute.readObjectIdentifier()
+        var set = try attribute.readSetOf()
+        try attribute.finish()
+        var values: U8[][] = []
+        while !set.isAtEnd {
+            values.append((try set.readEncoded()).toArray())
+        }
+
+        self.values = values
+    }
+
+    /// The attributes of a SET OF them, whatever its tag.
+    static fn readAll(_ set: U8[:]) throws(AsnError) -> CmsAttribute[] {
+        var bytes = set.toArray()
+        bytes[0] = 0x31
+        var outer = AsnReader(bytes, rules: .Ber)
+        var inner = try outer.readSet()
+        var found: CmsAttribute[] = []
+        while !inner.isAtEnd {
+            found.append(try CmsAttribute(reading: &inner))
+        }
+
+        return found
+    }
+
+    /// The attributes as a SET OF them.
+    static fn write(_ attributes: CmsAttribute[:], _ rules: AsnEncodingRules = .Der) throws(AsnError) -> U8[] {
+        let writer = AsnWriter(rules: rules)
+        try writer.beginSetOf()
+        for each in attributes {
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(each.type)
+            try writer.beginSetOf()
+            for value in each.values {
+                try writer.writeEncoded(value)
+            }
+
+            try writer.endSetOf()
+            try writer.endSequence()
+        }
+
+        try writer.endSetOf()
+        return try writer.bytes()
+    }
+
+    /// The one value of the one attribute of a type, or none where there is
+    /// not one, or not of one value.
+    static fn single(_ type: ObjectIdentifier, in attributes: CmsAttribute[:]) -> U8[]? {
+        var found: U8[]? = none
+        for each in attributes {
+            if each.type == type {
+                if found != none || each.values.count != 1 {
+                    return none
+                }
+
+                found = each.values[0]
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the values are each one whole value, by DER.
+    var isWhole: Bool {
+        get {
+            for value in values {
+                var reader = AsnReader(value, rules: .Der)
+                do {
+                    _ = try reader.readEncoded()
+                    try reader.finish()
+                } catch {
+                    return false
+                }
+            }
+
+            return !values.isEmpty
+        }
+    }
+}

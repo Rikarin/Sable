@@ -314,6 +314,8 @@ T[8]                // exactly 8, its elements inline where the array is;
 T[..64]             // room for 64 inline, growing and shrinking within it
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
 T[:]                // slice view
+                    // (the '?' of 'T?[]' and 'T?[:]' touches its type:
+                    // 'c ? [] : a' is a conditional)
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
 (A, B, C)           // tuple
 (label: A, b: B)    // labeled tuple
@@ -818,6 +820,16 @@ Of the initializers of a generic type made without its type arguments, each
 says them for itself, as each of a generic function's overloads does: beside
 `init(item: T)` and `init(_ all: T[])` in `Cell<T>`, `Cell([true])` is the
 second and a `Cell<Bool>`, and `Cell(item: [true])` a `Cell<Bool[]>`.
+
+In a generic type, and in an extension of it, its bare name before `.` or `(`
+is the type with its own type arguments: in `Queue<E>`, `Queue.made(1)` is
+`Queue<E>.made(1)`, also where an `E?` is wanted of it. It is another instance
+where an argument says what a parameter is, `Box(transform(value))`, and where
+what the call gives would else not be what is wanted: the `Box<U>` of
+`fn map<U>(...) -> Box<U> => Box.empty()`. To call another's member where
+neither says so, write its type arguments: `Queue<E?>.made(1)`. A parameter
+that only a literal or a closure given settles is the wanted result's first, as
+anywhere: `Queue.build { first }`, where an `E?` is wanted, is of a `Queue<E?>`.
 
 An overloaded function taken as a value is chosen by the same rules, among
 those of the type wanted, as a call with arguments of that type and no labels:
@@ -1738,6 +1750,10 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+- A `where` item is a constraint where a type is followed by `:`, or by `==`
+  and a type that ends the item; anything else is a predicate over value
+  parameters: `where N == 4`, `where N == M * 2`, `where (N == 0) || N > 8`.
+  `where N == M` says the same of two values as of two types: they are one.
 - A type parameter has no default: `struct G<T = Int>` is an error (S1022), of
   every declaration that has type parameters. An `alias` names a type with its
   arguments written, `alias IntG = G<Int>`.
@@ -1874,13 +1890,24 @@ struct Document {
 }
 ```
 
-A brace directly after a field's initializer opens an accessor block, not a
-trailing closure, when its first token is `get`, `set`, `willSet` or `didSet`:
+A brace directly after a property's initial value opens its accessors, not a
+trailing closure, when it begins with `get`, `set`, `willSet` or `didSet`,
+after any attributes and modifiers of its own, and a body (`{` or `=>`) or
+another accessor follows. After a `var`'s, the word may also be all there is,
+`{ get }`. Anywhere else the word is a name, as it is with anything else after
+it:
 
 ```sable
 var tracked: Int = 0 { willSet { } }    // accessors
+var level: Int = 0 { @inline(always) didSet { } }
+var count: Int = 0 { get private set }  // accessors, which want bodies (S3112)
 let handler = makeHandler { }           // trailing closure
+let first = run { get }                 // and so is this: a 'let' has no 'get'
+var next = run { set(0) }               // and this: 'set' is called
+var last = (run { get })                // and this, in parentheses
 ```
+
+A protocol's requirement stores nothing, so it has no initial value (S3680).
 
 ### Subscripts
 
@@ -2415,8 +2442,12 @@ switch exitCode {                  // an Int?
 ```
 
 A cast and an `is` take a type and stop at an operator: `y as Int & mask` is
-`(y as Int) & mask`, and so with `|`, and with `<` and a conditional's `?` that
-have a space before them. A union is in parentheses there, `u as? (Dog | Int)`,
+`(y as Int) & mask`, and so with `|`, and with a conditional's `?` that has a
+space before it. A `<` after the type opens its type arguments where it would
+after a name (lexical.md §7), or where it touches the type and a `>` closes it
+with no operand after:
+`x as? Box<Int> ?? b` casts, and `x as Int<4`, `x as Int < y` and
+`x as Int<y && z>w` compare. A union is in parentheses there, `u as? (Dog | Int)`,
 and so is a composition, `x is (A & B)`, unless it follows its `any`,
 `x as any A & B`; a reference's `&` touches its type, `x as Int&`.
 
@@ -3167,10 +3198,13 @@ Three constructs open with `{`, and the rule between them is:
    A closure after a call there is written in parentheses, the call's or ones
    around it: `if (items.contains { $0 > 1 }) { }`. One written without them is
    an error that says so (S1020), where what follows its `}` on the line shows
-   that it was meant for a closure.
+   that it was meant for a closure. The arms of a `match` are in its own
+   braces, so in one a brace is as it is anywhere else:
+   `if match a { case 1 => xs.contains { $0 > 1 } default => false } { }`.
 2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
    `{ ident: ...` is a **record literal**, anything else is a **trailing
-   closure**.
+   closure**. An `ident:` that labels a loop, `run { outer: for x in xs { } }`,
+   begins no field: `for`, `while`, `repeat` and `do` begin no value.
 3. Anywhere else a brace after an expression is a **trailing closure**:
    `items.filter { $0.isActive }`, `withLock(m) { ... }`.
 
@@ -3533,7 +3567,9 @@ awaited as the scope ends.
   group: `spawn` adds a child, `next()` and `for await` (`for try await`)
   give results in the order the children finish, `cancelAll()` cancels them,
   and the children the body leaves are awaited as it returns — canceled
-  first when a throwing body throws.
+  first when a throwing body throws. A child is kept until its result is
+  taken; `withDiscardingTaskGroup` (Sable.Concurrency) is for children that
+  give none, each let go of as it finishes.
 - Cancellation is cooperative: `task.cancel()` marks the task and its
   children; a task asks `Task.isCanceled` or `try Task.checkCancellation()`,
   a sleep it is in ends at once and throws `CancellationError`, and
@@ -3930,7 +3966,7 @@ written into the program as a constant is. A parameter may be an
 |---|---|---|
 | `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself, nor one that throws |
 | `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
-| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
+| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Not a BF16's, which is computed as an F32 and rounded back after each operation. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
 | `@inline_layout` | struct, union | Contiguous pointer-free layout |
 | `@noncopy` | struct, union | Move-only |
 | `@reflectable` | type | Conforms it to `Reflectable`: `TypeInfo.of` describes it |

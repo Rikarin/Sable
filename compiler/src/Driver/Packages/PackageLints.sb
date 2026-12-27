@@ -84,6 +84,13 @@ struct PackageFiles {
     }
 }
 
+/// One of what a member is built as.
+union LintTarget {
+    Library
+    Binary(BinTarget)
+    Tests
+}
+
 /// How a member is linted.
 struct PackageLints {
     /// Its library, its binaries and its tests as one program.
@@ -92,45 +99,119 @@ struct PackageLints {
     /// Each binary that cannot be in it, with the library.
     let apart: LintProgram[]
 
+    /// Which of the member's binaries each of those is, by its place.
+    let binaries: Int[]
+
     /// Its library, each binary and its tests as each is built: what is
     /// linted of a package whose files do not compile as one program. A
     /// target with an error leaves the others' files linted.
     static fn targets(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?) throws(PackageError) -> LintProgram[] {
-        let own = PackageLints.handWritten(graph, member)
         var programs: LintProgram[] = []
-        if !graph.librarySources(graph.packages[member.name]!).isEmpty {
-            let files = try PackageBuilder.program(graph, member.name, none, generated)
-            programs.append(LintProgram(files: files, linted: files.filter { own.contains($0.path) }))
-        }
-
-        for bin in member.bins {
-            let files = try PackageBuilder.program(graph, member.name, bin, generated)
-            let mine = PackageLints.names(graph, member, bin.sources)
-            programs.append(LintProgram(files: files, linted: files.filter { mine.contains($0.path) }))
-        }
-
-        if let written = tests {
-            let paths = PackageLints.names(graph, member, PackageBuilder.testFiles(member))
-            var files = try PackageBuilder.testProgram(graph, member.name, written)
-            files.append(TestHarness.testingImport(files[0]))
-            programs.append(LintProgram(files: files, linted: files.filter { paths.contains($0.path) }))
+        for target in PackageLints.targetsOf(graph, member, tests) {
+            programs.append(try PackageLints.program(graph, member, generated, tests, target))
         }
 
         // Each knows what the others' own files write, but for a file it
         // has itself, which two binaries of one folder share.
         for i in 0..<programs.count {
-            let here = Set(programs[i].files.map { $0.path })
-            var elsewhere: SourceFile[] = []
-            for (j, other) in programs.enumerated() {
-                if j != i {
-                    elsewhere.append(contentsOf: other.linted.filter { !here.contains($0.path) })
-                }
-            }
-
-            programs[i].elsewhere = elsewhere
+            programs[i].elsewhere = PackageLints.others(than: i, of: programs)
         }
 
         return programs
+    }
+
+    /// The one of 'targets' at 'i', and no other made.
+    static fn target(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?, at i: Int) throws(PackageError) -> LintProgram {
+        let targets = PackageLints.targetsOf(graph, member, tests)
+        var programs: LintProgram[] = []
+        for (j, target) in targets.enumerated() {
+            if j == i {
+                programs.append(try PackageLints.program(graph, member, generated, tests, target))
+                continue
+            }
+
+            var own: SourceFile[] = []
+            for file in PackageLints.files(member, target) {
+                own.append(try PackageBuilder.parse(graph, graph.packages[member.name]!, file, false))
+            }
+
+            programs.append(LintProgram(files: own, linted: own))
+        }
+
+        programs[i].elsewhere = PackageLints.others(than: i, of: programs)
+        return programs[i]
+    }
+
+    /// A member's library, where it has one, each of its binaries, and its
+    /// tests where they are given.
+    static fn targetsOf(_ graph: PackageGraph, _ member: LocalPackage, _ tests: GeneratedSources?) -> LintTarget[] {
+        var targets: LintTarget[] = graph.librarySources(graph.packages[member.name]!).isEmpty ? [] : [.Library]
+        targets.append(contentsOf: member.bins.map { LintTarget.Binary($0) })
+        if tests != none {
+            targets.append(.Tests)
+        }
+
+        return targets
+    }
+
+    /// The files of a target written by hand, but the library's of another.
+    static fn files(_ member: LocalPackage, _ target: LintTarget) -> String[] {
+        return match target {
+            case .Library         => member.librarySources()
+            case .Binary(let bin) => bin.sources
+            case .Tests           => PackageBuilder.testFiles(member)
+        }
+    }
+
+    /// A target as it is built, its own files linted.
+    static fn program(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ tests: GeneratedSources?, _ target: LintTarget) throws(PackageError) -> LintProgram {
+        var files: SourceFile[] = []
+        match target {
+            case .Library         => files = try PackageBuilder.program(graph, member.name, none, generated)
+            case .Binary(let bin) => files = try PackageBuilder.program(graph, member.name, bin, generated)
+            case .Tests => {
+                files = try PackageBuilder.testProgram(graph, member.name, tests ?? .nothing)
+                files.append(TestHarness.testingImport(files[0]))
+            }
+        }
+
+        let own = PackageLints.names(graph, member, PackageLints.files(member, target))
+        return LintProgram(files: files, linted: files.filter { own.contains($0.path) })
+    }
+
+    /// The files linted with the programs but the one at 'i', which has them
+    /// not itself.
+    static fn others(than i: Int, of programs: LintProgram[]) -> SourceFile[] {
+        let here = Set(programs[i].files.map { $0.path })
+        var elsewhere: SourceFile[] = []
+        for (j, other) in programs.enumerated() {
+            if j != i {
+                elsewhere.append(contentsOf: other.linted.filter { !here.contains($0.path) })
+            }
+        }
+
+        return elsewhere
+    }
+
+    /// The binary at 'i' of a member compiled with its library alone, and of
+    /// its own files those of the names 'linted' linted, or all.
+    static fn alone(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ i: Int, linted fresh: Set<String>?) throws(PackageError) -> LintProgram {
+        let resolved = graph.packages[member.name]!
+        let sources = Set(member.bins[i].sources)
+        // What the binaries it shares files with write is a use of what those
+        // declare.
+        var elsewhere: SourceFile[] = []
+        for (j, other) in member.bins.enumerated() {
+            if j != i && other.sources.contains(where: { sources.contains($0) }) {
+                for file in other.sources where !sources.contains(file) {
+                    elsewhere.append(try PackageBuilder.parse(graph, resolved, file, false))
+                }
+            }
+        }
+
+        let program = try PackageBuilder.program(graph, member.name, member.bins[i], generated)
+        let mine = PackageLints.names(graph, member, member.bins[i].sources)
+        return LintProgram(files: program, linted: program.filter { mine.contains($0.path) }, elsewhere: elsewhere).only(fresh)
     }
 
     /// How a member's files are linted. 'generated' is what its generators
@@ -199,26 +280,17 @@ struct PackageLints {
         }
 
         var apart: LintProgram[] = []
+        var places: Int[] = []
         for (i, trees) in binaries.enumerated() {
             if alone.contains(i) {
-                // A file is linted once, where it is first; what the
-                // binaries it shares files with write is a use of what those
-                // declare.
+                // A file is linted once, where it is first.
                 let fresh = Set(trees.map { $0.path }.filter { placed.insert($0) })
-                let program = try PackageBuilder.program(graph, member.name, bins[i], generated)
-                let mine = Set(trees.map { $0.path })
-                var elsewhere: SourceFile[] = []
-                for (j, other) in binaries.enumerated() {
-                    if j != i && other.contains(where: { mine.contains($0.path) }) {
-                        elsewhere.append(contentsOf: other.filter { !mine.contains($0.path) })
-                    }
-                }
-
-                apart.append(LintProgram(files: program, linted: program.filter { fresh.contains($0.path) }, elsewhere: elsewhere))
+                apart.append(try PackageLints.alone(graph, member, generated, i, linted: fresh))
+                places.append(i)
             }
         }
 
-        return PackageLints(together: LintProgram(files: files, linted: linted, elsewhere: others), apart: apart)
+        return PackageLints(together: LintProgram(files: files, linted: linted, elsewhere: others), apart: apart, binaries: places)
     }
 
     /// What the generators write for a member: for its library and binaries,
@@ -246,10 +318,12 @@ struct PackageLints {
         return true
     }
 
-    /// Hands 'body' each program a member is linted as, read again from the
-    /// disk each time it is asked for: the whole first, on trial, then those
-    /// apart from it; and where 'body' says that the whole does not compile,
-    /// each target by itself. Whether every one compiled.
+    /// Hands 'body' each program a member is linted as, which it asks for: the
+    /// whole first, on trial, then those apart from it; and where 'body' says
+    /// that the whole does not compile, each target by itself. Whether every
+    /// one compiled. Each is read from the disk each time it is asked for, as
+    /// 'body' may have changed it, and only that one: a file that is as it
+    /// was is not parsed again (PackageReads).
     ///
     /// 'only': the member's files to lint, and others under its directory,
     /// which are compiled and linted with the whole.
@@ -265,7 +339,12 @@ struct PackageLints {
         let own = Set(PackageLints.own(member).map { NativeBuild.fullPath($0) })
         let extra = (named ?? []).filter { !own.contains(NativeBuild.fullPath($0)) }
         let chosen = named.map { PackageLints.names(graph, member, $0) }
-        let read = { (program: LintProgram) in program.only(chosen) }
+        // Without the nodes a compilation before made of them.
+        let read = { (program: LintProgram) in program.only(chosen).unread() }
+        graph.reads = PackageReads()
+        defer {
+            graph.reads = none
+        }
 
         // What was read once is there to be read again.
         let first = try PackageLints.of(graph, member, library, tests: generated.tests)
@@ -285,9 +364,10 @@ struct PackageLints {
 
         if body(whole, extra.isEmpty) {
             var compiled = true
-            for i in 0..<first.apart.count {
-                if chosen == none || !read(first.apart[i]).linted.isEmpty {
-                    compiled = body({ read(((try? PackageLints.of(graph, member, library, tests: generated.tests)) ?? first).apart[i]) }, false) && compiled
+            for (i, program) in first.apart.enumerated() {
+                let fresh = Set(program.linted.map { $0.path })
+                if chosen == none || !read(program).linted.isEmpty {
+                    compiled = body({ read((try? PackageLints.alone(graph, member, library, first.binaries[i], linted: fresh)) ?? program) }, false) && compiled
                 }
             }
 
@@ -302,7 +382,7 @@ struct PackageLints {
         var compiled = true
         for i in 0..<targets.count {
             if chosen == none || !read(targets[i]).linted.isEmpty {
-                compiled = body({ read(((try? PackageLints.targets(graph, member, library, tests: generated.tests)) ?? targets)[i]) }, false) && compiled
+                compiled = body({ read((try? PackageLints.target(graph, member, library, tests: generated.tests, at: i)) ?? targets[i]) }, false) && compiled
             }
         }
 

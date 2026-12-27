@@ -118,6 +118,8 @@ def main():
         ("enveloped-ec", ["-aes192", "ec.crt"]),
         ("enveloped-ec-sha256kdf", ["-aes256", "-recip", "ec.crt", "-keyopt", "ecdh_kdf_md:sha256"]),
         ("enveloped-both-keyid", ["-aes256", "-keyid", "rsa.crt", "ec.crt"]),
+        ("enveloped-rsa-gcm", ["-aes-256-gcm", "rsa.crt"]),
+        ("enveloped-ec-gcm", ["-aes-128-gcm", "ec.crt"]),
     ):
         make(*encrypt, "-out", f"cms/{name}.der", *arguments)
 

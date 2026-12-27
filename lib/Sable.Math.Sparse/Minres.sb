@@ -9,8 +9,8 @@ module Sable.Math.Sparse
 /// A solve starts from what the solution holds, runs at most its budget,
 /// and stops once the residual it estimates (in the preconditioner's norm,
 /// which is the plain norm without one) meets the tolerance, or early where
-/// the Lanczos process has found an invariant space (`β` not above
-/// `1e-15` of its first) or the preconditioner is not definite. The report's
+/// the Lanczos process has found an invariant space (a new vector's norm not
+/// above `1e-15` of what it was before it was orthogonalized) or the preconditioner is not definite. The report's
 /// residual is the true `‖b − Ax‖`.
 ///
 /// ```sable
@@ -66,10 +66,17 @@ public final class Minres {
             return SolveReport(iterations: 0, preconditioner: kind, preconditionerFellBack: fellBack, stoppedEarly: false, converged: tolerance.isSet, residual: 0)
         }
 
+        let power = powerInRange(norm(right))
+        if unlikely(power != 1) {
+            scaleStart(&solution, power)
+            let made = solve(right.map { power * $0 }, &solution, iterations: iterations, tolerance: scaled(tolerance, power), recordingHistory: recordingHistory, degree: degree, grain: grain)
+            return putBack(made, &solution, power)
+        }
+
         // The tolerance's scale: b in the preconditioner's norm.
         preconditioned(preconditioner, right, &y)
-        let rightNorm = dot(right, y)
-        let threshold = tolerance.threshold(forRightHandSideNorm: rightNorm > 0 ? rightNorm.squareRoot() : 0)
+        let rightNorm = rootOfDot(right, y)
+        let threshold = tolerance.threshold(forRightHandSideNorm: rightNorm > 0 ? rightNorm : 0)
         residualOf(matrix, right, solution, &y, &r1, degree, grain)
         for i in 0..<n {
             r2[i] = r1[i]
@@ -79,16 +86,15 @@ public final class Minres {
         }
 
         preconditioned(preconditioner, r1, &y)
-        let start = dot(r1, y)
+        let beta1 = rootOfDot(r1, y)
         var ran = 0
         var stopped = false
         var converged = false
-        if !(start >= 0) {
+        if !(beta1 >= 0) {
             return finish(right, solution, 0, true, false, [], degree, grain)
         }
 
-        let beta1 = start.squareRoot()
-        let floor = 1e-15 * beta1
+        var floor = 0.0
         var beta = beta1
         var oldBeta = 0.0
         var dbar = 0.0
@@ -135,19 +141,21 @@ public final class Minres {
 
             preconditioned(preconditioner, r2, &y)
             oldBeta = beta
-            let squared = dot(r2, y)
-            if !(squared >= 0) {
+            beta = rootOfDot(r2, y)
+            if !(beta >= 0) {
                 stopped = true
                 break
             }
 
-            beta = squared.squareRoot()
+            // What the vector was before it was orthogonalized, all of it in
+            // the three: in its own scale, which is the operator's.
+            floor = 1e-15 * (alpha.abs() + beta + (ran >= 1 ? oldBeta : 0))
             let oldEpsilon = epsilon
             let delta = cs * dbar + sn * alpha
             let gbar = sn * dbar - cs * alpha
             epsilon = sn * beta
             dbar = -cs * beta
-            let gamma = (gbar * gbar + beta * beta).squareRoot()
+            let gamma = hypotenuse(gbar, beta)
             if !(gamma > 0) {
                 stopped = true
                 break
@@ -176,6 +184,12 @@ public final class Minres {
 
         if !converged && !stopped && tolerance.isSet && phibar <= threshold {
             converged = true
+        }
+
+        if converged {
+            residualOf(matrix, right, solution, &y, &r1, degree, grain)
+            preconditioned(preconditioner, r1, &y)
+            converged = isConfirmed(true, rootOfDot(r1, y), threshold)
         }
 
         return finish(right, solution, ran, stopped, converged, history, degree, grain)

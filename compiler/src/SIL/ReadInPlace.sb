@@ -3,6 +3,8 @@ module Compiler.SIL
 // src/Sable.SIL/ReadInPlace.cs: an array read through a view made only for
 // that, read itself.
 
+import Sable.Collections
+
 /// An array read through a view made only for that, read itself.
 ///
 /// A member of 'Element[:]' called on an array — 'bytes.readU32(at: 4)' —
@@ -11,30 +13,49 @@ module Compiler.SIL
 /// is a few reads in one block, with only arithmetic between them, while
 /// the array is borrowed, the reads are of the array, and there is no view.
 public final class ReadInPlace: SilFunctionPass {
+    /// How many instructions were looked at: to find the uses, once for a
+    /// function, and between each view and its end
+    /// (compiler/tests/SIL/PassWorkTests.sb).
+    public internal(set) var work: Int = 0
+
     public init() { }
 
     public var name: String => "read-in-place"
 
     public fn run(_ function: SilFunction) {
+        // Found once: what goes is a view and its end, and what it changes
+        // uses an array instead, so that no other view's uses change (#6421).
         var uses: Uses? = none
         for block in function.blocks {
-            var i = 0
-            while i < block.instructions.count {
+            var gone = Set<SilInstruction>()
+            for i in 0..<block.instructions.count {
                 if let view = block.instructions[i] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, let array = view.operands[0] as? LoadBorrowInst {
+                    if uses == none {
+                        for b in function.blocks {
+                            work += b.instructions.count
+                        }
+                    }
+
                     let known = uses ?? Uses(function)
                     uses = known
-                    if ReadInPlace.forward(block, i, view, array, known) {
-                        uses = none
-                        i -= 1
+                    if let end = forward(block, i, view, array, known, gone) {
+                        gone.insert(view)
+                        gone.insert(end)
                     }
                 }
+            }
 
-                i += 1
+            if !gone.isEmpty {
+                work += block.instructions.count
+                block.instructions.removeAll(where: { gone.contains($0) })
             }
         }
     }
 
-    static fn forward(_ block: SilBlock, _ start: Int, _ view: BuiltinInst, _ array: LoadBorrowInst, _ uses: Uses) -> Bool {
+    /// Has the reads of the view read the array: gives the view's end, which
+    /// goes with it, and none where the view has to stay. Those 'gone' are
+    /// in the block still, to be taken out of it all at once.
+    fn forward(_ block: SilBlock, _ start: Int, _ view: BuiltinInst, _ array: LoadBorrowInst, _ uses: Uses, _ gone: Set<SilInstruction>) -> DestroyValueInst? {
         var reads: BuiltinInst[] = []
         var destroyed: DestroyValueInst? = none
         for user in uses.of(view) {
@@ -43,12 +64,12 @@ public final class ReadInPlace: SilFunctionPass {
             } else if let destroy = user as? DestroyValueInst, destroyed == none {
                 destroyed = destroy
             } else {
-                return false
+                return none
             }
         }
 
         guard let end = destroyed else {
-            return false
+            return none
         }
 
         // From the view to its end: the reads, and nothing that could change
@@ -56,6 +77,7 @@ public final class ReadInPlace: SilFunctionPass {
         var i = start + 1
         while i < block.instructions.count {
             let instruction = block.instructions[i]
+            work += 1
             if instruction == end {
                 for read in reads {
                     read.setOperand(0, array)
@@ -64,9 +86,7 @@ public final class ReadInPlace: SilFunctionPass {
                     }
                 }
 
-                block.instructions.remove(at: i)
-                block.instructions.remove(at: start)
-                return true
+                return end
             }
 
             var isRead = false
@@ -74,14 +94,14 @@ public final class ReadInPlace: SilFunctionPass {
                 isRead = reads.contains(read)
             }
 
-            if !isRead && !ReadInPlace.isArithmetic(instruction) {
-                return false
+            if !isRead && !ReadInPlace.isArithmetic(instruction) && !gone.contains(instruction) {
+                return none
             }
 
             i += 1
         }
 
-        return false
+        return none
     }
 
     static fn isRead(_ read: BuiltinInst) -> Bool => read.name.hasPrefix("bytes_load_U") || read.name == "array_count" || read.name == "array_get" && read.type.isTrivial

@@ -143,7 +143,9 @@ def skip(part, tests, reason):
 
 def formats(group):
     jwk = group.get("publicKeyJwk")
-    ask("the groups' keys, in each format", f"formats {group['publicKeyDer']} {word(group['publicKeyPem'])} {word(jwk) if jwk else '-'}", lambda answer: answer == "same", group["publicKeyDer"])
+    # "Acceptable" there, and refused here: Ed25519PublicKey says why.
+    small = any("SmallOrderPublicKey" in test["flags"] for test in group["tests"])
+    ask("the groups' keys, in each format", f"formats {group['publicKeyDer']} {word(group['publicKeyPem'])} {word(jwk) if jwk else '-'}", lambda answer: "a point of small order" in answer if small else answer == "same", group["publicKeyDer"])
 
 
 def main():

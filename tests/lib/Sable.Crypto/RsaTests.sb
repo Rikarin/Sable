@@ -93,8 +93,20 @@ fn anythingElseIsNotValid() {
     expect(!key.publicKey.isValid(key.publicKey.modulus, for: [1], padding: .Pss(.Sha256)))
     expect(!key.publicKey.isValid(signature, digest: [1, 2], padding: .Pkcs1(.Sha256)))
     expect(!key.publicKey.isValid(signature, digest: [1, 2], padding: .Pss(.Sha256)))
-    expect(!key.publicKey.isValid(signature, for: [1], padding: .PssParameters(.Sha256, maskHash: .Sha256, saltByteCount: -1)))
-    expect(!key.publicKey.isValid(signature, for: [1], padding: .PssParameters(.Sha256, maskHash: .Sha256, saltByteCount: 1000)))
+}
+
+// The longest there is room for is 222: 256 bytes less the hash's 32 and two.
+@test(arguments: [-1, 223, 1000, Int.max - 33, Int.max])
+fn aSaltThereIsNoRoomForIsNotValid(_ count: Int) {
+    let padding = RsaSignaturePadding.PssParameters(.Sha256, maskHash: .Sha256, saltByteCount: count)
+    expect(!key.publicKey.isValid(key.sign([1], padding: .Pss(.Sha256)), for: [1], padding: padding))
+    expectPanic("has no room for the padding") { _ = key.sign([1], padding: padding) }
+}
+
+@test
+fn theLongestSaltThereIsRoomForIsValid() {
+    let padding = RsaSignaturePadding.PssParameters(.Sha256, maskHash: .Sha256, saltByteCount: 222)
+    expect(key.publicKey.isValid(key.sign([1], padding: padding), for: [1], padding: padding))
 }
 
 @test(tags: ["slow"], timeout: .minutes(2))
@@ -141,18 +153,20 @@ struct Primes: Debug {
 
     fn debugDescription() -> String => "\(bits) bits, 2^\(p.exponent) + \(p.offset), 2^\(q.exponent) + \(q.offset)"
 
-    fn key() throws -> RsaPrivateKey {
-        let p = self.p.number()
-        let q = self.q.number()
-        let one = BigInt(1)
-        let e = BigInt(65537)
-        let d = e.modInverse((p - one) * (q - one))!
-        fn bytes(_ number: BigInt) -> U8[] => number.toBytes(.Big)
-        return try RsaPrivateKey(
-            modulus: bytes(p * q), exponent: 65537, privateExponent: bytes(d), prime1: bytes(p), prime2: bytes(q), exponent1: bytes(d % (p - one)),
-            exponent2: bytes(d % (q - one)), coefficient: bytes(q.modInverse(p)!)
-        )
-    }
+    fn key() throws -> RsaPrivateKey => try rsaKey(p.number(), q.number())
+}
+
+/// The key of two numbers, its private exponent as many times (p - 1)(q - 1)
+/// more than it need be.
+fn rsaKey(_ p: BigInt, _ q: BigInt, more: Int = 0) throws(CryptoError) -> RsaPrivateKey {
+    let one = BigInt(1)
+    let phi = (p - one) * (q - one)
+    let d = BigInt(65537).modInverse(phi)! + phi * BigInt(more)
+    fn bytes(_ number: BigInt) -> U8[] => number.toBytes(.Big)
+    return try RsaPrivateKey(
+        modulus: bytes(p * q), exponent: 65537, privateExponent: bytes(d), prime1: bytes(p), prime2: bytes(q), exponent1: bytes(d % (p - one)),
+        exponent2: bytes(d % (q - one)), coefficient: bytes(q.modInverse(p)!)
+    )
 }
 
 let everyLength: Primes[] = [
@@ -206,6 +220,49 @@ fn aPowerThatIsWrongModuloOnePrimeIsCaught(_ bits: Int, _ isFirst: Bool) throws 
     // a multiple of the exponent.
     let other = NearPower(exponent: bits / 2, offset: -1)
     expectThrows(saying: "an RSA key whose signatures its public key does not check") { _ = try Primes(bits: bits, p: isFirst ? other : prime, q: isFirst ? prime : other).key() }
+}
+
+/// Carmichael's numbers: the products of 45 and of 43 primes, of 37 and of 41
+/// up, each of which less one divides the product less one. So every number to
+/// the power of one is itself modulo it, as of a prime.
+let carmichael: BigInt[] = [
+    try! BigInt.parse("45fc754f7562efb66e625fdebb884df6008eb89108cd87a7e642fd32768e08a9064af7bff211a2fff7117409af547eed526b5613713d1b0535ab0150f22cbe491", radix: 16),
+    try! BigInt.parse("3ee1aa13302c40f28b5293143305875714ed4fa2640034ace99601deedc4067e3c32916f725e56c80522f8c4063b0bcc4c5c7a8c0329dcd5c4786749a5cc68701", radix: 16),
+]
+
+/// Expects that the numbers are refused for not being prime, or, where the
+/// random number signed as a key is read has a factor of theirs, for that.
+fn expectNoPrimes(_ call: () throws(CryptoError) -> Void, line: Int = #line) {
+    do {
+        try call()
+        expect(false, "it is a key", line: line)
+    } catch {
+        let reasons = ["an RSA key of a prime that is none", "an RSA key whose signatures its public key does not check"]
+        expect(reasons.contains(error.description()), "\(error)", line: line)
+    }
+}
+
+// A key of two goes together and signs, until a blinding or a message has a
+// factor of theirs.
+@test
+fn numbersThatPassForPrimesAreNoKey() {
+    let prime = BigInt(2).pow(520) + BigInt(513)
+    for (p, q) in [(carmichael[0], carmichael[1]), (prime, carmichael[0]), (carmichael[1], prime)] {
+        expectNoPrimes { () throws(CryptoError) in _ = try rsaKey(p, q) }
+    }
+}
+
+// Any number that is the inverse of the public exponent signs, but one that is
+// not under the modulus is written cut short.
+@test
+fn aPrivateExponentIsUnderTheModulus() throws {
+    let p = BigInt(2).pow(520) + BigInt(513)
+    let q = BigInt(2).pow(520) + BigInt(783)
+    let key = try rsaKey(p, q)
+    expect(try RsaPrivateKey.parse(pkcs1: key.pkcs1()) == key)
+    for more in [1, 2, 1000] {
+        expectThrows(CryptoError.InvalidKey(reason: "an RSA private exponent that is not under the modulus")) { _ = try rsaKey(p, q, more: more) }
+    }
 }
 
 // The blinding pair is kept and squared for the next signature, and made

@@ -240,7 +240,9 @@ always has its binary exponent: `0x1.8p3`, `0x1p-1075`.
 A literal is rounded to its type's nearest value, to zero where that is nearest
 (`1e-400`). One so large that it would round to an infinity is a compile error
 (S3200), as an integer literal that does not fit is: `1e400`, or `1e39` as an
-`F32`. An infinity is written `F64.infinity`.
+`F32`. An infinity is written `F64.infinity`. A hexadecimal one is rounded
+once, however many digits it has, a subnormal as any other: of two values as
+near, the one whose last bit is 0.
 
 ### Character
 
@@ -280,7 +282,9 @@ taken off every line; one that is not blank and has less of it is an error
 but the raw string of one `"`.
 
 Escapes: `\0 \\ \t \n \r \" \' \u{...}` and `\(expr)` for interpolation.
-Interpolation nests arbitrarily; the lexer tracks a brace-depth stack and
+Interpolation nests: a hole ends at the `)` that closes it, past the strings
+in it and their own holes, so `"\("x\("a)b")")"` is one string. Each hole is a
+level of the 256 that a file's text may nest (S1009). The lexer
 keeps the whole string as one token. The parser then takes that token apart so
 that each hole is an ordinary expression in the tree, slicing the original
 characters so the pieces tile the token exactly. A colon after a hole's
@@ -353,7 +357,9 @@ opening delimiter, not at EOF.
 
 `#if` regions that are not taken are lexed into `DisabledText` trivia — they are
 not parsed, but they are preserved in the tree so the IDE can offer to switch
-configurations. The formatter reads the file once for each branch, whatever the
+configurations. `#else` and `#endif` take nothing: only a comment that ends on
+the line may follow them (S0033), and a branch with a condition is `#elseif`,
+one word. The formatter reads the file once for each branch, whatever the
 conditions say, so `sable fmt` writes the same on every machine; it leaves a
 branch that does not parse as it is, and says so. The directive lines
 themselves are `Directive` trivia.

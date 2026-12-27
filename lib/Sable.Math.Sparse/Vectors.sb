@@ -18,7 +18,118 @@ fn dot(_ x: F64[:], _ y: F64[:]) -> F64 {
 }
 
 @inline(always)
-fn norm(_ x: F64[:]) -> F64 => dot(x, x).squareRoot()
+fn norm(_ x: F64[:]) -> F64 {
+    let squared = dot(x, x)
+    return unlikely(!(squared >= 1e-280 && squared < F64.infinity)) ? normScaled(x) : squared.squareRoot()
+}
+
+// The norm of a vector whose square is past the range of an F64, or near its
+// least end: by its elements times a power of two.
+@inline(never)
+fn normScaled(_ x: F64[:]) -> F64 {
+    var greatest = 0.0
+    for value in x {
+        if !(value.abs() <= greatest) {
+            greatest = value.abs()
+        }
+    }
+
+    // Nothing, or not a number, or infinite.
+    if !(greatest > 0 && greatest < F64.infinity) {
+        return greatest
+    }
+
+    let (by, back) = greatest < 1 ? (0x1p+600, 0x1p-600) : (0x1p-600, 0x1p+600)
+    var sum = 0.0
+    for value in x {
+        sum += (value * by) * (value * by)
+    }
+
+    return sum.squareRoot() * back
+}
+
+// √(x·y), of an x and what a definite preconditioner makes of it: not a
+// number where the product is negative.
+@inline(always)
+fn rootOfDot(_ x: F64[:], _ y: F64[:]) -> F64 {
+    let product = dot(x, y)
+    if unlikely(!(product >= 1e-280 && product < F64.infinity)) {
+        return rootOfDotScaled(x, y)
+    }
+
+    return product.squareRoot()
+}
+
+@inline(never)
+fn rootOfDotScaled(_ x: F64[:], _ y: F64[:]) -> F64 {
+    let (first, second) = (normScaled(x), normScaled(y))
+    if !(first > 0 && second > 0 && first < F64.infinity && second < F64.infinity) {
+        return (first * second).squareRoot()
+    }
+
+    var cosine = 0.0
+    for i in 0..<x.count {
+        cosine += (x[i] / first) * (y[i] / second)
+    }
+
+    return cosine.squareRoot() * first.squareRoot() * second.squareRoot()
+}
+
+// √(a² + b²), whose squares may be past the range.
+@inline(always)
+fn hypotenuse(_ a: F64, _ b: F64) -> F64 {
+    let squared = a * a + b * b
+    if unlikely(!(squared >= 1e-280 && squared < F64.infinity)) {
+        return normScaled([a, b])
+    }
+
+    return squared.squareRoot()
+}
+
+// a·b / (c·d), whose products may be past the range.
+@inline(always)
+fn quotient(_ a: F64, _ b: F64, over c: F64, _ d: F64) -> F64 {
+    let bottom = c * d
+    if unlikely(!(bottom >= 1e-280 && bottom < F64.infinity)) {
+        return (a / c) * (b / d)
+    }
+
+    return a * b / bottom
+}
+
+// The power of two that a system whose right side has this norm is solved
+// times, as the squares a solver makes of it would be past the range: 1 for
+// any other, which is nearly every one.
+@inline(always)
+fn powerInRange(_ norm: F64) -> F64 {
+    if unlikely(!(norm >= 1e-120 && norm <= 1e120)) {
+        return norm > 1e120 && norm < F64.infinity ? 0x1p-600 : norm > 0 && norm < 1e-120 ? 0x1p+600 : 1
+    }
+
+    return 1
+}
+
+// The tolerance of a system times a power of two.
+fn scaled(_ tolerance: SolveTolerance, _ power: F64) -> SolveTolerance => SolveTolerance(relative: tolerance.relative, absolute: tolerance.absolute * power)
+
+// The solution to start from, of a system times a power of two.
+fn scaleStart(_ solution: inout F64[:], _ power: F64) => scale(&solution, power)
+
+// The solution and the report of a system times a power of two, put back.
+@inline(never)
+fn putBack(_ made: SolveReport, _ solution: inout F64[:], _ power: F64) -> SolveReport {
+    let back = 1 / power
+    scale(&solution, back)
+    return SolveReport(
+        iterations: made.iterations,
+        preconditioner: made.preconditioner,
+        preconditionerFellBack: made.preconditionerFellBack,
+        stoppedEarly: made.stoppedEarly,
+        converged: made.converged,
+        residual: made.residual * back,
+        residualHistory: made.residualHistory.map { $0 * back }
+    )
+}
 
 fn zeros(_ count: Int) -> F64[] => F64[](repeating: 0, count: count)
 
@@ -80,6 +191,12 @@ fn residualOf(_ op: any LinearOperator, _ right: F64[:], _ x: F64[:], _ product:
     op.multiply(x, into: &product, degree: degree, grain: grain)
     difference(right, product, into: &residual)
 }
+
+// Whether a solve converged that its recurrence says did, by the norm worked
+// out afresh of what the tolerance is for. The two are the same but for
+// rounding, unless the start was so far from the answer that its rounding is
+// all that is left: twice the threshold is clearly above it.
+fn isConfirmed(_ converged: Bool, _ fresh: F64, _ threshold: F64) -> Bool => converged && fresh <= 2 * threshold
 
 fn checkBudget(_ iterations: Int, _ degree: Int, _ grain: Int) {
     precondition(iterations >= 0, "a budget of \(iterations) iterations")

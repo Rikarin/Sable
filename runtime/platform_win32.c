@@ -54,6 +54,54 @@ static wchar_t *to_wide(const char *bytes) {
     return wide;
 }
 
+// A text of the system's, and how a function of its gives it: into a buffer of
+// so many units, whose answer is the text's length without its NUL, or, where
+// the buffer is too small and nothing is written, a size that is not; 0 is a
+// failure.
+typedef DWORD (*TextCall)(const void *of, wchar_t *text, DWORD size);
+
+// That text, whole, with 'ahead' units of room before it: in memory the caller
+// frees, or NULL with the system's last error. What it was asked for may have
+// grown since its size was told (another thread changes the directory, a
+// variable, a file's name), so it is asked until it fits (#6316).
+static wchar_t *text_of(TextCall call, const void *of, size_t ahead) {
+    for (DWORD size = MAX_PATH;;) {
+        wchar_t *text = malloc((ahead + size) * sizeof(wchar_t));
+        if (text == NULL) {
+            sable_trap("out of memory");
+        }
+
+        SetLastError(ERROR_SUCCESS);
+        DWORD length = call(of, text + ahead, size);
+        if (length > 0 && length < size) {
+            return text;
+        }
+
+        DWORD error = GetLastError();
+        free(text);
+        if (length == 0) {
+            SetLastError(error);
+            return NULL;
+        }
+
+        size = length + 1;
+    }
+}
+
+static DWORD current_directory_text(const void *of, wchar_t *text, DWORD size) {
+    (void)of;
+    return GetCurrentDirectoryW(size, text);
+}
+
+static DWORD full_path_text(const void *path, wchar_t *text, DWORD size) {
+    return GetFullPathNameW(path, size, text, NULL);
+}
+
+// (That of an empty variable is a failure too, without an error.)
+static DWORD variable_text(const void *name, wchar_t *text, DWORD size) {
+    return GetEnvironmentVariableW(name, text, size);
+}
+
 // A path as the system's functions take it. One of more than 260 units, or of
 // a directory of more than 248, they take only as written ('\\\\?\\'), where '/',
 // '.' and '..' are names like any others: so it is made whole first. It is
@@ -76,17 +124,15 @@ static wchar_t *to_wide_path(const char *bytes) {
         return wide;
     }
 
-    DWORD room = GetFullPathNameW(wide, 0, NULL, NULL);
-    wchar_t *whole = room == 0 ? NULL : malloc(((size_t)room + 8) * sizeof(wchar_t));
+    // Room for the longer of the two prefixes before it.
+    wchar_t *whole = text_of(full_path_text, wide, 8);
     if (whole == NULL) {
         return wide;
     }
 
-    // Room for the longer of the two prefixes before it.
     wchar_t *full = whole + 8;
-    DWORD length = GetFullPathNameW(wide, room, full, NULL);
     // (A device's name, "NUL", is made '\\.\NUL', and is short.)
-    if (length == 0 || length >= room || length < LONG) {
+    if (wcslen(full) < LONG) {
         free(whole);
         return wide;
     }
@@ -319,61 +365,138 @@ static bool copy_if_mapped(void *to, const void *from, size_t size) {
 
 // ---- Every thread's frames ---------------------------------------------------
 
-// The thread is stopped for as long as its stack is walked, by the unwind
-// tables every function has. Nothing is asked of the heap meanwhile, as the
-// thread may hold the heap's lock.
-static int stopped_frames(HANDLE thread, void **frames, int capacity) {
+// A thread as it was while it was stopped: its registers, and its stack from
+// where it was at, as much of it as there is room for.
+typedef struct StoppedThread {
     CONTEXT context;
-    memset(&context, 0, sizeof context);
-    context.ContextFlags = CONTEXT_FULL;
+    DWORD64 bottom; // where what was copied was
+    size_t size;
+    char stack[1 << 20];
+} StoppedThread;
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define CONTEXT_PLACE Pc
+#define CONTEXT_STACK Sp
+#else
+#define CONTEXT_PLACE Rip
+#define CONTEXT_STACK Rsp
+#endif
+
+// Stops the thread for as long as its registers and its stack are copied. The
+// thread may hold any lock of the program's or the system's, the heap's or
+// the one of the tables of functions, which a library being loaded takes: so
+// nothing is called meanwhile that could wait for one, only the kernel (#6323).
+static bool copy_stopped(HANDLE thread, StoppedThread *stopped) {
+    memset(&stopped->context, 0, sizeof stopped->context);
+    stopped->context.ContextFlags = CONTEXT_FULL;
     if (SuspendThread(thread) == (DWORD)-1) {
-        return 0;
+        return false;
     }
 
-    int count = 0;
-    if (GetThreadContext(thread, &context)) {
-        while (count < capacity) {
+    // The committed pages from its own on are the rest of its stack.
+    MEMORY_BASIC_INFORMATION pages;
+    bool copied = GetThreadContext(thread, &stopped->context) != FALSE;
+    stopped->bottom = stopped->context.CONTEXT_STACK;
+    stopped->size = 0;
+    if (copied && VirtualQuery((void *)(uintptr_t)stopped->bottom, &pages, sizeof pages) == sizeof pages && pages.State == MEM_COMMIT
+        && (pages.Protect & (PAGE_READWRITE | PAGE_GUARD)) == PAGE_READWRITE) {
+        size_t size = (size_t)((DWORD64)(uintptr_t)pages.BaseAddress + pages.RegionSize - stopped->bottom);
+        stopped->size = size < sizeof stopped->stack ? size : sizeof stopped->stack;
+        memcpy(stopped->stack, (void *)(uintptr_t)stopped->bottom, stopped->size);
+    }
+
+    ResumeThread(thread);
+    return copied;
+}
+
+// A register that leads into the stack that was copied, made to lead into the
+// copy; any other as it is.
+static void into_copy(const StoppedThread *stopped, DWORD64 *place) {
+    if (*place - stopped->bottom < stopped->size) {
+        *place = (DWORD64)(uintptr_t)stopped->stack + (*place - stopped->bottom);
+    }
+}
+
+// The frames of a thread as it was, by the unwind tables every function has,
+// read from the copy of its stack. It runs on, and may unload a library its
+// frames were in, whose tables are then gone: reading them ends the walk.
+static int copied_frames(StoppedThread *stopped, void **frames, int capacity) {
+    CONTEXT *context = &stopped->context;
+    DWORD64 low = (DWORD64)(uintptr_t)stopped->stack;
+    volatile int count = 0;
+    __try {
+        while (count < capacity && context->CONTEXT_PLACE != 0) {
+            DWORD64 at = context->CONTEXT_PLACE;
+            frames[count] = (void *)(uintptr_t)at;
+            count = count + 1;
+            // Whatever a function restores may be where its caller's frame is.
 #if defined(_M_ARM64) || defined(__aarch64__)
-            DWORD64 at = context.Pc;
+            into_copy(stopped, &context->Sp);
+            for (int i = 19; i <= 29; i++) {
+                into_copy(stopped, &context->X[i]);
+            }
 #else
-            DWORD64 at = context.Rip;
+            into_copy(stopped, &context->Rsp);
+            into_copy(stopped, &context->Rbp);
+            into_copy(stopped, &context->Rbx);
+            into_copy(stopped, &context->Rsi);
+            into_copy(stopped, &context->Rdi);
+            into_copy(stopped, &context->R12);
+            into_copy(stopped, &context->R13);
+            into_copy(stopped, &context->R14);
+            into_copy(stopped, &context->R15);
 #endif
-            if (at == 0) {
+            DWORD64 before = context->CONTEXT_STACK;
+            if (before - low >= stopped->size) {
                 break;
             }
 
-            frames[count++] = (void *)(uintptr_t)at;
             DWORD64 image = 0;
             PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(at, &image, NULL);
             if (function == NULL) {
                 // A leaf, which keeps nothing: its return address is where a
                 // call leaves it.
 #if defined(_M_ARM64) || defined(__aarch64__)
-                if (context.Pc == context.Lr) {
+                if (context->Pc == context->Lr) {
                     break;
                 }
 
-                context.Pc = context.Lr;
+                context->Pc = context->Lr;
 #else
-                context.Rip = *(DWORD64 *)(uintptr_t)context.Rsp;
-                context.Rsp += 8;
+                if (stopped->size - (size_t)(before - low) < 8) {
+                    break;
+                }
+
+                context->Rip = *(DWORD64 *)(uintptr_t)before;
+                context->Rsp = before + 8;
 #endif
-                continue;
+            } else {
+                void *handler = NULL;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at, function, context, &handler, &establisher, NULL);
             }
 
-            void *handler = NULL;
-            DWORD64 establisher = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at, function, &context, &handler, &establisher, NULL);
+            // Out of the copy: what it returns to was read from beyond it.
+            DWORD64 after = context->CONTEXT_STACK;
+            if (after < before || after - low > stopped->size) {
+                break;
+            }
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 
-    ResumeThread(thread);
     return count;
 }
 
 static void each_thread_frames(void (*told)(void **frames, int count)) {
     HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (threads == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    StoppedThread *stopped = malloc(sizeof *stopped);
+    if (stopped == NULL) {
+        CloseHandle(threads);
         return;
     }
 
@@ -387,7 +510,7 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
         HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
         if (thread != NULL) {
             void *frames[BACKTRACE_DEPTH];
-            int count = stopped_frames(thread, frames, BACKTRACE_DEPTH);
+            int count = copy_stopped(thread, stopped) ? copied_frames(stopped, frames, BACKTRACE_DEPTH) : 0;
             CloseHandle(thread);
             if (count > 0) {
                 told(frames, count);
@@ -395,6 +518,7 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
         }
     }
 
+    free(stopped);
     CloseHandle(threads);
 }
 
@@ -996,7 +1120,7 @@ static void platform_at_thread_exit(void *value) {
 // application.', is said better here.
 static char *windows_error(DWORD code) {
     if (code == ERROR_BAD_EXE_FORMAT) {
-        return strdup("it is not a library for this processor");
+        return copy_text("it is not a library for this processor");
     }
 
     wchar_t *text = NULL;
@@ -1009,7 +1133,7 @@ static char *windows_error(DWORD code) {
     if (length == 0) {
         char number[48];
         snprintf(number, sizeof number, "the system's error %lu", (unsigned long)code);
-        return strdup(number);
+        return copy_text(number);
     }
 
     // 'the file' for each place, four times as long as it.
@@ -2143,6 +2267,10 @@ static char **platform_arguments(int argc, char **argv, int *count) {
     wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &found);
     *count = wide == NULL ? 0 : found;
     char **arguments = calloc((size_t)*count + 1, sizeof(char *));
+    if (arguments == NULL) {
+        sable_trap("out of memory");
+    }
+
     for (int i = 0; i < *count; i++) {
         arguments[i] = from_wide(wide[i]);
     }
@@ -2206,7 +2334,7 @@ static bool make_directory(const char *name) {
     return made;
 }
 
-static char **list_directory(const char *name, size_t *count) {
+static bool list_directory(const char *name, NameList *list) {
     size_t length = strlen(name);
     char *pattern = malloc(length + 3);
     if (pattern == NULL) {
@@ -2227,40 +2355,28 @@ static char **list_directory(const char *name, size_t *count) {
     free(wide);
     // A directory has '.' at least: nothing at all is no directory.
     if (search == INVALID_HANDLE_VALUE) {
-        return NULL;
+        return false;
     }
 
-    size_t capacity = 16;
-    char **names = malloc(capacity * sizeof(char *));
     do {
         if (wcscmp(found.cFileName, L".") == 0 || wcscmp(found.cFileName, L"..") == 0) {
             continue;
         }
 
-        if (*count == capacity) {
-            capacity *= 2;
-            names = realloc(names, capacity * sizeof(char *));
-        }
-
-        names[(*count)++] = from_wide(found.cFileName);
+        name_list_add(list, from_wide(found.cFileName));
     } while (FindNextFileW(search, &found));
 
     FindClose(search);
-    return names;
+    return true;
 }
 
 static char *environment_variable(const char *name) {
     wchar_t *wide = to_wide(name);
-    DWORD size = GetEnvironmentVariableW(wide, NULL, 0);
-    wchar_t *value = size == 0 ? NULL : malloc((size_t)size * sizeof(wchar_t));
-    if (value != NULL && GetEnvironmentVariableW(wide, value, size) >= size) {
-        free(value);
-        value = NULL;
-    }
-
+    wchar_t *value = text_of(variable_text, wide, 0);
+    bool empty = value == NULL && GetLastError() == ERROR_SUCCESS;
     free(wide);
     if (value == NULL) {
-        return NULL;
+        return empty ? from_wide(L"") : NULL;
     }
 
     char *result = from_wide(value);
@@ -2271,10 +2387,8 @@ static char *environment_variable(const char *name) {
 // ---- Processes (Sable.Process's floor) ----------------------------------
 
 static char *current_directory(void) {
-    DWORD size = GetCurrentDirectoryW(0, NULL);
-    wchar_t *path = size == 0 ? NULL : malloc((size_t)size * sizeof(wchar_t));
-    if (path == NULL || GetCurrentDirectoryW(size, path) == 0) {
-        free(path);
+    wchar_t *path = text_of(current_directory_text, NULL, 0);
+    if (path == NULL) {
         return NULL;
     }
 
@@ -2701,6 +2815,10 @@ static bool stream_restore(int which, int64_t saved, FileError *error) {
 
 #include "platform_console_win32.c"
 
+static DWORD normalized_name_text(const void *handle, wchar_t *text, DWORD size) {
+    return GetFinalPathNameByHandleW((HANDLE)handle, text, size, FILE_NAME_NORMALIZED);
+}
+
 static char *file_canonical(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
     // Opened for nothing but its name, a directory too (backup semantics).
@@ -2712,11 +2830,9 @@ static char *file_canonical(const char *name, FileError *error) {
         return NULL;
     }
 
-    DWORD length = GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_NORMALIZED);
-    wchar_t *path = length == 0 ? NULL : malloc(((size_t)length + 1) * sizeof(wchar_t));
-    if (path == NULL || GetFinalPathNameByHandleW(handle, path, length + 1, FILE_NAME_NORMALIZED) == 0) {
+    wchar_t *path = text_of(normalized_name_text, handle, 0);
+    if (path == NULL) {
         file_failed(error);
-        free(path);
         CloseHandle(handle);
         return NULL;
     }
@@ -2924,7 +3040,7 @@ static char *system_time_zone(void) {
         length += time_zone_change(rule + length, sizeof rule - length, &zone.StandardDate);
     }
 
-    return strdup(rule);
+    return copy_text(rule);
 }
 
 static char *system_time_zone_id(void) {
@@ -2998,23 +3114,15 @@ static char *home_directory(void) {
 // The variable's value made a whole path ('/' as '\\', '.' and '..' gone,
 // relative to the current directory); NULL where it is not set or empty.
 static wchar_t *whole_path_of(const wchar_t *name) {
-    DWORD size = GetEnvironmentVariableW(name, NULL, 0);
-    wchar_t *value = size <= 1 ? NULL : malloc((size_t)size * sizeof(wchar_t));
-    if (value == NULL || GetEnvironmentVariableW(name, value, size) >= size) {
-        free(value);
-        return NULL;
-    }
-
-    DWORD room = GetFullPathNameW(value, 0, NULL, NULL);
-    wchar_t *whole = room == 0 ? NULL : malloc((size_t)room * sizeof(wchar_t));
-    DWORD length = whole == NULL ? 0 : GetFullPathNameW(value, room, whole, NULL);
+    wchar_t *value = text_of(variable_text, name, 0);
+    wchar_t *whole = value == NULL ? NULL : text_of(full_path_text, value, 0);
     free(value);
-    if (length == 0 || length >= room) {
-        free(whole);
-        return NULL;
-    }
-
     return whole;
+}
+
+static DWORD system_directory_text(const void *of, wchar_t *text, DWORD size) {
+    (void)of;
+    return GetWindowsDirectoryW(text, size);
 }
 
 // GetTempPathW's directory (TMP, else TEMP, else USERPROFILE, else Windows'),
@@ -3028,10 +3136,8 @@ static char *temporary_directory(void) {
     }
 
     if (path == NULL) {
-        UINT room = GetWindowsDirectoryW(NULL, 0);
-        path = room == 0 ? NULL : malloc((size_t)room * sizeof(wchar_t));
-        if (path == NULL || GetWindowsDirectoryW(path, room) == 0) {
-            free(path);
+        path = text_of(system_directory_text, NULL, 0);
+        if (path == NULL) {
             return NULL;
         }
     }
@@ -3069,7 +3175,7 @@ static char *os_version(void) {
         snprintf(text + length, sizeof text - length, ".%lu", revision);
     }
 
-    return strdup(text);
+    return copy_text(text);
 }
 
 static int64_t page_size(void) {

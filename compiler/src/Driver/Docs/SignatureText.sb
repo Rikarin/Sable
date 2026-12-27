@@ -49,8 +49,9 @@ struct SignatureText {
         text += field.isOverride ? "override " : ""
         text += field.isFinal ? "final " : ""
         text += field.isUnsafe ? "unsafe " : ""
-        // A global is a static one of its module.
-        text += field.isStatic && !(field.containingSymbol is ModuleSymbol) ? "static " : ""
+        // A global is a static one of its module, and a constant is one
+        // whatever it says.
+        text += field.isStatic && !field.isConstant && !(field.containingSymbol is ModuleSymbol) ? "static " : ""
         text += match field.referenceKind {
             case .Strong        => ""
             case .Weak          => "weak "
@@ -74,10 +75,36 @@ struct SignatureText {
         return text
     }
 
-    /// The attributes of a type that say how its values are used, each with
-    /// a space after it, for before its access.
-    static fn attributes(_ type: NamedTypeSymbol) -> String {
-        return (type.isNoncopyable ? "@noncopy " : "") + (type.isFlags ? "@flags " : "")
+    /// The attributes of a declaration that say how it is used, each with a
+    /// space after it, for before its access: the actor it runs on, and of a
+    /// type what its values are.
+    static fn attributes(_ symbol: Symbol) -> String {
+        let runsOn = symbol.hasAttribute("MainActor") ? "@MainActor " : ""
+        guard let type = symbol as? NamedTypeSymbol else {
+            return runsOn
+        }
+
+        return runsOn + (type.isNoncopyable ? "@noncopy " : "") + (type.isFlags ? "@flags " : "")
+    }
+
+    /// An alias with what it stands for: 'alias Pair<T> = (T, T)'.
+    static fn alias(_ symbol: AliasSymbol) -> String {
+        return "alias \(SyntaxFacts.written(symbol.name))\(SignatureText.typeParameters(symbol.typeParameters)) = \(symbol.aliasedType.toDisplayString())"
+    }
+
+    /// A union's case with its payload, a part of it that has no name by its
+    /// type alone: 'case Circle(Int)', 'case Rect(width: Int, height: Int)'.
+    static fn unionCase(_ symbol: UnionCaseSymbol) -> String {
+        let name = "case \(SyntaxFacts.written(symbol.name))"
+        if !symbol.hasPayload {
+            return name
+        }
+
+        let parts = symbol.payload.map { part in
+            (part.label.map { "\(SyntaxFacts.writtenMember($0)): " } ?? "") + SignatureText.type(of: part)
+        }
+
+        return "\(name)(\(parts.joined(separator: ", ")))"
     }
 
     static fn access(_ accessibility: Accessibility) -> String {
@@ -142,6 +169,17 @@ struct SignatureText {
     /// A property's type, with what is asked of a closure it stores.
     static fn type(of field: FieldSymbol) -> String {
         return (field.isSendable ? "@Sendable " : "") + field.type.toDisplayString()
+    }
+
+    /// A constant's value, ' = 42', where it is written on one line; nothing
+    /// for any other property.
+    static fn value(of field: FieldSymbol) -> String {
+        guard field.isConstant, let declared = field.declarations.first.flatMap({ ConstDeclarationSyntax.cast($0) }) else {
+            return ""
+        }
+
+        let written = declared.initializer.value.node.text.trimmed()
+        return written.isEmpty || written.contains("\n") ? "" : " = " + written
     }
 
     /// What a call may do besides return: ' async throws(IOError)'.

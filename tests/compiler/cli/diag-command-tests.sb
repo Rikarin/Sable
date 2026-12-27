@@ -66,7 +66,10 @@ fn main() async throws {
     traced.stdin!.close()
     print(try await traced.wait().success)
     while let line = try await lines.next() {
-        print(masked(line))
+        // How far apart the samples were is the machine's.
+        if !line.contains("they were taken every") {
+            print(masked(line))
+        }
     }
 
     print(try await trace.wait().success)
@@ -242,4 +245,87 @@ fn main() async throws {
     }
 
     print(answered)
+}
+//=== an-interrupt-ends-a-trace-with-both-its-files-written
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #3045: as the end of --duration does: the program is told to stop, so that
+// a second trace of it is as quick to begin as the first. The program only
+// sleeps, and no sample kept is of its thread that does (#3044).
+sable build sleeps.sb -o sleeps | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./sleeps
+wait program ^asleep$
+start trace sable diag trace {program.pid} --duration 3000 -o trace.json --samples stacks.json
+wait trace tracing (?P<id>\d+) for 3000
+signal trace INT
+end trace
+$ {python} -I files.py trace.json stacks.json
+sable diag trace {program.pid} --duration 0.5 -o again.json --samples again-stacks.json
+$ {python} -I files.py again.json again-stacks.json
+kill program
+//--- sleeps.sb
+import Sable.Concurrency
+import Sable.IO
+
+print("asleep")
+try! Console.flush()
+while true {
+    Thread.sleep(.seconds(1000))
+}
+//--- files.py
+import json, sys
+
+events, stacks = (json.load(open(name, encoding="utf-8")) for name in sys.argv[1:])
+profile = stacks["profiles"][0]
+frames = [frame["name"].split(" ")[0] for frame in stacks["shared"]["frames"]]
+sleeps = {"NtDelayExecution", "ZwDelayExecution", "clock_nanosleep", "nanosleep", "__semwait_signal"}
+asleep = [stack for stack in profile["samples"] if any(frames[frame] in sleeps for frame in stack)]
+print("events:", len(events["traceEvents"]) > 0, "asleep:", len(asleep), "a weight each:", len(profile["samples"]) == len(profile["weights"]))
+//=== a-thread-that-loads-libraries-is-not-stopped-as-it-holds-a-lock
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 120
+//@ requires: os:windows
+// #6323: a thread's stack is taken while it is stopped, and to walk it there
+// waited for the lock of the tables of functions, which one that loads or
+// unloads a library holds now and then: both waited without end, and the
+// program could not even end. The program is sampled, and asks for its own
+// threads.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Interop
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+@main
+fn main() async throws {
+    let ended = Atomic<Bool>(false)
+    let loader = Thread.spawn {
+        while !ended.load() {
+            unsafe {
+                _ = try! DynamicLibrary.open("msimg32.dll")
+            }
+        }
+    }
+
+    print(try await ask("trace-start 1000").trimmed())
+    var told = 0
+    for _ in 0..<100 {
+        let threads = try await ask("threads")
+        told += threads.contains("RtlUserThreadStart") ? 1 : 0
+    }
+
+    ended.store(true)
+    loader.join()
+    print("\(told) \(try await ask("trace-stop").contains("RtlUserThreadStart"))")
 }

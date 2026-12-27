@@ -22,22 +22,32 @@ extension LanguageServer {
         return text.build()
     }
 
-    /// A declaration with the comments right above it, and what follows it
-    /// on its last line.
+    /// A declaration with the comments right above it, however many lines
+    /// one has, and what follows it on its last line.
     static fn declarationSpan(_ document: LspDocument, _ node: SyntaxNode) -> TextSpan {
         let bytes = document.lines.bytes
         var start = LanguageServer.lineStartOf(bytes, node.span.start)
         if LanguageServer.firstSolid(bytes, start) < node.span.start {
             start = node.span.start
         } else {
-            while start > 0 {
+            // The last comment first: each has to end on the line above what
+            // is taken so far, and to start one that has no code on it.
+            let after = node.firstToken?.previous?.span.end ?? 0
+            for comment in LanguageServer.commentsBetween(document, after, node.span.start).reversed() {
+                if comment.start >= start {
+                    continue
+                }
+
                 let above = LanguageServer.lineStartOf(bytes, start - 1)
-                let solid = LanguageServer.firstSolid(bytes, above)
-                guard solid + 1 < start, bytes[solid] == 0x2F, bytes[solid + 1] == 0x2F || bytes[solid + 1] == 0x2A else {
+                guard comment.end > above, LanguageServer.isBlank(bytes, comment.end, start), LanguageServer.lineStartOf(bytes, comment.start) >= after else {
                     break
                 }
 
-                start = above
+                // '/* a */ /* b */': the line starts with the one before.
+                start = LanguageServer.lineStartOf(bytes, comment.start)
+                if LanguageServer.firstSolid(bytes, start) < comment.start {
+                    start = comment.start
+                }
             }
 
             start = LanguageServer.firstSolid(bytes, start)
@@ -47,26 +57,50 @@ extension LanguageServer {
         let lineEnd = LanguageServer.lineEndOf(bytes, end)
         if let next = node.lastToken?.next, next.span.start > lineEnd || next.kind == SableKind.EndOfFile.raw {
             end = lineEnd
+
+            // One that starts there may go on.
+            if let last = LanguageServer.commentsBetween(document, node.span.end, next.span.start).first(where: { $0.start < lineEnd && $0.end > lineEnd }) {
+                end = last.end
+            }
         }
 
         return TextSpan(from: start, to: end)
     }
 
-    /// A declaration's span to take out: its lines whole, with the blank
-    /// ones after it, or before it where it is the last.
+    /// The span to take out for a declaration.
     static fn removalSpan(_ document: LspDocument, _ node: SyntaxNode) -> TextSpan {
+        return LanguageServer.removalSpan(document, of: LanguageServer.declarationSpan(document, node))
+    }
+
+    /// The spans to take out for some code, none in another: what follows
+    /// each other with only blank lines between is one (#3196).
+    static fn removalSpans(_ document: LspDocument, of spans: TextSpan[]) -> TextSpan[] {
+        let sorted = spans.sorted(by: { $0.start < $1.start })
+        var runs: TextSpan[] = []
+        for span in sorted {
+            if let last = runs.last, last.end >= span.start || LanguageServer.isBlank(document.lines.bytes, last.end, span.start) {
+                runs[runs.count - 1] = TextSpan(from: last.start, to: last.end.max(other: span.end))
+            } else {
+                runs.append(span)
+            }
+        }
+
+        return runs.map { LanguageServer.removalSpan(document, of: $0) }
+    }
+
+    /// The span to take out for some code: its lines whole, with the blank
+    /// ones after it, or before it where it is the last.
+    static fn removalSpan(_ document: LspDocument, of own: TextSpan) -> TextSpan {
         let bytes = document.lines.bytes
-        let own = LanguageServer.declarationSpan(document, node)
         var start = LanguageServer.lineStartOf(bytes, own.start)
-        var end = own.end
-        if LanguageServer.firstSolid(bytes, start) < own.start || (end < bytes.count && bytes[end] != 0x0A) {
+        if LanguageServer.firstSolid(bytes, start) < own.start || own.end < LanguageServer.lineEndOf(bytes, own.end) {
             return own
         }
 
-        end = (end + 1).min(other: bytes.count)
+        let end = LanguageServer.nextLineOf(bytes, own.end)
         var after = end
         while after < bytes.count && LanguageServer.isBlank(bytes, after, LanguageServer.lineEndOf(bytes, after)) {
-            after = (LanguageServer.lineEndOf(bytes, after) + 1).min(other: bytes.count)
+            after = LanguageServer.nextLineOf(bytes, after)
         }
 
         if after < bytes.count && bytes[LanguageServer.firstSolid(bytes, after)] != 0x7D {
@@ -80,11 +114,16 @@ extension LanguageServer {
         return TextSpan(from: start, to: end)
     }
 
-    /// The spaces a line's text starts after.
+    /// The columns a line's text starts after: a tab is LineStyle.tab.
     static fn indentAt(_ document: LspDocument, _ offset: Int) -> Int {
         let bytes = document.lines.bytes
         let start = LanguageServer.lineStartOf(bytes, offset)
-        return LanguageServer.firstSolid(bytes, start) - start
+        var columns = 0
+        for i in start..<LanguageServer.firstSolid(bytes, start) {
+            columns += bytes[i] == 0x09 ? LineStyle.tab : 1
+        }
+
+        return columns
     }
 
     /// The module a document is of.
@@ -169,21 +208,21 @@ extension LanguageServer {
 
             let bytes = document.lines.bytes
             let end = at.map { LanguageServer.lineEndOf(bytes, $0) } ?? 0
-            let place = at == none ? 0 : (end + 1).min(other: bytes.count)
+            let place = at == none ? 0 : LanguageServer.nextLineOf(bytes, end)
             let ends = at == none || end < bytes.count
             plan.changes[index].append(PlannedChange(TextSpan(start: place, length: 0), (ends ? "" : "\n") + before + line + "\n", removes: false))
         }
     }
 
     /// A type as a value converted to it writes it: 'e as T'.
-    static fn converted(_ written: String, _ expression: SyntaxNode, _ model: SemanticModel, to type: TypeSymbol) -> String? {
+    static fn converted(_ written: String, _ expression: SyntaxNode, _ model: SemanticModel, to type: TypeSymbol, at place: TypePlace) -> String? {
         let wanted = SymbolDisplay.type(type)
         let natural = LanguageServer.naturalType(model, expression)
         if natural == wanted {
             return written
         }
 
-        guard let shown = LanguageServer.writtenType(type) else {
+        guard let shown = LanguageServer.writtenType(type, at: place) else {
             return none
         }
 
@@ -232,6 +271,7 @@ extension LanguageServer {
             return none
         }
 
+        let place = TypePlace.inside(node, analysis.model(document.file))
         var parameters: String[] = []
         var lines: String[] = []
         for member in parts.members {
@@ -244,7 +284,7 @@ extension LanguageServer {
                 continue
             }
 
-            guard let shown = syntax.declarator.typeAnnotation?.type.node.text.trimmed() ?? LanguageServer.writtenType(field.type) else {
+            guard let shown = syntax.declarator.typeAnnotation?.type.node.text.trimmed() ?? LanguageServer.writtenType(field.type, at: place) else {
                 return none
             }
 
@@ -304,14 +344,14 @@ extension LanguageServer {
             after = stored
         }
 
-        let end = LanguageServer.declarationSpan(document, after).end
+        let end = LanguageServer.outside(document, node, LanguageServer.declarationSpan(document, after)).end
         // On one line with the braces: each on its own then.
         if !LanguageServer.startsLine(bytes, after.span.start) || LanguageServer.lineEndOf(bytes, after.span.end) > (node.lastToken?.span.start ?? 0) {
             return (span: TextSpan(start: after.span.end, length: 0), text: "\n\n\(text)\n\(LanguageServer.spaces(own))")
         }
 
         // What follows on the next line gets a blank one too.
-        let next = LanguageServer.lineEndOf(bytes, end) + 1
+        let next = LanguageServer.nextLineOf(bytes, end)
         let isTight = after != last && next < bytes.count && !LanguageServer.isBlank(bytes, next, LanguageServer.lineEndOf(bytes, next))
         return (span: TextSpan(start: end, length: 0), text: "\n\n\(text)" + (isTight ? "\n" : ""))
     }

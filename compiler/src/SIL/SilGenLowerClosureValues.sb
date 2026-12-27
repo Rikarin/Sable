@@ -19,7 +19,9 @@ import Sable.Syntax
 extension FunctionLowering {
     /// A function value as a function type that throws where it did not,
     /// or throws another error: the same function, when the two lower
-    /// alike; otherwise a thunk over it, which converts errors.
+    /// alike; otherwise a thunk over it, which converts errors. A closure
+    /// written there that throws nothing is compiled as one that may throw,
+    /// with no thunk, nor a box for it to hold the closure in.
     fn functionConversion(_ conversion: BoundConversion) -> SilValue? {
         guard let target = lowerType(conversion.type) as? ThickFunctionType, let sourceType = lowerType(conversion.operand.type) as? ThickFunctionType else {
             return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
@@ -39,6 +41,10 @@ extension FunctionLowering {
             return emit(BuiltinInst("opaque_take_as", target, [owned(value)]))
         }
 
+        if let written = conversion.operand as? BoundClosure, FunctionLowering.onlyMayThrow(sourceType.signature, target.signature), generator.compilation.getGenerator(written.symbol) == none {
+            return closureValue(written, as: target)
+        }
+
         let given = conversion.operand.type as? FunctionTypeSymbol
         let wanted = conversion.type as? FunctionTypeSymbol
         guard let thunk = generator.conversionThunk(sourceType, target,
@@ -55,6 +61,15 @@ extension FunctionLowering {
         let boxedValue = emit(AllocRefInst(box))
         _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(boxedValue, 0)), .Init))
         return emit(PartialApplyInst(emit(FunctionRefInst(thunk.name, thunk.type)), boxedValue, target))
+    }
+
+    /// Whether 'target' is 'source', which does not throw, but that it may.
+    static fn onlyMayThrow(_ source: FunctionType, _ target: FunctionType) -> Bool {
+        guard source.thrown == none, let thrown = target.thrown else {
+            return false
+        }
+
+        return target == FunctionType(source.parameters, source.result, thrown: thrown, owned: source.owned, isAsync: source.isAsync)
     }
 
     /// A value as 'any P' (#299): boxed, with its type's metadata and its
@@ -290,13 +305,14 @@ extension FunctionLowering {
     /// A closure: its code lowered as a function of its own, then its
     /// context built — a box for each local captured by reference, a copy
     /// of each value captured by value — and the two put together. The
-    /// C#'s 'Closure' ('closure' is a field).
-    fn closureValue(_ closureExpression: BoundClosure) -> SilValue? {
+    /// C#'s 'Closure' ('closure' is a field). 'type': the type it is of
+    /// where that is not its own (functionConversion).
+    fn closureValue(_ closureExpression: BoundClosure, as type: ThickFunctionType? = none) -> SilValue? {
         if let yielding = generator.compilation.getGenerator(closureExpression.symbol), yielding.function === closureExpression.symbol {
             return generatorClosure(closureExpression, yielding)
         }
 
-        guard let thick = lowerType(closureExpression.type) as? ThickFunctionType else {
+        guard let thick = type ?? (lowerType(closureExpression.type) as? ThickFunctionType) else {
             return missing(closureExpression, "a closure of type '\(closureExpression.type.toDisplayString())'")
         }
 
@@ -775,7 +791,7 @@ extension FunctionLowering {
             return instance
         }
 
-        guard let name = generator.names[callee] else {
+        guard let name = generator.nameAsked(callee) else {
             _ = missing(reference, "'\(callee.name)' as a value")
             return none
         }

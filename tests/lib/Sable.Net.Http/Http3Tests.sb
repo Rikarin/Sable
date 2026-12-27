@@ -1340,6 +1340,33 @@ fn aWebSocketGoesOverHttp3() async throws {
     await listener.close()
 }
 
+// A secret put in the connection's table could be guessed by whoever can
+// send requests on it (RFC 9204 §7.1, #4631).
+@test
+fn aSecretHeaderOfAWebSocketIsSentNeverIndexedOverHttp3() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.connectProtocol = true
+    script.dynamic = true
+    let sizes = script.sizes
+    let scripted = script
+    let server = Task.spawn {
+        await serveHttp3(listener, scripted) { _ in Reply(.ok, text: "") }
+    }
+
+    var options = http3WebSocket(pki)
+    options.headers.add("X-Api-Key", "s3cret")
+    options.secretHeaders = ["X-API-Key"]
+    let socket = try await WebSocket.connect("wss://localhost:\(listener.localAddress.port)/chat", options: options)
+    try await socket.close()
+    _ = await server.value
+    await listener.close()
+    let sections = sizes.sections.withLock { $0 }
+    let line = neverIndexedLine("x-api-key", "s3cret")
+    expect(sections.count == 1 && sections[0].firstRange(of: line) != none)
+}
+
 @test
 fn aWebSocketOverHttp3NeedsTheServersLeave() async throws {
     let pki = TestPki()
@@ -1618,12 +1645,20 @@ fn anOriginsAltSvcTakesARequestThatMayGoHigherToHttp3(_ offer: String) async thr
     expect(stays.version == .Http11)
     expect(try await stays.body.text() == "over tcp")
 
-    let after = try await client.send(request)
-    expect(after.version == .Http3)
-    expect(try await after.body.text() == "over quic")
+    // Over the connection there is until HTTP/3's is made.
+    var more = 0
+    var last = ""
+    while last != "over quic" && more < 100_000 {
+        let after = try await client.send(request)
+        last = try await after.body.text()
+        expect(after.version == (last == "over quic" ? .Http3 : .Http11))
+        more += 1
+    }
+
+    expect(more > 1 && last == "over quic")
     connections.closeConnections()
     expect(await second.value == 1)
-    expect(await first.value == 2)
+    expect(await first.value == more + 1)
     await quic.close()
     tcp.close()
 }
@@ -3179,6 +3214,11 @@ fn offeredHandler(_ pki: TestPki, _ clock: TestClock<Instant>, connectTimeout: D
     options.useEnvironmentProxy = false
     options.tls = pki.clientOptions()
     options.connectTimeout = connectTimeout
+    // Longer than a test: QUIC's own clock, which is not the test's, ends
+    // no handshake.
+    var quic = QuicConnectionOptions()
+    quic.idleTimeout = .minutes(10)
+    options.quic = quic
     return HttpClientHandler(options: options, clock: clock)
 }
 
@@ -3196,11 +3236,16 @@ fn versionTaken(_ client: HttpClient, _ url: String) async -> String {
 }
 
 /// Requests over TCP answered on any number of connections, each with the
-/// Alt-Svc.
-fn offering(_ listener: TcpListener, _ pki: TestPki, _ offer: String) async {
+/// Alt-Svc: of a request each, so that one that takes the offer up has no
+/// other way to go, or kept.
+fn offering(_ listener: TcpListener, _ pki: TestPki, _ offer: String, keeps: Bool = false) async {
     _ = await serve(listener, connections: 100, tls: pki.serverOptions(["http/1.1"])) { _ in
         var headers = HttpHeaders()
         headers.add("Alt-Svc", offer)
+        if !keeps {
+            headers.add("Connection", "close")
+        }
+
         return Reply(.ok, text: "over tcp", headers: headers)
     }
 }
@@ -3287,6 +3332,66 @@ fn anOfferOfHttp3ThatDoesNotWorkIsLetBe() async throws {
     _ = try await sender(silent, not: first)
     await clock.advance(by: .seconds(10))
     expect(await again.value == "HTTP/1.1")
+    connections.closeConnections()
+    tcp.close()
+    await server.value
+    silent.close()
+}
+
+// Where a connection over TCP is there, no request waits to find out (#5016):
+// the offer is tried beside them, once in ten minutes where it does not work.
+@test(timeout: .seconds(60))
+fn anOfferOfHttp3IsTriedBesideTheConnectionThereIs() async throws {
+    let pki = TestPki()
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let tcp = listen()
+    let offer = "h3=\":\(silent.localAddress.port)\""
+    let server = Task.spawn { await offering(tcp, pki, offer, keeps: true) }
+    let clock = TestClock()
+    let connections = offeredHandler(pki, clock, connectTimeout: .seconds(10))
+    let client = HttpClient(connections, timeout: none)
+    let url = "https://localhost:\(tcp.port)/"
+    // The clock stands still: what waited for QUIC would for ever.
+    for _ in 0..<4 {
+        expect(await versionTaken(client, url) == "HTTP/1.1")
+    }
+
+    let first = try await sender(silent, not: none)
+    await clock.advance(by: .seconds(10))
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    await clock.advance(by: .minutes(10))
+    // The connection was idle for too long: there is one from here.
+    var second = Task.spawn { await versionTaken(client, url) }
+    _ = try await sender(silent, not: first)
+    await clock.advance(by: .seconds(10))
+    expect(await second.value == "HTTP/1.1")
+    await clock.advance(by: .seconds(50))
+    connections.closeConnections()
+    tcp.close()
+    await server.value
+    silent.close()
+}
+
+// Closing the connections kept ends a try too, and what it would make.
+@test(timeout: .seconds(60))
+fn closingTheConnectionsEndsATryOfHttp3() async throws {
+    let pki = TestPki()
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let tcp = listen()
+    let offer = "h3=\":\(silent.localAddress.port)\""
+    let server = Task.spawn { await offering(tcp, pki, offer, keeps: true) }
+    let clock = TestClock()
+    let connections = offeredHandler(pki, clock)
+    let client = HttpClient(connections, timeout: none)
+    let url = "https://localhost:\(tcp.port)/"
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    let first = try await sender(silent, not: none)
+    connections.closeConnections()
+    // Not let be: the offer made again is tried again.
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    _ = try await sender(silent, not: first)
     connections.closeConnections()
     tcp.close()
     await server.value

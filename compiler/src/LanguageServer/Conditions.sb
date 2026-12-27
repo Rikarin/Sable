@@ -1,0 +1,268 @@
+module Main
+
+// The '#if … #endif' a refactoring takes a declaration out of (#3197). The
+// directives are trivia, and the branches not taken are no more than text:
+// what is compiled for the editor's target is all a check of the edited
+// program sees. So a declaration that goes elsewhere takes its condition
+// with it, a whole '#if' that is selected goes as it is, and what would be
+// told wrong only by the build for another target is refused.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A branch of an '#if': its condition, none for '#else', and its text.
+struct ConditionBranch {
+    let directive: Int
+    let condition: String?
+    let span: TextSpan
+}
+
+/// An '#if' with its branches, from it to the end of its '#endif'.
+struct ConditionRegion {
+    let span: TextSpan
+    let branches: ConditionBranch[]
+
+    /// The branch that is taken where a place is; none for a place in a
+    /// directive.
+    fn branch(at offset: Int) -> Int? => branches.firstIndex(where: { $0.span.start <= offset && offset < $0.span.end })
+
+    /// What holds in a branch, as a condition of its own: that of an
+    /// '#else' is that none before it holds.
+    fn condition(of index: Int) -> String {
+        var parts: String[] = []
+        for i in 0..<index {
+            if let earlier = branches[i].condition {
+                parts.append(ConditionRegion.isSimple(earlier) ? "!\(earlier)" : "!(\(earlier))")
+            }
+        }
+
+        if let own = branches[index].condition {
+            parts.append(index == 0 || ConditionRegion.isSimple(own) ? own : "(\(own))")
+        }
+
+        return parts.joined(separator: " && ")
+    }
+
+    /// 'os(windows)' and 'debug', which need no parentheses.
+    static fn isSimple(_ condition: String) -> Bool {
+        return !condition.contains("&") && !condition.contains("|") && !condition.contains("!") && !condition.contains(" ")
+    }
+}
+
+/// Code taken from where it is to be written elsewhere: a declaration with
+/// its comments and the conditions it is under, or a whole '#if'.
+struct TakenCode {
+    let span: TextSpan
+    let conditions: String[]
+    let isWhole: Bool
+
+    /// What goes with it: the '#if' too, where nothing else is in it.
+    let removed: TextSpan
+}
+
+extension LanguageServer {
+    /// The '#if's of a document in a span, an outer one before those in it.
+    static fn conditions(_ document: LspDocument, in within: TextSpan) -> ConditionRegion[] {
+        var found: ConditionRegion[] = []
+        var open: (start: Int, branches: ConditionBranch[], directive: Int, condition: String?, from: Int)[] = []
+        for trivia in document.file.root.descendantTrivia(within: within) {
+            let start = trivia.span.start
+            if trivia.kind != SableKind.DirectiveTrivia.raw || start < within.start || start >= within.end {
+                continue
+            }
+
+            let line = trivia.text.trimmed()
+            let end = start + trivia.text.trimmedEnd().utf8Count
+            if line.hasPrefix("#if") {
+                open.append((start: start, branches: [], directive: start, condition: LanguageServer.conditionOf(line, after: 3), from: end))
+                continue
+            }
+
+            guard line.hasPrefix("#el") || line.hasPrefix("#endif"), var each = open.last else {
+                continue
+            }
+
+            open.removeLast()
+            each.branches.append(ConditionBranch(directive: each.directive, condition: each.condition, span: TextSpan(from: each.from, to: start)))
+            if line.hasPrefix("#endif") {
+                found.append(ConditionRegion(span: TextSpan(from: each.start, to: end), branches: each.branches))
+                continue
+            }
+
+            each.directive = start
+            each.condition = line.hasPrefix("#elseif") ? LanguageServer.conditionOf(line, after: 7) : none
+            each.from = end
+            open.append(each)
+        }
+
+        found.sort(by: { $0.span.start < $1.span.start })
+        return found
+    }
+
+    /// The condition a directive's line has, without a comment at its end.
+    static fn conditionOf(_ line: String, after count: Int) -> String {
+        let text = line.slice(from: count, to: line.count)
+        return String(text.split("//").first ?? "").trimmed()
+    }
+
+    /// A span, or the outermost '#if' in a declaration that it is in: what
+    /// is written beside it, and is no part of it, is not under its
+    /// condition.
+    static fn outside(_ document: LspDocument, _ container: SyntaxNode, _ span: TextSpan) -> TextSpan {
+        return LanguageServer.conditions(document, in: container.span).first(where: { $0.span.contains(span) })?.span ?? span
+    }
+
+    /// The first condition some code is under in its container, as the
+    /// directive says it; none where it is under none.
+    static fn conditionAround(_ document: LspDocument, _ container: SyntaxNode, _ node: SyntaxNode) -> String? {
+        guard let each = LanguageServer.conditions(document, in: container.span).first(where: { $0.span.contains(node.span) }), let at = each.branch(at: node.span.start) else {
+            return none
+        }
+
+        return each.condition(of: at)
+    }
+
+    /// Some declarations of a container as they are taken elsewhere: each
+    /// under the conditions it is under here, and each '#if' that the
+    /// selection covers as it is, where 'selects' says it is of what goes.
+    static fn taken(_ place: RefactoringPlace, _ container: SyntaxNode, _ members: SyntaxNode[], selects: Bool = true) throws(LspError) -> TakenCode[] {
+        let document = place.document
+        let bytes = document.lines.bytes
+        let regions = LanguageServer.conditions(document, in: container.span)
+        let wanted = LanguageServer.trimmedSpan(bytes, selects ? place.selection : TextSpan(start: 0, length: 0))
+        var whole: ConditionRegion[] = []
+        for each in regions where !wanted.isEmpty {
+            if whole.contains(where: { $0.span.contains(each.span) }) {
+                continue
+            }
+
+            if wanted.contains(each.span) {
+                whole.append(each)
+            } else if each.branches.contains(where: { $0.directive < wanted.end && $0.directive >= wanted.start }) || each.span.end > wanted.start && each.span.end <= wanted.end {
+                throw place.no("the selection covers a part of the '#if' at \(LanguageServer.placeText(document, each.span.start))")
+            }
+        }
+
+        let isIn = { (each: ConditionRegion, member: SyntaxNode) in
+            each.span.contains(member.span)
+        }
+
+        let spans = members.map { LanguageServer.declarationSpan(document, $0) }
+        var found = whole.map { TakenCode(span: $0.span, conditions: [], isWhole: true, removed: $0.span) }
+        for (i, member) in members.enumerated() where !whole.contains(where: { isIn($0, member) }) {
+            var conditions: String[] = []
+            var removed = spans[i]
+            for each in regions where isIn(each, member) {
+                guard let at = each.branch(at: member.span.start) else {
+                    continue
+                }
+
+                conditions.append(each.condition(of: at))
+
+                // Nothing but what goes in any of its branches.
+                let isEmptied = each.branches.allSatisfy({ branch in
+                    var from = branch.span.start
+                    for span in spans where branch.span.contains(span) {
+                        if !LanguageServer.isBlank(bytes, from, span.start) {
+                            return false
+                        }
+
+                        from = span.end
+                    }
+
+                    return LanguageServer.isBlank(bytes, from, branch.span.end)
+                })
+
+                if isEmptied && removed == spans[i] {
+                    removed = each.span
+                }
+            }
+
+            found.append(TakenCode(span: spans[i], conditions: conditions, isWhole: false, removed: removed))
+        }
+
+        found.sort(by: { $0.span.start < $1.span.start })
+        return found
+    }
+
+    /// Takes the code out of its document.
+    static fn remove(_ plan: EditPlan, _ document: LspDocument, _ code: TakenCode[]) {
+        for span in LanguageServer.removalSpans(document, of: code.map { $0.removed }) {
+            plan.remove(document, span)
+        }
+    }
+
+    /// The code as it is written elsewhere: each with its comments, a blank
+    /// line between those that had one, and those next to each other under
+    /// the same conditions in one '#if'.
+    static fn copies(_ plan: EditPlan, _ document: LspDocument, _ code: TakenCode[], from: Int, to indent: Int) -> String {
+        let margin = LanguageServer.spaces(indent)
+        var text = ""
+        for (i, each) in code.enumerated() {
+            let isWithLast = i > 0 && code[i - 1].conditions == each.conditions && !each.isWhole && !code[i - 1].isWhole
+            if i > 0 {
+                let between = TextSpan(from: code[i - 1].span.end, to: each.span.start).of(document.text)
+                if !isWithLast {
+                    text += code[i - 1].conditions.map { _ in "\n#endif" }.joined(separator: "")
+                }
+
+                text += between.trimmed().isEmpty && between.split("\n").count <= 2 ? "\n" : "\n\n"
+            }
+
+            if !isWithLast {
+                text += each.conditions.map { "#if \($0)\n" }.joined(separator: "")
+            }
+
+            let own = LanguageServer.indentAt(document, each.span.start)
+            if each.isWhole {
+                text += LanguageServer.spaces(own == 0 ? 0 : indent + own - from) + plan.copy(document, each.span, from: from, to: indent)
+            } else {
+                text += margin + plan.copy(document, each.span, from: own, to: indent)
+            }
+        }
+
+        if let last = code.last {
+            text += last.conditions.map { _ in "\n#endif" }.joined(separator: "")
+        }
+
+        return text
+    }
+
+    /// The members in the branches of the code's '#if's that are not taken
+    /// for the editor's target, as they parse by themselves: what a check
+    /// of the program does not see.
+    static fn untaken(_ document: LspDocument, _ code: TakenCode[]) -> SyntaxNode[] {
+        var found: SyntaxNode[] = []
+        for trivia in document.file.root.descendantTrivia() where trivia.kind == SableKind.DisabledTextTrivia.raw {
+            if !code.contains(where: { $0.isWhole && $0.span.contains(trivia.span) }) {
+                continue
+            }
+
+            let parsed = ParsedFile.parse("class Taken {\n\(trivia.text)\n}\n", document.file.parsed.options)
+            if let parts = SyntaxNode(parsed.root).descendantNodes().compactMap({ GeneratorRequests.typeParts($0) }).first(where: { _ in true }) {
+                found.append(contentsOf: parts.members.map { $0 })
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a member is a stored property, by how it is written.
+    static fn isWrittenStored(_ member: SyntaxNode) -> Bool {
+        guard let field = FieldDeclarationSyntax.cast(member) else {
+            return false
+        }
+
+        return field.accessors == none && !LanguageServer.hasModifier(field.modifiers, ["static", "class"])
+    }
+
+    static fn hasModifier(_ modifiers: SyntaxTokenList, _ names: String[]) -> Bool => modifiers.contains(where: { names.contains($0.text) })
+
+    static fn firstLine(_ member: SyntaxNode) -> String => String(member.text.trimmed().split("\n").first ?? "").trimmed()
+
+    /// The modifiers a member is written with.
+    static fn modifiersOf(_ member: SyntaxNode) -> SyntaxTokenList? {
+        return FunctionDeclarationSyntax.cast(member)?.modifiers ?? FieldDeclarationSyntax.cast(member)?.modifiers ?? SubscriptDeclarationSyntax.cast(member)?.modifiers
+    }
+}

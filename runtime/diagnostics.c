@@ -160,10 +160,12 @@ static bool trace_watched;             // whether the thread runs
 static int64_t trace_interval;         // between samples, in nanoseconds: 0 for none
 static int64_t trace_taken;            // when what was kept was last taken: 0 for never
 
+static int64_t trace_round;            // when the samples being taken were, in microseconds
+
 static void sample_told(void **frames, int count) {
     char text[40];
     Buffer line = { 0 };
-    snprintf(text, sizeof text, "sample\t%lld", (long long)(sable_time_monotonic() / 1000));
+    snprintf(text, sizeof text, "sample\t%lld", (long long)trace_round);
     buffer_text(&line, text);
     for (int i = 0; i < count; i++) {
         snprintf(text, sizeof text, "\t%llx", (unsigned long long)(uintptr_t)frames[i]);
@@ -215,6 +217,9 @@ static void trace_run(void *argument) {
         int64_t interval = trace_interval;
         mutex_unlock(&trace_mutex);
         if (now >= next) {
+            // One time for them all, by which the tool knows what was taken
+            // together, and so for how long each stands.
+            trace_round = now / 1000;
             each_thread_frames(sample_told);
             now = sable_time_monotonic();
             next = now + interval;

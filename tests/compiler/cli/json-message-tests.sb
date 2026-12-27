@@ -1,0 +1,148 @@
+// '--message-format json' as a program reads it: each line an object of its
+// own, each error one with its severity, and each there as it happens.
+//=== a-packages-command-that-does-not-compile-is-reported-in-json
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 600
+// #2926: the options before the name of a package's command hold for its
+// build too, and for a name found nowhere, as for 'sable tool run'.
+cd app
+$ {python} -I ../messages.py {sable} --message-format json hey 1
+$ {python} -I ../messages.py {sable} --message-format json help hey
+$ {python} -I ../messages.py {sable} --message-format json nothere
+sable --color always hey 1 | grep -c \x1b\[1;31merror
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    tools: [.package(.path("tool", "tool"))],
+}
+//--- app/src/main.sb
+module Main
+
+fn main() {}
+//--- app/tool/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "tool",
+    version: "0.3.0",
+    targets: [.executable("sable-hey", path: "src/main.sb")],
+}
+//--- app/tool/src/main.sb
+module Main
+
+fn main() {
+    let x = = 3
+}
+//--- messages.py
+import json, subprocess, sys
+
+ran = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+for line in ran.stdout.splitlines():
+    try:
+        said = json.loads(line)
+    except ValueError:
+        print("not JSON:", line)
+        continue
+    if said["type"] == "diagnostic":
+        print(said["severity"], said["code"], said.get("file"), said.get("line"), json.dumps(said["message"]))
+    elif said["type"] == "message" and not said["text"].startswith("   Compiling"):
+        print("message", said["text"].split(":")[0])
+print("on standard error:", ran.stderr.splitlines(), "exit", ran.returncode)
+//=== a-test-is-said-to-have-started-while-it-runs
+//@ steps
+//@ timeout: 600
+// #3025: each event is there for who reads it as it happens. The test waits
+// for a file, written once its beginning was read.
+start events sable test waits.sb --json - | grep -o "event":"(finished|ended)"
+wait events "event":"started","name":"Waits\.waits"
+write go ""
+end events
+delete go
+start messages sable --message-format json test waits.sb | grep -o "event":"(finished|ended)"
+wait messages "event":"started","name":"Waits\.waits"
+write go ""
+end messages
+//--- waits.sb
+module Waits
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+
+@test
+fn waits() {
+    while !File.exists("go") {
+        Thread.sleep(.milliseconds(20))
+    }
+}
+//=== a-message-of-several-lines-is-one-object
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 600
+// #3046: the lexer's, of a '\' before the end of a line, had that line's end
+// in it, and says it in words. A generator's is its author's text, whatever its lines look like: they are
+// made one line, and one of them here is as the line that gives a place. In
+// text, nothing is seen of what is written for JSON.
+$ {python} -I objects.py {sable} --message-format json check
+$ {python} -I objects.py {sable} --message-format json check two.sb
+sable check | grep = json:|^error|^second|^ --> no
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0" }
+//--- src/main.sb
+module App
+
+@strict
+struct S { }
+
+fn main() { }
+//--- generators/strict.sb
+module Strict
+
+import Sable.Generators
+
+@generator("strict")
+fn strict(_ d: Declaration, into output: inout Output) {
+    output.error("no fields:\nsecond line\n --> no.sb:9:9\n\nlast")
+}
+//--- two.sb
+let s = "abc\
+def"
+//--- objects.py
+import json, subprocess, sys
+
+ran = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+for line in ran.stdout.splitlines():
+    said = json.loads(line)
+    if "= json:" in line:
+        print("the marker:", line)
+    if said["type"] == "diagnostic":
+        message, rendered = said["message"], said["rendered"]
+        print({key: said.get(key) for key in ("severity", "code", "message", "file", "line", "column", "endLine", "endColumn", "related", "fixes")})
+        print("rendered whole:", message in rendered and rendered.rstrip().endswith("^"))
+    elif said["type"] == "message" and "Checking" not in said["text"] and "explain" not in said["text"]:
+        print("message", said["text"])
+print("exit", ran.returncode)
+//=== an-error-of-the-toolchains-own-is-an-error
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 600
+// #3047: whichever command says it, and on a terminal it is red.
+$ {python} -I errors.py {sable}
+sable --color always run none.sb | grep -c \x1b\[1;31merror:
+sable --color always fmt none.sb | grep -c \x1b\[1;31merror:
+//--- errors.py
+import json, subprocess, sys
+
+for command in (["run", "none.sb"], ["build", "none.sb"], ["check", "none.sb"], ["test", "none.sb"], ["debug", "none.sb"], ["interpret", "none.sb"],
+                ["fmt", "none.sb"], ["lint", "none.sb"], ["fix", "none.sb"], ["doc", "none.sb"], ["bench", "none.sb"], ["fuzz", "none.sb"],
+                ["diag", "analyze", "none.dump"], ["explain", "hello"], ["repl", "-p", "none"]):
+    ran = subprocess.run([sys.argv[1], *command, "--message-format", "json"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+    said = [json.loads(line) for line in ran.stdout.splitlines()]
+    errors = [(one["severity"], one["code"], one["message"]) for one in said if one["type"] == "diagnostic"]
+    print(" ".join(command), "->", errors, "exit", ran.returncode, ran.stderr)

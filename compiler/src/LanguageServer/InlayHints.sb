@@ -17,18 +17,17 @@ import Sable.Text
 
 /// What root inference concluded about the functions of a package: for
 /// each one that returns a reference, the parameters its result may refer
-/// into (docs/02 §2.4, docs/04 §3.3) — the 'roots(0, 1)' of its SIL, by SIL
-/// name, with the parameter names the indices count. And, from the same
+/// into (docs/02 §2.4, docs/04 §3.3) — the 'roots(0, 1)' of its SIL — by
+/// name. And, from the same
 /// lowering, what the checks that run on SIL said of each file — moves,
 /// exclusivity, roots — for its diagnostics.
 final class RootSummaries {
     let key: String
     var checks: Dictionary<SourceFile, SableDiagnostic[]> = [:]
 
-    /// The functions root inference summarized, by SIL name, in the order
-    /// the lowering made them.
-    var functions: (name: String, roots: Int[], parameters: String[])[] = []
-    var functionIndex: Dictionary<String, Int> = [:]
+    /// The parameters the result of each function root inference summarized
+    /// may refer into, by the declaration it was lowered from (#3138).
+    let functions: Dictionary<SyntaxNode, String[]>
 
     /// Whether the package was lowered: a package with type errors is
     /// lowered only when its roots are asked for (the inlay hints), as the
@@ -41,87 +40,13 @@ final class RootSummaries {
 
     /// The names a function's result is rooted in, or none when root
     /// inference said nothing about it.
-    fn rootsOf(_ function: FunctionSymbol) -> String[]? {
-        var owner: Symbol? = none
-        if let type = function.containingSymbol as? NamedTypeSymbol {
-            owner = type
-        } else if let extended = function.containingSymbol as? ExtensionSymbol {
-            owner = extended.extendedType
-        }
+    fn rootsOf(_ function: FunctionSymbol) -> String[]? => function.declarations.first.flatMap { functions[$0] }
 
-        var name = ""
-        if let type = owner {
-            let container = type.containingSymbol?.name ?? ""
-            name = "\(container).\(type.name).\(function.name)"
-        } else {
-            let container = function.containingSymbol?.name ?? ""
-            name = "\(container).\(function.name)"
-        }
-
-        var parameters: String[] = []
-        for parameter in function.parameters {
-            parameters.append(parameter.name)
-        }
-
-        for summary in functions {
-            if summary.name != name && !summary.name.hasPrefix(name + "$") {
-                continue
-            }
-
-            // Overloads differ in their parameters; 'self' comes first in a method's.
-            var own = summary.parameters
-            if !summary.parameters.isEmpty && summary.parameters[0] == "self" && (parameters.isEmpty || parameters[0] != "self") {
-                own = []
-                for i in 1..<summary.parameters.count {
-                    own.append(summary.parameters[i])
-                }
-            }
-
-            if !RootSummaries.sameNames(own, parameters) {
-                continue
-            }
-
-            var names: String[] = []
-            for index in summary.roots {
-                if index < summary.parameters.count {
-                    names.append(summary.parameters[index])
-                }
-            }
-
-            return names
-        }
-
-        return none
-    }
-
-    static fn sameNames(_ a: String[], _ b: String[]) -> Bool {
-        if a.count != b.count {
-            return false
-        }
-
-        for i in 0..<a.count {
-            if a[i] != b[i] {
-                return false
-            }
-        }
-
-        return true
-    }
-
-    /// What a lowering found, kept: the functions in the order it made
-    /// them, a function lowered again keeping its place.
+    /// What a lowering found, kept.
     init(_ found: LoweredChecks) {
         self.key = found.key
         self.lowered = found.lowered
-        for entry in found.functions {
-            if let index = functionIndex[entry.name] {
-                functions[index] = entry
-            } else {
-                functionIndex[entry.name] = functions.count
-                functions.append(entry)
-            }
-        }
-
+        self.functions = found.functions
         for (tree, diagnostics) in found.checks {
             checks[tree] = diagnostics
         }
@@ -151,22 +76,27 @@ struct LibraryKnowledge {
 /// What lowering a package for its checks found (RootSummaries), as the
 /// thread that lowered it hands it back: Sendable.
 struct LoweredChecks {
-    let generation: Int
     let key: String
-    var functions: (name: String, roots: Int[], parameters: String[])[] = []
+    var functions: Dictionary<SyntaxNode, String[]> = [:]
     var checks: (tree: SourceFile, diagnostics: SableDiagnostic[])[] = []
     var lowered: Bool = false
 
-    init(_ generation: Int, _ key: String) {
-        self.generation = generation
+    init(_ key: String) {
         self.key = key
     }
 
-    /// Keeps what root inference recorded on the lowered functions.
+    /// Keeps what root inference recorded on the lowered functions: of a
+    /// generic one, what it says of any of its instances.
     mutating fn record(_ silModule: SilModule) {
         for function in silModule.functions {
-            if let roots = function.resultRoots {
-                functions.append((name: function.name, roots: roots, parameters: function.parameterNames))
+            guard let roots = function.resultRoots, let declaration = function.declaration else {
+                continue
+            }
+
+            functions.modify(declaration, default: []) { names in
+                for index in roots where index < function.parameterNames.count && !names.contains(function.parameterNames[index]) {
+                    names.append(function.parameterNames[index])
+                }
             }
         }
     }
@@ -185,19 +115,19 @@ struct LoweredChecks {
     /// 'libraryCheck': what is known of the library files, asked with the
     /// compilation and 'own'.
     static fn compute(
-        _ trees: SourceFile[], _ own: SourceFile[], _ generation: Int, _ key: String, roots: Bool,
+        _ trees: SourceFile[], _ own: SourceFile[], _ key: String, roots: Bool,
         libraryCheck: (Compilation, SourceFile[]) -> LibraryKnowledge? = LibraryKnowledge.of
     ) -> LoweredChecks {
         let started = Runtime.monotonicNanoseconds()
         let name = key.isEmpty ? "the loose files" : key
-        var found = LoweredChecks(generation, key)
+        var found = LoweredChecks(key)
         var known = false
         do {
             try Task.catchingPanic({
-                found = .lower(trees, own, generation, key, roots: roots, &known, libraryCheck: libraryCheck)
+                found = .lower(trees, own, key, roots: roots, &known, libraryCheck: libraryCheck)
             })
         } catch {
-            found = LoweredChecks(generation, key)
+            found = LoweredChecks(key)
             found.lowered = true
             LanguageServer.logLine("lowering \(name) for its checks failed: \(error.message)")
         }
@@ -207,10 +137,10 @@ struct LoweredChecks {
     }
 
     static fn lower(
-        _ trees: SourceFile[], _ own: SourceFile[], _ generation: Int, _ key: String, roots: Bool, _ knownClean: inout Bool,
+        _ trees: SourceFile[], _ own: SourceFile[], _ key: String, roots: Bool, _ knownClean: inout Bool,
         libraryCheck: (Compilation, SourceFile[]) -> LibraryKnowledge? = LibraryKnowledge.of
     ) -> LoweredChecks {
-        var summaries = LoweredChecks(generation, key)
+        var summaries = LoweredChecks(key)
         // For the system and architecture the trees were parsed for (#698).
         let compilation = Compilation(trees, LspLibrary.machineOf(trees.isEmpty ? LspWorkspace.options : trees[0].options))
 
@@ -350,13 +280,12 @@ extension LanguageServer {
         }
 
         let own = owned
-        let generation = analysis.snapshot.generation
         let key = analysis.key
         let frames = inbox
         let signal = arrived
         loweringsStarted += 1
         let thread = Thread.spawn(name: "sable-lsp-lowering", stackSize: Compilation.stackSize, {
-            let found = LoweredChecks.compute(trees, own, generation, key, roots: wanted)
+            let found = LoweredChecks.compute(trees, own, key, roots: wanted)
             frames.withLock({ $0.append(.Lowered) })
             signal.notifyAll()
             return found

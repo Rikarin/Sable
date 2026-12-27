@@ -436,7 +436,35 @@ public final class UserManager: Sendable {
     /// A principal of the user: their id the subject, their name, address,
     /// roles and claims, the claims of their roles given (`roleClaims(of:)`;
     /// signing in gives them), and their security stamp, by which
-    /// `validate` knows it is still good. Authenticated by the scheme.
+    /// `validate` knows it is still good. Authenticated by the scheme, and
+    /// by the methods, an `amr` claim each.
+    ///
+    /// The methods a sign-in gives are RFC 8176's:
+    ///
+    /// - "pwd", a password;
+    /// - "hwk", a passkey that stays on its device, or "swk", one that may be
+    ///   copied to others (`Passkey.isBackupEligible`), with "user", as
+    ///   someone was there to use it;
+    /// - "otp", a code of an authenticator app, one sent by email or a
+    ///   recovery code, or "sms", one sent to a phone, each beside what was
+    ///   shown first;
+    /// - "mfa", two factors: a code after a password or a passkey, or a passkey
+    ///   whose device knew the user, by a PIN or a fingerprint.
+    ///
+    /// A page that makes the principal again gives those of the one before,
+    /// or a policy that asks for a second factor denies it:
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", password: "correct horse")
+    /// let admins = Policy.authenticated.requireClaim(.authenticationMethod, "mfa")
+    /// let before = (try! await users.signIn("ada", password: "correct horse")).principal!
+    /// assert(!admins.allows(before))
+    /// let methods = before.all(.authenticationMethod).map { $0.value }
+    /// assert(methods == ["pwd"])
+    /// let again = users.principal(for: ada, authenticationMethods: methods)
+    /// assert(again.hasClaim(.authenticationMethod, "pwd"))
+    /// ```
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -445,7 +473,7 @@ public final class UserManager: Sendable {
     /// let principal = users.principal(for: ada)
     /// assert(principal.name == "ada" && principal.isInRole("admin") && principal.identity?.scheme == "Identity")
     /// ```
-    public fn principal(for user: User, roleClaims: Claim[] = [], scheme: String = "Identity") -> Principal {
+    public fn principal(for user: User, roleClaims: Claim[] = [], authenticationMethods: String[] = [], scheme: String = "Identity") -> Principal {
         var claims = [Claim(.subject, user.id), Claim(.name, user.userName)]
         if let email = user.email {
             claims.append(Claim(.email, email))
@@ -457,6 +485,10 @@ public final class UserManager: Sendable {
 
         claims.append(contentsOf: user.claims)
         claims.append(contentsOf: roleClaims)
+        for method in authenticationMethods {
+            claims.append(Claim(.authenticationMethod, method))
+        }
+
         claims.append(Claim(UserManager.securityStampClaim, user.securityStamp))
         return Principal(Identity(scheme: scheme, claims: claims))
     }
@@ -638,7 +670,7 @@ public final class UserManager: Sendable {
         // Only whoever knows the password is told the address is not
         // confirmed: it says there is an account. A new security stamp may
         // be of a role, say: the password is the user's while its hash is.
-        return try await succeeded(checked, asksSecondFactor: true) { $0.passwordHash == checked.passwordHash || $0.securityStamp == checked.securityStamp }
+        return try await succeeded(checked, by: ["pwd"], asksSecondFactor: true) { $0.passwordHash == checked.passwordHash || $0.securityStamp == checked.securityStamp }
     }
 
     // A client turned away by the options' throttle.
@@ -673,13 +705,14 @@ public final class UserManager: Sendable {
         return none
     }
 
-    // Whoever showed that they are the user of the copy: signed in,
+    // Whoever showed that they are the user of the copy, by the methods
+    // (RFC 8176): signed in,
     // failures forgotten and a principal made, or asked for a second factor
     // where what they showed is one alone. The user is read again first, and
     // refused what the store's copy is: others may have failed meanwhile,
     // and locked the user out. 'holds' says whether what was shown is still
     // good of that copy.
-    fn succeeded(_ user: User, asksSecondFactor: Bool, holds: (User) -> Bool) async throws(IdentityError) -> SignInResult {
+    fn succeeded(_ user: User, by methods: String[], asksSecondFactor: Bool, holds: (User) -> Bool) async throws(IdentityError) -> SignInResult {
         var left = maximumSaves
         while true {
             guard let current = try await store.findById(user.id) else {
@@ -695,7 +728,7 @@ public final class UserManager: Sendable {
             }
 
             if asksSecondFactor && current.twoFactorEnabled {
-                return .RequiresTwoFactor(challenge: twoFactorChallenge(current))
+                return .RequiresTwoFactor(challenge: twoFactorChallenge(current, after: methods))
             }
 
             var signedIn = current
@@ -719,7 +752,7 @@ public final class UserManager: Sendable {
                 }
             }
 
-            return .Success(user: signedIn, principal: principal(for: signedIn, roleClaims: try await roleClaims(of: signedIn)))
+            return .Success(user: signedIn, principal: principal(for: signedIn, roleClaims: try await roleClaims(of: signedIn), authenticationMethods: methods))
         }
     }
 

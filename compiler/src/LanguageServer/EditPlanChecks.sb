@@ -6,12 +6,15 @@ module Main
 // has an error it had not; each name that was copied names what it named,
 // wherever that is now, a closure's '$0' among them; each literal, closure
 // and local copied has the type it had; each name the plan made up is the
-// one it was made for; and no comment is gone that the plan did not mean to
-// take out. Then the edits, as the editor takes them.
+// one it was made for; no comment is gone that the plan did not mean to
+// take out; and nothing is used after it was moved away, nor anything else
+// told that only the lowered program shows. Then the edits, as the editor takes them.
 
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Serialize.Json
 import Sable.Syntax
@@ -73,7 +76,7 @@ extension LanguageServer {
 
         var added: (path: String, like: String)[] = []
         for (path, text, like) in plan.created {
-            let made = plan.text(made: text)
+            let made = plan.text(made: text, like: like)
             let uri = LspWorkspace.uriOf(path)
             let key = LspWorkspace.keyOf(uri)
             documents[key] = LspDocument(uri, LspWorkspace.parse(path, made.text, snapshot.layout.optionsFor(path)), none, false)
@@ -87,7 +90,10 @@ extension LanguageServer {
 
     /// Why a plan would make the program wrong, or none; the imports it
     /// was not sure of are gone from it after, where nothing needs them.
-    fn problem(with plan: EditPlan, _ snapshot: LspSnapshot) throws(LspError) -> String? {
+    /// 'rewrites' says that it writes code anew: the files it changes are
+    /// lowered then for the checks of moves and references. Files that move
+    /// have the code they had.
+    fn problem(with plan: EditPlan, _ snapshot: LspSnapshot, rewrites: Bool = true) throws(LspError) -> String? {
         let made = LanguageServer.planned(plan, snapshot)
         if let lost = LanguageServer.lostComment(plan, made) {
             return lost
@@ -116,6 +122,7 @@ extension LanguageServer {
             }
         }
 
+        var built: (before: Analysis, after: Analysis)[] = []
         for key in reached {
             let input = analysisInput(made.snapshot, key)
             try goOn()
@@ -125,9 +132,164 @@ extension LanguageServer {
             }
 
             LanguageServer.dropUnused(plan, made, after)
+            built.append((before: before[key]!, after: after))
+        }
+
+        let changed = Set(made.texts.map { key, _ in made.snapshot.documents[key]!.file.path })
+        for (was, now) in built where rewrites && LanguageServer.asksLowering(made, now) {
+            try goOn()
+            if let found = LanguageServer.loweredProblem(was, now, changed) {
+                return found
+            }
         }
 
         return none
+    }
+
+    /// The bytes of a package's own files up to which it is lowered for any
+    /// plan that writes code: a second of work.
+    static var loweredAlways: Int => 1 << 20
+
+    /// Whether a package is lowered for what a plan made. A large one takes
+    /// minutes, so that is done only where a member the plan wrote has to do
+    /// with what the checks are about: an '&', a value that cannot be
+    /// copied, a reference or a slice.
+    static fn asksLowering(_ made: PlannedFiles, _ after: Analysis) -> Bool {
+        var size = 0
+        for tree in after.compilation.syntaxTrees where after.isOwn(tree) {
+            size += tree.root.span.length
+        }
+
+        if size <= LanguageServer.loweredAlways {
+            return true
+        }
+
+        for document in after.documents {
+            guard let text = made.texts[LspWorkspace.keyOf(document.uri)] else {
+                continue
+            }
+
+            let model = after.model(document.file)
+            for member in Analysis.membersOf(document.file.root) where text.origin(member.span.start) == none || !text.isOneRun(member.span) {
+                if member.descendantTokens().contains(where: { $0.kind == SableKind.AmpersandToken.raw || $0.kind == SableKind.InoutKeyword.raw }) {
+                    return true
+                }
+
+                for node in member.descendantNodes() {
+                    if let type = model.getTypeOf(node) {
+                        var seen: TypeSymbol[] = []
+                        if LanguageServer.isLent(type, &seen) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a type is one whose values the checks of moves and references
+    /// follow: one that cannot be copied, a reference, a slice, or what
+    /// holds one.
+    static fn isLent(_ type: TypeSymbol, _ seen: inout TypeSymbol[]) -> Bool {
+        if type is ReferenceTypeSymbol || Copyability.isNoncopyable(type) {
+            return true
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind == .Slice || LanguageServer.isLent(array.elementType, &seen)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return LanguageServer.isLent(optional.underlyingType, &seen)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                if LanguageServer.isLent(element, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeKind == .Struct || named.typeKind == .Union else {
+            return false
+        }
+
+        let definition = named.originalDefinition
+        if seen.contains(where: { $0 === definition }) {
+            return false
+        }
+
+        seen.append(definition)
+        for argument in named.typeArguments {
+            if LanguageServer.isLent(argument, &seen) {
+                return true
+            }
+        }
+
+        for member in definition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, LanguageServer.isLent(field.type, &seen) {
+                return true
+            }
+
+            if let unionCase = member as? UnionCaseSymbol {
+                for payload in unionCase.payload {
+                    if LanguageServer.isLent(payload.type, &seen) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// What the checks of the lowered program say of the files a plan
+    /// changed, by their paths, that they did not say before: something used
+    /// after it was moved, a reference that outlives what it is to.
+    static fn loweredProblem(_ before: Analysis, _ after: Analysis, _ changed: Set<String>) -> String? {
+        let now = LanguageServer.loweredErrors(after, changed)
+        if now.isEmpty {
+            return none
+        }
+
+        var had: Dictionary<String, Int> = [:]
+        for (_, error) in LanguageServer.loweredErrors(before, changed) {
+            had[error.id, default: 0] += 1
+        }
+
+        for (tree, error) in now {
+            let left = had[error.id] ?? 0
+            had[error.id] = left - 1
+            if left <= 0 {
+                return "\(Path.fileName(tree.path)):\(after.positionText(tree, error.span.start)): error \(error.id): \(error.message)"
+            }
+        }
+
+        return none
+    }
+
+    /// The errors in some files of a package that only their lowering finds,
+    /// on a thread with the stack that takes. The others are lowered only
+    /// where those reach, as the library's are. Files with other errors have
+    /// none.
+    static fn loweredErrors(_ analysis: Analysis, _ paths: Set<String>) -> (tree: SourceFile, error: SableDiagnostic)[] {
+        let trees = analysis.compilation.syntaxTrees
+        let own = trees.filter { analysis.isOwn($0) }
+        let key = analysis.key
+        let found = Thread.spawn(name: "sable-lsp-refactoring", stackSize: Compilation.stackSize, {
+            LoweredChecks.compute(trees, own, key, roots: false, libraryCheck: { _, _ in
+                LibraryKnowledge(skipped: { !paths.contains($0.path) }, passed: { })
+            })
+        }).join()
+
+        return found.checks.flatMap { tree, diagnostics in
+            diagnostics.filter({ $0.severity == .Error }).map { (tree: tree, error: $0) }
+        }
     }
 
     /// What is wrong where a comment in what a plan writes anew is in none
@@ -143,7 +305,7 @@ extension LanguageServer {
                 let text = trivia.text.trimmedEnd()
                 let span = TextSpan(start: trivia.span.start, length: text.utf8Count)
                 let changing = plan.changes[i].filter { !$0.span.isEmpty && $0.span.start < span.end && $0.span.end > span.start }
-                if changing.isEmpty || changing.contains(where: { $0.removes && $0.text.isEmpty || $0.text.contains(text) }) {
+                if changing.isEmpty || plan.gone.contains(where: { $0.source == i && $0.span.start <= span.start && span.end <= $0.span.end }) || changing.contains(where: { $0.removes && $0.text.isEmpty || $0.text.contains(text) }) {
                     continue
                 }
 
@@ -175,7 +337,7 @@ extension LanguageServer {
         var keys: String[] = []
         var touched = Set<String>()
         for (key, _) in made.texts {
-            let package = made.snapshot.layout.keyOf(key)
+            let package = made.snapshot.keyOf(made.snapshot.documents[key]!)
             touched.insert(key)
             if !keys.contains(package) {
                 keys.append(package)
@@ -562,9 +724,10 @@ extension LanguageServer {
     // The edits
     // -----------------------------------------------------------------------
 
-    /// A document's text after a plan, formatted where it was before.
+    /// A document's text after a plan, formatted where it was before, but
+    /// for the ends of its lines, which stay the document's (#3137).
     static fn finished(_ made: String, _ like: LspDocument) -> String {
-        if SyntaxFormatter.format(like.file.root) != like.text {
+        if LanguageServer.formatted(like) != like.text {
             return made
         }
 
@@ -573,7 +736,45 @@ extension LanguageServer {
             return made
         }
 
-        return SyntaxFormatter.format(SyntaxNode(parsed.root))
+        return LanguageServer.ended(SyntaxFormatter.format(SyntaxNode(parsed.root)), like)
+    }
+
+    /// A document's text formatted, but for the ends of its lines.
+    static fn formatted(_ document: LspDocument) -> String => LanguageServer.ended(SyntaxFormatter.format(document.file.root), document)
+
+    /// What the formatter made of a document, or of what a plan made of it,
+    /// each line ended as the document's are: the formatter's all end with
+    /// a line feed. Where the document has both ends, a line that is still
+    /// there keeps its own, and a new one has what most have.
+    static fn ended(_ text: String, _ document: LspDocument) -> String {
+        let plain = text.replacing("\r\n", with: "\n")
+        let style = LineStyle(document)
+        let made = style.returns ? plain.replacing("\n", with: "\r\n") : plain
+        if style.isUniform {
+            return made
+        }
+
+        let old = LineDifference.lines(document.text)
+        let new = LineDifference.lines(plain)
+        var lines = LineDifference.lines(made)
+        var from = 0
+        var to = 0
+        let keep = { (until: Int) in
+            while from < until {
+                lines[to] = old[from]
+                from += 1
+                to += 1
+            }
+        }
+
+        for run in LineDifference.between(old.map { $0.replacing("\r\n", with: "\n") }, new) {
+            keep(run.old.lowerBound)
+            from = run.old.upperBound
+            to = run.new.upperBound
+        }
+
+        keep(old.count)
+        return lines.joined(separator: "")
     }
 
     /// The edits that turn a document's text into another, a run of lines
@@ -606,7 +807,7 @@ extension LanguageServer {
         var changes: Member[] = []
         for (path, content, like) in plan.created {
             let uri = LspWorkspace.uriOf(path)
-            let whole = LanguageServer.finished(plan.text(made: content).text, like)
+            let whole = LanguageServer.finished(plan.text(made: content, like: like).text, like)
             steps.append(.Object(members: [Member("kind", .Text(value: "create")), Member("uri", .Text(value: uri))]))
             let start = LspPosition(0, 0)
             steps.append(.Object(members: [

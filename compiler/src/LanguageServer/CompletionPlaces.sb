@@ -1,0 +1,489 @@
+module Main
+
+// What completion reads off the tree around the caret: the modifiers and
+// attributes of the declaration being written, what may go on from a value
+// or a block, a 'match''s next arm, the names after a module's or in an
+// import's braces, and the type the place wants.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    // -----------------------------------------------------------------------
+    // Before the caret
+    // -----------------------------------------------------------------------
+
+    /// Where the declaration whose name or keyword starts at 'start' does,
+    /// back over the modifiers and the attributes written already, with
+    /// those: 'public static |' is a place where 'public' is.
+    static fn declarationHead(_ root: SyntaxNode, _ start: Int) -> (start: Int, modifiers: String[], attributes: String[]) {
+        var head: (start: Int, modifiers: String[], attributes: String[]) = (start: start, modifiers: [], attributes: [])
+        var before = LanguageServer.tokenBefore(root, start)
+        while let token = before {
+            if LanguageServer.declarationModifiers.contains(token.text), token.kind != SableKind.UnsafeKeyword.raw, token.kind != SableKind.AsyncKeyword.raw,
+                token.parent.map({ ArgumentSyntax.cast($0) == none && IdentifierNameSyntax.cast($0) == none && MemberAccessExpressionSyntax.cast($0) == none }) ?? true {
+                head.modifiers.append(token.text)
+                head.start = token.span.start
+            } else if let attribute = LanguageServer.attributeEndedBy(token) {
+                head.start = attribute.node.span.start
+                head.attributes.append(LanguageServer.written(attribute.name.node))
+            } else {
+                break
+            }
+
+            before = LanguageServer.tokenBefore(root, head.start)
+        }
+
+        return head
+    }
+
+    /// The attribute a token is the last of, written whole.
+    static fn attributeEndedBy(_ token: SyntaxToken) -> AttributeSyntax? {
+        var at = LanguageServer.tokenParent(token)
+        while let node = at, LanguageServer.endsWith(node, token) {
+            if let attribute = AttributeSyntax.cast(node) {
+                // '@available(macOS|' is still in it.
+                return attribute.argumentList.map({ $0.closeToken.isMissing }) ?? false ? none : attribute
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+
+    /// Whether a token is the last one written of a node.
+    static fn endsWith(_ node: SyntaxNode, _ token: SyntaxToken) -> Bool {
+        var last = node.lastToken
+        while let each = last, each.isMissing || each.span.length == 0 {
+            if each.span.start < token.span.start {
+                return false
+            }
+
+            last = each.previous
+        }
+
+        return last.map({ $0.span.start == token.span.start }) ?? false
+    }
+
+    /// Whether a node holds an offset, or would if its end were written.
+    static fn holds(_ node: SyntaxNode, _ start: Int) -> Bool {
+        return node.span.start < start && (start < node.span.end || (node.lastToken?.isMissing ?? false))
+    }
+
+    /// The keywords that may follow a value, a pattern or a block on its
+    /// line, where 'token' is the last of one: 'as' and 'is' after a value,
+    /// 'else' after a 'guard''s conditions and an 'if''s block, 'in' after
+    /// a 'for''s pattern, 'where' after what it goes over and after an
+    /// arm's pattern, 'catch' after a 'do''s block. Empty where the token
+    /// ends none.
+    static fn wordsAfter(_ token: SyntaxToken) -> String[] {
+        if token.kind == SableKind.CloseBraceToken.raw, let words = LanguageServer.wordsAfterBlock(token) {
+            return words
+        }
+
+        // 'move' and the like are read as names while nothing is after them.
+        if ["move", "await", "try", "throw", "yield", "unsafe", "some", "any", "inout", "consuming"].contains(token.text) || !LanguageServer.endsOperand(token) {
+            return []
+        }
+
+        if LanguageServer.isClosureName(token) {
+            return ["in"]
+        }
+
+        var words: String[] = []
+        var at = LanguageServer.tokenParent(token)
+        var child: SyntaxNode? = none
+        while let node = at {
+            let ended = LanguageServer.endsWith(node, token)
+            if ExpressionSyntax.cast(node) != none {
+                if !ended {
+                    break
+                }
+
+                words = ["as", "is"]
+            } else if PatternSyntax.cast(node) != none {
+                if !ended {
+                    break
+                }
+
+                words = []
+                if let binding = BindingPatternSyntax.cast(node), binding.letOrVarKeyword != none {
+                    words = ["as"]
+                }
+            } else if let guarded = GuardStatementSyntax.cast(node) {
+                if !words.isEmpty && !LanguageServer.isWritten(guarded.elseKeyword) {
+                    words.append("else")
+                }
+
+                break
+            } else if let loop = ForStatementSyntax.cast(node) {
+                if child == loop.pattern.node {
+                    return LanguageServer.isWritten(loop.inKeyword) ? [] : ["in"]
+                }
+
+                if child == loop.sequence.node && loop.whereClause == none {
+                    words.append("where")
+                }
+
+                break
+            } else if MatchArmSyntax.cast(node) != none || MatchCaseBlockSyntax.cast(node) != none || CatchClauseSyntax.cast(node) != none {
+                if let written = child, PatternSyntax.cast(written) != none {
+                    words.append("where")
+                }
+
+                break
+            } else if BlockSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                break
+            }
+
+            child = node
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return words
+    }
+
+    /// What may follow the block a '}' closes: 'else', 'catch', a
+    /// 'repeat''s 'while'; none where the '}' closes something else, or a
+    /// block nothing follows.
+    static fn wordsAfterBlock(_ brace: SyntaxToken) -> String[]? {
+        guard let block = LanguageServer.tokenParent(brace), BlockSyntax.cast(block) != none, let holder = LanguageServer.syntaxParent(block) else {
+            return none
+        }
+
+        if let condition = IfStatementSyntax.cast(holder), condition.elseClause == none {
+            return ["else"]
+        }
+
+        if DoStatementSyntax.cast(holder) != none || CatchClauseSyntax.cast(holder) != none {
+            return ["catch"]
+        }
+
+        if let loop = RepeatStatementSyntax.cast(holder), !LanguageServer.isWritten(loop.whileKeyword) {
+            return ["while"]
+        }
+
+        return none
+    }
+
+    /// Whether a token is the last of the names a closure starts with,
+    /// '{ a, b |', which 'in' ends.
+    static fn isClosureName(_ token: SyntaxToken) -> Bool {
+        var at: SyntaxToken? = token
+        var name = true
+        while let each = at {
+            let kind = each.kind as SableKind
+            if kind == .OpenBraceToken {
+                return !name && (LanguageServer.tokenParent(each).map({ BraceClosureExpressionSyntax.cast($0) != none || ClosureExpressionSyntax.cast($0) != none }) ?? false)
+            }
+
+            if (name && kind != .IdentifierToken) || (!name && kind != .CommaToken) {
+                return false
+            }
+
+            name = !name
+            at = each.previous
+        }
+
+        return false
+    }
+
+    /// The arm of a 'match' or a 'switch' whose statements an offset is
+    /// among: whether a 'default' may follow it, and whether it is a
+    /// 'switch''s, which 'fallthrough' leaves.
+    static fn armAround(_ root: SyntaxNode, _ start: Int) -> (last: Bool, falls: Bool)? {
+        var at = LanguageServer.tokenBefore(root, start).flatMap({ LanguageServer.tokenParent($0) })
+        while let node = at {
+            if MatchCaseBlockSyntax.cast(node) != none || SwitchCaseSyntax.cast(node) != none {
+                return (last: LanguageServer.lacksDefault(LanguageServer.syntaxParent(node)), falls: SwitchCaseSyntax.cast(node) != none)
+            }
+
+            if LanguageServer.holds(node, start)
+                && (BlockSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || ClosureExpressionSyntax.cast(node) != none) {
+                return none
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+
+    /// Whether a 'match' or a 'switch' has no 'default' yet.
+    static fn lacksDefault(_ node: SyntaxNode?) -> Bool {
+        guard let whole = node else {
+            return true
+        }
+
+        for arm in LanguageServer.childNodes(whole) {
+            if arm.firstToken.map({ $0.kind == SableKind.DefaultKeyword.raw }) ?? false {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The 'match' or the 'switch' among whose arms an offset is.
+    static fn armsAround(_ root: SyntaxNode, _ start: Int) -> SyntaxNode? {
+        var at = LanguageServer.tokenBefore(root, start).flatMap({ LanguageServer.tokenParent($0) })
+        while let node = at {
+            if MatchExpressionSyntax.cast(node) != none || SwitchStatementSyntax.cast(node) != none, LanguageServer.holds(node, start) {
+                return node
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+
+    // -----------------------------------------------------------------------
+    // The type wanted
+    // -----------------------------------------------------------------------
+
+    /// The types wanted of the expression or the pattern the caret is in,
+    /// begun at 'start': what binding it was asked for. An argument that is
+    /// not whole yet may be for any function of the name that has a
+    /// parameter for it; an operand is wanted as the other is.
+    static fn wantedTypesAt(_ model: SemanticModel, _ root: SyntaxNode, _ start: Int, _ offset: Int) -> TypeSymbol[] {
+        var types = model.wantedTypes(offset)
+        guard let before = LanguageServer.tokenBefore(root, start), let parent = LanguageServer.tokenParent(before) else {
+            return types
+        }
+
+        if types.isEmpty, let binary = BinaryExpressionSyntax.cast(parent), binary.operatorToken.span == before.span {
+            return model.getTypeOf(binary.left.node).map({ $0.isError ? [] : [$0] }) ?? []
+        }
+
+        let holder = ArgumentSyntax.cast(parent) != none ? LanguageServer.syntaxParent(parent) : parent
+        guard let within = holder, let list = ArgumentListSyntax.cast(within), let above = LanguageServer.syntaxParent(within), let call = InvocationExpressionSyntax.cast(above) else {
+            return types
+        }
+
+        let index = LanguageServer.argumentAt(list, offset)
+        let (candidates, chosen) = LanguageServer.callCandidates(model, call)
+        if !types.isEmpty && chosen != none, index < list.arguments.count,
+            let given = model.getTypeOf(list.arguments[index].expression.node), !given.isError {
+            return types
+        }
+
+        for function in candidates {
+            if let at = LanguageServer.parameterFor(function, list, index) {
+                let type = LanguageServer.argumentType(function.parameters[at])
+                if !type.isError && !types.contains(where: { $0.equals(type) }) {
+                    types.append(type)
+                }
+            }
+        }
+
+        return types
+    }
+
+    /// What a value of a type is asked for as: past a reference, and what an
+    /// optional holds.
+    static fn heldType(_ type: TypeSymbol) -> TypeSymbol {
+        let read = Binder.readAs(type)
+        return (read as? OptionalTypeSymbol)?.underlyingType ?? read
+    }
+
+    /// '.|' where a value or a pattern is wanted: the type's cases and
+    /// statics. An optional's own cases, which a pattern names, are no
+    /// symbols, and are given back by name.
+    static fn addWanted(_ model: SemanticModel, _ wanted: TypeSymbol[], pattern: Bool, _ items: inout Offer[]) -> String[] {
+        if !pattern {
+            for each in wanted {
+                if let named = LanguageServer.heldType(each) as? NamedTypeSymbol {
+                    LanguageServer.addStatics(model, named, &items)
+                }
+            }
+
+            return []
+        }
+
+        guard let matched = wanted.first else {
+            return []
+        }
+
+        var type = Binder.readAs(matched)
+        var own: String[] = []
+        if let optional = type as? OptionalTypeSymbol {
+            own = ["Some", "None"]
+            guard let either = StructuralUnionTypeSymbol.of(optional.underlyingType) else {
+                return own
+            }
+
+            type = either
+        }
+
+        // Of an 'IoError | NetError', each one's.
+        for each in StructuralUnionTypeSymbol.of(type)?.cases ?? [type] {
+            LanguageServer.addStatics(model, each, &items)
+        }
+
+        items = items.filter { $0.symbol is UnionCaseSymbol || $0.symbol is EnumCaseSymbol || $0.symbol is FieldSymbol }
+        return own
+    }
+
+    // -----------------------------------------------------------------------
+    // The names of a module
+    // -----------------------------------------------------------------------
+
+    /// The name an expression or a type is written as, 'Sable.Text'; none
+    /// for one that is more than names and dots.
+    static fn dottedName(_ node: SyntaxNode) -> String? {
+        let text = TextBuilder()
+        for token in node.descendantTokens() where LanguageServer.isWritten(token) {
+            if token.kind != SableKind.DotToken.raw && !LanguageServer.isIdentifier(token.text) {
+                return none
+            }
+
+            text.append(token.text)
+        }
+
+        return text.build()
+    }
+
+    /// The import whose braces an offset is in: 'import Sable.Text.{ | }'.
+    static fn importListAround(_ root: SyntaxNode, _ start: Int) -> (list: ImportItemListSyntax, module: String)? {
+        var at = LanguageServer.tokenBefore(root, start).flatMap({ LanguageServer.tokenParent($0) })
+        while let node = at {
+            if let list = ImportItemListSyntax.cast(node) {
+                guard start >= list.openBraceToken.span.end, !LanguageServer.isWritten(list.closeBraceToken) || start <= list.closeBraceToken.span.start,
+                    let holder = LanguageServer.syntaxParent(node), let importing = ImportDeclarationSyntax.cast(holder) else {
+                    return none
+                }
+
+                return LanguageServer.dottedName(importing.name.node).map({ (list: list, module: $0) })
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+
+    /// 'import Sable.Text.{ | }': what the module declares, but what the
+    /// list has already.
+    static fn addImported(_ compilation: Compilation, _ library: Compilation?, _ root: SyntaxNode, _ start: Int, _ within: (list: ImportItemListSyntax, module: String), _ items: inout Offer[]) {
+        guard let before = LanguageServer.tokenBefore(root, start), before.kind == SableKind.OpenBraceToken.raw || before.kind == SableKind.CommaToken.raw,
+            let declaring = LanguageServer.moduleNamed(within.module, compilation, library) else {
+            return
+        }
+
+        var written = Set<String>()
+        for item in within.list.items where item.nameToken.span.start != start {
+            written.insert(item.nameToken.name)
+        }
+
+        LanguageServer.addDeclared(declaring, all: false, typesOnly: false, &items)
+        items = items.filter { !written.contains($0.symbol.name) }
+    }
+
+    /// A module of the compilation, or of the library where nothing there
+    /// imports it yet.
+    static fn moduleNamed(_ name: String, _ compilation: Compilation, _ library: Compilation?) -> ModuleSymbol? {
+        return compilation.modules.first(where: { $0.name == name }) ?? library?.modules.first(where: { $0.name == name })
+    }
+
+    /// The names a module declares that another may use, or all of them,
+    /// each once.
+    static fn addDeclared(_ declaring: ModuleSymbol, all: Bool, typesOnly: Bool, _ items: inout Offer[]) {
+        var seen = Set<String>()
+        for member in declaring.members where all || member.declaredAccessibility == .Public {
+            var listed = LanguageServer.isType(member)
+            if !typesOnly {
+                listed = listed || member is FieldSymbol || ((member as? FunctionSymbol)?.functionKind == .Ordinary)
+            }
+
+            if listed && !seen.contains(member.name) {
+                seen.insert(member.name)
+                items.append(Offer(member, items.count))
+            }
+        }
+    }
+
+    /// After a dotted name and a '.', where the name is no value: what the
+    /// module it names declares, and the next part of the names of the
+    /// modules the file imports; where a type is written, those declared in
+    /// the type it names too.
+    static fn addAfterName(_ model: SemanticModel, _ compilation: Compilation, _ library: Compilation?, _ root: SyntaxNode, _ path: String, _ offset: Int, typesOnly: Bool,
+        _ items: inout Offer[]) {
+        guard let unit = CompilationUnitSyntax.cast(root) else {
+            return
+        }
+
+        let parts = path.split(".").map({ String($0) }).toArray()
+        if let first = model.lookupSymbols(offset).first(where: { $0.name == parts[0] && !($0 is ModuleSymbol) }) {
+            guard typesOnly, var type = LanguageServer.typeNamed(first) else {
+                return
+            }
+
+            for part in parts[1...] {
+                guard let inner = model.getMembersOf(type).first(where: { $0.name == part }).flatMap({ LanguageServer.typeNamed($0) }) else {
+                    return
+                }
+
+                type = inner
+            }
+
+            for member in model.getMembersOf(type) where LanguageServer.isType(member) {
+                items.append(Offer(member, items.count))
+            }
+
+            return
+        }
+
+        // The name an alias stands for, 'T' of 'import Sable.Text as T'.
+        var full = path
+        let own = unit.moduleName.flatMap({ LanguageServer.dottedName($0.name.node) }) ?? Compilation.impliedEntryModule
+        var known = [own, CoreLibrary.moduleName]
+        for importing in unit.imports {
+            guard let name = LanguageServer.dottedName(importing.name.node) else {
+                continue
+            }
+
+            known.append(name)
+            if let given = importing.aliasName, given.name == parts[0] {
+                full = name + path.trimmingPrefix(parts[0])
+            }
+        }
+
+        if let declaring = LanguageServer.moduleNamed(full, compilation, known.contains(full) ? library : none) {
+            LanguageServer.addDeclared(declaring, all: full == own, typesOnly: typesOnly, &items)
+        }
+
+        var next = Set<String>()
+        for name in known where name.hasPrefix(full + ".") {
+            let part = String(name.trimmingPrefix(full + ".").split(".").toArray()[0])
+            if !next.contains(part), let declaring = LanguageServer.moduleNamed(name, compilation, library) {
+                next.insert(part)
+                items.append(Offer(declaring, items.count, name: part))
+            }
+        }
+    }
+
+    /// The type a symbol names.
+    static fn typeNamed(_ symbol: Symbol) -> TypeSymbol? {
+        if let named = symbol as? AliasSymbol {
+            return named.aliasedType
+        }
+
+        return symbol as? TypeSymbol
+    }
+
+    /// A tuple's elements: by their labels, or by their places, '0', '1',
+    /// where they have none.
+    static fn addElements(_ tuple: TupleTypeSymbol, in container: Symbol, _ items: inout Offer[]) {
+        for (i, type) in tuple.elementTypes.enumerated() {
+            let name = (i < tuple.elementNames.count ? tuple.elementNames[i] : none) ?? "\(i)"
+            let element = FieldSymbol(name, container, none, .Public, false)
+            element.typeResolver = { type }
+            items.append(Offer(element, items.count, name: name))
+        }
+    }
+}

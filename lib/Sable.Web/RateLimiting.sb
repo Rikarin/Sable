@@ -294,25 +294,50 @@ public final class RequestTimeoutMiddleware: Middleware {
     }
 
     /// The metadata key of an endpoint's limit, in milliseconds ("disabled"
-    /// for none).
+    /// for none). Another text is an error of the application's routes, which
+    /// `WebApplication.run` checks first: `RouteError.InvalidTimeout`.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.get("/slow") { () in "done" }.with(RequestTimeoutMiddleware.timeoutKey, "5s")
+    /// do {
+    ///     _ = try app.routes()
+    /// } catch {
+    ///     assert(error == .InvalidTimeout("/slow", "5s"))
+    /// }
+    /// ```
     public static var timeoutKey: String => "requestTimeout"
+
+    static var disabled: String => "disabled"
 
     // Set where the middleware saw a request whose endpoint gives a limit.
     static var itemKey: String => "Sable.Web.RequestTimeout"
 
-    /// The limit of the context's request; none for none.
-    public fn timeout(for context: RequestContext) -> Duration? {
-        if let text = context.endpointMetadata(RequestTimeoutMiddleware.timeoutKey) {
-            if text == "disabled" {
-                return none
-            }
-
-            if let milliseconds = try? Int.parse(text) {
-                return .milliseconds(milliseconds)
-            }
+    /// The limit of the context's request; none for none. Throws
+    /// `InvalidTimeout` where its endpoint gives one that is no number.
+    public fn timeout(for context: RequestContext) throws(RouteError) -> Duration? {
+        guard let endpoint = context.endpoint else {
+            return options.defaultTimeout
         }
 
-        return options.defaultTimeout
+        return try RequestTimeoutMiddleware.limit(of: endpoint, otherwise: options.defaultTimeout)
+    }
+
+    /// The limit the endpoint gives; the other where it gives none.
+    static fn limit(of endpoint: Endpoint, otherwise: Duration?) throws(RouteError) -> Duration? {
+        guard let text = endpoint.metadata[RequestTimeoutMiddleware.timeoutKey] else {
+            return otherwise
+        }
+
+        if text == RequestTimeoutMiddleware.disabled {
+            return none
+        }
+
+        guard let milliseconds = try? Int.parse(text), milliseconds > 0 else {
+            throw .InvalidTimeout(endpoint.template.text, text)
+        }
+
+        return .milliseconds(milliseconds)
     }
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
@@ -320,7 +345,7 @@ public final class RequestTimeoutMiddleware: Middleware {
             context.setItem(RequestTimeoutMiddleware.itemKey, true)
         }
 
-        guard let limit = timeout(for: context) else {
+        guard let limit = try timeout(for: context) else {
             return try await next.run(context)
         }
 

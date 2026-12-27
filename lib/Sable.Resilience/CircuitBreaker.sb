@@ -49,7 +49,8 @@ public union CircuitBreakerError: Error {
 /// `CircuitBreakerStrategyOptions<T>`. It opens once, within the last
 /// `samplingDuration`, at least `minimumThroughput` calls have been made and
 /// at least `failureRatio` of them had an outcome `shouldHandle` says yes
-/// to; it stays open for `breakDuration`, then lets one call try.
+/// to; it stays open for `breakDuration`, then lets one call try. A call
+/// whose task was canceled, or that threw a cancellation, is not counted.
 ///
 /// ```sable
 /// let options = CircuitBreakerOptions<Int>(failureRatio: 0.5, minimumThroughput: 4, breakDuration: .seconds(30))
@@ -317,7 +318,9 @@ final class CircuitBreakerStrategy<T> {
 
         let outcome = await capture(next)
         let failed = options.handles.test(outcome)
-        let canceled = outcome.error is CancellationError
+        // Whatever a call whose task was canceled threw, it was given up, and
+        // says nothing of what was called.
+        let canceled = outcome.error.map { Task.isCanceled || isCancellation($0) } ?? false
         let after = circuit.clock.elapsed()
         let event = circuit.state.withLock { (s: inout BreakerState) -> String? in
             // Closed by hand since the call began, or opened: its outcome
@@ -326,13 +329,14 @@ final class CircuitBreakerStrategy<T> {
                 return none
             }
 
-            if probe {
-                if canceled {
-                    // No answer: the next call tries.
-                    s.probing = false
-                    return none
-                }
+            if canceled {
+                // No answer: it is not counted, and where it was the half-open
+                // circuit's try, the next call tries.
+                s.probing = false
+                return none
+            }
 
+            if probe {
                 if failed {
                     s = s.next(.Open, until: after.saturatingAdd(options.breakDuration))
                     return "OnCircuitOpened"

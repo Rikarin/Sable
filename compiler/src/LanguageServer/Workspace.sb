@@ -29,6 +29,7 @@ final class LspDocument {
     let version: Int?
     let isOpen: Bool
     let linesKnown: OnceCell<LineIndex> = OnceCell()
+    let isScriptKnown: OnceCell<Bool> = OnceCell()
 
     init(_ uri: String, _ file: SourceFile, _ version: Int?, _ isOpen: Bool) {
         self.uri = uri
@@ -40,6 +41,38 @@ final class LspDocument {
     var text: String => file.parsed.text
 
     var lines: LineIndex => linesKnown.getOrInit { LineIndex(file.parsed.text) }
+
+    /// Whether a file of no package read is a program of its own, as 'sable
+    /// run' compiles one: it has top-level statements (#3140). A file with a
+    /// 'package.sb' above it is none: that package cannot be read just now,
+    /// and its 'main.sb' uses its other files all the same. A manifest is
+    /// always one: no file of its package uses what it says.
+    var isScript: Bool => isScriptKnown.getOrInit {
+        let name = Path.fileName(LspWorkspace.pathOf(uri) ?? "")
+        if name == ManifestFiles.packageFile || name == ManifestFiles.workspaceFile {
+            return true
+        }
+
+        guard let unit = CompilationUnitSyntax.cast(file.root), Compilation.firstTopLevelStatement(unit) != none else {
+            return false
+        }
+
+        var at = LspWorkspace.pathOf(uri).map { Path.directory(LspWorkspace.fullPath($0)) } ?? ""
+        while !at.isEmpty {
+            if ManifestFiles.has(at, ManifestFiles.packageFile) {
+                return false
+            }
+
+            let up = Path.directory(at)
+            if up == at {
+                break
+            }
+
+            at = up
+        }
+
+        return true
+    }
 
     /// The same document with another tree or version.
     fn with(file: SourceFile, version: Int?) -> LspDocument => LspDocument(uri, file, version, isOpen)
@@ -65,8 +98,21 @@ struct LspSnapshot {
 
     fn find(_ uri: String) -> LspDocument? => documents[LspWorkspace.keyOf(uri)]
 
-    /// Which compilation a document is in (ProjectLayout.keyOf).
-    fn keyOf(_ document: LspDocument) -> String => layout.keyOf(LspWorkspace.pathOf(document.uri))
+    /// Which compilation a document is in: its package's directory; in no
+    /// package, a script's own key, and 'loose' for the files with no
+    /// top-level statements, which are compiled together.
+    fn keyOf(_ document: LspDocument) -> String {
+        if let project = layout.projectOf(LspWorkspace.pathOf(document.uri)) {
+            return project.directory
+        }
+
+        return document.isScript ? LspWorkspace.keyOf(document.uri) : ProjectLayout.loose
+    }
+
+    /// Whether a compilation is that of a script that is not open.
+    fn isClosedScript(_ key: String) -> Bool {
+        return key != ProjectLayout.loose && layout.project(key) == none && !(documents[key]?.isOpen ?? false)
+    }
 
     /// The documents ordered by URI, as the C# orders them.
     var byUri: LspDocument[] {
@@ -268,7 +314,7 @@ final class LspWorkspace {
     /// of the workspace, and away otherwise.
     fn close(_ uri: String, _ folders: String[]) {
         let key = LspWorkspace.keyOf(uri)
-        if let path = LspWorkspace.pathOf(uri), File.exists(path), LspWorkspace.isSource(path, folders) {
+        if let path = LspWorkspace.pathOf(uri), File.exists(path), isSource(path, folders) {
             let file = parseFor(path, Library.source(path))
             update({ documents in
                 documents[key] = LspDocument(uri, file, none, false)
@@ -317,7 +363,7 @@ final class LspWorkspace {
             return false
         }
 
-        guard let path = LspWorkspace.pathOf(uri), File.exists(path), LspWorkspace.isSource(path, folders) else {
+        guard let path = LspWorkspace.pathOf(uri), File.exists(path), isSource(path, folders) else {
             if existing == none {
                 return false
             }
@@ -337,36 +383,64 @@ final class LspWorkspace {
         return true
     }
 
-    /// Whether a file is one 'sourceFilesUnder' finds under one of the folders.
-    static fn isSource(_ path: String, _ folders: String[]) -> Bool {
-        for folder in folders {
-            if !LspWorkspace.isUnder(path, folder) {
-                continue
-            }
-
-            let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(folder))
-            var directory = Path.directory(LspWorkspace.fullPath(path))
-            var skipped = false
-            while !directory.isEmpty && directory.utf8Count > root.utf8Count {
-                if LspWorkspace.isSkipped(directory) {
-                    skipped = true
-                    break
-                }
-
-                let up = Path.directory(directory)
-                if up == directory {
-                    break
-                }
-
-                directory = up
-            }
-
-            if !skipped {
-                return true
-            }
+    /// Whether a file is one of the workspace's: one 'sourceFilesUnder' finds
+    /// under one of the folders, or one 'filesApart' does.
+    fn isSource(_ path: String, _ folders: String[]) -> Bool {
+        if folders.contains(where: { LspWorkspace.isUnder(path, $0) && LspWorkspace.isReached(Path.directory(LspWorkspace.fullPath(path)), from: $0) }) {
+            return true
         }
 
-        return false
+        return packagesUnder(folders).contains(where: { project in
+            if project.programs?.has(path) ?? false {
+                return true
+            }
+
+            return LspWorkspace.isUnder(path, project.directory) && LspWorkspace.isReached(Path.directory(LspWorkspace.fullPath(path)), from: project.directory)
+        })
+    }
+
+    /// The source files of the packages under some folders that a walk of
+    /// the folders skips: those of a member the workspace lists under a
+    /// 'bin/', and of a target whose path the manifest writes so (#3195).
+    fn filesApart(_ folders: String[]) -> String[] {
+        var found: String[] = []
+        for project in packagesUnder(folders) {
+            if !folders.contains(where: { LspWorkspace.isUnder(project.directory, $0) && LspWorkspace.isReached(project.directory, from: $0) || LspWorkspace.fullPath($0) == LspWorkspace.fullPath(project.directory) }) {
+                found.append(contentsOf: LspWorkspace.sourceFilesUnder(project.directory))
+            }
+
+            found.append(contentsOf: project.programs?.files.filter({ File.exists($0) }) ?? [])
+        }
+
+        return found
+    }
+
+    /// The workspace's own packages that are in one of the folders.
+    fn packagesUnder(_ folders: String[]) -> LanguageProject[] {
+        return current.layout.projects.filter { project in
+            project.programs != none && folders.contains(where: { LspWorkspace.fullPath($0) == LspWorkspace.fullPath(project.directory) || LspWorkspace.isUnder(project.directory, $0) })
+        }
+    }
+
+    /// Whether a walk from a folder comes to a directory in it: none on the
+    /// way, nor it, is skipped.
+    static fn isReached(_ directory: String, from folder: String) -> Bool {
+        let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(folder))
+        var at = LspWorkspace.fullPath(directory)
+        while !at.isEmpty && at.utf8Count > root.utf8Count {
+            if LspWorkspace.isSkipped(at) {
+                return false
+            }
+
+            let up = Path.directory(at)
+            if up == at {
+                break
+            }
+
+            at = up
+        }
+
+        return true
     }
 
     static var separator: String => LspWorkspace.isWindows ? "\\" : "/"
@@ -395,44 +469,44 @@ final class LspWorkspace {
     }
 
     /// A folder whose files are not the workspace's: hidden, build output,
-    /// or dependencies.
+    /// or copies of dependencies, which their packages compile. In the
+    /// directories a package's build compiles whole there is none: a
+    /// 'src/bin/' holds its executables, and a 'src/obj/' is as any other
+    /// (#3195).
     static fn isSkipped(_ directory: String) -> Bool {
-        let name = Path.fileName(directory)
-        // vendor/ holds copies of dependencies, which their packages compile.
-        return name.hasPrefix(".") || name == "bin" || name == "obj" || name == "target" || name == "vendor" || name == "node_modules"
-            || LspWorkspace.isGeneratorSnapshot(directory)
+        return LanguageProjects.skipped(Path.fileName(directory)) && !LspWorkspace.isCompiledWhole(directory) || LspWorkspace.isGeneratorSnapshot(directory)
+    }
+
+    /// Whether a directory is in the 'src/', 'tests/' or 'benches/' of a
+    /// package.
+    static fn isCompiledWhole(_ directory: String) -> Bool {
+        var at = Path.directory(directory)
+        while !at.isEmpty {
+            let up = Path.directory(at)
+            let name = Path.fileName(at)
+            if (name == "src" || PackageBuilder.harnessDirectories.contains(name)) && ManifestFiles.has(up, ManifestFiles.packageFile) {
+                return true
+            }
+
+            if up == at {
+                break
+            }
+
+            at = up
+        }
+
+        return false
     }
 
     /// The source files under a folder, skipping build output, dependencies
-    /// and hidden folders, in the order the C#'s walk finds them.
+    /// and hidden folders.
     static fn sourceFilesUnder(_ root: String) -> String[] {
         var found: String[] = []
-        var pending = [root]
-        while !pending.isEmpty {
-            let folder = pending.removeLast()
-            var names: String[] = []
-            do {
-                names = try Directory.list(folder)
-            } catch {
-                continue
+        FolderWalk.through(root, skipping: { LspWorkspace.isSkipped($0) }, { directory, files in
+            for name in files where name.hasSuffix(".sb") {
+                found.append(Path.join(directory, name))
             }
-
-            var folders: String[] = []
-            for name in names {
-                let path = Path.join(folder, name)
-                if Directory.exists(path) {
-                    folders.append(path)
-                } else if name.hasSuffix(".sb") {
-                    found.append(path)
-                }
-            }
-
-            for child in folders {
-                if !LspWorkspace.isSkipped(child) {
-                    pending.append(child)
-                }
-            }
-        }
+        })
 
         return found
     }

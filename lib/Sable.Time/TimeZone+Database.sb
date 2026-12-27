@@ -18,12 +18,21 @@ extension TimeZone {
     /// by that zone's IANA id. `.NotFound` when there is no zone of the
     /// id, `.Malformed` when its file is not TZif.
     ///
+    /// A zone found is kept, and given again with nothing read: a database
+    /// changed while the program runs is seen after `clearCache()`, or once
+    /// the program sets an environment variable.
+    ///
     /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
     /// let kolkata = try! TimeZone.find("Asia/Kolkata")
     /// assert(kolkata.id == "Asia/Kolkata" && kolkata.isFixed == false)
     /// assert((try? TimeZone.find("Nowhere/Special")) == none)
     /// ```
     public static fn find(_ id: String) throws(TimeZoneError) -> TimeZone {
+        return TimeZone(copying: try ZoneCache.shared.zone(id) { () throws(TimeZoneError) in try TimeZone.read(id) })
+    }
+
+    /// As `find`, from the database.
+    static fn read(_ id: String) throws(TimeZoneError) -> TimeZone {
         if isPlausibleZoneId(id) {
             for directory in zoneinfoDirectories() {
                 if let bytes = readWholeFile(directory + "/" + id) {
@@ -36,15 +45,17 @@ extension TimeZone {
             return .utc
         }
 
-        if isPlausibleZoneId(id) {
-            if let zone = TimeZone.fromIcu(id) {
-                return zone
-            }
-        }
-
+        // Before ICU's data, which has no zone of a Windows id: its file is
+        // read once.
         if let iana = TimeZone.ianaId(ofWindows: id) {
             if iana != id {
                 return try .find(iana)
+            }
+        }
+
+        if isPlausibleZoneId(id) {
+            if let zone = TimeZone.fromIcu(id) {
+                return zone
             }
         }
 
@@ -72,6 +83,9 @@ extension TimeZone {
     /// ("<+01>-1<+02>,M3.5.0/2,M10.5.0/3"); UTC where there is none of
     /// those.
     ///
+    /// It is asked for once and kept: a program that runs on while the
+    /// system is set to another zone sees it after `clearCache()`.
+    ///
     /// ```sable
     /// // Whatever zone the machine is in, a zone with an id and offsets.
     /// let zone = TimeZone.system()
@@ -80,6 +94,15 @@ extension TimeZone {
     /// assert(zone.offset(at: moment).totalSeconds.magnitude <= 18 * 3600)
     /// ```
     public static fn system() -> TimeZone {
+        return TimeZone(copying: .keptSystem())
+    }
+
+    /// The system's, as every task has it.
+    static fn keptSystem() -> TimeZone {
+        return ZoneCache.shared.zone(none) { () in TimeZone.readSystem() }
+    }
+
+    static fn readSystem() -> TimeZone {
         if let tz = Runtime.environment(name: "TZ") {
             var name = tz
             if name.hasPrefix(":") {
@@ -444,6 +467,10 @@ fn parseTZifData(_ id: String, _ bytes: U8[:], _ header: TZifHeader, _ start: In
     i = 0
     while i < header.typeCount {
         let offset = Int(bytes.readI32(at: at, endian: .Big))
+        if UtcOffset.of(seconds: offset) == none {
+            return none
+        }
+
         let isDaylightSaving = bytes[at + 4] != 0
         let index = Int(bytes[at + 5])
         if index >= header.charCount {

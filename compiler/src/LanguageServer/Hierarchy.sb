@@ -15,47 +15,38 @@ import Sable.Text
 extension LanguageServer {
     /// 'textDocument/implementation': for a protocol or a class, the types
     /// of the workspace that conform to it or inherit from it, however
-    /// indirectly; for a member of one, those types' members of that name.
+    /// indirectly; for a member of one, the members that meet it or override
+    /// it (#3134). In every package that depends on the declaration's
+    /// (#3133), each place once.
     fn implementation(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
         let analysis = try analysisOf(snapshot, document)
-        let model = analysis.model(document.file)
         var locations: JsonValue[] = []
-        guard let symbol = model.getSymbolAt(offset) else {
+        guard let symbol = LanguageServer.declaredOrCalled(analysis, document, offset) else {
             return .Array(items: locations)
         }
 
-        var type: NamedTypeSymbol? = none
-        var wanted: Symbol? = none
-        if let named = symbol as? NamedTypeSymbol {
-            type = named.originalDefinition
-        } else if symbol is FunctionSymbol || symbol is FieldSymbol, let owner = symbol.containingSymbol as? NamedTypeSymbol {
-            type = owner.originalDefinition
-            wanted = symbol
-        }
-
-        guard let base = type else {
-            return .Array(items: locations)
-        }
-
-        for subtype in LanguageServer.subtypes(analysis, base, transitively: true) {
-            guard let member = wanted else {
-                if let location = locationOf(analysis, subtype) {
-                    locations.append(location)
-                }
-
-                continue
-            }
-
-            for candidate in model.getMembersOf(subtype, in: none) {
-                if candidate.name == member.name && candidate.kind == member.kind && !SemanticModel.sameSymbol(candidate, member) && !candidate.declarations.isEmpty,
-                    let location = locationOf(analysis, candidate) {
+        var known = Set<String>()
+        for search in try searches(snapshot, analysis, SymbolKey(symbol).symbol, everywhere: true, exact: true) {
+            let own = search.family.symbols[0]
+            let found = (own as? NamedTypeSymbol).map { LanguageServer.subtypes(search.analysis, $0, transitively: true).map { $0 as Symbol } } ?? LanguageServer.below(search.analysis, own)
+            for each in found where known.insert(LanguageServer.siteKey(search.analysis, each)) {
+                if let location = locationOf(search.analysis, each) {
                     locations.append(location)
                 }
             }
         }
 
         return .Array(items: locations)
+    }
+
+    /// Where a symbol is declared, to tell one that two analyses have.
+    static fn siteKey(_ analysis: Analysis, _ symbol: Symbol) -> String {
+        guard let declaration = symbol.declarations.first, let tree = analysis.treeOf(declaration) else {
+            return ""
+        }
+
+        return "\(LspWorkspace.fullPath(tree.path))\n\(declaration.span.start)"
     }
 
     /// The types a type conforms to or inherits from directly: its
@@ -81,33 +72,41 @@ extension LanguageServer {
         return found
     }
 
-    /// The types declared in the analysis's documents that conform to or
-    /// inherit from a type — directly, or through one another.
+    /// The types of the analysis's documents that conform to or inherit from
+    /// a type — directly, or through one another or through types of the
+    /// packages it depends on: those declared there, and those of another
+    /// package that an extension there makes conform. The library's are not
+    /// among them.
     static fn subtypes(_ analysis: Analysis, _ type: NamedTypeSymbol, transitively: Bool) -> NamedTypeSymbol[] {
-        let types = LanguageServer.declaredTypes(analysis)
-        var found: NamedTypeSymbol[] = []
-        var wanted = [type.originalDefinition]
-        var grew = true
-        while grew {
-            grew = false
-            for candidate in types {
-                if wanted.contains(where: { $0 === candidate }) {
-                    continue
-                }
+        analysis.compilation.typeBinder.forceAll()
+        let base = type.originalDefinition
+        var known: Dictionary<NamedTypeSymbol, Bool> = [:]
+        return LanguageServer.memberTypes(analysis).filter { candidate in
+            guard candidate !== base, let declaration = candidate.declarations.first, let tree = analysis.treeOf(declaration), !analysis.isLibrary(tree) else {
+                return false
+            }
 
-                if LanguageServer.supertypes(candidate).contains(where: { supertype in
-                    wanted.contains(where: { $0 === supertype })
-                }) {
-                    found.append(candidate)
-                    if transitively {
-                        wanted.append(candidate)
-                        grew = true
-                    }
-                }
+            return LanguageServer.derives(candidate, from: base, transitively, &known)
+        }
+    }
+
+    /// Whether a type conforms to or inherits from another; 'known' has what
+    /// is worked out of others already.
+    static fn derives(_ type: NamedTypeSymbol, from base: NamedTypeSymbol, _ transitively: Bool, _ known: inout Dictionary<NamedTypeSymbol, Bool>) -> Bool {
+        if let answer = known[type] {
+            return answer
+        }
+
+        // A type that derives from itself, which is an error, ends here.
+        known[type] = false
+        for supertype in LanguageServer.supertypes(type) {
+            if supertype === base || transitively && LanguageServer.derives(supertype, from: base, true, &known) {
+                known[type] = true
+                return true
             }
         }
 
-        return found
+        return false
     }
 
     /// Every type declared in the analysis's documents, nested ones included.
@@ -154,7 +153,7 @@ extension LanguageServer {
             return none
         }
 
-        let selection = Symbol.nameTokenOf(symbol, declaration)?.span ?? declaration.span
+        let selection = LanguageServer.selectionOf(symbol, declaration)?.span ?? declaration.span
         var name = symbol.name
         if let function = symbol as? FunctionSymbol, function.functionKind == .Initializer {
             name = "init"
@@ -180,6 +179,16 @@ extension LanguageServer {
         ])
     }
 
+    /// The token an item is found again by: its name, the keyword of an
+    /// initializer or a subscript, or an operator's sign.
+    static fn selectionOf(_ symbol: Symbol, _ declaration: SyntaxNode) -> SyntaxToken? {
+        if let function = symbol as? FunctionSymbol, function.functionKind != .Ordinary {
+            return LanguageServer.nameTokenOf(declaration)
+        }
+
+        return Symbol.nameTokenOf(symbol, declaration)
+    }
+
     /// The protocol's 'SymbolKind' for a symbol.
     static fn itemKind(_ symbol: Symbol) -> Int {
         if let type = symbol as? NamedTypeSymbol {
@@ -196,10 +205,14 @@ extension LanguageServer {
                 return 9
             }
 
+            if function.functionKind == .Operator {
+                return 25
+            }
+
             return function.containingSymbol is NamedTypeSymbol || function.containingSymbol is ExtensionSymbol ? 6 : 12
         }
 
-        return symbol is FieldSymbol ? 8 : 13
+        return (symbol as? FieldSymbol).map { $0.isComputed ? 7 : 8 } ?? 13
     }
 
     /// The symbol an item names, found again by its data in the snapshot,
@@ -213,7 +226,7 @@ extension LanguageServer {
 
         // The offset is in UTF-16 code units, as the C# writes it.
         let analysis = try analysisOf(snapshot, document)
-        guard let symbol = analysis.model(document.file).getSymbolAt(document.lines.offsetOfUnits(offset)) else {
+        guard let symbol = LanguageServer.declaredOrCalled(analysis, document, document.lines.offsetOfUnits(offset)) else {
             return none
         }
 
@@ -260,9 +273,16 @@ extension LanguageServer {
         }
 
         var items: JsonValue[] = []
-        for subtype in LanguageServer.subtypes(analysis, type, transitively: false) {
-            if let item = itemOf(analysis, subtype) {
-                items.append(item)
+        var known = Set<String>()
+        for search in try searches(snapshot, analysis, type.originalDefinition, everywhere: true, exact: true) {
+            guard let own = search.family.symbols[0] as? NamedTypeSymbol else {
+                continue
+            }
+
+            for subtype in LanguageServer.subtypes(search.analysis, own, transitively: false) where known.insert(LanguageServer.siteKey(search.analysis, subtype)) {
+                if let item = itemOf(search.analysis, subtype) {
+                    items.append(item)
+                }
             }
         }
 
@@ -272,96 +292,189 @@ extension LanguageServer {
     // Call hierarchy
     // -----------------------------------------------------------------------
 
+    /// What the call hierarchy follows: a function of any kind, or a
+    /// property that is computed (#3135).
+    static fn isCallable(_ symbol: Symbol) -> Bool => symbol is FunctionSymbol || ((symbol as? FieldSymbol)?.isComputed ?? false)
+
+    /// The symbol a place declares or names: also the initializer or the
+    /// subscript whose keyword is there, the one a call or an element access
+    /// there is of, and the operator of a sign. Between a word and a sign,
+    /// 'b[1]' or 'a+b', it is the word's if that can be called.
+    static fn declaredOrCalled(_ analysis: Analysis, _ document: LspDocument, _ offset: Int) -> Symbol? {
+        let root = document.file.root
+        let found = LanguageServer.declaredOrCalled(analysis, document, SemanticModel.findToken(root, offset))
+        if let symbol = found, symbol is NamedTypeSymbol || LanguageServer.isCallable(symbol) {
+            return symbol
+        }
+
+        let after = LanguageServer.declaredOrCalled(analysis, document, SemanticModel.findTokenAt(root, offset))
+        return after.flatMap { LanguageServer.isCallable($0) ? $0 : none } ?? found
+    }
+
+    static fn declaredOrCalled(_ analysis: Analysis, _ document: LspDocument, _ given: SyntaxToken?) -> Symbol? {
+        let model = analysis.model(document.file)
+        guard let token = given, let parent = token.parent else {
+            return none
+        }
+
+        if InitDeclarationSyntax.cast(parent)?.initKeyword == token || SubscriptDeclarationSyntax.cast(parent)?.subscriptKeyword == token {
+            return model.getSymbolOf(parent)
+        }
+
+        return model.getSymbolOfToken(token) ?? LanguageServer.called(model, document.file.root, token)
+    }
+
+    /// What code calls at a token: the function or the initializer the
+    /// source declares that is called by a name, the subscript an element
+    /// access is of, at its '[', the operator of a sign, and the computed
+    /// property a name reads or writes. None for any other token.
+    static fn called(_ model: SemanticModel, _ root: SyntaxNode, _ token: SyntaxToken) -> Symbol? {
+        guard let parent = token.parent, let kind = SableKind.of(token.kind) else {
+            return none
+        }
+
+        let member = SemanticModel.findMember(root, token.span.start).map { model.getMemberModel($0) } ?? model
+        if kind == .OpenBracketToken {
+            guard let list = ArgumentListSyntax.cast(parent), list.openToken == token, let access = LanguageServer.syntaxParent(parent), ElementAccessExpressionSyntax.cast(access) != none else {
+                return none
+            }
+
+            return member.getBoundNode(access).flatMap { (SemanticModel.unconverted($0) as? BoundIndexAccess)?.subscriptFunction }
+        }
+
+        let isName = kind == .IdentifierToken || SyntaxFacts.isKeyword(kind)
+        if isName, let call = LanguageServer.callAround(token), let bound = member.getBoundNode(call.node).flatMap({ SemanticModel.unconverted($0) as? BoundCall }) {
+            return bound.function
+        }
+
+        let named = member.getSymbolOrOperatorOfToken(token)
+        if isName {
+            return (named as? FieldSymbol).flatMap { $0.isComputed ? $0 : none }
+        }
+
+        return named
+    }
+
     fn prepareCallHierarchy(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
         let analysis = try analysisOf(snapshot, document)
-        guard let function = analysis.model(document.file).getSymbolAt(offset) as? FunctionSymbol, let item = itemOf(analysis, function) else {
+        var symbol = LanguageServer.declaredOrCalled(analysis, document, offset)
+        // A type's name that makes a value of it names its initializer.
+        if symbol is NamedTypeSymbol, let token = SemanticModel.findToken(document.file.root, offset) {
+            symbol = LanguageServer.called(analysis.model(document.file), document.file.root, token)
+        }
+
+        guard let callable = symbol, LanguageServer.isCallable(callable), let item = itemOf(analysis, callable) else {
             return .Null
         }
 
         return .Array(items: [item])
     }
 
+    /// Where the documents of an analysis use what a search is for: by its
+    /// name, or, of what no use names, where it is called.
+    static fn usesOf(_ search: FamilySearch, _ document: LspDocument) -> (document: LspDocument, span: TextSpan)[] {
+        guard let function = search.family.symbols[0] as? FunctionSymbol, function.functionKind != .Ordinary else {
+            return LanguageServer.referencesOf(search.analysis, search.family, document).filter { !$0.isDeclaration }.map { (document: $0.document, span: $0.span) }
+        }
+
+        var found: (document: LspDocument, span: TextSpan)[] = []
+        for each in search.analysis.documents {
+            let root = each.file.root
+            let model = search.analysis.model(each.file)
+            for token in root.descendantTokens() where LanguageServer.mayCall(token, function) && search.family.contains(LanguageServer.called(model, root, token)) {
+                found.append((document: each, span: token.span))
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a token can be where an initializer, a subscript or an
+    /// operator is called, by what it is alone.
+    static fn mayCall(_ token: SyntaxToken, _ function: FunctionSymbol) -> Bool {
+        if function.functionKind == .Subscript {
+            return token.kind == SableKind.OpenBracketToken.raw
+        }
+
+        if function.functionKind == .Initializer {
+            return LanguageServer.callAround(token) != none
+        }
+
+        // 'a != b' calls '==', 'a += b' the '+', and '>' and the others '<'.
+        let text = token.text
+        return text.hasPrefix(function.name) || function.name == "==" && text == "!=" || function.name == "<" && text.hasPrefix(">")
+    }
+
     /// 'callHierarchy/incomingCalls': the declarations whose bodies name
-    /// the function, each with where they do.
+    /// the function, each with where they do, in every package that depends
+    /// on the function's (#3133).
     fn incomingCalls(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
-        guard let (analysis, document, symbol) = try resolveItem(snapshot, parameters), let function = symbol as? FunctionSymbol else {
+        guard let (analysis, document, symbol) = try resolveItem(snapshot, parameters), LanguageServer.isCallable(symbol) else {
             return .Array(items: [])
         }
 
-        var callers: (caller: Symbol, document: LspDocument, spans: TextSpan[])[] = []
-        for found in LanguageServer.referencesOf(analysis, function, document) {
-            if found.isDeclaration {
-                continue
-            }
-
-            guard let declaration = SemanticModel.findMember(found.document.file.root, found.span.start) else {
-                continue
-            }
-
-            // A call among the top-level statements is main's.
-            var owner = analysis.compilation.getDeclaredSymbol(declaration)
-            if owner == none {
-                owner = analysis.compilation.topLevelMain(of: declaration)
-            }
-
-            guard let caller = owner else {
-                continue
-            }
-
-            if let known = callers.firstIndex(where: { $0.caller === caller }) {
-                callers[known].spans.append(found.span)
-            } else {
-                callers.append((caller: caller, document: found.document, spans: [found.span]))
-            }
-        }
-
         var calls: JsonValue[] = []
-        for (caller, owner, spans) in callers {
-            if let item = itemOf(analysis, caller) {
-                calls.append(.Object(members: [Member("from", item), Member("fromRanges", .Array(items: spans.map({ Lsp.range(owner.lines.rangeOf($0)) })))]))
+        var places = Set<String>()
+        for search in try searches(snapshot, analysis, symbol, exact: true) {
+            var callers: (caller: Symbol, document: LspDocument, spans: TextSpan[])[] = []
+            var known: Dictionary<Symbol, Int> = [:]
+            for (owner, span) in LanguageServer.usesOf(search, document) where places.insert(LanguageServer.placeKey(owner, span)) {
+                guard let declaration = SemanticModel.findMember(owner.file.root, span.start) else {
+                    continue
+                }
+
+                // A call among the top-level statements is main's.
+                let compilation = search.analysis.compilation
+                guard let caller = compilation.getDeclaredSymbol(declaration) ?? compilation.topLevelMain(of: declaration) else {
+                    continue
+                }
+
+                if let at = known[caller] {
+                    callers[at].spans.append(span)
+                } else {
+                    known[caller] = callers.count
+                    callers.append((caller: caller, document: owner, spans: [span]))
+                }
+            }
+
+            analyses.bound(search.analysis)
+            for (caller, owner, spans) in callers {
+                if let item = itemOf(search.analysis, caller) {
+                    calls.append(.Object(members: [Member("from", item), Member("fromRanges", .Array(items: spans.map({ Lsp.range(owner.lines.rangeOf($0)) })))]))
+                }
             }
         }
 
         return .Array(items: calls)
     }
 
-    /// 'callHierarchy/outgoingCalls': the functions the function's body
-    /// calls, each with where it does.
+    /// 'callHierarchy/outgoingCalls': what the function's body calls, or the
+    /// property's accessors do: functions, initializers, operators,
+    /// subscripts and computed properties, each with where it does.
     fn outgoingCalls(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
-        guard let (analysis, _, symbol) = try resolveItem(snapshot, parameters), let function = symbol as? FunctionSymbol, !function.declarations.isEmpty,
-            let owner = analysis.documentOf(function.declarations[0]) else {
+        guard let (analysis, _, symbol) = try resolveItem(snapshot, parameters), LanguageServer.isCallable(symbol), let declared = symbol.declarations.first,
+            let owner = analysis.documentOf(declared) else {
             return .Array(items: [])
         }
 
-        let declaration = function.declarations[0]
-        let model = analysis.model(owner.file).getMemberModel(declaration)
-        var callees: (callee: FunctionSymbol, spans: TextSpan[])[] = []
-        for node in declaration.descendantNodes() {
-            guard let invocation = InvocationExpressionSyntax.cast(node), let bound = model.getBoundNode(node) else {
+        // A property's accessors are in the declaration its name is in.
+        let root = owner.file.root
+        let body = symbol is FieldSymbol ? SemanticModel.findMember(root, declared.span.start) ?? declared : declared
+        let model = analysis.model(owner.file)
+        let own = LanguageServer.selectionOf(symbol, declared)
+        var callees: (callee: Symbol, spans: TextSpan[])[] = []
+        var known: Dictionary<SymbolKey, Int> = [:]
+        for token in body.descendantTokens() where token != own {
+            guard let callee = LanguageServer.called(model, root, token), !callee.declarations.isEmpty else {
                 continue
             }
 
-            var callee: FunctionSymbol? = none
-            if let call = bound as? BoundCall {
-                callee = call.function
-            } else if let conversion = bound as? BoundConversion, let call = conversion.operand as? BoundCall {
-                callee = call.function
-            }
-
-            guard let called = callee, !called.declarations.isEmpty else {
-                continue
-            }
-
-            var span = invocation.expression.node.span
-            if let access = MemberAccessExpressionSyntax.cast(invocation.expression.node) {
-                span = access.name.node.span
-            }
-
-            if let known = callees.firstIndex(where: { SemanticModel.sameSymbol($0.callee, called) }) {
-                callees[known].spans.append(span)
+            if let at = known[SymbolKey(callee)] {
+                callees[at].spans.append(token.span)
             } else {
-                callees.append((callee: called, spans: [span]))
+                known[SymbolKey(callee)] = callees.count
+                callees.append((callee: callee, spans: [token.span]))
             }
         }
 

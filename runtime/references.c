@@ -277,6 +277,9 @@ void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *valu
         if (region->cleanup_count == region->cleanup_capacity) {
             region->cleanup_capacity = region->cleanup_capacity == 0 ? 16 : region->cleanup_capacity * 2;
             region->cleanups = realloc(region->cleanups, (size_t)region->cleanup_capacity * sizeof(SableCleanup));
+            if (region->cleanups == NULL) {
+                sable_trap("out of memory");
+            }
         }
 
         region->cleanups[region->cleanup_count++] = (SableCleanup){ value, destroy };
@@ -486,7 +489,8 @@ void sable_unowned_release(void *pointer) {
     }
 }
 
-_Noreturn SABLE_SLOW static void unowned_gone(void) {
+_Noreturn SABLE_SLOW static void unowned_gone(uint32_t strong) {
+    count_not_too_many(strong);
     trap_here("read an unowned reference to an object that is gone");
 }
 
@@ -504,13 +508,13 @@ void sable_unowned_load(void *pointer) {
 
     uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
     if (__builtin_expect(!count_alive(strong), 0)) {
-        unowned_gone();
+        unowned_gone(strong);
     }
 
     if (flags & SABLE_SHARED) {
         while (!__atomic_compare_exchange_n(&object->strong, &strong, strong + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             if (!count_alive(strong)) {
-                unowned_gone();
+                unowned_gone(strong);
             }
         }
     } else {
@@ -788,10 +792,12 @@ void *sable_weak_load(void *pointer) {
     SableObject *object = entry->object;
     // An immortal object's count is never touched, and never goes.
     bool counted = object != NULL && !(object_flags(object) & SABLE_IMMORTAL);
+    uint32_t gone = 0;
     if (counted) {
         uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
         do {
             if (!count_alive(strong)) {
+                gone = strong;
                 object = NULL;
                 break;
             }
@@ -799,6 +805,10 @@ void *sable_weak_load(void *pointer) {
     }
 
     spin_unlock(&side->lock);
+    if (__builtin_expect(gone != 0, 0)) {
+        count_not_too_many(gone);
+    }
+
     if (counted && object != NULL) {
         count_retain();
     }

@@ -248,7 +248,7 @@ static void *thread_main(void *pointer) {
 static _Thread_local int thread_start_failure;
 
 static int thread_start_error(char **text) {
-    *text = strdup(strerror(thread_start_failure));
+    *text = copy_text(strerror(thread_start_failure));
     return thread_start_failure;
 }
 
@@ -350,7 +350,7 @@ static void condition_destroy(PlatformCondition *condition) {
 }
 
 static int thread_start_error(char **text) {
-    *text = strdup(strerror(ENOTSUP));
+    *text = copy_text(strerror(ENOTSUP));
     return ENOTSUP;
 }
 
@@ -473,7 +473,7 @@ static void platform_at_thread_exit(void *value) {
 static void *library_open(const char *path, int flags, char **message) {
     (void)path;
     (void)flags;
-    *message = strdup("libraries are not loaded under WASI: unsupported");
+    *message = copy_text("libraries are not loaded under WASI: unsupported");
     return NULL;
 }
 
@@ -481,7 +481,7 @@ static bool library_symbol(void *library, const char *name, void **address, char
     (void)library;
     (void)name;
     *address = NULL;
-    *message = strdup("libraries are not loaded under WASI: unsupported");
+    *message = copy_text("libraries are not loaded under WASI: unsupported");
     return false;
 }
 
@@ -1392,42 +1392,35 @@ static bool make_directory(const char *name) {
     return mkdir(name, 0777) == 0;
 }
 
-static char **list_directory(const char *name, size_t *count) {
+static bool list_directory(const char *name, NameList *list) {
     DIR *directory = opendir(name);
     if (directory == NULL) {
-        return NULL;
+        return false;
     }
 
-    size_t capacity = 16;
-    char **names = malloc(capacity * sizeof(char *));
     struct dirent *entry;
     while ((entry = readdir(directory)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
 
-        if (*count == capacity) {
-            capacity *= 2;
-            names = realloc(names, capacity * sizeof(char *));
-        }
-
-        names[(*count)++] = strdup(entry->d_name);
+        name_list_add(list, strdup(entry->d_name));
     }
 
     closedir(directory);
-    return names;
+    return true;
 }
 
 static char *environment_variable(const char *name) {
     const char *value = getenv(name);
-    return value == NULL ? NULL : strdup(value);
+    return value == NULL ? NULL : copy_text(value);
 }
 
 // ---- Processes (Sable.Process's floor) ----------------------------------
 
 static char *current_directory(void) {
     char path[4096];
-    return getcwd(path, sizeof path) == NULL ? NULL : strdup(path);
+    return getcwd(path, sizeof path) == NULL ? NULL : copy_text(path);
 }
 
 static bool change_directory(const char *name) {
@@ -1440,7 +1433,7 @@ static int64_t process_id(void) {
 }
 
 static char *executable_path(int argc, char **argv) {
-    return argc < 1 || argv[0] == NULL ? NULL : strdup(argv[0]);
+    return argc < 1 || argv[0] == NULL ? NULL : copy_text(argv[0]);
 }
 
 // ---- Randomness ----------------------------------------------------------

@@ -5,7 +5,9 @@ module Sable.Concurrency
 /// streams meet — an order and its payment. Each target holds at most
 /// `capacity` items waiting for their pair; the block completes once either
 /// target has completed and has nothing left to pair. A target faulting
-/// faults the block at once, and the other target with it.
+/// faults the block at once, and the other target with it. A target nobody
+/// has any more is completed; and once nobody can take a pair any more, what
+/// waits is dropped, and both targets closed.
 ///
 /// ```sable
 /// let join = JoinBlock<String, Int>()
@@ -31,6 +33,7 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
 
     let outlet: BlockOutlet<(A, B)>
     let pairing: JoinPairing<(A, B)>
+    let taker: OutletTaker<(A, B)>
 
     /// A block pairing its targets' items, each holding at most so many
     /// (none: as many as come), as many pairs as that held not yet taken.
@@ -39,18 +42,20 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
         self.outlet = outlet
         let pairing = JoinPairing(outlet)
         self.pairing = pairing
+        taker = OutletTaker(outlet, ends: { pairing.abandon() })
         first = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
         second = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
-        let first = self.first
-        let second = self.second
+        // Not the targets themselves, which complete as they are let go of.
+        let first = self.first.items
+        let second = self.second.items
         let task = Task.detached {
             do {
                 while true {
-                    guard let a = try await first.receive() else {
+                    guard let a = try await first.outlet.receive() else {
                         break
                     }
 
-                    guard let b = try await second.receive() else {
+                    guard let b = try await second.outlet.receive() else {
                         break
                     }
 
@@ -69,6 +74,10 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
             } else {
                 first.complete()
                 second.complete()
+                if outlet.isUntaken.load() {
+                    first.drop()
+                    second.drop()
+                }
             }
 
             pairing.end()
@@ -107,9 +116,14 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
     /// `TransformBlock.link(to:propagateCompletion:maxMessages:where:)`.
     public fn link<Target: DataflowTarget>(to target: Target, propagateCompletion: Bool = false, maxMessages: Int? = none, where accepts: @escaping @Sendable ((A, B)) -> Bool = { _ in true })
         where Target.Input == (A, B), Target: Sendable {
-        let block = self
+        let (first, second, pairing) = (self.first.items, self.second.items, self.pairing)
         let options = DataflowLinkOptions { propagateCompletion: propagateCompletion, maxMessages: maxMessages }
-        outlet.link(DataflowLink(target, options, accepts), fault: { block.fault($0) })
+        outlet.link(DataflowLink(target, options, accepts), taker: taker, fault: { error in
+            if pairing.stop(error) {
+                first.fault(error)
+                second.fault(error)
+            }
+        })
     }
 
     /// The next pair no link takes, waiting for it; none once it has
@@ -120,7 +134,7 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
 
     /// Its pairs as they come: as `receive()`.
     public fn makeAsyncIterator() -> DataflowIterator<(A, B)> {
-        return DataflowIterator(outlet)
+        return DataflowIterator(outlet, taker: taker)
     }
 }
 
@@ -149,6 +163,11 @@ final class JoinPairing<Pair: Sendable> {
         outlet.finish(error)
         task.withLock { $0 }?.cancel()
         return true
+    }
+
+    // Nobody takes its pairs: the task stops, whatever it waits for.
+    fn abandon() {
+        task.withLock { $0 }?.cancel()
     }
 
     // The task is done, and let go: it holds the targets, which hold this.

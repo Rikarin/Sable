@@ -211,18 +211,7 @@ extension LanguageServer {
         let path = LspWorkspace.fullPath(LanguageServer.libraryCopyDirectory + "/" + tree.path)
         let content = tree.parsed.text
         do {
-            var same = false
-            if File.exists(path) {
-                same = try File.read(path) == content
-            }
-
-            if !same {
-                if let directory = LspWorkspace.directoryOf(path) {
-                    try Directory.create(directory, recursive: true)
-                }
-
-                try File.write(path, content)
-            }
+            try LibraryCopies.shared.write(path, content)
         } catch {
             log("cannot write \(path): \(error)")
             return none
@@ -266,111 +255,168 @@ extension LanguageServer {
         return (analysis: analysis, edits: none)
     }
 
-    /// Every reference to a symbol in the workspace (#1180): in the
-    /// analysis it was found in, and in that of each other package that
-    /// compiles the file declaring it — a member that depends on the one
-    /// declaring it, or the declaring member itself, asked from one that
-    /// depends on it, whose tests and benches only it compiles. A local
-    /// is its own file's. A package that cannot be analyzed is an error
-    /// when 'strict' (a rename, which would leave its uses behind), and is
-    /// logged and left out otherwise. Each place once, in the order found;
-    /// 'searched' says which analyses were searched, each with the symbol
-    /// it has.
-    fn workspaceReferences(
-        _ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ document: LspDocument, _ edits: BodyEdits?, strict: Bool,
-        _ searched: inout (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[]
-    ) throws(LspError) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
-        var found = LanguageServer.referencesOf(analysis, symbol, document, edits)
-        analyses.bound(analysis)
-        searched.append((analysis: analysis, symbol: symbol, edits: edits))
+    /// What to look for in each analysis of the workspace to find a symbol
+    /// (#1180): in the analysis it was found in, and in that of each other
+    /// package that compiles the file declaring it — a member that depends
+    /// on the one declaring it, or the declaring member itself, asked from
+    /// one that depends on it, whose tests and benches only it compiles. A
+    /// local is its own file's. With 'related', every member bound to it by
+    /// its name is looked for too, as each of those analyses knows them, for
+    /// a package that depends on a protocol's has members that meet it
+    /// (#3133): worked out before anything is searched, so that each analysis
+    /// is searched once for them all (#3139).
+    ///
+    /// Only a package that has a document that names the symbol can refer to
+    /// it, and others are left out, unless 'everywhere': one may still
+    /// declare a class that derives from it, or bind one of its members to
+    /// another. A package that cannot be analyzed is an error when 'strict'
+    /// (a rename, which would leave its uses behind), and is logged and left
+    /// out otherwise. 'exact': by analyses of the documents as they are, and
+    /// none that is older by edits.
+    fn searches(
+        _ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ edits: BodyEdits? = none, related: Bool = false, everywhere: Bool = false, strict: Bool = false, exact: Bool = false
+    ) throws(LspError) -> FamilySearch[] {
+        var found = [FamilySearch(analysis: analysis, family: SymbolFamily(symbol), edits: edits)]
         // A parameter whose label is its name is named in calls, anywhere.
-        let local = symbol is LocalSymbol || symbol is ParameterSymbol && !LanguageServer.labelsArguments(symbol)
-        guard !local, let declaration = symbol.declarations.first, let tree = analysis.treeOf(declaration), !analysis.isLibrary(tree),
-            let name = Symbol.nameTokenOf(symbol, declaration) else {
+        if symbol is LocalSymbol || symbol is ParameterSymbol && !LanguageServer.labelsArguments(symbol) {
             return found
         }
 
-        // Where the declaration is now: a document, as edited since; or a
-        // dependency's file on disk, by its path.
-        let path = LspWorkspace.fullPath(tree.path)
-        var declaredIn: LspDocument? = none
-        var at = name.span.start
-        if let owner = analysis.documentOf(declaration), let now = snapshot.find(owner.uri) {
-            declaredIn = now
-            if let moved = edits?.ofOld(owner) {
-                at = moved.toNew(name.span).start
-            }
-        }
+        // No use has the name of an initializer, a subscript or an operator.
+        let isNamed = (symbol as? FunctionSymbol).map { $0.functionKind == .Ordinary } ?? true
+        var ties: Dictionary<String, SymbolTies> = [:]
+        var naming: Dictionary<String, Bool> = [:]
+        var compiling: Dictionary<String, LanguageProject[]> = [:]
+        var leftOut = Set<String>()
+        var pending = [(at: 0, member: symbol)]
+        var next = 0
+        while next < pending.count {
+            let (at, member) = pending[next]
+            next += 1
+            let owner = found[at].analysis
+            let ownerEdits = found[at].edits
+            if related {
+                if ties[owner.key] == none {
+                    ties[owner.key] = LanguageServer.ties(owner, symbol) ?? SymbolTies([])
+                }
 
-        var places = Set<String>()
-        for each in found {
-            places.insert(LanguageServer.placeKey(each.document, each.span))
-        }
-
-        for project in snapshot.layout.allProjects {
-            let key = project.directory
-            if key == analysis.key || project === ProjectLayout.libraryCopies {
-                continue
-            }
-
-            // Only a package that compiles the declaring file, and has a
-            // document that names the symbol, can refer to it.
-            let compiles = snapshot.layout.keyOf(path) == key || project.dependencies.contains(where: { LspWorkspace.fullPath($0.path) == path })
-            var named = false
-            if compiles {
-                for (_, each) in snapshot.documents {
-                    if each.text.contains(symbol.name) && snapshot.keyOf(each) == key {
-                        named = true
-                        break
+                for relative in ties[owner.key]!.of(member) where found[at].family.insert(relative) {
+                    if strict {
+                        do {
+                            try LanguageServer.checkRenamable(owner, relative, ownerEdits)
+                        } catch {
+                            throw LspError(LspError.requestFailed, "'\(symbol.name)' cannot be renamed without \(LanguageServer.described(owner, relative)), which it is bound to by name: \(error.message)")
+                        }
                     }
+
+                    pending.append((at: at, member: relative))
                 }
             }
 
-            if !named {
+            guard let declared = DeclarationSite.of(owner, member, ownerEdits, snapshot) else {
                 continue
             }
 
-            var other: (analysis: Analysis, edits: BodyEdits?)? = none
-            do {
-                other = try referenceAnalysis(snapshot, key: key)
-            } catch {
-                if error.code == LspError.pending {
-                    throw error
+            if compiling[declared.path] == none {
+                compiling[declared.path] = snapshot.layout.allProjects.filter { project in
+                    project !== ProjectLayout.libraryCopies
+                        && (snapshot.layout.keyOf(declared.path) == project.directory || project.dependencies.contains(where: { LspWorkspace.fullPath($0.path) == declared.path }))
+                }
+            }
+
+            // In a package that does not write its name, a member can still
+            // be what a requirement there is met by.
+            let reaches = everywhere || related && (LanguageServer.typeOf(member: member).map { $0.typeKind == .Protocol || $0.typeKind == .Class } ?? false)
+            for project in compiling[declared.path]! where project.directory != owner.key && !leftOut.contains(project.directory) {
+                let key = project.directory
+                if naming[key] == none {
+                    naming[key] = !isNamed || snapshot.documents.contains(where: { (_, each) in each.text.contains(symbol.name) && snapshot.keyOf(each) == key })
                 }
 
-                if strict {
-                    throw LspError(LspError.requestFailed, "'\(project.name)' cannot be analyzed, so its uses of '\(symbol.name)' cannot be renamed: \(error.message)")
+                if !naming[key]! && !reaches {
+                    continue
                 }
 
-                log("references in \(project.name) left out: \(error.message)")
-                continue
-            }
+                var index = found.firstIndex(where: { $0.analysis.key == key })
+                if index == none {
+                    do {
+                        var reached: (analysis: Analysis, edits: BodyEdits?)
+                        if exact {
+                            reached = (analysis: try analysisOf(snapshot, key), edits: none)
+                        } else {
+                            reached = try referenceAnalysis(snapshot, key: key)
+                        }
 
-            let (theirs, theirEdits) = other!
-            var same: Symbol? = none
-            var origin = document
-            if let known = declaredIn {
-                same = LanguageServer.symbolAt(theirs, known, at, theirEdits).symbol
-                origin = known
-            } else if let copy = theirs.compilation.syntaxTrees.first(where: { LspWorkspace.fullPath($0.path) == path && $0.parsed.text == tree.parsed.text }) {
-                same = theirs.model(copy).getSymbolAt(at)
-            }
+                        let (theirs, theirEdits) = reached
+                        guard let same = declared.symbol(in: theirs, theirEdits, like: member) else {
+                            continue
+                        }
 
-            guard let counterpart = same, counterpart.name == symbol.name else {
-                continue
-            }
+                        found.append(FamilySearch(analysis: theirs, family: SymbolFamily(same), edits: theirEdits))
+                        pending.append((at: found.count - 1, member: same))
+                    } catch {
+                        if error.code == LspError.pending {
+                            throw error
+                        }
 
-            for each in LanguageServer.referencesOf(theirs, counterpart, origin, theirEdits) {
+                        if strict && naming[key]! {
+                            throw LspError(LspError.requestFailed, "'\(project.name)' cannot be analyzed, so its uses of '\(symbol.name)' cannot be renamed: \(error.message)")
+                        }
+
+                        log("references in \(project.name) left out: \(error.message)")
+                        leftOut.insert(key)
+                    }
+
+                    continue
+                }
+
+                let known = index!
+                if let same = declared.symbol(in: found[known].analysis, found[known].edits, like: member), found[known].family.insert(same) {
+                    pending.append((at: known, member: same))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Every reference to what the searches are for, each place once, in
+    /// the order found.
+    fn references(of searches: FamilySearch[], _ document: LspDocument) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
+        var found: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] = []
+        var places = Set<String>()
+        for search in searches {
+            for each in LanguageServer.referencesOf(search.analysis, search.family, document, search.edits, searched: { self.documentsSearched += 1 }) {
                 if places.insert(LanguageServer.placeKey(each.document, each.span)) {
                     found.append(each)
                 }
             }
 
-            analyses.bound(theirs)
-            searched.append((analysis: theirs, symbol: counterpart, edits: theirEdits))
+            analyses.bound(search.analysis)
         }
 
         return found
+    }
+
+    /// The locations 'textDocument/references' answers with, and a code lens
+    /// counts: every reference in the workspace, and those a generator
+    /// copied from its input, there (#1211).
+    fn referenceLocations(_ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ document: LspDocument, _ edits: BodyEdits?, declaration: Bool, implementations: Bool) throws(LspError) -> JsonValue[] {
+        let searches = try self.searches(snapshot, analysis, symbol, edits, related: implementations)
+        var locations: JsonValue[] = []
+        var places = Set<String>()
+        for found in references(of: searches, document) where declaration || !found.isDeclaration {
+            places.insert(LanguageServer.placeKey(found.document, found.span))
+            locations.append(LanguageServer.location(found.document, found.span))
+        }
+
+        for search in searches {
+            for (input, span, _) in LanguageServer.mappedUses(search.analysis, search.family) where places.insert(LanguageServer.placeKey(input, span)) {
+                locations.append(LanguageServer.location(input, span))
+            }
+        }
+
+        return locations
     }
 
     /// A place in a document, to tell one found twice.
@@ -427,15 +473,21 @@ extension LanguageServer {
             }
         }
 
-        // An initializer is used by the calls bound to it, which name its type.
-        if let token = SemanticModel.findToken(document.file.root, offset), let declaration = token.parent.flatMap({ InitDeclarationSyntax.cast($0) }), declaration.initKeyword == token, analysis.contains(document.file),
-            let function = analysis.compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol {
+        // An initializer is used by the calls bound to it, which name its
+        // type. Those are looked for in the files as they are, so in this
+        // snapshot's own analysis (#3142), as a subscript's are.
+        if let token = SemanticModel.findToken(document.file.root, offset), let declaration = token.parent.flatMap({ InitDeclarationSyntax.cast($0) }), declaration.initKeyword == token {
+            let own = try analysisOf(snapshot, document)
+            guard let function = own.model(document.file).getSymbolOf(declaration.node) as? FunctionSymbol else {
+                return .Null
+            }
+
             var found: JsonValue[] = []
             if includeDeclaration {
                 found.append(.Object(members: [Member("uri", .Text(value: document.uri)), Member("range", Lsp.range(document.lines.rangeOf(token.span)))]))
             }
 
-            for call in try calls(snapshot, analysis, function).calls {
+            for call in try calls(snapshot, own, function).calls {
                 if let name = call.syntax.expression.node.lastToken {
                     found.append(.Object(members: [
                         Member("uri", .Text(value: call.source.document.uri)), Member("range", Lsp.range(call.source.document.lines.rangeOf(call.source.inDocument(name.span)))),
@@ -447,23 +499,19 @@ extension LanguageServer {
         }
 
         // A subscript by the element accesses it is chosen for.
-        if let token = SemanticModel.findToken(document.file.root, offset), let declaration = token.parent.flatMap({ SubscriptDeclarationSyntax.cast($0) }), declaration.subscriptKeyword == token, analysis.contains(document.file),
-            let function = analysis.compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol {
+        if let token = SemanticModel.findToken(document.file.root, offset), let declaration = token.parent.flatMap({ SubscriptDeclarationSyntax.cast($0) }), declaration.subscriptKeyword == token {
+            let own = try analysisOf(snapshot, document)
+            guard let function = own.model(document.file).getSymbolOf(declaration.node) as? FunctionSymbol else {
+                return .Null
+            }
+
             var found: JsonValue[] = []
             if includeDeclaration {
                 found.append(.Object(members: [Member("uri", .Text(value: document.uri)), Member("range", Lsp.range(document.lines.rangeOf(token.span)))]))
             }
 
-            for each in implementations ? LanguageServer.relatives(analysis, function) : [function] {
-                guard let indexed = each as? FunctionSymbol else {
-                    continue
-                }
-
-                for use in try elementAccesses(snapshot, analysis, indexed) {
-                    found.append(.Object(members: [
-                        Member("uri", .Text(value: use.source.document.uri)), Member("range", Lsp.range(use.source.document.lines.rangeOf(use.source.inDocument(use.token.span)))),
-                    ]))
-                }
+            for use in elementAccesses(in: try searches(snapshot, own, function, related: implementations, exact: true)) {
+                found.append(LanguageServer.location(use.source.document, use.source.inDocument(use.token.span)))
             }
 
             return .Array(items: found)
@@ -473,25 +521,7 @@ extension LanguageServer {
             return .Null
         }
 
-        var locations: JsonValue[] = []
-        var places = Set<String>()
-        for each in implementations ? LanguageServer.relatives(analysis, symbol) : [symbol] {
-            var searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[] = []
-            for found in try workspaceReferences(snapshot, analysis, each, document, edits, strict: false, &searched) {
-                if (includeDeclaration || !found.isDeclaration) && places.insert(LanguageServer.placeKey(found.document, found.span)) {
-                    locations.append(.Object(members: [Member("uri", .Text(value: found.document.uri)), Member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
-                }
-            }
-
-            // And those a generator copied from its input, there (#1211).
-            for (other, counterpart, _) in searched {
-                for (input, span, _) in LanguageServer.mappedUses(other, counterpart) where places.insert(LanguageServer.placeKey(input, span)) {
-                    locations.append(.Object(members: [Member("uri", .Text(value: input.uri)), Member("range", Lsp.range(input.lines.rangeOf(span)))]))
-                }
-            }
-        }
-
-        return .Array(items: locations)
+        return .Array(items: try referenceLocations(snapshot, analysis, symbol, document, edits, declaration: includeDeclaration, implementations: implementations))
     }
 
     /// The token at an offset of a document as it is, and the symbol it names.
@@ -501,7 +531,7 @@ extension LanguageServer {
         }
 
         if let edit = edits?.ofCurrent(document) {
-            if let member = edit.newMemberAt(token.span.start) {
+            if let member = edit.memberAt(token.span.start) {
                 return (token: token, symbol: edit.speculativeModel(analysis, member).getSymbolOfToken(token))
             }
 
@@ -519,65 +549,60 @@ extension LanguageServer {
         return (token: token, symbol: analysis.model(same.file).getSymbolAt(offset))
     }
 
-    /// Every reference to a symbol in the workspace's documents, its
-    /// declaration included. A local can only be named in its own file,
-    /// and so can a parameter — but one whose label is its name is also
-    /// named by the label of each argument for it, in any file, as is a
-    /// property the memberwise initializer takes. Anything
-    /// else is looked for in each file whose text mentions it. With
-    /// 'edits', an edited document is searched as it is: its edited members
+    /// Every reference to the symbols of a family in the workspace's
+    /// documents, their declarations included. A local can only be named in
+    /// its own file, and so can a parameter — but one whose label is its name
+    /// is also named by the label of each argument for it, in any file, as is
+    /// a property the memberwise initializer takes. Anything
+    /// else is looked for in each file whose text mentions it, once for the
+    /// whole family. With
+    /// 'edits', an edited document is searched as it is: its edited bodies
     /// bound again, the rest as the analysis has it, moved by the edits.
+    /// 'searched' is told of each document gone through.
     static fn referencesOf(
-        _ analysis: Analysis, _ symbol: Symbol, _ given: LspDocument, _ edits: BodyEdits? = none
+        _ analysis: Analysis, _ family: SymbolFamily, _ given: LspDocument, _ edits: BodyEdits? = none, searched: () -> Void = { }
     ) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
-        let labeled = LanguageServer.labelsArguments(symbol)
-        let local = symbol is LocalSymbol || symbol is ParameterSymbol && !labeled
+        let first = family.symbols[0]
+        let labeled = family.symbols.contains(where: { LanguageServer.labelsArguments($0) })
+        let local = first is LocalSymbol || first is ParameterSymbol && !labeled
         let origin = analysis.snapshot.find(given.uri) ?? given
 
-        // Where the symbol is declared, in the documents as they are.
-        var declaration: SyntaxToken? = none
-        var declaredIn: LspDocument? = none
-        var declarationSpan: TextSpan? = none
-        if !symbol.declarations.isEmpty {
-            declaration = Symbol.nameTokenOf(symbol, symbol.declarations[0])
-            declaredIn = analysis.documentOf(symbol.declarations[0])
-            declarationSpan = declaration?.span
-            if let all = edits {
-                if let at = declaredIn, let moved = all.ofOld(at) {
-                    declaredIn = moved.document
-                    if let span = declarationSpan {
-                        declarationSpan = moved.toNew(span)
-                    }
-                } else if declaredIn == none, let edited = all.containing(symbol.declarations[0]) {
-                    declaredIn = edited.document
-                }
+        // Where the symbols are declared, in the documents as they are: the
+        // names' spans, by the document's URI.
+        var declared: Dictionary<String, Set<Int>> = [:]
+        for symbol in family.symbols {
+            guard let declaration = symbol.declarations.first, let name = Symbol.nameTokenOf(symbol, declaration) else {
+                continue
+            }
+
+            if let at = analysis.documentOf(declaration) {
+                let now = LanguageServer.placeNow(at, name.span, edits)
+                declared[now.document.uri, default: Set<Int>()].insert(now.span.start)
+            } else if let edited = edits?.containing(declaration) {
+                declared[edited.document.uri, default: Set<Int>()].insert(name.span.start)
             }
         }
 
         let documents = local ? [origin] : analysis.documents
         var found: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] = []
         let add = { (document: LspDocument, span: TextSpan) in
-            var isDeclaration = false
-            if let at = declaredIn, at === document, let name = declarationSpan, name == span {
-                isDeclaration = true
-            }
-
-            found.append((document: document, span: span, isDeclaration: isDeclaration))
+            found.append((document: document, span: span, isDeclaration: declared[document.uri]?.contains(span.start) ?? false))
         }
 
         for document in documents {
             let edit = edits?.ofOld(document)
-            var mentioned = document.file.parsed.text.contains(symbol.name)
+            var mentioned = document.file.parsed.text.contains(family.name)
             if !mentioned, let changed = edit {
-                mentioned = changed.document.file.parsed.text.contains(symbol.name)
+                mentioned = changed.document.file.parsed.text.contains(family.name)
             }
 
             if !mentioned {
                 continue
             }
 
+            searched()
             let model = analysis.model(document.file)
-            let spans = model.findReferences(symbol)
+            let spans = model.findReferences(family)
             analysis.boundTrees.insert(document.file)
             guard let changed = edit else {
                 for span in spans {
@@ -585,7 +610,7 @@ extension LanguageServer {
                 }
 
                 if labeled {
-                    for span in LanguageServer.argumentLabels(document.file.root, { member in model.getMemberModel(member) }, symbol) {
+                    for span in LanguageServer.argumentLabels(document.file.root, { member in model.getMemberModel(member) }, family) {
                         add(document, span)
                     }
                 }
@@ -594,29 +619,28 @@ extension LanguageServer {
             }
 
             // An edited document: the old text's references outside the
-            // edited members, where they are now, and theirs as they are.
+            // edited bodies, where they are now, and those in them as they
+            // are; in the order of the text, as from its own analysis.
             let current = changed.document
-            for span in spans {
-                if !changed.inOldMember(span) {
-                    add(current, changed.toNew(span))
-                }
+            var places = spans.filter { !changed.replaces($0) }.map { changed.toNew($0) }
+            for member in changed.members {
+                places.append(contentsOf: changed.speculativeModel(analysis, member).findReferences(family).filter { changed.memberAt($0.start) != none })
             }
 
-            for member in changed.newMembers {
-                for span in changed.speculativeModel(analysis, member).findReferences(symbol) {
-                    add(current, span)
-                }
+            places.sort(by: { $0.start < $1.start })
+            for span in places {
+                add(current, span)
             }
 
             if labeled {
-                for span in LanguageServer.argumentLabels(document.file.root, { member in changed.inOldMember(member.span) ? none : model.getMemberModel(member) }, symbol) {
-                    add(current, changed.toNew(span))
+                places = LanguageServer.argumentLabels(document.file.root, { member in model.getMemberModel(member) }, family).filter { !changed.replaces($0) }.map { changed.toNew($0) }
+                for edited in changed.members {
+                    places.append(contentsOf: LanguageServer.argumentLabels(edited, { member in member == edited ? changed.speculativeModel(analysis, member) : none }, family).filter { changed.memberAt($0.start) != none })
                 }
 
-                for edited in changed.newMembers {
-                    for span in LanguageServer.argumentLabels(edited, { member in member == edited ? changed.speculativeModel(analysis, member) : none }, symbol) {
-                        add(current, span)
-                    }
+                places.sort(by: { $0.start < $1.start })
+                for span in places {
+                    add(current, span)
                 }
             }
         }
@@ -635,18 +659,18 @@ extension LanguageServer {
     }
 
     /// The labels of the arguments for a parameter in calls to its
-    /// function — 'x' in 'f(x: 1)' — or for a property in calls to its
-    /// struct's memberwise initializer, under a node, each call bound by the
+    /// function — 'x' in 'f(x: 1)' — or for a family's properties in calls to their
+    /// structs' memberwise initializer, under a node, each call bound by the
     /// model 'modelOf' gives for its member; none skips it.
-    static fn argumentLabels(_ root: SyntaxNode, _ modelOf: (SyntaxNode) -> SemanticModel?, _ symbol: Symbol) -> TextSpan[] {
+    static fn argumentLabels(_ root: SyntaxNode, _ modelOf: (SyntaxNode) -> SemanticModel?, _ family: SymbolFamily) -> TextSpan[] {
         var found: TextSpan[] = []
         // Only the nodes around a place that may be a label are walked: the
         // name before a ':', whatever space or comment is between.
         let start = root.fullSpan.start
         let source = root.fullText
         let bytes = source.utf8Bytes()
-        let length = symbol.name.utf8Count
-        let places = SemanticModel.placesOf(symbol.name, in: source).filter { place in
+        let length = family.name.utf8Count
+        let places = SemanticModel.placesOf(family.name, in: source).filter { place in
             var after = place + length
             while after < bytes.count && (bytes[after] <= 0x20 || bytes[after] == 0x60) {
                 after += 1
@@ -660,7 +684,7 @@ extension LanguageServer {
         }
 
         for node in root.descendantNodes(descendInto: { SemanticModel.anyWithin(places, TextSpan(start: $0.fullSpan.start - start, length: $0.fullSpan.length)) }) {
-            guard let argument = ArgumentSyntax.cast(node), let label = argument.nameToken, label.name == symbol.name else {
+            guard let argument = ArgumentSyntax.cast(node), let label = argument.nameToken, label.name == family.name else {
                 continue
             }
 
@@ -672,7 +696,7 @@ extension LanguageServer {
                 continue
             }
 
-            if let bound = model.getBoundNode(call), let made = SemanticModel.unconverted(bound) as? BoundCall, LanguageServer.takesLabel(made.function, symbol) {
+            if let bound = model.getBoundNode(call), let made = SemanticModel.unconverted(bound) as? BoundCall, LanguageServer.takesLabel(made.function, family) {
                 found.append(label.span)
             }
         }
@@ -744,6 +768,7 @@ extension LanguageServer {
     /// every other that is bound to it by its name (#1364), as none of them
     /// can have another name alone.
     fn rename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        warnings = []
         let (document, offset) = try locate(snapshot, parameters)
         let newName = Lsp.string(parameters, "newName") ?? ""
         if !LanguageServer.isIdentifier(newName) || !SyntaxFacts.canName(SyntaxFacts.keywordKind(newName)) {
@@ -754,11 +779,15 @@ extension LanguageServer {
         let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol
         try LanguageServer.checkRenamable(analysis, symbol, edits)
 
-        var searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[] = []
-        let references = try familyReferences(snapshot, analysis, symbol!, document, edits, &searched)
+        let searches = try self.searches(snapshot, analysis, symbol!, edits, related: true, strict: true)
+        var references = self.references(of: searches, document)
+        if CopyCapture.copies(symbol!) {
+            references = CopyCapture.side(references, of: symbol!.name, document, offset)
+        }
 
         // The examples of doc comments with the code; their prose's names
-        // apart (#1181). Each place once, in the document as it is.
+        // apart (#1181), and those in what an '#if' leaves out (#3144). Each
+        // place once, in the document as it is.
         var places = Set<String>()
         var code: (document: LspDocument, span: TextSpan)[] = []
         var declared: (uri: String, start: Int)[] = []
@@ -766,7 +795,7 @@ extension LanguageServer {
         for found in references {
             if places.insert(LanguageServer.placeKey(found.document, found.span)) {
                 code.append((document: found.document, span: found.span))
-                around[LanguageServer.placeKey(found.document, found.span)] = RenameAround.at(found.document.file.root, found.span.start, symbol!)
+                around[LanguageServer.placeKey(found.document, found.span)] = RenameAround.at(found.document.file.root, found.span.start, symbol!, declared: found.isDeclaration)
                 if found.isDeclaration {
                     declared.append((uri: found.document.uri, start: found.span.start))
                 }
@@ -780,30 +809,35 @@ extension LanguageServer {
         }
 
         var prose: (document: LspDocument, span: TextSpan)[] = []
+        var disabled: (document: LspDocument, span: TextSpan)[] = []
         var inputs: (document: LspDocument, span: TextSpan)[] = []
         var unwritable: String[] = []
-        for (each, theirEdits, counterparts) in LanguageServer.byAnalysis(searched) {
-            for (old, span, written) in LanguageServer.exampleReferences(each, counterparts) {
-                let now = LanguageServer.placeNow(old, span, theirEdits)
-                if places.insert(LanguageServer.placeKey(now.document, now.span)) {
-                    code.append(now)
-                    around[LanguageServer.placeKey(now.document, now.span)] = written
+        for search in searches {
+            let each = search.analysis
+            let theirEdits = search.edits
+            // Comments are read in the documents as they are.
+            let documents = each.documents.map { theirEdits?.ofOld($0)?.document ?? $0 }
+            for use in LanguageServer.exampleReferences(each, documents, search.family) {
+                if places.insert(LanguageServer.placeKey(use.document, use.span)) {
+                    code.append((document: use.document, span: use.span))
+                    around[LanguageServer.placeKey(use.document, use.span)] = use.around
                 }
             }
 
-            for (old, span) in LanguageServer.proseReferences(each, symbol!.name) {
-                let now = LanguageServer.placeNow(old, span, theirEdits)
-                if places.insert(LanguageServer.placeKey(now.document, now.span)) {
-                    prose.append(now)
+            for use in LanguageServer.proseReferences(documents, symbol!.name) {
+                if places.insert(LanguageServer.placeKey(use.document, use.span)) {
+                    prose.append(use)
+                }
+            }
+
+            for use in LanguageServer.disabledUses(documents, symbol!, theirEdits) {
+                if places.insert(LanguageServer.placeKey(use.document, use.span)) {
+                    disabled.append(use)
                 }
             }
 
             // A use a generator copied from its input is renamed there (#1211).
-            var mapped: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []
-            for counterpart in counterparts {
-                mapped.append(contentsOf: LanguageServer.mappedUses(each, counterpart))
-            }
-
+            let mapped = LanguageServer.mappedUses(each, search.family)
             for place in mapped {
                 if places.insert(LanguageServer.placeKey(place.document, place.span)) {
                     inputs.append((document: place.document, span: place.span))
@@ -812,12 +846,8 @@ extension LanguageServer {
             }
 
             let project = snapshot.layout.project(each.key)
-            for counterpart in counterparts {
-                for file in LanguageServer.generatorInputUses(each, counterpart, project, mapped) {
-                    if !unwritable.contains(file) {
-                        unwritable.append(file)
-                    }
-                }
+            for file in LanguageServer.generatorInputUses(each, search.family, project, mapped) where !unwritable.contains(file) {
+                unwritable.append(file)
             }
         }
 
@@ -845,83 +875,25 @@ extension LanguageServer {
         }
 
         if !unwritable.isEmpty {
-            showOnce("rename", "\(symbol!.name) \(newName) \(unwritable.joined(separator: " "))",
+            warnAsker("rename", "\(symbol!.name) \(newName) \(unwritable.joined(separator: " "))",
                 "'\(symbol!.name)' is also written in files a generator reads, which a rename cannot edit: \(unwritable.joined(separator: ", ")). Rename it there by hand.")
         }
 
+        // Found by their text alone, those are only offered: where the client
+        // cannot ask, it is told which files they are in.
+        if !disabled.isEmpty && !changeAnnotations {
+            var files: String[] = []
+            for use in disabled where !files.contains(shownPath(use.document)) {
+                files.append(shownPath(use.document))
+            }
+
+            warnAsker("rename:disabled", "\(symbol!.name) \(newName) \(files.joined(separator: " "))",
+                "'\(symbol!.name)' is also written where '#if' leaves the code out of this build, which a rename does not edit: \(files.joined(separator: ", ")). If it is the same there, rename it by hand.")
+            disabled = []
+        }
+
         code.append(contentsOf: inputs)
-        return LanguageServer.renameEdit(code, prose, newName, around, changeAnnotations)
-    }
-
-    /// Every reference in the workspace to a symbol and to each member bound
-    /// to it by its name (relatives): in each analysis one is found in, for
-    /// a package that depends on a protocol's has members that meet it.
-    /// Refused where one of them cannot be renamed. 'searched' says which
-    /// analyses were, each with the symbol it has.
-    fn familyReferences(
-        _ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ document: LspDocument, _ edits: BodyEdits?,
-        _ searched: inout (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[]
-    ) throws(LspError) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
-        var found: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] = []
-        var pending = [(analysis: analysis, symbol: symbol, edits: edits)]
-        var families: Dictionary<String, Symbol[]> = [:]
-        var done = Set<String>()
-        var next = 0
-        while next < pending.count {
-            let (owner, member, ownerEdits) = pending[next]
-            next += 1
-            if let place = LanguageServer.declaredPlace(owner, member, ownerEdits), !done.insert(place) {
-                continue
-            }
-
-            var reached: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[] = []
-            found.append(contentsOf: try workspaceReferences(snapshot, owner, member, document, ownerEdits, strict: true, &reached))
-            for each in reached {
-                searched.append(each)
-                if families[each.analysis.key]?.contains(where: { SemanticModel.sameSymbol($0, each.symbol) }) ?? false {
-                    continue
-                }
-
-                let family = LanguageServer.relatives(each.analysis, each.symbol)
-                families[each.analysis.key, default: []].append(contentsOf: family)
-                for relative in family.dropFirst(1) {
-                    do {
-                        try LanguageServer.checkRenamable(each.analysis, relative, each.edits)
-                    } catch {
-                        throw LspError(LspError.requestFailed, "'\(symbol.name)' cannot be renamed without \(LanguageServer.described(each.analysis, relative)), which it is bound to by name: \(error.message)")
-                    }
-
-                    pending.append((analysis: each.analysis, symbol: relative, edits: each.edits))
-                }
-            }
-        }
-
-        return found
-    }
-
-    /// Where a symbol an analysis has is declared in the documents as they
-    /// are, to tell one found in two analyses.
-    static fn declaredPlace(_ analysis: Analysis, _ symbol: Symbol, _ edits: BodyEdits?) -> String? {
-        guard let declaration = symbol.declarations.first, let owner = analysis.documentOf(declaration), let name = Symbol.nameTokenOf(symbol, declaration) else {
-            return none
-        }
-
-        let now = LanguageServer.placeNow(owner, name.span, edits)
-        return LanguageServer.placeKey(now.document, now.span)
-    }
-
-    /// What was searched for in each analysis, in the order searched.
-    static fn byAnalysis(_ searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[]) -> (analysis: Analysis, edits: BodyEdits?, symbols: Symbol[])[] {
-        var grouped: (analysis: Analysis, edits: BodyEdits?, symbols: Symbol[])[] = []
-        for (analysis, symbol, edits) in searched {
-            if let at = grouped.firstIndex(where: { $0.analysis === analysis }) {
-                grouped[at].symbols.append(symbol)
-            } else {
-                grouped.append((analysis: analysis, edits: edits, symbols: [symbol]))
-            }
-        }
-
-        return grouped
+        return LanguageServer.renameEdit(code, prose, disabled, newName, around, changeAnnotations)
     }
 
     /// Where a place an analysis has is in the document as it is.
@@ -936,13 +908,14 @@ extension LanguageServer {
     /// A rename's workspace edit: the code's edits by document, in the
     /// order each document is first met, as LINQ's GroupBy keeps them; and
     /// the names in prose among them, or apart, to be confirmed, where the
-    /// client takes annotated edits.
-    static fn renameEdit(_ code: (document: LspDocument, span: TextSpan)[], _ prose: (document: LspDocument, span: TextSpan)[], _ newName: String,
-        _ around: Dictionary<String, RenameAround>, _ annotations: Bool) -> JsonValue {
+    /// client takes annotated edits. Those in disabled code, which there are
+    /// only for such a client, are apart too.
+    static fn renameEdit(_ code: (document: LspDocument, span: TextSpan)[], _ prose: (document: LspDocument, span: TextSpan)[], _ disabled: (document: LspDocument, span: TextSpan)[],
+        _ newName: String, _ around: Dictionary<String, RenameAround>, _ annotations: Bool) -> JsonValue {
         var uris: String[] = []
         var documents: Dictionary<String, LspDocument> = [:]
         var renames: Dictionary<String, JsonValue[]> = [:]
-        let add = { (document: LspDocument, span: TextSpan, apart: Bool) in
+        let add = { (document: LspDocument, span: TextSpan, apart: String?) in
             let uri = document.uri
             if renames[uri] == none {
                 uris.append(uri)
@@ -951,22 +924,26 @@ extension LanguageServer {
             }
 
             var edit = [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("newText", .Text(value: RenameAround.text(around[LanguageServer.placeKey(document, span)], newName)))]
-            if apart {
-                edit.append(Member("annotationId", .Text(value: "prose")))
+            if let annotation = apart {
+                edit.append(Member("annotationId", .Text(value: annotation)))
             }
 
             renames[uri, default: []].append(.Object(members: edit))
         }
 
         for (document, span) in code {
-            add(document, span, false)
+            add(document, span, none)
         }
 
         for (document, span) in prose {
-            add(document, span, annotations)
+            add(document, span, annotations ? "prose" : none)
         }
 
-        if !annotations || prose.isEmpty {
+        for (document, span) in disabled {
+            add(document, span, "disabled")
+        }
+
+        if !annotations || prose.isEmpty && disabled.isEmpty {
             var changes: Member[] = []
             for uri in uris {
                 changes.append(Member(uri, .Array(items: renames[uri]!)))
@@ -981,13 +958,20 @@ extension LanguageServer {
             edits.append(.Object(members: [Member("textDocument", .Object(members: [Member("uri", .Text(value: uri)), Member("version", version)])), Member("edits", .Array(items: renames[uri]!))]))
         }
 
-        return .Object(members: [
-            Member("documentChanges", .Array(items: edits)),
-            Member("changeAnnotations", .Object(members: [Member("prose", .Object(members: [
-                Member("label", .Text(value: "Names in documentation")), Member("description", .Text(value: "written in backquotes in a doc comment, found by their text")),
-                Member("needsConfirmation", .Bool(value: true)),
-            ]))])),
-        ])
+        var kinds: Member[] = []
+        let annotate = { (id: String, label: String, description: String) in
+            kinds.append(Member(id, .Object(members: [Member("label", .Text(value: label)), Member("description", .Text(value: description)), Member("needsConfirmation", .Bool(value: true))])))
+        }
+
+        if !prose.isEmpty {
+            annotate("prose", "Names in documentation", "written in backquotes in a doc comment, found by their text")
+        }
+
+        if !disabled.isEmpty {
+            annotate("disabled", "Names in disabled code", "in a branch of an '#if' that this target leaves out, found by their text")
+        }
+
+        return .Object(members: [Member("documentChanges", .Array(items: edits)), Member("changeAnnotations", .Object(members: kinds))])
     }
 
     // Document symbols

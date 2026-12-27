@@ -12,10 +12,10 @@ import Sable.Syntax
 
 /// How the workspace now differs from an older analysis's snapshot, when
 /// every difference is inside members' bodies: every declaration is as that
-/// analysis has it, so its symbols are still the right ones. Each edited
-/// member is bound again, speculatively, against the old compilation; the
-/// rest of each edited file is the old one, moved by what the edits before
-/// it added.
+/// analysis has it, so its symbols are still the right ones. What is in an
+/// edited body is bound again, speculatively, against the old compilation;
+/// the rest of each edited file, the signature of an edited member among
+/// it, is the old one, moved by what the edits before it added.
 ///
 /// A body cannot change what anything outside it means: a function with a
 /// block body declares its result (no result is 'Void'), and an accessor's
@@ -95,6 +95,15 @@ final class BodyEdits {
     }
 }
 
+/// A body whose content was edited: its member before and after, and the
+/// spans between its braces.
+struct EditedBody {
+    let oldMember: SyntaxNode
+    let member: SyntaxNode
+    let before: TextSpan
+    let after: TextSpan
+}
+
 /// One document's edits inside members' bodies: see BodyEdits.
 final class BodyEdit {
     /// The document as the analysis has it.
@@ -103,57 +112,74 @@ final class BodyEdit {
     /// The document as it is.
     let document: LspDocument
 
-    let members: (before: SyntaxNode, after: SyntaxNode)[]
+    /// The bodies that were edited, in order: each one's member before and
+    /// after, and what is between its braces, before and after.
+    let bodies: EditedBody[]
     var speculative: Dictionary<SyntaxNode, SemanticModel> = [:]
 
-    init(_ old: LspDocument, _ document: LspDocument, _ members: (before: SyntaxNode, after: SyntaxNode)[]) {
+    init(_ old: LspDocument, _ document: LspDocument, _ bodies: EditedBody[]) {
         self.old = old
         self.document = document
-        self.members = members
+        self.bodies = bodies
     }
 
     /// The edit from one text of a document to another, if the two are the
     /// same but inside the bodies of members, which keep their order and
-    /// declarations; none if they differ anywhere else.
+    /// declarations; none if they differ anywhere else, a top-level
+    /// statement of a script among it.
     static fn between(_ old: LspDocument, _ document: LspDocument) -> BodyEdit? {
-        let oldMembers = Analysis.membersOf(old.file.root)
-        let newMembers = Analysis.membersOf(document.file.root)
-        if oldMembers.count != newMembers.count || BodyEdit.skeleton(old.file, oldMembers) != BodyEdit.skeleton(document.file, newMembers) {
+        let before = BodyEdit.bodiesOf(old.file)
+        let after = BodyEdit.bodiesOf(document.file)
+        if before.count != after.count || BodyEdit.skeleton(old.file, before) != BodyEdit.skeleton(document.file, after) {
             return none
         }
 
-        var members: (before: SyntaxNode, after: SyntaxNode)[] = []
-        for i in 0..<oldMembers.count {
-            let (a, b) = (oldMembers[i], newMembers[i])
-            if a.kind != b.kind {
+        let (oldText, newText) = (old.text, document.text)
+        var edited: EditedBody[] = []
+        for i in 0..<before.count {
+            let (a, b) = (before[i], after[i])
+            if a.member.kind != b.member.kind {
                 return none
             }
 
-            if a.fullText != b.fullText {
-                members.append((before: a, after: b))
+            if a.content.of(oldText) != b.content.of(newText) {
+                edited.append(EditedBody(oldMember: a.member, member: b.member, before: a.content, after: b.content))
             }
         }
 
         // None changed, when the file was parsed again with the same text —
         // opened after it was read from disk: an edit that moves nothing.
-        return BodyEdit(old, document, members)
+        return BodyEdit(old, document, edited)
+    }
+
+    /// The bodies of a file's members, in order, each as what is between its
+    /// braces. A script's statements, which Analysis.membersOf gives as one
+    /// more member, the file, are no such body: the file holds every other
+    /// member, and a statement of it can make a type.
+    static fn bodiesOf(_ tree: SourceFile) -> (member: SyntaxNode, content: TextSpan)[] {
+        var found: (member: SyntaxNode, content: TextSpan)[] = []
+        for member in Analysis.membersOf(tree.root) where member != tree.root {
+            for body in BodyEdit.bodies(member) {
+                found.append((member: member, content: TextSpan(from: body.openBraceToken.span.end, to: body.closeBraceToken.span.start)))
+            }
+        }
+
+        return found
     }
 
     /// A file's text with what is inside each member's body left out, as
     /// the pieces between the bodies: two texts with the same skeleton
     /// differ inside bodies alone.
-    static fn skeleton(_ tree: SourceFile, _ members: SyntaxNode[]) -> String[] {
+    static fn skeleton(_ tree: SourceFile, _ bodies: (member: SyntaxNode, content: TextSpan)[]) -> String[] {
         let text = tree.parsed.text
         var pieces: String[] = []
         var at = 0
-        for member in members {
-            for body in BodyEdit.bodies(member) {
-                pieces.append(TextSpan(start: at, length: body.openBraceToken.span.end - at).of(text))
-                at = body.closeBraceToken.span.start
-            }
+        for (_, content) in bodies {
+            pieces.append(TextSpan(from: at, to: content.start).of(text))
+            at = content.end
         }
 
-        pieces.append(TextSpan(start: at, length: text.utf8Count - at).of(text))
+        pieces.append(TextSpan(from: at, to: text.utf8Count).of(text))
         return pieces
     }
 
@@ -216,54 +242,42 @@ final class BodyEdit {
         return false
     }
 
-    /// The edited member a position of the document as it is falls in, if
-    /// any.
-    fn newMemberAt(_ offset: Int) -> SyntaxNode? {
-        for (_, member) in members {
-            if member.span.start <= offset && offset <= member.span.end {
-                return member
-            }
-        }
+    /// The member whose edited body a position of the document as it is falls
+    /// in, if any.
+    fn memberAt(_ offset: Int) -> SyntaxNode? => bodies.first(where: { $0.after.start <= offset && offset < $0.after.end })?.member
 
-        return none
-    }
+    /// Whether a span of the old document falls in an edited body, which the
+    /// new text replaces.
+    fn replaces(_ span: TextSpan) -> Bool => bodies.contains(where: { span.end > $0.before.start && span.start < $0.before.end })
 
-    /// Whether a span of the old document falls in an edited member, which
-    /// the new text replaces.
-    fn inOldMember(_ span: TextSpan) -> Bool => members.contains(where: { span.end > $0.before.span.start && span.start < $0.before.span.end })
-
-    /// The edited members as they are now.
-    var newMembers: SyntaxNode[] {
+    /// The members with an edited body as they are now, each once.
+    var members: SyntaxNode[] {
         get {
             var all: SyntaxNode[] = []
-            for (_, member) in members {
-                all.append(member)
+            for body in bodies where all.last != body.member {
+                all.append(body.member)
             }
 
             return all
         }
     }
 
-    /// Where an offset of the document as it is, outside the edited
-    /// members, was in the old one.
+    /// Where an offset of the document as it is, outside the edited bodies,
+    /// was in the old one.
     fn toOld(_ offset: Int) -> Int {
         var shift = 0
-        for (old, member) in members {
-            if member.fullSpan.end <= offset {
-                shift += member.fullSpan.length - old.fullSpan.length
-            }
+        for body in bodies where body.after.end <= offset {
+            shift += body.after.length - body.before.length
         }
 
         return offset - shift
     }
 
-    /// Where a span of the old document, outside the edited members, is now.
+    /// Where a span of the old document, outside the edited bodies, is now.
     fn toNew(_ span: TextSpan) -> TextSpan {
         var shift = 0
-        for (old, member) in members {
-            if old.fullSpan.end <= span.start {
-                shift += member.fullSpan.length - old.fullSpan.length
-            }
+        for body in bodies where body.before.end <= span.start {
+            shift += body.after.length - body.before.length
         }
 
         return TextSpan(start: span.start + shift, length: span.length)
@@ -275,7 +289,7 @@ final class BodyEdit {
             return known
         }
 
-        let original = members.first(where: { $0.after == member })!.before
+        let original = bodies.first(where: { $0.member == member })!.oldMember
         let model = analysis.model(old.file).getSpeculativeModel(original, member)
         speculative[member] = model
         return model

@@ -41,7 +41,7 @@ struct TestOptions {
     /// place of the harness, for any target, with no C compiler or sysroot.
     var emitsIr: Bool = false
 
-    /// '--emit sil' and '--emit asm', and '--function': what the tests
+    /// '--emit sil|llvm-ir|asm', and '--function': what the tests
     /// chosen were compiled to, or the functions named, in place of a run.
     var emits: EmittedFunctions = EmittedFunctions()
 
@@ -244,8 +244,7 @@ struct TestCommand {
         if let named = parsed.value("target") {
             let (target, error) = NativeTarget.parse(named)
             guard let found = target else {
-                var errors = StandardError()
-                errors.write("sable: \(error ?? "")\(Platform.newline)")
+                Lines.fail("\(error ?? "")")
                 return TestCommand.badUsage()
             }
 
@@ -266,14 +265,9 @@ struct TestCommand {
         }
 
         let stages = parsed.values("emit")
-        options.emitsIr = stages.contains("llvm-ir")
-        options.emits = EmittedFunctions(sil: stages.contains("sil"), asm: stages.contains("asm"), named: parsed.values("function"))
+        options.emitsIr = stages.contains("llvm-ir") && options.output != none
+        options.emits = EmittedFunctions(sil: stages.contains("sil"), ir: stages.contains("llvm-ir") && !options.emitsIr, asm: stages.contains("asm"), named: parsed.values("function"))
         if options.emits.isAsked ? options.emitsIr || options.output != none || options.coverage : !options.emits.named.isEmpty {
-            return TestCommand.badUsage()
-        }
-
-        if options.emitsIr && options.output == none {
-            Lines.writeError("sable: --emit llvm-ir writes the harness's IR to --harness-out's path\(Platform.newline)")
             return TestCommand.badUsage()
         }
 
@@ -285,7 +279,7 @@ struct TestCommand {
                 // A directory stands for every source file under it, as one program.
                 let under = TestCommand.filesUnder(argument)
                 if under.isEmpty {
-                    Lines.writeError("sable: no .sb files under '\(argument)'\(Platform.newline)")
+                    Lines.fail("no .sb files under '\(argument)'")
                     return TestCommand.badUsage()
                 }
 
@@ -297,8 +291,20 @@ struct TestCommand {
         }
 
         options.harnessArguments.append(contentsOf: parsed.values("harness"))
+
+        // A harness on a device or in a WebAssembly host runs its tests and
+        // says how they went by itself: what this command would do for it is
+        // refused, not left out without a word (#2912).
+        if let target = options.target, target.runsOnDevice, !options.writes, let option = PackageCommand.firstGiven(parsed, TestCommand.followingNames) {
+            return ToolCommands.badUsage("test", "'\(option)' does not go with --target \(target.given): the harness runs there by itself, and only prints how its tests went")
+        }
+
         return none
     }
+
+    /// The options that ask something of the run that this command does, not
+    /// the harness.
+    static let followingNames: String[] = ["timeout", "coverage", "cover", "lcov", "cobertura", "attachments", "json", "junit", "trx", "bless"]
 
     /// The harness's options, flags then those with a value.
     static var harnessOptions: String[] {
@@ -323,13 +329,18 @@ struct TestCommand {
         return written
     }
 
-    /// Every '.sb' file under a directory, in the order .NET's
-    /// Directory.GetFiles gives them, as the path it gives.
+    /// Every '.sb' file under a directory but those in a 'target/' there,
+    /// which a build wrote, in the order .NET's Directory.GetFiles gives
+    /// them, as the path it gives.
     static fn filesUnder(_ directory: String) -> String[] {
         var found: (key: String, path: String)[] = []
         do {
             for try entry in try Directory.glob(directory, "**/*.sb") {
                 let path = entry.path.string ?? ""
+                if TestCommand.isBuilt(path, under: directory) {
+                    continue
+                }
+
                 #if os(windows)
                 found.append((key: path.replacing("/", with: "\\"), path: path))
                 #else
@@ -342,6 +353,13 @@ struct TestCommand {
 
         found.sort(by: { $0.key < $1.key })
         return found.map { $0.path }
+    }
+
+    /// Whether a file under a directory is in a 'target/' there, as 'sable
+    /// fmt' and 'sable lint' leave them out (FmtCommand.walk).
+    static fn isBuilt(_ path: String, under directory: String) -> Bool {
+        let relative = Path.relative(NativeBuild.fullPath(path), to: NativeBuild.fullPath(directory)) ?? path
+        return Path.directory(relative).replacing("\\", with: "/").split(separator: '/').contains { $0 == "target" }
     }
 
     /// What '--cover' names, as the prefix of the names the library's files
@@ -367,7 +385,7 @@ struct TestCommand {
         let named = parts.isEmpty ? "" : parts[0]
         let known = Library.moduleNames().contains(named) && named.hasPrefix("Sable")
         if !known || parts.count > 2 || (parts.count == 2 && !parts[1].hasSuffix(".sb")) {
-            Lines.writeError("sable: --cover: '\(named)' is not a module of the standard library, or a file of one\(Platform.newline)")
+            Lines.fail("--cover: '\(named)' is not a module of the standard library, or a file of one")
             return none
         }
 
@@ -379,7 +397,7 @@ struct TestCommand {
     static fn runFiles(_ options: TestOptions) -> Int {
         for file in options.files {
             if !File.exists(file) {
-                Lines.writeError("sable: no such file '\(file)'\(Platform.newline)")
+                Lines.fail("no such file '\(file)'")
                 return 1
             }
         }
@@ -476,7 +494,7 @@ struct TestCommand {
 
         let trees = try PackageBuilder.testProgram(graph, member.name, generated, optimize: options.optimize)
         if trees.isEmpty {
-            BuildCommand.fail("sable: \(TestCommand.nothingToTest(member))")
+            Lines.fail("\(TestCommand.nothingToTest(member))")
             return .Done(1)
         }
 
@@ -560,7 +578,7 @@ struct TestCommand {
         let target = options.target ?? NativeTarget.host
         // A harness written over one of its own files (#2893).
         if let output = options.output, let refusal = OutputFiles.refusal(output, OutputFiles.sources(trees.filter { own.contains($0.path) })) {
-            Lines.writeError("sable: \(refusal)\(Platform.newline)")
+            Lines.fail("\(refusal)")
             return .Done(1)
         }
 
@@ -631,7 +649,7 @@ struct TestCommand {
 
             if options.emitsIr {
                 if (try? File.write(executable, result.llvmIr!)) == none {
-                    Lines.writeError("sable: cannot write '\(executable)'\(Platform.newline)")
+                    Lines.fail("cannot write '\(executable)'")
                     return .Done(1)
                 }
 
@@ -646,7 +664,7 @@ struct TestCommand {
 
             if let problem = NativeBuild.missingRuntimeCompiler(native) {
                 _ = compiler?.pool.finish()
-                Lines.writeError("sable: \(problem)\(Platform.newline)")
+                Lines.fail("\(problem)")
                 return .Done(1)
             }
 
@@ -670,8 +688,10 @@ struct TestCommand {
             }
 
             if !build.succeeded {
-                Lines.writeError(build.setup ? "sable: \(build.output)\(Platform.newline)" : "internal error: the native build failed:\(Platform.newline)")
-                if !build.setup {
+                if build.setup {
+                    Lines.fail(build.output)
+                } else {
+                    Lines.error("internal error: the native build failed:")
                     Lines.writeError(build.output)
                 }
 
@@ -786,7 +806,7 @@ struct TestCommand {
 
         // Each test process appends its counts to one file, which is then read.
         guard let place = try? Scratch.directory(startingWith: "sable-coverage-") else {
-            BuildCommand.fail("sable: cannot make a temporary directory in '\(Environment.temporaryDirectory)'")
+            Lines.fail("cannot make a temporary directory in '\(Environment.temporaryDirectory)'")
             return 1
         }
 
@@ -809,7 +829,7 @@ struct TestCommand {
     /// and the functions named.
     static fn emit(_ options: TestOptions, _ executable: String, _ built: HarnessResult, _ native: NativeOptions) -> Int {
         if !TestCommand.runsHere(native.targetOrHost) || native.targetOrHost.runsOnDevice {
-            Lines.writeError("sable: which tests are chosen is the harness's to say, and this machine does not run one for \(native.targetOrHost.given): name them by --function alone\(Platform.newline)")
+            Lines.fail("which tests are chosen is the harness's to say, and this machine does not run one for \(native.targetOrHost.given): name them by --function alone")
             return 1
         }
 
@@ -830,8 +850,9 @@ struct TestCommand {
     }
 
     static fn execute(_ executable: String, _ options: TestOptions, _ environment: (String, String)[]) -> Int {
-        if TestRunner.handles(options.harnessArguments) {
+        if TestRunner.handles(options.harnessArguments, followed: options.events || !options.reports.isEmpty || options.timeout != none) {
             var settings = TestSettings(jobs: options.jobs, timeout: options.timeout, timeoutText: options.timeoutText, environment: environment)
+            settings.inProcess = options.harnessArguments.contains("--in-process")
             TestCommand.reporting(&settings, options)
             return TestRunner.run(executable, options.harnessArguments, settings, cases: options.cases)
         }
@@ -844,19 +865,34 @@ struct TestCommand {
         // are not.
         let apart = TestCommand.runCases(options)
         let arguments = options.harnessArguments
+
+        // The tests of one process say themselves how they did, and the
+        // harness says here that it came to the end of them.
+        let runs = arguments.contains("--in-process") && !arguments.contains(where: { $0 == "--list" || $0 == "--describe" })
+        let place = runs ? (try? Scratch.directory(startingWith: "sable-test-")) : none
+        defer {
+            _ = try? place?.remove()
+        }
+
+        let ended = place.map { Path.join("\($0.path)", "ended") }
         do {
             let status = try Thread.blockOn {
-                var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(arguments)
-                for (name, value) in environment {
-                    command = command.environment(name, value)
+                var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(arguments).environment(environment)
+                if let path = ended {
+                    command = command.environment("SABLE_TEST_ENDED", path)
                 }
 
                 return try await command.status()
             }
 
+            if status.shellStatus == 0, let path = ended, !File.exists(path) {
+                Lines.fail("the tests did not come to their end: a test ended their process, with status 0")
+                return 1
+            }
+
             return status.shellStatus > apart ? status.shellStatus : apart
         } catch {
-            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+            Lines.fail("cannot run '\(executable)': \(error)")
             return 1
         }
     }

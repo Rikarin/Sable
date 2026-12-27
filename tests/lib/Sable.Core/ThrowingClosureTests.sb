@@ -1,0 +1,210 @@
+module ThrowingClosureTests
+
+// What an array, a dictionary, an optional or an outcome is after a closure
+// it called has thrown, and that the error comes through (#3169, #3175,
+// #3210): PanickedClosureTests.sb, of an error. A closure that does not
+// throw needs no 'try', as every other test of these members shows. Run with
+//     tools/stdlib-coverage.sh Sable.Core
+
+import Sable.Testing
+
+@derive(Equatable)
+enum Halt: Error {
+    Here
+}
+
+/// Throws where the number is the one asked for.
+fn unless<T>(_ value: Int, is refused: Int, _ result: T) throws -> T {
+    if value == refused {
+        throw Halt.Here
+    }
+
+    return result
+}
+
+class Box {
+    let value: Int
+
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+fn boxes(_ count: Int) -> Box[] {
+    return (0..<count).map { Box($0) }
+}
+
+// ---- Arrays ------------------------------------------------------------------
+
+@test
+fn anArrayHasEachElementOnceAfterItsClosureThrows() {
+    var xs = boxes(9)
+    expectThrows(Halt.Here) { try xs.removeAll(where: { try unless($0.value, is: 6, $0.value % 2 == 0) }) }
+    expect(xs.map { $0.value }.sorted() == [0, 1, 2, 3, 4, 5, 6, 7, 8])
+
+    xs = boxes(9)
+    expectThrows(Halt.Here) { try xs.retain(where: { try unless($0.value, is: 6, $0.value % 2 == 0) }) }
+    expect(xs.map { $0.value }.sorted() == [0, 1, 2, 3, 4, 5, 6, 7, 8])
+
+    xs = boxes(9)
+    expectThrows(Halt.Here) { _ = try xs.partition(by: { try unless($0.value, is: 4, $0.value % 2 == 0) }) }
+    expect(xs.map { $0.value }.sorted() == [0, 1, 2, 3, 4, 5, 6, 7, 8])
+    expectNoThrow { try xs.removeAll(where: { try unless($0.value, is: 9, $0.value > 2) }) }
+    expect(xs.map { $0.value }.sorted() == [0, 1, 2])
+}
+
+@test
+fn whatOnlyLooksAtAnArrayThrowsWhatItsClosureThrows() {
+    let xs = [1, 2, 3, 4, 5]
+    expectThrows(Halt.Here) { _ = try xs.isSorted(by: { try unless($0, is: 3, $0 < $1) }) }
+    expectThrows(Halt.Here) { _ = try xs.partitionPoint(where: { try unless($0, is: 3, $0 < 3) }) }
+    expectThrows(Halt.Here) { _ = try xs.binarySearch(by: { try unless($0, is: 3, $0.compare(3)) }) }
+    expectThrows(Halt.Here) { _ = try xs.binarySearch(forKey: 3, by: { try unless($0, is: 3, $0) }) }
+    expectThrows(Halt.Here) { _ = try xs.split(where: { try unless($0, is: 3, $0 == 2) }) }
+    expectThrows(Halt.Here) { _ = try xs.trimmed(where: { try unless($0, is: 1, $0 > 3) }) }
+    expectThrows(Halt.Here) { _ = try xs.trimmedStart(where: { try unless($0, is: 3, true) }) }
+    expectThrows(Halt.Here) { _ = try xs.trimmedEnd(where: { try unless($0, is: 3, true) }) }
+}
+
+@test
+fn aLendOfForeignMemoryEndsWhereItsBodyThrows() {
+    unsafe {
+        let memory = RawPtr<I32>.allocate(count: 2)
+        memory.initialize(repeating: 7, count: 2)
+        var kept: I32[] = []
+        expectThrows(Halt.Here) {
+            try unsafe {
+                try withForeignArray(memory, count: 2) { (xs: inout I32[]) throws in
+                    xs[0] = 1
+                    kept = xs
+                    throw Halt.Here
+                }
+            }
+        }
+
+        // What it kept is a copy, made as the lend ended.
+        memory.store(0, at: 1)
+        expect(memory.load(at: 0) == 1 && kept == [1, 7])
+        memory.deallocate()
+    }
+}
+
+// ---- Dictionaries ------------------------------------------------------------
+
+/// 0 to 8, each with its square, the 3 taken out and put back.
+fn squares() -> [Int: Int] {
+    var made: [Int: Int] = [:]
+    for i in 0..<9 {
+        made[i] = i * i
+    }
+
+    made.remove(3)
+    made[3] = 9
+    return made
+}
+
+/// Whether the dictionary is one: each key it goes through found, and no
+/// other, and one that can still be added to and taken from.
+fn isWhole(_ given: [Int: Int], _ keys: Int[]) -> Bool {
+    var tried = given
+    var gone: Int[] = []
+    for (key, value) in given {
+        if given[key] != value {
+            return false
+        }
+
+        gone.append(key)
+    }
+
+    for key in keys {
+        if tried.remove(key) == none {
+            return false
+        }
+    }
+
+    tried[100] = 1
+    return gone.sorted() == keys && tried.count == 1 && tried[100] == 1
+}
+
+@test
+fn aDictionaryIsWholeAfterItsClosureThrows() {
+    let all = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    var held = squares()
+    expectThrows(Halt.Here) { try held.retain(where: { (key, value) in try unless(key, is: 6, key % 2 == 0) }) }
+    // 3 was put back in its hole, before 6.
+    expect(isWhole(held, [0, 2, 4, 6, 7, 8]))
+
+    held = squares()
+    expectThrows(Halt.Here) { _ = try held.orInsertWith(20) { try unless(1, is: 1, 1) } }
+    expect(isWhole(held, all))
+
+    expectThrows(Halt.Here) { _ = try held.modify(5) { (value: inout Int) throws in
+        value += 1
+        throw Halt.Here
+    } }
+
+    expect(held[5] == 26 && isWhole(held, all))
+    expectThrows(Halt.Here) { try held.modify(20, default: 3) { (value: inout Int) throws in
+        throw Halt.Here
+    } }
+
+    expect(held[20] == 3 && isWhole(held, [0, 1, 2, 3, 4, 5, 6, 7, 8, 20]))
+
+    held = squares()
+    let more = [30: 1, 1: 10, 31: 1, 2: 20, 32: 1]
+    expectThrows(Halt.Here) { try held.merge(more, uniquingKeysWith: { try unless($1, is: 20, $0 + $1) }) }
+    expect(held[1] == 11 && held[2] == 4 && held[30] == 1 && held[32] == none)
+    held.remove(30)
+    held.remove(31)
+    expect(isWhole(held, all))
+}
+
+@test
+fn whatMakesADictionaryThrowsWhatItsClosureThrows() {
+    let held = squares()
+    let pairs = [(1, 1), (2, 2), (1, 3)]
+    expectThrows(Halt.Here) { _ = try Dictionary(pairs, uniquingKeysWith: { try unless($1, is: 3, $0) }) }
+    expectThrows(Halt.Here) { _ = try Dictionary(grouping: [1, 2, 3], by: { try unless($0, is: 2, $0) }) }
+    expectThrows(Halt.Here) { _ = try held.merging([1: 5], uniquingKeysWith: { try unless($1, is: 5, $0) }) }
+    expectThrows(Halt.Here) { _ = try held.mapValues { try unless($0, is: 16, "\($0)") } }
+    expectThrows(Halt.Here) { _ = try held.compactMapValues { try unless($0, is: 16, $0 as Int?) } }
+    expectThrows(Halt.Here) { _ = try held.filter { (key, value) in try unless(key, is: 4, true) } }
+    expect(isWhole(held, [0, 1, 2, 3, 4, 5, 6, 7, 8]))
+}
+
+// ---- Optional and Outcome ----------------------------------------------------
+
+@test
+fn anOptionalThrowsWhatItsClosureThrows() {
+    let one: Int? = 1
+    let nothing: Int? = none
+    expectThrows(Halt.Here) { _ = try one.map { try unless($0, is: 1, "a") } }
+    expectThrows(Halt.Here) { _ = try one.flatMap { try unless($0, is: 1, "a" as String?) } }
+    expectThrows(Halt.Here) { _ = try one.filter { try unless($0, is: 1, true) } }
+    expectThrows(Halt.Here) { _ = try nothing.unwrap(orElse: { try unless(1, is: 1, 2) }) }
+    // Not called, nothing is thrown.
+    expectNoThrow {
+        expect((try nothing.map { try unless($0, is: $0, "a") }) == none)
+        expect((try one.unwrap(orElse: { try unless(1, is: 1, 2) })) == 1)
+    }
+}
+
+@test
+fn anOutcomeThrowsWhatItsClosureThrows() {
+    let good: Outcome<Int, String> = .Ok(1)
+    let bad: Outcome<Int, String> = .Err("no")
+    expectThrows(Halt.Here) { _ = try good.map { try unless($0, is: 1, "a") } }
+    expectThrows(Halt.Here) { _ = try good.flatMap { try unless($0, is: 1, .Ok(2) as Outcome<Int, String>) } }
+    expectThrows(Halt.Here) { _ = try bad.mapError { try unless($0.count, is: 2, 1) } }
+    expectThrows(Halt.Here) { _ = try bad.unwrap(orElse: { try unless($0.count, is: 2, 1) }) }
+    expectNoThrow {
+        expect((try bad.map { try unless($0, is: $0, 2) }) == .Err("no"))
+        expect((try good.mapError { try unless($0.count, is: 2, "x") }) == .Ok(1))
+    }
+
+    // With no 'try', closures that do not throw.
+    expect(good.map { $0 + 1 } == .Ok(2) && bad.mapError { $0.count } == .Err(2))
+    expect(good.flatMap { (value) -> Outcome<Int, String> in .Ok(value + 2) } == .Ok(3) && bad.unwrap(orElse: { $0.count }) == 2)
+    let one: Int? = 1
+    expect(one.map { $0 + 1 } == 2 && one.flatMap { $0 + 2 } == 3 && one.filter { $0 > 1 } == none)
+}

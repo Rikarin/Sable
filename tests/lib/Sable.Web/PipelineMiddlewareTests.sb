@@ -253,7 +253,7 @@ fn requestsPastTheirLimitAreAnswered504() async throws {
     expect((await call(plain, .get, "/")).status == .ok)
     let middleware = RequestTimeoutMiddleware(options, clock: clock)
     let context = RequestContext(HttpServerRequest(.get, "/"))
-    expect(middleware.timeout(for: context) == Duration.seconds(2))
+    expect(try middleware.timeout(for: context) == Duration.seconds(2))
 }
 
 @test
@@ -1581,4 +1581,38 @@ fn oneThatWaitsForAPageMayGo() async throws {
     for one in many {
         await one.value
     }
+}
+
+// ---- A time limit that is none ---------------------------------------------------------
+
+@test(arguments: ["5s", "", "0", "-1", "1.5"])
+fn aTimeLimitThatIsNoNumberIsAnErrorOfTheEndpoint(_ text: String) async throws {
+    let wrong = RouteError.InvalidTimeout("/api/slow/{id}", text)
+    let app = WebApplication()
+    app.use(RequestTimeoutMiddleware(RequestTimeoutOptions()))
+    app.group("/api").with(RequestTimeoutMiddleware.timeoutKey, text).get("/slow/{id}") { () in "done" }
+    // Before it serves anything.
+    await expectThrows(wrong) { try await app.run() }
+    expectThrows(wrong) { _ = try app.routes() }
+    expect((await app.handle(HttpServerRequest(.get, "/api/slow/1"))).status == .internalServerError)
+    expect(wrong.description() == "the endpoint '/api/slow/{id}' has a time limit of '\(text)', which is neither a number of milliseconds, one or more, nor 'disabled'")
+}
+
+@test
+fn aTimeLimitUnderAMillisecondIsAnError() {
+    let app = WebApplication()
+    app.get("/") { () in "done" }.withRequestTimeout(.microseconds(500))
+    expectThrows(RouteError.InvalidTimeout("/", "0")) { _ = try app.routes() }
+}
+
+// Said of an endpoint once its application's routes were made.
+@test
+fn aTimeLimitChangedLaterIsNotTakenForAnother() async throws {
+    let app = WebApplication()
+    app.use(RequestTimeoutMiddleware(RequestTimeoutOptions()))
+    let endpoint = app.get("/") { () in "done" }
+    _ = try app.routes()
+    expect((await app.handle(HttpServerRequest(.get, "/"))).status == .ok)
+    endpoint.with(RequestTimeoutMiddleware.timeoutKey, "soon")
+    expect((await app.handle(HttpServerRequest(.get, "/"))).status == .internalServerError)
 }

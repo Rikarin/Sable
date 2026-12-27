@@ -505,6 +505,45 @@ fn aUserRootGivesAChildBringsItsOwnGroup() async throws {
     assertEqual(try await said(sh("id -u; id -G").stdout(.Piped).userId(2_000_000_000).groupId(65534)), "2000000000\n65534")
 }
 
+#if os(linux)
+// Run again as a program that is not root and yet may change its user, by the
+// capabilities alone: this user's, or nobody's where that is root, and in a
+// second group ('adm', 4) that no child of another user is to have (#6324).
+@test(arguments: ["+setuid,+setgid", "+setuid"], skip(if: interpreted(), "the interpreter is no program to run again"))
+fn aUserGivenByACapabilityBringsItsOwnGroup(_ capabilities: String) async throws {
+    let user = try await said(sh("id -u").stdout(.Piped))
+    let daemon = try await said(sh("id -u daemon").stdout(.Piped))
+    let group = try await said(sh("id -g daemon").stdout(.Piped))
+    if Environment.variable("SABLE_TEST_CAPABILITIES") == capabilities {
+        let mine = try await said(sh("id -G").stdout(.Piped))
+        expect(mine.split(" ").contains("4"), "\(mine)")
+        assertEqual(try await said(sh("id -G").stdout(.Piped).userId(user.toInt()!)), mine)
+        if capabilities == "+setuid" {
+            expectThrows(saying: ProcessError.PermissionDenied(program: "true").description()) { _ = try Command("true").userId(daemon.toInt()!).spawn() }
+            return
+        }
+
+        let asked = sh("id -u; id -G; grep -E 'Cap(Prm|Eff|Amb)' /proc/self/status | cut -f 2 | sort -u").stdout(.Piped)
+        assertEqual(try await said(asked.userId(daemon.toInt()!)), "\(daemon)\n\(group)\n0000000000000000")
+        assertEqual(try await said(asked.userId(daemon.toInt()!).groupId(65534)), "\(daemon)\n65534\n0000000000000000")
+        return
+    }
+
+    let isRoot = user == "0"
+    let asRoot = isRoot ? Command("env") : Command("sudo").argument("-n")
+    let mayAsk = try? await asRoot.arguments(["setpriv", "--version"]).stdout(.Null).stderr(.Null).status()
+    try skip(if: !(mayAsk?.success ?? false), "no setpriv, or no root without a password to give the capabilities")
+    let main = isRoot ? "65534" : try await said(sh("id -g").stdout(.Piped))
+    let done = try await asRoot
+        .arguments(["setpriv", "--reuid", isRoot ? "65534" : user, "--regid", main, "--groups", "4"])
+        .arguments(["--inh-caps", capabilities, "--ambient-caps", capabilities])
+        .arguments(["env", "SABLE_TEST_CAPABILITIES=\(capabilities)", Runtime.executablePath()])
+        .arguments(["--run-test", "StartTests.aUserGivenByACapabilityBringsItsOwnGroup(\"\(capabilities)\")"])
+        .output()
+    expect(done.succeeded, "\(done.output)\(done.errors)")
+}
+#endif
+
 // Whether this program may raise a process's priority, as the system
 // says when asked to: a shell of its own renices itself to -10 (High's
 // nice is -5, Highest's -10). Root may, and so may another user where the

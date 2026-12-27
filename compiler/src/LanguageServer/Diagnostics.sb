@@ -52,7 +52,8 @@ extension LanguageServer {
     /// are begun at once, each on a thread of its own.
     fn diagnose() {
         let snapshot = workspace.current
-        let documents = documentsInTurn(snapshot)
+        let turn = documentsInTurn(snapshot)
+        let documents = turn.filter { !snapshot.isClosedScript($0.key) }
 
         // Every package the round reaches is built meanwhile, as many at
         // once as the cache builds (the C# awaits them in turn, each built
@@ -153,11 +154,76 @@ extension LanguageServer {
             _ = sendRequest("workspace/diagnostic/refresh", .Null)
         }
 
+        if !diagnoseScripts(snapshot, turn.filter { snapshot.isClosedScript($0.key) }) {
+            return
+        }
+
         due = false
 
         // The library's names, for completion, once the first diagnostics
         // are out of the way (Diagnostics.cs 84).
         _ = libraryReady()
+    }
+
+    /// The end of a round: the scripts that are not open, each a compilation
+    /// of its own (#3140). A folder may have hundreds, so they are analyzed
+    /// one after the other, each once for its text, and its analysis is let
+    /// go when it is reported. False if the round is not over.
+    fn diagnoseScripts(_ snapshot: LspSnapshot, _ scripts: (document: LspDocument, key: String)[]) -> Bool {
+        let waiting = parked.map { $0.snapshot }
+        for (document, key) in scripts {
+            if let previous = reports[key], previous.complete && previous.file === document.file {
+                continue
+            }
+
+            if interrupted {
+                return false
+            }
+
+            var ready: Analysis? = none
+            do {
+                ready = try readyAnalysis(snapshot, key)
+            } catch {
+                continue
+            }
+
+            guard let analysis = ready else {
+                awaitingBuild = true
+                return false
+            }
+
+            if analysis.diagnosticsOf(document.file, givingWayTo: { self.interrupted }) == none {
+                return false
+            }
+
+            if lowersOffTheLoop(analysis) {
+                awaitingLowering = true
+                return false
+            }
+
+            if report(document, analysis, allDiagnostics(analysis, document, waitForChecks: true), true) {
+                scriptsChanged = true
+            }
+
+            forgetScript(key, waiting)
+        }
+
+        // Those a request asked about, and those closed since.
+        for (key, _) in analyses.latest where snapshot.isClosedScript(key) {
+            forgetScript(key, waiting)
+        }
+
+        if pull && refresh && scriptsChanged {
+            _ = sendRequest("workspace/diagnostic/refresh", .Null)
+        }
+
+        scriptsChanged = false
+        return true
+    }
+
+    fn forgetScript(_ key: String, _ waiting: LspSnapshot[]) {
+        analyses.forget(key, for: waiting)
+        analyses.retire(roots.remove(key)?.analysis)
     }
 
     /// The documents a round reports, in its order, each with its package:

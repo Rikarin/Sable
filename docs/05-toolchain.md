@@ -144,7 +144,7 @@ the same answer.
 ```
 sable query definition src/main.sb:7:17     where what is named there is declared
 sable query usages Shapes.Shape.area        every use, in dependent members too
-sable query symbols [pattern] [--file f]    declarations, by the letters of their names
+sable query symbols [pattern] [--file f]    declarations, by the letters of their names, the best first
 sable query type src/main.sb:7:17           its type or signature, and its documentation
 sable query callers total                   each call, and the function it is in
 sable query implementations Shape           what conforms to it, or derives from it
@@ -214,7 +214,9 @@ standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
 events, as `--json -` does (below); `dump`, `interpret`, `lsp` and
 `debug` write what is theirs, as their help says, and `repl` as "A session for
-an editor" below. Each object has a `type`; a
+an editor" below. Each line is there for its reader as it is written, on a pipe
+too. The tool of a package run by its name (`sable <name>`) is built as any
+command builds, and what it writes then is its own. Each object has a `type`; a
 reader passes over a type, and a member, it does not know. What is added —
 a type, a member — is not a breaking change; what is renamed, removed or
 given another meaning is, and is said in the release's notes. The types:
@@ -326,14 +328,16 @@ said again) says all it said then, whatever form that run's messages had.
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,
 which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,
-`test`, `bench`, `fuzz` and `tool` end what they started, remove it, and end as the signal
+`test`, `bench`, `fuzz`, `debug` and `tool` end what they started, remove it, and end as the signal
 ends a program, so that a shell is told so (on Windows with
 `STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
 signal is the program's, which may catch it: `sable run` waits for it, and
 ends by the signal if the program did, else with the program's exit code, also
 where the program was quicker to end than `sable run` to hear the signal
-(#1662); so it is with a tool, a package's command, and a command handed to a
-pinned toolchain (#3023). A
+(#1662); so it is with a tool, a package's command, a command handed to a
+pinned toolchain (#3023), and the debugger of `sable debug`, which stops the
+program for it (#3042). `sable diag trace` ends its trace and writes both files
+(#3045). A
 command that is killed can end nothing itself: what it had started does so
 (#1691). A harness of `sable test` or `sable bench`, and a program of `sable
 run` or `sable tool run`, a package's command (`sable <name>`) and the `sable`
@@ -378,7 +382,7 @@ command is listed when its `executables` names it or the tool is a `.path`
 package. A registry or git tool that names none is left out, though `sable
 <name>` still runs it. Where the workspace or its tools cannot be read, a
 command of `$SABLE_HOME/bin` is not run in the place of one the workspace may
-have: that error is said, and the exit status is 1. A name found nowhere is `sable: no command '<name>'`, as for any
+have: that error is said, and the exit status is 1. A name found nowhere is `error: no command '<name>'`, as for any
 unknown command, followed by where it was looked for.
 
 `PATH` is not looked in. Build scripts refuse `PATH` on purpose (§5.6,
@@ -481,7 +485,9 @@ check` runs the lints, so a lint alone fails `check`, not `build`; the
 manifest's `lints:` makes a lint an error everywhere it runs (§5.2.2). A build that
 reuses what it compiled says that unit's warnings again — kept beside its
 object, and with the build's record — so a second build is denied as the
-first was.
+first was. What a package from a registry or from git warns of in its own code
+is neither shown nor counted, by `build`, `check` and `test` alike: who uses it
+cannot change it. A path dependency's warnings are, as a member's.
 
 `sable test` of a package builds its executables first, as `sable build`
 does and incrementally (`target/dev/`, or `target/release/` with
@@ -613,6 +619,13 @@ was ended from outside, as its status shows after Git Bash's `kill` or
 `timeout`, is not finished too; one that ends in any other way without saying
 how its test did has failed, with its exit status.
 
+`--in-process` runs all of them in one process, one after another, up to the
+first that fails, with the same events, reports and `--timeout`: that a test is
+over its time ends the process, and with it the run. A harness for WASI, the
+browser or a phone runs there by itself, and an option that needs `sable test`
+to follow it (`--junit`, `--trx`, `--json`, `--timeout`, `--coverage`,
+`--attachments`, `--bless`) is refused for such a target.
+
 A run's property tests have the same cases each time, so that it fails for what
 was changed and not by chance. `--seed <n>`, or SABLE_TEST_SEED, makes them of
 another seed, as a failure gives it; `random` chooses one. `--cases-scale <f>`,
@@ -734,7 +747,9 @@ code became and compare it between compilers (#783); a name of no function
 is an error, and in the assembly may be one inlined into each of its callers.
 Names with no filter are printed alone, without the benchmarks. `sable test`
 takes the same `--emit sil|asm` and `--function` for its tests (`sable test
---emit sil --function Shapes.squares`), as its options build them. A function
+--emit sil --function Shapes.squares`), as its options build them, and
+`--emit llvm-ir`, which with `--harness-out` writes the whole harness's IR
+there instead. A function
 of a package that no test or benchmark calls is printed by `sable dump
 sil|ir|asm [-p <member>] --function <name>`, with no file: the package's
 library is compiled at the opt-level given and the functions named kept in it,
@@ -1619,8 +1634,10 @@ layout. `sable add image@0.6` finds the `dependencies:` field of the
 `Package { }` record and appends `.registry("image", "0.6")` to its array
 literal, laid out as the list is: on its own line, indented like the others,
 in a list of lines; after a comma in a list on one line. An entry for the same
-package is replaced where it is; a missing field is added at the end of the
-record. `sable remove` takes the entry out, with its line. When the
+package is replaced where it is, and keeps what it says besides the version, the
+path or the git reference (`features`, `optional`, `when`); a missing field is
+added at the end of the record. A comment on the line of the last entry stays
+there. `sable remove` takes the entry out, with its line. When the
 list is not a literal (computed by a function, or concatenated), `sable add`
 does not guess: it prints the entry to add and the line of the expression that
 builds the list.
@@ -3221,7 +3238,9 @@ its SIL passes (`UnitParts.groups`): runs of its files' parts, the shared
 one in the first, each of about 60,000 SIL instructions, at most 8, so
 that LLVM optimizes and generates them side by side, as `-j` lets it; the
 link's ThinLTO optimizes no more modules at once than `-j` says either, and
-as many as the machine has cores where nothing does.
+as many as the machine has cores where nothing does. A link for Windows uses
+every core whatever `-j` says: lld-link writes the options it is given into
+the PDB, so the number would make two builds of one package differ.
 Whether the SIL passes inline across a unit's files: they do — the inliner
 copies in what the unit has the body of, its own functions from any file
 and the instances of generic ones it uses — and LLVM inlines what is left
@@ -4890,7 +4909,10 @@ each change of the owners with its signature (`changes`), and a client follows
 them. The lock file gains the new keys when it takes such a version. A version
 by any other key is an error of `sable update`, and of every command that
 resolves; so is an entry whose signature does not verify, whether or not the
-package is in the cache already.
+package is in the cache already. A build whose manifests and lock file are as
+they were at the last one keeps that one's resolution, and asks the registry
+nothing (#3106): it builds what the lock file names, each package on disk held
+to its checksum.
 
 Where a package's owner truly is another, or has lost the key, the error is
 right to ask: find out from the owner you know, take the package's

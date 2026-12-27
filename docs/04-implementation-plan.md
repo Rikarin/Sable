@@ -3174,13 +3174,21 @@ merge; the cache has no garbage collection; there is no network registry.
 `sable lsp` (`src/Sable.LanguageServer`, `src/Sable.Driver/Commands/LspCommand.cs`):
 JSON-RPC 2.0 over stdio with `Content-Length` framing, System.Text.Json and
 nothing else. The workspace is the open documents plus the `.sb` files under
-the root (less `target/`, `vendor/` and hidden directories). Each package
+the root. Directories named `bin`, `obj`, `target`, `vendor` or
+`node_modules` and hidden ones are left out, but not in a package's `src/`,
+`tests/` and `benches/`, which a build compiles whole (`src/bin/`), nor where
+a workspace lists its member or a manifest an executable (#3195). A link to a
+directory is followed once, and never to one above it (#3087). Each package
 under the root — found by its manifest, `package.sb` or `workspace.sb`, and
 resolved as `sable check` resolves it — is a compilation of its own: its
 files, parsed with the features it is built with by default, and every
 library file of every package it depends on (path, registry or vendored,
-with theirs), so the members of a workspace are compiled apart. Files in no
-package are one loose program, as before. Each compilation has the library
+with theirs), so the members of a workspace are compiled apart. A script,
+a file in no package that has top-level statements, is a compilation of its
+own, as `sable run` compiles it (#3140); the other files in no package, and
+those of a package whose manifest cannot be read, are one loose program.
+Scripts nobody opened are analyzed one at a time, after everything else, and
+their analyses are not kept. Each compilation has the library
 modules its trees import (the library's trees are shared, parsed once). A
 change to a manifest or to `sable.lock` reads the packages again. Edits are incremental
 (`TextDocumentSyncKind.Incremental`) and reparsed by the incremental parser;
@@ -3212,10 +3220,12 @@ member at a time.
   nobody opened.
 - Formatting the document, a range (its lines, and any the formatter joins to
   them) and on typing `}` (what it closes); a file with a syntax error has its
-  whole top-level declarations without one formatted. A place in the text is
+  whole top-level declarations without one, and that lack no token, formatted.
+  A place in the text is
   matched to one in the formatted text by the non-whitespace characters before
   it, which formatting keeps.
-- Hover (signature, container, doc comment; an expression's type; like a
+- Hover (the declaration as written but for its body, as `sable doc` writes
+  it, container, doc comment; an expression's type; like a
   completion, bound speculatively against the newest compilation), definition
   (into a copy of the library file when it lands there), references (a
   parameter whose label is its name is also named by each argument's label, in
@@ -3224,19 +3234,29 @@ member at a time.
   meets it, declarations included; work done progress where the request has
   a `workDoneToken`), rename
   with `prepareRename` (refused for anything the library or the compiler
-  declares, and for keywords), document symbols, signature help.
+  declares, and for keywords; the word of an `if let x`, `[x]` or `[weak x]`,
+  which reads one variable and declares another, keeps the other's name:
+  `if let x = new`; the name in code an `#if` leaves out is offered to be
+  confirmed, or the files that have it are named), document symbols,
+  signature help (the parameter is that of the argument the caret is in, by
+  its label or its place; while the call is to no function, of the first that
+  takes what is written).
 - Declaration (the definition), type definition (through optionals,
   references and arrays; of a name declared with its type written, the type
-  written), implementation (the workspace's types conforming to a
-  protocol or inheriting from a class, however indirectly, and their members
-  of a requirement's name), document highlights (the declaration as a write),
-  workspace symbols (syntax alone, by the query's letters in order), folding
+  written), implementation (the types conforming to a protocol or inheriting
+  from a class, however indirectly, and the members that meet a requirement or
+  override a member; like references, subtypes and callers, in every package
+  of the workspace that compiles the declaration), document highlights (the declaration as a write),
+  workspace symbols (syntax alone, by the query's letters in order: the whole
+  name first, then its start, the start of a word in it, anywhere in it, and
+  scattered letters; what is before a `.` is of what it is in), folding
   ranges (brackets over several lines, runs of imports and of comments),
   selection ranges (the token, then each node around it), semantic tokens
   (full and range: types by kind, parameters, locals, fields, cases,
   functions and methods; declaration, readonly, static and library
   modifiers), call hierarchy (callers by the references' enclosing members,
-  callees by the bound calls; an item the standard library declares has
+  callees by the bound calls, for functions, initializers, computed properties,
+  subscripts and operators; an item the standard library declares has
   `library: true` in its `data` and says so in its detail) and type hierarchy (supertypes from the
   declaration, conforming extensions and `@derive`; subtypes in the
   workspace). Quick fixes for the lints: what each message suggests (`_` before
@@ -3249,7 +3269,7 @@ member at a time.
   call's parameter has. `source.fixAll` and the `sable.fixAll` command
   (`workspace/executeCommand`, applied through `workspace/applyEdit`) take
   every first fix at once. Code lenses count each type's and function's
-  references (resolved when shown; `sable.showReferences` is the client's
+  references in the workspace (resolved when shown; `sable.showReferences` is the client's
   command that lists them), and document links take an import to its
   module's first file and a URL in a comment to its page.
   `completionItem/resolve` adds a symbol's doc comment to the item shown.
@@ -3259,12 +3279,18 @@ member at a time.
   file does not import gives comes last, with the import), the
   names in scope — locals declared before the caret, parameters, the enclosing
   types' members, the module, imports, `Sable.Core` — and keywords; module
-  names after `import`. A function is written as a call with a placeholder per
-  argument, under its label, for a client that takes snippets. At the start of
-  an argument, the labels the call's parameters take come first. After a bare
-  `.`, the cases and statics of the type the context wants (a parameter's, an
-  annotated declaration's, an assignment's or comparison's other side, the
-  function's result). A public name of another module of the compilation that
+  names after `import`, and what a module declares after its name or alias and
+  in an import's braces; a tuple's elements. After a declaration's modifiers and
+  attributes, what else begins one; after a value or a block on its line, only
+  what goes on from it (`as`, `is`, `else`, `catch`, `in`, `where`); in a
+  comment or a string's text, nothing. A function is written as a call with a
+  placeholder per argument, under its label, for a client that takes snippets.
+  At the start of an argument, the labels the call's parameters take come
+  first. After a bare
+  `.`, the cases and statics of the type wanted there, which the binder keeps
+  for the place as it binds it (`SemanticModel.wantedTypes`): what a pattern is
+  matched with, a declaration's, a result's, an element's, a parameter's of
+  each function tried. A public name of another module of the compilation that
   the file does not import is offered with the `import` it needs, and so is
   one of a library module nothing imports yet (every library module is
   compiled once, in the background, for its names; until then a list of
@@ -3318,11 +3344,14 @@ member at a time.
   `initializationOptions` say `prompts`.
 
   No edit is given untried: the plan is made into new texts, the packages it
-  reaches are compiled with them, and it is refused where there is a new
+  reaches are compiled with them, the files it changes are lowered for the
+  checks of moves and references, and it is refused where there is a new
   error, where a name in what it changed or moved would name another
   declaration than it did, a closure's `$0` among them, where a literal, a
   closure or a local would be of another type, where a comment would be lost,
-  or where a doc example that mentions what changed no longer compiles.
+  or where a doc example that mentions what changed no longer compiles. A
+  package of more than a megabyte is lowered only where a member written has
+  an `&`, a value that cannot be copied, a reference or a slice.
 
   That compares names and types, not what happens when. So a refactoring that
   writes an expression elsewhere first asks what evaluating it may do and what
@@ -3332,6 +3361,21 @@ member at a time.
   taken out of its `try?`. A call is taken to do anything, but to a variable
   that nothing outside the function holds. An arithmetic operator that ends
   the program is not looked for.
+
+  What is written elsewhere takes with it what it needs there (#3112, #3137,
+  #3145, #3152, #3153, #3197). A declaration goes with the comments right
+  above it and with the `#if` it is under, and a parameter or an argument with
+  the comments beside it: behind it on its line, or before it. Only the
+  editor's target is compiled, so what would be wrong for another alone is
+  refused by how it is written: a protocol, an initializer or an equality that
+  would name a member under an `#if` everywhere, a selection of a part of one.
+  A type is written as its place names it, `Outer.Kind` or `Main.Kind` where
+  `Kind` is none or another. A function made of statements is `unsafe`, on the
+  main actor and `nonisolated` as the member is, and keeps `@escaping` for its
+  parameters. New lines end as the document's do, and are indented by tabs
+  where those are; formatting a range or on type leaves the ends of lines
+  alone too, where formatting the whole document writes line feeds, as
+  `sable fmt` does.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred
@@ -3358,8 +3402,9 @@ the newest compilation there is. Only a member the newest compilation does not
 have — one being written from scratch — waits for a new compilation. Hover
 binds the member under the cursor the same way. References and rename, after
 edits inside members' bodies only, answer from an older compilation — the one
-with the most files already bound — with each edited member bound again
-speculatively and the rest of its file moved by the edits (a body cannot
+with the most files already bound — with each edited body bound again
+speculatively and the rest of its file, the signature of the edited member
+too, moved by the edits (a body cannot
 change what anything outside it means); any other edit waits for a
 compilation of exactly the current text.
 `tools/lsp-bench.py` writes a 205,180-line project (180 files, nine modules
@@ -3386,8 +3431,7 @@ went from 1.6–2.1 s to 0.9–1.2 s, and first diagnostics from about 3.5 s to
 1.9–2.4 s, measured back to back under the same load. Unloaded figures are
 still to be taken again.
 
-Deferred: diagnostics for files that are not open; completion of argument
-labels, implicit members (`.Case` with no receiver) and snippets; references
+Deferred: diagnostics for files that are not open; references
 to argument labels; root hints when the workspace does not lower to SIL (a
 program with errors, or constructs the lowering does not take yet); code
 actions, semantic tokens, workspace symbols, and watching files the client

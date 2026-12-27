@@ -1761,7 +1761,8 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     by a PING: HttpConnectionOptions.http2PingDelay), both
                     over TCP or a connection the program makes (a Unix
                     socket, a pipe: HttpConnector), and HTTP/3 over
-                    Sable.Net.Quic (to https origins, asked for or offered by Alt-Svc; QPACK
+                    Sable.Net.Quic (to https origins, asked for or offered by Alt-Svc, which
+                    is tried beside the TCP connection there is; QPACK
                     with the static table alone), follows redirects (a request
                     with a secret in its body within its origin alone,
                     HttpRequest.onlySameOriginRedirects; to another origin
@@ -2151,8 +2152,9 @@ Sable.Data          the database provider interface (ADO.NET's
                     SqlState and DataErrorKind, ConnectionString,
                     TransactionOptions; DataSource (pooled on AsyncPool,
                     PoolOptions); TestDriver, scripted, in memory (below)
-Sable.Process       Command (arguments, rawArgument, environment,
-                    directory, streams;
+Sable.Process       Command (program and directory by text or
+                    path, arguments, rawArgument, environment, all of
+                    which can be read back, streams;
                     detached, processGroup, noWindow, userId, groupId,
                     user(_:password:), priority, affinity, terminal; spawn,
                     output, status), Child (piped
@@ -2217,9 +2219,9 @@ Sable.Localization  Fluent resources (FluentResource), ResourceBundle (one
                     locale's, plural and select by Sable.Globalization),
                     Localizer (fallback chains; embedded or loaded from a
                     directory), LocalizedString, RequestLocalization
-                    (query, cookie, Accept-Language) and its middleware for
-                    Sable.Web, RequestLocalizationMiddleware; @localizable,
-                    typed accessors checked as the program is compiled
+                    (query, cookie, Accept-Language; its middleware is
+                    Sable.Web.Localization's); @localizable, typed
+                    accessors checked as the program is compiled
 Sable.RateLimiting  RateLimiter: ConcurrencyLimiter, TokenBucketRateLimiter,
                     FixedWindowRateLimiter, SlidingWindowRateLimiter
                     (queues oldest or newest first, cancellation, a
@@ -2278,6 +2280,12 @@ Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
                     what they import, from `grpcFiles()`), and gRPC-Web
                     calls answered in their mode. Not yet: descriptor.proto
                     served by reflection
+Sable.Web.Localization  RequestLocalizationMiddleware: the locale of each
+                    request (Sable.Localization's RequestLocalization), and
+                    the context's localizer and localize
+Sable.Web.Logging   RequestLoggingMiddleware, one event of each request in a
+                    Sable.Logging pipeline, and RequestLogContext, what its
+                    handlers add to it
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1, and the cipher Insecure.Rc4;
                     SHAKE; Hmac, KMAC; Hkdf, CounterKdf (SP 800-108), Pbkdf2,
@@ -2409,8 +2417,7 @@ Sable.Logging       A structured pipeline, Serilog's shape (below):
                     Seq, Elasticsearch, Loki, Splunk, syslog (RFC 5424,
                     UDP and TCP), OTLP, a Sable.Diagnostics LogSink;
                     LogSettings (from a configuration's section, JSON or
-                    TOML); Sable.Hosting's useLogPipeline; Sable.Web's
-                    RequestLoggingMiddleware and RequestLogContext
+                    TOML); Sable.Hosting's useLogPipeline
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -2433,7 +2440,8 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
-Web.Server, Web, Audio, Web.Grpc and Mediator. A core module never imports
+Web.Server, Web, Audio, Web.Grpc, Web.Localization, Web.Logging and
+Mediator. A core module never imports
 an extension, directly or through another (S3239), so a conformance joining
 the two lives in the extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
@@ -2854,9 +2862,16 @@ where
 - `-0.0` and `0.0` stay level, as they are equal.
 
 An optional, an `Outcome`, an array, a `Reverse` (which puts NaNs first)
-and a `Prioritized` go by the `sortsBefore` of what they hold; a type of the
-program's own, a derived `<` included, goes by its `<` unless it declares
-`sortsBefore` itself.
+and a `Prioritized` go by the `sortsBefore` of what they hold, and so does a
+struct or a union that derives `Comparable`, field by field: the next field
+decides where neither value's goes before the other's. A type that writes its
+own `<` goes by that, unless it declares `sortsBefore` itself.
+
+`<=` and `>=` of all of those are true only where `<` (or `>`) or `==` is, as
+of two floats: `P(x: .nan) <= P(x: 1.0)` is false. The derive writes the
+three members (`sortsBefore`, `<=`, `>=`) only for a type that may hold a
+float, itself or in what its fields hold, or that has a field of a type
+parameter; for another, `Comparable`'s own are right.
 
 | What | By |
 |---|---|
@@ -4045,7 +4060,9 @@ added to the 31st of January is clamped to the end of February. A local
 time that a zone's clocks skip or show twice is made a moment by an
 explicit `Disambiguation` (compatible, earlier, later; or
 `zonedStrictly`, which throws), and `TimeZone.offsets(for:)` says which
-it is (`AmbiguousOffset`).
+it is (`AmbiguousOffset`). A time is rounded and truncated to a unit as a
+`Duration` is, the unit one that a day is a whole number of, counted from the
+local midnight.
 
 **`DateTime` is renamed `UtcDateTime`.** Beside four other date-and-time
 types, a bare `DateTime` reads as the general one, which in .NET it is
@@ -4091,6 +4108,13 @@ the user's "Country or region"), else, where there is no data or its
 clocks keep standard time all year, the rule they keep this year, as a
 POSIX rule that is also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`.
 
+A zone found, by the id asked for, and the system's are read once and kept
+for the process (`TimeZone+Cache.sb`), as .NET keeps them. A program that
+runs on sees a system set to another zone, or a database updated, after
+`TimeZone.clearCache()`; one that sets or removes an environment variable
+itself (`TZ`, `TZDIR`) sees it at once. An id that is not found is not
+kept, and of those found, which may be a text's from anywhere, 1,024 at most.
+
 **Windows' zone ids.** Windows names a zone by an id of its own ("Central
 Europe Standard Time"), one for each rule its registry keeps, which several
 IANA zones share. `TimeZone.ianaId(ofWindows:territory:)` and
@@ -4121,7 +4145,9 @@ basic and extended, reduced times with a fraction on the last part,
 offset the zone has not is refused, while `Z` and `-00:00` say that the
 local offset is not known, and the zone gives it. The brackets may hold an
 offset (`[+05:30]`, a fixed zone) and, beyond RFC 9557, a POSIX rule, so that
-`parse` reads what `toString()` writes for any zone.
+`parse` reads what `toString()` writes for any zone. The tags after them
+(`[u-ca=iso8601]`) change nothing: one that is not known is passed over, and
+refused where a `!` marks it critical, as is any calendar but ISO 8601's.
 
 ### The file system
 
@@ -4598,7 +4624,9 @@ $row
   stopped, or where the host is not run after all
   (`ApplicationBuilder.onAbandoned`: its build failed, or it was disposed),
   what was logged before there was a pipeline then written to the sinks
-  there were; `RequestLoggingMiddleware` logs one event a request.
+  there were. Sable.Web.Logging's `RequestLoggingMiddleware` logs one event a
+  request: a module of its own, so that a program that logs carries no web
+  server.
 - **What it costs** (`benchmarks/library/log-pipeline-file`, a million
   events of two values through a file sink batching 1,000 at a time):
   638 ms on a loaded 24-core Windows machine, about 1.6 million events a
@@ -4671,11 +4699,14 @@ a reference-counted runtime (#244):
   open, and every thread's stack every few milliseconds into a speedscope
   file: a thread of the program's own takes them while the trace runs
   (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
-  and Linux, a suspension on Windows), keeps their addresses, and names each
-  once as the trace takes them. The trace takes the events and the stacks
+  and Linux, a suspension on Windows), keeps their addresses with the one time
+  the round was taken at, and names each
+  once as the trace takes them. A sample weighs the time to the next round,
+  whatever was asked for: a round is late by what taking it costs. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
-  it leaves what it gave until then written, and the trace says it exited;
-  one that is itself stopped early leaves a trace that ends as the next
+  it leaves what it gave until then written, and the trace says it exited.
+  Ctrl+C ends it as the end of `--duration` does, with both files written; one
+  that is killed leaves a trace that ends as the next
   begins, or once nothing has been taken for a minute;
   an endpoint busy answering another tool costs a sample, and is said to be
   busy, not missing. The samples of threads blocked in a wait are
@@ -5486,7 +5517,8 @@ same rules.
   with no rule before it, `filter` on a rule that is not of each element,
   `message` after `custom` (its closure says it), `message`, `code` or
   `severity` after `use` or `validated` (the rules used say them), and
-  `precisionScale`, `exclusiveBetween` and lengths no value can meet.
+  `precisionScale`, `exclusiveBetween`, lengths, an empty range (`5..<5`) and
+  a `oneOf` of nothing, which no value can meet.
 - **As FluentValidation has it**: `when` after several checks is of all of
   them (`for: .LastOnly` of one), and of the `dependentRules` before it, which
   are run where no check of the field fails: one skipped has not failed. A
@@ -5542,7 +5574,8 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   is not settled. Fluent has one (`.ftl`: messages, terms, attributes,
   comments), parsers in several languages and translation tools that read
   it, and its messages refer to one another and to terms, which a
-  translator needs for grammatical case. The reader is strict where
+  translator needs for grammatical case. A placeable goes on with a
+  pattern at any indentation, the first column too. The reader is strict where
   Fluent's keep junk: a mistake is found as the file is loaded, or built.
 - **The library's plurals.** A number chooses `[one]`, `[few]`, `[many]` by
   `PluralRules` (docs/09) of the bundle's locale, and `NUMBER($n, type:
@@ -5568,7 +5601,9 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   not Fluent are the generator's errors. The generator reads Fluent with a
   scanner of its own, as a generator imports no other module (docs/08 §8.5).
 - **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
-  middleware for a Sable.Web application: it reads the query's `culture`,
+  middleware for a Sable.Web application, in a module of its own,
+  Sable.Web.Localization, so that a program that translates its messages
+  carries no web server. It reads the query's `culture`,
   the `.AspNetCore.Culture` cookie and `Accept-Language` (each may be
   renamed or turned off in its options), asks `RequestLocalization`, and
   leaves the locale and the localizer in the request's context
@@ -5619,7 +5654,29 @@ share one model of who is calling.
   neither met nor not met, and what is undecided is denied: `not` of it is
   undecided too, an "all" is where no part is not met, and an "any" where
   no part is met. So a policy allows only what it would whatever the
-  missing handler had said, and the reason names the requirement.
+  missing handler had said, and the reason names the requirement. A claim of
+  one of a list of values (`Policy.claim(type, in: values)`) is no one's where
+  the list is empty; of any value is `Policy.claim(type)`.
+- **How a user signed in is in the principal**: an `amr` claim
+  (`ClaimType.authenticationMethod`) for each method a `UserManager` was
+  shown, by RFC 8176's names: "pwd"; "hwk" or, of a passkey that is synced,
+  "swk", with "user"; "otp" or "sms"; and "mfa" where they were two factors.
+  A second factor's challenge keeps the first's, signed. So a policy may ask
+  for one:
+
+  ```sable
+  let admins = Policy.role("admin").requireClaim(.authenticationMethod, "mfa")
+  ```
+
+  A `principal(for:)` made again is given those of the one before
+  (`authenticationMethods:`), or it says none.
+- **A role that changes as a user is added to it.** `UserManager.addToRole`
+  looks the role up again once the user is saved: renamed meanwhile, the user
+  has its new name, and deleted, they are out of it again and the call throws
+  `RoleNotFound`. `deleteRole` first saves the role as one being deleted
+  (`Role.isBeingDeleted`, which a store keeps), so that nobody is put in it
+  while its users are taken out; one that failed half way is finished by the
+  same call. `RoleStore.delete` takes the stamp of the role it deletes.
 - **What is not here**: attribute-based (Cedar-style) policies and a
   `BootstrapContext`. The web layer's schemes and middleware, which bind
   the principal and call an authorizer, are `Sable.Web`'s (#102, below).
@@ -5673,6 +5730,12 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
 - **The strategies' errors** are the library's where it has one:
   `TimeoutError` (Sable.Concurrency) for a timeout; `CircuitBreakerError`
   and `RateLimiterRejectedError` are this module's.
+- **A call given up says nothing of the service.** A circuit breaker counts
+  one that was canceled neither as a success nor as a failure, whether it
+  threw a `CancellationError`, `HttpError.Canceled` or, its task canceled, any
+  other error; a half-open circuit's try that is canceled leaves it half
+  open, and the next call tries. `handlesErrors` takes neither of the two for
+  a failure.
 - **Time and chance are given**: waits are on the builder's `Clock` and
   jitter and chaos draw from `withRandom`, so tests run on a `TestClock`
   with fixed numbers.
@@ -6167,7 +6230,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   left out.
   `ActionResult<T>` is a value or another result; a value is written in
   the first of the formats (`ResponseFormat`: JSON, XML) the request's
-  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.
+  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415. A
+  `@produces` of a media type no format writes is an error of the build, and
+  one a convention says of `mapActions` (`ControllerError.UnknownFormat`).
   Asp.Versioning's API versions: a controller's `versions:` and an
   action's `@apiVersion`; the actions of one route and methods are one
   endpoint, whatever each names the route's parameters, which answers by the version the request asks for in its query,
@@ -6247,7 +6312,9 @@ An endpoint (or a group) says what it wants of them by metadata:
 antiforgery token, a rate limit or a time limit and is reached without the
 middleware that checks it is not run: it is answered 500, and the detail
 names the middleware (`EndpointError.Unchecked`); one that allows anonymous
-callers needs no `AuthorizationMiddleware`. A middleware that reads the request otherwise hands
+callers needs no `AuthorizationMiddleware`. A time limit in the metadata that
+is no number of milliseconds, one or more, is an error of the routes, found as
+the application starts (`RouteError.InvalidTimeout`). A middleware that reads the request otherwise hands
 on another (`HttpServerRequest.replacing`, `context.request`).
 
 | Middleware | ASP.NET Core | Secure defaults |
@@ -6339,7 +6406,7 @@ The security review the issue asks for, each point a test of
 | Userinfo | Its `sub` must be the ID token's (OpenID Connect Core §5.3.2), and what the ID token says stands over it. |
 | Clock skew | A token's `exp`, `nbf` and `iat` are held to the scheme's clock, a minute of skew allowed (`JwtValidator.clockSkew`); a cookie's and a correlation's lifetimes are protected with them and read by the scheme's clock, with no skew. |
 | Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. A set past its age is used for an hour more at most (`maximumStaleAge`) while a new one is fetched, so an issuer that is slow stalls no request, and a key it withdrew is not taken for longer. A fetch that failed is tried again after ten seconds. A fetch is no one request's: one given up while it waits ends its own wait, not the fetch. |
-| The provider's URLs | Its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them, which has no redirect to another origin followed. |
+| The provider's URLs | Its issuer's, its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them, which has no redirect to another origin followed. |
 | Tokens elsewhere | A bearer token is read from `Authorization` alone, never from the query; a client certificate from the connection alone, never from a field a proxy could set. |
 | Tampered cookies | A sign-in cookie is AES-256-GCM under a key of the scheme's purposes (`DataProtector`): a changed byte, or a cookie of another scheme or application, is refused. |
 | Sign-ins that must end | A cookie alone is good until it expires. A `SignInValidator` ends one whose user is disabled or whose security stamp changed (`UserManager.validate`); with a store a sign-out, or a sign-in in its place, takes it out of the store, where it is protected as a cookie is, and one renewed meanwhile is not put back. |
@@ -7699,7 +7766,8 @@ never reads what it was moved from (#3131):
   and its children, so it does not invert; one waiting for its group's next
   child, or for the group to end, escalates the group's children, and those
   it adds to the group afterwards; one waiting for an actor escalates the
-  task holding it.
+  task holding it. One escalated as it waits for an actor escalates the
+  holder too, and is handed the actor before those of its old band.
 
 - **A library's own executor** (runtime/executors.c, Sable.Core's
   `LocalExecutor`) runs the tasks started on it where and when the code that

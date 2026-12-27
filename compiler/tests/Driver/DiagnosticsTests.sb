@@ -51,7 +51,8 @@ fn jsonInt(_ value: JsonValue?) -> Int {
 }
 
 /// A speedscope file of samples: each stack from its outermost frame,
-/// named, weighing the interval.
+/// named, weighing the time to the next, and the last what the one before
+/// it does.
 @test
 fn samplesAreWrittenForSpeedscope() {
     let samples = DiagTraceSamples.parse("frame\ta\tmain\nframe\tb\tchurn\nsample\t10\tb\ta\nsample\t20\ta\n")
@@ -79,9 +80,9 @@ fn samplesAreWrittenForSpeedscope() {
         weights.append(jsonInt(weight))
     }
 
-    expect(weights == [1000, 1000], "\(weights)")
+    expect(weights == [10, 10], "\(weights)")
     expect(jsonInt(profile["startValue"]) == 10)
-    expect(jsonInt(profile["endValue"]) == 20)
+    expect(jsonInt(profile["endValue"]) == 30)
 
     // A thread waiting is left out, unless asked for.
     let waiting = DiagTraceSamples.parse("frame\ta\tworker_main + 12\nframe\tc\tpthread_cond_wait + 529\nframe\td\t0x7f42\nsample\t10\td\tc\ta\nsample\t11\ta\n")
@@ -90,6 +91,62 @@ fn samplesAreWrittenForSpeedscope() {
     expect(!waiting.isWaiting(waiting.samples[1]))
     expect((jsonAt(parsedJson(waiting.speedscope(7, 1000, false)), ["profiles", "0", "samples"]) ?? JsonValue.Null).count == 1)
     expect((jsonAt(parsedJson(waiting.speedscope(7, 1000, true)), ["profiles", "0", "samples"]) ?? JsonValue.Null).count == 2)
+}
+
+/// Samples taken at uneven times each weigh the time to the next round,
+/// which is of all the threads: one that ran throughout weighs the whole
+/// trace, whatever interval was asked for, and one that waited in between
+/// nothing for it (#3043).
+@test
+fn aSampleWeighsTheTimeToTheNextRound() {
+    let samples = DiagTraceSamples.parse("""
+        frame\ta\tmain
+        frame\tb\tchurn
+        frame\tc\tpthread_cond_wait
+        sample\t1000\ta
+        sample\t1000\tb
+        sample\t41000\ta
+        sample\t41000\tc\tb
+        sample\t61000\ta
+        sample\t61000\tb
+        sample\t201000\ta
+        sample\t201000\tc\tb
+
+        """)
+    let profile = jsonAt(parsedJson(samples.speedscope(7, 10_000, false)), ["profiles", "0"]) ?? JsonValue.Null
+    let weights = (profile["weights"]?.items ?? []).map { jsonInt($0) }
+    expect(weights == [40_000, 40_000, 20_000, 140_000, 140_000, 140_000], "\(weights)")
+    expect(jsonInt(profile["endValue"]) - jsonInt(profile["startValue"]) == 340_000)
+
+    // 'main' alone: from the first round to the last, and what that stands for.
+    let main = samples.samples.filter { $0.frames == ["a"] }
+    let sum = main.map({ samples.weights(10_000)[$0.microseconds]! }).reduce(0) { $0 + $1 }
+    expect(sum == 340_000)
+
+    expect(samples.keptInstead(of: 10_000) == 66_666)
+    expect(samples.keptInstead(of: 50_000) == none)
+    expect(DiagTraceSamples.parse("sample\t5\ta\n").weights(10_000) == [5: 10_000])
+    expect(DiagCommand.milliseconds(66_666) == "66.6")
+    expect(DiagCommand.milliseconds(10_000) == "10")
+    expect(DiagCommand.milliseconds(50) == "0.05")
+}
+
+/// A thread asleep or waiting on Windows is one that waits, by either name
+/// of the system call it is in (#3044).
+@test
+fn aSystemCallThatWaitsIsKnownByBothItsNames() {
+    let calls = ["DelayExecution", "WaitForSingleObject", "WaitForAlertByThreadId", "RemoveIoCompletion", "ReadFile"]
+    for call in calls {
+        for prefix in ["Nt", "Zw"] {
+            let samples = DiagTraceSamples.parse("frame\ta\tsrv.exe + 0x63d3\nframe\tb\t\(prefix)\(call) + 20\nsample\t10\tb\ta\n")
+            expect(samples.isWaiting(samples.samples[0]), "\(prefix)\(call)")
+        }
+    }
+
+    let asleep = DiagTraceSamples.parse("frame\ta\tsrv.exe + 0x63d3\nframe\tb\tSleepEx + 145\nframe\tc\tRtlDelayExecution + 52\nframe\td\tZwDelayExecution + 20\nsample\t10\td\tc\tb\ta\n")
+    expect(asleep.isWaiting(asleep.samples[0]))
+    let working = DiagTraceSamples.parse("frame\ta\tmain\nframe\tb\tZwQueryPerformanceCounter + 20\nsample\t10\tb\ta\n")
+    expect(!working.isWaiting(working.samples[0]))
 }
 
 /// The trace file holds the events as they came, and each sample of the

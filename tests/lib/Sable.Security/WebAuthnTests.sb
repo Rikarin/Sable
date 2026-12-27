@@ -950,6 +950,9 @@ struct Authenticator {
     // Whether it verifies its user, by a PIN say, or only asks for a touch.
     var verifies: Bool = true
 
+    // Whether its key may be copied to its user's other devices.
+    var syncs: Bool = false
+
     fn coseKey() -> U8[] {
         let point = key.publicKey.bytes
         return WebAuthnTests.coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, .Bytes(value: point[1..<33].toArray())), (-3, .Bytes(value: point[33...].toArray()))])
@@ -960,7 +963,7 @@ struct Authenticator {
 
     fn register(_ options: PasskeyCreationOptions) -> PasskeyRegistration {
         var data = Sha256.hash(utf8: "example.org").bytes
-        data.append(0x45)
+        data.append(syncs ? 0x4D : 0x45)
         data.append(contentsOf: [0, 0, 0, 0])
         data.append(contentsOf: U8[](repeating: 0, count: 16))
         data.append(contentsOf: [0, U8(id.count)])
@@ -975,7 +978,8 @@ struct Authenticator {
         }
 
         var data = Sha256.hash(utf8: "example.org").bytes
-        data.append(verifies ? 0x05 : 0x01)
+        let flags: U8 = verifies ? 0x05 : 0x01
+        data.append(syncs ? flags | 0x08 : flags)
         var counter = U8[](repeating: 0, count: 4)
         counter.writeU32(count, at: 0, endian: .Big)
         data.append(contentsOf: counter)
@@ -1310,7 +1314,7 @@ async fn aPasskeyOfAUserNotVerifiedAsksForTheSecondFactor() throws {
     authenticator.verifies = false
     ada = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
     // It is all there is to ask of a user of no second factor.
-    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    assertEqual(methods(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions()))), ["hwk", "user"])
     let setup = try await users.setUpAuthenticator(try await users.findById(ada.id)!, issuer: "Example")
     let totp = try Totp(secret: setup.secret)
     let enrolled = try await users.enableTwoFactor(setup.user, code: totp.code(at: users.now))
@@ -1325,10 +1329,26 @@ async fn aPasskeyOfAUserNotVerifiedAsksForTheSecondFactor() throws {
     // The passkey's own challenge is used up.
     await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(passkey: captured) }
     assertEqual(try await users.signIn(challenge: challenge, code: "not one"), .Failed)
-    expect(try await users.signIn(challenge: challenge, code: enrolled.codes[0], method: .RecoveryCode).succeeded)
+    assertEqual(methods(try await users.signIn(challenge: challenge, code: enrolled.codes[0], method: .RecoveryCode)), ["hwk", "user", "otp", "mfa"])
     // The same passkey, its user verified, is two.
     authenticator.verifies = true
-    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    assertEqual(methods(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions()))), ["hwk", "user", "mfa"])
+}
+
+// How the one signed in showed who they are.
+fn methods(_ result: SignInResult) -> String[]? {
+    return result.principal?.all(.authenticationMethod).map { $0.value }
+}
+
+// Whoever has a copy of the key has the key: it is no hardware's.
+@test
+async fn aPasskeyThatIsSyncedIsASoftwareKey() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    authenticator.syncs = true
+    _ = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    assertEqual(methods(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions()))), ["swk", "user", "mfa"])
 }
 
 /// What someone else does to a user meanwhile.

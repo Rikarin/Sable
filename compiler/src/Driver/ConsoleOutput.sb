@@ -32,9 +32,10 @@ struct PendingDiagnostic {
     var column: Int = 0
     var rendered: String[] = []
 
-    /// What its text does not say (LibraryGenerators.places): the members
-    /// of a JSON object.
-    var places: String? = none
+    /// Its object, but for 'rendered', and how many lines of its text are
+    /// still to come, where it says so itself (LibraryGenerators.jsonMarker).
+    var object: String? = none
+    var left: Int = 0
 
     init(_ severity: String, _ code: String, _ message: String) {
         self.severity = severity
@@ -79,6 +80,18 @@ final class LineWriter {
         }
     }
 
+    /// An error of several lines, which are one object.
+    fn writeError(_ text: String) {
+        flush()
+        let shown = text.replacing("\r\n", with: "\n")
+        guard let (first, rest) = shown.splitOnce("\n") else {
+            writeLine(shown)
+            return
+        }
+
+        writePlain(String(first), more: "\n" + String(rest))
+    }
+
     fn flush() {
         if !pending.isEmpty {
             let line = String.fromUtf8Lossy(pending)
@@ -100,21 +113,30 @@ final class LineWriter {
         }
 
         if var pendingLine = diagnostic {
+            if pendingLine.object != none {
+                pendingLine.rendered.append(line)
+                pendingLine.left -= 1
+                diagnostic = pendingLine
+                if pendingLine.left <= 0 {
+                    emit(pendingLine)
+                    diagnostic = none
+                }
+
+                return
+            }
+
+            if pendingLine.rendered.count == 1, line.hasPrefix(LibraryGenerators.jsonMarker), let (count, object) = line.trimmingPrefix(LibraryGenerators.jsonMarker).splitOnce(" "), let left = count.toInt() {
+                pendingLine.object = String(object)
+                pendingLine.left = left
+                diagnostic = pendingLine
+                return
+            }
+
             if pendingLine.file == none, let (file, number, column) = JsonMessageWriter.location(line) {
                 pendingLine.file = file
                 pendingLine.line = number
                 pendingLine.column = column
                 pendingLine.rendered.append(line)
-                diagnostic = pendingLine
-                return
-            }
-
-            if line.hasPrefix(LibraryGenerators.jsonMarker) {
-                let object = String(line.trimmingPrefix(LibraryGenerators.jsonMarker))
-                if object.utf8Count > 2 {
-                    pendingLine.places = String(object.dropFirst(1).dropLast(1))
-                }
-
                 diagnostic = pendingLine
                 return
             }
@@ -156,22 +178,7 @@ final class LineWriter {
             return
         }
 
-        let json = JsonLine()
-        json.string("type", "diagnostic")
-        if let (severity, file, number, column, message) = JsonMessageWriter.plain(line) {
-            json.string("severity", severity)
-            json.null("code")
-            json.string("message", message)
-            if let place = file {
-                json.string("file", place)
-                json.number("line", number)
-                if column > 0 {
-                    json.number("column", column)
-                }
-            }
-
-            json.string("rendered", line)
-            LineWriter.writeOut(json.build())
+        if writePlain(line) {
             return
         }
 
@@ -181,18 +188,45 @@ final class LineWriter {
         LineWriter.writeOut(message.build())
     }
 
-    fn emit(_ pendingLine: PendingDiagnostic) {
+    /// The object of an error or a warning with no code, whose message goes
+    /// on with 'more'; false for a line that is none.
+    @discardable
+    fn writePlain(_ line: String, more: String = "") -> Bool {
         let json = JsonLine()
         json.string("type", "diagnostic")
-        json.string("severity", pendingLine.severity)
-        json.string("code", pendingLine.code)
-        json.string("message", pendingLine.message)
-        if let file = pendingLine.file {
-            json.string("file", file)
-            json.number("line", pendingLine.line)
-            json.number("column", pendingLine.column)
-            if let more = pendingLine.places {
-                json.members(more)
+        if let (severity, file, number, column, message) = JsonMessageWriter.plain(line) {
+            json.string("severity", severity)
+            json.null("code")
+            json.string("message", message + more)
+            if let place = file {
+                json.string("file", place)
+                json.number("line", number)
+                if column > 0 {
+                    json.number("column", column)
+                }
+            }
+
+            json.string("rendered", line + more)
+            LineWriter.writeOut(json.build())
+            return true
+        }
+
+        return false
+    }
+
+    fn emit(_ pendingLine: PendingDiagnostic) {
+        let json = JsonLine()
+        if let object = pendingLine.object {
+            json.members(String(object.dropFirst(1).dropLast(1)))
+        } else {
+            json.string("type", "diagnostic")
+            json.string("severity", pendingLine.severity)
+            json.string("code", pendingLine.code)
+            json.string("message", pendingLine.message)
+            if let file = pendingLine.file {
+                json.string("file", file)
+                json.number("line", pendingLine.line)
+                json.number("column", pendingLine.column)
             }
         }
 
@@ -205,10 +239,12 @@ final class LineWriter {
         LineWriter.writeOut(json.build())
     }
 
-    /// A line to the real standard output.
+    /// A line of JSON to the real standard output, for its reader to have at
+    /// once, on a pipe too (#3025).
     static fn writeOut(_ line: String) {
         var stdout = StandardOutput()
         stdout.write(line + Platform.newline)
+        _ = try? Console.flush()
     }
 }
 

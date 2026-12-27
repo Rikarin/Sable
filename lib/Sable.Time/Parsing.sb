@@ -26,6 +26,15 @@ struct IsoDateTime {
     let isOffsetUnknown: Bool
 }
 
+/// What a pair of brackets after a date and time holds.
+struct IsoBracket {
+    let text: Substring
+    let isCritical: Bool
+
+    /// Where it begins, in bytes.
+    let at: Int
+}
+
 /// Steps over a text's bytes: everything a date or a time is written in is
 /// ASCII, but for the minus sign an offset may have.
 struct IsoScanner {
@@ -240,7 +249,7 @@ struct IsoScanner {
     }
 
     /// A time: hh, hh:mm or hh:mm:ss (hhmm, hhmmss), with a fraction of
-    /// the last part.
+    /// the last part; the seconds to 60.
     mutating fn time() throws(ParseError) -> IsoTime {
         let hourAt = at
         let hour = try digits(2)
@@ -288,8 +297,13 @@ struct IsoScanner {
             throw .Invalid(at: position(minuteAt))
         }
 
-        if second > 59 {
+        if second > 60 {
             throw .Invalid(at: position(secondAt))
+        }
+
+        // A leap second, 60, is the last second of its minute.
+        if second == 60 {
+            second = 59
         }
 
         let total = ((hour * 60 + minute) * 60 + second) * 1000000000 + nanos
@@ -339,6 +353,90 @@ struct IsoScanner {
         }
 
         return UtcOffset(seconds: sign * (hours * 3600 + minutes * 60 + seconds))
+    }
+
+    /// The next of the brackets after a date and time (RFC 9557), with
+    /// whether a '!' first says it must be understood.
+    mutating fn bracket() throws(ParseError) -> IsoBracket {
+        try expect('[')
+        let isCritical = isAt('!')
+        skip('!')
+        let start = at
+        while at < count && bytes[at] != 93 {
+            at += 1
+        }
+
+        let end = at
+        try expect(']')
+        return IsoBracket { text: text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)], isCritical: isCritical, at: start }
+    }
+
+    /// The tags after the zone, to the text's end: each a key and values,
+    /// `[u-ca=iso8601]`. One marked critical must be the ISO 8601 calendar's,
+    /// the only one known here, and then no other calendar may be named.
+    mutating fn tags() throws(ParseError) {
+        var calendars = 0
+        var isCalendarCritical = false
+        while !atEnd {
+            let tag = try bracket()
+            let start = tag.at
+            guard let equals = tag.text.firstIndex(of: '=') else {
+                throw .Invalid(at: position(start))
+            }
+
+            try tagKey(from: start, to: equals.utf8Offset)
+            try tagValues(from: equals.utf8Offset + 1, to: at - 1)
+            let isCalendar = tag.text[..<equals] == "u-ca"
+            if tag.isCritical && !(isCalendar && tag.text[tag.text.index(after: equals)...] == "iso8601") {
+                throw .Invalid(at: position(start))
+            }
+
+            if isCalendar {
+                calendars += 1
+                isCalendarCritical = isCalendarCritical || tag.isCritical
+                if calendars > 1 && isCalendarCritical {
+                    throw .Invalid(at: position(start))
+                }
+            }
+        }
+    }
+
+    /// A tag's key: small letters, digits, '-' and '_', a letter or '_' first.
+    fn tagKey(from start: Int, to end: Int) throws(ParseError) {
+        var i = start
+        while i < end {
+            let c = bytes[i]
+            let isFirst = c >= 97 && c <= 122 || c == 95
+            if !isFirst && (i == start || !(c >= 48 && c <= 57 || c == 45)) {
+                throw .Invalid(at: position(i))
+            }
+
+            i += 1
+        }
+
+        if start == end {
+            throw .Invalid(at: position(end))
+        }
+    }
+
+    /// Its values: letters and digits, with a '-' between two.
+    fn tagValues(from start: Int, to end: Int) throws(ParseError) {
+        var isBetween = true
+        var i = start
+        while i < end {
+            let c = bytes[i]
+            let isValue = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+            if !isValue && (c != 45 || isBetween) {
+                throw .Invalid(at: position(i))
+            }
+
+            isBetween = !isValue
+            i += 1
+        }
+
+        if isBetween {
+            throw .Invalid(at: position(end))
+        }
     }
 
     /// A date, then 'T' (or a space) and a time; a date alone its midnight.
@@ -405,16 +503,16 @@ fn parsePattern(_ text: String, _ pattern: String) throws(ParseError) -> Pattern
     var second = 0
     var nanos = 0
     var offset: UtcOffset? = none
-    let tokens = tokenizePattern(custom)
-    var next = 0
+    var pieces = PatternScanner(custom)
+    var following = pieces.next()
     // Whether the point before the 'F's that are next is not there, as
     // 'format' leaves it out where they are empty: nor then are they.
     var pointMissing = false
-    for token in tokens {
-        next += 1
-        let n = token.count
+    while let piece = following {
+        following = pieces.next()
+        let n = piece.count
         let start = at
-        match token.letter {
+        match piece.letter {
             case 'd' => {
                 if n <= 2 {
                     dayAt = at
@@ -478,7 +576,7 @@ fn parsePattern(_ text: String, _ pattern: String) throws(ParseError) -> Pattern
             }
             case 'f', 'F' => {
                 let places = n > 9 ? 9 : n
-                let read = token.letter == 'f' ? places : 0
+                let read = piece.letter == 'f' ? places : 0
                 let before = at
                 let digits = try readNumber(chars, &at, read, places)
                 var scale = 1
@@ -497,27 +595,23 @@ fn parsePattern(_ text: String, _ pattern: String) throws(ParseError) -> Pattern
                 _ = try readName(chars, &at, ["A.D.", "AD"], false)
             }
             case 'K', 'z' => {
-                if at < chars.count && (chars[at] == 'Z' || chars[at] == 'z') && token.letter == 'K' {
+                if at < chars.count && (chars[at] == 'Z' || chars[at] == 'z') && piece.letter == 'K' {
                     at += 1
                     offset = .utc
                 } else if at < chars.count && (chars[at] == '+' || chars[at] == '-') {
-                    offset = try readOffset(chars, &at, token.letter == 'K' ? 3 : n)
-                } else if token.letter == 'z' {
+                    offset = try readOffset(chars, &at, piece.letter == 'K' ? 3 : n)
+                } else if piece.letter == 'z' {
                     throw .Invalid(at: at)
                 }
             }
             case _ => {
-                let literal = token.text.toArray()
-                var i = 0
-                for c in literal {
-                    i += 1
-                    if at >= chars.count || chars[at] != c {
-                        pointMissing = c == '.' && i == literal.count && next < tokens.count && tokens[next].letter == 'F'
-                        if !pointMissing {
-                            throw .Invalid(at: at)
-                        }
-                    } else {
-                        at += 1
+                let c = custom[String.Index(utf8Offset: piece.start)]
+                if at < chars.count && chars[at] == c {
+                    at += 1
+                } else {
+                    pointMissing = c == '.' && following?.letter == 'F'
+                    if !pointMissing {
+                        throw .Invalid(at: at)
                     }
                 }
             }
@@ -622,7 +716,7 @@ fn readOffset(_ chars: Char[:], _ at: inout Int, _ count: Int) throws(ParseError
 }
 
 /// RFC 3339's date-time (§5.6), byte for byte: four, two and two digits,
-/// 'T' (or 't', or a space), two, two and two digits, perhaps '.' and
+/// 'T' (or 't', or a space), two, two and two digits (the seconds to 60), perhaps '.' and
 /// digits, and 'Z' (or 'z') or a sign and hh:mm, the hours to 23.
 fn readRfc3339(_ text: String) throws(ParseError) -> OffsetDateTime {
     var scanner = IsoScanner(text)
@@ -640,7 +734,8 @@ fn readRfc3339(_ text: String) throws(ParseError) -> OffsetDateTime {
     try scanner.expect(':')
     let minute = try scanner.field(0...59)
     try scanner.expect(':')
-    let second = try scanner.field(0...59)
+    // A leap second, 60, is the last second of its minute.
+    let second = try scanner.field(0...60)
     var nanos = 0
     if scanner.isAt('.') {
         scanner.at += 1
@@ -664,7 +759,7 @@ fn readRfc3339(_ text: String) throws(ParseError) -> OffsetDateTime {
     }
 
     try scanner.end()
-    let time = TimeOfDay(nanosecondOfDay: ((hour * 60 + minute) * 60 + second) * 1000000000 + nanos)
+    let time = TimeOfDay(nanosecondOfDay: ((hour * 60 + minute) * 60 + (second == 60 ? 59 : second)) * 1000000000 + nanos)
     return OffsetDateTime(local: LocalDateTime(date: Date(checkedYear: year, month: month, day: day), time: time), offset: UtcOffset(seconds: offset))
 }
 

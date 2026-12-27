@@ -93,6 +93,32 @@ extension SemanticModel {
         return SemanticModel(compilation, tree, member: replacement, original: member, capturePosition: capturePosition)
     }
 
+    /// The model of a member that recorded what is at a position: this one,
+    /// where it was made for it, else one bound for it.
+    fn modelAt(_ position: Int, _ own: SyntaxNode) -> SemanticModel {
+        if let mine = member, mine == own, capturePosition == position {
+            ensureBound()
+            return self
+        }
+
+        if let known = probed, known.capturePosition == position, let mine = known.member, mine == own {
+            return known
+        }
+
+        let probe = SemanticModel(compilation, tree, member: own, original: original, capturePosition: position)
+        probe.ensureBound()
+        probed = probe
+        return probe
+    }
+
+    /// The types wanted of the expression or the pattern at a position, as
+    /// binding it worked them out: a declaration's, a function's result, an
+    /// element's, what a 'match' matches; an argument's of each function
+    /// tried. Empty where nothing is wanted, or nothing is known.
+    public fn wantedTypes(_ position: Int) -> TypeSymbol[] {
+        return (member ?? SemanticModel.findMember(tree.root, position)).map({ modelAt(position, $0).wantedAtCapture }) ?? []
+    }
+
     /// Every name that can be used bare at a position, nearest first: the
     /// locals and parameters in scope there, the enclosing types' members
     /// and type parameters, the module's declarations, what the file
@@ -104,8 +130,7 @@ extension SemanticModel {
         var locals: Symbol[] = []
         var context: Symbol? = none
         if let own = at {
-            let probe = SemanticModel(compilation, tree, member: own, original: original, capturePosition: position)
-            probe.ensureBound()
+            let probe = modelAt(position, own)
             locals = probe.capturedScope ?? []
             context = probe.declaredSymbol(own)
         } else {
@@ -488,6 +513,41 @@ extension SemanticModel {
         return field
     }
 
+    /// The binding a token is the name of, written without the value it
+    /// binds, which is what has that name around it: 'if let x', 'guard let
+    /// x' and 'while let x', and in a capture list '[x]' and '[weak x]'.
+    public static fn shorthandBinding(_ token: SyntaxToken) -> SyntaxNode? {
+        guard token.kind == SableKind.IdentifierToken.raw, let parent = token.parent else {
+            return none
+        }
+
+        if let item = CaptureItemSyntax.cast(parent) {
+            return item.expression == none && item.identifier == token ? parent : none
+        }
+
+        var at = parent
+        while PatternSyntax.cast(at) != none, let above = at.parent {
+            at = above
+        }
+
+        guard let declarator = VariableDeclaratorSyntax.cast(at), declarator.initializer == none, let condition = at.parent, OptionalBindingConditionSyntax.cast(condition) != none else {
+            return none
+        }
+
+        return condition
+    }
+
+    /// What a token names that both reads it and declares another of the
+    /// name: the 'x' around an 'if let x' (shorthandBinding).
+    fn symbolRead(byShorthand token: SyntaxToken) -> Symbol? {
+        guard let binding = SemanticModel.shorthandBinding(token) else {
+            return none
+        }
+
+        let model = modelFor(token.span.start)
+        return model.getBoundNode(binding).flatMap { model.symbolOf(SemanticModel.unconverted($0), binding) }
+    }
+
     /// The record pattern written at 'syntax', in what it is bound to: under
     /// the test an optional or a union it is matched against asks first.
     static fn recordPattern(_ bound: BoundNode?, _ syntax: SyntaxNode) -> BoundRecordPattern? {
@@ -523,30 +583,8 @@ extension SemanticModel {
             }
         }
 
-        // A declaration's own name, or one of its parameters'.
-        var at = token.parent
-        while let node = at {
-            if StatementSyntax.cast(node) != none || ExpressionSyntax.cast(node) != none {
-                break
-            }
-
-            guard let declared = declaredSymbol(node) else {
-                at = node.parent
-                continue
-            }
-
-            if let name = Symbol.nameTokenOf(declared, node), name == token {
-                return declared
-            }
-
-            for parameter in SemanticModel.parametersOf(declared) {
-                let declarations = parameter.declarations
-                if !declarations.isEmpty, let name = Symbol.nameTokenOf(parameter, declarations[0]), name == token {
-                    return parameter
-                }
-            }
-
-            break
+        if let declared = declaredBy(token) {
+            return declared
         }
 
         let model = modelFor(token.span.start)
@@ -584,6 +622,11 @@ extension SemanticModel {
             return compilation.attributeType(attribute, compilation.getFileScope(tree))
         }
 
+        // '[weak x]' declares an 'x' of the closure's own.
+        if let parent = token.parent, CaptureItemSyntax.cast(parent) != none, let own = model.localDeclaredBy(token) {
+            return own
+        }
+
         for candidate in SemanticModel.usesOf(token) {
             if let symbol = model.getSymbolOf(candidate) {
                 return symbol
@@ -595,8 +638,42 @@ extension SemanticModel {
             return mutator
         }
 
-        // A local or a pattern's binding at its declaration.
-        return model.localDeclaredBy(token)
+        // A local or a pattern's binding at its declaration; or what a body
+        // declares, a function or a type, which has a symbol only now that
+        // the body is bound (#3116).
+        return model.localDeclaredBy(token) ?? model.declaredBy(token)
+    }
+
+    /// The symbol a token is the name of where it is declared: a
+    /// declaration's own, or one of its parameters'. None for what a body
+    /// that is not bound yet declares.
+    fn declaredBy(_ token: SyntaxToken) -> Symbol? {
+        var at = token.parent
+        while let node = at {
+            if StatementSyntax.cast(node) != none || ExpressionSyntax.cast(node) != none {
+                return none
+            }
+
+            guard let declared = declaredSymbol(node) else {
+                at = node.parent
+                continue
+            }
+
+            if let name = Symbol.nameTokenOf(declared, node), name == token {
+                return declared
+            }
+
+            for parameter in SemanticModel.parametersOf(declared) {
+                let declarations = parameter.declarations
+                if !declarations.isEmpty, let name = Symbol.nameTokenOf(parameter, declarations[0]), name == token {
+                    return parameter
+                }
+            }
+
+            return none
+        }
+
+        return none
     }
 
     /// The function a name is of in '@fuzz(mutator: f)', the one attribute
@@ -728,6 +805,12 @@ extension SemanticModel {
                 } else if let access = node as? BoundLocalAccess {
                     SemanticModel.addDeclaredLocal(access.local, &found)
                 } else if let closure = node as? BoundClosure {
+                    for capture in closure.captures {
+                        if let own = capture.symbol as? LocalSymbol {
+                            SemanticModel.addDeclaredLocal(own, &found)
+                        }
+                    }
+
                     // A closure's body is kept under the closure's node, so
                     // its own block is not among 'bound' (#1200).
                     for local in closure.body.locals {
@@ -779,13 +862,18 @@ extension SemanticModel {
 
     /// Every place in this file that names the symbol: its declaration, if
     /// it is here, and each use.
+    public fn findReferences(_ symbol: Symbol) -> TextSpan[] => findReferences(SymbolFamily(symbol))
+
+    /// Every place in this file that names one of the symbols of a family,
+    /// which all have one name: each place is looked at once, however many
+    /// they are (#3139).
     ///
     /// A whole file's is searched where its text has the name, the nodes
     /// around no such place not walked (#703): a search of every file of a
     /// workspace for a name most of them have, as a method's often is, went
     /// through each of their tokens.
-    public fn findReferences(_ symbol: Symbol) -> TextSpan[] {
-        let name = symbol.name
+    public fn findReferences(_ family: SymbolFamily) -> TextSpan[] {
+        let name = family.name
         if name.isEmpty {
             return []
         }
@@ -815,9 +903,10 @@ extension SemanticModel {
                 continue
             }
 
-            // '{ x }' in a pattern names the field and declares the local.
-            if SemanticModel.sameSymbol(getSymbolOfToken(token), symbol)
-                || symbol is FieldSymbol && SemanticModel.shorthandField(token) != none && SemanticModel.sameSymbol(fieldNamed(by: token), symbol) {
+            // '{ x }' in a pattern names the field and declares the local;
+            // 'if let x' reads one 'x' and declares another.
+            if family.contains(getSymbolOfToken(token)) || family.contains(symbolRead(byShorthand: token))
+                || SemanticModel.shorthandField(token) != none && family.contains(fieldNamed(by: token)) {
                 found.append(token.span)
             }
         }
@@ -870,6 +959,61 @@ extension SemanticModel {
 
         return low < places.count && places[low] < span.end
     }
+}
+
+/// What two symbols are the same declaration by ('SemanticModel.sameSymbol'),
+/// as a key of a table: the syntax that declares them, or, where none does,
+/// the symbol itself, a generic type's instance by its definition.
+public struct SymbolKey: Hashable {
+    /// The symbol given, or the definition of a generic type's instance.
+    public let symbol: Symbol
+    let declaration: SyntaxNode?
+
+    public init(_ given: Symbol) {
+        if let type = given as? NamedTypeSymbol {
+            symbol = type.originalDefinition
+        } else {
+            symbol = given
+        }
+
+        declaration = symbol.declarations.first
+    }
+
+    public operator == (a: SymbolKey, b: SymbolKey) -> Bool => SemanticModel.sameSymbol(a.symbol, b.symbol)
+
+    public fn hash(into hasher: inout Hasher) {
+        if let node = declaration {
+            hasher.combine(node)
+        } else {
+            hasher.combine(symbol)
+        }
+    }
+}
+
+/// Symbols of one name that a search is for all at once: one, or a member
+/// with those bound to it by its name.
+public struct SymbolFamily {
+    public let name: String
+    public private(set) var symbols: Symbol[] = []
+    var known: Set<SymbolKey> = Set()
+
+    public init(_ symbol: Symbol) {
+        name = symbol.name
+        insert(symbol)
+    }
+
+    /// Adds a symbol; false when it was there.
+    @discardable
+    public mutating fn insert(_ symbol: Symbol) -> Bool {
+        if !known.insert(SymbolKey(symbol)) {
+            return false
+        }
+
+        symbols.append(symbol)
+        return true
+    }
+
+    public fn contains(_ symbol: Symbol?) -> Bool => symbol.map { $0.name == name && known.contains(SymbolKey($0)) } ?? false
 }
 
 extension Compilation {

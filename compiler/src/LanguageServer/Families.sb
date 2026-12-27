@@ -10,8 +10,86 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Syntax
+
+/// What is bound to what by name, as a table: finding what is bound to a
+/// member does not go over all that is bound (#3139).
+struct SymbolTies {
+    var others: Dictionary<SymbolKey, Symbol[]> = [:]
+
+    init(_ ties: (lower: Symbol, upper: Symbol)[]) {
+        for (lower, upper) in ties {
+            others[SymbolKey(lower), default: []].append(upper)
+            others[SymbolKey(upper), default: []].append(lower)
+        }
+    }
+
+    /// What is bound to a symbol directly, but for what the compiler made.
+    fn of(_ symbol: Symbol) -> Symbol[] => others[SymbolKey(symbol)]?.filter({ !$0.declarations.isEmpty }) ?? []
+}
+
+/// What to look for in one analysis: the symbols there, and the edits since.
+struct FamilySearch {
+    let analysis: Analysis
+    var family: SymbolFamily
+    let edits: BodyEdits?
+}
+
+/// Where a symbol is declared now: the file, a document as edited since or a
+/// dependency's on disk, and the token there, to find it in another analysis.
+struct DeclarationSite {
+    let path: String
+    let tree: SourceFile
+    let declaration: SyntaxNode
+    let document: LspDocument?
+    let offset: Int?
+
+    /// None for what the standard library declares, or the compiler.
+    static fn of(_ analysis: Analysis, _ symbol: Symbol, _ edits: BodyEdits?, _ snapshot: LspSnapshot) -> DeclarationSite? {
+        guard let declaration = symbol.declarations.first, let tree = analysis.treeOf(declaration), !analysis.isLibrary(tree) else {
+            return none
+        }
+
+        let name = Symbol.nameTokenOf(symbol, declaration)?.span
+        var document: LspDocument? = none
+        var offset = name?.start
+        if let owner = analysis.documentOf(declaration), let now = snapshot.find(owner.uri) {
+            document = now
+            if let moved = edits?.ofOld(owner), let span = name {
+                offset = moved.toNew(span).start
+            }
+        }
+
+        return DeclarationSite(path: LspWorkspace.fullPath(tree.path), tree: tree, declaration: declaration, document: document, offset: offset)
+    }
+
+    /// The symbol as another analysis has it: the one its copy of the
+    /// declaration declares.
+    fn symbol(in analysis: Analysis, _ edits: BodyEdits?, like symbol: Symbol) -> Symbol? {
+        var same: Symbol? = none
+        if analysis.treeOf(declaration) != none {
+            same = analysis.compilation.getDeclaredSymbol(declaration)
+        }
+
+        if same == none || same!.kind != symbol.kind, let at = offset {
+            if let known = document {
+                same = LanguageServer.symbolAt(analysis, known, at, edits).symbol
+            } else if let copy = analysis.compilation.syntaxTrees.first(where: { LspWorkspace.fullPath($0.path) == path && $0.parsed.text == tree.parsed.text }) {
+                same = analysis.model(copy).getSymbolAt(at)
+            }
+        }
+
+        return same.flatMap { $0.name == symbol.name && $0.kind == symbol.kind ? $0 : none }
+    }
+}
 
 extension LanguageServer {
+    /// The type a member is of, whether its own body or an extension
+    /// declares it.
+    static fn typeOf(member: Symbol) -> NamedTypeSymbol? {
+        return ((member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol)?.originalDefinition
+    }
+
     /// A member with every other that is bound to it by its name, however
     /// indirectly, as an analysis knows them, the member first: of a
     /// requirement, the member of each type that meets it and the defaults
@@ -24,54 +102,85 @@ extension LanguageServer {
             return [symbol]
         }
 
+        return LanguageServer.ties(analysis, symbol).map { LanguageServer.tied(symbol, $0) } ?? [symbol]
+    }
+
+    /// What is bound by name to a member, or to any other of its name and
+    /// kind, in an analysis; none for what can be bound to nothing.
+    static fn ties(_ analysis: Analysis, _ symbol: Symbol) -> SymbolTies? {
+        guard symbol.containingSymbol is NamedTypeSymbol || symbol.containingSymbol is ExtensionSymbol else {
+            return none
+        }
+
         // Extensions and base types bind with the signatures.
         if symbol is FunctionSymbol || symbol is FieldSymbol {
             analysis.compilation.typeBinder.forceAll()
-            return LanguageServer.tied(symbol, LanguageServer.memberTies(analysis, symbol))
+            return SymbolTies(LanguageServer.memberTies(analysis, symbol))
         }
 
         if LanguageServer.isAssociatedType(symbol) || symbol is AliasSymbol || symbol is NamedTypeSymbol {
             analysis.compilation.typeBinder.forceAll()
-            return LanguageServer.tied(symbol, LanguageServer.associatedTies(analysis, symbol.name))
+            return SymbolTies(LanguageServer.associatedTies(analysis, symbol.name))
         }
 
-        return [symbol]
+        return none
     }
 
     /// A symbol, then every other that ties bind to it, however indirectly.
-    static fn tied(_ symbol: Symbol, _ ties: (first: Symbol, second: Symbol)[]) -> Symbol[] {
-        var family = [symbol]
+    static fn tied(_ symbol: Symbol, _ ties: SymbolTies) -> Symbol[] {
+        var family = SymbolFamily(symbol)
         var next = 0
-        while next < family.count {
-            let member = family[next]
-            next += 1
-            for (first, second) in ties {
-                var other: Symbol? = none
-                if SemanticModel.sameSymbol(first, member) {
-                    other = second
-                } else if SemanticModel.sameSymbol(second, member) {
-                    other = first
-                }
-
-                if let found = other, !found.declarations.isEmpty, !family.contains(where: { SemanticModel.sameSymbol($0, found) }) {
-                    family.append(found)
-                }
+        while next < family.symbols.count {
+            for other in ties.of(family.symbols[next]) {
+                family.insert(other)
             }
+
+            next += 1
         }
 
-        return family
+        return family.symbols
     }
 
-    /// Each two functions or properties of a symbol's name of which one
-    /// meets, overrides or is a default for the other.
-    static fn memberTies(_ analysis: Analysis, _ symbol: Symbol) -> (first: Symbol, second: Symbol)[] {
-        var ties: (first: Symbol, second: Symbol)[] = []
+    /// The members that meet a requirement or override a method or a
+    /// property, however indirectly, in an analysis (#3134). What overrides
+    /// a member that meets a requirement is among them only where its type
+    /// conforms too.
+    static fn below(_ analysis: Analysis, _ member: Symbol) -> Symbol[] {
+        guard let owner = LanguageServer.typeOf(member: member), member is FunctionSymbol || member is FieldSymbol else {
+            return []
+        }
+
+        analysis.compilation.typeBinder.forceAll()
+        var lowers: Dictionary<SymbolKey, Symbol[]> = [:]
+        for (lower, upper) in LanguageServer.memberTies(analysis, member) where !lower.declarations.isEmpty {
+            lowers[SymbolKey(upper), default: []].append(lower)
+        }
+
+        var found = SymbolFamily(member)
+        var next = 0
+        while next < found.symbols.count {
+            if next == 0 || owner.typeKind != .Protocol {
+                for lower in lowers[SymbolKey(found.symbols[next])] ?? [] {
+                    found.insert(lower)
+                }
+            }
+
+            next += 1
+        }
+
+        return found.symbols.dropFirst(1).toArray()
+    }
+
+    /// Each two functions or properties of a symbol's name of which the
+    /// first meets, overrides or is a default for the second.
+    static fn memberTies(_ analysis: Analysis, _ symbol: Symbol) -> (lower: Symbol, upper: Symbol)[] {
+        var ties: (lower: Symbol, upper: Symbol)[] = []
         // Each protocol's requirements of the name, looked up once.
         var asked: Dictionary<NamedTypeSymbol, Symbol[]> = [:]
         for type in LanguageServer.memberTypes(analysis) {
             for member in type.members(named: symbol.name) where member.kind == symbol.kind {
                 if let other = ConformanceChecker.overridden(type, member) ?? LanguageServer.requirementOfDefault(type, member) {
-                    ties.append((first: member, second: other))
+                    ties.append((lower: member, upper: other))
                 }
             }
 
@@ -87,8 +196,8 @@ extension LanguageServer {
                 let requirements = asked[proto] ?? proto.members(named: symbol.name).filter { $0.kind == symbol.kind && $0.containingSymbol is NamedTypeSymbol }
                 asked[proto] = requirements
                 for requirement in requirements {
-                    if let met = LanguageServer.memberMeeting(type, requirement) {
-                        ties.append((first: requirement, second: met))
+                    if let met = LanguageServer.memberMeeting(type, requirement), met !== requirement {
+                        ties.append((lower: met, upper: requirement))
                     }
                 }
             }
@@ -109,8 +218,8 @@ extension LanguageServer {
     /// type that conforms, an alias or a nested type of its own or a base
     /// class's (ConformanceChecker.workOutAssociated), and with the one a
     /// refining protocol declares again.
-    static fn associatedTies(_ analysis: Analysis, _ name: String) -> (first: Symbol, second: Symbol)[] {
-        var ties: (first: Symbol, second: Symbol)[] = []
+    static fn associatedTies(_ analysis: Analysis, _ name: String) -> (lower: Symbol, upper: Symbol)[] {
+        var ties: (lower: Symbol, upper: Symbol)[] = []
         for type in LanguageServer.memberTypes(analysis) where !type.baseTypes.isEmpty {
             var asked: TypeParameterSymbol[] = []
             for supertype in Conversions.supertypes(type) {
@@ -126,7 +235,7 @@ extension LanguageServer {
             let said = type.typeKind == .Protocol ? type.associatedTypes.first(where: { $0.name == name }) : LanguageServer.typeNamed(type, name)
             if let given = said {
                 for associated in asked {
-                    ties.append((first: associated, second: given))
+                    ties.append((lower: given, upper: associated))
                 }
             }
         }
@@ -239,6 +348,21 @@ extension LanguageServer {
         }
 
         return type.originalDefinition.members(named: "init").contains(where: { LanguageServer.takesLabel($0, field) })
+    }
+
+    /// Whether an argument of a call to a function is labeled by one of a
+    /// family's symbols: a parameter, or the property of the name that the
+    /// function's struct has.
+    static fn takesLabel(_ function: FunctionSymbol, _ family: SymbolFamily) -> Bool {
+        if let parameter = family.symbols[0] as? ParameterSymbol {
+            return LanguageServer.takesLabel(function, parameter)
+        }
+
+        guard function.functionKind == .Initializer, function.isSynthesized, let type = (function.containingSymbol as? NamedTypeSymbol)?.originalDefinition else {
+            return false
+        }
+
+        return type.members(named: family.name).contains(where: { $0 is FieldSymbol && family.contains($0) && LanguageServer.labelsArguments($0) && LanguageServer.takesLabel(function, $0) })
     }
 
     /// Whether a function is one whose arguments a symbol of

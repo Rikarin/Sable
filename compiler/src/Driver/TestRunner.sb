@@ -145,6 +145,10 @@ struct TestSettings {
     /// Files to write the results to besides.
     var reports: TestReport[] = []
 
+    /// Whether all of them are run in one process, one after another, which
+    /// the first failure ends ('--in-process').
+    var inProcess: Bool = false
+
     /// Given each test's outcome once all have run: a workspace's run sums
     /// its members' (TestRunner.Settings.Ended).
     var log: Mutex<TestOutcome[]?>? = none
@@ -226,9 +230,17 @@ struct TestRunner {
     }
 
     /// Whether the arguments ask for a run this runner does: not a
-    /// listing, nor a run in one process. TestRunner.Handles.
-    static fn handles(_ harnessArguments: String[]) -> Bool {
-        return !harnessArguments.contains(where: { $0 == "--list" || $0 == "--describe" || $0 == "--in-process" || $0 == "--run-test" || $0 == "--run-tests" })
+    /// listing; nor a run in one process, unless it is 'followed', as events,
+    /// in a report or by a time limit, which the harness by itself knows
+    /// nothing of (#2912). TestRunner.Handles.
+    static fn handles(_ harnessArguments: String[], followed: Bool = false) -> Bool {
+        return !harnessArguments.contains(where: { $0 == "--list" || $0 == "--describe" || $0 == "--in-process" && !followed || $0 == "--run-test" || $0 == "--run-tests" })
+    }
+
+    /// Why a test is not run, where it is not: as it says itself, or in one
+    /// process, which its trap would end.
+    static fn whySkipped(_ test: TestEntry, _ settings: TestSettings) -> String? {
+        return test.skip ?? (settings.inProcess && test.traps != none ? "it must trap, which only a process of its own can" : none)
     }
 
     static fn now() -> Int => Instant.now().durationSince(.origin).totalNanoseconds
@@ -277,7 +289,7 @@ struct TestRunner {
 
             let (tests, left) = TestRunner.parse(described.output, after: chosen.count)
             if let problem = TestRunner.unlisted(described.output, tests.count) {
-                errorOutput.write("sable: \(problem)\(Platform.newline)")
+                Lines.fail("\(problem)")
                 errorOutput.write(described.errors)
                 return 1
             }
@@ -325,7 +337,7 @@ struct TestRunner {
 
         let state = Mutex(initial)
         for test in chosen {
-            if let reason = test.skip {
+            if let reason = TestRunner.whySkipped(test, settings) {
                 var skipped = TestOutcome(test: test, started: true, status: 0, output: "", errors: "", took: 0, limit: none, stuck: false)
                 skipped.skipped = reason
                 TestRunner.note(state, skipped, showOutput)
@@ -340,12 +352,12 @@ struct TestRunner {
 
         var runnable: TestEntry[] = []
         for test in chosen.dropFirst(snapshots.tests.count) {
-            if test.skip == none {
+            if TestRunner.whySkipped(test, settings) == none {
                 runnable.append(test)
             }
         }
 
-        let batches = TestRunner.batches(runnable, settings.jobs)
+        let batches = !settings.inProcess ? TestRunner.batches(runnable, settings.jobs) : runnable.isEmpty ? [] : [runnable]
         state.withLock { (run: inout RunState) in
             for batch in batches {
                 var serial: String[] = []
@@ -764,7 +776,8 @@ struct TestRunner {
     }
 
     /// The tests of a batch, each tried again while it fails as often as
-    /// it may be. TestRunner.BatchRun.Run.
+    /// it may be; in one process, what is left once it ended is not run.
+    /// TestRunner.BatchRun.Run.
     static fn runBatch(_ batch: TestEntry[], _ executable: String, _ seed: String[], _ settings: TestSettings, _ state: Mutex<RunState>, _ showOutput: Bool) async {
         var left = batch
         while !left.isEmpty && !Interrupts.isAsked {
@@ -774,11 +787,11 @@ struct TestRunner {
                 rest.append(left[i])
             }
 
-            left = rest
+            left = settings.inProcess ? [] : rest
             for first in ended {
                 var outcome = first
                 var attempt = 2
-                while attempt <= first.test.retries + 1 && outcome.unfinished == none && TestRunner.verdict(outcome) != none && !Interrupts.isAsked {
+                while !settings.inProcess && attempt <= first.test.retries + 1 && outcome.unfinished == none && TestRunner.verdict(outcome) != none && !Interrupts.isAsked {
                     outcome = (await TestRunner.runSome([first.test], attempt, executable, seed, settings))[0]
                     outcome.attempts = attempt
                     attempt += 1
@@ -794,6 +807,10 @@ struct TestRunner {
     static fn runSome(_ tests: TestEntry[], _ attempt: Int, _ executable: String, _ seed: String[], _ settings: TestSettings) async -> TestOutcome[] {
         var arguments = ["--run-tests", "--grace", "60000000000"]
         arguments.append(contentsOf: seed)
+        if settings.inProcess {
+            arguments.append("--in-process")
+        }
+
         if attempt > 1 {
             arguments.append(contentsOf: ["--attempt", "\(attempt)"])
         }
@@ -1177,11 +1194,7 @@ struct TestRunner {
     /// 'wait' waits for the child to end, or stops it: 0 when it ended by
     /// itself, 1 when it was stopped, 2 when it would not be (Ending).
     static fn captureAsync(_ executable: String, _ arguments: String[], _ environment: (String, String)[], _ input: String?, _ heard: Mutex<Heard>, _ wait: @escaping @Sendable async (Child) -> Int) async -> Captured {
-        var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(arguments).stdin(.Piped).stdout(.Piped).stderr(.Piped)
-        for (name, value) in environment {
-            command = command.environment(name, value)
-        }
-
+        let command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(arguments).environment(environment).stdin(.Piped).stdout(.Piped).stderr(.Piped)
         var spawned: Child? = none
         var failure = ""
         do {
@@ -1338,6 +1351,11 @@ struct TestRunner {
 
         if !outcome.started || TestRunner.isTestAssertion(outcome.errors) {
             return ""
+        }
+
+        // 'Process.exit' gives it a status; a trap aborts it.
+        if outcome.status > 0 && outcome.status < 128 && !outcome.errors.contains("fatal error: ") {
+            return "the test was to trap\(expected.isEmpty ? "" : " with '\(expected)'"), and it ended the process with status \(outcome.status)"
         }
 
         return !expected.isEmpty && !outcome.errors.contains(expected) ? "the test trapped, but not with '\(expected)'" : none

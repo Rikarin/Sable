@@ -1007,11 +1007,18 @@ enum {
 // are destroyed: what retains and releases it meanwhile counts from here, and
 // never comes to a last release. A count of zero, or from here on, is one that
 // a weak or unowned reference does not raise: the object is gone, or going.
-#define SABLE_DYING_COUNT (1u << 31)
+// No program has so many references to one object: they are 30 GiB.
+#define SABLE_DYING_COUNT (15u << 28)
 
-// Whether a strong count is of an object that is alive.
+// The most references a living object is to have (docs/02 §2.1). A retain does
+// not look, which would cost every one of them an instruction: a reference has
+// eight bytes, so that these are 16 GiB, and what holds an object with none
+// (Unmanaged) looks itself. A weak or unowned reference read past it traps.
+#define SABLE_MOST_REFERENCES ((1u << 31) - 1)
+
+// Whether a strong count is of an object that is alive, and may be retained.
 static inline bool count_alive(uint32_t strong) {
-    return strong - 1 < SABLE_DYING_COUNT - 1;
+    return strong - 1 < SABLE_MOST_REFERENCES;
 }
 
 // The flags, read while another thread may change the unowned count.
@@ -1035,8 +1042,16 @@ static inline uint32_t strong_count(const SableObject *object) {
     return __atomic_load_n(&object->strong, __ATOMIC_ACQUIRE);
 }
 
-
 _Noreturn void sable_trap(const char *message);
+
+// Of a count that is not of an object alive (count_alive): traps where that is
+// for too many references, and not as the object is gone, or going.
+SABLE_SLOW static void count_not_too_many(uint32_t strong) {
+    if (strong > SABLE_MOST_REFERENCES && strong < SABLE_DYING_COUNT) {
+        sable_trap("an object has too many references");
+    }
+}
+
 _Noreturn static void trap_here(const char *message);
 static void sable_weak_object_died(SableObject *object);
 

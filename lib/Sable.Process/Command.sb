@@ -24,8 +24,13 @@ import Sable.Text
 /// assert(command.argumentList == ["-c", "main.c"])
 /// ```
 public struct Command {
-    /// The program's name, or its path.
-    public let program: String
+    /// The program's name, or its path, as text: what in it is not is made
+    /// U+FFFD.
+    public var program: String => "\(FilePath(file))"
+
+    // The same, and the directory, as the system takes them, text or not.
+    let file: String
+    var directory: String
 
     // The arguments it is given, after its own name, and as the runtime's
     // calls take them: each its bytes, text or not.
@@ -35,11 +40,10 @@ public struct Command {
     var raw: Int[]
 
     // What is set, and what removed, over this program's variables — or
-    // over none, 'cleared'.
-    var variables: Dictionary<String, OsString>
-    var removed: String[]
+    // over none, 'cleared' — by the names' keys, which are the same for one
+    // variable's names.
+    var changes: Dictionary<String, VariableChange>
     var cleared: Bool
-    var directory: String
     var streams: Stdio?[]
 
     // How it is started, platform.h's ProcessSpec: none for as this
@@ -65,12 +69,11 @@ public struct Command {
 
     /// The program run with no arguments, as this program is run: its
     /// directory, its variables, its streams.
-    public init(_ program: String) {
-        self.program = program
+    public init(_ program: some PathLike) {
+        file = program.systemText
         given = []
         raw = []
-        variables = Dictionary()
-        removed = []
+        changes = Dictionary()
         cleared = false
         directory = ""
         streams = [none, none, none]
@@ -116,6 +119,18 @@ public struct Command {
             command.given.append(OsString(argument))
         }
 
+        return command
+    }
+
+    /// Given the arguments, text or not, after those it has.
+    ///
+    /// ```sable
+    /// let names = ["a.txt", "b.txt"].map { FilePath($0).osString }.toArray()
+    /// assert(Command("cat").arguments(names).argumentList == ["a.txt", "b.txt"])
+    /// ```
+    public fn arguments(_ arguments: OsString[]) -> Command {
+        var command = self
+        command.given.append(contentsOf: arguments)
         return command
     }
 
@@ -167,46 +182,86 @@ public struct Command {
     /// Given the environment variable, its value text or not.
     public fn environment(_ name: String, _ value: OsString) -> Command {
         var command = self
-        command.unset(name)
-        command.variables[name] = value
+        command.change(name, value)
+        return command
+    }
+
+    /// Given the environment variables: a dictionary's, or an array's of
+    /// names and values, of which the last of a name holds.
+    ///
+    /// ```sable
+    /// let command = Command("cc").environment(["LANG": "C", "TZ": "UTC"])
+    /// assert(command.environmentChanges["TZ"]! == OsString("UTC"))
+    /// ```
+    public fn environment<S: Sequence>(_ variables: S) -> Command where S.Element == (String, String), S.Failure == Never {
+        var command = self
+        for (name, value) in variables {
+            command.change(name, OsString(value))
+        }
+
         return command
     }
 
     /// Not given the environment variable, though this program has it.
     public fn removeEnvironment(_ name: String) -> Command {
         var command = self
-        command.unset(name)
-        command.removed.append(name)
+        command.change(name, none)
         return command
     }
 
-    // What was set of the name, by any spelling that is the same one, is not.
-    mutating fn unset(_ name: String) {
-        #if os(windows)
-        for (other, _) in variables where Command.isSame(name, other) {
-            variables[other] = none
-        }
-        #else
-        variables[name] = none
-        #endif
+    // The variable set, or removed, whatever was said of it before, by any
+    // spelling that is the same name.
+    mutating fn change(_ name: String, _ value: OsString?) {
+        changes[Command.key(name)] = VariableChange { name: name, value: value }
     }
+
+    /// What it is given besides this program's variables (a name's value) and
+    /// not given of them (none): what `environment` and `removeEnvironment`
+    /// said, since `clearEnvironment` where that was.
+    ///
+    /// ```sable
+    /// let changes = Command("make").environment("CC", "clang").removeEnvironment("MAKEFLAGS").environmentChanges
+    /// assert(changes.count == 2 && changes["CC"]! == OsString("clang") && changes["MAKEFLAGS"]! == none)
+    /// ```
+    public var environmentChanges: Dictionary<String, OsString?> {
+        get {
+            var all = Dictionary<String, OsString?>(minimumCapacity: changes.count)
+            for (_, change) in changes {
+                all.updateValue(change.value, forKey: change.name)
+            }
+
+            return all
+        }
+    }
+
+    /// Whether it is given none of this program's variables
+    /// (`clearEnvironment`), but only what `environmentChanges` has.
+    public var isEnvironmentCleared: Bool => cleared
 
     /// Given none of this program's variables, nor those set so far. (Many a
     /// Windows program needs SystemRoot.)
     public fn clearEnvironment() -> Command {
         var command = self
-        command.variables = Dictionary()
+        command.changes = Dictionary()
         command.cleared = true
         return command
     }
 
     /// Started in the directory. The program, when it is a path, is still
-    /// found from this program's.
-    public fn workingDirectory(_ path: String) -> Command {
+    /// found from this program's. An empty path is this program's directory.
+    public fn workingDirectory(_ path: some PathLike) -> Command {
         var command = self
-        command.directory = path
+        command.directory = path.systemText
         return command
     }
+
+    /// The directory it is started in, where one was said.
+    ///
+    /// ```sable
+    /// let command = Command("make").workingDirectory("src")
+    /// assert(command.directoryPath == FilePath("src") && Command("make").directoryPath == none)
+    /// ```
+    public var directoryPath: FilePath? => directory.isEmpty ? none : FilePath(directory)
 
     /// What its standard input is: this program's own otherwise, or nothing
     /// for `output`.
@@ -295,12 +350,14 @@ public struct Command {
     }
 
     /// Run as the user of the id (POSIX's `setuid`, Rust's `uid`): only
-    /// root may give it another than its own. Nothing of root's groups is
-    /// then left to it: it runs in the group `groupId` gives it, or without
-    /// that in the one the user database has for the user, and is not
-    /// started, with `ProcessError.NoUser`, where that knows no such user.
-    /// It is in no other group, also where the database puts the user in
-    /// some. Windows, which has no user ids and starts a program as
+    /// root may give it another than its own, or on Linux a program with
+    /// the capabilities `CAP_SETUID` and `CAP_SETGID`, none of which it is
+    /// then given. Nothing of this program's groups is left to it either: it
+    /// runs in the group `groupId` gives it, or without that in the one the
+    /// user database has for the user, and is not started, with
+    /// `ProcessError.NoUser`, where that knows no such user. It is in no
+    /// other group, also where the database puts the user in some. Windows,
+    /// which has no user ids and starts a program as
     /// another user by the user's password, `user(_:password:)`, throws
     /// Unsupported.
     ///
@@ -316,9 +373,10 @@ public struct Command {
     }
 
     /// Run in the group of the id (POSIX's `setgid`, Rust's `gid`): only
-    /// root may give it one that is not its own. Without it, a program root
-    /// starts as another user (`userId`) runs in that user's group. Windows
-    /// throws Unsupported.
+    /// root may give it one that is not its own, or on Linux a program with
+    /// the capability `CAP_SETGID`. Without it, a program started as another
+    /// user (`userId`) runs in that user's group. Windows throws
+    /// Unsupported.
     public fn groupId(_ id: Int) -> Command {
         var command = self
         command.userGroup = id
@@ -578,7 +636,7 @@ public struct Command {
     /// }
     /// ```
     public fn spawn() throws(ProcessError) -> Child {
-        try ProcessError.check(program)
+        try ProcessError.check(file)
         for argument in given {
             try ProcessError.check(argument)
         }
@@ -618,7 +676,7 @@ public struct Command {
         }
 
         var entries: String[] = []
-        if cleared || !variables.isEmpty || !removed.isEmpty {
+        if cleared || !changes.isEmpty {
             flags = flags | 64
             entries = try environmentEntries()
         }
@@ -656,14 +714,14 @@ public struct Command {
                 var all = files
                 all.append("\(start.address)")
                 all.append("\(count)")
-                return Runtime.spawn(program, arguments, entries, flags | 8192, directory, all)
+                return Runtime.spawn(file, arguments, entries, flags | 8192, directory, all)
             }
         } else {
-            handle = Runtime.spawn(program, arguments, entries, flags, directory, files)
+            handle = Runtime.spawn(file, arguments, entries, flags, directory, files)
         }
 
         if handle == 0 {
-            throw .last(program: program, directory: directory, files: files, user: account ?? "")
+            throw .last(program: program, directory: "\(FilePath(directory))", files: files, user: account ?? "")
         }
 
         return Child(handle: handle)
@@ -779,7 +837,7 @@ public struct Command {
             while let end = bytes[start...].firstIndex(of: 0) {
                 let entry = bytes[start..<(start + end)]
                 let name = entry.firstIndex(of: 0x3D) ?? entry.count
-                if !isReplaced(.fromUtf8Lossy(entry[..<name])) {
+                if changes.isEmpty || changes[Command.key(.fromUtf8Lossy(entry[..<name]))] == none {
                     entries.append(Command.system(OsString(bytes: entry)))
                 }
 
@@ -787,7 +845,12 @@ public struct Command {
             }
         }
 
-        for (name, value) in variables {
+        for (_, change) in changes {
+            guard let value = change.value else {
+                continue
+            }
+
+            let name = change.name
             if name.isEmpty || name.contains('=') {
                 throw .InvalidArgument(text: name)
             }
@@ -800,28 +863,13 @@ public struct Command {
         return entries
     }
 
-    fn isReplaced(_ name: String) -> Bool {
-        for (other, _) in variables {
-            if Command.isSame(name, other) {
-                return true
-            }
-        }
-
-        for other in removed {
-            if Command.isSame(name, other) {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    // Windows's names are the same whatever their case.
-    static fn isSame(_ left: String, _ right: String) -> Bool {
+    // What a variable's names have in common: Windows's are the same whatever
+    // their case.
+    static fn key(_ name: String) -> String {
         #if os(windows)
-        return left.lowercased() == right.lowercased()
+        return name.lowercased()
         #else
-        return left == right
+        return name
         #endif
     }
 
@@ -832,4 +880,11 @@ public struct Command {
             return .fromUtf8Unchecked(text.bytes)
         }
     }
+}
+
+// What a command says of a variable: its value, or, with none, that the
+// program is not to have it.
+struct VariableChange: Sendable {
+    let name: String
+    let value: OsString?
 }

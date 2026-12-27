@@ -39,7 +39,7 @@ final class SocketPath: Fixture {
 fn aConnectionIsMadeAtAPath(socket: SocketPath) async throws {
     let at = socket.path
     let listener = try UnixListener.bind(at)
-    assertEqual(listener.path, at)
+    assertEqual(listener.path, FilePath(at))
     expect((try File.metadata(at)).kind == FileKind.Socket)
     expect((try File.metadata(at, followLinks: false)).kind == FileKind.Socket)
     let client = try await UnixStream.connect(at, timeout: .seconds(10))
@@ -421,3 +421,45 @@ fn aConnectionWaitsForAListenerWhoseQueueIsFull(socket: SocketPath) async throws
 #endif
 
 #endif
+
+/// A connection, a datagram and a listener at the path; the paths they are
+/// known by.
+fn talk(at path: some PathLike, and other: some PathLike) async throws -> FilePath {
+    let listener = try UnixListener.bind(path)
+    let client = try await UnixStream.connect(path, timeout: .seconds(10))
+    let server = try await listener.accept()
+    try await client.write([1, 2])
+    expect(try await server.read(upTo: 9) == [1, 2])
+    #if !os(windows)
+    let datagrams = try UnixDatagramSocket.bind(other)
+    let sender = try UnixDatagramSocket.unbound()
+    try await sender.send([3], to: other)
+    expect(try await datagrams.receive() == [3])
+    expect(try sender.trySend([4], to: other))
+    expect(try await datagrams.receive() == [4])
+    #else
+    _ = other
+    #endif
+    return listener.path
+}
+
+@test
+fn aSocketsPathIsTextOrAPath(socket: SocketPath) async throws {
+    let other = SocketPath.unique()
+    expect(try await talk(at: socket.path, and: other) == FilePath(socket.path))
+    try File.remove(socket.path)
+    try? File.remove(other)
+    expect(try await talk(at: FilePath(socket.path), and: FilePath(other)) == FilePath(socket.path))
+    try? File.remove(other)
+}
+
+@test(skip(if: Platform.os != "linux", "only Linux's file systems take names that are not UTF-8"))
+fn aSocketsPathNeedNotBeUtf8() async throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending(FilePath(bytes: [0x61, 0xFF]))
+    let other = temp.path.appending(FilePath(bytes: [0x62, 0xFE]))
+    expect(try await talk(at: path, and: other).bytes == path.bytes)
+    expect((try File.metadata(path)).kind == FileKind.Socket)
+    // Said as text.
+    expectThrows(saying: "'\(path)' is in use") { _ = try UnixListener.bind(path) }
+}

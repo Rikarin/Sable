@@ -277,6 +277,13 @@ static void *working_memory(void *old, int64_t size) {
 
 static void collect_value(const SableInlineLayout *layout, const uint8_t *base, const uint8_t *p, InlineLinks *links);
 
+// Whether a relative reference of so many bytes (1, 2 or 4) can hold the
+// offset: signed, for its target may be on either side of it.
+static bool offset_fits(int64_t offset, int32_t width) {
+    int64_t most = ((int64_t)1 << (8 * width - 1)) - 1;
+    return offset >= -most - 1 && offset <= most;
+}
+
 static void collect_element(const SableInlineSlot *slot, const uint8_t *base, const uint8_t *p, InlineLinks *links) {
     if (slot->element_kind == INLINE_STRUCT) {
         collect_value(slot->layout, base, p, links);
@@ -404,7 +411,7 @@ static SableBlock *splice_links(SableBlock **slot, int64_t at, int64_t removed, 
         int64_t from = link.at >= at + removed ? link.at + delta : link.at;
         int64_t to = link.target >= at + removed ? link.target + delta : link.target;
         int64_t offset = to - from;
-        if ((link.width == 2 && (offset < INT16_MIN || offset > INT16_MAX)) || (link.width == 1 && (offset < INT8_MIN || offset > INT8_MAX))) {
+        if (!offset_fits(offset, link.width)) {
             trap_here("a relative reference no longer fits its width");
         }
 
@@ -562,7 +569,7 @@ void sable_inline_ref_set(SableBlock **slot, uint8_t *field, int32_t width, cons
         trap_here("a relative reference cannot point at itself");
     }
 
-    if ((width == 2 && (offset < INT16_MIN || offset > INT16_MAX)) || (width == 1 && (offset < INT8_MIN || offset > INT8_MAX))) {
+    if (!offset_fits(offset, width)) {
         trap_here("a relative reference does not fit its width");
     }
 

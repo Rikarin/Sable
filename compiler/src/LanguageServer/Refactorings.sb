@@ -78,7 +78,7 @@ extension LanguageServer {
             return none
         }
 
-        guard !bound.local.type.isError, let shown = LanguageServer.writtenType(bound.local.type) else {
+        guard !bound.local.type.isError, let shown = LanguageServer.writtenType(bound.local.type, at: TypePlace(place.model, statement.node.span.start)) else {
             return none
         }
 
@@ -88,9 +88,12 @@ extension LanguageServer {
         return plan
     }
 
-    /// A type as it can be written in a declaration, or none for one that
-    /// cannot: an opaque type, or one with an error in it.
-    static fn writtenType(_ type: TypeSymbol) -> String? {
+    /// A type as it can be written in a declaration at a place, or none for
+    /// one that cannot: an opaque type, or one with an error in it. By its
+    /// own name where that is the type's there; with the types it is
+    /// declared in where it is not, and its module where the outermost of
+    /// them is hidden by another (#3152).
+    static fn writtenType(_ type: TypeSymbol, at place: TypePlace) -> String? {
         if type.isError {
             return none
         }
@@ -100,7 +103,12 @@ extension LanguageServer {
             return none
         }
 
-        return shown
+        return match place.reach(type) {
+            case .Name    => shown
+            case .Path    => type.spelled(.Path)
+            case .Module  => type.spelled(.ModulePath)
+            case .Nowhere => none
+        }
     }
 
     /// The local declaration a position is on, before its '=': where the
@@ -186,16 +194,17 @@ extension LanguageServer {
         var written = kept.map({ indent + $0.line }).joined(separator: "\n")
         if kept.isEmpty {
             // The lines go, with one of the blank lines around them.
-            var after = end < bytes.count ? end + 1 : end
-            if after < bytes.count && bytes[after] == 0x0A && start >= 2 && bytes[start - 1] == 0x0A && bytes[start - 2] == 0x0A {
-                after += 1
+            var after = LanguageServer.nextLineOf(bytes, end)
+            let isBlank = { (line: Int) in LanguageServer.isBlank(bytes, line, LanguageServer.lineEndOf(bytes, line)) }
+            if after < bytes.count && isBlank(after) && start > 0 && isBlank(LanguageServer.lineStartOf(bytes, start - 1)) {
+                after = LanguageServer.nextLineOf(bytes, after)
             }
 
             replaced = TextSpan(from: start, to: after)
             written = ""
         }
 
-        if replaced.of(source) == written {
+        if replaced.of(source).replacing("\r\n", with: "\n") == written {
             return none
         }
 
@@ -292,7 +301,7 @@ extension LanguageServer {
         var annotation = ""
         let unconverted = (LanguageServer.unconverted(bound) as? BoundExpression)?.type ?? bound.type
         if SymbolDisplay.type(unconverted) != shown || LanguageServer.takesItsTypeFromContext(chosen) || LanguageServer.naturalType(model, chosen) != shown {
-            guard let written = LanguageServer.writtenType(bound.type) else {
+            guard let written = LanguageServer.writtenType(bound.type, at: TypePlace(model, chosen.span.start)) else {
                 throw place.no("its type cannot be written")
             }
 
@@ -621,8 +630,7 @@ extension LanguageServer {
         }
 
         let lineStart = LanguageServer.lineStartOf(bytes, statement.node.span.start)
-        let lineEnd = LanguageServer.lineEndOf(bytes, statement.node.span.end)
-        let line = TextSpan(from: lineStart, to: lineEnd < bytes.count ? lineEnd + 1 : lineEnd)
+        let line = TextSpan(from: lineStart, to: LanguageServer.nextLineOf(bytes, statement.node.span.end))
         let written = { (type: String?) in
             let plan = EditPlan()
             var text = plan.copy(document, value.span)
@@ -640,7 +648,7 @@ extension LanguageServer {
         }
 
         let plan = written(none)
-        if value.descendantTokens().contains(where: { LanguageServer.isTypedLiteral($0.kind as SableKind) }), let shown = LanguageServer.writtenType(local.type) {
+        if value.descendantTokens().contains(where: { LanguageServer.isTypedLiteral($0.kind as SableKind) }), let shown = LanguageServer.writtenType(local.type, at: TypePlace(model, use.span.start)) {
             plan.otherwise = written(shown)
         }
 
@@ -740,8 +748,23 @@ extension LanguageServer {
     /// it; what they declare and the member reads after comes back as the
     /// result. Not out of a generic function or a closure, nor statements
     /// that return, break or continue out of the selection, yield, defer,
-    /// or declare a type or function.
+    /// or declare a type or function. The function may do what the member
+    /// may: it is as unsafe, and on the same actor.
     fn extractFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let plan = try extractFunction(place, onMainActor: false) else {
+            return none
+        }
+
+        // Where the program starts is on the main actor without saying so,
+        // which its function says only if it has to.
+        if let member = place.member, let symbol = place.analysis.compilation.getDeclaredSymbol(member), symbol.isStart && symbol.isOnMainActor && !symbol.hasAttribute("MainActor") {
+            plan.otherwise = try extractFunction(place, onMainActor: true)
+        }
+
+        return plan
+    }
+
+    fn extractFunction(_ place: RefactoringPlace, onMainActor: Bool) throws(LspError) -> EditPlan? {
         let document = place.document
         let model = place.model
         let source = document.text
@@ -913,14 +936,26 @@ extension LanguageServer {
             return EditPlan.declaring(tag, symbol.name)
         }
 
+        let typePlace = TypePlace.beside(member, place.source.model)
         var declared: String[] = []
         var arguments: String[] = []
         for parameter in parameters {
-            guard let type = LanguageServer.typeOf(parameter.symbol) else {
+            guard let type = LanguageServer.typeOf(parameter.symbol, at: typePlace) else {
                 throw place.no("the type of '\(parameter.symbol.name)' cannot be written")
             }
 
-            declared.append("_ \(standing("parameter", parameter.symbol)): " + (parameter.isInOut ? "inout " : "") + type)
+            // What says how a function may be used goes with it (#3153); a
+            // local's is one that is kept already.
+            var attributes = (parameter.symbol as? ParameterSymbol).map { DeclarationText.attributes($0) } ?? ((parameter.symbol as? LocalSymbol)?.type is FunctionTypeSymbol ? "@escaping " : "")
+            if attributes.contains("@autoclosure") {
+                throw place.no("'\(parameter.symbol.name)' is an '@autoclosure', which a function given it would evaluate")
+            }
+
+            if parameter.isInOut {
+                attributes = ""
+            }
+
+            declared.append("_ \(standing("parameter", parameter.symbol)): " + (parameter.isInOut ? "inout " : "") + attributes + type)
             arguments.append((parameter.isInOut ? "&" : "") + parameter.symbol.name)
         }
 
@@ -930,7 +965,7 @@ extension LanguageServer {
         var mutable = false
         for symbol in usedAfter {
             // A reference to what the function has would outlive it.
-            guard let local = symbol as? LocalSymbol, !(local.type is ReferenceTypeSymbol), let type = LanguageServer.typeOf(symbol) else {
+            guard let local = symbol as? LocalSymbol, !(local.type is ReferenceTypeSymbol), let type = LanguageServer.typeOf(symbol, at: typePlace) else {
                 throw place.no("'\(symbol.name)', used after them, cannot be given back")
             }
 
@@ -952,15 +987,22 @@ extension LanguageServer {
         // The function, after the member, indented as it is.
         var modifiers = ""
         for modifier in function.modifiers {
-            if modifier.kind == SableKind.StaticKeyword.raw || modifier.kind == SableKind.ClassKeyword.raw || modifier.kind == SableKind.MutatingKeyword.raw {
+            if modifier.kind == SableKind.StaticKeyword.raw || modifier.kind == SableKind.ClassKeyword.raw || modifier.kind == SableKind.MutatingKeyword.raw
+                || modifier.kind == SableKind.UnsafeKeyword.raw || modifier.kind == SableKind.NonisolatedKeyword.raw {
                 modifiers = modifiers + modifier.text + " "
             }
         }
 
+        // What is on the main actor by itself says so for the function too;
+        // what is there with its type, the function is with it as well.
+        let symbol = place.analysis.compilation.getDeclaredSymbol(member)
+        let isOnMainActor = onMainActor || (symbol?.hasAttribute("MainActor") ?? false)
+        let isUnsafe = !LanguageServer.hasModifier(function.modifiers, ["unsafe"]) && LanguageServer.isIn(first.parent!, { UnsafeStatementSyntax.cast($0) != none })
+
         let name = try place.name("name", LanguageServer.freshName("extracted", document.file.root))
-        let memberLine = LanguageServer.lineStartOf(bytes, member.span.start)
-        let memberIndent = TextSpan(from: memberLine, to: LanguageServer.firstSolid(bytes, memberLine)).of(source)
-        var signature = memberIndent + modifiers + "fn " + EditPlan.declaring("function", name) + "(" + declared.joined(separator: ", ") + ")"
+        let memberColumns = LanguageServer.indentAt(document, member.span.start)
+        let memberIndent = LanguageServer.spaces(memberColumns)
+        var signature = memberIndent + (isOnMainActor ? "@MainActor\n" + memberIndent : "") + modifiers + "fn " + EditPlan.declaring("function", name) + "(" + declared.joined(separator: ", ") + ")"
         if waiting {
             signature = signature + " async"
         }
@@ -980,11 +1022,23 @@ extension LanguageServer {
         let indent = TextSpan(from: selectedStart, to: first.span.start).of(source)
         let body = TextBuilder()
         body.append(signature + " {\n")
-        body.append(memberIndent + "    " + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: indent.utf8Count, to: memberIndent.utf8Count + 4) + "\n")
+
+        // Out of an 'unsafe' block they go into one, what they give back
+        // with them.
+        let inner = memberIndent + (isUnsafe ? "        " : "    ")
+        if isUnsafe {
+            body.append(memberIndent + "    unsafe {\n")
+        }
+
+        body.append(inner + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: LanguageServer.indentAt(document, first.span.start), to: inner.utf8Count) + "\n")
         if resultNames.count == 1 {
-            body.append(memberIndent + "    return " + resultNames[0] + "\n")
+            body.append(inner + "return " + resultNames[0] + "\n")
         } else if resultNames.count > 1 {
-            body.append(memberIndent + "    return (" + resultNames.joined(separator: ", ") + ")\n")
+            body.append(inner + "return (" + resultNames.joined(separator: ", ") + ")\n")
+        }
+
+        if isUnsafe {
+            body.append(memberIndent + "    }\n")
         }
 
         body.append(memberIndent + "}")
@@ -1094,13 +1148,13 @@ extension LanguageServer {
     }
 
     /// The type of a local or parameter, as it can be written.
-    static fn typeOf(_ symbol: Symbol) -> String? {
+    static fn typeOf(_ symbol: Symbol, at place: TypePlace) -> String? {
         if let local = symbol as? LocalSymbol {
-            return LanguageServer.writtenType(local.type)
+            return LanguageServer.writtenType(local.type, at: place)
         }
 
         if let parameter = symbol as? ParameterSymbol {
-            return LanguageServer.writtenType(parameter.type)
+            return LanguageServer.writtenType(parameter.type, at: place)
         }
 
         return none
@@ -1118,14 +1172,24 @@ extension LanguageServer {
         return at
     }
 
-    /// Where the line an offset is on ends: at its line feed, or the text's end.
+    /// Where the line an offset is on ends: at its line break, or the text's end.
     static fn lineEndOf(_ bytes: U8[], _ offset: Int) -> Int {
         var at = offset
         while at < bytes.count && bytes[at] != 0x0A {
             at += 1
         }
 
-        return at
+        return at < bytes.count && at > offset && bytes[at - 1] == 0x0D ? at - 1 : at
+    }
+
+    /// Where the line after the one an offset is on starts, or the text's end.
+    static fn nextLineOf(_ bytes: U8[], _ offset: Int) -> Int {
+        var at = offset
+        while at < bytes.count && bytes[at] != 0x0A {
+            at += 1
+        }
+
+        return (at + 1).min(other: bytes.count)
     }
 
     /// The first byte of a line that is not a space or a tab.

@@ -1,0 +1,93 @@
+module Main
+
+// Where the editor is shown the library's files (LanguageServer/
+// LibraryCopies.sb, #4567), in a temporary directory of the test's own that
+// others may write to, as Linux's /tmp. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+/// The path of the copy of 'Print.sb', written with the text.
+fn copy(_ copies: LibraryCopies, _ text: String) throws -> String {
+    let path = "\(copies.directory.appending("lib/Sable.Core/Print.sb"))"
+    try copies.write(path, text)
+    return path
+}
+
+fn modeOf(_ path: FilePath) throws -> Int {
+    return (try File.metadata(path, followLinks: false)).permissions.mode & 0o777
+}
+
+@test
+fn aTemporaryDirectoryThatIsNotThereIsMade() throws {
+    let temp = try Temp.directory()
+    let copies = LibraryCopies(in: temp.path.appending("not/there"))
+    expect(try File.read(copy(copies, "one")) == "one")
+}
+
+@test
+fn copiesGoToOneDirectoryOfTheUsersOwn() throws {
+    let temp = try Temp.directory()
+    let first = LibraryCopies(in: temp.path)
+    let path = try copy(first, "one")
+    expect(try File.read(path) == "one")
+    let again = LibraryCopies(in: temp.path)
+    expect(again.directory == first.directory && first.directory == temp.path.appending("sable-lsp"))
+    expect(try copy(again, "two") == path && File.read(path) == "two")
+    expect(try Directory.list(temp.path) == ["sable-lsp"])
+    // Cleared while the server runs, it is made again.
+    try Directory.remove(first.directory, recursive: true)
+    expect(try File.read(copy(first, "three")) == "three")
+    if PathStyle.native != .Windows {
+        expect(try modeOf(first.directory) == 0o700)
+    }
+}
+
+// Only those of the directory's own are the user's.
+@test(arguments: [0o777, 0o770], skip(if: PathStyle.native == .Windows, "Windows has a temporary directory for each user, and no such permissions"))
+fn aDirectoryOthersMayWriteToIsNotUsed(_ mode: Int) throws {
+    let temp = try Temp.directory()
+    let taken = temp.path.appending("sable-lsp")
+    try Directory.create(taken)
+    try File.setPermissions(taken, FilePermissions(mode: mode))
+    let copies = LibraryCopies(in: temp.path)
+    let user = (try File.metadata(temp.path)).uid!
+    expect(copies.directory == temp.path.appending("sable-lsp-\(user)"))
+    expect(try File.read(copy(copies, "one")) == "one")
+    expect(try Directory.list(taken).isEmpty)
+    // Both names taken: one of letters no one guesses.
+    try File.setPermissions(copies.directory, FilePermissions(mode: mode))
+    let third = LibraryCopies(in: temp.path)
+    expect(third.directory != taken && third.directory != copies.directory)
+    expect(try File.read(copy(third, "two")) == "two" && File.read(copies.directory.appending("lib/Sable.Core/Print.sb")) == "one")
+    // And one that was the user's as the server began, and is no more.
+    expectThrows(IoError.self) { _ = try copy(copies, "three") }
+}
+
+@test(skip(if: PathStyle.native == .Windows, "making a link takes a privilege there"))
+fn nothingIsWrittenThroughALink() throws {
+    let temp = try Temp.directory()
+    let place = temp.path.appending("tmp")
+    let victim = temp.path.appending("victim")
+    try Directory.create(place)
+    try Directory.create(victim)
+    try File.createSymlink(at: place.appending("sable-lsp"), to: victim)
+    let copies = LibraryCopies(in: place)
+    expect(copies.directory != place.appending("sable-lsp"))
+    _ = try copy(copies, "one")
+    expect(try Directory.list(victim).isEmpty)
+    // Nor through one put in the directory's place since, or in a file's.
+    let path = try copy(copies, "one")
+    let file = victim.appending("file")
+    try File.write(file, "mine")
+    try File.remove(path)
+    try File.createSymlink(at: path, to: file)
+    expect(try File.read(copy(copies, "two")) == "two" && File.read(file) == "mine")
+    try Directory.remove(copies.directory, recursive: true)
+    try File.createSymlink(at: copies.directory, to: victim)
+    expectThrows(IoError.self) { _ = try copy(copies, "three") }
+    expect(try Directory.list(victim) == ["file"])
+}

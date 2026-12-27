@@ -30,6 +30,13 @@ import Sable.Collections
 /// nothing on the way writes the field or takes it. Where the choice is
 /// handed on — returned, stored, consumed — it is left as it is.
 ///
+/// A field may be of an object that another 'let' field holds: 'path ??
+/// library.name' (#6309). The borrow of 'library' is of that way alone and
+/// ends in it, where the address is used past it. So the address is made
+/// anew from the object that lives, each object between read where it is
+/// held and borrowed for as long as that one lives ('object_kept'):
+/// a 'var' between is not looked through.
+///
 /// Run last but for the pairing of releases with allocations, after the
 /// passes that reshape blocks — Simplify sends a '??' of an inlined call's
 /// optional straight to the payload's block, once the switch takes it — so
@@ -78,7 +85,7 @@ public final class LendChoices: SilFunctionPass {
                 let known = switches ?? BlockSwitches(function)
                 switches = known
                 if let arms = LendChoices.arms(argument, k, from, function, found, known) {
-                    LendChoices.lend(argument, k, arms, found)
+                    LendChoices.lend(argument, k, arms, found, known)
                     uses = none
                 }
             }
@@ -204,7 +211,14 @@ public final class LendChoices: SilFunctionPass {
                 return none
             }
 
-            arms.append(LentArm(block: block, gone: gone, address: address, payloadCase: payloadCase, parts: parts))
+            // One in an object that another's 'let' holds is come to again
+            // from the object that lives: a borrow of that 'let' may end
+            // before the way does, or be of this way alone.
+            if fields.count > 1 && LendChoices.kept(address, switches, { $0 }) == none {
+                return none
+            }
+
+            arms.append(LentArm(block: block, gone: gone, address: address, throughLets: fields.count > 1, payloadCase: payloadCase, parts: parts))
         }
 
         return arms
@@ -259,16 +273,135 @@ public final class LendChoices: SilFunctionPass {
         return made
     }
 
+    /// The address made again without a borrow of a 'let' field on the way
+    /// to it: each object such a field holds is the field's for as long as
+    /// the object it is in lives ('object_kept'), however long it is
+    /// borrowed. Each instruction is given to 'place', the first first; none
+    /// where the way is one this does not know.
+    static fn kept(_ address: SilValue, _ switches: BlockSwitches, _ place: (SilInstruction) -> SilInstruction) -> SilValue? {
+        if let field = address as? RefElementAddrInst {
+            guard let object = LendChoices.keptObject(field.reference, switches, place) else {
+                return none
+            }
+
+            return object === field.reference ? field : place(RefElementAddrInst(object, field.fieldIndex))
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return LendChoices.kept(element.address, switches, place).map({ place(StructElementAddrInst($0, element.fieldIndex)) })
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return LendChoices.kept(element.address, switches, place).map({ place(TupleElementAddrInst($0, element.element)) })
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return LendChoices.kept(element.address, switches, place).map({ place(EnumPayloadAddrInst($0, element.caseIndex)) })
+        }
+
+        return none
+    }
+
+    /// The object, come to without a borrow of a 'let' field: itself where there is none.
+    static fn keptObject(_ value: SilValue, _ switches: BlockSwitches, _ place: (SilInstruction) -> SilInstruction) -> SilValue? {
+        if let upcast = value as? UpcastInst {
+            return LendChoices.keptObject(upcast.value, switches, place).map({ $0 === upcast.value ? upcast : place(UpcastInst($0, upcast.type)) })
+        }
+
+        if let cast = value as? UncheckedRefCastInst {
+            return LendChoices.keptObject(cast.value, switches, place).map({ $0 === cast.value ? cast : place(UncheckedRefCastInst($0, cast.storedType, layout: cast.layout)) })
+        }
+
+        if !LendChoices.isThroughLet(value, switches) {
+            return value
+        }
+
+        if !(value.type is ClassType) {
+            return none
+        }
+
+        return LendChoices.keptPlace(value, switches, place).map({ place(BuiltinInst("object_kept", value.type, [$0])) })
+    }
+
+    /// Whether the value is, or is a part of, what a borrow of a 'let' field gave.
+    static fn isThroughLet(_ value: SilValue, _ switches: BlockSwitches) -> Bool {
+        var current = value
+        while true {
+            if let borrow = current as? LoadBorrowInst {
+                return BorrowHeld.letField(borrow.address) != none
+            }
+
+            if let payload = current as? SilArgument, payload.isGuaranteed, let switched = switches.of(payload.block) {
+                current = switched.value
+            } else if let extract = current as? StructExtractInst {
+                current = extract.value
+            } else if let extract = current as? TupleExtractInst {
+                current = extract.value
+            } else if let part = current as? BuiltinInst, ForwardCopies.isBorrowedPart(part) {
+                current = part.operands[0]
+            } else if let upcast = current as? UpcastInst {
+                current = upcast.value
+            } else if let cast = current as? UncheckedRefCastInst {
+                current = cast.value
+            } else {
+                return false
+            }
+        }
+    }
+
+    /// Where a value read out of a borrow of a 'let' field is.
+    static fn keptPlace(_ value: SilValue, _ switches: BlockSwitches, _ place: (SilInstruction) -> SilInstruction) -> SilValue? {
+        if let borrow = value as? LoadBorrowInst {
+            return LendChoices.kept(borrow.address, switches, place)
+        }
+
+        if let extract = value as? StructExtractInst {
+            return LendChoices.keptPlace(extract.value, switches, place).map({ place(StructElementAddrInst($0, extract.fieldIndex)) })
+        }
+
+        if let extract = value as? TupleExtractInst {
+            return LendChoices.keptPlace(extract.value, switches, place).map({ place(TupleElementAddrInst($0, extract.element)) })
+        }
+
+        if let payload = value as? SilArgument, payload.isGuaranteed, let switched = switches.of(payload.block), !switched.takes {
+            let cases = switched.cases.filter({ c in c.target === payload.block })
+            if cases.count != 1 {
+                return none
+            }
+
+            return LendChoices.keptPlace(switched.value, switches, place).map({ place(EnumPayloadAddrInst($0, cases[0].caseIndex)) })
+        }
+
+        // An element, whose index was checked as it was read.
+        if let element = value as? BuiltinInst, element.name == "array_get_borrowed", element.operands.count == 2, element.operands[0].type is ArrayType {
+            return LendChoices.keptPlace(element.operands[0], switches, place).map({ array in
+                let reference = BuiltinInst("array_element_ref", .address(element.type), [array, element.operands[1]])
+                reference.inBounds = true
+                return place(reference)
+            })
+        }
+
+        return none
+    }
+
     /// The argument becomes the address each way passes, borrowed at the top of its block.
-    static fn lend(_ argument: SilArgument, _ k: Int, _ arms: LentArm[], _ uses: Uses) {
+    static fn lend(_ argument: SilArgument, _ k: Int, _ arms: LentArm[], _ uses: Uses, _ switches: BlockSwitches) {
         let block = argument.block
         let lent = SilArgument(block, .address(argument.type))
         block.arguments[k] = lent
         for arm in arms {
             let branch = arm.block.terminator as! BranchInst
             var address = arm.address
+            if arm.throughLets {
+                address = LendChoices.kept(address, switches, { made in
+                    let placed = SilEdit.placed(made, arm.block, branch.location)
+                    arm.block.instructions.insert(placed, at: arm.block.instructions.count - 1)
+                    return placed
+                })!
+            }
+
             if let payloadCase = arm.payloadCase {
-                let payload = SilEdit.placed(EnumPayloadAddrInst(arm.address, payloadCase), arm.block, branch.location)
+                let payload = SilEdit.placed(EnumPayloadAddrInst(address, payloadCase), arm.block, branch.location)
                 arm.block.instructions.insert(payload, at: arm.block.instructions.count - 1)
                 address = payload
             }
@@ -320,6 +453,7 @@ struct LentArm {
     let block: SilBlock
     let gone: SilInstruction[]
     let address: SilValue
+    let throughLets: Bool
     let payloadCase: Int?
     let parts: SilInstruction[]
 }

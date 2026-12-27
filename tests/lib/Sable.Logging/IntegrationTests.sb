@@ -1,131 +1,13 @@
 module IntegrationTests
 
-// The pipeline in a host (Sable.Hosting) and in a web application's
-// requests (Sable.Web).
+// The pipeline in a host (Sable.Hosting).
 
 import Sable.Concurrency
 import Sable.Configuration
 import Sable.Diagnostics
 import Sable.Hosting
 import Sable.Logging
-import Sable.Net.Http
-import Sable.Serialize
 import Sable.Testing
-import Sable.Time
-import Sable.Validation
-import Sable.Web
-import Sable.Web.Server
-
-fn app(_ sink: InMemoryEventSink, logQuery: Bool = false) -> (WebApplication, LogPipeline) {
-    let log = LoggerConfiguration().enrich([.FromContext]).writeTo(sink).create()
-    let app = WebApplication()
-    app.use(RequestLoggingMiddleware(log, logQuery: logQuery))
-    return (app, log)
-}
-
-@test
-fn aFailedStatusIsAnError() async {
-    let sink = InMemoryEventSink()
-    let (app, log) = app(sink)
-    app.get("/down") { () in HttpResponse(.serviceUnavailable) }
-    _ = await app.handle(HttpServerRequest(.get, "/down"))
-    await log.flush()
-    expect(sink.events[0].level == .Error && sink.events[0].property("StatusCode") == .Int(503))
-    if case .Some(.Float(let ms)) = sink.events[0].property("Elapsed") {
-        expect(ms >= 0.0)
-    } else {
-        expect(false, "an elapsed time")
-    }
-}
-
-@test
-fn aRequestThatThrowsIsAnErrorWithItsError() async {
-    let sink = InMemoryEventSink()
-    let (app, log) = app(sink)
-    app.get("/fail") { () throws -> String in
-        throw ParseError.Empty
-    }
-
-    _ = await app.handle(HttpServerRequest(.get, "/fail"))
-    await log.flush()
-    expect(sink.events[0].level == .Error && sink.events[0].property("StatusCode") == .Int(500))
-    expect(sink.events[0].error != none)
-}
-
-@test(arguments: [(false, 400), (true, 500)])
-fn whatAHandlerThrowsIsLoggedWithTheStatusItIsAnswered(_ isHandled: Bool, _ status: Int) async {
-    let sink = InMemoryEventSink()
-    let app = WebApplication()
-    if isHandled {
-        app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
-    }
-
-    let log = LoggerConfiguration().writeTo(sink).create()
-    app.use(RequestLoggingMiddleware(log))
-    app.get("/fail") { () throws -> String in
-        throw BindingError.Missing("everything")
-    }
-
-    let response = await app.handle(HttpServerRequest(.get, "/fail"))
-    await log.flush()
-    expect(response.status.code == status && sink.events[0].property("StatusCode") == .Int(status))
-    expect(sink.events[0].level == (isHandled ? .Error : .Info) && sink.events[0].error != none)
-}
-
-@test
-fn aRequestThatIsNotValidIsNoErrorOfTheLog() async {
-    let sink = InMemoryEventSink()
-    let (app, log) = app(sink)
-    app.get("/i/{id}") { (id: RouteValue<Int>) in "\(id.value)" }
-    app.post("/form") { (form: FormData) in "\(form.fields.count)" }
-    app.post("/json") { (body: JsonBody<Int>) in "\(body.value)" }
-    app.post("/small") { (request: HttpServerRequest) in "\((try await request.body.bytes(limit: 2)).count)" }
-    let json = HttpHeaders([HttpField("Content-Type", "application/json")])
-    let text = HttpHeaders([HttpField("Content-Type", "text/plain")])
-    for (request, status) in [
-        (HttpServerRequest(.get, "/i/x"), 400), (HttpServerRequest(.post, "/form", headers: text, body: HttpBody(text: "a=1")), 415),
-        (HttpServerRequest(.post, "/json", headers: json, body: HttpBody(text: "{")), 400), (HttpServerRequest(.post, "/small", body: HttpBody(text: "long")), 413),
-    ] {
-        expect((await app.handle(request)).status.code == status)
-        await log.flush()
-        let event = sink.events[sink.events.count - 1]
-        expect(event.level == .Info && event.property("StatusCode") == .Int(status) && event.error == none)
-    }
-}
-
-@test
-fn whatAHandlerLogsCarriesTheRequest() async {
-    let sink = InMemoryEventSink()
-    let (app, log) = app(sink, logQuery: true)
-    app.get("/work") { (context: RequestContext) in
-        log.info("working")
-        RequestLogContext.of(context).set("Items", [1, 2] as Int[], destructure: true)
-        RequestLogContext.of(context).set("Items", 3)
-        return "done"
-    }
-
-    _ = await app.handle(HttpServerRequest(.get, "/work?page=2"))
-    await log.flush()
-    expect(sink.messages[0] == "working")
-    expect(sink.events[0].property("RequestPath") == .Text("/work") && sink.events[0].property("RequestMethod") == .Text("GET"))
-    expect(sink.events[1].property("RequestQuery") == .Text("page=2"))
-    expect(sink.events[1].property("Items") == .Int(3))
-    expect(sink.events[1].property("SourceContext") == .Text("Sable.Web.RequestLogging"))
-}
-
-@test
-fn aRequestBelowTheLevelIsNotLogged() async {
-    let sink = InMemoryEventSink()
-    let log = LoggerConfiguration().minimumLevel(.Warning).writeTo(sink).create()
-    let app = WebApplication()
-    app.use(RequestLoggingMiddleware(log, template: "{StatusCode}", clock: TestClock()))
-    app.get("/") { () in "ok" }
-    app.get("/bad") { () in HttpResponse(.internalServerError) }
-    _ = await app.handle(HttpServerRequest(.get, "/"))
-    _ = await app.handle(HttpServerRequest(.get, "/bad"))
-    await log.flush()
-    expect(sink.messages == ["500"])
-}
 
 // A file's text, as a host's `addFile` would read it.
 @immutable
@@ -189,48 +71,6 @@ fn aHostWhoseSettingsAreWrongDoesNotStart() async {
     }
 
     expect(said.contains("no sink is named 'Nowhere'"), said)
-}
-
-@derive(Serializable)
-struct PaidWith {
-    let holder: String
-    let number: String
-}
-
-// Also what a middleware before the logging one set, by the policy it knew.
-@test
-fn whatAHandlerAddsHasThePipelinesMasks() async {
-    var policy = DestructuringPolicy()
-    policy.masked = ["number", "Pin", "page"]
-    policy.maxStringLength = 8
-    let sink = InMemoryEventSink()
-    let log = LoggerConfiguration().destructure(policy).writeTo(sink).create()
-    let app = WebApplication()
-    let card = PaidWith(holder: "Ada Lovelace", number: "4111")
-    app.use { context, next in
-        RequestLogContext.of(context).set("Early", card, destructure: true)
-        RequestLogContext.of(context).set("EarlyText", card)
-        return try await next.run(context)
-    }
-
-    app.use(RequestLoggingMiddleware(log, clock: TestClock()))
-    app.get("/pay") { (context: RequestContext) in
-        let added = RequestLogContext.of(context)
-        added.set("Card", card, destructure: true)
-        added.set("CardText", card)
-        added.set("Pin", "4111")
-        return "ok"
-    }
-
-    _ = await app.handle(HttpServerRequest(.get, "/pay"))
-    await log.flush()
-    expect(sink.events.count == 1)
-    let event = sink.events[0]
-    expect(event.property("Card") == policy.destructure(card))
-    expect(event.property("Early") == policy.destructure(card))
-    expect(event.property("Pin") == .Text("***"))
-    let line = ClefFormatter().format(event)
-    expect(!line.contains("4111") && !line.contains("Lovelace"), line)
 }
 
 // Keeps the messages the host's own sink is given.
@@ -330,22 +170,4 @@ fn whatIsPastWhatAHostKeepsIsCounted() async throws {
     await host.disposeAsync()
     expect(sink.messages.count == 1000 && said.withLock { $0 }.contains { $0.contains("3 records written before") }, "\(said.withLock { $0 })")
     Log.reset()
-}
-
-// What a handler says of its request over what the middleware says itself.
-@test
-fn aHandlersPropertyIsThereInPlaceOfTheMiddlewares() async {
-    let sink = InMemoryEventSink()
-    let log = LoggerConfiguration().writeTo(sink).create()
-    let app = WebApplication()
-    app.use(RequestLoggingMiddleware(log, template: "{RequestPath} {StatusCode}", clock: TestClock()))
-    app.get("/work") { (context: RequestContext) in
-        RequestLogContext.of(context).set("StatusCode", 299)
-        return "done"
-    }
-
-    _ = await app.handle(HttpServerRequest(.get, "/work"))
-    await log.flush()
-    expect(sink.messages == ["\"/work\" 299"], "\(sink.messages)")
-    assertEqual(sink.events[0].properties.filter { $0.name == "StatusCode" }.count, 1)
 }

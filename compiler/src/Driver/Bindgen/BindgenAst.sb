@@ -9,6 +9,31 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Text
 
+/// What a binding has of the headers so far (Bindgen.fromAst).
+final class BoundDeclarations {
+    let body: TextBuilder = TextBuilder()
+
+    /// The constants, which come after the types, and the type of each.
+    let constants: TextBuilder = TextBuilder()
+    var constantTypes: [String: String] = [:]
+
+    /// The names of the functions and the constants bound.
+    var bound: Set<String> = Set()
+
+    /// What is not bound, and why, a line each.
+    var skipped: String[] = []
+
+    init() { }
+}
+
+/// The headers' handles: their names; other names of them, each with the one
+/// it is of; and those C passes its functions.
+struct BoundHandles {
+    var names: String[]
+    var aliases: (String, String)[]
+    var dispatchable: Set<String>
+}
+
 extension Bindgen {
     static fn fromAst(_ root: ClangNode, _ sources: BindgenSource[], _ several: Bool, _ headerName: String, _ moduleName: String, _ macros: Macro[], _ target: BindgenTarget, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ options: BindgenOptions) throws(BindgenError) -> String {
         let context = BindgenContext(target)
@@ -19,101 +44,11 @@ extension Bindgen {
 
         let headerText = texts.joined(separator: "\n")
         let all = ClangJson.objects(root, "inner")
-        for node in all {
-            if ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") {
-                context.typedefs[name] = node
-            }
-        }
+        Bindgen.noteDeclared(all, context)
 
-        for node in all {
-            if ClangJson.kind(node) == "RecordDecl" && ClangJson.has(node, "completeDefinition") {
-                context.records[ClangJson.id(node)] = node
-            }
-        }
-
-        for node in all {
-            let kind = ClangJson.kind(node)
-            if (kind == "EnumDecl" || (kind == "RecordDecl" && ClangJson.has(node, "completeDefinition"))) && !Bindgen.nameOf(node).isEmpty {
-                context.definedTags.insert(Bindgen.tagSpelling(node))
-            }
-        }
-
-        for node in all {
-            Bindgen.noteEnums(node, context)
-        }
-
-        // The header's own declarations: clang marks those of an included
-        // file with where it was included from. Of several headers, those
-        // in any of them, wherever it was included from.
         let files = Bindgen.files(all)
-        var own: ClangNode[] = []
-        var ownSources: BindgenSource[] = []
-        var hasSource: Bool[] = []
-        for i in 0..<all.count {
-            var source: BindgenSource? = none
-            if let file = files[i], !file.isEmpty {
-                let path = Bindgen.fullPathOf(file)
-                for s in sources {
-                    if Bindgen.samePath(s.path, path) {
-                        source = s
-                        break
-                    }
-                }
-            }
-
-            if source == none && !several {
-                let loc = ClangJson.get(all[i], "loc")
-                if !ClangJson.has(loc, "includedFrom") && !ClangJson.has(ClangJson.get(loc, "expansionLoc"), "includedFrom") {
-                    source = sources[0]
-                }
-            }
-
-            hasSource.append(source != none)
-            if let found = source, !ClangJson.has(all[i], "isImplicit") {
-                own.append(all[i])
-                ownSources.append(found)
-            }
-        }
-
-        // What the headers take from those another module binds: its types, asked for as they are named.
-        if !options.imports.isEmpty {
-            var roots: (String, String)[] = []
-            for imported in options.imports {
-                roots.append((imported.importedModule, Bindgen.directoryRoot(imported.directory)))
-            }
-
-            let windows = NativeTarget.host.platform == .Windows
-            for i in 0..<all.count {
-                guard !hasSource[i], let file = files[i], !file.isEmpty else {
-                    continue
-                }
-
-                let path = Bindgen.fullPathOf(file)
-                var importedFrom: String? = none
-                for (importer, directory) in roots {
-                    if windows ? path.lowercased().hasPrefix(directory.lowercased()) : path.hasPrefix(directory) {
-                        importedFrom = importer
-                        break
-                    }
-                }
-
-                guard let fromModule = importedFrom else {
-                    continue
-                }
-
-                let kind = ClangJson.kind(all[i])
-                if kind == "TypedefDecl", let typedefName = ClangJson.string(all[i], "name") {
-                    if context.importedTypedefs[typedefName] == none {
-                        context.importedTypedefs[typedefName] = (fromModule, all[i])
-                    }
-                } else if (kind == "EnumDecl" || (kind == "RecordDecl" && ClangJson.has(all[i], "completeDefinition"))) && !Bindgen.nameOf(all[i]).isEmpty {
-                    let spelling = Bindgen.tagSpelling(all[i])
-                    if context.importedTags[spelling] == none {
-                        context.importedTags[spelling] = (fromModule, all[i])
-                    }
-                }
-            }
-        }
+        let (own, ownSources, hasSource) = Bindgen.ownDeclarations(all, files, sources, several)
+        Bindgen.noteImported(all, files, hasSource, options, context)
 
         // What clang works out: the macros that may be expressions, and the 'static const' values,
         // whose initializers may be ('(1 << 0) | (1 << 2)').
@@ -144,7 +79,213 @@ extension Bindgen {
         // The rest, after the imports of the modules whose types it names, which are known at its end.
         let output = TextBuilder()
 
-        // Structs and unions first, naming the anonymous ones after the typedef that owns them.
+        Bindgen.nameRecords(own, context)
+        Bindgen.noteInterfaces(own, ownSources, context)
+        let categories = try Bindgen.noteObjc(all, own, files, options, context)
+
+        let handles = Bindgen.noteHandles(own, headerText, context)
+        let wideFlags = Bindgen.noteWideFlags(own, probed, context)
+        let flagAliases = Bindgen.noteFlagAliases(own, wideFlags, context)
+        let scalarAliases = Bindgen.noteScalarAliases(own, context)
+
+        let written = BoundDeclarations()
+
+        // A struct is bound when each field is something C passes as Sable
+        // does; one that is not is left out, and so is everything using it.
+        // Those declared in a field of one ('union { ... } data') come before it.
+        var structs: ClangNode[] = []
+        for n in own {
+            if ClangJson.kind(n) == "RecordDecl" && ClangJson.has(n, "id") && context.structs[ClangJson.id(n)] != none {
+                Bindgen.withNested(n, context, &structs)
+            }
+        }
+
+        let unbindable = try Bindgen.findUnbindable(structs, context, probe)
+
+        // Which types pointers name is known once which structs are bound is: what is mapped from
+        // here on, interfaces' and function pointers' typedefs too, names them.
+        context.opaque.removeAll()
+        context.usedModules.removeAll()
+
+        // The enums, whose constants chained structs' 'sType' defaults are.
+        Bindgen.emitEnums(written, own, context, unbindable)
+        Bindgen.emitWideFlags(written, wideFlags, context)
+        for (aliasName, of) in flagAliases {
+            written.body.append("\npublic alias \(aliasName) = \(of)\n")
+        }
+
+        for (aliasName, of) in scalarAliases {
+            written.body.append("\npublic alias \(aliasName) = \(of)\n")
+        }
+
+        Bindgen.emitHandles(written.body, handles)
+        for (name, record) in context.interfaces {
+            Bindgen.interface(written.body, name, record, context.interfaceSources[name], context, unbindable, &written.skipped)
+        }
+
+        if !context.objcBound.isEmpty {
+            Bindgen.objc(written.body, categories, context, unbindable, &written.skipped)
+        }
+
+        Bindgen.emitFunctionTypes(written.body, own, context, unbindable)
+        let chained = Bindgen.emitStructs(written, structs, context, unbindable)
+        if chained {
+            written.body.append("\n/// A struct that starts with 'sType' and 'pNext' (or 'type' and 'next'), or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n")
+        }
+
+        Bindgen.emitStructAliases(written.body, own, context, unbindable)
+        Bindgen.emitConstants(written, statics, macros, probed, context, unbindable)
+        if !written.constants.isEmpty {
+            written.body.append("\n")
+            written.body.append(written.constants.build())
+        }
+
+        let functions = Bindgen.emitFunctions(written, own, options, context, unbindable)
+        Bindgen.emitDispatch(written.body, functions, handles, options, context)
+
+        // What is only pointed at: nothing is known of it here.
+        var boundStructs = Set<String>()
+        for n in structs {
+            if unbindable[ClangJson.id(n)] == none {
+                boundStructs.insert(context.structs[ClangJson.id(n)] ?? "")
+            }
+        }
+
+        for opaque in context.opaque {
+            if !boundStructs.contains(opaque) {
+                output.append("\n/// C's '\(opaque)', used through a pointer alone.\npublic enum \(opaque) { }\n")
+            }
+        }
+
+        for usedModule in context.usedModules {
+            head.append("import \(usedModule)\n")
+        }
+
+        output.append(written.body.build())
+        if !written.skipped.isEmpty {
+            output.append("\n// Not bound: what C passes as Sable cannot.\n")
+            for line in written.skipped {
+                output.append("//   \(line)\n")
+            }
+        }
+
+        // The module's own: each declaration, which alone starts a line, without 'public'.
+        let text = head.build() + output.build()
+        return options.internalOnly ? Bindgen.withoutTopLevelPublic(text) : text
+    }
+
+    /// Notes every typedef, record, tag and enum clang saw, the headers' and
+    /// their includes'.
+    static fn noteDeclared(_ all: ClangNode[], _ context: BindgenContext) {
+        for node in all {
+            if ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") {
+                context.typedefs[name] = node
+            }
+        }
+
+        for node in all {
+            if ClangJson.kind(node) == "RecordDecl" && ClangJson.has(node, "completeDefinition") {
+                context.records[ClangJson.id(node)] = node
+            }
+        }
+
+        for node in all {
+            let kind = ClangJson.kind(node)
+            if (kind == "EnumDecl" || (kind == "RecordDecl" && ClangJson.has(node, "completeDefinition"))) && !Bindgen.nameOf(node).isEmpty {
+                context.definedTags.insert(Bindgen.tagSpelling(node))
+            }
+        }
+
+        for node in all {
+            Bindgen.noteEnums(node, context)
+        }
+    }
+
+    /// The headers' own declarations, each with the header it is in, and
+    /// whether each of all is in one: clang marks those of an included file with
+    /// where it was included from. Of several headers, those in any of them,
+    /// wherever it was included from.
+    static fn ownDeclarations(_ all: ClangNode[], _ files: String?[], _ sources: BindgenSource[], _ several: Bool) -> (own: ClangNode[], ownSources: BindgenSource[], hasSource: Bool[]) {
+        var own: ClangNode[] = []
+        var ownSources: BindgenSource[] = []
+        var hasSource: Bool[] = []
+        for i in 0..<all.count {
+            var source: BindgenSource? = none
+            if let file = files[i], !file.isEmpty {
+                let path = Bindgen.fullPathOf(file)
+                for s in sources {
+                    if Bindgen.samePath(s.path, path) {
+                        source = s
+                        break
+                    }
+                }
+            }
+
+            if source == none && !several {
+                let loc = ClangJson.get(all[i], "loc")
+                if !ClangJson.has(loc, "includedFrom") && !ClangJson.has(ClangJson.get(loc, "expansionLoc"), "includedFrom") {
+                    source = sources[0]
+                }
+            }
+
+            hasSource.append(source != none)
+            if let found = source, !ClangJson.has(all[i], "isImplicit") {
+                own.append(all[i])
+                ownSources.append(found)
+            }
+        }
+
+        return (own: own, ownSources: ownSources, hasSource: hasSource)
+    }
+
+    /// What the headers take from those another module binds: its types,
+    /// asked for as they are named.
+    static fn noteImported(_ all: ClangNode[], _ files: String?[], _ hasSource: Bool[], _ options: BindgenOptions, _ context: BindgenContext) {
+        if options.imports.isEmpty {
+            return
+        }
+
+        var roots: (String, String)[] = []
+        for imported in options.imports {
+            roots.append((imported.importedModule, Bindgen.directoryRoot(imported.directory)))
+        }
+
+        let windows = NativeTarget.host.platform == .Windows
+        for i in 0..<all.count {
+            guard !hasSource[i], let file = files[i], !file.isEmpty else {
+                continue
+            }
+
+            let path = Bindgen.fullPathOf(file)
+            var importedFrom: String? = none
+            for (importer, directory) in roots {
+                if windows ? path.lowercased().hasPrefix(directory.lowercased()) : path.hasPrefix(directory) {
+                    importedFrom = importer
+                    break
+                }
+            }
+
+            guard let fromModule = importedFrom else {
+                continue
+            }
+
+            let kind = ClangJson.kind(all[i])
+            if kind == "TypedefDecl", let typedefName = ClangJson.string(all[i], "name") {
+                if context.importedTypedefs[typedefName] == none {
+                    context.importedTypedefs[typedefName] = (fromModule, all[i])
+                }
+            } else if (kind == "EnumDecl" || (kind == "RecordDecl" && ClangJson.has(all[i], "completeDefinition"))) && !Bindgen.nameOf(all[i]).isEmpty {
+                let spelling = Bindgen.tagSpelling(all[i])
+                if context.importedTags[spelling] == none {
+                    context.importedTags[spelling] = (fromModule, all[i])
+                }
+            }
+        }
+    }
+
+    /// Names the headers' structs, unions and enums.
+    static fn nameRecords(_ own: ClangNode[], _ context: BindgenContext) {
+        // Structs and unions, naming the anonymous ones after the typedef that owns them.
         for i in 0..<own.count {
             let node = own[i]
             let tag = ClangJson.string(node, "tagUsed") ?? ""
@@ -178,9 +319,11 @@ extension Bindgen {
                 context.kinds[Bindgen.identifier(name)] = name.contains("FlagBits") ? .Flags : .Enum
             }
         }
+    }
 
-        // Interface tables, JNI's: a typedef 'T' of a pointer to one of the header's structs, each
-        // field of which is a pointer, and whose functions are given 'T *' first ('JNIEnv *env').
+    /// Notes the interface tables, JNI's: a typedef 'T' of a pointer to one of the header's structs, each
+    /// field of which is a pointer, and whose functions are given 'T *' first ('JNIEnv *env').
+    static fn noteInterfaces(_ own: ClangNode[], _ sources: BindgenSource[], _ context: BindgenContext) {
         for node in own {
             guard ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") else {
                 continue
@@ -202,7 +345,7 @@ extension Bindgen {
                 let n = own[j]
                 if ClangJson.kind(n) == "RecordDecl" && ClangJson.has(n, "completeDefinition") && ClangJson.has(n, "id") && context.structs[ClangJson.id(n)] == table {
                     record = n
-                    recordSource = ownSources[j]
+                    recordSource = sources[j]
                     break
                 }
             }
@@ -237,8 +380,11 @@ extension Bindgen {
                 context.kinds[Bindgen.identifier(name)] = .Handle
             }
         }
+    }
 
-        // Objective-C's classes and protocols: a type of each the headers declare, any other an object.
+    /// Notes Objective-C's classes and protocols: a type of each the headers declare, any other an object.
+    /// Their categories are given back.
+    static fn noteObjc(_ all: ClangNode[], _ own: ClangNode[], _ files: String?[], _ options: BindgenOptions, _ context: BindgenContext) throws(BindgenError) -> [String: ClangNode[]] {
         for i in 0..<all.count {
             let node = all[i]
             // '@class C' and '@protocol P;' declare them too, before they are defined or after: the
@@ -322,7 +468,11 @@ extension Bindgen {
             throw BindgenError("the headers declare no class, protocol or message named \(unknown.joined(separator: ", ")), which '--bind' asks for")
         }
 
-        // Handles: a typedef of a pointer to a struct nothing defines.
+        return categories
+    }
+
+    /// Names the headers' handles: a typedef of a pointer to a struct nothing defines.
+    static fn noteHandles(_ own: ClangNode[], _ headerText: String, _ context: BindgenContext) -> BoundHandles {
         var dispatchable = Set<String>()
         if let handleRegex = try? Regex(#"\b[A-Z][A-Z0-9]*_DEFINE_HANDLE\((\w+)\)"#) {
             for found in handleRegex.allCaptures(in: headerText) {
@@ -331,31 +481,40 @@ extension Bindgen {
         }
 
         var handles: String[] = []
-        var handleAliases: (String, String)[] = []
-        var ownTypedefs = Set<String>()
+        var aliases: (String, String)[] = []
         for node in own {
             guard ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") else {
                 continue
             }
 
             let spelled = Bindgen.strip(Bindgen.qualType(node))
-            ownTypedefs.insert(name)
             let pointee = spelled.hasSuffix("*") ? Lexer.slice(spelled, 0, spelled.utf8Count - 1) : ""
             if spelled.hasPrefix("struct ") && spelled.hasSuffix("*") && !pointee.contains(character: '*') && context.structByName[pointee.trimmed()] == none {
                 context.named[name] = Mapped.of(Bindgen.identifier(name)).withPointer()
                 context.kinds[Bindgen.identifier(name)] = .Handle
                 handles.append(name)
-            } else if handles.contains(spelled) || handleAliases.contains(where: { $0.0 == spelled }) {
+            } else if handles.contains(spelled) || aliases.contains(where: { $0.0 == spelled }) {
                 // Another name of a handle, JNI's 'typedef jobject jclass': the same type.
                 context.named[name] = Mapped.of(Bindgen.identifier(name)).withPointer()
                 context.kinds[Bindgen.identifier(name)] = .Handle
-                handleAliases.append((name, spelled))
+                aliases.append((name, spelled))
             }
         }
 
-        // Flags of 'static const' values: a typedef of an integer, named '…FlagBits…' (Vulkan's
-        // 64-bit ones) or of the header's '…Flags' integer (WebGPU's 'typedef WGPUFlags WGPUBufferUsage').
+        return BoundHandles(names: handles, aliases: aliases, dispatchable: dispatchable)
+    }
+
+    /// Flags of 'static const' values: a typedef of an integer, named '…FlagBits…' (Vulkan's
+    /// 64-bit ones) or of the header's '…Flags' integer (WebGPU's 'typedef WGPUFlags WGPUBufferUsage').
+    static fn noteWideFlags(_ own: ClangNode[], _ probed: [String: Probed], _ context: BindgenContext) -> [String: (String, String)[]] {
         var wideFlags: [String: (String, String)[]] = [:]
+        var ownTypedefs = Set<String>()
+        for node in own {
+            if ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") {
+                ownTypedefs.insert(name)
+            }
+        }
+
         for node in own {
             if ClangJson.kind(node) != "VarDecl" || ClangJson.string(node, "storageClass") != "static" {
                 continue
@@ -389,7 +548,11 @@ extension Bindgen {
             }
         }
 
-        // '…Flags' typedefs of an integer: their '…FlagBits', where there is one.
+        return wideFlags
+    }
+
+    /// '…Flags' typedefs of an integer: their '…FlagBits', where there is one.
+    static fn noteFlagAliases(_ own: ClangNode[], _ wideFlags: [String: (String, String)[]], _ context: BindgenContext) -> (String, String)[] {
         var flagAliases: (String, String)[] = []
         for node in own {
             guard ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") else {
@@ -412,7 +575,11 @@ extension Bindgen {
             }
         }
 
-        // A typedef of a number, the header's own: an alias of it, so the name is kept ('typedef unsigned int OtherFlags').
+        return flagAliases
+    }
+
+    /// A typedef of a number, the header's own: an alias of it, so the name is kept ('typedef unsigned int OtherFlags').
+    static fn noteScalarAliases(_ own: ClangNode[], _ context: BindgenContext) -> (String, String)[] {
         var scalarAliases: (String, String)[] = []
         for node in own {
             guard ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") else {
@@ -433,20 +600,11 @@ extension Bindgen {
             }
         }
 
-        let body = TextBuilder()
-        var skipped: String[] = []
-        var bound = Set<String>()
+        return scalarAliases
+    }
 
-        // A struct is bound when each field is something C passes as Sable
-        // does; one that is not is left out, and so is everything using it.
-        // Those declared in a field of one ('union { ... } data') come before it.
-        var structs: ClangNode[] = []
-        for n in own {
-            if ClangJson.kind(n) == "RecordDecl" && ClangJson.has(n, "id") && context.structs[ClangJson.id(n)] != none {
-                Bindgen.withNested(n, context, &structs)
-            }
-        }
-
+    /// Why each of the structs that cannot be bound cannot, by its id; and which of the others have a pointer in them.
+    static fn findUnbindable(_ structs: ClangNode[], _ context: BindgenContext, _ probe: (String[]) throws(BindgenError) -> [String: Probed]) throws(BindgenError) -> [String: String] {
         var unbindable: [String: String] = [:]
 
         // Packed, or aligned, its own way: '#pragma pack(8)' marks every record declared under it, though
@@ -517,14 +675,13 @@ extension Bindgen {
             }
         }
 
-        // Which types pointers name is known once which structs are bound is: what is mapped from
-        // here on, interfaces' and function pointers' typedefs too, names them.
-        context.opaque.removeAll()
-        context.usedModules.removeAll()
+        return unbindable
+    }
 
-        // The enums, whose constants chained structs' 'sType' defaults are.
-        let constants = TextBuilder()
-        var constantTypes: [String: String] = [:]
+    /// The headers' enums, and the constants of those with no name.
+    static fn emitEnums(_ written: BoundDeclarations, _ own: ClangNode[], _ context: BindgenContext, _ unbindable: [String: String]) {
+        let body = written.body
+        let constants = written.constants
 
         // An enum declared before it is defined ('typedef enum Shade : NSInteger Shade;', the
         // shape NS_ENUM is) is one: bound once, where it has its constants.
@@ -555,7 +712,7 @@ extension Bindgen {
                 if let text = Bindgen.firstValue(constant) {
                     // One past Int's, of an enum of an unsigned 64-bit integer, is its bits.
                     guard let read = (try? Int.parse(text)) ?? (try? U64.parse(text)).map({ $0 unchecked as Int }) else {
-                        skipped.append("let \(Bindgen.nameOf(constant)): its value, \(text), is past 64 bits")
+                        written.skipped.append("let \(Bindgen.nameOf(constant)): its value, \(text), is past 64 bits")
                         continue
                     }
 
@@ -569,9 +726,9 @@ extension Bindgen {
             let raw = Bindgen.enumInteger(node, context, unbindable)
             guard let name = context.enums[id] else {
                 for (constant, value) in values {
-                    if bound.insert(constant) {
+                    if written.bound.insert(constant) {
                         constants.append("public let \(Bindgen.identifier(constant)): \(raw) = \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context), context.target))\n")
-                        constantTypes[constant] = raw
+                        written.constantTypes[constant] = raw
                     }
                 }
 
@@ -609,14 +766,18 @@ extension Bindgen {
 
             body.append("\n    public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.rawValue == rhs.rawValue\n}\n")
         }
+    }
 
+    /// Flags of 'static const' values (noteWideFlags).
+    static fn emitWideFlags(_ written: BoundDeclarations, _ wideFlags: [String: (String, String)[]], _ context: BindgenContext) {
+        let body = written.body
         for (name, values) in wideFlags {
             let sable = Bindgen.identifier(name)
             let size = Bindgen.layout(name, context, 0).size
             let bits = size == 1 ? 8 : size == 2 ? 16 : size == 4 ? 32 : 64
             body.append("\n/// C's \(bits)-bit flags '\(name)': any set of them.\n@flags\npublic enum \(sable): U\(bits) {\n")
             for (constant, value) in values {
-                if bound.insert(constant) {
+                if written.bound.insert(constant) {
                     body.append("    \(Bindgen.identifier(constant)) = \(value)\n")
                 }
             }
@@ -629,18 +790,13 @@ extension Bindgen {
 
             context.cases[sable] = caseNames
         }
+    }
 
-        for (aliasName, of) in flagAliases {
-            body.append("\npublic alias \(aliasName) = \(of)\n")
-        }
-
-        for (aliasName, of) in scalarAliases {
-            body.append("\npublic alias \(aliasName) = \(of)\n")
-        }
-
-        for handle in handles {
+    /// A type of each handle, and its other names.
+    static fn emitHandles(_ body: TextBuilder, _ handles: BoundHandles) {
+        for handle in handles.names {
             let name = Bindgen.identifier(handle)
-            let kind = dispatchable.contains(handle) ? "a handle C passes its functions" : "a handle"
+            let kind = handles.dispatchable.contains(handle) ? "a handle C passes its functions" : "a handle"
             body.append("""
 
                 /// C's '\(handle)': \(kind), the address of what C alone knows.
@@ -661,19 +817,13 @@ extension Bindgen {
                 """)
         }
 
-        for (aliasName, of) in handleAliases {
+        for (aliasName, of) in handles.aliases {
             body.append("\n/// C's '\(aliasName)': another name of '\(of)'.\npublic alias \(Bindgen.identifier(aliasName)) = \(Bindgen.identifier(of))\n")
         }
+    }
 
-        for (name, record) in context.interfaces {
-            Bindgen.interface(body, name, record, context.interfaceSources[name], context, unbindable, &skipped)
-        }
-
-        if !context.objcBound.isEmpty {
-            Bindgen.objc(body, categories, context, unbindable, &skipped)
-        }
-
-        // Function-pointer typedefs: the CFunction type, by their name.
+    /// Function-pointer typedefs: the CFunction type, by their name.
+    static fn emitFunctionTypes(_ body: TextBuilder, _ own: ClangNode[], _ context: BindgenContext, _ unbindable: [String: String]) {
         for node in own {
             guard ClangJson.kind(node) == "TypedefDecl", let name = ClangJson.string(node, "name") else {
                 continue
@@ -689,12 +839,12 @@ extension Bindgen {
                 context.named[name] = Mapped.of(Bindgen.identifier(name)).withPointer()
             }
         }
+    }
 
-        var chained = false
-
-        // WebGPU's chains: a header of two fields, the next header and an enum saying what follows it
-        // ('WGPUChainedStruct'); a struct starting with a header is one a chain holds, and one with a
-        // pointer to a header ('nextInChain') starts a chain. Vulkan's 'sType' and 'pNext' are below.
+    /// WebGPU's chains: a header of two fields, the next header and an enum saying what follows it
+    /// ('WGPUChainedStruct'); a struct starting with a header is one a chain holds, and one with a
+    /// pointer to a header ('nextInChain') starts a chain. Vulkan's 'sType' and 'pNext' are 'emitStruct''s.
+    static fn chainHeaders(_ structs: ClangNode[], _ context: BindgenContext, _ unbindable: [String: String]) -> [String: (String, String, String)] {
         var headers: [String: (String, String, String)] = [:]
         for node in structs {
             if ClangJson.string(node, "tagUsed") != "struct" || unbindable[ClangJson.id(node)] != none {
@@ -718,12 +868,20 @@ extension Bindgen {
             }
         }
 
+        return headers
+    }
+
+    /// The structs and unions that are bound, and whether a chain can hold or start with one of them.
+    static fn emitStructs(_ written: BoundDeclarations, _ structs: ClangNode[], _ context: BindgenContext, _ unbindable: [String: String]) -> Bool {
+        let body = written.body
+        let headers = Bindgen.chainHeaders(structs, context, unbindable)
+        var chained = false
         for node in structs {
             let id = ClangJson.id(node)
             let name = context.structs[id] ?? ""
             let tag = ClangJson.string(node, "tagUsed") ?? ""
             if let reason = unbindable[id] {
-                skipped.append("\(tag) \(name): \(reason)")
+                written.skipped.append("\(tag) \(name): \(reason)")
                 continue
             }
 
@@ -732,163 +890,170 @@ extension Bindgen {
                 continue
             }
 
-            let fields = Bindgen.fields(node)
-            // Vulkan's chain starts with 'sType' and 'pNext'; OpenXR's with 'type', of an enum, and 'next'.
-            let typeField = fields.count >= 2 ? ClangJson.string(fields[0], "name") : none
-            let nextField = fields.count >= 2 ? ClangJson.string(fields[1], "name") : none
-            let openXr = typeField == "type" && nextField == "next" && !Bindgen.isBitfield(fields[0])
-                && context.kinds[Bindgen.mapField(fields[0], context, unbindable).sable ?? ""] == .Enum && Bindgen.mapField(fields[1], context, unbindable).sable == "RawPtr<Opaque>"
-            let vulkan = typeField == "sType" && nextField == "pNext"
-            let sType = vulkan || openXr ? Bindgen.structureTypeValue(name, Bindgen.mapField(fields[0], context, unbindable).sable ?? "", context) : none
-            let pNext = (vulkan || openXr) && Bindgen.mapField(fields[1], context, unbindable).sable == "RawPtr<Opaque>"
-            var chainable = pNext
+            chained = Bindgen.emitStruct(body, node, headers, context, unbindable) || chained
+        }
 
-            // WebGPU's: held by a chain when it starts with a header, starting one when it points at one.
-            var held: String? = none
-            if !fields.isEmpty && !Bindgen.isBitfield(fields[0]), let header = headers[Bindgen.mapField(fields[0], context, unbindable).sable ?? ""] {
-                let heldType = Bindgen.structureTypeValue(name, header.2, context)
-                held = heldType.map { "\(Bindgen.mapField(fields[0], context, unbindable).sable ?? "")(\(header.1): \($0))" } ?? ""
-                chainable = true
-            }
+        return chained
+    }
 
-            var starts: (String, String)? = none
-            if headers[name] == none && !fields.contains(where: { ClangJson.string($0, "name") == "chain" }) {
-                for f in fields {
-                    if Bindgen.isBitfield(f) || Bindgen.nameOf(f).isEmpty {
-                        continue
-                    }
+    /// A struct, and whether a chain can hold it or start with it. 'headers': 'chainHeaders''s.
+    static fn emitStruct(_ body: TextBuilder, _ node: ClangNode, _ headers: [String: (String, String, String)], _ context: BindgenContext, _ unbindable: [String: String]) -> Bool {
+        let id = ClangJson.id(node)
+        let name = context.structs[id] ?? ""
+        let fields = Bindgen.fields(node)
+        // Vulkan's chain starts with 'sType' and 'pNext'; OpenXR's with 'type', of an enum, and 'next'.
+        let typeField = fields.count >= 2 ? ClangJson.string(fields[0], "name") : none
+        let nextField = fields.count >= 2 ? ClangJson.string(fields[1], "name") : none
+        let openXr = typeField == "type" && nextField == "next" && !Bindgen.isBitfield(fields[0])
+            && context.kinds[Bindgen.mapField(fields[0], context, unbindable).sable ?? ""] == .Enum && Bindgen.mapField(fields[1], context, unbindable).sable == "RawPtr<Opaque>"
+        let vulkan = typeField == "sType" && nextField == "pNext"
+        let sType = vulkan || openXr ? Bindgen.structureTypeValue(name, Bindgen.mapField(fields[0], context, unbindable).sable ?? "", context) : none
+        let pNext = (vulkan || openXr) && Bindgen.mapField(fields[1], context, unbindable).sable == "RawPtr<Opaque>"
+        var chainable = pNext
 
-                    let header = Bindgen.mapField(f, context, unbindable).sable ?? ""
-                    if header.hasPrefix("RawPtr<") && headers[Lexer.slice(header, 7, header.utf8Count - 1)] != none {
-                        starts = (Bindgen.identifier(Bindgen.nameOf(f)), header)
-                        break
-                    }
-                }
-            }
+        // WebGPU's: held by a chain when it starts with a header, starting one when it points at one.
+        var held: String? = none
+        if !fields.isEmpty && !Bindgen.isBitfield(fields[0]), let header = headers[Bindgen.mapField(fields[0], context, unbindable).sable ?? ""] {
+            let heldType = Bindgen.structureTypeValue(name, header.2, context)
+            held = heldType.map { "\(Bindgen.mapField(fields[0], context, unbindable).sable ?? "")(\(header.1): \($0))" } ?? ""
+            chainable = true
+        }
 
-            chained = chained || chainable || starts != none
-            var attribute = ""
-            if let laidOut = context.ownLayouts[id], let layout = laidOut.attribute {
-                attribute = layout + "\n"
-            }
-
-            let members = TextBuilder()
-            let accessors = TextBuilder()
-            let (laid, offsets) = Bindgen.placed(node, context, 0)
-            var units = 0
-            var end = 0
-            var natural = 1
-            var f = 0
-
-            // The integers C packs bit-fields in, and bytes of no field, each a part of the storage.
-            fn unit(_ bytes: Int) -> String {
-                let storage = "bits\(units)"
-                units += 1
-                members.append("    public var \(storage): U\(bytes * 8) = 0\n")
-                end = Bindgen.round(end, bytes) + bytes
-                natural = natural.max(other: bytes)
-                return storage
-            }
-
-            // Bytes of no field, up to where one of the alignment comes at 'at' by itself.
-            fn pad(to at: Int, _ align: Int) {
-                while Bindgen.round(end, align) < at {
-                    _ = unit(1)
-                }
-            }
-
-            while f < fields.count {
-                let field = fields[f]
-                if Bindgen.isBitfield(field) {
-                    // A run of bit-fields, and a property for each.
-                    var run: BitField[] = []
-                    while f < fields.count && Bindgen.isBitfield(fields[f]) {
-                        let width = Bindgen.bitWidth(fields[f])
-                        if width > 0 {
-                            run.append(BitField(node: fields[f], offset: offsets[f], width: width, bytes: Bindgen.bitFieldBytes(fields[f], context)))
-                        }
-
-                        f += 1
-                    }
-
-                    let limit = f < fields.count ? offsets[f] / 8 : laid.size
-                    var pieces: (name: String, at: Int, bytes: Int)[] = []
-                    for member in run {
-                        while end * 8 < member.offset + member.width {
-                            let first = end.max(other: member.offset / 8)
-                            let bytes = Bindgen.unitBytes(run, from: first, limit: limit, align: laid.align)
-                            pad(to: first, bytes)
-                            pieces.append((name: unit(bytes), at: first, bytes: bytes))
-                        }
-
-                        Bindgen.bitField(accessors, member, pieces, context, unbindable)
-                    }
-
+        var starts: (String, String)? = none
+        if headers[name] == none && !fields.contains(where: { ClangJson.string($0, "name") == "chain" }) {
+            for f in fields {
+                if Bindgen.isBitfield(f) || Bindgen.nameOf(f).isEmpty {
                     continue
                 }
 
-                let given = Bindgen.nameOf(field)
-                let fieldName = given.isEmpty ? "_" : Bindgen.identifier(given)
-                let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
-                var zero = Bindgen.zero(type, context)
-                if f == 0, let constant = sType {
-                    zero = constant
-                } else if f == 0, let start = held, !start.isEmpty {
-                    zero = start
+                let header = Bindgen.mapField(f, context, unbindable).sable ?? ""
+                if header.hasPrefix("RawPtr<") && headers[Lexer.slice(header, 7, header.utf8Count - 1)] != none {
+                    starts = (Bindgen.identifier(Bindgen.nameOf(f)), header)
+                    break
+                }
+            }
+        }
+
+        var attribute = ""
+        if let laidOut = context.ownLayouts[id], let layout = laidOut.attribute {
+            attribute = layout + "\n"
+        }
+
+        let members = TextBuilder()
+        let accessors = TextBuilder()
+        let (laid, offsets) = Bindgen.placed(node, context, 0)
+        var units = 0
+        var end = 0
+        var natural = 1
+        var f = 0
+
+        // The integers C packs bit-fields in, and bytes of no field, each a part of the storage.
+        fn unit(_ bytes: Int) -> String {
+            let storage = "bits\(units)"
+            units += 1
+            members.append("    public var \(storage): U\(bytes * 8) = 0\n")
+            end = Bindgen.round(end, bytes) + bytes
+            natural = natural.max(other: bytes)
+            return storage
+        }
+
+        // Bytes of no field, up to where one of the alignment comes at 'at' by itself.
+        fn pad(to at: Int, _ align: Int) {
+            while Bindgen.round(end, align) < at {
+                _ = unit(1)
+            }
+        }
+
+        while f < fields.count {
+            let field = fields[f]
+            if Bindgen.isBitfield(field) {
+                // A run of bit-fields, and a property for each.
+                var run: BitField[] = []
+                while f < fields.count && Bindgen.isBitfield(fields[f]) {
+                    let width = Bindgen.bitWidth(fields[f])
+                    if width > 0 {
+                        run.append(BitField(node: fields[f], offset: offsets[f], width: width, bytes: Bindgen.bitFieldBytes(fields[f], context)))
+                    }
+
+                    f += 1
                 }
 
-                let layout = Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, 0)
-                if fields.contains(where: { Bindgen.isBitfield($0) }) {
-                    pad(to: offsets[f] / 8, layout.align)
+                let limit = f < fields.count ? offsets[f] / 8 : laid.size
+                var pieces: (name: String, at: Int, bytes: Int)[] = []
+                for member in run {
+                    while end * 8 < member.offset + member.width {
+                        let first = end.max(other: member.offset / 8)
+                        let bytes = Bindgen.unitBytes(run, from: first, limit: limit, align: laid.align)
+                        pad(to: first, bytes)
+                        pieces.append((name: unit(bytes), at: first, bytes: bytes))
+                    }
+
+                    Bindgen.bitField(accessors, member, pieces, context, unbindable)
                 }
 
-                members.append("    public var \(fieldName): \(type) = \(zero)\n")
-                end = Bindgen.round(end, layout.align) + layout.size
-                natural = natural.max(other: layout.align)
-                f += 1
+                continue
             }
 
-            // As large and as aligned as C's, which bit-fields may make it beyond what their bytes do.
+            let given = Bindgen.nameOf(field)
+            let fieldName = given.isEmpty ? "_" : Bindgen.identifier(given)
+            let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
+            var zero = Bindgen.zero(type, context)
+            if f == 0, let constant = sType {
+                zero = constant
+            } else if f == 0, let start = held, !start.isEmpty {
+                zero = start
+            }
+
+            let layout = Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, 0)
             if fields.contains(where: { Bindgen.isBitfield($0) }) {
-                pad(to: laid.size, laid.align)
-                if natural < laid.align {
-                    attribute = "@align(\(laid.align))\n"
-                }
+                pad(to: offsets[f] / 8, layout.align)
             }
 
-            body.append("\n\(attribute)public struct \(name)\(chainable ? ": Chainable" : "") {\n")
-            body.append(members.build())
-            body.append(accessors.build())
-            if pNext {
-                body.append("""
-
-                        /// Puts 'next' after this struct in its chain, in place of what '\(nextField ?? "")' pointed at.
-                        public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
-                            self.\(nextField ?? "") = next.cast(to: Opaque.self)
-                        }
-
-                    """)
-            }
-
-            if let (startField, pointer) = starts {
-                body.append("""
-
-                        /// Puts 'next' first in this struct's chain, in place of what '\(startField)' pointed at.
-                        public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
-                            \(startField) = next.cast(to: \(Lexer.slice(pointer, 7, pointer.utf8Count - 1)).self)
-                        }
-
-                    """)
-            }
-
-            body.append("}\n")
+            members.append("    public var \(fieldName): \(type) = \(zero)\n")
+            end = Bindgen.round(end, layout.align) + layout.size
+            natural = natural.max(other: layout.align)
+            f += 1
         }
 
-        if chained {
-            body.append("\n/// A struct that starts with 'sType' and 'pNext' (or 'type' and 'next'), or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n")
+        // As large and as aligned as C's, which bit-fields may make it beyond what their bytes do.
+        if fields.contains(where: { Bindgen.isBitfield($0) }) {
+            pad(to: laid.size, laid.align)
+            if natural < laid.align {
+                attribute = "@align(\(laid.align))\n"
+            }
         }
 
-        // A struct's other name: 'typedef struct point Point'.
+        body.append("\n\(attribute)public struct \(name)\(chainable ? ": Chainable" : "") {\n")
+        body.append(members.build())
+        body.append(accessors.build())
+        if pNext {
+            body.append("""
+
+                    /// Puts 'next' after this struct in its chain, in place of what '\(nextField ?? "")' pointed at.
+                    public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
+                        self.\(nextField ?? "") = next.cast(to: Opaque.self)
+                    }
+
+                """)
+        }
+
+        if let (startField, pointer) = starts {
+            body.append("""
+
+                    /// Puts 'next' first in this struct's chain, in place of what '\(startField)' pointed at.
+                    public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
+                        \(startField) = next.cast(to: \(Lexer.slice(pointer, 7, pointer.utf8Count - 1)).self)
+                    }
+
+                """)
+        }
+
+        body.append("}\n")
+        return chainable || starts != none
+    }
+
+    /// A struct's other name: 'typedef struct point Point'.
+    static fn emitStructAliases(_ body: TextBuilder, _ own: ClangNode[], _ context: BindgenContext, _ unbindable: [String: String]) {
         for node in own {
             guard ClangJson.kind(node) == "TypedefDecl", let typedefName = ClangJson.string(node, "name") else {
                 continue
@@ -907,20 +1072,25 @@ extension Bindgen {
                 body.append("\npublic alias \(aliasName) = \(named)\n")
             }
         }
+    }
+
+    /// The constants of the headers that are no enum's.
+    static fn emitConstants(_ written: BoundDeclarations, _ statics: ClangNode[], _ macros: Macro[], _ probed: [String: Probed], _ context: BindgenContext, _ unbindable: [String: String]) {
+        let constants = written.constants
 
         // The 'static const' values that are no flags: of their type, as clang works them out.
         for node in statics {
             let name = Bindgen.nameOf(node)
-            if !bound.insert(name) {
+            if !written.bound.insert(name) {
                 continue
             }
 
             let (constant, reason) = Bindgen.staticConstant(node, probed[name], context, unbindable)
             if let (type, value) = constant {
                 constants.append("public let \(Bindgen.identifier(name)): \(type) = \(value)\n")
-                constantTypes[name] = type
+                written.constantTypes[name] = type
             } else {
-                skipped.append("let \(name): \(reason ?? "")")
+                written.skipped.append("let \(name): \(reason ?? "")")
             }
         }
 
@@ -929,58 +1099,57 @@ extension Bindgen {
         // and a literal that is unsigned, '0x20u', or may be, '0xFFFFFFFF', whose type is clang's).
         var notUtf8 = Set<String>()
         for macro in macros {
-            if bound.contains(macro.name) {
+            if written.bound.contains(macro.name) {
                 continue
             }
 
             // One that is not the header's text, or is another name of one.
             if !macro.isUtf8 || (Bindgen.otherName(macro.body).map { notUtf8.contains($0) } ?? false) {
-                bound.insert(macro.name)
+                written.bound.insert(macro.name)
                 notUtf8.insert(macro.name)
-                skipped.append("macro \(macro.name): its text is not UTF-8")
+                written.skipped.append("macro \(macro.name): its text is not UTF-8")
                 continue
             }
 
             if let value = Bindgen.signedLiteral(macro.body) {
-                bound.insert(macro.name)
+                written.bound.insert(macro.name)
                 constants.append("public let \(Bindgen.identifier(macro.name)): Int = \(value)\n")
-                constantTypes[macro.name] = "Int"
+                written.constantTypes[macro.name] = "Int"
             } else if Bindgen.isNoNumber(macro.body) {
-                bound.insert(macro.name)
-                skipped.append("macro \(macro.name): C reads no number in '\(macro.body)'")
+                written.bound.insert(macro.name)
+                written.skipped.append("macro \(macro.name): C reads no number in '\(macro.body)'")
             } else if let text = Bindgen.sableString(macro.body) {
-                bound.insert(macro.name)
+                written.bound.insert(macro.name)
                 constants.append("public let \(Bindgen.identifier(macro.name)): String = \(text)\n")
-                constantTypes[macro.name] = "String"
+                written.constantTypes[macro.name] = "String"
             } else if let (limitType, limit) = Bindgen.limit(macro.body) {
-                bound.insert(macro.name)
+                written.bound.insert(macro.name)
                 constants.append("public let \(Bindgen.identifier(macro.name)): \(limitType) = \(limit)\n")
-                constantTypes[macro.name] = limitType
-            } else if let other = Bindgen.otherName(macro.body), let otherType = constantTypes[other] {
+                written.constantTypes[macro.name] = limitType
+            } else if let other = Bindgen.otherName(macro.body), let otherType = written.constantTypes[other] {
                 // Another name of a constant bound before it.
-                bound.insert(macro.name)
+                written.bound.insert(macro.name)
                 constants.append("public let \(Bindgen.identifier(macro.name)): \(otherType) = \(Bindgen.identifier(other))\n")
-                constantTypes[macro.name] = otherType
+                written.constantTypes[macro.name] = otherType
             } else if let value = probed[macro.name] {
-                bound.insert(macro.name)
+                written.bound.insert(macro.name)
                 let (constant, reason) = Bindgen.macroConstant(value, macro.body, context, unbindable)
                 if let (type, expression) = constant {
                     constants.append("public let \(Bindgen.identifier(macro.name)): \(type) = \(expression)\n")
-                    constantTypes[macro.name] = type
+                    written.constantTypes[macro.name] = type
                 } else if let why = reason {
-                    skipped.append("macro \(macro.name): \(why)")
+                    written.skipped.append("macro \(macro.name): \(why)")
                 }
             } else if Bindgen.integerLiteral(macro.body) != none {
-                bound.insert(macro.name)
-                skipped.append("macro \(macro.name): clang works no value out of '\(macro.body)'")
+                written.bound.insert(macro.name)
+                written.skipped.append("macro \(macro.name): clang works no value out of '\(macro.body)'")
             }
         }
+    }
 
-        if !constants.isEmpty {
-            body.append("\n")
-            body.append(constants.build())
-        }
-
+    /// The headers' functions; those a table can hold are given back.
+    static fn emitFunctions(_ written: BoundDeclarations, _ own: ClangNode[], _ options: BindgenOptions, _ context: BindgenContext, _ unbindable: [String: String]) -> BoundFunction[] {
+        let body = written.body
         var functions: BoundFunction[] = []
         for node in own {
             if ClangJson.kind(node) != "FunctionDecl" {
@@ -988,7 +1157,7 @@ extension Bindgen {
             }
 
             let name = Bindgen.nameOf(node)
-            if ClangJson.string(node, "storageClass") == "static" || !bound.insert(name) {
+            if ClangJson.string(node, "storageClass") == "static" || !written.bound.insert(name) {
                 // A static function has no symbol to link to; a second declaration is the first.
                 continue
             }
@@ -1049,14 +1218,14 @@ extension Bindgen {
             }
 
             if let reason = why {
-                skipped.append("fn \(name): \(reason)")
+                written.skipped.append("fn \(name): \(reason)")
                 continue
             }
 
             // A library opened as the program runs has no function to link with: each is its table's.
             let sableName = Bindgen.identifier(name)
             if options.dynamic != none && variadic {
-                skipped.append("fn \(name): it takes variable arguments (...), which a function looked up as the program runs cannot")
+                written.skipped.append("fn \(name): it takes variable arguments (...), which a function looked up as the program runs cannot")
                 continue
             }
 
@@ -1071,6 +1240,11 @@ extension Bindgen {
             }
         }
 
+        return functions
+    }
+
+    /// The tables of the functions: a library's opened as the program runs, and those of its handles.
+    static fn emitDispatch(_ body: TextBuilder, _ functions: BoundFunction[], _ handles: BoundHandles, _ options: BindgenOptions, _ context: BindgenContext) {
         // A table of no function is not one: an Objective-C header's messages are sent through
         // ObjCRuntime, which opens libobjc itself (#623).
         if let libraryTable = options.dynamic {
@@ -1083,43 +1257,13 @@ extension Bindgen {
         }
 
         var dispatchHandles: String[] = []
-        for handle in handles {
-            if dispatchable.contains(handle) {
+        for handle in handles.names {
+            if handles.dispatchable.contains(handle) {
                 dispatchHandles.append(Bindgen.identifier(handle))
             }
         }
 
         Bindgen.dispatch(body, functions, dispatchHandles, context)
-
-        // What is only pointed at: nothing is known of it here.
-        var boundStructs = Set<String>()
-        for n in structs {
-            if unbindable[ClangJson.id(n)] == none {
-                boundStructs.insert(context.structs[ClangJson.id(n)] ?? "")
-            }
-        }
-
-        for opaque in context.opaque {
-            if !boundStructs.contains(opaque) {
-                output.append("\n/// C's '\(opaque)', used through a pointer alone.\npublic enum \(opaque) { }\n")
-            }
-        }
-
-        for usedModule in context.usedModules {
-            head.append("import \(usedModule)\n")
-        }
-
-        output.append(body.build())
-        if !skipped.isEmpty {
-            output.append("\n// Not bound: what C passes as Sable cannot.\n")
-            for line in skipped {
-                output.append("//   \(line)\n")
-            }
-        }
-
-        // The module's own: each declaration, which alone starts a line, without 'public'.
-        let text = head.build() + output.build()
-        return options.internalOnly ? Bindgen.withoutTopLevelPublic(text) : text
     }
 
     /// A record, after those declared in its fields, and theirs.

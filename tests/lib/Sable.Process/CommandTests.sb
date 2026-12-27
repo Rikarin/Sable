@@ -282,3 +282,65 @@ fn anArgumentWithANulIsRefused() {
 }
 
 #endif
+
+// ---- Paths, and many variables at once (#3366) -------------------------------
+
+@test
+fn aProgramAndADirectoryAreNamedByAPath() async throws {
+    let temp = try Temp.directory()
+    let command = Command(FilePath("printf")).workingDirectory(temp.path)
+    expect(command.program == "printf" && command.directoryPath == temp.path)
+    expect(command.workingDirectory("").directoryPath == none)
+    expect(try await command.argument("x").output().output == "x")
+    let gone = temp.path.appending("gone")
+    expectThrows(saying: ProcessError.NoDirectory(path: "\(gone)").description()) { _ = try command.workingDirectory(gone).spawn() }
+    expectThrows(saying: ProcessError.NotFound(program: "\(gone)").description()) { _ = try Command(gone).spawn() }
+}
+
+@test(skip(if: Platform.os != "linux", "only Linux's file systems take names that are not UTF-8"))
+fn aProgramAndADirectoryNeedNotBeUtf8() async throws {
+    let temp = try Temp.directory()
+    let place = temp.path.appending(FilePath(bytes: [0x64, 0xFF]))
+    try Directory.create(place)
+    try File.write(place.appending("here"), "it is")
+    let program = place.appending(FilePath(bytes: [0x70, 0xFE]))
+    try File.createSymlink(at: program, to: "/bin/cat")
+    let command = Command(program).workingDirectory(place).arguments([OsString("here")])
+    expect(try await command.output().output == "it is")
+    expect(command.program == "\(program)" && command.directoryPath!.bytes == place.bytes)
+    expect(try Process.run(program, ["\(temp.path)/none"]).succeeded == false)
+}
+
+@test
+fn severalVariablesAreSetAtOnce() async throws {
+    let from = Command("x").environment("A", "0").environment(["A": "1", "B": "2"])
+    expect(from.environmentChanges.count == 2 && from.environmentChanges["A"]! == OsString("1"))
+    // Of a name said twice the last holds, as of calls one after another.
+    let pairs = Command("x").environment([("A", "1"), ("B", "2"), ("A", "3")])
+    expect(pairs.environmentChanges["A"]! == OsString("3") && pairs.environmentChanges["B"]! == OsString("2"))
+    // Many take time in proportion: each one looked at once.
+    var many: (String, String)[] = []
+    for i in 0..<20_000 {
+        many.append(("SABLE_COMMAND_\(i)", "\(i)"))
+    }
+
+    let before = MemoryStatistics.current().bytesAllocated
+    let all = Command("x").environment(many)
+    let made = MemoryStatistics.current().bytesAllocated - before
+    expect(all.environmentChanges.count == 20_000)
+    expect(made < 20_000 * 1000, "\(made)")
+}
+
+@test
+fn whatWasSaidOfTheVariablesIsReadBack() {
+    var command = Command("x")
+    expect(command.environmentChanges.isEmpty && !command.isEnvironmentCleared && command.directoryPath == none)
+    command = command.environment("A", "1").removeEnvironment("B").environment("C", "2").removeEnvironment("C").removeEnvironment("D").environment("D", "4")
+    let changes = command.environmentChanges
+    expect(changes.count == 4 && changes["A"]! == OsString("1") && changes["B"]! == none && changes["C"]! == none && changes["D"]! == OsString("4"))
+    command = command.clearEnvironment().environment("E", "5")
+    expect(command.isEnvironmentCleared && command.environmentChanges.count == 1 && command.environmentChanges["E"]! == OsString("5"))
+    // Windows' names are one whatever their case, the last said the name.
+    let twice = Command("x").environment("Path", "1").environment("PATH", "2").environmentChanges
+    expect(twice.count == (Platform.os == "windows" ? 1 : 2) && twice["PATH"]! == OsString("2"))
+}

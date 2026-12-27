@@ -795,11 +795,25 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
         return false;
     }
 
+    bool same = there.st_dev == info.st_dev && there.st_ino == info.st_ino;
+    bool narrowed = true;
+#if !defined(__wasi__)
+    // Until it is whole, who may read either file alone may not read what is
+    // in this one: not what it held, nor, where the copy fails, what it was
+    // given of the source (#6318).
+    mode_t both = (there.st_mode & mode) | 0200;
+    if (!same && S_ISREG(there.st_mode) && both != (there.st_mode & 07777)) {
+        narrowed = fchmod(target, both) == 0;
+    }
+#endif
+
     // Emptied to be written, the file itself would be lost.
     bool copied = false;
-    if (there.st_dev == info.st_dev && there.st_ino == info.st_ino) {
+    if (same) {
         error->kind = FILE_ERROR_INVALID;
         error->code = EINVAL;
+    } else if (!narrowed) {
+        file_failed(error);
     } else if (S_ISREG(there.st_mode) && there.st_size != 0 && ftruncate(target, 0) != 0) {
         file_failed(error);
     } else {

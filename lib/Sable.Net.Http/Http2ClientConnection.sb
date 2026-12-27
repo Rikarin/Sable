@@ -100,8 +100,13 @@ struct Http2State {
     /// Why the connection ended, once it has.
     var failure: HttpError? = none
 
-    /// Senders waiting for a window, or for room for a stream.
+    /// Senders waiting for a window, or for the server's settings.
     var waiters: Oneshot<Bool>[] = []
+
+    /// Requests waiting for room for a stream, and how many have it and have
+    /// not started theirs: where one waits, there is no room but theirs.
+    var opening: WaitingRequests = WaitingRequests()
+    var promised: Int = 0
 
     /// Whether a task writes, and those that wait to, in their order.
     var writing: Bool = false
@@ -117,9 +122,12 @@ struct Http2State {
     /// Whether the server's first SETTINGS has come.
     var hasPeerSettings: Bool = false
 
-    /// Whether another stream may be opened, as the server's settings allow:
-    /// a REFUSED_STREAM once the connection is ending, on which the request
-    /// goes to another.
+    /// Whether it starts no stream any more.
+    var isEnding: Bool => failure != none || goawayLastStream != none || retired
+
+    /// Whether another stream may be opened, as the server's settings allow,
+    /// beside those promised: a REFUSED_STREAM once the connection is ending,
+    /// on which the request goes to another.
     fn hasRoom() throws(HttpError) -> Bool {
         if failure != none {
             throw .Protocol(.refusedStream, "the connection ended before the request was sent")
@@ -133,14 +141,26 @@ struct Http2State {
             throw .Protocol(.refusedStream, "the connection is let go of")
         }
 
-        guard let most = peer.maxConcurrentStreams else {
-            return true
-        }
-
-        return streams.count < most
+        return isRoomy
     }
 
-    /// Wakes every waiter.
+    var isRoomy: Bool => streams.count + promised < (peer.maxConcurrentStreams ?? Int.max)
+
+    /// Room for a stream there may be now, to those that have waited longest
+    /// for it: each is woken with its own, and no other. On a connection that
+    /// is ending all are, to go to another.
+    mutating fn giveRoom() {
+        if isEnding {
+            opening.dismiss()
+            return
+        }
+
+        while isRoomy && opening.wakeFirst() != none {
+            promised += 1
+        }
+    }
+
+    /// Wakes every sender that waits.
     mutating fn wake() {
         for waiter in waiters {
             waiter.send(true)
@@ -172,6 +192,7 @@ struct Http2State {
         }
 
         wake()
+        giveRoom()
     }
 }
 
@@ -335,6 +356,7 @@ final class Http2ClientConnection {
     fn retire() {
         if state.withLock({ all in
             all.retired = true
+            all.giveRoom()
             return all.streams.isEmpty
         }) {
             close()
@@ -382,6 +404,7 @@ final class Http2ClientConnection {
             all.streams = Dictionary()
             all.watcher = none
             all.wake()
+            all.giveRoom()
             return (live, watcher)
         }
 
@@ -832,7 +855,7 @@ final class Http2ClientConnection {
     /// once the server's settings say it takes them, and the server's
     /// answer to it. Where that is 2xx, the stream's DATA carries the
     /// tunnel's bytes each way; else the stream is reset.
-    fn connectTunnel(_ url: Url, protocol name: String, headers: HttpHeaders) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http2Tunnel?) {
+    fn connectTunnel(_ url: Url, protocol name: String, headers: HttpHeaders, secret: String[]) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http2Tunnel?) {
         try headers.validate()
         while true {
             let waiter = Oneshot<Bool>()
@@ -870,7 +893,7 @@ final class Http2ClientConnection {
             fields.add(field.name.asciiLowercased(), field.value)
         }
 
-        let (streamId, events) = try await open(fields, secret: [], ending: false)
+        let (streamId, events) = try await open(fields, secret: secret, ending: false)
         var answer: (Int, HttpHeaders, Bool)? = none
         do {
             answer = try await head(streamId, events)
@@ -888,38 +911,75 @@ final class Http2ClientConnection {
         return (HttpStatus(code: status), kept, Http2Tunnel(self, Http2BodyStream(self, streamId, events, ended: false)))
     }
 
-    /// A stream started with the header fields, of which some are secret, once the server's settings
-    /// leave room for it, ending it with them where asked: its id, and the
-    /// channel of what comes on it.
+    /// Room for another stream, once the server's settings leave some and
+    /// those that came before have had theirs. It is `promised`, until the
+    /// stream is started or `giveUpRoom`.
+    fn takeRoom() async throws(HttpError) {
+        while true {
+            let waiting = try state.withLock { (all: inout Http2State) throws(HttpError) -> (Int, Oneshot<Bool>)? in
+                if try all.hasRoom() {
+                    all.promised += 1
+                    return none
+                }
+
+                return all.opening.add()
+            }
+
+            guard let (number, turn) = waiting else {
+                return
+            }
+
+            let hasRoom = await turn.receive() == true
+            if Task.isCanceled {
+                // Given room meanwhile, the next has it.
+                if !state.withLock({ $0.opening.remove(number) }) {
+                    giveUpRoom()
+                }
+
+                throw .Canceled
+            }
+
+            if hasRoom {
+                return
+            }
+        }
+    }
+
+    fn giveUpRoom() {
+        state.withLock { all in
+            all.promised -= 1
+            all.giveRoom()
+        }
+    }
+
+    /// A stream started with the header fields, of which some are secret,
+    /// once there is room for it, ending it with them where asked: its id,
+    /// and the channel of what comes on it.
     fn open(_ fields: HttpHeaders, secret: String[], ending: Bool) async throws(HttpError) -> (Int, StreamEvents) {
         let events = StreamEvents()
         var streamId = 0
         while true {
-            // Room for another stream, looked for before the turn to write,
-            // which one that waits for it does not hold, and again in it:
-            // others may have taken it meanwhile.
-            let waiter = Oneshot<Bool>()
-            let ready = try state.withLock { (all: inout Http2State) throws(HttpError) in
-                let ready = try all.hasRoom()
-                if !ready {
-                    all.waiters.append(waiter)
-                }
-
-                return ready
-            }
-
-            if !ready {
-                try await wait(for: waiter)
-                continue
-            }
-
-            try await lockWrites()
+            // Before the turn to write, which one that waits for room does
+            // not hold.
+            try await takeRoom()
             do {
-                if Task.isCanceled {
-                    throw .Canceled
-                }
+                try await lockWrites()
+            } catch {
+                giveUpRoom()
+                throw error
+            }
 
+            if Task.isCanceled {
+                giveUpRoom()
+                unlockWrites()
+                throw .Canceled
+            }
+
+            do {
                 streamId = try state.withLock { (all: inout Http2State) throws(HttpError) in
+                    // Looked for again: the connection may be ending by now,
+                    // or the server allow fewer.
+                    all.promised -= 1
                     if !(try all.hasRoom()) {
                         return 0
                     }
@@ -1406,6 +1466,7 @@ final class Http2ClientConnection {
             applied = all.peer
             all.hasPeerSettings = true
             all.wake()
+            all.giveRoom()
             return all.peer.headerTableSize
         }
 
@@ -1440,6 +1501,7 @@ final class Http2ClientConnection {
             }
 
             all.wake()
+            all.giveRoom()
             return gone
         }
 

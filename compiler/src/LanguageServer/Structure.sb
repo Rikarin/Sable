@@ -49,67 +49,56 @@ extension LanguageServer {
     static var maximumSymbols: Int => 500
 
     /// 'workspace/symbol': the declarations of every file of the workspace
-    /// whose name has the query's letters in order. Syntax alone.
+    /// whose name has the query's letters in order, the best first
+    /// (SymbolQuery). Syntax alone.
     fn workspaceSymbols(_ snapshot: LspSnapshot, _ parameters: JsonValue?) -> JsonValue {
-        let query = Lsp.string(parameters, "query") ?? ""
-        let lowered = query.lowercased()
+        let query = SymbolQuery(Lsp.string(parameters, "query") ?? "")
         var documents: LspDocument[] = []
         for (_, document) in snapshot.documents {
             documents.append(document)
         }
 
         documents.sort(by: { compareText($0.uri, $1.uri) < 0 })
-        var ranked: JsonValue[][] = [[], [], []]
+        var ranked: JsonValue[][] = (0..<SymbolQuery.ranks).map { _ in [] }
         for document in documents {
-            var found: (name: String, kind: Int, container: String?, selection: TextSpan)[] = []
-            LanguageServer.declarations(LanguageServer.membersOfFile(document.file.root), none, &found)
-            for (name, kind, container, selection) in found {
-                if !LanguageServer.matches(query, name) {
+            var found: DeclaredName[] = []
+            LanguageServer.declarations(LanguageServer.membersOfFile(document.file.root), none, LanguageServer.moduleOf(document).map { [$0] } ?? [], &found)
+            for each in found {
+                guard let rank = query.rank(each.bareName, in: each.around) else {
                     continue
                 }
 
                 var symbol = [
-                    Member("name", .Text(value: name)),
-                    Member("kind", .integer(kind)),
-                    Member("location", .Object(members: [Member("uri", .Text(value: document.uri)), Member("range", Lsp.range(document.lines.rangeOf(selection)))])),
+                    Member("name", .Text(value: each.name)),
+                    Member("kind", .integer(SymbolDisplay.symbolKindOf(each.node))),
+                    Member("location", .Object(members: [Member("uri", .Text(value: document.uri)), Member("range", Lsp.range(document.lines.rangeOf(LanguageServer.selectionOf(each.node))))])),
                 ]
-                if let known = container {
+                if let known = each.container {
                     symbol.append(Member("containerName", .Text(value: known)))
                 }
 
-                // A name that starts as typed comes first, then one that has it whole.
-                let folded = name.lowercased()
-                let rank = folded.hasPrefix(lowered) ? 0 : folded.contains(lowered) ? 1 : 2
                 ranked[rank].append(.Object(members: symbol))
             }
         }
 
-        var result: JsonValue[] = []
-        for group in ranked {
-            for symbol in group {
-                if result.count >= LanguageServer.maximumSymbols {
-                    break
-                }
-
-                result.append(symbol)
-            }
-        }
-
-        return .Array(items: result)
+        return .Array(items: ranked.flatMap({ $0 }).prefix(LanguageServer.maximumSymbols).toArray())
     }
 
-    /// The declarations among members and those inside them: name,
-    /// protocol kind, container, and the name's span.
-    static fn declarations(_ members: SyntaxNode[], _ container: String?, _ found: inout (name: String, kind: Int, container: String?, selection: TextSpan)[]) {
+    /// The declarations among members and those inside them. 'around' is
+    /// what they are in, for the search: the module, then the types.
+    static fn declarations(_ members: SyntaxNode[], _ container: String?, _ around: String[], _ found: inout DeclaredName[]) {
         for member in members {
             let (name, children) = LanguageServer.outlineOf(member)
             if name.isEmpty {
                 continue
             }
 
-            found.append((name: name, kind: SymbolDisplay.symbolKindOf(member), container: container, selection: LanguageServer.selectionOf(member)))
+            let declared = DeclaredName(name: name, node: member, container: container, around: around)
+            found.append(declared)
+            var within = around
+            within.append(declared.bareName)
             let inner = container == none ? name : container! + "." + name
-            LanguageServer.declarations(children, inner, &found)
+            LanguageServer.declarations(children, inner, within, &found)
         }
     }
 
@@ -281,5 +270,113 @@ extension LanguageServer {
         }
 
         return .Array(items: result)
+    }
+}
+
+/// A declaration as an outline names it, and where it is.
+struct DeclaredName {
+    let name: String
+    let node: SyntaxNode
+    let container: String?
+
+    /// The names of what it is in: its module, then the types.
+    let around: String[]
+
+    /// The name a search is for: 'Box' of 'extension Shapes.Box<Int>', whose
+    /// members are 'Box''s, and 'put' of 'Sink.put'.
+    var bareName: String {
+        get {
+            if ExtensionDeclarationSyntax.cast(node) != none {
+                let type = String(name.dropFirst("extension ".count).split("<")[0])
+                return String(type.split(".").last ?? "")
+            }
+
+            return FunctionDeclarationSyntax.cast(node) == none ? name : String(name.split(".").last ?? "")
+        }
+    }
+}
+
+/// What is typed to find a declaration by (#3157): letters of its name, in
+/// order, ignoring case; with a '.', the names before it are of what it is
+/// in, 'LruCache.evict', found in the same way, and 'LruCache.' is all that
+/// is in one.
+struct SymbolQuery {
+    /// How many ranks there are: the whole name, its start, the start of a
+    /// word in it, anywhere in it, and its letters with others between.
+    static var ranks: Int => 5
+
+    let name: Char[]
+    let around: Char[][]
+
+    init(_ written: String) {
+        // An operator's sign, '..<', is no qualified name.
+        let isQualified = written.contains(where: { $0.isLetter })
+        var parts = (isQualified ? written.split(".").map { String($0) } : [written]).map { part in
+            part.map { $0.simpleLowercase }
+        }
+
+        name = parts.removeLast()
+        around = parts
+    }
+
+    /// How well a declaration is what is looked for, 0 the best; none where
+    /// it is not. 'names' are of what it is in, the outermost first.
+    fn rank(_ declared: String, in names: String[]) -> Int? {
+        if around.count > names.count {
+            return none
+        }
+
+        for (i, wanted) in around.enumerated() {
+            if SymbolQuery.rank(wanted, names[names.count - around.count + i]) == none {
+                return none
+            }
+        }
+
+        return SymbolQuery.rank(name, declared)
+    }
+
+    static fn rank(_ wanted: Char[], _ name: String) -> Int? {
+        if wanted.isEmpty {
+            return 0
+        }
+
+        let written = name.map { $0 }
+        let have = written.map { $0.simpleLowercase }
+        var isInside = false
+        if wanted.count <= have.count {
+            for start in 0...have.count - wanted.count where have[start..<start + wanted.count].elementsEqual(wanted) {
+                if start == 0 {
+                    return wanted.count == have.count ? 0 : 1
+                }
+
+                if SymbolQuery.startsWord(written, start) {
+                    return 2
+                }
+
+                isInside = true
+            }
+        }
+
+        if isInside {
+            return 3
+        }
+
+        var next = 0
+        for c in have where next < wanted.count && c == wanted[next] {
+            next += 1
+        }
+
+        return next == wanted.count ? 4 : none
+    }
+
+    /// Whether a word of a name starts at a place past its first: 'Server'
+    /// in 'HttpServer', 'HTTPServer' and 'http_server'.
+    static fn startsWord(_ name: Char[], _ at: Int) -> Bool {
+        let before = name[at - 1]
+        if !before.isLetter {
+            return true
+        }
+
+        return name[at].isUppercase && (!before.isUppercase || at + 1 < name.count && name[at + 1].isLowercase)
     }
 }

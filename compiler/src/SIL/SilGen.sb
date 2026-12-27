@@ -362,6 +362,17 @@ public final class SilGen {
     /// are not bound: each one's file and name, with a tab between.
     var unboundClasses: Set<String> = Set()
 
+    /// The names of what the unbound classes are declared to inherit from or
+    /// conform to: a class of such a name is taken to be inherited from,
+    /// before a body that says so is bound.
+    var unboundBases: Set<String> = Set()
+
+    /// The classes taken to be inherited from by none that one of a body
+    /// bound once it was reached inherits from: 'unboundBases' had them by
+    /// another name, an alias's. The calls lowered already would miss its
+    /// overrides, so the program is lowered again ('lowerWhole').
+    var foundInherited: NamedTypeSymbol[] = []
+
     /// The language class each SIL class was lowered from, for building
     /// its vtable. Never removed from, so in the order added, as the C#'s.
     var classes: Dictionary<ClassType, NamedTypeSymbol> = [:]
@@ -374,9 +385,13 @@ public final class SilGen {
     /// module's name, once asked ('ownsModule').
     var modulesOwned: Dictionary<String, Bool> = [:]
 
-    /// The bodies of other units whose types' members have their names
-    /// ('nameBody').
+    /// The bodies of other units, or of files lowered on demand, whose
+    /// types' members have their names ('nameBody').
     var bodiesNamed = Set<SyntaxNode>()
+
+    /// Those of the members that wait ('deferred') and a class's vtable
+    /// calls: lowered whether or not anything names them.
+    var dispatchedNames: String[] = []
 
     /// The classes whose vtables are built: building one may lower more
     /// code, which may lower more classes.
@@ -1154,13 +1169,35 @@ public final class SilGen {
     /// lowering says of the program's own code is said. None for none.
     public static fn lowerByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false, loadsImages: Bool = false)
         -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        let generator = SilGen(compilation)
-        generator.denyReflection = denyReflection
-        generator.silModule.debugged = debugged
-        generator.onDemand = onDemand
-        generator.silModule.loadsImages = loadsImages
-        generator.silModule.denyReflection = denyReflection
+        return SilGen.lowerWhole {
+            let generator = SilGen(compilation)
+            generator.denyReflection = denyReflection
+            generator.silModule.debugged = debugged
+            generator.onDemand = onDemand
+            generator.silModule.loadsImages = loadsImages
+            generator.silModule.denyReflection = denyReflection
+            return generator
+        }
+    }
+
+    /// Lowers a whole program with the generator made for it, and again with
+    /// another where a body bound on the way has a class that inherits from
+    /// one taken to be inherited from by none ('foundInherited'). The next
+    /// one is told of it, so each finds others, and there is an end.
+    static fn lowerWhole(_ made: () -> SilGen) -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
+        var generator = made()
         generator.lowerAll()
+        var known: NamedTypeSymbol[] = []
+        while !generator.foundInherited.isEmpty {
+            known.append(contentsOf: generator.foundInherited)
+            generator = made()
+            for type in known {
+                generator.inherited.insert(type)
+            }
+
+            generator.lowerAll()
+        }
+
         return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
     }
 
@@ -1241,14 +1278,15 @@ public final class SilGen {
     /// later, once it is reached, whether it checks cleanly (#5896).
     public static fn lowerByFile(_ compilation: Compilation, entryPoint: FunctionSymbol, markDecisions: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, reaches: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
         -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        let generator = SilGen(compilation)
-        generator.entryOverride = entryPoint
-        generator.markDecisions = markDecisions
-        generator.onDemand = onDemand
-        generator.reaches = reaches
-        generator.silModule.debugged = debugged
-        generator.lowerAll()
-        return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
+        return SilGen.lowerWhole {
+            let generator = SilGen(compilation)
+            generator.entryOverride = entryPoint
+            generator.markDecisions = markDecisions
+            generator.onDemand = onDemand
+            generator.reaches = reaches
+            generator.silModule.debugged = debugged
+            return generator
+        }
     }
 
     /// Lowers a library (docs/05 §5.2): a program with no entry point,
@@ -1260,15 +1298,16 @@ public final class SilGen {
     /// 'onDemand': as 'lowerByFile''s.
     public static fn lowerLibraryByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
         -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        let generator = SilGen(compilation)
-        generator.library = true
-        generator.onDemand = onDemand
-        generator.silModule.debugged = debugged
-        generator.denyReflection = denyReflection
-        generator.silModule.isLibrary = true
-        generator.silModule.denyReflection = denyReflection
-        generator.lowerAll()
-        return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
+        return SilGen.lowerWhole {
+            let generator = SilGen(compilation)
+            generator.library = true
+            generator.onDemand = onDemand
+            generator.silModule.debugged = debugged
+            generator.denyReflection = denyReflection
+            generator.silModule.isLibrary = true
+            generator.silModule.denyReflection = denyReflection
+            return generator
+        }
     }
 
     /// Whether the program outlives its entry point: a browser's module,
@@ -1485,7 +1524,8 @@ public final class SilGen {
         lowerPendingInstances()
         let half = SilGen.initializerName("")
         while !deferred.isEmpty {
-            var reached: String[] = []
+            var reached = dispatchedNames
+            dispatchedNames = []
             while followed < silModule.functions.count {
                 let function = silModule.functions[followed]
                 followed += 1
@@ -1743,6 +1783,12 @@ public final class SilGen {
                 }
 
                 unboundClasses.insert("\(tree.path)\t\(written.identifier.name)")
+                if let bases = written.baseTypes {
+                    for base in bases.types {
+                        let named = base.node.text.split(separator: '<')[0]
+                        unboundBases.insert("\(named.split(separator: '.').last ?? named)".trimmed())
+                    }
+                }
             }
 
             if FieldDeclarationSyntax.cast(declaration) != none || ConstDeclarationSyntax.cast(declaration) != none {
@@ -1876,17 +1922,24 @@ public final class SilGen {
     /// that unit does ('gather'), which names its own files' bodies alone:
     /// an instance of the body made here makes instances of those types and
     /// of their members too, and one with no name had no slot in its
-    /// class's vtable, and no deinit (#6305). All of the body's at once, as
-    /// the first of them is laid out or asked for.
+    /// class's vtable, and no deinit (#6305). So too those of a body of a
+    /// file a whole program lowers on demand, which is bound only once it is
+    /// reached: the methods then wait as the file's others do (#6307). All
+    /// of the body's at once, as the first of them is laid out or asked for.
     ///
     /// A class of the body may be the first this unit sees inherit from a
     /// class declared outside one. The calls lowered already took that one
     /// to be inherited from by none (isInherited), so the unit cannot be
-    /// lowered on its own.
+    /// lowered on its own. A whole program knew of it before
+    /// ('unboundBases'), but by another name, and is lowered again
+    /// ('foundInherited').
     fn nameBody(around type: NamedTypeSymbol) {
         let definition = type.originalDefinition
-        guard unit != none, SilGen.declaredInBody(definition), let declaration = definition.declarations.first, let tree = compilation.fileOf(definition), !ownsOrWhole(tree),
-            SilGen.isGenericHere(definition) else {
+        guard unit != none || onDemand != none && evaluation == none, SilGen.declaredInBody(definition), let declaration = definition.declarations.first, let tree = compilation.fileOf(definition) else {
+            return
+        }
+
+        guard unit == none ? onDemand?(tree) == true : !ownsOrWhole(tree) && SilGen.isGenericHere(definition) else {
             return
         }
 
@@ -1920,7 +1973,11 @@ public final class SilGen {
             var ancestor = local.superclassDefinition
             while let above = ancestor {
                 if !isInherited(above) && !SilGen.declaredInBody(above) {
-                    unsupported(declaration, "'\(local.name)', the first class seen here to inherit from '\(above.name)',")
+                    if unit == none {
+                        foundInherited.append(above)
+                    } else {
+                        unsupported(declaration, "'\(local.name)', the first class seen here to inherit from '\(above.name)',")
+                    }
                 }
 
                 ancestor = above.superclassDefinition
@@ -1928,6 +1985,32 @@ public final class SilGen {
         }
 
         noteInherited(classes)
+        if unit != none {
+            return
+        }
+
+        for function in functions where !SilGen.isGeneric(function.symbol) && function.symbol.foreignName == none {
+            if let name = names[function.symbol] {
+                deferred.own[name] = function
+                if dispatchesFrom(function.symbol) {
+                    dispatchedNames.append(name)
+                }
+            }
+        }
+    }
+
+    /// The name of a function that something asks for, a type's of a body
+    /// not named yet too ('nameBody').
+    fn nameAsked(_ symbol: FunctionSymbol) -> String? {
+        if let known = names[symbol] {
+            return known
+        }
+
+        if let owner = SilGen.owner(symbol) {
+            nameBody(around: owner)
+        }
+
+        return names[symbol]
     }
 
     /// The functions the compilation wrote.
@@ -2147,6 +2230,12 @@ public final class SilGen {
             entry = entryPoint(functions)
             for function in functions {
                 declarationsBySymbol[function.symbol] = function
+            }
+
+            if unit == none {
+                for type in classes where unboundBases.contains(type.name) {
+                    inherited.insert(type)
+                }
             }
         }
 

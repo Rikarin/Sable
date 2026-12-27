@@ -20,6 +20,10 @@ static wchar_t *with_extension(const wchar_t *name, int names) {
     for (size_t i = names & NAME_AS_GIVEN ? 0 : 1; i < (names & NAME_WITH_EXTENSION ? 3 : 1); i++) {
         size_t extra = wcslen(extensions[i]);
         wchar_t *candidate = malloc((length + extra + 1) * sizeof(wchar_t));
+        if (candidate == NULL) {
+            sable_trap("out of memory");
+        }
+
         memcpy(candidate, name, length * sizeof(wchar_t));
         memcpy(candidate + length, extensions[i], (extra + 1) * sizeof(wchar_t));
         if (is_file(candidate)) {
@@ -41,6 +45,10 @@ static wchar_t *find_on_path(const wchar_t *path, const wchar_t *wide, int names
         size_t length = end == NULL ? wcslen(entry) : (size_t)(end - entry);
         if (length > 0) {
             wchar_t *candidate = malloc((length + name_length + 2) * sizeof(wchar_t));
+            if (candidate == NULL) {
+                sable_trap("out of memory");
+            }
+
             memcpy(candidate, entry, length * sizeof(wchar_t));
             candidate[length] = L'\\';
             memcpy(candidate + length + 1, wide, (name_length + 1) * sizeof(wchar_t));
@@ -72,14 +80,12 @@ static wchar_t *find_program(const char *name) {
         return found;
     }
 
-    DWORD size = GetEnvironmentVariableW(L"PATH", NULL, 0);
-    if (size == 0 || *name == '\0') {
+    wchar_t *path = *name == '\0' ? NULL : text_of(variable_text, L"PATH", 0);
+    if (path == NULL) {
         free(wide);
         return NULL;
     }
 
-    wchar_t *path = malloc((size_t)size * sizeof(wchar_t));
-    GetEnvironmentVariableW(L"PATH", path, size);
     wchar_t *found;
     if (strchr(name, '.') != NULL) {
         found = find_on_path(path, wide, NAME_AS_GIVEN | NAME_WITH_EXTENSION);
@@ -1220,7 +1226,7 @@ static char *process_user(HANDLE process, ProcessUsers *users) {
         }
 
         if (i >= 0 && users->known[i].name != NULL) {
-            name = strdup(users->known[i].name);
+            name = copy_text(users->known[i].name);
         }
     }
 

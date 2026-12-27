@@ -2127,6 +2127,71 @@ fn aSecretFieldIsSentNeverIndexedOverHttp2() async throws {
     await server.value
 }
 
+// A stream that comes free is one request's, the one that has waited longest,
+// and no other looks (#5013): what they make is counted. Every third is canceled as it waits, and one
+// just as it may have been given the stream.
+@test(timeout: .seconds(120))
+fn requestsThatWaitForAStreamHaveItInTheOrderTheyCame() async throws {
+    let count = 300
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    var settings = Http2Settings()
+    settings.maxConcurrentStreams = 1
+    let given = settings
+    let server = Task.spawn { await telling(listener, given, seen) }
+    let connections = directHandler()
+    let client = HttpClient(connections, timeout: none)
+    let url = base(listener)
+    expect(try await client.send(priorKnowledge(.get, url + "/fast")).status == .ok)
+    let held = Task.spawn { (try? await client.send(priorKnowledge(.get, url + "/slow"))) != none }
+    var decoder = HpackDecoder()
+    _ = try decoder.decode((await next(.headers, seen)).payload)
+    _ = try decoder.decode((await next(.headers, seen)).payload)
+    var waiting: Task<Bool>[] = []
+    for i in 0..<count {
+        waiting.append(Task.spawn {
+            var request = priorKnowledge(.get, url + "/fast")
+            request.headers.add("x-number", "\(i)")
+            return (try? await client.send(request)) != none
+        })
+
+        // It waits by now: nothing of the network is between.
+        await Task.settle()
+    }
+
+    for i in 0..<count where i % 3 == 1 {
+        waiting[i].cancel()
+        expect(!(await waiting[i].value))
+    }
+
+    let before = MemoryStatistics.current().allocations
+    held.cancel()
+    _ = await held.value
+    waiting[0].cancel()
+    _ = await waiting[0].value
+    for i in 1..<count {
+        expect(await waiting[i].value == (i % 3 != 1))
+    }
+
+    let made = MemoryStatistics.current().allocations - before
+    // Some 35 a request; it was 200 with all of them looking.
+    expect(made <= count * 60, "\(made)")
+    connections.closeConnections()
+    listener.close()
+    await server.value
+    var order: Int[] = []
+    while let frame = seen.tryReceive() {
+        if frame.type == .headers {
+            let number = try Int.parse(decoder.decode(frame.payload)["x-number"]!)
+            if number != 0 {
+                order.append(number)
+            }
+        }
+    }
+
+    expect(order == (1..<count).toArray().filter { $0 % 3 != 1 }, "\(order)")
+}
+
 // ---- Responses that end before their requests (#3460) ------------------------------
 
 /// A server of one connection and one stream at a time that answers the first

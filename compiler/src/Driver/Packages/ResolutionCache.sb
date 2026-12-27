@@ -3,8 +3,10 @@ module Main
 // src/Sable.Driver/Packages/ResolutionCache.cs: a resolution kept for the
 // next build. When the workspace's manifests, its lock file and the
 // request are what they were, the graph is the one resolution gave last
-// time, and the resolver need not run again. Only a graph of local
-// packages (members and path dependencies) is kept. The key carries the
+// time, and the resolver need not run again, nor the registry be asked: a
+// registry's package is kept as its name and version, and found again in
+// 'vendor/' or the cache by the lock file's checksum. A graph with a package
+// from git is not kept. The key carries the
 // compiler's identity, so the C#'s 'target/resolution.txt' and this one's
 // differ in their first line, and neither reads the other's.
 
@@ -14,7 +16,7 @@ import Sable.IO
 import Sable.Text
 
 extension PackageGraph {
-    static var resolutionVersion: String => "sable-resolution-3"
+    static var resolutionVersion: String => "sable-resolution-4"
 
     /// Resolves as 'resolve' does, reusing the last resolution when nothing
     /// it read has changed.
@@ -32,28 +34,31 @@ extension PackageGraph {
         }
 
         let graph = try PackageGraph.resolve(workspace, options)
-        var allLocal = true
+        var isKept = true
         for (_, pkg) in graph.packages {
-            if !pkg.isLocal {
-                allLocal = false
+            if pkg.git != none {
+                isKept = false
             }
         }
 
-        if allLocal {
+        if isKept {
             PackageGraph.save(graph, PackageGraph.resolutionKey(workspace, (try workspace.localPackages()).packages, options), path)
         }
 
         return graph
     }
 
-    /// A hash of everything a resolution of local packages reads: every
-    /// local package's manifest and directory, the lock file, the request.
+    /// A hash of everything a resolution reads: every local package's
+    /// manifest and directory, the lock file, which says what the registry's
+    /// packages are, where that registry is, and the request.
     static fn resolutionKey(_ workspace: Workspace, _ locals: Dictionary<String, LocalPackage>, _ options: ResolveOptions) -> String {
         let text = TextBuilder(PackageGraph.resolutionVersion)
         text.append("\n")
         text.append(CompilerIdentity.current)
         text.append("\n")
         text.append(workspace.root)
+        text.append("\n")
+        text.append(PackageEnvironment.registryLocation(workspace))
         text.append("\n")
         text.append(ManifestFiles.text(workspace.root))
         text.append("\n")
@@ -104,6 +109,8 @@ extension PackageGraph {
             text.append(pkg.buildDependencies.joined(separator: ","))
             text.append("\t")
             text.append(pkg.tools.joined(separator: ","))
+            text.append("\t")
+            text.append(pkg.isLocal ? "" : "\(pkg.version)")
             text.append("\n")
         }
 
@@ -127,23 +134,43 @@ extension PackageGraph {
             return none
         }
 
+        guard let lockFile = try LockFile.load(workspace.lockPath) else {
+            return none
+        }
+
+        var store: SourceStore? = none
         var packages: Dictionary<String, ResolvedPackage> = [:]
         for i in 1..<lines.count {
             let fields = lines[i].split(separator: '\t')
-            guard fields.count == 6, let local = locals[fields[0]] else {
+            guard fields.count == 7 else {
                 return none
             }
 
-            let pkg = ResolvedPackage(local, true, PackageGraph.list(fields[1]), PackageGraph.list(fields[2]), PackageGraph.list(fields[3]))
+            let isLocal = fields[6].isEmpty
+            var found = locals[fields[0]]
+            if !isLocal {
+                let sources = store ?? SourceStore(workspace, try PackageEnvironment.registryFor(workspace))
+                store = sources
+                guard let locked = lockFile.find(fields[0]), locked.isRegistry, "\(locked.version)" == fields[6], sources.present(locked.name, locked.version, locked.checksum) != none else {
+                    return none
+                }
+
+                // Its files are held to what was unpacked, as in a
+                // resolution, and fetched again where they are not that.
+                let directory = try sources.fetch(locked.name, locked.version, locked.checksum)
+                found = LocalPackage(directory, try ManifestFiles.load(directory))
+            }
+
+            guard let package = found else {
+                return none
+            }
+
+            let pkg = ResolvedPackage(package, isLocal, PackageGraph.list(fields[1]), PackageGraph.list(fields[2]), PackageGraph.list(fields[3]))
             pkg.buildDependencies = PackageGraph.list(fields[4])
             pkg.tools = PackageGraph.list(fields[5])
             packages[fields[0]] = pkg
         }
 
-        guard let lockFile = try LockFile.load(workspace.lockPath) else {
-            return none
-        }
-
-        return PackageGraph(workspace, packages, lockFile, target)
+        return PackageGraph(workspace, packages, lockFile, target, store: store)
     }
 }

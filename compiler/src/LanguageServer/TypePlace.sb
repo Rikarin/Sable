@@ -1,0 +1,141 @@
+module Main
+
+// How a type is written where a refactoring writes one (#3152): what a
+// message calls 'Kind' is 'Outer.Kind' outside of Outer, and the module's
+// 'Kind' is 'Main.Kind' inside it.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// How much of a type's path a place needs to name it.
+enum TypeReach {
+    /// Its own name is its there.
+    Name
+
+    /// The types it is declared in too.
+    Path
+
+    /// And the module, as another type has the outermost one's name.
+    Module
+
+    /// No name is.
+    Nowhere
+
+    var rank: Int {
+        get {
+            return match self {
+                case .Name    => 0
+                case .Path    => 1
+                case .Module  => 2
+                case .Nowhere => 3
+            }
+        }
+    }
+
+    /// The one that takes more.
+    fn or(_ other: TypeReach) -> TypeReach => other.rank > rank ? other : self
+}
+
+/// A place in a file where types are to be written.
+final class TypePlace {
+    let model: SemanticModel
+    let offset: Int
+    var known: Dictionary<String, Symbol>? = none
+
+    init(_ model: SemanticModel, _ offset: Int) {
+        self.model = model
+        self.offset = offset
+    }
+
+    /// Beside a member of a type or of the file. The model is the file's
+    /// own, which knows of no member it is of.
+    static fn beside(_ node: SyntaxNode, _ model: SemanticModel) -> TypePlace {
+        var at = LanguageServer.syntaxParent(node)
+        while let each = at, GeneratorRequests.typeParts(each) == none && ExtensionDeclarationSyntax.cast(each) == none {
+            at = LanguageServer.syntaxParent(each)
+        }
+
+        return TypePlace(model, at?.lastToken?.span.start ?? node.root.span.end)
+    }
+
+    /// Among the members of a type.
+    static fn inside(_ type: SyntaxNode, _ model: SemanticModel) -> TypePlace {
+        return TypePlace(model, type.lastToken?.span.start ?? type.span.end)
+    }
+
+    /// The names in scope, each with the nearest it names.
+    var names: Dictionary<String, Symbol> {
+        get {
+            if let found = known {
+                return found
+            }
+
+            var found: Dictionary<String, Symbol> = [:]
+            for symbol in model.lookupSymbols(offset) where symbol is TypeSymbol || symbol is AliasSymbol {
+                found[symbol.name] = symbol
+            }
+
+            known = found
+            return found
+        }
+    }
+
+    /// Whether a name is that of a declaration here; none where it is
+    /// nothing's, as that of a module not imported yet.
+    fn isNamed(_ symbol: Symbol) -> Bool? {
+        guard let found = names[symbol.name] else {
+            return none
+        }
+
+        let named = (found as? AliasSymbol)?.aliasedType ?? found as? TypeSymbol
+        return found === symbol || ((named as? NamedTypeSymbol).map({ $0.originalDefinition === symbol }) ?? false)
+    }
+
+    /// What it takes to name a type here, and each type in it.
+    fn reach(_ type: TypeSymbol) -> TypeReach {
+        var most = TypeReach.Name
+        for part in type.componentTypes {
+            most = most.or(reach(part))
+        }
+
+        let named = type as? NamedTypeSymbol
+        guard let symbol = named?.originalDefinition as Symbol? ?? (type as? RecursiveUnionTypeSymbol)?.aliasSymbol else {
+            return most
+        }
+
+        // The array type is written with brackets.
+        if named?.originalDefinition.extendedArray != none {
+            return most
+        }
+
+        return most.or(reach(symbol, isGivenOuter: named.map({ $0.isConstructed && $0.outerParameterCount > 0 }) ?? false))
+    }
+
+    fn reach(_ symbol: Symbol, isGivenOuter: Bool) -> TypeReach {
+        var outermost = symbol
+        while let outer = TypeSymbol.declaringType(outermost) {
+            outermost = outer
+        }
+
+        if outermost !== symbol {
+            if !isGivenOuter && (isNamed(symbol) ?? false) {
+                return .Name
+            }
+
+            if isNamed(outermost) ?? true {
+                return .Path
+            }
+        } else if isNamed(symbol) ?? true {
+            return .Name
+        }
+
+        // A function's own type has no path, nor the core's a module here.
+        guard let home = outermost.containingSymbol as? ModuleSymbol, !home.name.isEmpty, home.name != CoreLibrary.moduleName else {
+            return .Nowhere
+        }
+
+        return .Module
+    }
+}

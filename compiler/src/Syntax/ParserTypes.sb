@@ -745,34 +745,50 @@ extension Parser {
 
     /// Whether a closure's capture list starts here: '[weak self] { ... }'.
     fn looksLikeCaptureList() -> Bool {
-        if !canStartCapture(1) {
+        guard let close = captureListEnd() else {
             return false
         }
 
-        var depth = 0
-        for offset in 0..<64 {
-            let kind = peekKind(offset)
-            if kind == .OpenBracketToken {
-                depth += 1
-            } else if kind == .CloseBracketToken {
-                depth -= 1
-                if depth != 0 {
-                    continue
-                }
+        // Where a '{' opens a statement's body, the brackets before it are an
+        // array.
+        return match peekKind(close + 1) {
+            case .OpenBraceToken => !noBrace
+            case .OpenParenToken => true
+            case let other       => SyntaxFacts.canName(other) && peekKind(close + 2) == .FatArrowToken
+        }
+    }
 
-                // Where a '{' opens a statement's body, the brackets before it
-                // are an array.
-                return match peekKind(offset + 1) {
-                    case .OpenBraceToken => !noBrace
-                    case .OpenParenToken => true
-                    case let other       => SyntaxFacts.canName(other) && peekKind(offset + 2) == .FatArrowToken
-                }
-            } else if kind == .EndOfFile || kind == .OpenBraceToken {
-                return false
-            }
+    /// The offset of the ']' that ends the brackets here, where they may be
+    /// a capture list. A brace is only in the value an item is given,
+    /// '[n = xs.map { $0 + 1 }]', which may be of any length: without one it
+    /// is an array's.
+    fn captureListEnd() -> Int? {
+        if !canStartCapture(1) {
+            return none
         }
 
-        return false
+        var depth = 0
+        var hasValue = false
+        var offset = 0
+        while offset < 64 || hasValue {
+            let kind = peekKind(offset)
+            if kind == .OpenBracketToken || kind == .OpenParenToken || kind == .OpenBraceToken && hasValue {
+                depth += 1
+            } else if kind == .CloseBracketToken || kind == .CloseParenToken || kind == .CloseBraceToken {
+                depth -= 1
+                if depth == 0 {
+                    return kind == .CloseBracketToken ? offset : none
+                }
+            } else if kind == .EndOfFile || kind == .OpenBraceToken {
+                return none
+            } else if depth == 1 && (kind == .EqualsToken || kind == .CommaToken) {
+                hasValue = kind == .EqualsToken
+            }
+
+            offset += 1
+        }
+
+        return none
     }
 
     /// Whether a balanced ')' followed by '=>' (or '->', 'async', 'throws') is ahead.
@@ -923,30 +939,11 @@ extension Parser {
     /// Whether a capture list follows a closure's '{', then the rest of a
     /// header: '{ [n = n] in', '{ [weak self] x in'.
     fn atMisplacedCaptureList() -> Bool {
-        if !at(.OpenBracketToken) {
+        guard at(.OpenBracketToken), let close = captureListEnd() else {
             return false
         }
 
-        if !canStartCapture(1) {
-            return false
-        }
-
-        var depth = 0
-        for offset in 0..<64 {
-            let kind = peekKind(offset)
-            if kind == .OpenBracketToken {
-                depth += 1
-            } else if kind == .CloseBracketToken {
-                depth -= 1
-                if depth == 0 {
-                    return hasClosureHeader(offset + 1)
-                }
-            } else if kind == .EndOfFile || kind == .OpenBraceToken || kind == .CloseBraceToken {
-                return false
-            }
-        }
-
-        return false
+        return hasClosureHeader(close + 1)
     }
 
     /// S1015, with the fix that moves the list where it goes: before the
@@ -1312,7 +1309,7 @@ extension Parser {
     /// The names in an 'ident ('.' ident)*' run, each with the type
     /// arguments a '.' or a '{' follows, and the tokens they are; the last
     /// may be a reserved keyword on its line ('Mode.default'), as a member's
-    /// name may.
+    /// name may, or missing.
     fn countNameSegments() -> (names: Int, tokens: Int) {
         var count = 1
         var offset = pastTypeArguments(1)
@@ -1320,7 +1317,8 @@ extension Parser {
             let name = peek(offset + 1)
             if !SyntaxFacts.canName(name.syntaxKind) {
                 let onLine = !GreenNode.hasNewLine(peek(offset).trailingTrivia) && !GreenNode.hasNewLine(name.leadingTrivia)
-                return name.isKeywordToken && onLine ? (names: count + 1, tokens: offset + 2) : (names: count, tokens: offset)
+                // 'Mode.' with nothing after it is a case not named yet.
+                return (names: count + 1, tokens: name.isKeywordToken && onLine ? offset + 2 : offset)
             }
 
             count += 1

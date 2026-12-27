@@ -33,6 +33,11 @@ public struct Role: Sendable {
     /// from the copy it is given.
     public var formerNames: String[] = []
 
+    /// Whether `UserManager.deleteRole` is taking its users out of it, or
+    /// failed half way: nobody is put in it then, and it is not changed. A
+    /// store keeps it.
+    public var isBeingDeleted: Bool = false
+
     /// A role of the name, of a new id unless one is given.
     public init(id: String? = none, name: String) {
         self.id = id ?? "\(UUID.random())"
@@ -69,8 +74,9 @@ public protocol RoleStore: Sendable {
     /// not there, and as `create` does for a name taken.
     async fn update(_ role: Role, expectedStamp: String) throws(IdentityError)
 
-    /// Takes the role of the id out, if one is there.
-    async fn delete(id: String) throws(IdentityError)
+    /// Takes the role of the id out, if its concurrency stamp is the stamp;
+    /// throws `ConcurrencyFailure` if not, or if it is not there.
+    async fn delete(id: String, expectedStamp: String) throws(IdentityError)
 
     /// The role of the id.
     async fn findById(_ id: String) throws(IdentityError) -> Role?
@@ -118,25 +124,16 @@ public final class MemoryRoleStore: RoleStore {
 
     public async fn update(_ role: Role, expectedStamp: String) throws(IdentityError) {
         try roles.withLock { (all: inout Role[]) throws(IdentityError) in
-            var at = -1
-            for i in 0..<all.count {
-                if all[i].id == role.id {
-                    at = i
-                }
-            }
-
-            if at < 0 || all[at].concurrencyStamp != expectedStamp {
-                throw .ConcurrencyFailure
-            }
-
+            let at = try MemoryRoleStore.index(of: role.id, expectedStamp, in: all)
             try MemoryRoleStore.check(role, among: all)
             all[at] = role
         }
     }
 
-    public async fn delete(id: String) throws(IdentityError) {
-        roles.withLock { (all: inout Role[]) in
-            all = all.filter { $0.id != id }
+    public async fn delete(id: String, expectedStamp: String) throws(IdentityError) {
+        try roles.withLock { (all: inout Role[]) throws(IdentityError) in
+            let at = try MemoryRoleStore.index(of: id, expectedStamp, in: all)
+            all.remove(at: at)
         }
     }
 
@@ -150,6 +147,18 @@ public final class MemoryRoleStore: RoleStore {
         return roles.withLock { (all: inout Role[]) in
             all.first { $0.normalizedName == normalized }
         }
+    }
+
+    // Where the role of the id is; throws if it is not there, or not of the
+    // stamp.
+    static fn index(of id: String, _ stamp: String, in all: Role[:]) throws(IdentityError) -> Int {
+        for i in 0..<all.count {
+            if all[i].id == id && all[i].concurrencyStamp == stamp {
+                return i
+            }
+        }
+
+        throw .ConcurrencyFailure
     }
 
     // Throws if another role has the role's name.

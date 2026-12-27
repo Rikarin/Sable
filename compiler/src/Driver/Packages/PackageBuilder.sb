@@ -280,11 +280,12 @@ struct PackageBuilder {
             return read.file(name, options, pkg, file, embedsWithin: within)
         }
 
-        if deferred {
-            return SourceFile(deferred: name, Library.source(file), options, packageName: pkg.name, directory: Path.directory(file), embedsWithin: within)
+        let made = PackageGenerators.deferred(name, Library.source(file), options, pkg, file, embedsWithin: within)
+        if !deferred {
+            _ = made.parsed
         }
 
-        return SourceFile(name, .parse(Library.source(file), options), packageName: pkg.name, directory: Path.directory(file), embedsWithin: within)
+        return made
     }
 
     /// A package as 'Compiling' names it: where a workspace's is, the
@@ -335,7 +336,7 @@ struct PackageBuilder {
         var hinted = earlier
         hinted.append(contentsOf: lines)
         DiagnosticDocs.writeHint(hinted)
-        Lines.writeError("error: could not compile \(memberName)\n")
+        Lines.fail("could not compile \(memberName)")
     }
 
     /// Whether the build carries no reflection (DeniesReflection):
@@ -440,6 +441,7 @@ struct PackageBuilder {
 
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
         let selected = try PackageBuilder.selected(workspace, request.packageNames)
+        try PackageBuilder.checkExecutableNames(selected, request.bin)
         steps.expect(PackageBuilder.programs(selected, request))
         for member in selected {
             steps.of(member.name)
@@ -478,7 +480,7 @@ struct PackageBuilder {
             // '[lib] kind': the library, as one C links, beside the binaries.
             if request.bin == none && !request.binariesOnly, let libraryKind = member.manifest.libKind, member.libraryFile != none {
                 if !(try PackageBuilder.buildNativeLibrary(graph, member, libraryKind, profile, request, generated, output, timings)) {
-                    Lines.writeError("error: could not compile \(member.name)\n")
+                    Lines.fail("could not compile \(member.name)")
                     return none
                 }
 
@@ -509,7 +511,7 @@ struct PackageBuilder {
                 let executable = Path.join(output, bin.name + target.executableSuffix)
                 let settings = PackageUnits.settingsFor(graph, member.name, profile, request, profile.debug ? workspace.root : none)
                 if let problem = NativeBuild.missingRuntimeCompiler(settings.native) {
-                    Lines.writeError("error: \(problem)\n")
+                    Lines.fail("\(problem)")
                     return none
                 }
 
@@ -594,7 +596,7 @@ struct PackageBuilder {
     /// registry tool's never, as nothing can be done of them here (#1069).
     static fn buildTool(_ graph: PackageGraph, _ tool: ResolvedPackage, _ bin: BinTarget, _ directory: String) throws(PackageError) -> (path: String, kind: String)? {
         if let problem = NativeBuild.missingRuntimeCompiler(NativeOptions()) {
-            Lines.writeError("error: \(problem)\n")
+            Lines.fail("\(problem)")
             return none
         }
 
@@ -647,7 +649,7 @@ struct PackageBuilder {
         var asked = NativeOptions()
         asked.target = request.target
         if let problem = NativeBuild.missingRuntimeCompiler(asked) {
-            Lines.writeError("error: \(problem)\n")
+            Lines.fail("\(problem)")
             return false
         }
 
@@ -699,6 +701,41 @@ struct PackageBuilder {
         return "\(hundredths / 100).\(fraction < 10 ? "0" : "")\(fraction)"
     }
 
+    /// Refuses two members with an executable of one name: a build writes
+    /// each member's beside the others', and one would be written over the
+    /// other. Names that differ in case alone are one too, as on Windows
+    /// and macOS they are of one file.
+    static fn checkExecutableNames(_ members: LocalPackage[], _ asked: String?) throws(PackageError) {
+        var owners: Dictionary<String, (member: String, bin: String)> = [:]
+        for member in members {
+            for bin in member.bins where asked == none || bin.name == asked {
+                if let other = owners[bin.name.lowercased()], other.member != member.name {
+                    let both = other.bin == bin.name
+                        ? "\(other.member) and \(member.name) both have an executable called '\(bin.name)'"
+                        : "\(other.member) has an executable called '\(other.bin)', and \(member.name) one called '\(bin.name)'"
+                    throw PackageError("\(both), which would be one file in target/: rename one in its \(ManifestFiles.packageFile), or build one of them with -p")
+                }
+
+                owners[bin.name.lowercased()] = (member: member.name, bin: bin.name)
+            }
+        }
+    }
+
+    /// What to say of several binaries where one is wanted: '--bin' tells
+    /// them apart by name, and '-p' those of one name.
+    static fn severalBinaries(_ candidates: (member: LocalPackage, bin: BinTarget)[]) -> String {
+        var names = Set<String>()
+        for candidate in candidates {
+            names.insert(candidate.bin.name)
+        }
+
+        if names.count == candidates.count {
+            return "there are several binaries; say which with --bin: \(candidates.map { $0.bin.name }.joined(separator: ", "))"
+        }
+
+        return "there are several binaries; say which package's with -p, and which of its with --bin: \(candidates.map { "\($0.bin.name) of \($0.member.name)" }.joined(separator: ", "))"
+    }
+
     /// 'sable run': builds the one binary there is (or the one asked for),
     /// runs it, and returns its exit code. Built for a phone or a module,
     /// it runs where DeviceRun runs it, a browser's given the page's
@@ -718,7 +755,7 @@ struct PackageBuilder {
         }
 
         if candidates.count > 1 {
-            throw PackageError("there are several binaries; say which with --bin: \(candidates.map { $0.bin.name }.joined(separator: ", "))")
+            throw PackageError(PackageBuilder.severalBinaries(candidates))
         }
 
         var only = request
@@ -733,7 +770,7 @@ struct PackageBuilder {
         if let target = request.target, target.runsOnDevice {
             let (outcome, error) = DeviceRun.run(target, built[0].path, arguments, [], capture: false, imports: imports)
             guard let ran = outcome else {
-                Lines.writeError("sable: \(error ?? "")\n")
+                Lines.fail("\(error ?? "")")
                 return 1
             }
 

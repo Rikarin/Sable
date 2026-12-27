@@ -420,6 +420,13 @@ public final class Binder {
     /// passed it.
     public var scopeAtCapture: Symbol[]? = none
 
+    /// The expression or pattern at 'capturePosition', the innermost, and
+    /// the types its place wants of it: an expression's as its context gives
+    /// it, what a pattern is matched with. An argument tried with several
+    /// functions is wanted as each has it; none where nothing is wanted.
+    public var wantedFor: TextSpan? = none
+    public var wantedAtCapture: TypeSymbol[] = []
+
     public init(_ compilation: Compilation, _ scope: FileScope, _ containingSymbol: Symbol) {
         self.compilation = compilation
         self.scope = scope
@@ -1074,6 +1081,57 @@ public final class Binder {
         }
     }
 
+    /// Records the type wanted of an expression or a pattern that holds the
+    /// capture position, beside those it was wanted as when it was bound
+    /// before; 'alone', in place of them.
+    fn captureWanted(_ node: SyntaxNode, _ type: TypeSymbol?, alone: Bool = false) {
+        guard capturePosition >= 0 else {
+            return
+        }
+
+        let span = node.span
+        var (start, end) = (span.start, span.end)
+        if span.length == 0, let token = node.firstToken {
+            // Not written yet: anywhere between what is around it.
+            start = token.previous.map({ $0.span.end }) ?? start
+            end = token.next.map({ $0.span.start }) ?? end
+        } else if capturePosition < start, let token = node.firstToken, let previous = token.previous, previous.span.end < capturePosition {
+            // Begun later: '= |' above a line that is read as its value.
+            // The outermost one is what is wanted there.
+            if wantedFor.map({ $0.start == span.start && $0 != span }) ?? false {
+                return
+            }
+
+            start = capturePosition
+        }
+
+        if capturePosition < start || capturePosition > end {
+            return
+        }
+
+        if let previous = wantedFor, previous.length < span.length {
+            return
+        }
+
+        if alone || (wantedFor.map({ $0.length > span.length }) ?? true) {
+            wantedAtCapture = []
+        }
+
+        wantedFor = span
+        if let wanted = type, !wanted.isError, !wantedAtCapture.contains(where: { $0.equals(wanted) }) {
+            wantedAtCapture.append(wanted)
+        }
+    }
+
+    /// Records the type wanted at a capture position after a token, where
+    /// nothing is written yet: 'return |'.
+    fn captureWanted(after token: SyntaxToken, _ type: TypeSymbol) {
+        if capturePosition > token.span.end && capturePosition <= (token.next.map({ $0.span.start }) ?? capturePosition) && !type.isError {
+            wantedFor = TextSpan(start: capturePosition, length: 0)
+            wantedAtCapture = [type]
+        }
+    }
+
     /// Records the scope for a position between two statements of a block,
     /// or before the first, or after the last.
     /// 'outer' is the block, or a script's whole file.
@@ -1546,6 +1604,7 @@ public final class Binder {
         // An initializer's bare 'return' stops with what it has built.
         guard let returned = statement.expression else {
             if !returnType.equals(core.void) && !returnType.isError && !isInitializer {
+                captureWanted(after: statement.returnKeyword, returnType)
                 error(.ERR_ReturnValueRequired, statement.node.span, "this function returns '\(returnType.toDisplayString())', so 'return' needs a value")
             }
 
@@ -1782,7 +1841,10 @@ public final class Binder {
     // -----------------------------------------------------------------------
 
     public fn bindExpression(_ expression: ExpressionSyntax, expectedType: TypeSymbol? = none) -> BoundExpression {
-        captureScope(expression.node)
+        if capturePosition >= 0 {
+            captureScopeAt(expression.node.span)
+            captureWanted(expression.node, expectedType)
+        }
 
         // Past the budget the rest of the statement is an error, said once
         // where it is not suppressed: an argument bound as a question is

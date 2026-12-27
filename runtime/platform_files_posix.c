@@ -477,7 +477,7 @@ static char **environment_entries(size_t *count) {
     }
 
     for (size_t i = 0; i < n; i++) {
-        entries[i] = strdup(environ[i]);
+        entries[i] = copy_text(environ[i]);
     }
 
     *count = n;
@@ -496,7 +496,7 @@ static char *host_name(void) {
     }
 
     name[sizeof name - 1] = '\0';
-    return strdup(name);
+    return copy_text(name);
 #endif
 }
 
@@ -518,7 +518,7 @@ static char *user_record(uid_t user, bool home, gid_t *group) {
             failed = getpwuid_r(user, &entry, text, size, &found);
         } while (failed == EINTR);
         const char *wanted = failed != 0 || found == NULL ? NULL : home ? found->pw_dir : found->pw_name;
-        char *result = wanted == NULL ? NULL : strdup(wanted);
+        char *result = wanted == NULL ? NULL : copy_text(wanted);
         if (result != NULL && group != NULL) {
             *group = found->pw_gid;
         }
@@ -544,7 +544,7 @@ static char *user_name(void) {
     // as the one user, mobile.
     if (user == NULL || user[0] == '\0') {
         free(user);
-        return strdup("mobile");
+        return copy_text("mobile");
     }
 #endif
     return user;
@@ -565,7 +565,7 @@ static char *temporary_directory(void) {
     char *directory = environment_variable("TMPDIR");
     if (directory == NULL || directory[0] == '\0') {
         free(directory);
-        return strdup("/tmp");
+        return copy_text("/tmp");
     }
 
     // macOS's ends in '/': the directory, without it.
@@ -582,14 +582,14 @@ static char *os_version(void) {
     char version[64];
     size_t size = sizeof version;
     if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0) == 0) {
-        return strdup(version);
+        return copy_text(version);
     }
     return NULL;
 #elif defined(__wasi__)
     return NULL;
 #else
     struct utsname name;
-    return uname(&name) == 0 ? strdup(name.release) : NULL;
+    return uname(&name) == 0 ? copy_text(name.release) : NULL;
 #endif
 }
 
@@ -612,7 +612,7 @@ static char *user_locale(void) {
         if (locale != NULL) {
             char text[256];
             if (get_text(identifier(locale), text, sizeof text, 0x08000100)) { // UTF-8
-                found = strdup(text);
+                found = copy_text(text);
             }
             release(locale);
         }

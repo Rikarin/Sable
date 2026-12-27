@@ -16,6 +16,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Diagnostics
 import Sable.IO
+import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Testing
 
@@ -91,7 +92,7 @@ fn theChecksLeaveALibraryKnownToBeCleanAlone() {
     let unknown = AnalysisTries()
     let (trees, own) = checkedProgram("module App\n\nfn f() -> Int {\n    return [1, 2].count\n}\n")
     var known = true
-    let found = LoweredChecks.lower(trees, [own], 1, "", roots: false, &known, libraryCheck: { _, given in
+    let found = LoweredChecks.lower(trees, [own], "", roots: false, &known, libraryCheck: { _, given in
         unknown.asked.append(given)
         return LibraryKnowledge(skipped: none, passed: { unknown.passed += 1 })
     })
@@ -104,7 +105,7 @@ fn theChecksLeaveALibraryKnownToBeCleanAlone() {
     expect(unknown.asked[0][0] === own)
 
     let (movedTrees, moved) = checkedProgram(movedSource)
-    let clean = LoweredChecks.lower(movedTrees, [moved], 1, "", roots: false, &known, libraryCheck: { _, given in
+    let clean = LoweredChecks.lower(movedTrees, [moved], "", roots: false, &known, libraryCheck: { _, given in
         return LibraryKnowledge(skipped: { tree in
             !given.contains(where: { $0 === tree })
         }, passed: { fail("nothing was checked whole") })
@@ -195,4 +196,92 @@ fn anAnalysisGivenUpIsFreedOnAThreadOfItsOwn() {
     let thread = require(cache.letGo())
     thread.join()
     expect(old.analysis == none, "still held")
+}
+
+/// Handles what the server's own threads made until nothing is put aside;
+/// false if that takes more than 'limit' of them.
+fn settles(_ server: LanguageServer, within limit: Int) -> Bool {
+    var handled = 0
+    while !server.parked.isEmpty {
+        for frame in server.take(within: none) {
+            handled += 1
+            server.made(frame)
+        }
+
+        if handled > limit {
+            return false
+        }
+    }
+
+    return true
+}
+
+/// A client that pulls, cancels nothing and takes no refresh asks after
+/// each of five edits (#3114): each request waits for its own text's
+/// analysis and then for that to be lowered, and is handled again after
+/// each. One analysis was kept for a package, the last to end, so that each
+/// request built the one another had taken the place of, for ever.
+@test
+fn fiveEditsEachAskedAboutAreFiveAnalyses() {
+    let server = LanguageServer()
+    server.writer.isMuted = true
+    server.initialized = true
+    server.refresh = false
+    let question: JsonValue = try! .parse("{\"textDocument\":{\"uri\":\"file:///w/a.sb\"}}")
+    for i in 1...5 {
+        let snapshot = snapshotOf(i, looseDocument("module A\n\nfn f() -> Int {\n    return \(i)\n}\n"))
+        server.answer(.integer(i), "textDocument/diagnostic", question, snapshot)
+    }
+
+    expect(settles(server, within: 40), "still going after \(server.analyses.built) analyses")
+    expect(server.analyses.built == 5, "\(server.analyses.built) analyses")
+    expect(server.analyses.kept.isEmpty)
+    for (_, analysis) in server.analyses.latest {
+        expect(analysis.snapshot.generation == 5)
+    }
+}
+
+/// Each script in no package is a compilation of its own (#3140), and one
+/// nobody opened is analyzed once, after the rest, and not kept: a folder
+/// may have hundreds. The other files in no package are one compilation.
+@test
+fn scriptsNobodyOpenedAreAnalyzedOnceAndLetGo() {
+    let server = LanguageServer()
+    server.writer.isMuted = true
+    server.initialized = true
+    var documents: Dictionary<String, LspDocument> = [:]
+    for (name, text) in [("a", "let x = 1\nprint(x)\n"), ("b", "let x = \"b\"\nprint(x)\n"), ("c", "module M\n\nfn c() {}\n"), ("d", "module M\n\nfn d() {}\n")] {
+        let path = LspWorkspace.fullPath("/scripts/\(name).sb")
+        let uri = LspWorkspace.uriOf(path)
+        documents[LspWorkspace.keyOf(uri)] = LspDocument(uri, SourceFile(path, .parse(text, LspWorkspace.options)), none, name == "a")
+    }
+
+    server.workspace.update({ $0 = documents })
+    let a = LspWorkspace.fullPath("/scripts/a.sb")
+    let snapshot = server.workspace.current
+    expect(Set(snapshot.byUri.map({ snapshot.keyOf($0) })) == Set([a, LspWorkspace.fullPath("/scripts/b.sb"), ProjectLayout.loose]))
+    server.changed()
+    for _ in 0..<3 {
+        var handled = 0
+        while server.due && handled <= 40 {
+            server.diagnose()
+            if server.due {
+                for frame in server.take(within: none) {
+                    handled += 1
+                    server.made(frame)
+                }
+            }
+        }
+
+        // The next round finds each reported.
+        expect(!server.due)
+        server.changed()
+    }
+
+    expect(server.analyses.built == 3, "\(server.analyses.built) analyses")
+    expect(Set(server.analyses.latest.map({ $0.0 })) == Set([a, ProjectLayout.loose]))
+    expect(server.reports.count == 4)
+    for (_, report) in server.reports {
+        expect(report.complete)
+    }
 }

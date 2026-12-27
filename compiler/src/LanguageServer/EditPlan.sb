@@ -124,12 +124,58 @@ struct WordSearch {
     }
 }
 
+/// How a document's lines end and are indented, for those a plan writes in
+/// it (#3137).
+struct LineStyle {
+    /// Most end with a carriage return and a line feed.
+    var returns: Bool
+
+    /// Most of those that are indented are by tabs.
+    var tabs: Bool
+
+    /// All of them end alike.
+    var isUniform: Bool
+
+    /// How many columns a tab is.
+    static let tab = 4
+
+    init(_ document: LspDocument) {
+        let bytes = document.lines.bytes
+        var both = 0
+        var feeds = 0
+        var tabbed = 0
+        var spaced = 0
+        for i in 0..<bytes.count {
+            if bytes[i] == 0x0A {
+                if i > 0 && bytes[i - 1] == 0x0D {
+                    both += 1
+                } else {
+                    feeds += 1
+                }
+            } else if i == 0 || bytes[i - 1] == 0x0A {
+                if bytes[i] == 0x09 {
+                    tabbed += 1
+                } else if bytes[i] == 0x20 && i + 1 < bytes.count && bytes[i + 1] == 0x20 {
+                    spaced += 1
+                }
+            }
+        }
+
+        returns = both > feeds
+        tabs = tabbed > spaced
+        isUniform = both == 0 || feeds == 0
+    }
+}
+
 /// A plan of changes over the documents of one snapshot.
 final class EditPlan {
     /// The documents it changes or copies from; a copy names one by where
     /// it is here.
     var sources: LspDocument[] = []
     var changes: PlannedChange[][] = []
+
+    /// How the lines of each source are written.
+    var styles: LineStyle[] = []
 
     /// The files it makes: a path, its text, and the document it follows
     /// in whether it is formatted.
@@ -182,6 +228,14 @@ final class EditPlan {
     var importsAdded: Dictionary<String, String[]> = [:]
     var importsPlaced = Set<String>()
 
+    /// What goes with what the plan takes out, by source: a comment there is
+    /// not lost.
+    var gone: (source: Int, span: TextSpan)[] = []
+
+    /// The names it has declared in each member it writes calls anew in, by
+    /// where the member is: the next call there takes others (#3132).
+    var taken: Dictionary<String, Set<String>> = [:]
+
     /// The plan to make instead where this one would leave the program
     /// wrong: one that says a type this one leaves to its place.
     var otherwise: EditPlan? = none
@@ -198,6 +252,7 @@ final class EditPlan {
 
         sources.append(document)
         changes.append([])
+        styles.append(LineStyle(document))
         return sources.count - 1
     }
 
@@ -229,7 +284,7 @@ final class EditPlan {
     /// A span of a document, as it is once the changes in it are made, to be
     /// written somewhere: the letters are put in when the plan is made into
     /// text. With 'from' and 'to', its lines after the first are indented by
-    /// 'to' spaces where they were by 'from'.
+    /// 'to' columns where they were by 'from' (indentAt).
     fn copy(_ document: LspDocument, _ span: TextSpan, from: Int = 0, to: Int = 0) -> String {
         return "\u{1}C\(source(document));\(span.start);\(span.end);\(from);\(to)\u{2}"
     }
@@ -241,14 +296,14 @@ final class EditPlan {
 
     /// A document's text once the changes are made.
     fn text(of source: Int) -> PlannedText {
-        let writer = PlanWriter(self)
+        let writer = PlanWriter(self, styles[source])
         writer.region(source, TextSpan(start: 0, length: sources[source].text.utf8Count), whole: true)
         return writer.made
     }
 
-    /// A made file's text.
-    fn text(made text: String) -> PlannedText {
-        let writer = PlanWriter(self)
+    /// A made file's text, its lines as those of the document it is like.
+    fn text(made text: String, like document: LspDocument) -> PlannedText {
+        let writer = PlanWriter(self, LineStyle(document))
         writer.write(text)
         return writer.made
     }
@@ -257,6 +312,9 @@ final class EditPlan {
 /// Makes a plan's texts.
 final class PlanWriter {
     let plan: EditPlan
+
+    /// How the lines of the file it writes are.
+    let style: LineStyle
     var made: PlannedText = PlannedText()
 
     /// The changes being written, which a copy inside one does not make again.
@@ -265,8 +323,9 @@ final class PlanWriter {
     /// How the copy being written is indented anew.
     var shift: (from: Int, to: Int) = (from: 0, to: 0)
 
-    init(_ plan: EditPlan) {
+    init(_ plan: EditPlan, _ style: LineStyle) {
         self.plan = plan
+        self.style = style
     }
 
     /// Writes a region of a document with the changes in it made.
@@ -313,14 +372,38 @@ final class PlanWriter {
         raw(source, at, span.end)
     }
 
-    /// Copies letters as they are, but for the indentation.
+    /// Writes white space of a width at the start of a line.
+    fn indent(_ columns: Int) {
+        var left = columns
+        while style.tabs && left >= LineStyle.tab {
+            made.bytes.append(0x09)
+            left -= LineStyle.tab
+        }
+
+        for _ in 0..<left.max(other: 0) {
+            made.bytes.append(0x20)
+        }
+    }
+
+    /// Ends a line as those of the file end.
+    fn endLine() {
+        if style.returns {
+            made.bytes.append(0x0D)
+        }
+
+        made.bytes.append(0x0A)
+    }
+
+    /// Copies letters as they are, but for the indentation, and the line
+    /// endings where the file's own are others.
     fn raw(_ source: Int, _ from: Int, _ to: Int) {
         if from >= to {
             return
         }
 
         let bytes = plan.sources[source].lines.bytes
-        if shift.from == shift.to {
+        let isAlike = plan.styles[source].isUniform && plan.styles[source].returns == style.returns
+        if shift.from == shift.to && isAlike {
             made.runs.append(CopiedRun(start: made.bytes.count, length: to - from, source: source, from: from))
             made.bytes.append(contentsOf: bytes[from..<to])
             return
@@ -334,26 +417,75 @@ final class PlanWriter {
             }
 
             let next = end < to ? end + 1 : end
-            made.runs.append(CopiedRun(start: made.bytes.count, length: next - at, source: source, from: at))
-            made.bytes.append(contentsOf: bytes[at..<next])
+            var kept = next
+            if end < to && !isAlike {
+                kept = end > at && bytes[end - 1] == 0x0D ? end - 1 : end
+            }
+
+            made.runs.append(CopiedRun(start: made.bytes.count, length: kept - at, source: source, from: at))
+            made.bytes.append(contentsOf: bytes[at..<kept])
+            if kept < next {
+                endLine()
+            }
+
             at = next
             if end >= to {
                 break
             }
 
+            if shift.from == shift.to {
+                continue
+            }
+
             // The next line's indentation, unless it is blank.
             var spaces = 0
-            while at + spaces < bytes.count && spaces < shift.from && bytes[at + spaces] == 0x20 {
+            var columns = 0
+            while at + spaces < bytes.count && columns < shift.from && (bytes[at + spaces] == 0x20 || bytes[at + spaces] == 0x09) {
+                columns += bytes[at + spaces] == 0x09 ? LineStyle.tab : 1
                 spaces += 1
             }
 
-            if at + spaces < bytes.count && bytes[at + spaces] != 0x0A && at + spaces <= to {
+            if at + spaces < bytes.count && bytes[at + spaces] != 0x0A && bytes[at + spaces] != 0x0D && at + spaces <= to {
                 at += spaces
-                for _ in 0..<(shift.to + spaces - shift.from).max(other: 0) {
-                    made.bytes.append(0x20)
-                }
+                indent(shift.to + columns - shift.from)
             }
         }
+    }
+
+    /// Writes letters of the plan's own, their line ends and indentation as
+    /// the file has them.
+    fn plain(_ bytes: U8[], _ from: Int, _ to: Int) {
+        if !style.returns && !style.tabs {
+            made.bytes.append(contentsOf: bytes[from..<to])
+            return
+        }
+
+        var isLeading = made.bytes.isEmpty || made.bytes[made.bytes.count - 1] == 0x0A
+        var columns = 0
+        for i in from..<to {
+            let byte = bytes[i]
+            if isLeading && (byte == 0x20 || byte == 0x09) {
+                columns += byte == 0x09 ? LineStyle.tab : 1
+                continue
+            }
+
+            if byte == 0x0A {
+                endLine()
+                isLeading = true
+                columns = 0
+                continue
+            }
+
+            if isLeading {
+                indent(columns)
+                isLeading = false
+                columns = 0
+            }
+
+            made.bytes.append(byte)
+        }
+
+        indent(columns)
     }
 
     /// Writes a text, its copies and its tagged names among it.
@@ -367,7 +499,7 @@ final class PlanWriter {
                     end += 1
                 }
 
-                made.bytes.append(contentsOf: bytes[at..<end])
+                plain(bytes, at, end)
                 at = end
                 continue
             }

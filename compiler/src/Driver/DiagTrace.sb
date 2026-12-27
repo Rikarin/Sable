@@ -25,10 +25,12 @@ struct DiagTraceSamples {
     var samples: (microseconds: Int, frames: String[])[] = []
 
     /// The calls a thread blocks in, waiting: a sample whose innermost
-    /// frames are in one is of a thread that does nothing.
+    /// frames are in one is of a thread that does nothing. Windows has two
+    /// names for each of its system calls, 'Nt…' and 'Zw…', and gives
+    /// either (#3044): here it is 'Nt…'.
     static let waits: String[] = [
-        "pthread_cond_wait", "pthread_cond_timedwait", "__psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "__ulock_wait",
-        "sem_wait", "read +", "recv", "SleepConditionVariable", "WaitForSingleObject", "WaitForMultipleObjects", "NtWait", "ZwWait",
+        "pthread_cond_wait", "pthread_cond_timedwait", "__psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "clock_nanosleep", "__ulock_wait",
+        "sem_wait", "read +", "recv", "SleepConditionVariable", "WaitForSingleObject", "WaitForMultipleObjects", "NtWait",
         "NtDelayExecution", "ConnectNamedPipe", "ReadFile", "NtReadFile", "GetQueuedCompletionStatus", "NtRemoveIoCompletion",
     ]
 
@@ -62,7 +64,8 @@ struct DiagTraceSamples {
     fn isWaiting(_ sample: (microseconds: Int, frames: String[])) -> Bool {
         var i = 0
         while i < sample.frames.count && i < 3 {
-            if let name = frames[sample.frames[i]] {
+            if let named = frames[sample.frames[i]] {
+                let name = named.hasPrefix("Zw") ? "Nt" + String(named.dropFirst(2)) : named
                 for wait in DiagTraceSamples.waits {
                     if name.hasPrefix(wait) {
                         return true
@@ -76,10 +79,50 @@ struct DiagTraceSamples {
         return false
     }
 
+    /// The times samples were taken at, one for all the threads', in order.
+    var rounds: Int[] {
+        get {
+            var times: Int[] = []
+            for time in samples.map({ $0.microseconds }).sorted() {
+                if times.isEmpty || times[times.count - 1] != time {
+                    times.append(time)
+                }
+            }
+
+            return times
+        }
+    }
+
+    /// What a sample taken at each time stands for (#3043): the time to the
+    /// next, whatever the interval asked for, as a round is late by what
+    /// taking it costs and by the timer's step; the last as the one before
+    /// it, and one alone the interval.
+    fn weights(_ interval: Int) -> [Int: Int] {
+        let times = rounds
+        var weights: [Int: Int] = [:]
+        for (i, time) in times.enumerated() {
+            weights[time] = i + 1 < times.count ? times[i + 1] - time : i > 0 ? time - times[i - 1] : interval
+        }
+
+        return weights
+    }
+
+    /// How far apart the samples were, where that is twice the interval asked
+    /// for or more; none where it was kept to, or nothing tells.
+    fn keptInstead(of interval: Int) -> Int? {
+        let times = rounds
+        if times.count < 2 {
+            return none
+        }
+
+        let kept = (times[times.count - 1] - times[0]) / (times.count - 1)
+        return kept >= interval * 2 ? kept : none
+    }
+
     /// The samples as a speedscope file (https://www.speedscope.app): one
     /// sampled profile, each sample's stack from its outermost frame, each
-    /// weighing the interval they were taken at; those of threads waiting
-    /// left out unless 'waiting'.
+    /// weighing the time it stands for; those of threads waiting left out
+    /// unless 'waiting'.
     fn speedscope(_ pid: Int, _ interval: Int, _ waiting: Bool) -> String {
         var kept: (microseconds: Int, frames: String[])[] = []
         for sample in samples {
@@ -118,6 +161,7 @@ struct DiagTraceSamples {
             json.append("{\"name\":\(JsonText.quoted(name))}")
         }
 
+        let standsFor = weights(interval)
         var start = 0
         var end = 0
         for (i, sample) in kept.enumerated() {
@@ -125,8 +169,9 @@ struct DiagTraceSamples {
                 start = sample.microseconds
             }
 
-            if i == 0 || sample.microseconds > end {
-                end = sample.microseconds
+            let until = sample.microseconds + (standsFor[sample.microseconds] ?? interval)
+            if i == 0 || until > end {
+                end = until
             }
         }
 
@@ -140,10 +185,9 @@ struct DiagTraceSamples {
             json.append("]")
         }
 
-        // Each sample stands for the time to the next of its thread: the interval.
         json.append("],\"weights\":[")
-        for i in 0..<kept.count {
-            json.append(i == 0 ? "\(interval)" : ",\(interval)")
+        for (i, sample) in kept.enumerated() {
+            json.append("\(i == 0 ? "" : ",")\(standsFor[sample.microseconds] ?? interval)")
         }
 
         json.append("]}]}")
@@ -162,6 +206,15 @@ extension DiagCommand {
     /// busy with another tool costs a sample, not the trace.
     static fn trace(_ pid: Int, _ duration: F64, _ interval: F64, _ output: String, _ sampleEvery: F64, _ samplesOutput: String, _ allThreads: Bool) throws(DiagUnavailable) -> Int {
         let microseconds = Int.clamping((sampleEvery * 1000.0).rounded(.ToNearestOrEven))
+        // An interrupt ends the trace as the end of 'duration' does; a second
+        // one, the command (#3045). From before the program traces: it is to
+        // be told to stop.
+        Interrupts.watch()
+        Interrupts.hold()
+        defer {
+            Interrupts.release()
+        }
+
         _ = try DiagCommand.ask(pid, microseconds > 0 ? "trace-start \(microseconds)" : "trace-start")
         var samples: (time: Int, counters: DiagCounter[])[] = []
         let taken = TextBuilder()
@@ -209,22 +262,22 @@ extension DiagCommand {
             }
 
             let left = duration - F64.converting(TestRunner.now() - clock) / 1e9
-            if left <= 0 {
+            if left <= 0 || Interrupts.isAsked {
                 break
             }
 
             // What is kept is taken more often than the counters may be: the
             // program ends a trace no tool has taken from for a minute.
             var rest = interval < left ? interval : left
-            while rest > 20 {
-                Thread.sleep(.seconds(20))
+            while rest > 20 && !Interrupts.isAsked {
+                DiagCommand.pause(20)
                 rest -= 20
                 if takes, let part = try? DiagCommand.ask(pid, "trace-take") {
                     taken.append(part)
                 }
             }
 
-            Thread.sleep(.seconds(rest))
+            DiagCommand.pause(rest)
         }
 
         // Asked again while busy, a few times: a trace not stopped goes on
@@ -252,12 +305,12 @@ extension DiagCommand {
         if exited {
             Lines.error("sable diag: the program with pid \(pid) exited during the trace; what it gave until then is kept")
         } else if let failure = stopped {
-            Lines.error("sable diag: \(failure.message)")
+            Lines.fail("\(failure.message)")
         }
 
         let answer = taken.build()
         if (try? File.write(output, DiagCommand.traceFile(pid, answer, samples))) == none {
-            Lines.error("sable: cannot write '\(output)'")
+            Lines.fail("cannot write '\(output)'")
             return 1
         }
 
@@ -272,7 +325,7 @@ extension DiagCommand {
         if microseconds > 0 {
             let stacks = DiagTraceSamples.parse(answer)
             if (try? File.write(samplesOutput, stacks.speedscope(pid, microseconds, allThreads))) == none {
-                Lines.error("sable: cannot write '\(samplesOutput)'")
+                Lines.fail("cannot write '\(samplesOutput)'")
                 return 1
             }
 
@@ -285,9 +338,23 @@ extension DiagCommand {
 
             let left = allThreads ? "" : " (\(stacks.samples.count - working) of threads waiting left out)"
             Lines.error("sable diag: \(working) sample(s) of the threads' stacks written to \(samplesOutput)\(left)")
+            if let kept = stacks.keptInstead(of: microseconds) {
+                Lines.error("sable diag: they were taken every \(DiagCommand.milliseconds(kept)) ms, not every \(DiagCommand.milliseconds(microseconds)) ms, and are weighed by that")
+            }
         }
 
         return stopped == none ? 0 : 1
+    }
+
+    /// Sleeps so many seconds, or until an interrupt comes: looked for, as a
+    /// thread asleep is told of none.
+    static fn pause(_ seconds: F64) {
+        let clock = Stopwatch(clock: MonotonicClock())
+        var left = seconds
+        while left > 0 && !Interrupts.isAsked {
+            Thread.sleep(.seconds(left < 0.05 ? left : 0.05))
+            left = seconds - F64.converting(clock.elapsed.totalNanoseconds) / 1e9
+        }
     }
 
     /// A trace in the Chrome trace format (what Perfetto,
@@ -346,6 +413,12 @@ extension DiagCommand {
 
         json.append("]}")
         return json.build()
+    }
+
+    /// Microseconds as milliseconds, to a tenth from one on.
+    static fn milliseconds(_ microseconds: Int) -> String {
+        let shown = microseconds < 1000 ? microseconds : microseconds / 100 * 100
+        return SilPrinter.roundTrip(F64.converting(shown) / 1000.0)
     }
 
     /// A counter's name up to its first '.'.

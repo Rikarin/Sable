@@ -1101,3 +1101,229 @@ fn aBroadcastItemNoTargetTakesIsReceived() async throws {
     assertEqual(try await source.receive(), 1)
     assertEqual(try await evens.receive(), 2)
 }
+
+// ---- Blocks nobody has any more (#4735) --------------------------------------
+
+/// An item that counts how many of it there are.
+@immutable
+final class CountedItem {
+    let left: Atomic<Int>
+
+    init(_ left: Atomic<Int>) {
+        self.left = left
+        left.add(1)
+    }
+
+    deinit {
+        left.subtract(1)
+    }
+}
+
+/// What a join that is let go of is doing.
+enum LetGoJoin {
+    Empty
+    OneWaits
+    PairsWait
+    Full
+    Linked
+    LinkedToFull
+    Read
+    TargetHeld
+}
+
+/// A join made, used and let go of: what of it is kept.
+fn joinLetGo(_ kind: LetGoJoin, _ left: Atomic<Int>) async -> BufferBlock<CountedItem>? {
+    let join = JoinBlock<CountedItem, CountedItem>(capacity: kind == .Full ? 1 : none)
+    if kind == .Empty {
+        return none
+    }
+
+    await join.first.send(CountedItem(left))
+    if kind == .OneWaits {
+        return none
+    }
+
+    if kind == .Linked {
+        join.link(to: ActionBlock<(CountedItem, CountedItem)> { _ in })
+    } else if kind == .LinkedToFull {
+        let sink = BufferBlock<(CountedItem, CountedItem)>()
+        join.link(to: sink, propagateCompletion: true)
+    }
+
+    await join.second.send(CountedItem(left))
+    if kind == .Full {
+        // One pair made, one that waits for room, one of items that wait.
+        for _ in 0..<2 {
+            await join.first.send(CountedItem(left))
+            await join.second.send(CountedItem(left))
+        }
+    }
+
+    if kind == .Read {
+        var pairs = join.makeAsyncIterator()
+        _ = try? await pairs.next()
+    }
+
+    return kind == .TargetHeld ? join.first : none
+}
+
+@test(arguments: [LetGoJoin.Empty, .OneWaits, .PairsWait, .Full, .Linked, .LinkedToFull, .Read, .TargetHeld], timeout: .seconds(60))
+fn aJoinNobodyHasEndsItsTaskAndLetsItsItemsGo(_ kind: LetGoJoin) async {
+    let left = Atomic(0)
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    let target = await joinLetGo(kind, left)
+    await Task.settle()
+    expect(TaskStatistics.current().alive == before)
+    expect(left.load() == 0)
+    if let kept = target {
+        // Nobody can take a pair of what it would be sent.
+        expect(await kept.send(CountedItem(left)) == .Closed)
+        expect(left.load() == 0)
+    }
+}
+
+@test(timeout: .seconds(60))
+fn aJoinGoesOnWhileItsPairsAreTakenAndItsTargetsHeld() async {
+    let sums = Mutex<Int[]>([])
+    let done = Promise<Bool, Never>()
+    let sources = {
+        let join = JoinBlock<Int, Int>()
+        let sink = TransformBlock<(Int, Int), Int> { pair in pair.0 + pair.1 }
+        let last = ActionBlock<Int> { sum in
+            sums.withLock { $0.append(sum) }
+            if sum == 33 {
+                done.succeed(true)
+            }
+        }
+
+        join.link(to: sink, propagateCompletion: true)
+        sink.link(to: last, propagateCompletion: true)
+        return (join.first, join.second)
+    }
+
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    do {
+        let (first, second) = sources()
+        await Task.settle()
+        for n in 1...3 {
+            await first.send(n)
+            await second.send(n * 10)
+        }
+    }
+
+    _ = await done.value()
+    await Task.settle()
+    expect(sums.withLock { $0 } == [11, 22, 33])
+    expect(TaskStatistics.current().alive == before)
+}
+
+@test(timeout: .seconds(60))
+fn aBufferAndABroadcastLetGoOfGiveWhatTheyHoldAndEnd() async {
+    let given = Mutex<Int[]>([])
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    do {
+        let buffer = BufferBlock<Int>()
+        let broadcast = BroadcastBlock<Int>()
+        buffer.link(to: broadcast, propagateCompletion: true)
+        broadcast.link(to: ActionBlock<Int> { n in
+            given.withLock { $0.append(n) }
+        }, propagateCompletion: true)
+
+        for n in 0..<3 {
+            await buffer.send(n)
+        }
+    }
+
+    await Task.settle()
+    expect(given.withLock { $0 } == [0, 1, 2])
+    expect(TaskStatistics.current().alive == before)
+}
+
+/// What a block of work that is let go of is doing.
+enum LetGoWork {
+    Unread
+    Read
+    Linked
+    LinkEnded
+}
+
+/// Three items sent to a block with room for one, which nobody reads after:
+/// its worker waits to give what it makes.
+@test(arguments: [LetGoWork.Unread, .Read, .Linked, .LinkEnded], ["transform", "many", "batch", "ordered"], timeout: .seconds(60))
+fn aBlockNobodyTakesFromEndsItsWorkers(_ kind: LetGoWork, _ block: String) async {
+    let left = Atomic(0)
+    let worked = Atomic(0)
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    do {
+        let given = Atomic(0)
+        let limit: Int? = kind == .LinkEnded ? 1 : none
+        let isLinked = kind == .Linked || kind == .LinkEnded
+        match block {
+            case "many" => {
+                let many = TransformManyBlock<CountedItem, CountedItem>(capacity: 1) { item in
+                    worked.add(1)
+                    return [item]
+                }
+
+                if isLinked {
+                    many.link(to: ActionBlock<CountedItem> { _ in given.add(1) }, maxMessages: limit)
+                }
+
+                await feed(many, left)
+                if kind == .Read {
+                    var items = many.makeAsyncIterator()
+                    expect((try? await items.next()) != none)
+                }
+            }
+            case "batch" => {
+                let batches = BatchBlock<CountedItem>(size: 1, capacity: 1)
+                worked.add(3)
+                if isLinked {
+                    batches.link(to: ActionBlock<CountedItem[]> { _ in given.add(1) }, maxMessages: limit)
+                }
+
+                await feed(batches, left)
+                if kind == .Read {
+                    var items = batches.makeAsyncIterator()
+                    expect((try? await items.next()) != none)
+                }
+            }
+            case _ => {
+                let transform = TransformBlock<CountedItem, CountedItem>(capacity: 1, parallelism: block == "ordered" ? 3 : 1) { item in
+                    worked.add(1)
+                    return item
+                }
+
+                if isLinked {
+                    transform.link(to: ActionBlock<CountedItem> { _ in given.add(1) }, maxMessages: limit)
+                }
+
+                await feed(transform, left)
+                if kind == .Read {
+                    var items = transform.makeAsyncIterator()
+                    expect((try? await items.next()) != none)
+                }
+            }
+        }
+    }
+
+    await Task.settle()
+    expect(TaskStatistics.current().alive == before)
+    expect(left.load() == 0)
+    // What it held is worked on all the same.
+    expect(worked.load() >= 3)
+}
+
+/// As many items as a block takes with nobody to read them: one made, one that
+/// waits for room, and one that waits to be worked on.
+fn feed<Block: DataflowTarget>(_ block: Block, _ left: Atomic<Int>) async where Block.Input == CountedItem, Block: Sendable {
+    for _ in 0..<3 {
+        await block.send(CountedItem(left))
+    }
+
+    await Task.settle()
+}

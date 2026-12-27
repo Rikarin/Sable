@@ -163,7 +163,7 @@ static void pipes_wait(const PlatformPipe pipes[3]) {
 // everywhere (under emulation, the child just exits 127).
 static char *find_program(const char *name) {
     if (strchr(name, '/') != NULL) {
-        return access(name, X_OK) == 0 ? strdup(name) : NULL;
+        return access(name, X_OK) == 0 ? copy_text(name) : NULL;
     }
 
     const char *path = getenv("PATH");
@@ -176,6 +176,10 @@ static char *find_program(const char *name) {
         const char *end = strchr(path, ':');
         size_t length = end == NULL ? strlen(path) : (size_t)(end - path);
         char *candidate = malloc(length + name_length + 2);
+        if (candidate == NULL) {
+            sable_trap("out of memory");
+        }
+
         if (length == 0) {
             memcpy(candidate, ".", 1);
             length = 1;
@@ -271,6 +275,14 @@ static void close_all(int *fds, int count) {
     }
 }
 
+// Whether the program is to run as another user than this one's, whose groups
+// are then not its: a Linux program may have the right to with no user 0 about
+// it, by CAP_SETUID (#6324). Root's groups are left by whatever it starts as a
+// user it names, itself too.
+static bool as_another_user(const ProcessSpec *spec) {
+    return spec->has_user && (geteuid() == 0 || (spec->user != (int64_t)getuid() && spec->user != (int64_t)geteuid()));
+}
+
 #if PROCESS_CAN_FORK
 // Where the child stopped — its exec, its directory, or becoming what it was
 // asked to be — and why, for the parent.
@@ -353,9 +365,10 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
     (void)processors;
 #endif
 
-    // Its groups, then its user: once that is not root, nothing else may be
-    // changed. Root's other groups are not given to another user.
-    if (spec->has_user && geteuid() == 0 && child_only_group(spec->has_user_group ? (gid_t)spec->user_group : getegid()) != 0) {
+    // Its groups, then its user: once that is another, nothing else may be
+    // changed. This program's other groups are not given to another user.
+    bool another = as_another_user(spec);
+    if (another && child_only_group(spec->has_user_group ? (gid_t)spec->user_group : getegid()) != 0) {
         goto stopped;
     }
 
@@ -366,6 +379,14 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
     if (spec->has_user && child_setuid((uid_t)spec->user) != 0) {
         goto stopped;
     }
+
+#if defined(__linux__)
+    // Nor its ambient capabilities, which the system takes away from what
+    // was user 0 alone, and an exec keeps. (Before 4.3 there are none.)
+    if (another && prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 && errno != EINVAL) {
+        goto stopped;
+    }
+#endif
 
     failure.at = START_AT_EXEC;
     for (int i = 0; i < 3; i++) {
@@ -670,9 +691,9 @@ static bool process_start(const ProcessSpec *asked, PlatformProcess *process, Pl
     }
 #endif
 
-    // Another user than root, and no word of a group: root's own would be
+    // Another user, and no word of a group: this program's own would be
     // left to it, so it has the one the user database gives that user.
-    if (spec->has_user && !spec->has_user_group && spec->user != 0 && geteuid() == 0) {
+    if (as_another_user(spec) && !spec->has_user_group && spec->user != (int64_t)geteuid()) {
         gid_t group;
         if (!user_group((uid_t)spec->user, &group)) {
             return process_failed(error, PROCESS_ERROR_NO_USER, spec->user);

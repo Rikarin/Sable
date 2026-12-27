@@ -247,8 +247,7 @@ static void *plugin_open(const char *path, char **message) {
         size_t length = strlen(path);
         char *here = malloc(length + 3);
         if (here == NULL) {
-            *message = strdup("there is no memory for its path");
-            return NULL;
+            sable_trap("out of memory");
         }
 
         memcpy(here, "./", 2);

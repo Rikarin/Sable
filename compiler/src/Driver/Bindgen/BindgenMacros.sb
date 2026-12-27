@@ -505,6 +505,83 @@ extension Bindgen {
         return depth == 0 && !storage.contains(first)
     }
 
+    /// Whether what a macro expands to stays inside the parentheses a probe
+    /// puts it in: its brackets close what they open, and no ';' is outside
+    /// a brace's. One that does not, by another macro it names, would take
+    /// the probes after its own with it (#3031).
+    static fn staysInside(_ expansion: String) -> Bool {
+        let bytes = expansion.utf8Bytes()
+        var open: U8[] = []
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            i += 1
+            if b == 0x22 || b == 0x27 {
+                // A string or a character, up to its end.
+                while i < bytes.count && bytes[i] != b {
+                    i += bytes[i] == 0x5C ? 2 : 1
+                }
+
+                i += 1
+            } else if b == 0x28 || b == 0x5B || b == 0x7B {
+                // The bracket that closes it: ')' is one after '(', ']' and
+                // '}' two after theirs.
+                open.append(b == 0x28 ? b + 1 : b + 2)
+            } else if b == 0x29 || b == 0x5D || b == 0x7D {
+                if open.popLast() != b {
+                    return false
+                }
+            } else if b == 0x23 || b == 0x3B && !open.contains(0x7D) {
+                // '_Pragma' is a line of its own.
+                return false
+            }
+        }
+
+        return open.isEmpty
+    }
+
+    /// Those of the macros whose expansion, as clang's preprocessor writes
+    /// it, can be put in a probe; all of them where it cannot say, whose
+    /// errors the probe itself gives.
+    static fn contained(_ names: String[], _ unit: String, _ given: String[], _ directory: FilePath) throws(BindgenError) -> String[] {
+        let asked = TextBuilder()
+        asked.append(Bindgen.includes(unit))
+        for (i, name) in names.enumerated() {
+            asked.append("__sable_expansion_\(i)\n\(name)\n")
+        }
+
+        asked.append("__sable_expansion_\(names.count)\n")
+        let file = directory.appending("expansions.c")
+        try Bindgen.writeProbe(file, asked.build())
+        var arguments = given
+        arguments.append(contentsOf: ["-E", "-P", "-Wno-everything", "\(file)"])
+        let (output, _, exitCode) = try Bindgen.clang(arguments)
+        if exitCode != 0 {
+            return names
+        }
+
+        var expansions = String[](repeating: "", count: names.count)
+        var at: Int? = none
+        for line in output.lines() {
+            if line.hasPrefix("__sable_expansion_") {
+                at = (try? Int.parse(line.dropFirst(18).trimmed())) ?? at
+            } else if let i = at, i < names.count {
+                expansions[i] += "\(line)\n"
+            }
+        }
+
+        return names.enumerated().filter { Bindgen.staysInside(expansions[$0.0]) }.map { $0.1 }
+    }
+
+    /// The line that includes the unit whose macros a probe asks for.
+    static fn includes(_ unit: String) -> String => "#include \"\(NativeBuild.fullPath(unit).replacing("\\", with: "/"))\"\n"
+
+    static fn writeProbe(_ file: FilePath, _ text: String) throws(BindgenError) {
+        if (try? File.write(file, text)) == none {
+            throw BindgenError("could not write '\(file)'")
+        }
+    }
+
     /// What clang makes of each macro that is neither a literal nor a
     /// string: each is put in a declaration of its own, its type the
     /// macro's, and in an enum, the halves of its bits; one that is no
@@ -530,8 +607,9 @@ extension Bindgen {
             _ = try? directory.remove()
         }
 
+        candidates = try Bindgen.contained(candidates, unit, given, directory.path)
         let probe = TextBuilder()
-        probe.append("#include \"\(NativeBuild.fullPath(unit).replacing("\\", with: "/"))\"\n")
+        probe.append(Bindgen.includes(unit))
         for i in 0..<candidates.count {
             let name = candidates[i]
             let floating = "_Generic((\(name)), float: (\(name)), double: (\(name)), long double: (\(name)), default: 0.0)"
@@ -541,9 +619,7 @@ extension Bindgen {
         }
 
         let file = directory.path.appending("probe.c")
-        if (try? File.write(file, probe.build())) == none {
-            throw BindgenError("could not write '\(file)'")
-        }
+        try Bindgen.writeProbe(file, probe.build())
 
         // Errors are expected: they are the macros that are no constants.
         var arguments = given

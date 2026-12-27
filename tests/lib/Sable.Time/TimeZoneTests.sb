@@ -142,7 +142,8 @@ fn posixRulesHaveEveryForm() {
     "C1",
     "", "CET", "<+0530", "CET-1CEST,M3.5.0", "CET-1CEST;M3.5.0,M10.5.0", "CET-1CEST,M13.5.0,M10.5.0",
     "CET-1CEST,M3.6.0,M10.5.0", "CET-1CEST,M3.5.7,M10.5.0", "CET-1CEST,J0,J365", "CET-1CEST,366,0",
-    "CET-1CEST,M3,M10.5.0", "CET-1CEST,M3.5,M10.5.0", "CET-168", "CET-1:", "CET-1:00:", "CET-1CEST,M3.5.0/x,M10.5.0",
+    "CET-1CEST,M3,M10.5.0", "CET-1CEST,M3.5,M10.5.0", "CET-168", "CET-25", "CET25", "CET-1:60", "CET-1:00:60", "CET-1CEST-25", "CET-1CEST-2:60,M3.5.0,M10.5.0",
+    "CET-1CEST,M3.5.0/2:60,M10.5.0", "CET-1CEST,M3.5.0,M10.5.0/3:00:60", "CET-1CEST,M3.5.0/168,M10.5.0", "CET-1:", "CET-1:00:", "CET-1CEST,M3.5.0/x,M10.5.0",
     "CET-1CEST,M3.5.0,M10.5.0/x", "CET-1CEST!", "CET-1CEST,M3.5.0,x", "CET-1 ",
 ])
 fn aMalformedPosixRuleIsSaidToBe(_ rule: String) {
@@ -182,6 +183,27 @@ fn tzif(version: U8, footer: String = "", with byte: U8, at index: Int) -> U8[] 
     return bytes
 }
 
+/// A TZif file whose first offset is the seconds.
+fn offsetBy(_ seconds: Int) -> U8[] {
+    var offset: U8[] = []
+    int32(seconds, &offset)
+    var bytes = tzif(version: 0, at: 0, footer: "")
+    for i in 0..<4 {
+        bytes[49 + i] = offset[i]
+    }
+
+    return bytes
+}
+
+// #4846: what a UtcOffset holds is read, and nothing past it.
+@test(arguments: [93599, -93599])
+fn theFarthestOffsetsAreRead(_ seconds: Int) throws {
+    let zone = try TimeZone.fromTZif(id: "Test/Zone", bytes: offsetBy(seconds))
+    assertEqual(zone.offset(at: .fromUnix(-1)), UtcOffset.of(seconds: seconds)!)
+    assertEqual(try TimeZone.posix("AAA-24:59:59BBB").offset(at: moment(2030, 7, 1, 0)), UtcOffset.of(seconds: 93599)!)
+    assertEqual(try TimeZone.posix("AAA24:59:59").offset(at: moment(2030, 7, 1, 0)).toString(), "-24:59:59")
+}
+
 let whole: U8[] = tzif(version: 0x32, at: 0, footer: "BBB-2")
 
 let malformed: (String, U8[])[] = [
@@ -192,6 +214,12 @@ let malformed: (String, U8[])[] = [
     ("sixty bytes of it", whole[..<60].toArray()),
     ("a change to a type that is not there", tzif(version: 0, with: 7, at: 48)),
     ("an abbreviation past the characters", tzif(version: 0, with: 9, at: 54)),
+    // The first's offset is at 49, after the change's 4 bytes and its type.
+    ("an offset of months", tzif(version: 0, with: 1, at: 49)),
+    ("an offset of months behind", tzif(version: 0, with: 0x80, at: 49)),
+    ("an offset of 26 hours", offsetBy(93600)),
+    ("an offset of 26 hours behind", offsetBy(-93600)),
+    ("a footer of 25 hours", tzif(version: 0x32, at: 0, footer: "BBB-25")),
     ("no types", tzif(version: 0, with: 0, at: 39)),
     ("no characters", tzif(version: 0, with: 0, at: 43)),
     ("a version before 1", tzif(version: 0x30, with: 0x30, at: 4)),
@@ -507,5 +535,101 @@ fn aRuleAfterAChangeIsTheRule(_ change: Int) throws {
     for year in [2101, 2150] {
         assertEqual(zone.offset(at: utc(year, 1, 15, 0)), .hours(1))
         assertEqual(zone.offset(at: utc(year, 7, 15, 0)), .hours(2))
+    }
+}
+
+// #3351: a zone is read once, and again after clearCache().
+@test
+fn aZoneFoundIsKeptUntilTheCacheIsCleared() throws {
+    let temp = try Temp.directory()
+    let file = temp.path.appending("Kept")
+    try File.writeBytes(file, tzif(version: 0x32, at: 0, footer: "BBB-2"))
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", temp.path.string!)
+        _ = Runtime.setEnvironment("TZ", "Kept")
+    }
+
+    let late = UtcDateTime.fromUnix(1)
+    let first = try TimeZone.find("Kept")
+    assertEqual(TimeZone.system().offset(at: late), .hours(2))
+    // The file is another zone's now, or none at all.
+    try File.writeBytes(file, offsetBy(3 * 3600))
+    assertEqual(try TimeZone.find("Kept").offset(at: .fromUnix(-1)), .hours(1))
+    try File.remove(file)
+    assertEqual(try TimeZone.find("Kept").offset(at: late), .hours(2))
+    assertEqual(TimeZone.system().id, "Kept")
+    TimeZone.clearCache()
+    expect((try? TimeZone.find("Kept")) == none)
+    expect(TimeZone.system() == TimeZone.utc)
+    // What was not found is looked for again.
+    try File.writeBytes(file, offsetBy(3 * 3600))
+    assertEqual(try TimeZone.find("Kept").offset(at: .fromUnix(-1)), .hours(3))
+    // One that was had stays what it was.
+    assertEqual(first.offset(at: .fromUnix(-1)), .hours(1))
+
+    // A directory the program itself names is looked in at once.
+    let other = try Temp.directory()
+    try File.writeBytes(other.path.appending("Kept"), offsetBy(4 * 3600))
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", other.path.string!)
+    }
+
+    assertEqual(try TimeZone.find("Kept").offset(at: .fromUnix(-1)), .hours(4))
+    assertEqual(TimeZone.system().offset(at: .fromUnix(-1)), .hours(4))
+    unsafe {
+        _ = Runtime.removeEnvironment("TZ")
+        _ = Runtime.removeEnvironment("TZDIR")
+    }
+}
+
+@test
+fn aKeptZoneIsNotReadAgain() throws {
+    let temp = try Temp.directory()
+    try File.writeBytes(temp.path.appending("Kept"), tzif(version: 0x32, at: 0, footer: "BBB-2"))
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", temp.path.string!)
+        _ = Runtime.setEnvironment("TZ", "Kept")
+    }
+
+    _ = try TimeZone.find("Kept")
+    _ = TimeZone.system()
+    assertEqual(objectsAllocated {
+        _ = LocalDateTime.now()
+        _ = Date.today()
+    }, 0)
+
+    // Its own reference to what is kept.
+    assertEqual(objectsAllocated { _ = try? TimeZone.find("Kept") }, 1)
+
+    unsafe {
+        _ = Runtime.removeEnvironment("TZ")
+        _ = Runtime.removeEnvironment("TZDIR")
+    }
+}
+
+// However many ids name a zone, no more than so many are kept.
+@test
+fn theZonesKeptAreBounded() throws {
+    let temp = try Temp.directory()
+    let zone = tzif(version: 0x32, at: 0, footer: "BBB-2")
+    for i in 0...1024 {
+        try File.writeBytes(temp.path.appending("Z\(i)"), zone)
+    }
+
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", temp.path.string!)
+    }
+
+    for i in 0..<1024 {
+        _ = try TimeZone.find("Z\(i)")
+    }
+
+    try File.remove(temp.path.appending("Z0"))
+    expect((try? TimeZone.find("Z0")) != none)
+    // One more than there is room for: the others are let go of.
+    _ = try TimeZone.find("Z1024")
+    expect((try? TimeZone.find("Z0")) == none)
+    unsafe {
+        _ = Runtime.removeEnvironment("TZDIR")
     }
 }

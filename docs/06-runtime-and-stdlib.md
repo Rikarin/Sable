@@ -1331,7 +1331,9 @@ existential tell of what it holds, where that is a value of a `Reflectable`
 type: `Reflectable.mirror()`, a requirement every such type has from its
 extension, is the value's own `Mirror` (as `Mirror<any Any>`), which the
 compiler asks for when a `Reflect` member is given an existential
-(`Reflect.heldCaseName` and the others). Any other value is the existential
+(`Reflect.heldCaseName` and the others). Its type's name, its kind and its case
+are asked of `Reflectable.mirrorOutline()`, which writes out none of its parts,
+and `Mirror(of:)` takes the one mirror as it is (#3225). Any other value is the existential
 as before: `existential`, `any Any`. Only an existential given directly is
 looked into. Its description is another matter: `print`, a hole, `?` and
 `Reflect.describe` of an existential, alone or a part of a value, write out

@@ -206,6 +206,10 @@ public final class Parser {
     /// as a name: a word first on its line is one nowhere else.
     var nameAt: Int = -1
 
+    /// Whether a '?' with a space before it is no optional's, wherever in the
+    /// type being parsed it is: one written where an expression goes.
+    var optionalsTouch: Bool = false
+
     /// How many of the diagnostics are warnings, which take no error's place.
     var warned: Int = 0
 
@@ -1436,7 +1440,7 @@ public final class Parser {
                 break
             }
 
-            writesHeapArray = writesHeapArray || (offset > 0 && kind == .OpenBracketToken && peekKind(offset + 1) == .CloseBracketToken && Parser.canEndElementType(peekKind(offset - 1)))
+            writesHeapArray = writesHeapArray || (offset > 0 && kind == .OpenBracketToken && peekKind(offset + 1) == .CloseBracketToken && endsElementType(offset - 1))
             onlyType = onlyType || writesHeapArray || (offset > 0 && writesOnlyType(offset))
             if kind == .CloseBracketToken && peekKind(offset + 1) == .OpenParenToken && (writesHeapArray || at(.OpenBracketToken)) {
                 found = true
@@ -1460,21 +1464,36 @@ public final class Parser {
         // A type must be one as written: '[missing] (x: Int) => x' is a
         // capture list, and '[Dog.self, Cat.self]' an array literal.
         return lookahead(.CompoundType, { parser in
-            let type = parser.parseType(beforeMember: true)
+            let type = parser.parseCompoundTypeExpression()
             let heapArray = type.isKind(.FixedSizeArrayType) && parser.peekKind(-1) == .CloseBracketToken && parser.peekKind(-2) == .OpenBracketToken
             return (parser.at(.DotToken) && parser.peekKind(1) == .SelfKeyword) || (parser.at(.OpenParenToken) && (type.isKind(.DictionaryType) || heapArray))
                 || (onlyType && (parser.at(.DotToken) || parser.at(.QuestionDotToken)))
         })
     }
 
-    /// Whether a token can end the element type of 'T[]': a name, an
-    /// optional's '?', generic arguments' '>', a tuple's ')' or another
-    /// array's ']'. After anything else '[]' is an empty array literal.
-    static fn canEndElementType(_ kind: SableKind) -> Bool {
-        return match kind {
-            case .IdentifierToken, .CapitalSelfKeyword, .QuestionToken => true
-            case .GreaterToken, .CloseParenToken, .CloseBracketToken   => true
-            default                                                    => false
+    /// The type there, each '?' of which is written against what is before
+    /// it: '[c ? [] : a](0)' calls a conditional's array.
+    fn parseCompoundTypeExpression() -> GreenNode {
+        let saved = optionalsTouch
+        optionalsTouch = true
+        defer {
+            optionalsTouch = saved
+        }
+
+        return parseType(beforeMember: true)
+    }
+
+    /// Whether the token at an offset can end the element type of 'T[]' or
+    /// 'T[:]': a name, an optional's '?', written against its type as
+    /// isOptionalSuffix has it, generic arguments' '>', a tuple's ')' or
+    /// another array's ']'. After anything else, the '?' of 'c ? [] : a'
+    /// too, the brackets are an empty literal.
+    fn endsElementType(_ offset: Int) -> Bool {
+        return match peekKind(offset) {
+            case .IdentifierToken, .CapitalSelfKeyword               => true
+            case .GreaterToken, .CloseParenToken, .CloseBracketToken => true
+            case .QuestionToken                                      => offset > 0 && peek(offset).leadingTriviaWidth == 0 && peek(offset - 1).trailingTriviaWidth == 0
+            default                                                  => false
         }
     }
 
@@ -1486,7 +1505,7 @@ public final class Parser {
         let kind = peekKind(offset)
         let next = peekKind(offset + 1)
         if kind == .OpenBracketToken {
-            return next == .DotDotToken || (next == .ColonToken && peekKind(offset + 2) == .CloseBracketToken)
+            return next == .DotDotToken || (next == .ColonToken && peekKind(offset + 2) == .CloseBracketToken && endsElementType(offset - 1))
         }
 
         if kind == .QuestionToken || kind == .QuestionQuestionToken {
@@ -1498,7 +1517,7 @@ public final class Parser {
 
     fn parsePrimary() -> GreenNode {
         if atCompoundTypeExpression() {
-            return TypeExpressionSyntax.make(type: parseType(beforeMember: true))
+            return TypeExpressionSyntax.make(type: parseCompoundTypeExpression())
         }
 
         let kind = currentKind

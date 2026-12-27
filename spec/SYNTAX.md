@@ -314,6 +314,8 @@ T[8]                // exactly 8, its elements inline where the array is;
 T[..64]             // room for 64 inline, growing and shrinking within it
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
 T[:]                // slice view
+                    // (the '?' of 'T?[]' and 'T?[:]' touches its type:
+                    // 'c ? [] : a' is a conditional)
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
 (A, B, C)           // tuple
 (label: A, b: B)    // labeled tuple

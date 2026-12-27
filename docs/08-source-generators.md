@@ -141,9 +141,12 @@ A doc example's code is the body of a test function (`sable test --doc`), so
 what it declares is local, and a local declaration is given to no generator
 (S3093). A declaration with a generator's attribute that has its lines to
 itself in an example is the exception: it is lifted out of the example's
-test to the top level of the example's module, on the lines it was written
-on, and given to the declaration generators as a test file's would be. A
-package generator, run over the package's own files, is not given it, and
+test to the top level of a module, on the lines it was written on, and given
+to the declaration generators as a test file's would be. The example is then a
+module of its own, which imports the one documented: two examples may each
+declare an `Order`, and such an example sees what is `public` and what is
+`package`, as its reader does, where any other sees the module's internal
+declarations too. A package generator, run over the package's own files, is not given it, and
 is not run again for the examples.
 
 If two generators visible to one package share a name, that is an error

@@ -151,6 +151,12 @@ If two generators visible to one package share a name, that is an error
 attribute (`derive`, `inline`, `test`, and the others in SYNTAX.md §22),
 because the attribute would then mean two things.
 
+A library generator may be compiled with files of the library as well as its
+own, where both read the same text: `@localizable` reads Fluent files with the
+reader the program has (`FluentParser.sb` of Sable.Localization), so that a
+file one takes the other does. `LibraryGenerators.shared` names them. They
+import nothing, and are held to §8.5's rules as any file of a generator is.
+
 ## 8.3 What a generator is given
 
 `Sable.Generators` describes each declaration as plain data. It is a value,

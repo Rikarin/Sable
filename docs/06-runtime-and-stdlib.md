@@ -5684,8 +5684,8 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   there or a missing argument does not compile; a translation's message,
   attribute or variable the default locale does not have, a reference to
   what its locale lacks, a function other than `NUMBER` and a file that is
-  not Fluent are the generator's errors. The generator reads Fluent with a
-  scanner of its own, as a generator imports no other module (docs/08 §8.5).
+  not Fluent are the generator's errors. The generator is compiled with the
+  library's reader of Fluent (docs/08 §8.2), so a file that builds loads.
 - **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
   middleware for a Sable.Web application, in a module of its own,
   Sable.Web.Localization, so that a program that translates its messages

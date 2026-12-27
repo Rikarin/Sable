@@ -70,16 +70,16 @@ extension StringProtocol {
     /// assert("hello".paddedStart(toWidth: 3) == "hello")
     /// ```
     public fn paddedStart(toWidth width: Int, with fill: Char = ' ') -> String {
-        let missing = width - self.count
-        return missing <= 0 ? self.toString() : String.fromChar(fill).repeated(missing) + self.toString()
+        let count = self.count
+        return width <= count ? self.toString() : self.asSubstring.padded(before: width - count, after: 0, fill)
     }
 
     /// The text with the fill after it, as many times as make it 'width'
     /// characters (scalars) long, as a String; a text that long already, as
     /// it is.
     public fn paddedEnd(toWidth width: Int, with fill: Char = ' ') -> String {
-        let missing = width - self.count
-        return missing <= 0 ? self.toString() : self.toString() + String.fromChar(fill).repeated(missing)
+        let count = self.count
+        return width <= count ? self.toString() : self.asSubstring.padded(before: 0, after: width - count, fill)
     }
 
     /// The text, 'times' times over, as a String; empty for none, or fewer.
@@ -88,33 +88,87 @@ extension StringProtocol {
     /// assert("ab".repeated(3) == "ababab")
     /// ```
     public fn repeated(_ times: Int) -> String {
-        let piece = self.toString()
-        var copies: String[] = []
-        var i = 0
-        while i < times {
-            copies.append(piece)
-            i = i + 1
+        let text = self.asSubstring
+        let unit = text.utf8Count
+        if times <= 1 || unit == 0 {
+            return times <= 0 ? "" : self.toString()
         }
 
-        return Runtime.joinStrings(copies, "")
+        let length = unit * times
+        unsafe {
+            let buffer = StringBuffer.allocate(capacity: length)
+            buffer.store(utf8: text.base, from: text.start, to: text.end, at: 0)
+            buffer.repeat(from: 0, unit, to: length)
+            return buffer.finish(count: length, scalars: text.count * times)
+        }
     }
 
     /// The text's scalars in reverse order, as a String.
     public fn reversed() -> String {
         let text = self.asSubstring
-        var scalars: String[] = []
-        var offset = text.end
-        while offset > text.start {
-            let previous = text.base.offsetBefore(offset)
-            scalars.append(text.base.utf8Slice(previous, offset))
-            offset = previous
-        }
+        let base = text.base
+        let start = text.start
+        unsafe {
+            // Written from the first byte on, each scalar as a word: what of it
+            // is past the scalar is written over next.
+            let buffer = StringBuffer.allocate(capacity: text.utf8Count + 8)
+            var offset = text.end
+            var at = 0
+            while offset > start {
+                if offset - start >= 8 {
+                    let word = base.utf8Word(offset - 8)
+                    if (word & 0x8080_8080_8080_8080) == 0 {
+                        buffer.store(word: word.byteSwapped, at: at)
+                        offset -= 8
+                        at += 8
+                        continue
+                    }
+                }
 
-        return Runtime.joinStrings(scalars, "")
+                let previous = base.offsetBefore(offset)
+                buffer.store(word: base.utf8Window(previous), at: at)
+                at += offset - previous
+                offset = previous
+            }
+
+            return buffer.finish(count: at, scalars: text.count)
+        }
+    }
+}
+
+extension StringBuffer {
+    /// The 'unit' bytes that are there from an offset, again and again up to
+    /// another offset: twice as many copied each time.
+    unsafe fn repeat(from start: Int, _ unit: Int, to end: Int) {
+        precondition(start >= 0 && unit > 0 && start + unit <= end && end <= capacity)
+        var filled = unit
+        while start + filled < end {
+            let left = end - start - filled
+            let more = left < filled ? left : filled
+            RawMemory.copy(to: address + start + filled, from: address + start, more)
+            filled += more
+        }
     }
 }
 
 extension Substring {
+    /// The text with so many of the fill before it and after it, one of them
+    /// none, in one string.
+    fn padded(before: Int, after: Int, _ fill: Char) -> String {
+        let code = fill.codePoint
+        let width = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+        let filled = (before + after) * width
+        let length = filled + utf8Count
+        let from = before > 0 ? 0 : utf8Count
+        unsafe {
+            let buffer = StringBuffer.allocate(capacity: length + 8)
+            buffer.store(word: code < 0x80 ? U64(code) : U64(utf8Encoding(code)), at: from)
+            buffer.repeat(from: from, width, to: from + filled)
+            buffer.store(utf8: base, from: start, to: end, at: before > 0 ? filled : 0)
+            return buffer.finish(count: length, scalars: count + before + after)
+        }
+    }
+
     /// Where the first character the test refuses starts; the end when it
     /// accepts them all.
     fn firstOffset(notMatching test: (Char) -> Bool) -> Int {

@@ -103,6 +103,94 @@ fn theVisitorAndTheRewriterGoIntoStructuredTrivia() {
     assertEqual(again.rewritten(plain).fullText, "x = Y; # c\n")
 }
 
+// A tree of two directives, '#a;' and '#b;' before 'x' and before 'y': each a
+// name and a ';' in structured trivia.
+fn directives() -> SyntaxNode {
+    fn directive(_ name: String) -> GreenNode {
+        let tree = PrintSyntax.make(value: ReferenceSyntax.make(name: word(name)))
+        return .trivia(CalcKind.Comment.raw, structure: tree.replacing(slot: 0, with: .token(CalcKind.PrintKeyword.raw, "#")))
+    }
+
+    let x = GreenNode.token(CalcKind.Name.raw, "x", leading: [directive("a"), space("\n")])
+    let y = GreenNode.token(CalcKind.Name.raw, "y", leading: [space("\n"), directive("b"), space("\n")])
+    let first = AssignmentSyntax.make(name: x, value: LiteralSyntax.make(value: .token(CalcKind.Number.raw, "1")))
+    let second = AssignmentSyntax.make(name: y, value: LiteralSyntax.make(value: .token(CalcKind.Number.raw, "2")))
+    return SyntaxNode(ProgramSyntax.make(statements: .list([first, second])))
+}
+
+// The names in the directives.
+fn directiveNames(_ root: SyntaxNode) -> SyntaxNode[] {
+    return root.descendantTrivia().flatMap({ $0.structure?.descendantNodes().filter({ $0.kind == CalcKind.Reference.raw }) ?? [] }).toArray()
+}
+
+@test
+fn editsReachIntoStructuredTrivia() {
+    let root = directives()
+    assertEqual(root.fullText, "#a;\nx=1;\n#b;\ny=2;")
+    let names = directiveNames(root)
+    assertEqual(names.map({ $0.text }), ["a", "b"])
+    // A node, with one outside them.
+    let two = require(root.descendantNodes().first(where: { $0.text == "2" }))
+    let made = root.replacing(nodes: [two, names[1]], with: { (old, _) in ReferenceSyntax.make(name: word(old.text + "0")) })
+    assertEqual(made.fullText, "#a;\nx=1;\n#b0;\ny=20;")
+    // The directive not edited is shared.
+    expect(require(made.trivia(at: 0)).green === require(root.trivia(at: 0)).green)
+    // A token.
+    let token = require(names[0].firstToken)
+    assertEqual(root.replacing(tokens: [token], with: { (_, _) in word("c") }).fullText, "#c;\nx=1;\n#b;\ny=2;")
+    // Taken out of the directive, and the directive with its tree.
+    assertEqual(root.removing([names[0]]).fullText, "#;\nx=1;\n#b;\ny=2;")
+    assertEqual(root.removing([names[0].root]).fullText, "\nx=1;\n#b;\ny=2;")
+}
+
+@test
+fn triviaInStructuredTriviaIsReplaced() {
+    let inner = GreenNode.trivia(CalcKind.Comment.raw, structure: ReferenceSyntax.make(name: .token(CalcKind.Name.raw, "#doc", leading: [space()])))
+    let root = SyntaxNode(ReferenceSyntax.make(name: .token(CalcKind.Name.raw, "x", leading: [inner, space("\n")])))
+    let spaces = root.descendantTrivia(intoTrivia: true).filter({ $0.kind == CalcKind.Space.raw })
+    assertEqual(spaces.count, 2)
+    assertEqual(root.replacing(trivia: spaces, with: { _ in space("_") }).fullText, "_#doc_x")
+    // Of two pieces at one place, one of no width, each is replaced.
+    let elastic = GreenNode.trivia(CalcKind.Space.raw, "", elastic: true)
+    let two = SyntaxNode(ReferenceSyntax.make(name: .token(CalcKind.Name.raw, "x", leading: [elastic, space()])))
+    assertEqual(two.replacing(trivia: two.descendantTrivia().toArray(), with: { _ in space("_") }).fullText, "__x")
+}
+
+@test
+fn annotationsAreFoundInStructuredTrivia() {
+    let mark = SyntaxAnnotation("Here")
+    let root = directives()
+    let names = directiveNames(root)
+    let withNode = root.replacing(nodes: [names[1]], with: { (_, made) in made.withAnnotations([mark]) })
+    assertEqual(withNode.annotatedNodes(mark).map({ $0.text }), ["b"])
+    assertEqual(require(withNode.annotatedNodes(mark).first).position, names[1].position)
+    let withToken = root.replacing(tokens: [require(names[0].firstToken)], with: { (_, made) in made.withAnnotations([mark]) })
+    assertEqual(withToken.annotatedTokens(mark).map({ $0.text }), ["a"])
+    // One on the trivia itself stays as its tree is edited.
+    let comment = require(root.trivia(at: 0))
+    let marked = root.replacing(trivia: [comment], with: { $0.green.withAnnotations([mark]) })
+    let edited = marked.replacing(nodes: [directiveNames(marked)[0]], with: { (_, _) in ReferenceSyntax.make(name: word("c")) })
+    assertEqual(edited.fullText, "#c;\nx=1;\n#b;\ny=2;")
+    expect(require(edited.trivia(at: 0)).green.hasAnnotation(mark))
+}
+
+@test
+fn nodesInStructuredTriviaAreTracked() {
+    let root = directives()
+    let names = directiveNames(root)
+    let tracked = root.tracking(names)
+    let first = require(tracked.descendantNodes().first(where: { $0.kind == CalcKind.Assignment.raw }))
+    let edited = tracked.inserting([PrintSyntax.make(value: LiteralSyntax.make(value: .token(CalcKind.Number.raw, "0")))], before: first)
+    assertEqual(edited.fullText, "print0;#a;\nx=1;\n#b;\ny=2;")
+    for name in names {
+        assertEqual(edited.currentNodes(of: name).map({ $0.text }), [name.text])
+    }
+
+    let gone = edited.removing([require(edited.currentNode(of: names[1]))])
+    assertEqual(gone.fullText, "print0;#a;\nx=1;\n#;\ny=2;")
+    expect(gone.currentNode(of: names[1]) == none && gone.currentNode(of: names[0]) != none)
+}
+
 struct CalcLayout: SyntaxLayout {
     var spaceKind: U16 => CalcKind.Space.raw
     var lineBreakKind: U16 => CalcKind.Space.raw

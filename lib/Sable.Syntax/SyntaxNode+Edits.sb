@@ -4,12 +4,14 @@ module Sable.Syntax
 // (annotations, tracking): Roslyn's ReplaceNodes, InsertNodesBefore,
 // RemoveNodes, TrackNodes and GetCurrentNode. Each gives this node made again
 // in its new tree, as SyntaxNode.replacing does: the nodes on a path to a
-// change are made again, the rest shared.
+// change are made again, the rest shared. What is edited may be in the tree
+// of structured trivia: that is made again in its trivia's place.
 
 extension SyntaxNode {
     /// The nodes' replacements, each given the node and it with what is in it
     /// already replaced (a node under another replaced is replaced first),
-    /// none taking it out of its list or slot.
+    /// none taking it out of its list or slot, or, where it is the tree of
+    /// structured trivia, the trivia out.
     ///
     /// ```sable
     /// fn word(_ text: String) -> GreenNode => .node(21, [GreenNode.token(1, text)])
@@ -277,12 +279,14 @@ extension SyntaxNode {
     public var annotations: SyntaxAnnotation[] => green.annotations
 
     /// The nodes in it, itself among them, that have the annotation, in
-    /// order: only the nodes that contain one are gone into.
+    /// order, those in the trees of structured trivia too: only the nodes
+    /// that contain one are gone into.
     public fn annotatedNodes(_ annotation: SyntaxAnnotation) -> SyntaxNode[] {
-        return descendantNodesAndSelf(descendInto: { $0.green.containsAnnotations }).filter({ $0.green.hasAnnotation(annotation) })
+        return descendantNodesAndSelf(descendInto: { $0.green.containsAnnotations }, intoTrivia: true).filter({ $0.green.hasAnnotation(annotation) })
     }
 
-    /// The tokens in it that have the annotation, in order.
+    /// The tokens in it that have the annotation, in order, those in the
+    /// trees of structured trivia too.
     ///
     /// ```sable
     /// let mark = SyntaxAnnotation("Here")
@@ -290,7 +294,7 @@ extension SyntaxNode {
     /// assert(root.annotatedTokens(mark).map({ $0.text }) == ["b"])
     /// ```
     public fn annotatedTokens(_ annotation: SyntaxAnnotation) -> SyntaxToken[] {
-        return descendantTokens(descendInto: { $0.green.containsAnnotations }).filter({ $0.green.hasAnnotation(annotation) })
+        return descendantTokens(descendInto: { $0.green.containsAnnotations }, intoTrivia: true).filter({ $0.green.hasAnnotation(annotation) })
     }
 
     /// The tree with the nodes marked so that each is found again after
@@ -349,7 +353,10 @@ public enum SyntaxRemoveOptions {
 struct SyntaxEditor: SyntaxRewriter {
     var nodes: [SyntaxNode: Int] = [:]
     var tokens: [SyntaxToken: Int] = [:]
-    var trivia: [Int: GreenNode] = [:]
+
+    // By where it starts: a piece of no width, or structured trivia and the
+    // first trivia in it, start where another does.
+    var trivia: [Int: GreenNode[]] = [:]
     var before: [SyntaxToken: GreenNode[]] = [:]
     var after: [SyntaxToken: GreenNode[]] = [:]
     var onNode: ((SyntaxNode, GreenNode) -> GreenNode?)? = none
@@ -370,7 +377,7 @@ struct SyntaxEditor: SyntaxRewriter {
     }
 
     mutating fn add(_ piece: SyntaxTrivia) {
-        trivia[piece.position] = piece.green
+        trivia[piece.position, default: []].append(piece.green)
         spans.append(piece.span)
     }
 
@@ -431,7 +438,7 @@ struct SyntaxEditor: SyntaxRewriter {
 
     mutating fn rewrite(token: SyntaxToken) -> GreenNode? {
         var made = token.green
-        if !trivia.isEmpty && reaches(token.fullSpan) {
+        if (!trivia.isEmpty || made.containsStructuredTrivia) && reaches(token.fullSpan) {
             made = rewriteTrivia(of: token)
         }
 
@@ -457,14 +464,23 @@ struct SyntaxEditor: SyntaxRewriter {
     }
 
     mutating fn rewrite(trivia piece: SyntaxTrivia) -> GreenNode? {
-        if let old = trivia[piece.position] {
-            if old === piece.green {
+        if let targets = trivia[piece.position] {
+            if targets.contains(where: { $0 === piece.green }) {
                 if let replace = onTrivia {
                     return replace(piece)
                 }
             }
         }
 
-        return piece.green
+        guard let tree = piece.structure else {
+            return piece.green
+        }
+
+        if !reaches(piece.span) {
+            return piece.green
+        }
+
+        // The tree of it taken out takes it out.
+        return rewrite(tree).map({ piece.green.withStructure($0) })
     }
 }

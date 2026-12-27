@@ -6690,6 +6690,11 @@ table is indexed by a secret anywhere.
   hashed — the array has its whole room from the start, as one that grows
   frees what it outgrew with the secret in it, and is zeroed after, by an
   error's way out too (`secretArray`, `zeroing`; `AsnWriter`'s `capacity`).
+  A stream hashed or authenticated is read into a buffer that is zeroed, but
+  what its reader keeps is the reader's: a `Reader` fills the buffer itself,
+  while an `AsyncReader` that has only `read(upTo:)` has its arrays freed as
+  they are (zeroing them would cost every plain read of 64 KiB a third more
+  cycles, #6452).
   Registers and stack slots are not wiped, and a secret given out as an
   array or a String, or come from a String, is the caller's.
 - **Constant time.** No algorithm branches on, or indexes by, a secret,

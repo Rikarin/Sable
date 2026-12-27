@@ -1175,8 +1175,9 @@ a stack that may be 256 KiB. The heap's kinds hold any number.
 ### Views of a slice's bytes
 
 A value that is its bytes alone — `PlainData`: the integers and the floats,
-a struct of them with no padding and no deinit, an inline array of one; not
-a Bool, a Char, a tag, a reference or a buffer — may be seen as another such
+a struct of them with no padding and no deinit, an inline array of one, a
+`SIMD` vector of them but of three lanes, which has the room of four; not
+a Bool, a Char, a `SIMDMask`, a tag, a reference or a buffer — may be seen as another such
 type's, a run of one as a run of the other. `points.reinterpreted(as:
 F32.self)` of a `Vector3[:]` is an `F32[:]` of the same buffer, three for
 each point, and `points.bytes` its `U8[:]`: a slice, the buffer held as any

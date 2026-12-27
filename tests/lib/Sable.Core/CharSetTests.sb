@@ -60,3 +60,105 @@ fn searchingForAnyOfTheSet() {
     expect("éèê".firstIndex(of: CharSet.asciiLetters) == none, "ASCII sets pass over other scalars")
     assertEqual("x = 1".firstIndex(of: CharSet.asciiDigits)!.utf8Offset, 4)
 }
+
+// #3173: ranges in any order, repeated, over one another and side by side, make
+// the set that asking each of them does.
+@test
+fn rangesInAnyOrderMakeOneSet() {
+    let bounds = Gen.number(in: 0x70...0xB0).array(count: 0...12)
+    forAll(bounds, bounds, cases: 300) { first, second in
+        var left = CharSet("")
+        var right = CharSet("")
+        var wanted = Bool[](repeating: false, count: 0x100)
+        for (codes, isLeft) in [(first, true), (second, false)] {
+            var i = 0
+            while i + 1 < codes.count {
+                let low = codes[i] < codes[i + 1] ? codes[i] : codes[i + 1]
+                let high = codes[i] + codes[i + 1] - low
+                if isLeft {
+                    left.insert(from: Char.fromCodePoint(low)!, through: Char.fromCodePoint(high)!)
+                } else {
+                    right.insert(from: Char.fromCodePoint(low)!, through: Char.fromCodePoint(high)!)
+                }
+
+                for code in low...high {
+                    wanted[code] = true
+                }
+
+                i += 2
+            }
+        }
+
+        let both = left.union(right)
+        for code in 0..<0x100 {
+            let character = Char.fromCodePoint(code)!
+            expect(both.contains(character) == wanted[code] && (left.contains(character) || right.contains(character)) == wanted[code], "\(code)")
+        }
+    }
+}
+
+@test
+fn touchingRangesAndRepeatedCharactersAreOneRange() {
+    // The room a set takes tells: one range is one small array.
+    let one = bytesMade(() => { _ = CharSet("é") })
+    expect(bytesMade(() => { _ = blackBox(CharSet("é".repeated(8)).contains('é')) }) <= one + "é".repeated(8).utf8Count + 200)
+    let whole = CharSet.range('\u{100}', '\u{4FF}')
+    var pieces = CharSet("")
+    for code in [0x300, 0x100, 0x200, 0x400, 0x180] {
+        pieces.insert(from: Char.fromCodePoint(code)!, through: Char.fromCodePoint(code + 0xFF)!)
+    }
+
+    var again = pieces
+    let made = allocations(during: () => {
+        for _ in 0..<1000 {
+            again.insert('\u{250}')
+            again.insert(from: '\u{100}', through: '\u{4FF}')
+            again = again.union(whole)
+        }
+    })
+
+    expect(made <= 3000, "\(made)")
+    for code in 0xF0...0x510 {
+        let character = Char.fromCodePoint(code)!
+        expect(again.contains(character) == whole.contains(character) && pieces.contains(character) == whole.contains(character), "\(code)")
+    }
+
+    // A thousand unions of the same take a thousand small arrays, not each
+    // the last one's and more.
+    let bytes = bytesMade(() => {
+        var all = pieces
+        for _ in 0..<1000 {
+            all = all.union(whole)
+        }
+
+        _ = blackBox(all.contains('a'))
+    })
+
+    expect(bytes < 200_000, "\(bytes)")
+}
+
+fn bytesMade(_ body: () -> Void) -> Int {
+    Runtime.countMemory(true)
+    let before = Runtime.memoryStatistic(7)
+    body()
+    let after = Runtime.memoryStatistic(7)
+    Runtime.countMemory(false)
+    return after - before
+}
+
+@test
+fn aSetOfManyWideCharactersHasEachOfThem() {
+    var text = ""
+    for i in 0..<2000 {
+        text = text + String.fromChar(Char.fromCodePoint(0x4E00 + (i * 7919 % 2000) * 3)!)
+    }
+
+    let set = CharSet(text)
+    for code in 0x4DF0..<0x4E00 + 6010 {
+        expect(set.contains(Char.fromCodePoint(code)!) == (code >= 0x4E00 && code < 0x4E00 + 6000 && (code - 0x4E00) % 3 == 0), "\(code)")
+    }
+
+    let last = Char.fromCodePoint(0x4E00 + 1999 * 3)!
+    assertEqual("ab→中\(last)".firstIndex(of: set)!.utf8Offset, 5)
+    assertEqual("\u{4E01}\u{4E02}\(last)".firstIndex(of: set)!.utf8Offset, 6)
+}

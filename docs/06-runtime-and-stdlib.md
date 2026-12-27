@@ -2869,6 +2869,17 @@ name.
 | `BitSet` | a set of small integers, a bit each, ranges of them added and removed a word at a time |
 | `WeakKeyDictionary` | values for objects that the table does not keep alive |
 
+Each is a value, as an array and a dictionary are: a copy is its own, made
+as the first of the two changes (copy-on-write), so a collection held in one
+place is changed where it is. Only a `var` changes, what a function is to
+change it is given `inout`, and what several places are to share is a field
+of a class of the program's. A collection is `Sendable` where what it holds
+is; a `PriorityQueue` keeps its ordering, so a closure that gives one is
+`@Sendable`. A change from inside another of the same collection, by a
+closure it calls, is an overlapping access, as it is of an array (docs/02
+"Exclusivity"): refused where it is seen, else a panic in a debug build. An
+optimized build does not look, and what the closure changed is lost.
+
 Keys told apart other than by their own equality — .NET's
 `IEqualityComparer`, Rust's `BuildHasher` — are Swift's way here: the key's
 own `Hashable` conformance says how, on a small key type of the program's

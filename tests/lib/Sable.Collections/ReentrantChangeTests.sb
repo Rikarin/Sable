@@ -18,7 +18,7 @@ struct Notes {
 final class Owner { }
 
 final class Collections {
-    let deque: Deque<Notes> = Deque([Notes(), Notes()])
+    var deque: Deque<Notes> = Deque([Notes(), Notes()])
     var small = SmallVec<Notes, 4>()
     var sorted: SortedDictionary<Int, Notes> = SortedDictionary()
     var ordered: OrderedDictionary<Int, Notes> = OrderedDictionary([(1000, Notes()), (1001, Notes())])
@@ -32,6 +32,16 @@ final class Collections {
         sorted[1001] = Notes()
         weakly[owners[100]] = Notes()
         weakly[owners[101]] = Notes()
+    }
+
+    fn addDeque() {
+        for _ in 0..<100 {
+            deque.append(Notes())
+        }
+    }
+
+    fn clearDeque() {
+        deque.removeAll()
     }
 
     fn addSmall() {
@@ -68,7 +78,7 @@ final class Collections {
 @test
 fn theOthersHaveWhatWasAddedAndTheChange() {
     let c = Collections()
-    c.deque[0].note({ (0..<100).forEach { _ in c.deque.append(Notes()) } })
+    c.deque[0].note({ c.addDeque() })
     expect(c.deque.count == 102 && c.deque[0].lines == [1])
     expect(c.deque.filter({ !$0.lines.isEmpty }).count == 1)
 
@@ -91,4 +101,93 @@ fn theOthersHaveWhatWasAddedAndTheChange() {
     c.weakly[c.owners[100]]!.note({ c.addWeak() })
     expect(c.weakly.count == 102 && c.weakly[c.owners[100]]!.lines == [1])
     expect(c.owners.allSatisfy({ c.weakly[$0] != none }))
+}
+
+/// What an object holds, changed from inside a change of all of it: the
+/// numbers from 0 to 19 in each.
+final class Numbers {
+    var set: OrderedSet<Int> = OrderedSet(0..<20)
+    var map: OrderedDictionary<Int, Int> = OrderedDictionary((0..<20).map { ($0, $0) })
+    var deque: Deque<Int> = Deque(0..<20)
+    var queue: PriorityQueue<Int> = PriorityQueue(0..<20)
+
+    /// Adds many to each, takes some of each, or clears them.
+    fn change(_ how: String) {
+        match how {
+            case "add" => {
+                set.append(contentsOf: 100..<140)
+                deque.append(contentsOf: 100..<140)
+                queue.push(contentsOf: 100..<140)
+                for i in 100..<140 {
+                    map[i] = i
+                }
+            }
+            case "take" => {
+                set.remove(at: 0)
+                map.remove(at: 0)
+                deque.removeFirst(2)
+                _ = queue.pop()
+            }
+            default => {
+                set.removeAll()
+                map.removeAll()
+                deque.removeAll()
+                queue.removeAll()
+            }
+        }
+    }
+}
+
+// The one change is an access of the field that lasts until it is done, so
+// another of it from inside is caught, as it is of an array, a dictionary and
+// a set (docs/02, "Exclusivity"). It was made, or lost, in silence.
+@test(arguments: ["add", "take", "clear"], leaks: "a caught panic leaks what its calls held")
+fn aCollectionChangedByWhatItAsksTraps(_ how: String) {
+    let ways: (String, (Numbers, () -> Void) -> Void)[] = [
+        ("OrderedSet.retain", (n, act) => n.set.retain(where: { x in keeps(x, act) })),
+        ("OrderedSet.sort", (n, act) => n.set.sort(by: { a, b in keeps(a + b, act) })),
+        ("OrderedDictionary.retain", (n, act) => n.map.retain(where: { x, _ in keeps(x, act) })),
+        ("OrderedDictionary.sort", (n, act) => n.map.sort(by: { a, b in keeps(a.0 + b.0, act) })),
+        ("OrderedDictionary.modify", (n, act) => {
+            n.map.modify(3) { x in x += keeps(x, act) ? 1 : 0 }
+        }),
+        ("OrderedDictionary.orInsertWith", (n, act) => {
+            _ = n.map.orInsertWith(50) { keeps(3, act) ? 1 : 0 }
+        }),
+        ("Deque.retain", (n, act) => n.deque.retain(where: { x in keeps(x, act) })),
+        ("PriorityQueue.retain", (n, act) => n.queue.retain(where: { x in keeps(x, act) })),
+        ("PriorityQueue.remove", (n, act) => {
+            n.queue.remove(where: { x in !keeps(x, act) && x == 5 })
+        }),
+        ("PriorityQueue.update", (n, act) => {
+            _ = n.queue.update(where: { x in !keeps(x, act) && x == 5 }, to: 50)
+        }),
+    ]
+
+    for (name, way) in ways {
+        let numbers = Numbers()
+        let said = Runtime.catchPanic { way(numbers, () => numbers.change(how)) }
+        expect(said.first?.contains("overlapping accesses") ?? false, "\(name): \(said)")
+    }
+}
+
+/// Whether the number is even; asked of 3, it acts.
+fn keeps(_ x: Int, _ act: () -> Void) -> Bool {
+    if x == 3 {
+        act()
+    }
+
+    return x % 2 == 0
+}
+
+// An element changed by what may reach its deque is read, changed and set
+// where it was: what was appended meanwhile stays, and a place that is gone
+// traps.
+@test(leaks: "a caught panic leaks what its calls held")
+fn anElementOfADequeThatIsClearedAsItChangesTraps() {
+    let c = Collections()
+    c.deque[0].note({ c.addDeque() })
+    expect(c.deque.count > 100 && c.deque[0].lines.count > 0)
+    let said = Runtime.catchPanic { c.deque[0].note({ c.clearDeque() }) }
+    expect(said.first == "array index out of range", "\(said)")
 }

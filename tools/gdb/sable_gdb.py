@@ -78,10 +78,9 @@ VALUE_LIMIT = 256
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = r"^Sable\.Core\.Dictionary<.*>$"
 
-# What the types of Sable.Collections are called, and which of them are
-# structs: the others are classes, whose objects say what they are.
+# What the types of Sable.Collections are called: each is a struct.
 COLLECTIONS = "Sable.Collections."
-STRUCT_COLLECTIONS = r"^Sable\.Collections\.(BitSet|(Set|SmallVec|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
+STRUCT_COLLECTIONS = r"^Sable\.Collections\.(BitSet|(Set|Deque|SmallVec|PriorityQueue|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
 
 
 # ---------------------------------------------------------------------------
@@ -918,12 +917,6 @@ class Collection(object):
 def _collection(value):
     """What a value holds that is one of the collections; None for any other."""
     name = _canonical_name(value)
-    if name.endswith("$ref"):
-        address = _object_address(value)
-        name = _metadata_name(address) if address else None
-        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
-        reference = _reference_of_type(address) if read is not None and _object_info(address) is not None else None
-        return read(reference["$object"].dereference()) if reference is not None else None
     read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
     return read(value) if read is not None else None
 
@@ -1478,8 +1471,6 @@ def lookup(value):
     for name in names:
         for regex, printer in PRINTERS:
             if name and regex.search(name):
-                if printer is ObjectPrinter and _collection(value) is not None:
-                    return CollectionPrinter(value)
                 if printer is OptionalPrinter:
                     # One that holds what has elements shows them.
                     case, payload = _active_case(value)

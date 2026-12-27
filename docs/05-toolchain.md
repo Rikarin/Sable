@@ -1417,7 +1417,11 @@ let manifest = Package {
   functions. As it is loaded, a constructor starts the runtime, takes the
   process's arguments (where the C library passes them to constructors:
   Apple's and glibc) and gives its globals their initial values; the runtime
-  destroys them as the process exits, before its leak check. On Windows it
+  destroys them as the process exits, before its leak check. A dynamic
+  library cannot be unloaded: it stays loaded once opened, and `dlclose` or
+  `FreeLibrary` of it does nothing, as its handler of faults and the threads
+  that run its tasks are the process's until that ends (#4269). Opened again,
+  it is the same one, its globals as they were. On Windows it
   is compiled for the DLL C runtime, as `/MD` is, and a static library also
   holds compiler-rt's builtins, which Microsoft's toolchain lacks. A single file
   is built so by `sable build file.sb --emit staticlib` (or `dylib`). A

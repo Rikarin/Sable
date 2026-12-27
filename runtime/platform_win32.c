@@ -650,7 +650,16 @@ static void *watch_stack(void) {
     return NULL;
 }
 
+// A library that has the runtime in it stays loaded once opened, though its
+// program frees it (#4269): the handler here and the pool's threads run its
+// code until the process ends. The program itself is not affected.
+static void stay_loaded(void) {
+    HMODULE pinned = NULL;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(void *)on_exception, &pinned);
+}
+
 static void platform_start(void) {
+    stay_loaded();
     streams_start();
     watch_stack();
     AddVectoredExceptionHandler(1, on_exception);

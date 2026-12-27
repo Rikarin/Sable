@@ -237,6 +237,53 @@ fn data(_ rows: U8[]) -> U8[] => chunk("IDAT", Zlib.compress(rows))
 
 fn iend() -> U8[] => chunk("IEND", [])
 
+/// The chunk with its CRC one bit off.
+fn damaged(_ chunk: U8[]) -> U8[] {
+    var bytes = chunk
+    bytes[bytes.count - 1] ^= 1
+    return bytes
+}
+
+@test
+fn pngPassesOverWhatIsNotItsPixels() throws(ImageError) {
+    let row = data([0, 7])
+    let gray = Rgba8(r: 7, g: 7, b: 7)
+    let long = Zlib.compress(U8[](repeating: 0, count: 200000))
+    let half = Zlib.compress([0, 7])
+    var followed = half
+    followed.append(0)
+    let read = [
+        // One byte more in the stream, very many, and one after its end.
+        (png([ihdr(1, 1), data([0, 7, 7]), iend()]), gray),
+        (png([ihdr(1, 1), chunk("IDAT", long), iend()]), Rgba8(r: 0, g: 0, b: 0)),
+        (png([ihdr(1, 1), chunk("IDAT", followed), iend()]), gray),
+        (png([ihdr(1, 1), chunk("IDAT", half), chunk("IDAT", [0]), iend()]), gray),
+        // Ancillary chunks of a wrong CRC, known and unknown.
+        (png([ihdr(1, 1), damaged(chunk("tEXt", [0x61, 0, 0x62])), row, iend()]), gray),
+        (png([ihdr(1, 1), damaged(chunk("tRNS", [0, 7])), row, damaged(chunk("quUx", [])), iend()]), gray),
+        // Transparency that does not fit.
+        (png([ihdr(1, 1), chunk("tRNS", [1]), row, iend()]), gray),
+        (png([ihdr(1, 1, color: 2), chunk("tRNS", [1]), data([0, 1, 2, 3]), iend()]), Rgba8(r: 1, g: 2, b: 3)),
+        (png([ihdr(1, 1, color: 6), chunk("tRNS", [1]), data([0, 1, 2, 3, 4]), iend()]), Rgba8(r: 1, g: 2, b: 3, a: 4)),
+        (png([ihdr(1, 1, color: 3), chunk("PLTE", [1, 2, 3]), chunk("tRNS", [1, 2]), data([0, 0]), iend()]), Rgba8(r: 1, g: 2, b: 3)),
+    ]
+    for (index, (bytes, pixel)) in read.enumerated() {
+        expect((try Png.decode(bytes) as Image<Rgba8>)[0, 0] == pixel, "the file \(index)")
+    }
+}
+
+@test
+fn pngsOfDamagedPixelsAreRefusedWhateverFollows() {
+    // The stream's checksum is wrong, though the chunk's CRC is right: with
+    // the row alone, with a byte more in the stream, and with one after it.
+    for (rows, after) in [([0, 7], []), ([0, 7, 7], []), ([0, 7], [0])] as (U8[], U8[])[] {
+        var stream = Zlib.compress(rows)
+        stream[stream.count - 1] ^= 1
+        stream.append(contentsOf: after)
+        expectThrows(ImageError.self) { _ = try Png.decode(png([ihdr(1, 1), chunk("IDAT", stream), iend()])) as Image<Rgba8> }
+    }
+}
+
 @test
 fn pngRefusesBrokenStructure() {
     let row = data([0, 7])
@@ -255,14 +302,14 @@ fn pngRefusesBrokenStructure() {
         (png([chunk("IHDR", [0, 0, 0, 1]), row, iend()]), .Corrupt("an IHDR of 4 bytes")),
         (png([ihdr(1, 1), chunk("PLTE", [1, 2, 3]), row, iend()]), .Corrupt("a palette of 3 bytes")),
         (png([ihdr(1, 1, color: 3), chunk("PLTE", [1, 2]), row, iend()]), .Corrupt("a palette of 2 bytes")),
-        (png([ihdr(1, 1, color: 3), chunk("PLTE", [1, 2, 3]), chunk("tRNS", [1, 2]), row, iend()]), .Corrupt("2 alphas for a palette of 1")),
-        (png([ihdr(1, 1), chunk("tRNS", [1]), row, iend()]), .Corrupt("a gray tRNS of 1 bytes")),
-        (png([ihdr(1, 1, color: 2), chunk("tRNS", [1]), row, iend()]), .Corrupt("an RGB tRNS of 1 bytes")),
-        (png([ihdr(1, 1, color: 6), chunk("tRNS", [1]), row, iend()]), .Corrupt("tRNS in an image with alpha")),
         (png([ihdr(1, 1), chunk("CgBI", []), row, iend()]), .Unsupported("the critical chunk CgBI")),
         (png([ihdr(1, 1), data([5, 7]), iend()]), .Corrupt("a row of filter 5")),
         (png([ihdr(1, 1), data([0]), iend()]), .Truncated),
-        (png([ihdr(1, 1), data([0, 7, 7, 7]), iend()]), .Corrupt("more data than the image holds")),
+        (png([damaged(ihdr(1, 1)), row, iend()]), .Corrupt("the CRC of chunk IHDR")),
+        (png([ihdr(1, 1, color: 3), damaged(chunk("PLTE", [1, 2, 3])), row, iend()]), .Corrupt("the CRC of chunk PLTE")),
+        (png([ihdr(1, 1), damaged(row), iend()]), .Corrupt("the CRC of chunk IDAT")),
+        (png([ihdr(1, 1), row, damaged(iend())]), .Corrupt("the CRC of chunk IEND")),
+        (png([damaged(chunk("tEXt", [0x61, 0])), ihdr(1, 1), row, iend()]), .Corrupt("tEXt before IHDR")),
         (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0x63]), iend()]), .Truncated),
         (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0xFF, 0xFF]), iend()]), .Corrupt("the data is corrupt: a block of no known type")),
         (png([ihdr(2, 1, color: 3), chunk("PLTE", [1, 2, 3]), data([0, 0, 1]), iend()]), .Corrupt("color 1 of a palette of 1")),
@@ -390,15 +437,6 @@ fn bmpReadsRunLengths() throws(ImageError) {
     expect(odd.pixels == [L8(value: 1), L8(value: 2), L8(value: 3), L8(value: 3)])
     let info = try ImageInfo.read(bitmap(4, 1, 4, compression: 2, palette: gray4, rows: [0, 1]))
     expect(info == ImageInfo(width: 4, height: 1, format: .Bmp, bitDepth: 4, hasAlpha: false))
-}
-
-fn bytesMade(_ body: () -> Void) -> Int {
-    Runtime.countMemory(true)
-    let before = MemoryStatistics.current().bytesAllocated
-    body()
-    let after = MemoryStatistics.current().bytesAllocated
-    Runtime.countMemory(false)
-    return after - before
 }
 
 @test

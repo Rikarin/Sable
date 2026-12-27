@@ -1095,7 +1095,9 @@ public open class Document: Serializable, Equatable {
   `subscript(index: Int)` for `subscript(i: Int)`, unless the base class has
   several that only the names tell apart. An `abstract` class may leave any of the three without a body, `abstract
   subscript(i: Int) -> Int { get }`, which each class under it that is not
-  `abstract` has overridden (S3676).
+  `abstract` has overridden (S3676). One that says itself what a subclass is to
+  give, by a body, an accessor's body or a value, is an error at `abstract`
+  (S1016), and so is one that is stored, `abstract var n: Int`.
   A class in another module overrides only what is `open` (S3044). A member the
   class does not see, `private` or internal to another module, is not there to
   override: one of its name is another member, which the base class's code does

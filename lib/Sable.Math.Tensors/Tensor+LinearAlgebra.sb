@@ -52,7 +52,8 @@ extension Tensor where T: BinaryFloatingPoint & ElementaryFunctions {
     /// or in conjugate pairs, ordered by their real parts and then their
     /// imaginary parts, each from the least up; none if the QR steps do not
     /// settle (60 steps for an eigenvalue, which a matrix seldom needs more
-    /// than a few of). Traps unless the tensor is a square matrix.
+    /// than a few of), or an element is infinite or NaN. Traps unless the
+    /// tensor is a square matrix.
     ///
     /// ```sable
     /// // A rotation by a quarter turn: ±i.
@@ -64,14 +65,74 @@ extension Tensor where T: BinaryFloatingPoint & ElementaryFunctions {
     public fn eigenvalues() -> Complex<T>[]? {
         let (n, _, elements) = matrixElements(self, square: true, "the eigenvalues")
         var a = elements
+        if !greatestMagnitude(a).isFinite {
+            return none
+        }
+
+        // By no more than that: what great and small elements make together
+        // is seen once the matrix is balanced.
+        var power = powerIntoRange(a)
+        scale(&a, -power)
         balance(&a, n)
+        // The steps square the elements.
+        let balanced = powerToTakeOut(a)
+        scale(&a, -balanced)
+        power += balanced
         reduceToHessenberg(&a, n)
         guard var values = hessenbergEigenvalues(&a, n) else {
             return none
         }
 
+        if power != 0 {
+            for i in 0..<n {
+                values[i] = Complex(values[i].real.scaled(byPowerOfTwo: power), values[i].imaginary.scaled(byPowerOfTwo: power))
+            }
+        }
+
         values.sort(by: { $0.real < $1.real || ($0.real == $1.real && $0.imaginary < $1.imaginary) })
         return values
+    }
+}
+
+/// The greatest magnitude of the elements; NaN if one is.
+fn greatestMagnitude<T: BinaryFloatingPoint>(_ elements: T[:]) -> T {
+    var greatest = T.zero
+    for x in elements {
+        greatest = greatest.maximum(x.abs())
+    }
+
+    return greatest
+}
+
+/// The power of two to take out of a matrix whose greatest element is at an
+/// end of the float's range, so that a row's sum is within it, and elements
+/// too small to have their precision have it; 0 for any other.
+fn powerIntoRange<T: BinaryFloatingPoint>(_ elements: T[:]) -> Int {
+    let greatest = greatestMagnitude(elements)
+    if !(greatest > T.zero) || !greatest.isFinite {
+        return 0
+    }
+
+    let bias = T.exponentBias
+    return greatest.exponent > bias - 16.min(bias / 4) ? 32.min(bias / 2) : greatest.exponent < -(bias / 2) ? -(bias / 2) : 0
+}
+
+/// The power of two to take out of a matrix before its elements are squared,
+/// as LAPACK does: that of the greatest, where it is far from 1, or 0.
+fn powerToTakeOut<T: BinaryFloatingPoint>(_ elements: T[:]) -> Int {
+    let greatest = greatestMagnitude(elements)
+    return greatest > T.zero && greatest.isFinite && greatest.exponent.abs() > T.exponentBias / 8 ? greatest.exponent : 0
+}
+
+/// The elements times a power of two: exact, but for those that become too
+/// small to count beside the greatest.
+fn scale<T: BinaryFloatingPoint>(_ elements: inout T[], _ power: Int) {
+    if power == 0 {
+        return
+    }
+
+    for i in 0..<elements.count {
+        elements[i] = elements[i].scaled(byPowerOfTwo: power)
     }
 }
 

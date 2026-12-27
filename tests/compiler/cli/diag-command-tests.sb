@@ -458,3 +458,102 @@ import json, sys
 
 events, stacks = (json.load(open(name, encoding="utf-8")) for name in sys.argv[1:])
 print("events:", len(events["traceEvents"]) > 0, "profiles:", len(stacks["profiles"]))
+//=== a-program-counts-only-while-it-is-asked-to
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 120
+// #6476: retains, releases and bytes were counted from the first "counters"
+// to the program's end. Asked for a second here; how long after it the
+// counting ends is the scheduler's, so it is looked for until it has.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    #if os(windows)
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    #else
+    let stream = try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+    #endif
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+/// Whether an array made now is counted.
+fn counts() -> Bool {
+    let before = MemoryStatistics.current().bytesAllocated
+    var numbers: Int[] = []
+    for i in 0..<1000 {
+        numbers.append(i)
+    }
+
+    return numbers.count == 1000 && MemoryStatistics.current().bytesAllocated > before
+}
+
+@main
+fn main() async throws {
+    let without = try await ask("counters uncounted")
+    print(without.contains("memory.live_objects ") && without.contains("tasks.alive ") && without.contains("memory.resident_bytes "))
+    print(without.contains("memory.retains") || without.contains("memory.bytes_allocated"))
+    print("counts: \(counts())")
+    print((try await ask("counters 60")).contains("memory.retains "))
+    print("counts: \(counts())")
+    // Asked again for less, it goes on as long as was asked before.
+    _ = try await ask("counters 1")
+    print("counts: \(counts())")
+}
+
+//=== a-program-counts-no-more-once-nothing-asks
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 120
+// #6476, the end of it; and the counting begun again after that.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    #if os(windows)
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    #else
+    let stream = try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+    #endif
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+/// Whether an array made now is counted.
+fn counts() -> Bool {
+    let before = MemoryStatistics.current().bytesAllocated
+    var numbers: Int[] = []
+    for i in 0..<1000 {
+        numbers.append(i)
+    }
+
+    return numbers.count == 1000 && MemoryStatistics.current().bytesAllocated > before
+}
+
+@main
+fn main() async throws {
+    for _ in 0..<2 {
+        _ = try await ask("counters 1")
+        var tries = 0
+        while counts() && tries < 6000 {
+            tries += 1
+            Thread.sleep(.milliseconds(10))
+        }
+
+        print("counts: \(counts())")
+    }
+
+    _ = try await ask("counters 60")
+    print("counts: \(counts())")
+}

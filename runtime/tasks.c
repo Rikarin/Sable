@@ -5176,6 +5176,18 @@ static void tasks_write(Buffer *out) {
 // tasks queued now, 5 taken from another worker's queue and 6 wakes of the
 // reactor (both counted only so), 7 the reactor's sources in use (sockets,
 // pipes, events), 8 the tasks suspended waiting for one and 9 those asleep.
+int64_t sable_task_statistic(int64_t which);
+
+// Counting begins, or begins again, in a program that has tasks: from how
+// many are alive now, as none was counted while it did not.
+static void tasks_count_from_now(void) {
+    int64_t alive = sable_task_statistic(1);
+    __atomic_store_n(&tasks_alive, alive, __ATOMIC_RELAXED);
+    if (alive > __atomic_load_n(&tasks_most, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&tasks_most, alive, __ATOMIC_RELAXED);
+    }
+}
+
 int64_t sable_task_statistic(int64_t which) {
     switch (which) {
         case 0:

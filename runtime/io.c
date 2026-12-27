@@ -1204,8 +1204,7 @@ int64_t sable_memory_statistic(int64_t which) {
 // Counting retains, releases and bytes from now on, or not: what SABLE_STATS
 // asks for a whole run, for a part of one (a benchmark's memory pass).
 void sable_memory_counting(bool on) {
-    sable_counting = on;
-    observing = tracking || on;
+    counting_set(&counting_own, on);
 }
 
 // What a benchmark measures by besides the clock: 0 this process's processor

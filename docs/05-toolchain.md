@@ -272,7 +272,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `unformatted` | `fmt --check` | `file` |
 | `fuzzTarget` | `fuzz --status` | above, "For a program to read" |
 | `dependency` | `outdated` | §5.2.7 |
-| `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name); a line each `--refresh` |
+| `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name; with `--uncounted`, only of those that need no counting, without `memory.bytes_allocated`, `memory.retains`, `memory.releases`, `memory.native_allocations`, `memory.native_bytes`, `tasks.most_alive`, `tasks.stolen` and `reactor.wakes`); a line each `--refresh` |
 | `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `canceled`, `calls` (`[{function, await}]`) |
 | `heap`, `retainer` | `diag heap` | a type's `typeName`, `objects`, `bytes`; with `--retained`, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
 

@@ -4741,7 +4741,7 @@ a reference-counted runtime (#244):
 - **Counters.** `MemoryStatistics` (Sable.Core) has the memory manager's
   counts — allocations and frees, objects alive, bytes, retains and releases
   (counted only while counting is on: `SABLE_STATS`, a benchmark's memory
-  pass, or a tool reading them), and the memory the process holds now and at
+  pass, or a tool reading them, for a while), and the memory the process holds now and at
   most, as the system says (`/proc/self/statm` and `VmHWM`, `task_info`, the
   working set). `TaskStatistics` (Sable.Concurrency) has the executor's: tasks
   spawned, alive, queued and asleep, workers, tasks stolen, and the
@@ -4762,10 +4762,13 @@ a reference-counted runtime (#244):
   start, on a Unix domain socket in the temporary directory
   (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
   (`\\.\pipe\sable-diagnostics-<pid>`, this user's local clients only), answered by a
-  thread of its own, one command a connection: `counters`, `trace-start`,
+  thread of its own, one command a connection: `counters` (`counters 60`, `counters uncounted`), `trace-start`,
   `trace-take`, `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
   and WASI has none: the program says so. `sable diag counters <pid>`
-  prints the counters (and `--refresh`), `sable diag trace <pid>` records the
+  prints the counters (and `--refresh`): what is only counted while counting
+  is on is counted from the first time a tool asks until ten seconds after the
+  last, or as many as it gives (`counters 60`), and not at all for
+  `--uncounted`, which leaves those counters out (#6476). `sable diag trace <pid>` records the
   events with samples of the counters into a file Perfetto and speedscope
   open, and every thread's stack every few milliseconds into a speedscope
   file: a thread of the program's own takes them while the trace runs

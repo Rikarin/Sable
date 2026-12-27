@@ -267,7 +267,8 @@ void sable_runtime_start(void) {
     standard_input_start();
     standard_output_start();
     leaks_start();
-    sable_counting = getenv("SABLE_STATS") != NULL;
+    counting_own = getenv("SABLE_STATS") != NULL;
+    sable_counting = counting_own;
     observing = tracking || sable_counting;
     hashing_start();
     tasks_start();

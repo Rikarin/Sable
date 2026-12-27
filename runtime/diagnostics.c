@@ -446,36 +446,82 @@ static Buffer trace_take(void) {
 
 // ---- Counters --------------------------------------------------------------
 
+// Counting for a tool: from its first "counters" until COUNTING_HOLD, or the
+// seconds it says, after its last, when a thread that waits for that ends it
+// (#6476). Each count is an atomic add at a counter every thread shares, which
+// a program is not to go on paying for once nobody reads it.
+static const int64_t COUNTING_HOLD = 10, COUNTING_MOST = 3600; // seconds
+static PlatformMutex counting_mutex; // made as the endpoint is
+static PlatformCondition counting_changed;
+static int64_t counting_until;
+
+static void counting_run(void *argument) {
+    (void)argument;
+    serves_tool(true);
+    mutex_lock(&counting_mutex);
+    while (sable_time_monotonic() < counting_until) {
+        condition_wait(&counting_changed, &counting_mutex, counting_until);
+    }
+
+    serves_tool(false);
+    counting_set(&counting_lent, false);
+    mutex_unlock(&counting_mutex);
+}
+
+static void counting_ask(int64_t seconds) {
+    seconds = seconds < 1 ? 1 : seconds < COUNTING_MOST ? seconds : COUNTING_MOST;
+    mutex_lock(&counting_mutex);
+    int64_t until = sable_time_monotonic() + seconds * 1000000000;
+    counting_until = !counting_lent || until > counting_until ? until : counting_until;
+    if (!counting_lent) {
+        if (!sable_counting) {
+            tasks_count_from_now();
+        }
+
+        // Where no thread can be had to end it, it goes on.
+        counting_set(&counting_lent, true);
+        (void)thread_start_sized(counting_run, NULL, 64 * 1024);
+    }
+
+    mutex_unlock(&counting_mutex);
+}
+
 // What 'sable diag counters' shows, a "name value" line each: the memory
-// manager's (MemoryStatistics) and the executor's (TaskStatistics).
-static void counters_write(Buffer *out) {
+// manager's (MemoryStatistics) and the executor's (TaskStatistics); not
+// 'counted', those alone that are kept whether or not anything is counted.
+static void counters_write(Buffer *out, bool counted) {
     static const struct {
         const char *name;
         bool memory;
         int which;
+        bool counted; // only while sable_counting
     } counters[] = {
         { "memory.allocations", true, 0 },
         { "memory.live_objects", true, 1 },
-        { "memory.bytes_allocated", true, 7 },
-        { "memory.retains", true, 2 },
-        { "memory.releases", true, 3 },
+        { "memory.bytes_allocated", true, 7, true },
+        { "memory.retains", true, 2, true },
+        { "memory.releases", true, 3, true },
         { "memory.resident_bytes", true, 12 },
         { "memory.peak_resident_bytes", true, 13 },
         { "memory.slabs_held", true, 4 },
-        { "memory.native_allocations", true, 8 },
-        { "memory.native_bytes", true, 9 },
+        { "memory.native_allocations", true, 8, true },
+        { "memory.native_bytes", true, 9, true },
         { "tasks.spawned", false, 0 },
         { "tasks.alive", false, 1 },
-        { "tasks.most_alive", false, 2 },
+        { "tasks.most_alive", false, 2, true },
         { "tasks.workers", false, 3 },
         { "tasks.queued", false, 4 },
-        { "tasks.stolen", false, 5 },
+        { "tasks.stolen", false, 5, true },
         { "tasks.sleeping", false, 9 },
-        { "reactor.wakes", false, 6 },
+        { "reactor.wakes", false, 6, true },
         { "reactor.sources", false, 7 },
         { "reactor.waiting", false, 8 },
     };
     for (size_t i = 0; i < sizeof counters / sizeof counters[0]; i++) {
+        if (counters[i].counted && !counted) {
+            continue;
+        }
+
         int64_t value = counters[i].memory ? sable_memory_statistic(counters[i].which) : sable_task_statistic(counters[i].which);
         char line[96];
         snprintf(line, sizeof line, "%s %lld\n", counters[i].name, (long long)value);
@@ -497,8 +543,12 @@ static void counters_write(Buffer *out) {
 // (diagnostics_listen) — like .NET's diagnostics IPC — and a thread of its
 // own answers one command a connection, a line each, then hangs up:
 //
-//     counters      the counters, a "name value" line each; the first asks
-//                   the memory manager to count retains, releases and bytes
+//     counters      the counters, a "name value" line each. Retains, releases,
+//                   bytes and what the executor does are counted from the
+//                   first until ten seconds after the last (counting_ask);
+//                   with a number after it, that many seconds, as a tool that
+//                   asks seldom gives; "counters uncounted", only those that
+//                   need no counting, which starts none
 //     trace-start   events kept from now on: "ok"; with a number after it,
 //                   every thread's frames sampled every that many
 //                   microseconds too (100 at least). A trace before it that
@@ -547,12 +597,11 @@ static void diagnostics_answer(intptr_t connection) {
     }
 
     Buffer out = { 0 };
-    if (strcmp(command, "counters") == 0) {
-        if (!sable_counting) {
-            sable_memory_counting(true);
-        }
-
-        counters_write(&out);
+    if (strcmp(command, "counters uncounted") == 0) {
+        counters_write(&out, false);
+    } else if (strncmp(command, "counters", 8) == 0 && (command[8] == '\0' || command[8] == ' ')) {
+        counting_ask(command[8] == ' ' ? strtoll(command + 9, NULL, 10) : COUNTING_HOLD);
+        counters_write(&out, true);
     } else if (strncmp(command, "trace-start", 11) == 0 && (command[11] == '\0' || command[11] == ' ')) {
         trace_begin(command[11] == ' ' ? strtoll(command + 12, NULL, 10) : 0);
         buffer_text(&out, "ok\n");
@@ -627,6 +676,8 @@ static void diagnostics_start(void) {
 
     mutex_init(&trace_mutex);
     condition_init(&trace_changed);
+    mutex_init(&counting_mutex);
+    condition_init(&counting_changed);
     atexit(diagnostics_stop);
     if (!thread_start_sized(diagnostics_serve, NULL, 256 * 1024)) {
         diagnostics_stop();

@@ -709,7 +709,11 @@ has the API):
    takes under a microsecond; the median is taken from every sample.
 4. *Samples.* 15 at least and 100 at most, until half the mean's 99.9 %
    confidence interval is within 2 % of it, or `--budget-ms` (3 s) is up,
-   which it may be from the eighth on; `--samples n` asks for a number.
+   which it may be from the eighth on; `--samples n` asks for a number. Where a
+   setup before each iteration (`iterate(setup:)`) takes longer than the body,
+   its time is part of the budget: a sample has fewer iterations than its time
+   asks for, so that the benchmark ends within two budgets and three warm-ups,
+   and its line says how long the samples are (#4178).
 5. *Memory.* A run with allocations, bytes, retains and releases counted.
 6. *Counters* (`--counters`): a run with the processor's instructions and
    cycles read either side. macOS gives them to any process, of itself; Linux

@@ -15,7 +15,11 @@ public struct BenchSettings {
     public var warmUpNanoseconds: Int = 100_000_000
 
     /// How long to sample for, at most, once there are eight: the fewest a
-    /// comparison can tell apart, and one to spare.
+    /// comparison can tell apart, and one to spare. What is not timed counts
+    /// too, a setup before each iteration: where that takes the most, a
+    /// sample has fewer iterations than its time asks for, and the whole
+    /// benchmark ends within two budgets and three times its warm-up, unless
+    /// eight iterations, or samples as long as was asked, take longer.
     public var budgetNanoseconds: Int = 3_000_000_000
 
     /// With no number of samples asked for, they are enough when the mean's
@@ -39,6 +43,7 @@ public struct BenchSettings {
             settings.samples = 3
             settings.sampleNanoseconds = 100_000
             settings.warmUpNanoseconds = 100_000
+            settings.budgetNanoseconds = 100_000_000
             return settings
         }
     }
@@ -85,7 +90,8 @@ public enum BenchPhase {
 /// the warm-up's, until the warm-up's time has passed and their times have
 /// stopped falling; the overhead's, five of an empty body, when an iteration
 /// takes under a microsecond; and the samples. It does no timing, so a test
-/// may give it any times at all.
+/// may give it any times at all. A run whose iterations have a setup is
+/// 'record'ed with the whole time it took too, which the budget is held to.
 ///
 /// ```sable
 /// var settings = BenchSettings()
@@ -107,6 +113,10 @@ public struct BenchSchedule {
 
     /// How many iterations the next run is of.
     public var iterations: Int = 1
+
+    /// Whether the samples are shorter than was asked, as the time beside the
+    /// body's, its setup's, would have been more than the budget.
+    public var isCut: Bool = false
     public var samples: BenchSample[] = []
 
     /// The empty body's runs.
@@ -115,6 +125,7 @@ public struct BenchSchedule {
     // The warm-up's so far: its time, its runs, the last one's and how often
     // a run was no faster than the one before.
     var warmed: F64 = 0.0
+    var warmedWhole: F64 = 0.0
     var warmRuns: Int = 0
     var lastRun: F64 = 0.0
     var rises: Int = 0
@@ -124,14 +135,17 @@ public struct BenchSchedule {
         self.settings = settings
     }
 
-    /// The run that 'phase' and 'iterations' asked for took so long.
-    public mutating fn record(wall: F64, processor: F64) {
+    /// The run that 'phase' and 'iterations' asked for took so long; 'whole'
+    /// is with what of it is not measured, where there is any.
+    public mutating fn record(wall: F64, processor: F64, whole: F64? = none) {
+        let lasted = max(whole ?? wall, wall)
         let sample = BenchSample(iterations: iterations, wall: wall, processor: processor)
         match phase {
             case .Pilot => {
                 warmed += wall
-                if wall * 8.0 >= F64(settings.sampleNanoseconds) || iterations >= 1 << 40 {
-                    choose(wall / F64(iterations))
+                warmedWhole += lasted
+                if wall * 8.0 >= F64(settings.sampleNanoseconds) || lasted * 8.0 >= mostOfRun || iterations >= 1 << 40 {
+                    choose(wall, lasted)
                     phase = .WarmUp
                     warmIfDone()
                 } else {
@@ -140,6 +154,7 @@ public struct BenchSchedule {
             }
             case .WarmUp => {
                 warmed += wall
+                warmedWhole += lasted
                 warmRuns += 1
                 let per = wall / F64(iterations)
                 if warmRuns > 1 && per >= lastRun {
@@ -147,7 +162,7 @@ public struct BenchSchedule {
                 }
 
                 lastRun = per
-                choose(per)
+                choose(wall, lasted)
                 warmIfDone()
             }
             case .Overhead => {
@@ -158,7 +173,7 @@ public struct BenchSchedule {
             }
             case .Measure => {
                 samples.append(sample)
-                measured += wall
+                measured += lasted
                 if enough() {
                     phase = .Memory
                 }
@@ -169,15 +184,24 @@ public struct BenchSchedule {
         }
     }
 
-    // A sample's iterations, at so many nanoseconds each.
-    mutating fn choose(_ per: F64) {
-        let wanted = F64(settings.sampleNanoseconds) / max(per, 0.01)
-        iterations = wanted <= 1.0 ? 1 : wanted >= 1e12 ? 1_000_000_000_000 : Int(wanted.rounded(.Up))
+    // How long a run may take with what is not measured of it: so many of
+    // them are the budget, but never less than a sample was asked to take.
+    var mostOfRun: F64 =>
+        max(F64(settings.budgetNanoseconds) / F64(max(settings.samples ?? 15, BenchSchedule.fewest)), 2.0 * F64(settings.sampleNanoseconds))
+
+    // A sample's iterations, where the last run's took so long.
+    mutating fn choose(_ wall: F64, _ whole: F64) {
+        let count = F64(iterations)
+        let wanted = F64(settings.sampleNanoseconds) / max(wall / count, 0.01)
+        let most = max(1.0, mostOfRun / max(whole / count, 0.01))
+        isCut = wanted > most
+        let chosen = min(wanted, most)
+        iterations = chosen <= 1.0 ? 1 : chosen >= 1e12 ? 1_000_000_000_000 : Int(chosen.rounded(isCut ? .Down : .Up))
     }
 
     mutating fn warmIfDone() {
         let wanted = F64(settings.warmUpNanoseconds)
-        if (warmed < wanted && warmRuns < 1000) || (rises < 2 && warmRuns < 50 && warmed < 3.0 * wanted) {
+        if warmedWhole < 3.0 * wanted && ((warmed < wanted && warmRuns < 1000) || (rises < 2 && warmRuns < 50)) {
             return
         }
 

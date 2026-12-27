@@ -1,54 +1,75 @@
 module Sable.Localization
 
+import Sable.Text
+
 // The reader of Fluent files. The module's generator is compiled with this
 // file too (docs/08 §8.2), so that a file it takes is one the program
-// reads: it imports nothing, as FluentSyntax.sb and LocalizationError.sb do.
+// reads: it imports nothing that a generator may not, and FluentSyntax.sb and
+// LocalizationError.sb nothing at all.
 
 /// Reads a text's messages and terms, or stops at the first thing that is
 /// not Fluent.
 struct FluentParser {
-    /// The text's characters, its line ends '\n' alone.
-    let chars: Char[]
+    /// The text's bytes, its line ends 0x0A alone. What is no syntax is copied
+    /// in runs, not read a character at a time: in the generator each
+    /// operation is a step of the interpreter's.
+    let bytes: U8[]
     let source: String
     var at: Int = 0
 
     init(_ text: String, _ source: String) {
-        var chars: Char[] = []
-        chars.reserveCapacity(text.utf8Count)
-        var carriage = false
-        for c in text.trimmingPrefix("\u{FEFF}") {
-            if c == '\r' {
-                chars.append('\n')
-                carriage = true
-                continue
+        let given = text.trimmingPrefix("\u{FEFF}").toString().utf8Bytes()
+        var bytes: U8[] = []
+        var from = 0
+        while true {
+            let carriage = fluentFirst(of: [0x0D], in: given, from: from)
+            if carriage == given.count {
+                break
             }
 
-            if !(c == '\n' && carriage) {
-                chars.append(c)
+            bytes.append(contentsOf: given[from..<carriage])
+            bytes.append(0x0A)
+            from = carriage + 1
+            if from < given.count && given[from] == 0x0A {
+                from += 1
             }
-
-            carriage = false
         }
 
-        self.chars = chars
+        if from > 0 {
+            bytes.append(contentsOf: given[from...])
+        }
+
+        self.bytes = from == 0 ? given : bytes
         self.source = source
     }
 
-    var current: Char? => at < chars.count ? chars[at] : none
+    // The byte here as a character: one of ASCII's, which all of the syntax
+    // is, or else one that is no more than not of it.
+    var current: Char? => at < bytes.count ? bytes[at] as Char : none
 
     fn char(_ index: Int) -> Char? {
-        return index < chars.count ? chars[index] : none
+        return index < bytes.count ? bytes[index] as Char : none
+    }
+
+    // The text from the offset up to here.
+    fn text(from start: Int) -> String {
+        return .fromUtf8Lossy(bytes[start..<at])
+    }
+
+    // On to the first of the bytes, or to the end.
+    mutating fn skip(to stops: U8[]) {
+        at = fluentFirst(of: stops, in: bytes, from: at)
     }
 
     fn error(_ reason: String, at index: Int) -> LocalizationError {
         var line = 1
         var column = 1
         var i = 0
-        while i < index && i < chars.count {
-            if chars[i] == '\n' {
+        while i < index && i < bytes.count {
+            if bytes[i] == 0x0A {
                 line += 1
                 column = 1
-            } else {
+            } else if (bytes[i] & 0xC0) != 0x80 {
                 column += 1
             }
 
@@ -84,11 +105,9 @@ struct FluentParser {
     }
 
     mutating fn skipLine() {
-        while let c = current {
+        skip(to: fluentLineEnd)
+        if at < bytes.count {
             at += 1
-            if c == '\n' {
-                return
-            }
         }
     }
 
@@ -217,15 +236,8 @@ struct FluentParser {
                 throw error("'}' without a '{' before it; write { \"}\" } for the character", at: at)
             } else {
                 let start = at
-                while let t = current {
-                    if t == '{' || t == '}' || t == '\n' {
-                        break
-                    }
-
-                    at += 1
-                }
-
-                pieces.append(.Text(String(chars[start..<at])))
+                skip(to: fluentTextEnds)
+                pieces.append(.Text(text(from: start)))
             }
         }
 
@@ -498,16 +510,8 @@ struct FluentParser {
             throw error("a name expected", at: at)
         }
 
-        at += 1
-        while let c = current {
-            if !(c.isAsciiAlphanumeric || c == '_' || c == '-') {
-                break
-            }
-
-            at += 1
-        }
-
-        return String(chars[start..<at])
+        skip(to: fluentNameEnds)
+        return text(from: start)
     }
 
     mutating fn numberLiteral() throws(LocalizationError) -> String {
@@ -530,7 +534,7 @@ struct FluentParser {
             skipDigits()
         }
 
-        return String(chars[start..<at])
+        return text(from: start)
     }
 
     mutating fn skipDigits() {
@@ -545,20 +549,18 @@ struct FluentParser {
 
     mutating fn stringLiteral() throws(LocalizationError) -> String {
         try expect('"')
-        var value: Char[] = []
-        while let c = current {
-            if c == '\n' {
+        var value = ""
+        while true {
+            let start = at
+            skip(to: fluentStringStops)
+            value += text(from: start)
+            guard let c = current, c != '\n' else {
                 break
             }
 
             at += 1
             if c == '"' {
-                return String(value)
-            }
-
-            if c != '\\' {
-                value.append(c)
-                continue
+                return value
             }
 
             guard let escaped = current else {
@@ -566,7 +568,7 @@ struct FluentParser {
             }
 
             if escaped == '"' || escaped == '\\' {
-                value.append(escaped)
+                value += "\(escaped)"
                 at += 1
             } else if escaped == 'u' || escaped == 'U' {
                 let count = escaped == 'u' ? 4 : 6
@@ -587,7 +589,7 @@ struct FluentParser {
                     throw error("the escape names no character", at: at)
                 }
 
-                value.append(scalar)
+                value += "\(scalar)"
             } else {
                 throw error("'\\\(escaped)' is no escape; there are \\\", \\\\, \\uXXXX and \\UXXXXXX", at: at - 1)
             }
@@ -634,6 +636,33 @@ struct FluentParser {
             at += 1
         }
     }
+}
+
+// What ends a line, a run of text, a name and a run in a string.
+let fluentLineEnd: U8[] = [0x0A]
+let fluentTextEnds: U8[] = [0x0A, 0x7B, 0x7D, 0x0A, 0x7B, 0x7D]
+let fluentNameEnds: U8[] = (0...255).map({ U8($0) }).filter { !$0.isAsciiAlphanumeric && $0 != 0x2D && $0 != 0x5F }
+let fluentStringStops: U8[] = [0x0A, 0x22, 0x5C, 0x0A, 0x22, 0x5C]
+
+// Where the first of the bytes is from the offset on, or the end. A call
+// copies what it is given, so it is given more each time it finds none. A
+// few bytes are looked for by the library's own loop, which in the generator
+// is many steps, and six or more by the runtime, in one: so those that are
+// fewer are given twice.
+fn fluentFirst(of stops: U8[], in bytes: U8[], from start: Int) -> Int {
+    var from = start
+    var window = 64
+    while from < bytes.count {
+        let to = from + window < bytes.count ? from + window : bytes.count
+        if let found = stops.count == 1 ? bytes[from..<to].firstIndex(of: stops[0]) : bytes[from..<to].firstIndex(ofAny: stops) {
+            return from + found
+        }
+
+        from = to
+        window *= 2
+    }
+
+    return bytes.count
 }
 
 // The options a function has; none for a function there is not.
@@ -706,35 +735,25 @@ union PatternPiece {
 // adjacent text joined, and blanks at its end removed.
 fn dedent(_ pieces: PatternPiece[], _ common: Int) -> FluentElement[] {
     var elements: FluentElement[] = []
-    var text: Char[] = []
+    var text = ""
     var first = true
     for piece in pieces {
         match piece {
-            case .Text(let value) => {
-                for c in value {
-                    text.append(c)
-                }
-            }
+            case .Text(let value) => { text += value }
             case .Indent(let lines, let spaces) => {
                 // A block's first line has no line end before it.
                 if !first || lines > 0 {
-                    var i = 0
-                    while i < lines {
-                        text.append('\n')
-                        i += 1
-                    }
+                    text += "\n".repeated(lines)
                 }
 
-                var i = common
-                while i < spaces {
-                    text.append(' ')
-                    i += 1
+                if spaces > common {
+                    text += " ".repeated(spaces - common)
                 }
             }
             case .Placeable(let expression) => {
                 if !text.isEmpty {
-                    elements.append(.Text(String(text)))
-                    text = []
+                    elements.append(.Text(text))
+                    text = ""
                 }
 
                 elements.append(.Placeable(expression))
@@ -744,13 +763,14 @@ fn dedent(_ pieces: PatternPiece[], _ common: Int) -> FluentElement[] {
         first = false
     }
 
-    var end = text.count
-    while end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\n') {
+    let bytes = text.utf8Bytes()
+    var end = bytes.count
+    while end > 0 && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x0A) {
         end -= 1
     }
 
     if end > 0 {
-        elements.append(.Text(String(text[0..<end])))
+        elements.append(.Text(end == bytes.count ? text : .fromUtf8Lossy(bytes[0..<end])))
     }
 
     return elements

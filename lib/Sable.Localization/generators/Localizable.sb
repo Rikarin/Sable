@@ -63,28 +63,20 @@ fn writeLocalizable(_ declaration: Declaration, _ pkg: Package, _ output: inout 
             continue
         }
 
+        let i = locales.firstIndex(where: { $0.tag == tag }) ?? locales.count
+        if i == locales.count {
+            locales.append(FtlLocale(tag: tag))
+        }
+
+        locales[i].files.append((input.path, input.text))
         var parser = FluentParser(input.text, input.path)
-        var entries: FtlEntry[] = []
         do {
             for entry in try parser.resource() {
-                entries.append(FtlEntry(entry: entry, chars: parser.chars))
+                locales[i].insert(FtlEntry(entry, of: parser.bytes))
             }
         } catch {
             output.error(error.description(), at: declaration.location)
             return
-        }
-
-        var found = false
-        for i in 0..<locales.count {
-            if locales[i].tag == tag {
-                locales[i].files.append((input.path, input.text))
-                locales[i].entries.append(contentsOf: entries)
-                found = true
-            }
-        }
-
-        if !found {
-            locales.append(FtlLocale(tag: tag, files: [(input.path, input.text)], entries: entries))
         }
     }
 
@@ -130,68 +122,87 @@ fn trimSlashes(_ path: String) -> String {
     return trimmed
 }
 
-/// A message or a term, and the characters of its file.
+/// A message or a term, by its parts.
 struct FtlEntry {
-    let entry: FluentEntry
-    let chars: Char[]
+    /// Its id, a term's after a '-'.
+    let name: String
+    let isTerm: Bool
+    let parts: FtlPart[]
 
-    var id: String => entry.id
-    var isTerm: Bool => entry.isTerm
-
-    /// Its patterns that have a name: its value's, the message's id (a term's
-    /// after a '-'), and each attribute's, 'id.attribute'.
-    var parts: (String, FluentPattern)[] {
-        get {
-            let name = isTerm ? "-\(id)" : id
-            var parts: (String, FluentPattern)[] = []
-            if let value = entry.value {
-                parts.append((name, value))
-            }
-
-            for attribute in entry.attributes {
-                parts.append(("\(name).\(attribute.name)", attribute.pattern))
-            }
-
-            return parts
+    init(_ entry: FluentEntry, of bytes: U8[]) {
+        name = entry.isTerm ? "-" + entry.id : entry.id
+        isTerm = entry.isTerm
+        var parts: FtlPart[] = []
+        if let value = entry.value {
+            parts.append(FtlPart(name, none, value, bytes))
         }
+
+        for attribute in entry.attributes {
+            parts.append(FtlPart(name, attribute.name, attribute.pattern, bytes))
+        }
+
+        self.parts = parts
     }
+}
+
+/// A pattern that has a name: an entry's value, by the entry's, or an
+/// attribute's, 'id.attribute'.
+struct FtlPart {
+    let key: String
+    let uses: PatternUses
+
+    /// The entry's name, and the attribute's if it is one's.
+    let entry: String
+    let attribute: String?
+
+    /// As it is written.
+    let written: String
+
+    init(_ entry: String, _ attribute: String?, _ pattern: FluentPattern, _ bytes: U8[]) {
+        self.entry = entry
+        self.attribute = attribute
+        key = attribute == none ? entry : "\(entry).\(attribute!)"
+        uses = PatternUses(pattern)
+        written = .fromUtf8Lossy(bytes[pattern.start..<pattern.end])
+    }
+
+    // 'login.placeholder' as 'loginPlaceholder'.
+    var accessor: String => camelCase(entry) + (attribute.map { camelCase($0, isFirst: false) } ?? "")
 }
 
 struct FtlLocale {
     let tag: String
-    var files: (String, String)[]
-    var entries: FtlEntry[]
+    var files: (String, String)[] = []
+    var entries: FtlEntry[] = []
 
-    fn message(_ id: String) -> FtlEntry? {
-        return entries.first(where: { !$0.isTerm && $0.id == id })
+    // What each pattern uses, by its name, of the first there is of one: a
+    // locale has thousands, and each is looked for a few times.
+    var uses: [String: PatternUses] = [:]
+
+    init(tag: String) {
+        self.tag = tag
     }
 
-    fn term(_ id: String) -> FtlEntry? {
-        return entries.first(where: { $0.isTerm && $0.id == id })
+    mutating fn insert(_ entry: FtlEntry) {
+        entries.append(entry)
+        for part in entry.parts {
+            uses.insert(part.uses, forKey: part.key)
+        }
     }
 
-    // The pattern a reference names: 'id', or 'id.attribute'.
-    fn pattern(_ reference: String, term: Bool) -> FluentPattern? {
-        let (id, attribute) = match reference.splitOnce('.') {
-            case .Some((let i, let a)) => (i.toString(), a.toString())
-            case .None                 => (reference, "")
-        }
-
-        guard let entry = term ? self.term(id) : message(id) else {
-            return none
-        }
-
-        if attribute.isEmpty {
-            return entry.entry.value
-        }
-
-        return entry.entry.attribute(attribute)
+    // Whether there is the pattern a reference names, a term's after a '-'.
+    fn has(_ reference: String) -> Bool {
+        return uses[reference] != none
     }
 
-    // The variables a message needs: its own and those of the messages it
-    // refers to (which are given the same), each as what one of them uses it
-    // as: a number, or a date, a time or both.
-    fn variables(_ reference: String) -> FtlVariable[] {
+    // The variables a message needs, given what it uses itself: its own and
+    // those of the messages it refers to (which are given the same), each as
+    // what one of them uses it as: a number, or a date, a time or both.
+    fn variables(_ reference: String, _ own: PatternUses) -> FtlVariable[] {
+        if own.messages.isEmpty {
+            return own.variables
+        }
+
         var found: FtlVariable[] = []
         var seen: String[] = []
         collect(reference, &found, &seen)
@@ -204,11 +215,10 @@ struct FtlLocale {
         }
 
         seen.append(reference)
-        guard let pattern = self.pattern(reference, term: false) else {
+        guard let uses = uses[reference] else {
             return
         }
 
-        let uses = PatternUses(pattern)
         for variable in uses.variables {
             add(variable, &found)
         }
@@ -314,25 +324,23 @@ fn add(_ variable: FtlVariable, _ found: inout FtlVariable[]) {
 // what it does not have, functions there are none of; and of a translation,
 // what the default locale does not say.
 fn checkLocale(_ locale: FtlLocale, _ defaults: FtlLocale, _ problems: inout String[]) {
-    var names: String[] = []
+    var names: [String: Bool] = [:]
     for entry in locale.entries {
-        let name = entry.isTerm ? "-\(entry.id)" : entry.id
-        if names.contains(name) {
-            problems.append("'\(name)' is defined twice in the locale '\(locale.tag)'")
+        if !names.insert(true, forKey: entry.name) {
+            problems.append("'\(entry.name)' is defined twice in the locale '\(locale.tag)'")
         }
 
-        names.append(name)
-        let parts = entry.parts
-        for (key, pattern) in parts {
-            let uses = PatternUses(pattern)
+        for part in entry.parts {
+            let key = part.key
+            let uses = part.uses
             for message in uses.messages {
-                if locale.pattern(message, term: false) == none {
+                if !locale.has(message) {
                     problems.append("'\(key)' in the locale '\(locale.tag)' refers to the message '\(message)', which that locale does not have")
                 }
             }
 
             for term in uses.terms {
-                if locale.pattern(term, term: true) == none {
+                if !locale.has("-" + term) {
                     problems.append("'\(key)' in the locale '\(locale.tag)' refers to the term '-\(term)', which that locale does not have")
                 }
             }
@@ -343,7 +351,7 @@ fn checkLocale(_ locale: FtlLocale, _ defaults: FtlLocale, _ problems: inout Str
                 }
             }
 
-            for variable in entry.isTerm ? uses.variables : locale.variables(key) {
+            for variable in entry.isTerm ? uses.variables : locale.variables(key, uses) {
                 if let clash = variable.clash {
                     problems.append("'\(key)' in the locale '\(locale.tag)' uses '$\(variable.name)' as \(variable.kind.named) and as \(clash.named)")
                 }
@@ -354,14 +362,15 @@ fn checkLocale(_ locale: FtlLocale, _ defaults: FtlLocale, _ problems: inout Str
             continue
         }
 
-        for (key, _) in parts {
-            if defaults.pattern(key, term: false) == none {
+        for part in entry.parts {
+            let key = part.key
+            guard let given = defaults.uses[key] else {
                 problems.append("'\(key)' in the locale '\(locale.tag)' is no message of the default locale '\(defaults.tag)'")
                 continue
             }
 
-            let wanted = defaults.variables(key)
-            for variable in locale.variables(key) {
+            let wanted = defaults.variables(key, given)
+            for variable in locale.variables(key, part.uses) {
                 guard let declared = wanted.first(where: { $0.name == variable.name }) else {
                     problems.append("'\(key)' in the locale '\(locale.tag)' uses '$\(variable.name)', which the default locale's '\(key)' does not take")
                     continue
@@ -385,7 +394,7 @@ fn accessors(_ declaration: Declaration, _ defaults: FtlLocale, _ locales: FtlLo
     t.appendLine("import Sable.Localization")
     if defaults.entries.contains(where: { entry in
         entry.parts.contains { part in
-            PatternUses(part.1).variables.contains(where: { $0.kind.isMoment })
+            part.uses.variables.contains(where: { $0.kind.isMoment })
         }
     }) {
         t.appendLine("import Sable.Time")
@@ -405,39 +414,39 @@ fn accessors(_ declaration: Declaration, _ defaults: FtlLocale, _ locales: FtlLo
     t.appendLine("extension \(declaration.qualifiedName) {")
     t.appendLine("    /// Every locale's messages, from the files under '\(directory)/'.")
     t.appendLine("    \(access)static var localizer: Localizer => \(storage)")
-    var names = ["localizer"]
+    var names = ["localizer": true]
     for entry in defaults.entries {
         if entry.isTerm {
             continue
         }
 
-        for (key, pattern) in entry.parts {
-            let name = accessorName(key)
-            if names.contains(name) {
+        for part in entry.parts {
+            let key = part.key
+            let name = part.accessor
+            if !names.insert(true, forKey: name) {
                 output.error("'\(key)' would be the accessor '\(name)', which another message's is already", at: declaration.location)
                 continue
             }
 
-            names.append(name)
-            var parameters: String[] = []
-            var arguments: String[] = []
-            for variable in defaults.variables(key) {
+            // What Fluent names is no more than letters, digits, '-', '_'
+            // and '.', and is a literal as it is.
+            var parameters = ""
+            var arguments = ""
+            for variable in defaults.variables(key, part.uses) {
                 let parameter = camelCase(variable.name)
                 if parameter == "locale" {
                     output.error("'\(key)' takes '$\(variable.name)', which would be the accessor's parameter 'locale'; it needs another name", at: declaration.location)
                 }
 
-                parameters.append("\(parameter.keywordEscaped()): \(variable.kind.type)")
-                arguments.append("\(literal(variable.name)): .\(variable.kind.maker)(\(parameter.keywordEscaped()))")
+                let written = parameter.keywordEscaped()
+                parameters += "\(written): \(variable.kind.type), "
+                arguments += "\(arguments.isEmpty ? "" : ", ")\"\(variable.name)\": .\(variable.kind.maker)(\(written))"
             }
 
-            parameters.append("locale: Locale")
-            t.appendLine()
-            t.appendLine("    /// \(defaults.tag): \(String(entry.chars[pattern.start..<pattern.end]).trimmed().toString().replacing("\n", with: " "))")
-            t.appendLine("    \(access)static fn \(name.keywordEscaped())(\(parameters.joined(separator: ", "))) -> String {")
-            let given = arguments.isEmpty ? "" : ", [\(arguments.joined(separator: ", "))]"
-            t.appendLine("        return \(storage).format(\(literal(key))\(given), locale: locale)")
-            t.appendLine("    }")
+            let given = arguments.isEmpty ? "" : ", [\(arguments)]"
+            t.append("\n    /// \(defaults.tag): \(replaced(part.written, 0x0A, " ").trimmed())\n"
+                + "    \(access)static fn \(name.keywordEscaped())(\(parameters)locale: Locale) -> String {\n"
+                + "        return \(storage).format(\"\(key)\"\(given), locale: locale)\n    }\n")
         }
     }
 
@@ -445,68 +454,85 @@ fn accessors(_ declaration: Declaration, _ defaults: FtlLocale, _ locales: FtlLo
     return t.build()
 }
 
-// 'login.placeholder' as 'loginPlaceholder'.
-fn accessorName(_ key: String) -> String {
-    return match key.splitOnce('.') {
-        case .Some((let id, let attribute)) => camelCase(id.toString()) + pascalCase(attribute.toString())
-        case .None                          => camelCase(key)
-    }
-}
-
-// 'order-shipped' as 'orderShipped'.
-fn camelCase(_ id: String) -> String {
-    var written: Char[] = []
-    var upper = false
-    for c in id {
-        if c == '-' || c == '_' {
-            upper = !written.isEmpty
-            continue
+// 'order-shipped' as 'orderShipped', or 'OrderShipped' where it is not what
+// a name begins with.
+fn camelCase(_ id: String, isFirst: Bool = true) -> String {
+    let bytes = id.utf8Bytes()
+    var written: U8[] = []
+    var from = 0
+    while from < bytes.count {
+        let end = fluentFirst(of: wordEnds, in: bytes, from: from)
+        if end > from {
+            let at = written.count
+            let first = bytes[from]
+            written.append(contentsOf: bytes[from..<end])
+            if at == 0 && isFirst {
+                written[at] = first.isAsciiUppercase ? first + 0x20 : first
+            } else {
+                written[at] = first.isAsciiLowercase ? first - 0x20 : first
+            }
         }
 
-        written.append(upper ? c.asciiUppercased() : written.isEmpty ? c.asciiLowercased() : c)
-        upper = false
+        from = end + 1
     }
 
-    return String(written)
+    return .fromUtf8Lossy(written)
 }
 
-fn pascalCase(_ id: String) -> String {
-    let camel = camelCase(id)
-    var written: Char[] = []
-    for c in camel {
-        written.append(written.isEmpty ? c.asciiUppercased() : c)
-    }
+// '-' and '_', as often as makes them six (`fluentFirst`).
+let wordEnds: U8[] = [0x2D, 0x5F, 0x2D, 0x5F, 0x2D, 0x5F]
 
-    return String(written)
-}
-
-// The text as a string literal of Sable's.
+// The text as a string literal of Sable's. A file's may be of a hundred
+// thousand bytes: it is copied in the runs between what is escaped, each in a
+// few steps, where a loop over its characters would be the run's limit.
 fn literal(_ text: String) -> String {
-    var written = ['"']
-    for c in text {
-        if c == '\\' || c == '"' {
-            written.append('\\')
-            written.append(c)
-        } else if c == '\n' {
-            written.append('\\')
-            written.append('n')
-        } else if c == '\t' {
-            written.append('\\')
-            written.append('t')
-        } else if c == '\r' {
-            written.append('\\')
-            written.append('r')
-        } else if c.codePoint < 0x20 || c.codePoint == 0x7F {
-            // '\u{7F}': two hexadecimal digits are enough for these.
-            let digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
-            written.append(contentsOf: ['\\', 'u', '{', digits[c.codePoint / 16], digits[c.codePoint % 16], '}'])
-        } else {
-            written.append(c)
+    let bytes = text.utf8Bytes()
+    var written = "\""
+    var from = 0
+    while true {
+        let found = fluentFirst(of: escapedBytes, in: bytes, from: from)
+        if found == bytes.count {
+            break
         }
+
+        let byte = bytes[found]
+        written += String.fromUtf8Lossy(bytes[from..<found])
+        written += match byte {
+            case 0x5C => "\\\\"
+            case 0x22 => "\\\""
+            case 0x0A => "\\n"
+            case 0x09 => "\\t"
+            case 0x0D => "\\r"
+            case _    => "\\u{\(Int(byte):02X)}"
+        }
+
+        from = found + 1
     }
 
-    written.append('"')
-    return String(written)
+    return written + String.fromUtf8Lossy(bytes[from...]) + "\""
+}
+
+// What a string literal cannot have as it is: '"', '\' and the control
+// characters.
+let escapedBytes: U8[] = (0...0x7F).map({ U8($0) }).filter { $0 < 0x20 || $0 == 0x22 || $0 == 0x5C || $0 == 0x7F }
+
+// The text with each of the byte, one of ASCII's, replaced.
+fn replaced(_ text: String, _ byte: U8, _ replacement: String) -> String {
+    let bytes = text.utf8Bytes()
+    var written = ""
+    var from = 0
+    while true {
+        let found = fluentFirst(of: [byte], in: bytes, from: from)
+        if found == bytes.count {
+            break
+        }
+
+        written += String.fromUtf8Lossy(bytes[from..<found])
+        written += replacement
+        from = found + 1
+    }
+
+    return from == 0 ? text : written + String.fromUtf8Lossy(bytes[from...])
 }
 
 // ---- What a pattern names ---------------------------------------------------

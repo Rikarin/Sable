@@ -2689,7 +2689,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
 - `expectPanic("text") { … }` and `expectExit(status) { … }` run their body in
   a process of its own, the test run again as far as there, and give how it
   ended. Where none can be started — `--in-process`, the interpreter, WASI —
-  they are passed by, and say so.
+  they are passed by, and say so. An `expect` that fails in the body fails the
+  test, with its report, and so does an assertion or a `require`, but where the
+  text wanted of `expectPanic` is of its report.
 - `assertSnapshot(value, named:)` compares with
   `__snapshots__/<file>.<test>.<name>.snap` beside the test's file.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not

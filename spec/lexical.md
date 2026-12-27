@@ -283,7 +283,9 @@ but the raw string of one `"`.
 
 Escapes: `\0 \\ \t \n \r \" \' \u{...}` and `\(expr)` for interpolation.
 Interpolation nests: a hole ends at the `)` that closes it, past the strings
-in it and their own holes, so `"\("x\("a)b")")"` is one string. Each hole is a
+in it and their own holes, so `"\("x\("a)b")")"` is one string, and past its
+`/* */` comments, which end on their line: `"\(a /* ) */)"`. A `//` comment in
+a hole would run over the `)`, and is an error (S0021). Each hole is a
 level of the 256 that a file's text may nest (S1009). The lexer
 keeps the whole string as one token. The parser then takes that token apart so
 that each hole is an ordinary expression in the tree, slicing the original

@@ -3347,9 +3347,13 @@ and one name stands for one operation, as the scalar's name for it is:
 | `Truncate` | `truncate` |  |
 | `Xor` | `xor` |  |
 
-A `Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
-`exp()`, `log()`, `tanh()`, `sigmoid()`), over its elements as they lie
-(`benchmarks/library/tensor-functions` against .NET's).
+A tensor, or a view of one, takes any function of each element by
+`t.applying { TensorPrimitives.sinPi($0, into: &$1) }`, over its elements as
+they lie (gathered first where a view's do not lie one after another). The
+common ones have a name: `abs`, `squareRoot`, `exp`, `expm1`, `log`, `log1p`,
+`log2`, `log10`, `sin`, `cos`, `tan`, `tanh`, `sigmoid`, `pow`, `floor`, `ceiling`,
+`round`, `reciprocal` and `signum` (`benchmarks/library/tensor-functions`
+against .NET's).
 
 **The library's own hot paths** (#229) are loops over `SIMD` too, each with
 its scalar loop for what is left — the last step taken over the last

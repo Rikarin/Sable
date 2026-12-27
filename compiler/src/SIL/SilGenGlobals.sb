@@ -28,6 +28,9 @@ struct OwnerName {
     }
 }
 
+/// An instance of a generic function asked for and not lowered yet.
+alias PendingInstance = (symbol: FunctionSymbol, name: String, type: FunctionType, substitution: TypeSubstitution)
+
 extension SilGen {
     public static var globalsInit: String => "$globals.init"
     public static var globalsDeinit: String => "$globals.deinit"
@@ -260,82 +263,87 @@ extension SilGen {
     fn lowerPendingInstances() {
         repeat {
             while let next = pending.removeFirst() {
-                let symbol = next.symbol
-                let name = next.name
-                requester = name
-                defer {
-                    requester = ""
-                }
-
-                let generic = unspecialized[name]
-                if symbol.isAbstract && symbol.functionKind == .Ordinary || symbol.isAbstractAccessor {
-                    // A requirement is called on a type that is known here,
-                    // whose own member was to be found: a program is not
-                    // made that ends where it gets there. Of Never, whose
-                    // values are '()' here, there is none to call it on.
-                    if let receiver = next.type.parameters.first, receiver != .unit, let owner = SilGen.ownerOf(symbol), owner.typeKind == .Protocol, let at = symbol.declarations.first ?? symbol.containingSymbol?.declarations.first {
-                        unsupported(at, "'\(name)', a call of a requirement whose member in the type was not found")
-                    }
-
-                    abstractStub(symbol, name, next.type)
-                } else if let scope = localGenericScopes[name], let local = scope[symbol] {
-                    // The local generic functions are those of the instance
-                    // around it that asked for this one; its calls'
-                    // instances are asked for by this one, which is how one
-                    // of an endless series is seen, and served by it
-                    // compiled once (#831).
-                    enterLocalGenerics(scope)
-                    loweringInstance = name
-                    if let compiledOnce = generic {
-                        let opaqueCount = enterOpaque(compiledOnce.shape)
-                        let context = enterAssociatedContext(symbol)
-                        lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
-                        if let made = silModule.find(name) {
-                            associatedRecipes(made, symbol, compiledOnce.shape)
-                        }
-
-                        leaveAssociatedContext(context)
-                        leaveOpaque(opaqueCount)
-                    } else {
-                        lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
-                    }
-
-                    loweringInstance = none
-                } else if let declared = declarationsBySymbol[symbol] {
-                    loweringInstance = name
-
-                    if let compiledOnce = generic {
-                        let opaqueCount = enterOpaque(compiledOnce.shape)
-                        let context = enterAssociatedContext(symbol)
-                        lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
-                        if let made = silModule.find(name) {
-                            associatedRecipes(made, symbol, compiledOnce.shape)
-
-                            // A class's initializer's other half, which
-                            // initializes the object.
-                            if let initialize = silModule.find(SilGen.initializerName(name)) {
-                                associatedRecipes(initialize, symbol, compiledOnce.shape)
-                            }
-                        }
-
-                        leaveAssociatedContext(context)
-                        leaveOpaque(opaqueCount)
-                    } else {
-                        lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
-                    }
-
-                    loweringInstance = none
-                }
-
-                if let made = silModule.find(name), let baseName = names[symbol] {
-                    made.displayName = SilGen.instanceDisplayName(symbol, baseName, next.substitution)
-                }
+                lowerInstance(next)
             }
 
             if pending.isEmpty {
                 buildVTables()
             }
         } while !pending.isEmpty
+    }
+
+    /// Lowers an instance something asked for: of a generic function for its
+    /// type arguments, or one compiled once for all, whose own type
+    /// parameters are then known by their metadata alone.
+    fn lowerInstance(_ next: PendingInstance) {
+        let symbol = next.symbol
+        let name = next.name
+        let outer = (requester: requester, instance: loweringInstance)
+        requester = name
+        defer {
+            requester = outer.requester
+            loweringInstance = outer.instance
+        }
+
+        let generic = unspecialized[name]
+        if symbol.isAbstract && symbol.functionKind == .Ordinary || symbol.isAbstractAccessor {
+            // A requirement is called on a type that is known here,
+            // whose own member was to be found: a program is not
+            // made that ends where it gets there. Of Never, whose
+            // values are '()' here, there is none to call it on.
+            if let receiver = next.type.parameters.first, receiver != .unit, let owner = SilGen.ownerOf(symbol), owner.typeKind == .Protocol, let at = symbol.declarations.first ?? symbol.containingSymbol?.declarations.first {
+                unsupported(at, "'\(name)', a call of a requirement whose member in the type was not found")
+            }
+
+            abstractStub(symbol, name, next.type)
+        } else if let scope = localGenericScopes[name], let local = scope[symbol] {
+            // The local generic functions are those of the instance
+            // around it that asked for this one; its calls'
+            // instances are asked for by this one, which is how one
+            // of an endless series is seen, and served by it
+            // compiled once (#831).
+            enterLocalGenerics(scope)
+            loweringInstance = name
+            if let compiledOnce = generic {
+                let opaqueCount = enterOpaque(compiledOnce.shape)
+                let context = enterAssociatedContext(symbol)
+                lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
+                if let made = silModule.find(name) {
+                    associatedRecipes(made, symbol, compiledOnce.shape)
+                }
+
+                leaveAssociatedContext(context)
+                leaveOpaque(opaqueCount)
+            } else {
+                lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
+            }
+        } else if let declared = declarationsBySymbol[symbol] {
+            loweringInstance = name
+
+            if let compiledOnce = generic {
+                let opaqueCount = enterOpaque(compiledOnce.shape)
+                let context = enterAssociatedContext(symbol)
+                lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
+                if let made = silModule.find(name) {
+                    associatedRecipes(made, symbol, compiledOnce.shape)
+
+                    // A class's initializer's other half, which
+                    // initializes the object.
+                    if let initialize = silModule.find(SilGen.initializerName(name)) {
+                        associatedRecipes(initialize, symbol, compiledOnce.shape)
+                    }
+                }
+
+                leaveAssociatedContext(context)
+                leaveOpaque(opaqueCount)
+            } else {
+                lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
+            }
+        }
+
+        if let made = silModule.find(name), let baseName = names[symbol] {
+            made.displayName = SilGen.instanceDisplayName(symbol, baseName, next.substitution)
+        }
     }
 
     static fn insideBody(_ node: SyntaxNode) -> Bool {

@@ -60,7 +60,9 @@ import Sable.Text
 /// direction is given, or that of its first strong character.
 ///
 /// Clusters are HarfBuzz's default (monotone graphemes): a mark is in its
-/// base's cluster, and a ligature in the smallest of its components'.
+/// base's cluster, as are a zero width joiner, a skin tone and a halfwidth
+/// voiced mark, the two letters of a flag are one, and so is an emoji
+/// joined to another; and a ligature is in the smallest of its components'.
 ///
 /// A `vertical` shaper sets the text down the page, as HarfBuzz does: from
 /// the top (from the bottom for `.RightToLeft`, its graphemes taken from
@@ -198,6 +200,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         // there: marks or glyphs the font lacks (normalization), and
         // fraction slashes.
         var needs = 0
+        var clusters = ClusterState()
         for c in text.scalars {
             let code = c.codePoint
             if strong == 0 {
@@ -226,7 +229,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 }
             }
 
-            let g = layoutGlyph(c, offset, glyphs.isEmpty ? -1 : glyphs[glyphs.count - 1].cluster, gdef, font)
+            let g = layoutGlyph(c, offset, glyphs.isEmpty ? -1 : glyphs[glyphs.count - 1].cluster, &clusters, gdef, font)
             if code >= 0xC0 {
                 needs |= runNeeds(g)
             }
@@ -330,6 +333,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         result.reserveCapacity(text.utf8Count)
         var offset = 0
         var previous = -1
+        var clusters = ClusterState()
         // The last script of a scalar past ASCII, and whether a shaper of
         // its own or right to left shapes it.
         var lastScript = Script.Common
@@ -340,6 +344,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             if code < 0x80 {
                 if let a = font.glyph(for: c) {
                     var glyph = ShapedGlyph(glyph: a, cluster: offset, xAdvance: font.advance(of: a))
+                    clusters = ClusterState()
                     offset += 1
                     if kerning && previous >= 0 {
                         let kern = font.kerning(result[previous].glyph, a)
@@ -374,7 +379,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 return none
             }
 
-            let g = layoutGlyph(c, offset, result.isEmpty ? -1 : result[result.count - 1].cluster, gdef, font)
+            let g = layoutGlyph(c, offset, result.isEmpty ? -1 : result[result.count - 1].cluster, &clusters, gdef, font)
             // A character the font lacks may be drawn by its parts.
             if code >= 0xC0 && !g.ignorable && (runNeeds(g) & 2) != 0 {
                 return none
@@ -420,9 +425,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// The glyph of the character, from `offset` in the text: its cmap's
     /// (or the space's for a space the font lacks), its class (GDEF's, or
     /// a mark for a nonspacing mark), and its cluster, the one before's
-    /// (`previous`, -1 for none) for a mark, a ZWJ, an emoji modifier or a
-    /// tag.
-    fn layoutGlyph(_ c: Char, _ offset: Int, _ previous: Int, _ gdef: GlyphDefinitions, _ font: Font) -> LayoutGlyph {
+    /// (`previous`, -1 for none) where the character goes on with that, as
+    /// `clusters` has read them so far.
+    fn layoutGlyph(_ c: Char, _ offset: Int, _ previous: Int, _ clusters: inout ClusterState, _ gdef: GlyphDefinitions, _ font: Font) -> LayoutGlyph {
         let code = c.codePoint
         var glyph = 0
         var space = 0
@@ -455,10 +460,8 @@ public struct OpenTypeShaper: Shaper, Sendable {
             markClass = glyphClass == 3 ? gdef.markClass(glyph) : 0
         }
 
-        var cluster = offset
-        if previous >= 0 && (mark || code == 0x200D || (code >= 0x1F3FB && code <= 0x1F3FF) || (code >= 0xE0020 && code <= 0xE007F)) {
-            cluster = previous
-        }
+        let continues = clusters.read(code, mark: mark)
+        let cluster = continues && previous >= 0 ? previous : offset
 
         return LayoutGlyph(glyph: glyph, cluster: cluster, glyphClass: glyphClass, markClass: markClass, ligature: 0, component: 0, components: 1, multiplied: false, ignorable: ignorable, space: space, code: code, mark: mark)
     }
@@ -466,7 +469,8 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// The glyph made the scalar's, in the cluster it is in: what
     /// normalization and mirroring change it to.
     fn remapped(_ g: LayoutGlyph, _ code: Int, _ gdef: GlyphDefinitions, _ font: Font) -> LayoutGlyph {
-        var result = layoutGlyph(Char.fromCodePoint(value: code)!, g.cluster, -1, gdef, font)
+        var alone = ClusterState()
+        var result = layoutGlyph(Char.fromCodePoint(value: code)!, g.cluster, -1, &alone, gdef, font)
         result.mask = g.mask
         return result
     }

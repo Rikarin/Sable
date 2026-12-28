@@ -215,6 +215,17 @@ extension LlvmEmitter {
             conforming.append((protocolName: protocolDescriptorName("$boxed$" + boxed), witnesses: none))
         }
 
+        // Another image's record, with what that image knows of: what this
+        // one adds to it is registered (givenRegistration).
+        let symbol = native.key(name)
+        if native.isImported(symbol) {
+            let known = native.edge?.imports?.conformances[symbol] ?? Set()
+            let added = conforming.map { $0.protocolName }.filter { !known.contains(self.native.key($0)) }
+            if !added.isEmpty {
+                given.append((type: name, protocols: added))
+            }
+        }
+
         var conformances: String? = none
         if !conforming.isEmpty {
             let arrayName = "\"sable.conformances.\(mangled)\""
@@ -996,17 +1007,20 @@ extension LlvmEmitter {
     /// function that registers all it made is called, and no type is left
     /// out: code loaded as the program runs may ask for any. A constructor,
     /// or, in a library C links, what its start calls.
-    public static fn registrationsUnit(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget) -> EmittedIr {
+    public static fn registrationsUnit(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget, images: SharedEdge? = none) -> EmittedIr {
         let made = LlvmNative(LlvmLibrary.chosen(), target, name: LlvmEmitter.moduleDescription)
+        made.edge = images
         LlvmEmitter.registrations(units, describes: describes, everything: everything, library: library, target, into: LlvmModule(native: made))
+        made.takeImports()
         return EmittedIr(made)
     }
 
     /// What names the module 'registrationsUnit' makes.
-    public static fn registrationsKey(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget) -> String {
+    public static fn registrationsKey(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget, images: SharedEdge? = none) -> String {
         // A unit's function is named by the checksum of what it registers.
         let names = units.map({ $0.split(separator: LlvmEmitter.typeMark).first ?? "" })
-        return "registers\n\(target.triple)\n\(describes) \(everything) \(library)\n\(names.joined(separator: "\n"))"
+        let shared = images.map { "\nimages \($0.exports) \($0.imports?.key ?? "")" } ?? ""
+        return "registers\n\(target.triple)\n\(describes) \(everything) \(library)\(shared)\n\(names.joined(separator: "\n"))"
     }
 
     static fn registrations(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget, into llvm: LlvmModule) {
@@ -1034,9 +1048,11 @@ extension LlvmEmitter {
         let entry = records.entry
         let align = target.arch == "wasm32" ? 4 : 8
         var declared = Set<String>()
+        var elsewhere: String[] = []
         for type in made.map({ $0.0 }).sorted() {
             let mangled = type.slice(from: 1, to: type.count)
             let isGeneric = type.hasPrefix("#")
+            let isElsewhere = !isGeneric && llvm.native.isImported(llvm.native.key("\"sable.type.\(mangled)\""))
             var each: (kind: Int, symbol: String)[] = []
             var instances: String[] = []
             for part in made[type]! {
@@ -1045,6 +1061,11 @@ extension LlvmEmitter {
                 let isTable = kind == "\(RegisteredKind.Table.value)"
                 let isKept = kind == "\(RegisteredKind.Kept.value)"
                 let symbol = isTable ? "\"sable.witnesses.\(mangled).\(named)\"" : isKept ? "\"sable.type.\(named)\"" : isGeneric ? "\"\(named)\"" : LlvmEmitter.global(named)
+                // What another image has is registered by it.
+                if llvm.native.isImported(llvm.native.key(symbol)) && !(isGeneric && isKept) {
+                    continue
+                }
+
                 if isGeneric && isKept {
                     instances.append(symbol)
                 } else {
@@ -1062,6 +1083,10 @@ extension LlvmEmitter {
                 }
             }
 
+            if isElsewhere && each.isEmpty {
+                continue
+            }
+
             let listed = isGeneric ? "\"sable.registered.#\(mangled)\"" : LlvmEmitter.registeredName(mangled)
             let list = llvm.constant(listed, .structure([.i64, .array(each.count, .structure([.i64, .pointer]))]), linkage: .Hidden, align: 8, with: isGeneric && target.family != .MacOS ? LlvmEmitter.genericSymbol(mangled) : none)
             list.open()
@@ -1076,6 +1101,23 @@ extension LlvmEmitter {
 
             list.close()
             list.close()
+
+            // Another image's type, to which this one's code gave something:
+            // no record here has the entry (LlvmNative.takeImports).
+            if isElsewhere {
+                let own = llvm.constant("\"sable.entry.\(mangled)\"", entry, linkage: .HiddenKept, align: align, section: LlvmEmitter.entrySection(target))
+                own.open()
+                own.distance(to: "\"sable.type.\(mangled)\"")
+                own.distance(to: listed)
+                own.zero()
+                own.zero()
+                own.close()
+                if declared.insert("\"sable.type.\(mangled)\"") {
+                    llvm.declareVariable("\"sable.type.\(mangled)\"", .i8, hidden: true)
+                }
+
+                elsewhere.append("\"sable.entry.\(mangled)\"")
+            }
 
             // An entry of no type, among the types', in one COMDAT with its
             // list, which nothing else names (typeEntryName).
@@ -1120,7 +1162,8 @@ extension LlvmEmitter {
                 llvm.declareVariable(last, .i8, hidden: true)
             }
             default => {
-                llvm.use([first])
+                elsewhere.append(first)
+                llvm.use(elsewhere)
                 (first, last) = ("__start_sable_types", "__stop_sable_types")
                 llvm.declareVariable(first, .i8, hidden: true)
                 llvm.declareVariable(last, .i8, hidden: true)
@@ -1500,6 +1543,35 @@ extension LlvmEmitter {
         return constructor("witnesses") { body in self.register(body, registered) }
     }
 
+    /// A constructor that tells the runtime which protocols the module has
+    /// types of other images conform to ('sable_register_conformances').
+    /// None for none, as in every module of a static program.
+    fn givenRegistration() -> String? {
+        if given.isEmpty {
+            return none
+        }
+
+        for (i, each) in given.enumerated() {
+            let array = llvm.constant("\"sable.given.\(i)\"", .array(each.protocols.count, records.conformance), linkage: .Internal)
+            array.open()
+            for protocolName in each.protocols {
+                array.open()
+                refer(array, protocolName)
+                refer(array, none)
+                array.close()
+            }
+
+            array.close()
+        }
+
+        llvm.declare("sable_register_conformances", .void, [.pointer, .pointer, .i64])
+        return constructor("given") { body in
+            for (i, each) in self.given.enumerated() {
+                body.call("sable_register_conformances", .void, [body.named(each.type), body.named("\"sable.given.\(i)\""), body.integer(.i64, each.protocols.count)])
+            }
+        }
+    }
+
     // ---- Witness tables -------------------------------------------------
 
     /// The symbol of a conformance's witness table, or, with a suffix, of
@@ -1717,6 +1789,11 @@ extension FunctionEmitter {
     fn loadRef(_ address: LlvmValue) -> LlvmValue {
         if !emitter.relative {
             return builder.load(.pointer, address, facts: LoadFacts.unchanging)
+        }
+
+        // It may be another image's.
+        if emitter.native.edge != none {
+            return builder.call(LlvmNative.reference, .pointer, [address])
         }
 
         let name = builder.name()

@@ -480,6 +480,9 @@ typedef struct SableTypeRecord {
 
 static SableRegistry describers = { NULL, sizeof(SableTypeRecord) };
 
+// What a registry has of a type, as its entry's list says it.
+static int64_t registered_kind(const SableRegistry *registry);
+
 static void register_function(SableRegistry *registry, const SableTypeMetadata *type, SableTypeFunction function) {
     registry_add(registry, &(SableTypeRecord){ .type = type, .function = function });
 }
@@ -489,6 +492,14 @@ static void register_function(SableRegistry *registry, const SableTypeMetadata *
 // plugin's, until function_done says that it has been called.
 static SableTypeFunction function_for(const SableRegistry *registry, const SableTypeMetadata *type, bool *entered) {
     int64_t count;
+    *entered = false;
+    if (linked_images) {
+        const void *own = entry_made(type, registered_kind(registry), NULL);
+        if (own != NULL) {
+            return (SableTypeFunction)(uintptr_t)own;
+        }
+    }
+
     registry_enter();
     const SableTypeRecord *all = registry_read(registry, &count), *found = NULL;
     for (int64_t i = 0; i < count; i++) {
@@ -508,6 +519,10 @@ static SableTypeFunction function_for(const SableRegistry *registry, const Sable
     *entered = found != NULL && found->image != 0;
     if (!*entered) {
         registry_leave();
+    }
+
+    if (linked_images && function == NULL) {
+        function = (SableTypeFunction)(uintptr_t)entry_made_for_equal(type, registered_kind(registry), NULL);
     }
 
     return function;
@@ -3079,27 +3094,6 @@ static void *box_made(void *value, const SableTypeMetadata *type) {
 
 // ---- Images forgotten -----------------------------------------------------------
 
-// What a program built in units registers of a type as it starts (#4323): an
-// entry each unit's copy of the type's metadata points at, in a section the
-// linker joins into one array, so that there is one of each type the program
-// has left and none of any other. 'registered' has what the program's units
-// made for the type, which the object the build links last says
-// (LlvmEmitter.registrationsUnit); 'shape' a generic class's.
-typedef struct SableRegistered {
-    int64_t count;
-    struct {
-        int64_t kind; // SABLE_REGISTERS_*
-        const void *what;
-    } each[];
-} SableRegistered;
-
-typedef struct SableTypeEntry {
-    SableRef type;       // const SableTypeMetadata *; null for a generic type, and in the array's first and last
-    SableRef registered; // const SableRegistered *, or null
-    SableRef shape;      // const SableAggregateShape *, or null
-    SableRef generic;    // const SableTypeEntry *: its generic type's, so that the linker keeps it; or null
-} SableTypeEntry;
-
 // What was made for every instance of a generic type, by the type's name.
 typedef struct SableGenericRecord {
     const char *name;
@@ -3147,15 +3141,34 @@ static void register_made(const SableTypeMetadata *type, int64_t kind, const voi
     }
 }
 
+static int64_t registered_kind(const SableRegistry *registry) {
+    return registry == &describers         ? SABLE_REGISTERS_DESCRIBER
+           : registry == &debug_describers ? SABLE_REGISTERS_DEBUG_DESCRIBER
+           : registry == &erasers          ? SABLE_REGISTERS_ERASER
+           : registry == &boxers           ? SABLE_REGISTERS_BOXER
+           : registry == &reconveners      ? SABLE_REGISTERS_RECONVENER
+                                           : SABLE_REGISTERS_CASTER;
+}
+
 void sable_register_types(const SableTypeEntry *at, const SableTypeEntry *end) {
+    if (linked_images) {
+        entries_come(at, end);
+    }
+
     for (; at < end; at++) {
         if (SABLE_REF(at->shape) != NULL) {
             sable_register_generic_class(SABLE_REF(at->shape), SABLE_REF(at->type));
         }
 
+        // Read where it is, by the type's record, where that is the image's.
+        const SableTypeMetadata *type = SABLE_REF(at->type);
+        if (linked_images && type != NULL && SABLE_REF(type->entry) == at) {
+            continue;
+        }
+
         const SableRegistered *made = SABLE_REF(at->registered);
         for (int64_t i = 0; made != NULL && i < made->count; i++) {
-            register_made(SABLE_REF(at->type), made->each[i].kind, made->each[i].what);
+            register_made(type, made->each[i].kind, made->each[i].what);
         }
     }
 }

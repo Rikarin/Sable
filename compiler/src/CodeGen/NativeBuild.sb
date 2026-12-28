@@ -91,6 +91,10 @@ public struct NativeOptions {
     /// which a plugin's is checked against. None for any other program.
     public var pluginHostManifest: String? = none
 
+    /// Link a program against the standard library and the runtime as shared
+    /// libraries of Sable's own (#6554, docs/05 §5.4).
+    public var sharedLibraries: Bool = false
+
     /// Compile the program and the runtime as position-independent code,
     /// which a shared library — or a static one linked into one — must be.
     /// Only ELF needs asking: Mach-O and COFF code is so already.
@@ -110,7 +114,8 @@ public struct NativeOptions {
         get {
             let runtimeKey = runtime == .Full ? "" : "|runtime=" + RuntimeProfiles.name(runtime)
             let hostKey = pluginHostManifest.map { "|plugin-host=" + CacheKey.checksum($0) } ?? ""
-            return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)"
+            let sharedKey = sharedLibraries ? "|shared-libraries" : ""
+            return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)\(sharedKey)"
         }
     }
 
@@ -1296,7 +1301,11 @@ public struct NativeBuild {
             dependencies.append(whole.key)
         }
 
-        let flags = NativeBuild.runtimeFlags(options, lto)
+        var flags = NativeBuild.runtimeFlags(options, lto)
+        if options.sharedLibraries {
+            flags.append("shared")
+        }
+
         let key = cache.key("runtime", "sable-runtime", CompilerIdentity.version, CacheKey.checksum(NativeBuild.runtimeSource), target.triple, [
             "flags=" + flags.joined(separator: " "),
             "llvm=" + LlvmLibrary.identity,
@@ -1312,7 +1321,12 @@ public struct NativeBuild {
                 return NativeBuildResult(false, "error: the runtime's bitcode '\(compiledFrom)' cannot be read: \(said)")
             }
 
-            let made = LlvmCompile.compile(EmittedIr(LlvmNative(c, context: context, llvmModule: llvmModule)), objectPath, compiled, unit: "sable_runtime", foreign: true)
+            let native = LlvmNative(c, context: context, llvmModule: llvmModule)
+            if options.sharedLibraries, let missing = native.shareRuntime() {
+                return NativeBuildResult(false, "error: \(missing)")
+            }
+
+            let made = LlvmCompile.compile(EmittedIr(native), objectPath, compiled, unit: "sable_runtime", foreign: true)
             if !made.succeeded {
                 return made
             }

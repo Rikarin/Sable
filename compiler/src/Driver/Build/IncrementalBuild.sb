@@ -157,6 +157,11 @@ struct BuildSettings {
     /// setting of the profile's, but what the program's code says.
     var fieldDescriptors: Bool = false
 
+    /// How the units take part in a program of several images (SilModule.images),
+    /// and the library it links (SharedLibraries); none for a static one.
+    var images: SharedEdge? = none
+    var shared: SharedLibrary? = none
+
     var debugAssertionsGiven: Bool? = none
     var optimizedProgramGiven: Bool? = none
 
@@ -214,7 +219,7 @@ struct BuildSettings {
     /// and has no debug information.
     var separate: Bool {
         get {
-            if plugin {
+            if plugin || native.sharedLibraries {
                 return true
             }
 
@@ -252,7 +257,7 @@ struct BuildSettings {
     /// large, and again whenever a program uses another name of it, and which
     /// inlines across the parts. Not an optimized program's with no ThinLTO,
     /// in which nothing would, nor a plugin's, which starts each unit itself.
-    var splitsLibrary: Bool => optimize && !plugin && (native.lto == .Thin || native.lto == .Off && !optimizedProgram)
+    var splitsLibrary: Bool => optimize && !plugin && (native.lto == .Thin || native.lto == .Off && (!optimizedProgram || native.sharedLibraries))
 
     /// Whether a unit compiled again keeps the bodies no change reached
     /// (KeptParts): in parts with debug information, or optimized without.
@@ -288,6 +293,10 @@ struct BuildSettings {
 
             if fieldDescriptors {
                 options.append("fields=True")
+            }
+
+            if let edge = images {
+                options.append("images=\(edge.exports ? "exports" : "")\(edge.imports.map { "|" + $0.key } ?? "")")
             }
 
             return options
@@ -987,12 +996,21 @@ struct IncrementalBuild {
     /// Of the packages the first unit's is not of, only the modules the
     /// program reaches are part of it (ModuleReach), unless 'everything' is:
     /// a session's entries may import any.
-    static fn build(_ given: UnitPlan[], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none, warned: BuildWarnings? = none, everything: Bool = false) -> BuildOutcome {
+    static fn build(_ given: UnitPlan[], _ asked: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none, warned: BuildWarnings? = none, everything: Bool = false) -> BuildOutcome {
         var units: UnitPlan[] = []
         for unit in given {
             if !unit.files.isEmpty {
                 units.append(unit)
             }
+        }
+
+        var settings = asked
+        if settings.native.sharedLibraries {
+            if let refusal = SharedLibraries.refusal(settings) {
+                return .failed(["error: " + refusal])
+            }
+
+            settings = SharedLibraries.settings(settings)
         }
 
         let steps = BuildSteps.current
@@ -1012,7 +1030,7 @@ struct IncrementalBuild {
         _ = IncrementalBuild.toolchain
         BuildTimings.end(timings, "toolchain", started)
 
-        let settingsKey = "\(IncrementalBuild.cacheVersion)|\(IncrementalBuild.toolchain)|\(settings.profile)|opt=\(IncrementalBuild.capital(settings.optimize))|debug=\(settings.debugDirectory ?? "")|exclusivity=\(IncrementalBuild.capital(settings.exclusivity))|overflow=\(IncrementalBuild.capital(settings.overflowChecks))|whole=\(IncrementalBuild.capital(settings.whole))|deny-reflection=\(IncrementalBuild.capital(settings.denyReflection))|arc=\(IncrementalBuild.capital(settings.arcChecks))|sil=\(settings.silLevel)|debug-assertions=\(IncrementalBuild.capital(settings.debugAssertions))|native=\(settings.native.key)|library=\(IncrementalBuild.libraryName(settings.library))|plugin=\(IncrementalBuild.capital(settings.plugin))|hot=\(IncrementalBuild.capital(settings.hotManifest != none))|patch=\(IncrementalBuild.capital(settings.hotPatch))\(settings.verificationAsked ? "|verified" : "")"
+        var settingsKey = "\(IncrementalBuild.cacheVersion)|\(IncrementalBuild.toolchain)|\(settings.profile)|opt=\(IncrementalBuild.capital(settings.optimize))|debug=\(settings.debugDirectory ?? "")|exclusivity=\(IncrementalBuild.capital(settings.exclusivity))|overflow=\(IncrementalBuild.capital(settings.overflowChecks))|whole=\(IncrementalBuild.capital(settings.whole))|deny-reflection=\(IncrementalBuild.capital(settings.denyReflection))|arc=\(IncrementalBuild.capital(settings.arcChecks))|sil=\(settings.silLevel)|debug-assertions=\(IncrementalBuild.capital(settings.debugAssertions))|native=\(settings.native.key)|library=\(IncrementalBuild.libraryName(settings.library))|plugin=\(IncrementalBuild.capital(settings.plugin))|hot=\(IncrementalBuild.capital(settings.hotManifest != none))|patch=\(IncrementalBuild.capital(settings.hotPatch))\(settings.verificationAsked ? "|verified" : "")"
 
         // ---- Read and hash every file ---------------------------------------
         started = BuildTimings.start(timings)
@@ -1085,7 +1103,10 @@ struct IncrementalBuild {
             return fields
         }
 
-        if settings.session == none, let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
+        // The libraries it is linked against are beside it still.
+        let libraries = (try? File.readLines(record + ".libraries")) ?? []
+        let found = !settings.native.sharedLibraries || !libraries.isEmpty && libraries.allSatisfy { File.exists(Path.join(Path.directory(executable), $0)) }
+        if settings.session == none, found, let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
             if steps.isShown {
                 steps.looked(CacheLookup(packageName: programName, unit: "", described: described, hit: true, key: buildKey))
             }
@@ -1145,8 +1166,28 @@ struct IncrementalBuild {
         parsing.end(timings, "parse")
 
         started = BuildTimings.start(timings)
-        let library = Library.forProgram(sources.program, sources.trees[0][0].options)
-        BuildTimings.end(timings, "library source", started)
+        let options = sources.trees[0][0].options
+        var library: SourceFile[] = []
+        if settings.native.sharedLibraries {
+            if Library.brought(sources.program, options).entries.isEmpty {
+                let whole = SharedLibraries.everything(options)
+                library = whole.trees
+                BuildTimings.end(timings, "library source", started)
+                let (made, errors) = SharedLibraries.standard(whole, options, settings, cache, timings)
+                guard let shared = made else {
+                    return .failed(errors)
+                }
+
+                settings.shared = shared
+                settings.images = SharedEdge(exports: false, imports: shared.names)
+                settingsKey += "|images=\(shared.names.key)"
+            } else {
+                return .failed(["error: the program has files of the standard library's own modules, which the shared library has already: it is built without shared libraries"])
+            }
+        } else {
+            library = Library.forProgram(sources.program, options)
+            BuildTimings.end(timings, "library source", started)
+        }
 
         let outcome = settings.separate
             ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
@@ -1182,6 +1223,10 @@ struct IncrementalBuild {
 
             started = BuildTimings.start(timings)
             IncrementalBuild.record(record, buildKey, executable, outcome.warnings)
+            if let shared = settings.shared {
+                _ = try? File.write(record + ".libraries", shared.fileName + "\n")
+            }
+
             IncrementalBuild.writeFields(programPath, buildKey, programFields())
             BuildTimings.end(timings, "record", started)
         }
@@ -1523,7 +1568,7 @@ struct IncrementalBuild {
         // every unit's metadata carry them, as it would compiled whole: the
         // libraries', kept for every program, in an entry of their own
         // (#1145).
-        settings.fieldDescriptors = IncrementalBuild.readsFields(faces)
+        settings.fieldDescriptors = settings.shared != none || IncrementalBuild.readsFields(faces)
 
         // ---- Each unit's key ---------------------------------------------------
         // Its files, and the interfaces of the units it depends on — not the
@@ -1535,13 +1580,23 @@ struct IncrementalBuild {
         started = BuildTimings.start(timings)
         let modules = IncrementalBuild.modulesOf(own, faces)
         let dependencies = UnitGraph.dependencies(modules.facts)
-        let prints = IncrementalBuild.printsOf(own, standard, declared, dependencies)
+        var prints = IncrementalBuild.printsOf(own, standard, declared, dependencies)
+        // A shared library is the same for every program: what one has its
+        // types conform to, that program registers.
+        if settings.shared != none {
+            prints.library = "none"
+        }
 
         // Whether the metadata a unit writes carries field descriptors: in
         // the libraries' entries by their options (codeOptions).
         let fields = settings.fieldDescriptors ? "\nfields" : ""
         standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(prints.library)\(fields)")
-        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, prints.library)
+        var forStandard = settings.forLibrary
+        if settings.shared != none {
+            forStandard.images = SharedEdge(exports: true, imports: none)
+        }
+
+        let standardEntry = IncrementalBuild.standardLibraryKey(cache, forStandard, standard.trees, prints.library)
         standard.entry = standardEntry
 
         let dependencyEntries = IncrementalBuild.keyDependencies(own, plans, prints.conformances, standardEntry, settings, cache)
@@ -2874,7 +2929,15 @@ struct IncrementalBuild {
         // A library C links: a static one carries the units' objects and the
         // runtime's, a dynamic one links them as an executable does.
         var link = NativeBuildResult(false, "")
-        if let kind = settings.library {
+        if let shared = settings.shared {
+            linked.append(shared.path)
+            if let problem = SharedLibraries.put(shared, beside: executable) {
+                linking.end(timings, "link")
+                return .failed([problem], warnings: warnings)
+            }
+
+            link = NativeObjects.link(linked, executable, options: settings.linking, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
+        } else if let kind = settings.library {
             var parts = IncrementalBuild.linkInputs(units, settings, archives: kind == .Dynamic)
             parts.append(registering)
             if kind == .Static {
@@ -3030,6 +3093,10 @@ struct IncrementalBuild {
         // table, and the IR of the unit asked for.
         if settings.plugin || settings.session != none || settings.hotManifest != none {
             return .failed([detail])
+        }
+
+        if settings.shared != none {
+            return .failed(["error: the program cannot be linked against shared libraries, as it has to be compiled whole: \(detail)"])
         }
 
         if settings.printsIr {
@@ -3651,6 +3718,7 @@ struct IncrementalBuild {
         let unit = whole?.unit ?? SilUnit({ tree in owned.contains(tree) })
         unit.compilesGenerics = library
         unit.debugged = settings.debug
+        unit.servesOthers = settings.images?.exports ?? false
         unit.sees = sees
         unit.asked = asked
         unit.named = named
@@ -3668,6 +3736,7 @@ struct IncrementalBuild {
             silModule.fieldDescriptors = true
         }
 
+        silModule.images = settings.images
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
@@ -3983,6 +4052,13 @@ struct IncrementalBuild {
             return BuildOutcome(true, [], "fresh", 0, 2)
         }
 
+        return IncrementalBuild.makeStandard(unit, program, trees, options, settings.forLibrary, cache)
+    }
+
+    /// Compiles the standard library 'program' imports, for programs that
+    /// conform none of its types by extension, into its entry, 'unit'.
+    static fn makeStandard(_ unit: LibraryUnit, _ program: SourceFile, _ trees: SourceFile[], _ options: ParseOptions, _ settings: BuildSettings, _ cache: BuildCache) -> BuildOutcome {
+        let target = settings.native.targetOrHost
         var all = [program]
         all.append(contentsOf: trees)
         let compilation = Compilation.create(all, options)
@@ -4007,10 +4083,10 @@ struct IncrementalBuild {
             _ = staging.path
         }
 
-        let native = settings.forLibrary.native
+        let native = settings.native
         let pool = CodegenPool(none)
         let compiler = LibraryCompiler(unit, native, target, unit: "std", "\(staging.path)", pool)
-        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none, sees: IncrementalBuild.filesOf([trees]), compiling: compiler)
+        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings, Pipeline.embeddedSources(trees, [program]), none, sees: IncrementalBuild.filesOf([trees]), compiling: compiler)
         if !lowered.errors.isEmpty {
             _ = pool.finish()
             return .failed(lowered.errors)
@@ -4171,7 +4247,8 @@ struct IncrementalBuild {
     /// generated again whenever that one changed (#927). Where several units
     /// have a copy of a function, the link keeps the first too: a library's
     /// own, whatever the program's units have.
-    static fn linkInputs(_ units: BuildUnit[], _ settings: BuildSettings, archives: Bool = true) -> String[] {
+    static fn linkInputs(_ given: BuildUnit[], _ settings: BuildSettings, archives: Bool = true) -> String[] {
+        let units = IncrementalBuild.linkedIn(given, settings)
         if !NativeObjects.bitcode(settings.native).isEmpty {
             var inputs: String[] = []
             for unit in units.reversed() {
@@ -4189,6 +4266,25 @@ struct IncrementalBuild {
         return inputs
     }
 
+    /// The units that are in the program itself: all but the standard
+    /// library, last of them, where a shared library has it.
+    static fn linkedIn(_ units: BuildUnit[], _ settings: BuildSettings) -> BuildUnit[] => settings.shared == none ? units : units[..<(units.count - 1)].toArray()
+
+    /// What a unit's '.abi' says it registers, and whether it describes values.
+    static fn registrationsIn(_ path: String) -> (lines: String[], describes: Bool) {
+        var lines: String[] = []
+        var describes = false
+        for line in (try? File.readLines(path)) ?? [] {
+            if line.hasPrefix(IncrementalBuild.describesLine) {
+                describes = true
+            } else if line.hasPrefix(IncrementalBuild.registersLine), let (said, _) = IncrementalBuild.splitAtTab(line, last: false) {
+                lines.append(said.slice(from: IncrementalBuild.registersLine.count, to: said.count))
+            }
+        }
+
+        return (lines: lines, describes: describes)
+    }
+
     /// The object that registers, as the program starts, what its units made
     /// for its types (LlvmEmitter.registrationsUnit): each type's witness
     /// tables, and its describers where a unit may write a value out by one
@@ -4198,34 +4294,30 @@ struct IncrementalBuild {
     static fn registrationsObject(_ units: BuildUnit[], _ settings: BuildSettings, _ objects: String) -> (result: NativeBuildResult, path: String) {
         var registrations: String[] = []
         let everything = settings.native.pluginHostManifest != none || settings.hotManifest != none || settings.session != none
-        var describes = everything
-        for unit in units {
-            for line in (try? File.readLines(unit.abiPath)) ?? [] {
-                if line.hasPrefix(IncrementalBuild.describesLine) {
-                    describes = true
-                } else if line.hasPrefix(IncrementalBuild.registersLine), let (said, _) = IncrementalBuild.splitAtTab(line, last: false) {
-                    let registers = said.slice(from: IncrementalBuild.registersLine.count, to: said.count)
-                    if !registrations.contains(registers) {
-                        registrations.append(registers)
-                    }
-                }
+        // A shared library describes the values it has the types of, whoever asks.
+        var describes = everything || settings.shared != none
+        for unit in IncrementalBuild.linkedIn(units, settings) {
+            let said = IncrementalBuild.registrationsIn(unit.abiPath)
+            describes = describes || said.describes
+            for registers in said.lines where !registrations.contains(registers) {
+                registrations.append(registers)
             }
         }
 
-        return IncrementalBuild.registrationsObject(registrations, describes: describes, everything: everything, library: settings.library != none, settings.native, objects)
+        return IncrementalBuild.registrationsObject(registrations, describes: describes, everything: everything, library: settings.library != none, settings.native, objects, images: settings.images)
     }
 
     /// The same of what the units say they register, kept in 'objects' by
     /// what it is.
-    static fn registrationsObject(_ registrations: String[], describes: Bool, everything: Bool = false, library: Bool, _ native: NativeOptions, _ objects: String) -> (result: NativeBuildResult, path: String) {
+    static fn registrationsObject(_ registrations: String[], describes: Bool, everything: Bool = false, library: Bool, _ native: NativeOptions, _ objects: String, images: SharedEdge? = none) -> (result: NativeBuildResult, path: String) {
         let target = native.targetOrHost
-        let key = LlvmEmitter.registrationsKey(registrations, describes: describes, everything: everything, library: library, target)
+        let key = LlvmEmitter.registrationsKey(registrations, describes: describes, everything: everything, library: library, target, images: images)
         let path = Path.join(objects, IncrementalBuild.hash("\(IncrementalBuild.toolchain)\n\(NativeObjects.flags(native))\n\(key)") + ".registers.o")
         if File.exists(path) {
             return (result: NativeBuildResult(true, ""), path: path)
         }
 
-        let ir = LlvmEmitter.registrationsUnit(registrations, describes: describes, everything: everything, library: library, target)
+        let ir = LlvmEmitter.registrationsUnit(registrations, describes: describes, everything: everything, library: library, target, images: images)
         return (result: LlvmCompile.compile(ir, path, native, unit: "registrations"), path: path)
     }
 

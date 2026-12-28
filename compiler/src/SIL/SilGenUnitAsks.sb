@@ -138,23 +138,40 @@ extension SilGen {
             }
         }
 
+        // What templates are asked for by, of what the code asked.
+        var asked = Set<String>()
         for opened in openedProtocols {
-            info.asks.insert("open\t\(opened.boxes ? 1 : 0)\t\(opened.describes ? 1 : 0)\t\(SilGen.qualifiedName(opened.protocolType))")
+            let line = "open\t\(opened.boxes ? 1 : 0)\t\(opened.describes ? 1 : 0)\t\(SilGen.qualifiedName(opened.protocolType))"
+            if isAskedByCode(line) {
+                info.asks.insert(line)
+                asked.insert(SilGen.qualifiedName(opened.protocolType))
+            }
         }
 
         for target in castTargets {
-            info.asks.insert("cast\t\(SilGen.qualifiedName(target))")
+            let line = "cast\t\(SilGen.qualifiedName(target))"
+            if isAskedByCode(line) {
+                info.asks.insert(line)
+                asked.insert(SilGen.qualifiedName(target))
+            }
+        }
+
+        for associated in templateAssociatedProtocols {
+            asked.insert(SilGen.qualifiedName(associated))
         }
 
         for protocolType in askedProtocols() {
-            info.asks.insert("template\t\(SilGen.qualifiedName(protocolType))")
+            let name = SilGen.qualifiedName(protocolType)
+            if !owner.servesOthers || asked.contains(name) || describesMadeTypes && protocolType.name == "Debug" {
+                info.asks.insert("template\t\(name)")
+            }
         }
 
         for described in describedBases {
             info.asks.insert("describe\t\(SilGen.qualifiedName(described))")
         }
 
-        if erasesHeldErrors {
+        if erasesHeldErrors && isAskedByCode("erase\t") {
             info.asks.insert("erase\t")
         }
 
@@ -340,7 +357,47 @@ extension SilGen {
             answer(asks)
             lowerReached()
         }
+
+        if owner.servesOthers {
+            serveOthers()
+            lowerReached()
+        }
     }
+
+    /// Makes what a program linked against this unit may ask of its types,
+    /// for every protocol there is here: as if the unit opened a type as
+    /// each, and cast to each. It has asked neither (recordAsks), so a
+    /// program makes of its own types only what the unit's code asks for.
+    fn serveOthers() {
+        servingOthers = true
+        defer {
+            servingOthers = false
+        }
+
+        for declared in compilation.modules {
+            for member in declared.members {
+                if let protocolType = member as? NamedTypeSymbol, let at = protocolType.declarations.first, SilGen.isRecorded(protocolType) {
+                    openedProtocol(protocolType, true, true, at)
+                    castTarget(protocolType, at)
+                }
+            }
+        }
+
+        if !erasesHeldErrors, let at = core.error.declarations.first {
+            erasesHeldErrors = true
+            serve(ServedKey(.Erased, core.error), at)
+        }
+    }
+
+    /// Notes what the unit's code asks, apart from what is made for others.
+    fn noteAsk(_ line: String) {
+        if !servingOthers, let owner = unit, owner.servesOthers {
+            askedByCode.insert(line)
+        }
+    }
+
+    /// Whether the unit's code asked it.
+    fn isAskedByCode(_ line: String) -> Bool => unit?.servesOthers != true || askedByCode.contains(line)
 
     fn answer(_ asks: UnitAsks) {
         for line in asks.lines where line.hasPrefix("instance\t") {

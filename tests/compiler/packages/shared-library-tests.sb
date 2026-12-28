@@ -1,0 +1,319 @@
+//@ requires: os:linux
+//@ run: run -q --shared-libraries
+//@ agree: run -q
+//@ no-file
+//@ timeout: 2400
+//=== casts-find-what-another-image-has
+// What a program and the shared standard library know of one another's types
+// (#6554, docs/06 §6.3, "Shared libraries"): the same as when they are one.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Time
+
+protocol Priced {
+    fn price() -> Int
+}
+
+// Of a type whose record is the library's.
+extension Int: Priced {
+    fn price() -> Int => self * 2
+}
+
+// Of a generic one, whose instances either image makes.
+extension Deque: Priced {
+    fn price() -> Int => count
+}
+
+// Of one the program names nowhere else: a value of it comes in a box that
+// the library fills (Mirror).
+extension Duration: Priced {
+    fn price() -> Int => totalSeconds
+}
+
+@derive(Equatable, Hashable, Serializable)
+struct Fruit: Priced {
+    let name: String
+    let cost: Int
+
+    fn price() -> Int => cost
+}
+
+struct Timed {
+    let wait: Duration
+    let tags: Dictionary<String, Int>
+}
+
+class Shape: Priced {
+    let side: Int
+    init(_ side: Int) { self.side = side }
+    fn price() -> Int => side
+}
+
+final class Square: Shape {
+    override fn price() -> Int => side * side
+}
+
+fn opened(_ value: any Any) -> String {
+    if let priced = value as? any Priced {
+        return "\(priced.price())"
+    }
+
+    return "not priced"
+}
+
+@main
+fn main() throws {
+    print("\(opened(21)) \(opened(Fruit(name: "fig", cost: 3))) \(opened("text")) \(opened(Deque([1, 2, 3]))) \(opened(Deque(["a"])))")
+    print("\(opened(Shape(3))) \(opened(Square(3)))")
+
+    // The library's own conformances, asked by the program.
+    let any: any Any = Deque([4, 5])
+    print("\(any is Deque<Int>) \(any is Deque<String>) \(any is any Debug) \(any is any Priced) \(any is any Error)")
+    print("\((IoError.NotFound("x") as any Any) is any Error)")
+
+    // The program's, by the library.
+    var held: Dictionary<Fruit, Int> = [:]
+    held[Fruit(name: "fig", cost: 3)] = 7
+    print("\(held[Fruit(name: "fig", cost: 3)] ?? 0) \(held)")
+    print(try Json.encode([Fruit(name: "fig", cost: 3)]))
+    print("\(try Json.decode(Fruit[].self, from: "[{\"name\":\"kiwi\",\"cost\":4}]"))")
+
+    // A value the library boxed, of a type either image has.
+    for field in Mirror(of: Timed(wait: .seconds(9), tags: ["a": 1])).fields {
+        print("\(field.name) \(opened(field.value)) \(field.value is Dictionary<String, Int>)")
+    }
+}
+//=== classes-errors-tasks-and-globals-cross-an-images-edge
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+
+enum Failure: Error { Odd, Even }
+
+class Held {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("gone: \(name)") }
+}
+
+// A class of the library's, extended here, which the library calls.
+@immutable
+final class Loud: Logger {
+    init() { super.init("loud", sinks: []) }
+    override fn log(_ level: Level, _ message: String, _ fields: Field[], template: String? = none) {
+        print("loud: \(message)")
+    }
+}
+
+fn first(_ text: String) -> Int {
+    print("global set up: \(text)")
+    return text.count
+}
+
+let early: Int = first("early")
+let late: Int = early + first("late")
+let request: TaskLocal<String> = TaskLocal("none")
+
+@main
+async fn main() {
+    // An error of the program's through a generic function of the library's.
+    do {
+        let odd = try [1, 2, 3].map { (x: Int) throws(Failure) -> Int in
+            if x == 2 { throw Failure.Even }
+            return x
+        }
+        print("\(odd.count)")
+    } catch {
+        print("thrown through: \(error)")
+    }
+
+    // One of the library's, caught here.
+    do {
+        _ = try File.read("/no/such/file")
+        print("read")
+    } catch {
+        let boxed: any Error = error
+        print("io: \(boxed is IoError) \(boxed is Failure)")
+    }
+
+    let logger: Logger = Loud()
+    logger.info("hi")
+    print("\(logger is Loud) \((logger as? Loud) != none)")
+
+    // Objects of the program's let go by the library's containers.
+    do {
+        let deque = Deque([Held("one"), Held("two")])
+        print("\(deque.count)")
+    }
+
+    // The runtime's tasks and thread-locals are one image's.
+    let seen = await request.withValue("r-17") {
+        await Task.spawn { request.value }.value
+    }
+    print("\(seen) \(request.value)")
+
+    print("\(early) \(late)")
+}
+//=== reflection-is-of-one-record-a-type
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Sable.Collections
+import Sable.Time
+
+struct Pair<A, B> {
+    let a: A
+    let b: B
+}
+
+fn typeOf<T>(_ value: T) -> Type => T.self
+
+@main
+fn main() {
+    let mirror = Mirror(of: Pair(a: Deque([1]), b: Duration.seconds(2)))
+    print("\(mirror.typeName) \(mirror.fields.map { $0.name })")
+    print("\(Reflect.typeName(Deque<Int>.self)) \(Reflect.typeName(Pair<Int, Duration>.self))")
+
+    // An instance both images may have made, and one only the program has.
+    print("\(typeOf(Deque([1])) == Deque<Int>.self) \(typeOf(["a": 1]) == Dictionary<String, Int>.self) \(typeOf(1) == Int.self) \(typeOf(1) == U8.self)")
+    print("\(typeOf(Pair(a: 1, b: "x")) == Pair<Int, String>.self)")
+    var seen: Set<Type> = Set()
+    seen.insert(Int.self)
+    seen.insert(typeOf(3))
+    seen.insert(Deque<Int>.self)
+    print("\(seen.count)")
+}
+//=== a-library-is-put-beside-the-program
+//@ steps
+// A profile asks for it, or the option; and what was built is as fresh as
+// its library is there.
+sable build | -
+$ target/dev/app
+files target/dev *.so | grep -o ^libsable-std-|\.so$
+// It has no runtime and no standard library of its own.
+$ {python} -I sizes.py target/dev/app
+$ {python} -I -c "import glob, os; os.remove(glob.glob('target/dev/libsable-std-*.so')[0])"
+sable build | -
+$ target/dev/app
+// A library of another key is refused by the loader, which names the one
+// wanted: not there, or another in its place.
+$ {python} -I others.py target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", profiles: [.dev(sharedLibraries: true)] }
+//--- src/main.sb
+module App
+
+@main
+fn main() {
+    print("hello")
+}
+//--- others.py
+import glob, os, re, shutil, subprocess, sys
+
+def tried():
+    ran = subprocess.run([sys.argv[1]], capture_output=True, text=True)
+    said = re.sub("[0-9a-f]{16}", "<key>", ran.stderr)
+    print(ran.returncode, ran.stdout, "needs its library" if "libsable-std-<key>.so" in said else said)
+
+[library] = glob.glob("target/dev/libsable-std-*.so")
+os.rename(library, "kept")
+tried()
+
+# Another library under its name: the same, of another version.
+wanted = re.search("sable-std-[0-9a-f]{16}", library).group().encode()
+with open("kept", "rb") as f:
+    bytes = f.read()
+with open(library, "wb") as f:
+    f.write(bytes.replace(b"\0" + wanted + b"\0", b"\0sable-std-0123456789abcdef\0"))
+tried()
+os.replace("kept", library)
+//--- sizes.py
+import os, sys
+
+print("small" if os.path.getsize(sys.argv[1]) < 100_000 else "large")
+//=== a-file-is-linked-against-an-optimized-library
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=
+//@ nightly: makes the optimized library, minutes and 10 GB of memory
+// The library is made with other settings than a package's, optimized.
+// Its passes are not verified: 'version-loops' leaves
+// Sable.Audio's WavFile.encode in a state the verifier refuses, with or
+// without shared libraries.
+sable build main.sb -O2 --shared-libraries -o one
+$ ./one
+//--- main.sb
+module App
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Json
+
+protocol Priced {
+    fn price() -> Int
+}
+
+extension Int: Priced {
+    fn price() -> Int => self * 2
+}
+
+extension Deque: Priced {
+    fn price() -> Int => count
+}
+
+@derive(Serializable)
+struct Fruit: Priced {
+    let name: String
+    let cost: Int
+
+    fn price() -> Int => cost
+}
+
+fn priced(_ value: any Any) -> String {
+    guard let it = value as? any Priced else {
+        return "not priced"
+    }
+
+    return "\(it.price())"
+}
+
+@main
+fn main() throws {
+    print("\(priced(21)) \(priced(Deque([1, 2, 3]))) \(priced("text")) \(priced(Fruit(name: "fig", cost: 3)))")
+    print(try Json.encode(Fruit(name: "fig", cost: 3)))
+}
+//=== what-cannot-share-a-library-is-refused
+//@ steps
+sable build main.sb --shared-libraries --plugin-host
+sable build main.sb --shared-libraries --emit dylib
+sable build main.sb --shared-libraries --runtime minimal
+sable build main.sb --shared-libraries --target x86_64-pc-windows-msvc
+//--- main.sb
+module App
+
+@main
+fn main() {
+    print("hello")
+}

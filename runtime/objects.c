@@ -14,6 +14,13 @@ static int64_t registering_image;
 // have, so from then on a type is asked for by its name too.
 static bool several_images;
 
+// Whether this is the runtime of a program linked against shared libraries of
+// Sable's own (#6554, docs/06 §6.3): one image has the runtime, and records
+// of one image refer to another's. Never written: the compiler makes it true
+// in the runtime it links into such a library (LlvmNative.shareRuntime), and
+// in any other all that asks it is left out as constant.
+static bool linked_images;
+
 // ---- Registries ----------------------------------------------------------------
 
 // A registry: records of one size, each starting with the number of its
@@ -336,8 +343,17 @@ typedef struct SableRef {
 #define SABLE_RELATIVE_REFS 0
 #endif
 
+// A reference to a record of another image, which only the loader knows the
+// place of, is the distance to a word that holds its address, with this bit
+// set: no distance has it (LlvmNative.redirect).
+#define SABLE_REF_ELSEWHERE ((intptr_t)1 << 62)
+
 static inline const void *sable_ref(const SableRef *ref) {
 #if SABLE_RELATIVE_REFS
+    if (linked_images && (intptr_t)ref->bits > SABLE_REF_ELSEWHERE >> 1) {
+        return *(const void *const *)(const void *)((const char *)ref + ((intptr_t)ref->bits - SABLE_REF_ELSEWHERE));
+    }
+
     return ref->bits == 0 ? NULL : (const char *)ref + (intptr_t)ref->bits;
 #else
     return (const void *)ref->bits;
@@ -587,11 +603,155 @@ enum {
 extern const int64_t sable_nothing_registered;
 const int64_t sable_nothing_registered = 0;
 
+// What a program built in units registers of a type as it starts (#4323): an
+// entry each unit's copy of the type's metadata points at, in a section the
+// linker joins into one array, so that there is one of each type the program
+// has left and none of any other. 'registered' has what the program's units
+// made for the type, which the object the build links last says
+// (LlvmEmitter.registrationsUnit); 'shape' a generic class's.
+typedef struct SableRegistered {
+    int64_t count;
+    struct {
+        int64_t kind; // SABLE_REGISTERS_*
+        const void *what;
+    } each[];
+} SableRegistered;
+
+typedef struct SableTypeEntry {
+    SableRef type;       // const SableTypeMetadata *; null for a generic type, and in the array's first and last
+    SableRef registered; // const SableRegistered *, or null
+    SableRef shape;      // const SableAggregateShape *, or null
+    SableRef generic;    // const SableTypeEntry *: its generic type's, so that the linker keeps it; or null
+} SableTypeEntry;
+
+// In a program of several linked images (linked_images) a library has the
+// types of every module of it, thousands, of which a program uses few: nothing
+// is copied from their entries as it starts. What an image made for a type of
+// its own is found by the type's record, which points at its entry; and for
+// one of the types made as the program runs, which only equal it, by their
+// names, in an index made the first time that is asked.
+typedef struct SableEntryRange {
+    int64_t image;
+    const SableTypeEntry *first, *last;
+} SableEntryRange;
+
+static SableRegistry entry_ranges = { NULL, sizeof(SableEntryRange) };
+
+static void entries_come(const SableTypeEntry *first, const SableTypeEntry *last) {
+    registry_add(&entry_ranges, &(SableEntryRange){ .first = first, .last = last });
+}
+
+// Of what a list says was made for its type, that of the kind, and of a table
+// the protocol's; or null.
+static const void *made_in(const SableRegistered *made, int64_t kind, const SableProtocol *protocol) {
+    for (int64_t i = 0; made != NULL && i < made->count; i++) {
+        if (made->each[i].kind == kind && (protocol == NULL || same_protocol(table_protocol(made->each[i].what), protocol))) {
+            return made->each[i].what;
+        }
+    }
+
+    return NULL;
+}
+
+static const void *entry_made(const SableTypeMetadata *type, int64_t kind, const SableProtocol *protocol) {
+    const SableTypeEntry *entry = type == NULL ? NULL : SABLE_REF(type->entry);
+    return entry == NULL ? NULL : made_in(SABLE_REF(entry->registered), kind, protocol);
+}
+
+bool sable_metadata_equal(const SableTypeMetadata *a, const SableTypeMetadata *b);
+uint64_t sable_metadata_hash(const SableTypeMetadata *type);
+static uint64_t metadata_name_hash(const SableTypeMetadata *type);
+
+// The entries of types that one made as the program runs may equal, those
+// with type arguments: a hash table by their names, half empty at least.
+typedef struct SableEntryIndex {
+    size_t mask;
+    const SableTypeEntry *slots[];
+} SableEntryIndex;
+
+static const SableEntryIndex *entry_index;
+static SpinLock entry_index_lock;
+
+static bool may_be_equaled(const SableTypeEntry *entry) {
+    const SableTypeMetadata *type = SABLE_REF(entry->type);
+    return type != NULL && type->argument_count > 0 && SABLE_REF(entry->registered) != NULL;
+}
+
+static const SableEntryIndex *entries_by_name(void) {
+    const SableEntryIndex *known = __atomic_load_n(&entry_index, __ATOMIC_ACQUIRE);
+    if (known != NULL) {
+        return known;
+    }
+
+    spin_lock(&entry_index_lock);
+    if (entry_index == NULL) {
+        int64_t ranges;
+        const SableEntryRange *all = registry_read(&entry_ranges, &ranges);
+        size_t count = 0, size = 16;
+        for (int64_t i = 0; i < ranges; i++) {
+            for (const SableTypeEntry *at = all[i].first; at < all[i].last; at++) {
+                count += may_be_equaled(at);
+            }
+        }
+
+        while (size < count * 2) {
+            size *= 2;
+        }
+
+        SableEntryIndex *made = calloc(1, sizeof *made + size * sizeof made->slots[0]);
+        if (made == NULL) {
+            sable_trap("out of memory");
+        }
+
+        made->mask = size - 1;
+        for (int64_t i = 0; i < ranges; i++) {
+            for (const SableTypeEntry *at = all[i].first; at < all[i].last; at++) {
+                if (may_be_equaled(at)) {
+                    size_t slot = (size_t)metadata_name_hash(SABLE_REF(at->type)) & made->mask;
+                    while (made->slots[slot] != NULL) {
+                        slot = (slot + 1) & made->mask;
+                    }
+
+                    made->slots[slot] = at;
+                }
+            }
+        }
+
+        __atomic_store_n(&entry_index, made, __ATOMIC_RELEASE);
+    }
+
+    spin_unlock(&entry_index_lock);
+    return entry_index;
+}
+
+// The same for a type that only equals the ones images made it for.
+static const void *entry_made_for_equal(const SableTypeMetadata *type, int64_t kind, const SableProtocol *protocol) {
+    if (type == NULL || type->argument_count <= 0) {
+        return NULL;
+    }
+
+    const SableEntryIndex *index = entries_by_name();
+    for (size_t slot = (size_t)sable_metadata_hash(type) & index->mask; index->slots[slot] != NULL; slot = (slot + 1) & index->mask) {
+        const SableTypeEntry *entry = index->slots[slot];
+        const void *found = sable_metadata_equal(SABLE_REF(entry->type), type) ? made_in(SABLE_REF(entry->registered), kind, protocol) : NULL;
+        if (found != NULL) {
+            return found;
+        }
+    }
+
+    return NULL;
+}
+
 void sable_register_witness_table(const SableTypeMetadata *type, const SableWitnessTable *table) {
     registry_add(&registered_tables, &(SableTableRecord){ .type = type, .table = table });
 }
 
 static const SableWitnessTable *registered_table(const SableTypeMetadata *type, const SableProtocol *protocol) {
+    const SableWitnessTable *own = linked_images ? entry_made(type, SABLE_REGISTERS_TABLE, protocol) : NULL;
+    if (own != NULL) {
+        return own;
+    }
+
     int64_t count;
     const SableTableRecord *all = registry_read(&registered_tables, &count);
     for (int64_t i = 0; i < count; i++) {
@@ -603,8 +763,6 @@ static const SableWitnessTable *registered_table(const SableTypeMetadata *type, 
     return NULL;
 }
 
-bool sable_metadata_equal(const SableTypeMetadata *a, const SableTypeMetadata *b);
-
 // The table registered for a type the program names, for the same type made as it runs.
 static const SableWitnessTable *registered_for_equal(const SableTypeMetadata *type, const SableProtocol *protocol) {
     int64_t count;
@@ -615,7 +773,7 @@ static const SableWitnessTable *registered_for_equal(const SableTypeMetadata *ty
         }
     }
 
-    return NULL;
+    return linked_images ? entry_made_for_equal(type, SABLE_REGISTERS_TABLE, protocol) : NULL;
 }
 
 // The template tables of generic types' conformances (#297, #299): one for
@@ -821,6 +979,40 @@ static const SableConformance *structural_conformance(const SableTypeMetadata *t
     return found;
 }
 
+// What an image declares that a type of another conforms to, whose record is
+// not its to add to: 'extension Int: Priced' in a program that has 'Int' from
+// a shared library. Registered by each image as it starts.
+typedef struct SableGivenRecord {
+    int64_t image;
+    const SableTypeMetadata *type;
+    const SableConformance *conformances;
+    int64_t count;
+} SableGivenRecord;
+
+static SableRegistry given = { NULL, sizeof(SableGivenRecord) };
+
+void sable_register_conformances(const SableTypeMetadata *type, const SableConformance *conformances, int64_t count) {
+    registry_add(&given, &(SableGivenRecord){ .type = type, .conformances = conformances, .count = count });
+}
+
+static const SableConformance *given_conformance(const SableTypeMetadata *type, const SableProtocol *protocol) {
+    int64_t count;
+    const SableGivenRecord *all = registry_read(&given, &count);
+    for (int64_t i = 0; i < count; i++) {
+        if (all[i].type != type && !sable_metadata_equal(all[i].type, type)) {
+            continue;
+        }
+
+        for (int64_t j = 0; j < all[i].count; j++) {
+            if (same_protocol(conformance_protocol(&all[i].conformances[j]), protocol)) {
+                return &all[i].conformances[j];
+            }
+        }
+    }
+
+    return NULL;
+}
+
 // The record of the type's conformance to the protocol — its own, or for a
 // class one it inherits from a superclass — or null when it does not
 // conform. This is the conformance registry: each type's metadata carries
@@ -838,6 +1030,11 @@ const SableConformance *sable_type_conformance(const SableTypeMetadata *type, co
         const SableConformance *shared = structural_conformance(type, protocol);
         if (shared != NULL) {
             return shared;
+        }
+
+        const SableConformance *elsewhere = linked_images ? given_conformance(type, protocol) : NULL;
+        if (elsewhere != NULL) {
+            return elsewhere;
         }
     }
 
@@ -902,7 +1099,7 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
 
         registry_enter();
         bool by_kind = !conforms && structural_conformance(type, protocol) != NULL;
-        conforms = conforms || by_kind;
+        conforms = conforms || by_kind || (linked_images && given_conformance(type, protocol) != NULL);
         const SableWitnessTable *table = registered_table(type, protocol);
         if (table == NULL && type->argument_count > 0 && type_name_of(type) != NULL) {
             table = conforms ? template_table(type, protocol) : NULL;

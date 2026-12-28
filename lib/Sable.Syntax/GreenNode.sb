@@ -195,8 +195,14 @@ public final class GreenNode: Sendable {
             return self
         }
 
-        let made = GreenNode.trivia(kind, structure: tree)
-        return (ownDiagnostics.isEmpty ? made : made.adding(diagnostics: ownDiagnostics)).carrying(annotations)
+        var made = GreenNode.trivia(kind, structure: tree)
+        if !ownDiagnostics.isEmpty {
+            var edits = TreeEdits()
+            edits.change(children[0]!, at: 0, to: tree)
+            made = made.adding(diagnostics: edits.moved(ownDiagnostics, at: 0, width: width))
+        }
+
+        return made.carrying(annotations)
     }
 
     /// Whether it is elastic trivia.
@@ -267,16 +273,29 @@ public final class GreenNode: Sendable {
         return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, offsets: offsets, extra: GreenExtra.of(annotations: annotations, diagnostics: all, value: value))
     }
 
-    /// The same node with another child in one slot: none takes it away.
+    /// The same node with another child in one slot: none takes it away. Its
+    /// diagnostics move as `withSlots` has them.
     public fn replacing(slot index: Int, with child: GreenNode?) -> GreenNode {
         precondition(isNode, "only a node has slots")
         var children = self.children
         children[index] = child
-        return GreenNode.node(kind, children, diagnostics: ownDiagnostics).carrying(annotations)
+        return withSlots(children)
+    }
+
+    // The same, its diagnostics already where they are now.
+    fn replacing(slot index: Int, with child: GreenNode?, diagnostics: SyntaxDiagnostic[]) -> GreenNode {
+        var children = self.children
+        children[index] = child
+        return withSlots(children, diagnostics: diagnostics)
     }
 
     /// The same node with other children, a slot each, its diagnostics
     /// kept: what a rewrite makes of a node whose children changed.
+    ///
+    /// Each diagnostic of its own stays on the text it is on, which is known
+    /// by the tokens the old children and the new share. Where that text is
+    /// gone it is an empty one at the place where it was, and where other
+    /// text is in its place, on that.
     ///
     /// ```sable
     /// let sum = GreenNode.node(20, [GreenNode.token(1, "a"), GreenNode.token(2, "+"), GreenNode.token(1, "b")])
@@ -284,8 +303,22 @@ public final class GreenNode: Sendable {
     /// ```
     public fn withSlots(_ slots: GreenNode?[]) -> GreenNode {
         precondition(isNode, "only a node has slots")
-        return GreenNode.node(kind, slots, diagnostics: ownDiagnostics).carrying(annotations)
+        if !hasOwnDiagnostics {
+            return withSlots(slots, diagnostics: [])
+        }
+
+        var edits = TreeEdits()
+        edits.changeSlots(of: self, at: 0, to: slots)
+        return withSlots(slots, diagnostics: edits.moved(ownDiagnostics, at: 0, width: width))
     }
+
+    // The same, its diagnostics already where they are now.
+    fn withSlots(_ slots: GreenNode?[], diagnostics: SyntaxDiagnostic[]) -> GreenNode {
+        return GreenNode.node(kind, slots, diagnostics: diagnostics).carrying(annotations)
+    }
+
+    // Whether it has diagnostics of its own.
+    var hasOwnDiagnostics: Bool => marks.contains(.Diagnostics)
 
     /// The same token with other trivia, its value and flag kept: a missing
     /// token is a missing one with that trivia. A diagnostic of its text or of
@@ -529,44 +562,82 @@ public final class GreenNode: Sendable {
 
     /// Its first token that takes a byte or is missing, or none for a node
     /// of none.
-    public var firstToken: GreenNode? {
-        get {
-            if isToken {
-                return self
-            }
-
-            for child in children {
-                if let child = child {
-                    if let token = child.firstToken {
-                        return token
-                    }
-                }
-            }
-
-            return none
-        }
-    }
+    public var firstToken: GreenNode? => firstToken(depth: GreenNode.callDepth)
 
     /// Its last token.
-    public var lastToken: GreenNode? {
-        get {
-            if isToken {
-                return self
-            }
+    public var lastToken: GreenNode? => lastToken(depth: GreenNode.callDepth)
 
-            var i = children.count - 1
-            while i >= 0 {
-                if let child = children[i] {
-                    if let token = child.lastToken {
-                        return token
-                    }
-                }
+    // How many calls deep a walk goes before it keeps the nodes still to visit
+    // in an array instead: more than what is written by hand nests, and few
+    // enough for any stack. A chain as '1 + 1 + ...' nests as deep as it is
+    // long, whatever limit its parser has.
+    static let callDepth: Int = 64
 
-                i -= 1
-            }
+    // The same for the trivia at an edge, whose calls borrow each node from
+    // the one above where a loop would retain it.
+    static let edgeDepth: Int = 1024
 
-            return none
+    fn firstToken(depth: Int) -> GreenNode? {
+        if isToken {
+            return self
         }
+
+        if depth == 0 {
+            return edgeToken(last: false)
+        }
+
+        for child in children {
+            if let child = child {
+                if let token = child.firstToken(depth: depth - 1) {
+                    return token
+                }
+            }
+        }
+
+        return none
+    }
+
+    fn lastToken(depth: Int) -> GreenNode? {
+        if isToken {
+            return self
+        }
+
+        if depth == 0 {
+            return edgeToken(last: true)
+        }
+
+        var i = children.count - 1
+        while i >= 0 {
+            if let child = children[i] {
+                if let token = child.lastToken(depth: depth - 1) {
+                    return token
+                }
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    // The first token or the last one, by an array of what is still to visit.
+    fn edgeToken(last: Bool) -> GreenNode? {
+        var left = [self]
+        while let node = left.popLast() {
+            if node.isToken {
+                return node
+            }
+
+            // The one to look at next goes on last.
+            let count = node.children.count
+            for i in 0..<count {
+                if let child = node.children[last ? i : count - 1 - i] {
+                    left.append(child)
+                }
+            }
+        }
+
+        return none
     }
 
     /// How many bytes of trivia it starts with: a token's leading trivia, or
@@ -582,7 +653,11 @@ public final class GreenNode: Sendable {
     // is passed over, so a node that ends with one, as 'var x: Int => y'
     // ends with its accessor list's missing '}', ends where the token before
     // it does, before that token's trivia.
-    fn edgeTriviaWidth(last: Bool) -> Int {
+    fn edgeTriviaWidth(last: Bool, depth: Int = GreenNode.edgeDepth) -> Int {
+        if depth == 0 {
+            return deepEdgeTriviaWidth(last: last)
+        }
+
         if shape == .Token {
             var width = 0
             if last {
@@ -607,7 +682,7 @@ public final class GreenNode: Sendable {
         while i < count {
             if let child = children[last ? count - 1 - i : i] {
                 if child.width > 0 {
-                    return child.edgeTriviaWidth(last: last)
+                    return child.edgeTriviaWidth(last: last, depth: depth - 1)
                 }
             }
 
@@ -615,6 +690,30 @@ public final class GreenNode: Sendable {
         }
 
         return 0
+    }
+
+    // The same, down in a loop.
+    fn deepEdgeTriviaWidth(last: Bool) -> Int {
+        var node = self
+        while let child = node.edgeChild(last: last) {
+            node = child
+        }
+
+        return node.isNode ? 0 : node.edgeTriviaWidth(last: last)
+    }
+
+    // A node's first or last child that takes a byte.
+    fn edgeChild(last: Bool) -> GreenNode? {
+        let count = isNode ? children.count : 0
+        for i in 0..<count {
+            if let child = children[last ? count - 1 - i : i] {
+                if child.width > 0 {
+                    return child
+                }
+            }
+        }
+
+        return none
     }
 
     // ---- Its text ---------------------------------------------------------
@@ -636,10 +735,31 @@ public final class GreenNode: Sendable {
 
     /// Writes its full text.
     public fn write(into builder: TextBuilder) {
+        write(into: builder, depth: GreenNode.callDepth)
+    }
+
+    fn write(into builder: TextBuilder, depth: Int) {
         if shape == .Node {
+            if depth == 0 {
+                var left = [self]
+                while let node = left.popLast() {
+                    if node.isNode {
+                        for i in 0..<node.children.count {
+                            if let child = node.children[node.children.count - 1 - i] {
+                                left.append(child)
+                            }
+                        }
+                    } else {
+                        node.write(into: builder)
+                    }
+                }
+
+                return
+            }
+
             for child in children {
                 if let child = child {
-                    child.write(into: builder)
+                    child.write(into: builder, depth: depth - 1)
                 }
             }
 
@@ -671,10 +791,65 @@ public final class GreenNode: Sendable {
     /// assert(spaced.isEquivalent(to: tight, ignoringTrivia: true))
     /// ```
     public fn isEquivalent(to other: GreenNode, ignoringTrivia: Bool = false) -> Bool {
+        return isEquivalent(to: other, ignoringTrivia, depth: GreenNode.callDepth)
+    }
+
+    fn isEquivalent(to other: GreenNode, _ ignoringTrivia: Bool, depth: Int) -> Bool {
         if self === other {
             return true
         }
 
+        if !isAlike(other, ignoringTrivia) {
+            return false
+        }
+
+        if depth == 0 {
+            var left = [(self, other)]
+            while let (one, another) = left.popLast() {
+                for i in 0..<one.children.count {
+                    if let a = one.children[i] {
+                        guard let b = another.children[i] else {
+                            return false
+                        }
+
+                        if a === b {
+                            continue
+                        }
+
+                        if !a.isAlike(b, ignoringTrivia) {
+                            return false
+                        }
+
+                        left.append((a, b))
+                    } else if another.children[i] != none {
+                        return false
+                    }
+                }
+            }
+
+            return true
+        }
+
+        for i in 0..<children.count {
+            if let a = children[i] {
+                guard let b = other.children[i] else {
+                    return false
+                }
+
+                if !a.isEquivalent(to: b, ignoringTrivia, depth: depth - 1) {
+                    return false
+                }
+            } else if other.children[i] != none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Whether the two are equivalent but for what is in their slots, of which
+    // they have as many.
+    fn isAlike(_ other: GreenNode, _ ignoringTrivia: Bool) -> Bool {
         if kind != other.kind || shape != other.shape || text != other.text {
             return false
         }
@@ -693,25 +868,7 @@ public final class GreenNode: Sendable {
             }
         }
 
-        if children.count != other.children.count {
-            return false
-        }
-
-        for i in 0..<children.count {
-            if let a = children[i] {
-                guard let b = other.children[i] else {
-                    return false
-                }
-
-                if !a.isEquivalent(to: b, ignoringTrivia: ignoringTrivia) {
-                    return false
-                }
-            } else if other.children[i] != none {
-                return false
-            }
-        }
-
-        return true
+        return children.count == other.children.count
     }
 
     /// Whether the two are the same at the top level: the same tokens in the
@@ -731,16 +888,43 @@ public final class GreenNode: Sendable {
     /// assert(!function("f", "x").isEquivalent(to: function("g", "x"), topLevel: isBody))
     /// ```
     public fn isEquivalent(to other: GreenNode, topLevel isBody: (U16, Int) -> Bool) -> Bool {
+        return isEquivalent(to: other, isBody, depth: GreenNode.callDepth)
+    }
+
+    fn isEquivalent(to other: GreenNode, _ isBody: (U16, Int) -> Bool, depth: Int) -> Bool {
         if self === other {
             return true
         }
 
-        if kind != other.kind || shape != other.shape || text != other.text || isMissing != other.isMissing {
+        if !isAlike(other, true) {
             return false
         }
 
-        if children.count != other.children.count {
-            return false
+        if depth == 0 {
+            var left = [(self, other)]
+            while let (one, another) = left.popLast() {
+                for i in 0..<one.children.count {
+                    if let a = one.children[i] {
+                        guard let b = another.children[i] else {
+                            return false
+                        }
+
+                        if a === b || (one.isNode && isBody(one.kind, i)) {
+                            continue
+                        }
+
+                        if !a.isAlike(b, true) {
+                            return false
+                        }
+
+                        left.append((a, b))
+                    } else if another.children[i] != none {
+                        return false
+                    }
+                }
+            }
+
+            return true
         }
 
         for i in 0..<children.count {
@@ -753,7 +937,7 @@ public final class GreenNode: Sendable {
                     continue
                 }
 
-                if !a.isEquivalent(to: b, topLevel: isBody) {
+                if !a.isEquivalent(to: b, isBody, depth: depth - 1) {
                     return false
                 }
             } else if other.children[i] != none {

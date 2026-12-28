@@ -345,6 +345,10 @@ struct BuildOutcome {
     /// asked for it; nothing was compiled or linked.
     var ir: String? = none
 
+    /// Whether 'errors' are of the program as it is written, which a module
+    /// left out of it may say more of (IncrementalBuild.saidWithAll).
+    var isWrong: Bool = false
+
     init(_ succeeded: Bool, _ errors: String[], _ kind: String, _ compiled: Int, _ reused: Int) {
         self.succeeded = succeeded
         self.errors = errors
@@ -353,9 +357,10 @@ struct BuildOutcome {
         self.reused = reused
     }
 
-    static fn failed(_ errors: String[], warnings: String[] = []) -> BuildOutcome {
+    static fn failed(_ errors: String[], warnings: String[] = [], isWrong: Bool = false) -> BuildOutcome {
         var outcome = BuildOutcome(false, errors, "failed", 0, 0)
         outcome.warnings = warnings
+        outcome.isWrong = isWrong
         return outcome
     }
 }
@@ -975,7 +980,11 @@ struct IncrementalBuild {
     /// is the build cache every project shares, where the runtime's and
     /// the standard library's archives are kept. Where a progress bar is
     /// drawn, 'warned' is given the warnings as soon as they are found.
-    static fn build(_ given: UnitPlan[], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none, warned: BuildWarnings? = none) -> BuildOutcome {
+    ///
+    /// Of the packages the first unit's is not of, only the modules the
+    /// program reaches are part of it (ModuleReach), unless 'everything' is:
+    /// a session's entries may import any.
+    static fn build(_ given: UnitPlan[], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none, warned: BuildWarnings? = none, everything: Bool = false) -> BuildOutcome {
         var units: UnitPlan[] = []
         for unit in given {
             if !unit.files.isEmpty {
@@ -1014,22 +1023,41 @@ struct IncrementalBuild {
         }
 
         var texts: String[][] = []
+        for unit in units {
+            var unitTexts: String[] = []
+            for file in unit.files {
+                do {
+                    unitTexts.append(try Library.source(file.path, named: file.name))
+                } catch {
+                    BuildTimings.end(timings, "fingerprint", started)
+                    return .failed([error.reported.trimmedEnd()])
+                }
+            }
+
+            texts.append(unitTexts)
+        }
+
+        // What of the other packages nothing of the program's reaches is no
+        // part of it.
+        let written = ProgramSources(units, texts, optionsOf)
+        let kept = everything || settings.session != none ? none : IncrementalBuild.reached(written)
+        if let reached = kept {
+            IncrementalBuild.leave(&units, &texts, reached)
+        }
+
         var fileHashes: String[][] = []
         for i in 0..<units.count {
-            var unitTexts: String[] = []
             var unitHashes: String[] = []
             for j in 0..<units[i].files.count {
                 let file = units[i].files[j]
-                let text = Library.source(file.path)
+                let text = texts[i][j]
                 var features = file.features
                 features.sort()
                 let embedded = EmbeddedFiles.fingerprint(file.directory, text, optionsOf(file), within: file.embedsWithin)
-                unitTexts.append(text)
                 unitHashes.append(IncrementalBuild.hash("\(file.name)\n\(features.joined(separator: ","))\n\(file.generators)\n\(embedded)\n\(text)"))
                 units[i].files[j].embedded = embedded
             }
 
-            texts.append(unitTexts)
             fileHashes.append(unitHashes)
         }
 
@@ -1120,6 +1148,18 @@ struct IncrementalBuild {
             ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
             : IncrementalBuild.whole(sources.program, settings, executable, cache, timings, progress)
 
+        // What is wrong with it is said as 'sable check' says it, which knows
+        // the modules left out: that one of them has the name looked for.
+        // Where nothing is wrong with them there, the program does need one.
+        if outcome.isWrong, let reached = kept {
+            let errors = IncrementalBuild.saidWithAll(written, reached)
+            if errors.isEmpty {
+                return IncrementalBuild.build(given, settings, executable, cacheDirectory, timings: timings, cache: cache, warned: warned, everything: true)
+            }
+
+            return .failed(errors, warnings: outcome.warnings, isWrong: true)
+        }
+
         if outcome.succeeded {
             // Its local symbols stripped (#300), a frame is named by the
             // debug information, which on macOS a backtrace reads from the
@@ -1143,6 +1183,80 @@ struct IncrementalBuild {
         }
 
         return outcome
+    }
+
+    /// Of each unit's files, those the program reaches (ModuleReach), its own
+    /// package's being the first unit's; none where it is made of them all.
+    static fn reached(_ sources: ProgramSources) -> Bool[][]? {
+        guard let own = sources.plans.first?.files.first?.packageName, sources.plans.contains(where: { plan in
+            plan.files.contains(where: { $0.packageName != own })
+        }) else {
+            return none
+        }
+
+        var files: SourceFile[] = []
+        for i in 0..<sources.plans.count {
+            files.append(contentsOf: sources.deferred(i))
+        }
+
+        let reached = ModuleReach.of(files, isOwn: { $0.packageName == own })
+        if reached.allSatisfy({ $0 }) {
+            return none
+        }
+
+        var each: Bool[][] = []
+        var at = 0
+        for plan in sources.plans {
+            each.append(reached[at..<(at + plan.files.count)].toArray())
+            at += plan.files.count
+        }
+
+        return each
+    }
+
+    /// Takes the files not 'reached' out of the units, and the units that
+    /// have no other. A unit keeps its name, and the rest of its files: what a
+    /// package is cut into is the same for each program that uses it.
+    static fn leave(_ units: inout UnitPlan[], _ texts: inout String[][], _ reached: Bool[][]) {
+        var made: UnitPlan[] = []
+        var read: String[][] = []
+        for (i, unit) in units.enumerated() {
+            var plan = unit
+            plan.files = []
+            var unitTexts: String[] = []
+            for (j, file) in unit.files.enumerated() where reached[i][j] {
+                plan.files.append(file)
+                unitTexts.append(texts[i][j])
+            }
+
+            if !plan.files.isEmpty {
+                made.append(plan)
+                read.append(unitTexts)
+            }
+        }
+
+        units = made
+        texts = read
+    }
+
+    /// The errors of a program with the modules left out of it ('reached') in
+    /// it: those of the files it is made of, and of every file's declarations.
+    static fn saidWithAll(_ sources: ProgramSources, _ reached: Bool[][]) -> String[] {
+        let program = sources.program
+        SourceFile.parseAll(program)
+        var checking = Set<SourceFile>()
+        for (i, trees) in sources.trees.enumerated() {
+            for (j, tree) in trees.enumerated() where reached[i][j] {
+                checking.insert(tree)
+            }
+        }
+
+        let options = program[0].options
+        let library = Library.forProgram(program, options)
+        var all = program
+        all.append(contentsOf: library)
+        let compilation = Compilation.create(all, options, libraries: Library.symbolsFor(program, library, options).map({ [$0] }) ?? [])
+        return IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
     }
 
     /// Why an executable of the units, its own first, cannot be linked: it
@@ -1280,7 +1394,7 @@ struct IncrementalBuild {
         let (compiled, warnings, errors) = Pipeline.compileCollected(program, optLevel: settings.silLevel, debug: settings.debug, checkExclusivity: settings.exclusivity, checkOverflow: settings.overflowChecks, checkArc: settings.arcChecks, denyReflection: settings.denyReflection, library: settings.library != none, timings: timings)
         BuildTimings.end(timings, "compile", started)
         guard let silModule = compiled else {
-            return .failed(errors, warnings: warnings)
+            return .failed(errors, warnings: warnings, isWrong: true)
         }
 
         progress.step()
@@ -1669,7 +1783,7 @@ struct IncrementalBuild {
             bodiesChecked.end()
             compilation.meter = none
             if !errors.isEmpty {
-                return .failed(errors, warnings: warnings)
+                return .failed(errors, warnings: warnings, isWrong: true)
             }
 
             // Said now, above the bar, while the units are lowered and

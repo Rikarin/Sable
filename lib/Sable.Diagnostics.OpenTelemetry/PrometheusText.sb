@@ -20,9 +20,13 @@ import Sable.Text
 /// Every sample has its meter's name and version as the labels
 /// 'otel_scope_name' and 'otel_scope_version' (left out where empty), which
 /// tell apart the metrics of one name of two meters: those are one family,
-/// written once, with the first description there is. A metric of another
-/// type than its family's is left out, and so is a second sample of the
-/// same labels, since a scraper may refuse the whole page for either.
+/// written once, with the first description there is. What two metrics have
+/// under the same labels (those of two meters of one name and version) is
+/// added up, and of gauges the first's kept, since a scraper may refuse a
+/// page with a sample twice. It may for a metric of another type than its
+/// family's too, which is left out, as is one with a name that another
+/// family writes: a gauge 'x_count' beside a histogram 'x', whichever comes
+/// first, or 'target_info' beside the resource's.
 /// Attributes whose keys become one label have their values joined by ';'.
 ///
 /// ```sable
@@ -30,7 +34,7 @@ import Sable.Text
 ///     meter: "web", meterVersion: "", name: "http.server.requests", unit: "", description: "Requests served.",
 ///     kind: .Counter, isInteger: true, points: [MetricPoint { attributes: [KeyValue("route", "/a")], value: .Sum(3.0) }], time: 0,
 /// }
-/// assert(PrometheusText.format([metric]) == "# HELP http_server_requests_total Requests served.\n# TYPE http_server_requests_total counter\nhttp_server_requests_total{route=\"/a\",otel_scope_name=\"web\"} 3\n")
+/// assert(PrometheusText.format([metric]) == "# HELP http_server_requests_total Requests served.\n# TYPE http_server_requests_total counter\nhttp_server_requests_total{otel_scope_name=\"web\",route=\"/a\"} 3\n")
 /// ```
 public struct PrometheusText {
     /// The content type of the text format, or of OpenMetrics'.
@@ -49,15 +53,17 @@ public struct PrometheusText {
     /// ```
     public static fn format(_ metrics: MetricData[], resource: Resource? = none, openMetrics: Bool = false) -> String {
         let text = TextBuilder()
+        var taken: String[] = []
         if let target = resource {
             if !target.attributes.isEmpty {
+                taken = openMetrics ? ["target_info", "target"] : ["target_info"]
                 let family = openMetrics ? "target" : "target_info"
                 text.append("# HELP \(family) Target metadata\n# TYPE \(family) \(openMetrics ? "info" : "gauge")\n")
                 text.append("target_info{" + PrometheusText.labels(target.attributes) + "} 1\n")
             }
         }
 
-        for family in PrometheusText.families(metrics, openMetrics) {
+        for family in PrometheusText.families(metrics, openMetrics, taken: taken) {
             family.write(into: text, openMetrics)
         }
 
@@ -72,25 +78,33 @@ public struct PrometheusText {
     // first: a family has one TYPE line in a scrape, so the metrics of its
     // name from every meter are written under one. One of a type that is not
     // its family's is dropped, as the specification says of conflicting
-    // types.
-    static fn families(_ metrics: MetricData[], _ openMetrics: Bool) -> PrometheusFamily[] {
+    // types, and so is one that would write a name another family has, or one
+    // of those taken.
+    static fn families(_ metrics: MetricData[], _ openMetrics: Bool, taken: String[]) -> PrometheusFamily[] {
         var families: PrometheusFamily[] = []
-        // The family of each name a sample has, and of each family's own.
-        var known: [String: Int] = [:]
+        // The families by name, and every name one writes.
+        var places: [String: Int] = [:]
+        var names = Set(taken)
         for metric in metrics {
             var made = PrometheusFamily(metric, openMetrics)
-            let at = known[made.family]
-            if at != known[made.name] || (at != none && families[at!].type != made.type) {
+            if let at = places[made.family] {
+                if families[at].type == made.type {
+                    families[at].take(metric)
+                }
+
                 continue
             }
 
-            if let i = at {
-                families[i].take(metric)
+            let own = made.names
+            if own.contains(where: { names.contains($0) }) {
                 continue
             }
 
-            known[made.family] = families.count
-            known[made.name] = families.count
+            for name in own {
+                names.insert(name)
+            }
+
+            places[made.family] = families.count
             made.take(metric)
             families.append(made)
         }
@@ -203,7 +217,7 @@ public struct PrometheusText {
     /// ```sable
     /// let context = SpanContext(traceId: TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!)
     /// let kept = [Exemplar(value: 0.5, time: 1_700_000_000_250_000_000, context: context)]
-    /// assert(PrometheusText.exemplar(kept, from: 0.0, to: 1.0) == " # {trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\",span_id=\"00f067aa0ba902b7\"} 0.5 1700000000.25")
+    /// assert(PrometheusText.exemplar(kept, from: 0.0, to: 1.0) == " # {span_id=\"00f067aa0ba902b7\",trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\"} 0.5 1700000000.25")
     /// assert(PrometheusText.exemplar(kept, from: 1.0, to: 2.0) == "")
     /// ```
     public static fn exemplar(_ exemplars: Exemplar[:], from: F64, to: F64) -> String {
@@ -233,7 +247,7 @@ public struct PrometheusText {
                     time = time + "." + digits
                 }
 
-                return " # {" + PrometheusText.labels(labels) + "} " + PrometheusText.number(exemplar.value, false) + " " + time
+                return " # {" + PrometheusText.labels(labels) + "} " + (exemplar.integer.map { "\($0)" } ?? PrometheusText.number(exemplar.value, false)) + " " + time
             }
 
             i -= 1
@@ -242,9 +256,11 @@ public struct PrometheusText {
         return ""
     }
 
-    // The attributes as the labels between a sample's braces, "" for none.
-    // Of keys that become one label's name, the values are joined by ';' in
-    // the order of the keys as they were, so that no label is written twice.
+    // The attributes as the labels between a sample's braces, "" for none,
+    // sorted by name: one set is one text, in whatever order it was given,
+    // as it is one series to Prometheus. Of keys that become one label's
+    // name, the values are joined by ';' in the order of the keys as they
+    // were, so that no label is written twice.
     // Where the sample is a bucket's family's, the bound's label 'le' is not
     // an attribute's: that is "exported_le", as Prometheus names a label that
     // clashes with one of its own.
@@ -259,29 +275,21 @@ public struct PrometheusText {
             labels.append(PrometheusLabel { name: name, key: attribute.key, value: attribute.value.description() })
         }
 
+        labels.sort(by: (a, b) => a.name == b.name ? a.key < b.key : a.name < b.name)
         let text = TextBuilder()
         for i in 0..<labels.count {
-            var same: PrometheusLabel[] = []
-            var isFirst = true
-            for j in 0..<labels.count {
-                if labels[j].name == labels[i].name {
-                    isFirst = isFirst && j >= i
-                    same.append(labels[j])
-                }
+            if i > 0 && labels[i].name == labels[i - 1].name {
+                text.append(';')
+            } else {
+                text.append(i == 0 ? "" : "\",")
+                text.append(labels[i].name)
+                text.append("=\"")
             }
 
-            if !isFirst {
-                continue
-            }
+            text.append(PrometheusText.escaped(labels[i].value, quote: true))
+        }
 
-            same.sort(by: (a, b) => a.key < b.key)
-            if !text.isEmpty {
-                text.append(',')
-            }
-
-            text.append(labels[i].name)
-            text.append("=\"")
-            text.append(PrometheusText.escaped(same.map { $0.value }.joined(separator: ";"), quote: true))
+        if !labels.isEmpty {
             text.append('"')
         }
 
@@ -337,6 +345,13 @@ struct PrometheusLabel {
     let value: String
 }
 
+// A point of a family, with the labels it is written under.
+struct PrometheusSeries {
+    let labels: String
+    let point: MetricPoint
+    let isInteger: Bool
+}
+
 // The metrics of one name, from whatever meters: written under one HELP,
 // TYPE and UNIT.
 struct PrometheusFamily {
@@ -356,6 +371,9 @@ struct PrometheusFamily {
         family = openMetrics ? base : name
         type = isCounter ? "counter" : (metric.kind == .Histogram ? "histogram" : "gauge")
     }
+
+    // Every name it writes: its own, and those of its samples.
+    var names: String[] => type == "histogram" ? [family, name + "_bucket", name + "_sum", name + "_count"] : [family, name]
 
     mutating fn take(_ metric: MetricData) {
         metrics.append(metric)
@@ -378,7 +396,17 @@ struct PrometheusFamily {
             text.append("# UNIT \(family) \(unit)\n")
         }
 
-        var written = Set<String>()
+        for each in series() {
+            write(each.point, each.isInteger, each.labels, into: text, openMetrics)
+        }
+    }
+
+    // What is written under each set of labels, in the order of the first of
+    // each: of several, their sum, with the exemplars of all; of gauges, and
+    // of histograms of other buckets, which cannot be added, the first.
+    fn series() -> PrometheusSeries[] {
+        var all: PrometheusSeries[] = []
+        var places: [String: Int] = [:]
         for metric in metrics {
             for point in metric.points {
                 var attributes = point.attributes
@@ -391,18 +419,37 @@ struct PrometheusFamily {
                 }
 
                 let labels = PrometheusText.labels(attributes, isHistogram: type == "histogram")
-                if written.insert(labels) {
-                    write(point, metric.isInteger, labels, into: text, openMetrics)
+                guard let at = places[labels] else {
+                    places[labels] = all.count
+                    all.append(PrometheusSeries { labels: labels, point: point, isInteger: metric.isInteger })
+                    continue
+                }
+
+                let first = all[at].point
+                if let sum = MetricPoints.sum(first.value, point.value) {
+                    var exemplars = first.exemplars
+                    exemplars.append(contentsOf: point.exemplars)
+                    all[at] = PrometheusSeries {
+                        labels: labels, point: MetricPoint { attributes: first.attributes, value: sum, exemplars: exemplars },
+                        isInteger: all[at].isInteger && metric.isInteger,
+                    }
                 }
             }
         }
+
+        return all
     }
 
     fn write(_ point: MetricPoint, _ isInteger: Bool, _ labels: String, into text: TextBuilder, _ openMetrics: Bool) {
         match point.value {
             case .Sum(let n) => {
-                let exemplar = openMetrics && type == "counter" ? PrometheusText.exemplar(point.exemplars, from: -F64.infinity, to: .infinity) : ""
-                sample("", labels, PrometheusText.number(n, isInteger) + exemplar, into: text)
+                sample("", labels, PrometheusText.number(n, isInteger) + ofSum(point, openMetrics), into: text)
+            }
+            case .IntegerSum(let n) => {
+                sample("", labels, "\(n)" + ofSum(point, openMetrics), into: text)
+            }
+            case .IntegerGauge(let n) => {
+                sample("", labels, "\(n)", into: text)
             }
             case .Gauge(let n) => {
                 sample("", labels, PrometheusText.number(n, isInteger), into: text)
@@ -440,6 +487,11 @@ struct PrometheusFamily {
             }
             default => { }
         }
+    }
+
+    // A counter's exemplar, where the format has them.
+    fn ofSum(_ point: MetricPoint, _ openMetrics: Bool) -> String {
+        return openMetrics && type == "counter" ? PrometheusText.exemplar(point.exemplars, from: -F64.infinity, to: .infinity) : ""
     }
 
     fn bucket(_ labels: String, _ bound: String, _ value: String, into text: TextBuilder) {

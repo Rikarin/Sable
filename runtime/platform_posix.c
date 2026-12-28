@@ -1068,10 +1068,22 @@ static void watch_fault(int signal_number) {
     sigaction(signal_number, &action, NULL);
 }
 
+// A library that has the runtime in it stays loaded once opened, though its
+// program closes it (#4269): the handlers here, those a program put over them
+// and calls in turn, the pool's threads and each thread's end run its code
+// until the process ends. The reference taken here is never given back.
+static void stay_loaded(void) {
+    Dl_info info;
+    if (in_shared_library() && dladdr((const void *)(uintptr_t)on_fault, &info) != 0 && info.dli_fname != NULL) {
+        dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+    }
+}
+
 static void placement_note(void);
 
 static void platform_start(void) {
     placement_note();
+    stay_loaded();
     watch_fault(SIGSEGV);
     watch_fault(SIGBUS);
     // A thread that loads a library is its program's: where that handles

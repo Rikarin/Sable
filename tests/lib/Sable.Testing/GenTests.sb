@@ -33,18 +33,19 @@ fn aNumberIsOfTheTypeNamed() {
 // ends among them, and others where there are.
 fn covers<T: FixedWidthInteger & Sendable>(_ range: ClosedRange<T>, _ others: Int = 20) {
     let generator = Gen.number(in: range)
-    // The simplest is what no choice makes.
-    let simplest = generator.value(from: Choices(replaying: []))
-    var ends = (simplest == range.lowerBound, simplest == range.upperBound)
+    let hasZero = range.lowerBound <= T.zero && range.upperBound >= T.zero
+    var ends = (false, false)
+    var zero = !hasZero
     var between = 0
     for seed in 1...2000 {
         let n = generator.value(from: Choices(seed: U64(seed)))
         require(n >= range.lowerBound && n <= range.upperBound, "\(n) of \(range.lowerBound) to \(range.upperBound)")
         ends = (ends.0 || n == range.lowerBound, ends.1 || n == range.upperBound)
+        zero = zero || n == T.zero
         between += n != range.lowerBound && n != range.upperBound && n != T.zero ? 1 : 0
     }
 
-    expect(ends.0 && ends.1 && between >= others, "\(ends) and \(between) of \(range.lowerBound) to \(range.upperBound)")
+    expect(ends.0 && ends.1 && zero && between >= others, "\(ends), \(zero) and \(between) of \(range.lowerBound) to \(range.upperBound)")
 }
 
 // The distance from a signed type's least number to 0 is none of its numbers
@@ -90,10 +91,12 @@ fn coversFloats<T: FloatingPoint & Sendable>(_ least: T, _ greatest: T) {
     var negative = 0
     var positive = 0
     var small = 0
+    var zero = false
     for seed in 1...400 {
         let x = generator.value(from: Choices(seed: U64(seed)))
         require(x >= least && x <= greatest, "\(x)")
         ends = (ends.0 || x == least, ends.1 || x == greatest)
+        zero = zero || x == T.zero
         if x != least && x != greatest {
             require(x.isFinite)
             negative += x < T.zero ? 1 : 0
@@ -102,8 +105,8 @@ fn coversFloats<T: FloatingPoint & Sendable>(_ least: T, _ greatest: T) {
         }
     }
 
-    expect(ends.1 && negative > 100 && positive > 100 && small > 100, "\(ends), \(negative), \(positive), \(small)")
-    expect(generator.value(from: Choices(replaying: [])) == least)
+    expect(ends.0 && ends.1 && zero && negative > 100 && positive > 100 && small > 100, "\(ends), \(zero), \(negative), \(positive), \(small)")
+    expect(generator.value(from: Choices(replaying: [])) == T.zero)
 }
 
 @test
@@ -114,6 +117,70 @@ fn aFloatOfTheWidestRangeIsAnywhereInIt() {
     coversFloats(-F64.infinity, F64.infinity)
 }
 
+// #4157: 0, the lower end, was left to one draw in a thousand million, and a
+// property that fails of it alone passed.
+@test
+fn whatARangeMakesIsAsOftenSmallAsATypesOwn() {
+    // Of the sizes a property's cases have, how many are 0 and how many small.
+    fn counted(_ generator: Gen<I32>) -> (Int, Int) {
+        var zero = 0
+        var small = 0
+        for seed in 0..<2000 {
+            let n = generator.value(from: Choices(seed: U64(seed), size: seed % 101))
+            zero += n == 0 ? 1 : 0
+            small += n < 1_000_000 ? 1 : 0
+        }
+
+        return (zero, small)
+    }
+
+    let (zero, small) = counted(Gen<I32>.number(in: 0...1_000_000_000))
+    let (ownZero, ownSmall) = counted(Gen.arbitrary(I32.self).map { $0 < 0 ? ~$0 : $0 })
+    expect(zero * 2 > ownZero && zero < ownZero * 2, "\(zero) and \(ownZero)")
+    expect(small * 10 > ownSmall * 8, "\(small) and \(ownSmall)")
+
+    // Most of the first cases are the smallest there is, and some are any.
+    var first = 0
+    var others = 0
+    for seed in 0..<500 {
+        let n = Gen.number(in: 7...1_000_000).value(from: Choices(seed: U64(seed), size: 0))
+        first += n == 7 ? 1 : 0
+        others += n != 7 && n != 1_000_000 ? 1 : 0
+    }
+
+    expect(first > 350 && others > 20, "\(first) and \(others)")
+}
+
+// Whatever the size of the case, there is what a filter lets through.
+@test
+fn aFilterOfARangeLetsSomethingThroughInTheFirstCases() {
+    for seed in 0..<200 {
+        let few = Choices(seed: U64(seed), size: 0)
+        expect(Gen<Int>.number(in: 0...9).filter({ $0 > 0 }).value(from: few) > 0)
+        expect(Gen.float(in: 0.0...1.0).filter({ $0 > 0.25 && $0 < 1.0 }).value(from: few) > 0.25)
+    }
+}
+
+@test
+fn bothEndsOfAFloatsRangeAreAmongItsNumbers() {
+    fn drawn(_ least: F64, _ greatest: F64) -> F64[] {
+        let generator = Gen.float(in: least...greatest)
+        return (0..<1000).map { generator.value(from: Choices(seed: U64($0), size: $0 % 101)) }
+    }
+
+    for (least, greatest) in [(0.0, 1.0), (-1.0, 1.0), (2.5, 2.75), (-1e300, 7.0), (-3.0, -2.0), (-F64.infinity, 0.0), (1e-9, 2e-9)] {
+        let all = drawn(least, greatest)
+        expect(all.allSatisfy { $0 >= least && $0 <= greatest })
+        expect(all.contains(least) && all.contains(greatest), "\(least) to \(greatest)")
+        expect(all.contains(0.0) == (least <= 0.0 && greatest >= 0.0), "\(least) to \(greatest)")
+        expect(all.contains { $0 > least && $0 < greatest && $0 != 0.0 }, "\(least) to \(greatest)")
+    }
+
+    // Its whole numbers are as usual as a type's own.
+    expect(drawn(0.0, 1e9).count(where: { $0 == $0.floor() }) > 200)
+    expect(drawn(5.0, 5.0) == F64[](repeating: 5.0, count: 1000))
+}
+
 @test
 fn aFloatIsOfTheTypeNamed() {
     let narrow = Gen<F32>.float(in: -1.0...1.0)
@@ -121,7 +188,9 @@ fn aFloatIsOfTheTypeNamed() {
     let wide = Gen.float(in: 2.0...3.0)
     expect(made(wide).allSatisfy { $0 >= 2.0 && $0 <= 3.0 })
     expect(made(Gen<F16>.float(in: 0.0...1.0)).allSatisfy { $0 >= 0.0 && $0 <= 1.0 })
-    // The simplest is the lower end.
+    // The simplest is the one nearest 0.
+    expect(Gen.float(in: -3.0...-2.0).value(from: Choices(replaying: [])) == -2.0)
+    expect(Gen.float(in: -3.0...2.0).value(from: Choices(replaying: [])) == 0.0)
     expect(Gen.float(in: 2.0...3.0).value(from: Choices(replaying: [])) == 2.0)
     expect(made(Gen<F64>.finite()).allSatisfy { $0.isFinite })
     expect(made(Gen.finite()).allSatisfy { $0.isFinite })
@@ -168,4 +237,19 @@ async fn oneGeneratorServesManyTasks() {
         let got = await task.value
         expect(got.count == wanted.count && zip(got, wanted).allSatisfy { $0.0 == $0.1 })
     }
+}
+
+// Where the choices run out, a filter draws for a value it lets through: the
+// simplest alone would be refused for ever, and then handed on (#4150).
+@test(arguments: [[], [0], [5]])
+fn aFilterLetsThroughOnlyWhatItsTestHoldsOf(_ script: U64[]) {
+    let digit = Gen.number(in: 0...9).filter { $0 > 0 }
+    let quotient = digit.map { 100 / $0 }
+    let choices = Choices(replaying: script)
+    let made = quotient.value(from: choices)
+    expect(made >= 11)
+    // The same again, and from what was drawn.
+    expect(quotient.value(from: Choices(replaying: script)) == made)
+    expect(quotient.value(from: Choices(replaying: choices.drawn)) == made)
+    expect(quotient.value(from: Choices(bytes: script.map({ U8($0) }).toArray()[0...])) >= 11)
 }

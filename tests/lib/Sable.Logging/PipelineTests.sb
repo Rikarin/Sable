@@ -313,6 +313,50 @@ fn aLoggersScopeIsContextToo() {
     expect(sink.events[0].property("tenant") == .Text("t1"))
 }
 
+// A sensitive field of a scope is redacted whichever way the event comes:
+// by a Logger, or written to the pipeline (#6501).
+@test
+fn aScopesSensitiveFieldIsRedactedEitherWay() {
+    let below = InMemoryEventSink()
+    let events = { (configure: (LoggerConfiguration) -> LoggerConfiguration, redactor: (any Redactor)?) in
+        let sink = kept({ configure($0) }) { log in
+            let logger = Logger("shop")
+            logger.sinks = [PipelineLogSink(log)]
+            if let given = redactor {
+                logger.redactor = given
+            }
+
+            Logger.withScope([sensitive("card", "4111"), sensitive("pin", 1234), field("tenant", "t1")]) {
+                logger.info("by a logger")
+                log.info("to the pipeline")
+            }
+        }
+
+        return sink.events
+    }
+
+    for event in events({ $0.enrich([.FromContext]) }, none) {
+        expect(event.property("card") == .Text("") && event.property("pin") == .Text("") && event.property("tenant") == .Text("t1"), "\(event.properties:?)")
+    }
+
+    let mark = ReplacingRedactor("[hidden]")
+    var all = events({ $0.enrich([.FromContext]).redactor(mark) }, mark)
+    // A pipeline below has the redactor of the one above.
+    _ = events({ $0.redactor(mark).writeTo(subLogger: { $0.enrich([.FromContext]).writeTo(below) }) }, mark)
+    all.append(contentsOf: below.events)
+    expect(all.count == 4)
+    for event in all {
+        expect(event.property("card") == .Text("[hidden]") && event.property("pin") == .Text("[hidden]"), "\(event.properties:?)")
+    }
+
+    var direct = LogEvent(level: .Info, template: "m")
+    Logger.withScope([sensitive("card", "4111")]) {
+        Enrichment.FromContext.enrich(&direct)
+    }
+
+    expect(direct.property("card") == .Text(""))
+}
+
 @test
 fn aSubLoggerHasItsOwnLevelFiltersAndSinks() {
     let errors = InMemoryEventSink()
@@ -761,6 +805,24 @@ fn theDiagnosticsLoggerWritesThroughThePipeline() {
     expect(sink.events[1].level == .Warning)
 }
 
+// A field keeps its type into the pipeline, and a property out of it (#3379).
+@test
+fn aFieldAndAPropertyKeepTheirTypes() async {
+    let sink = InMemoryEventSink()
+    let pipeline = LoggerConfiguration().writeTo(sink).create()
+    let nested = AttributeValue.Structure([KeyValue("a", [1, 2]), KeyValue("b", value: .Empty)])
+    Logger("L", sinks: [pipeline.sink]).info("m", [field("i", 7), field("n", 1.5), field("b", true), field("s", "x"), field("o", value: nested)])
+    await pipeline.flush()
+    let event = sink.events[0]
+    expect(event.property("i") == .Int(7) && event.property("n") == .Float(1.5) && event.property("b") == .Bool(true) && event.property("s") == .Text("x"))
+    expect(event.property("o") == .Structure(type: none, properties: [LogProperty("a", .Sequence([.Int(1), .Int(2)])), LogProperty("b", .Null)]))
+
+    let record = LogRecordSink.record(event)
+    expect(record.fields.map { $0.value } == [.Integer(7), .Number(1.5), .Boolean(true), .Text("x"), nested], "\(record.fields.map { $0.text })")
+    let lookup = LogValue.Dictionary([LogEntry(.Int(1), .Text("one"))])
+    expect(lookup.attribute == .Structure([KeyValue("1", "one")]))
+}
+
 @test
 fn thePipelineWritesToADiagnosticsSink() {
     let records = InMemoryLogSink()
@@ -770,8 +832,8 @@ fn thePipelineWritesToADiagnosticsSink() {
     let record = records.records[0]
     expect(record.message == "Lost 7" && record.level == .Error)
     expect(record.template == "Lost {Order}")
-    expect(record.fields.contains { $0.key == "Order" && $0.value == "7" })
-    expect(record.fields.contains { $0.key == "exception" && $0.value == "it broke" })
+    expect(record.fields.contains { $0.key == "Order" && $0.text == "7" })
+    expect(record.fields.contains { $0.key == "exception" && $0.text == "it broke" })
 }
 
 @test
@@ -1137,7 +1199,7 @@ fn aPropertyGivenTwiceIsThereOnce() {
 
     expect(sink.messages[0] == "2 then 2 of \"a\"")
     expect(sink.events[0].properties.filter { $0.name == "Id" }.map { $0.value } == [.Int(2)])
-    expect(sink.events[1].property("User") == .Text("2"), "\(sink.events[1].properties:?)")
+    expect(sink.events[1].property("User") == .Int(2), "\(sink.events[1].properties:?)")
     let event = LogEvent(level: .Info, template: "m", properties: [LogProperty("A", .Int(1)), LogProperty("B", .Int(2)), LogProperty("A", .Int(3))])
     expect(event.properties == [LogProperty("A", .Int(3)), LogProperty("B", .Int(2))])
 }

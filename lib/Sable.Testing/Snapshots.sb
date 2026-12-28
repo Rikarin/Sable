@@ -8,8 +8,11 @@ module Sable.Testing
 ///
 /// The snapshot is a text file beside the test's:
 /// `__snapshots__/<file>.<test>.snap`, or `.<test>.<named>.snap`; a test's
-/// second one with no name ends `.2.snap`. A '@test(arguments:)' case has
-/// its arguments in the name. With SABLE_UPDATE_SNAPSHOTS=1 set, or under
+/// second one with no name ends `.2.snap`. The test is the one running,
+/// whichever function asks: its suite and its function, `Orders.places`,
+/// after its module where that is not named as the file is, and a
+/// '@test(arguments:)' case's arguments. A name is given once in a test:
+/// again, it fails the test, as two values would share the file. With SABLE_UPDATE_SNAPSHOTS=1 set, or under
 /// 'sable test --bless', the file is written instead; without, one that is
 /// not there is a failure, so that a run never agrees with itself.
 ///
@@ -18,16 +21,16 @@ module Sable.Testing
 /// ```sable ignore
 /// assertSnapshot(parse("1 + 2 * 3"), named: "precedence")
 /// ```
-public fn assertSnapshot<T: Debug>(_ value: T, named name: String = "", file: String = #file, line: Int = #line, function: String = #function) {
-    compareSnapshot(value.debugDescription(), name, file, line, function)
+public fn assertSnapshot<T: Debug>(_ value: T, named name: String = "", file: String = #file, line: Int = #line) {
+    compareSnapshot(value.debugDescription(), name, file, line)
 }
 
 /// Fails the test unless the text is what its snapshot says.
-public fn assertSnapshot(_ text: String, named name: String = "", file: String = #file, line: Int = #line, function: String = #function) {
-    compareSnapshot(text, name, file, line, function)
+public fn assertSnapshot(_ text: String, named name: String = "", file: String = #file, line: Int = #line) {
+    compareSnapshot(text, name, file, line)
 }
 
-fn compareSnapshot(_ text: String, _ name: String, _ file: String, _ line: Int, _ function: String) {
+fn compareSnapshot(_ text: String, _ name: String, _ file: String, _ line: Int) {
     // A phone and the browser see none of the machine's files the tests
     // were built on ('sable test --target').
     if let root = Runtime.environment("SABLE_TEST_ROOT"), root.isEmpty {
@@ -35,7 +38,11 @@ fn compareSnapshot(_ text: String, _ name: String, _ file: String, _ line: Int, 
         return
     }
 
-    let path = snapshotPath(file, function, name)
+    guard let path = snapshotPath(file, name) else {
+        recordFailure("the test has a snapshot named '\(name)' already, or one whose file differs from its in case alone: each needs a name of its own", file: file, line: line)
+        return
+    }
+
     // A line break at the end, as editors leave a text file; the text is
     // what is before it.
     if Runtime.environment("SABLE_UPDATE_SNAPSHOTS") == "1" {
@@ -61,8 +68,8 @@ fn compareSnapshot(_ text: String, _ name: String, _ file: String, _ line: Int, 
 }
 
 // Beside the test's file, whose path is from the program's directory when
-// the toolchain says which that is.
-fn snapshotPath(_ file: String, _ function: String, _ name: String) -> String {
+// the toolchain says which that is. None where the test has one there.
+fn snapshotPath(_ file: String, _ name: String) -> String? {
     var path = file
     if let root = Runtime.environment("SABLE_TEST_ROOT") {
         if !isAbsolute(path) {
@@ -76,29 +83,49 @@ fn snapshotPath(_ file: String, _ function: String, _ name: String) -> String {
         stem = stem.slice(from: 0, to: stem.count - 3)
     }
 
-    let arguments = argumentsOf(TestState.name, TestState.function)
-    var key = "\(stem).\(function)\(arguments)"
-    if !name.isEmpty {
-        key += "." + fileName(name)
-    } else {
-        let times = TestState.kept.withLock { state in
-            state.snapshots.append(key)
-            var times = 0
-            for other in state.snapshots {
-                if other == key {
-                    times += 1
-                }
-            }
-
-            return times
-        }
-
-        if times > 1 {
-            key += ".\(times)"
-        }
+    let test = testKey(stem, TestState.function)
+    let key = stem + (test.isEmpty ? "" : "." + test) + argumentsOf(TestState.name, TestState.function)
+    guard let own = TestState.kept.withLock({ $0.snapshots.add(key, name) }) else {
+        return none
     }
 
-    return (directory.isEmpty ? "" : directory + "/") + "__snapshots__/\(key).snap"
+    return (directory.isEmpty ? "" : directory + "/") + "__snapshots__/\(own).snap"
+}
+
+// The test's qualified name in its snapshots' names: without the module's,
+// where that is the file's; and hashed where it has a character, in a name
+// in backticks, that a file's may not have.
+fn testKey(_ stem: String, _ function: String) -> String {
+    let own = function.hasPrefix(stem + ".") ? function.slice(from: stem.count + 1, to: function.count) : function
+    let isPlain = own.utf8.allSatisfy { $0.isAsciiAlphanumeric || $0 == 0x5F || $0 == 0x2E }
+    return isPlain ? own : fileName(own)
+}
+
+// The files a test has its snapshots in.
+struct SnapshotNames {
+    // As a file system has them that does not tell the case of letters.
+    var taken: String[] = []
+    var unnamed: Int = 0
+
+    // The next one's: the test's and the name, or how many have none; none
+    // where it is taken.
+    mutating fn add(_ test: String, _ name: String) -> String? {
+        var own = test
+        if !name.isEmpty {
+            // A number alone is one's that has no name.
+            own += "." + (name.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 } ? hashed(name, name) : fileName(name))
+        } else {
+            unnamed += 1
+            own += unnamed > 1 ? ".\(unnamed)" : ""
+        }
+
+        if taken.contains(own.lowercased()) {
+            return none
+        }
+
+        taken.append(own.lowercased())
+        return own
+    }
 }
 
 // A case's arguments in its test's name, as a file's name may have them.
@@ -131,10 +158,11 @@ fn fileName(_ name: String) -> String {
         made = made.slice(from: 0, to: made.count - 1)
     }
 
-    if same {
-        return made
-    }
+    return same ? made : hashed(made, name)
+}
 
+// The text and what the name is hashed in.
+fn hashed(_ made: String, _ name: String) -> String {
     // FNV-1a, which is the same on every machine.
     var hash: U32 = 2166136261
     for byte in name.utf8 {

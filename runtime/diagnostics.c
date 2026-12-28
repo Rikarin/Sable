@@ -80,7 +80,7 @@ static bool event_field(const char **at, const char *end, const char **field, si
 
 // An event: its source, its name and its attributes, each a key and a
 // value whose first letter says its kind ('s' text, 'i' an integer, 'f' a
-// number, 'b' true or false), each a field (event_field). Kept as an instant
+// number, 'b' true or false, 'j' JSON), each a field (event_field). Kept as an instant
 // event of the thread that wrote it, in microseconds of the monotonic clock.
 void sable_diagnostics_event(const SableString *fields) {
     if (!__atomic_load_n(&events_on, __ATOMIC_ACQUIRE)) {
@@ -115,7 +115,7 @@ void sable_diagnostics_event(const SableString *fields) {
         first = false;
         json_text(&line, key, key_length);
         buffer_text(&line, ":");
-        if (value_length > 1 && (value[0] == 'i' || value[0] == 'f')) {
+        if (value_length > 1 && (value[0] == 'i' || value[0] == 'f' || value[0] == 'j')) {
             buffer_add(&line, value + 1, value_length - 1);
         } else if (value_length > 1 && value[0] == 'b') {
             buffer_text(&line, value[1] == 't' ? "true" : "false");

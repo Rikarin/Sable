@@ -7,6 +7,75 @@ import Sable.Diagnostics
 // another (a delta from two cumulative collections). Exponential
 // histograms are first brought to the coarser of their scales.
 struct MetricPoints {
+    // The points, those of equal attributes made one, their values added and
+    // the exemplars of each kept; and whether all of them could be: values of
+    // two kinds, or of other buckets, stay apart.
+    static fn merged(_ given: MetricPoint[]) -> (points: MetricPoint[], isWhole: Bool) {
+        var isWhole = true
+        var places: [KeyValue[]: Int] = [:]
+        var points: MetricPoint[] = []
+        // Kept apart so that adding to them copies none.
+        var exemplars: Exemplar[][] = []
+        for point in given {
+            let key = MetricDeltas.ordered(point.attributes)
+            if let at = places[key] {
+                if let sum = MetricPoints.sum(points[at].value, point.value) {
+                    points[at] = MetricPoint { attributes: points[at].attributes, value: sum, exemplars: [] }
+                    exemplars[at].append(contentsOf: point.exemplars)
+                    continue
+                }
+
+                isWhole = false
+            } else {
+                places[key] = points.count
+            }
+
+            points.append(MetricPoint { attributes: point.attributes, value: point.value, exemplars: [] })
+            exemplars.append(point.exemplars)
+        }
+
+        for i in 0..<points.count {
+            if !exemplars[i].isEmpty {
+                points[i] = MetricPoint { attributes: points[i].attributes, value: points[i].value, exemplars: exemplars[i] }
+            }
+        }
+
+        return (points, isWhole)
+    }
+
+    // The metrics, those of one identity made one, in the place of the first:
+    // instruments that a view gives one name, or of two meters of one name. Two whose points
+    // cannot be added (histograms of other buckets) stay apart.
+    static fn merged(_ metrics: MetricData[]) -> MetricData[] {
+        var places: [MetricSource: Int] = [:]
+        var all: MetricData[] = []
+        for metric in metrics {
+            let source = MetricSource(metric)
+            guard let at = places[source] else {
+                places[source] = all.count
+                all.append(metric)
+                continue
+            }
+
+            let first = all[at]
+            var points = first.points
+            points.append(contentsOf: metric.points)
+            let made = MetricPoints.merged(points)
+            if !made.isWhole {
+                all.append(metric)
+                continue
+            }
+
+            all[at] = MetricData {
+                meter: first.meter, meterVersion: first.meterVersion, name: first.name, unit: first.unit,
+                description: first.description.isEmpty ? metric.description : first.description, kind: first.kind,
+                isInteger: first.isInteger && metric.isInteger, points: made.points, time: first.time > metric.time ? first.time : metric.time,
+            }
+        }
+
+        return all
+    }
+
     // The values added; none where they are not of one kind.
     static fn sum(_ a: MetricValue, _ b: MetricValue) -> MetricValue? {
         return combine(a, b, 1)
@@ -22,6 +91,7 @@ struct MetricPoints {
 
         return match value {
             case .Sum(let n)                  => n < 0 ? none : value
+            case .IntegerSum(let n)           => n < 0 ? none : value
             case .Histogram(let h)            => h.count < 0 || h.counts.contains { $0 < 0 } ? none : value
             case .ExponentialHistogram(let h) => h.count < 0 || h.zeroCount < 0 || h.counts.contains { $0 < 0 } ? none : value
             default                           => value
@@ -40,6 +110,24 @@ struct MetricPoints {
             case .Sum(let x) => {
                 if case .Sum(let y) = b {
                     return .Sum(x + F64(sign) * y)
+                }
+
+                if case .IntegerSum(let y) = b {
+                    return .Sum(x + F64(sign) * F64(y))
+                }
+            }
+            case .IntegerSum(let x) => {
+                if case .IntegerSum(let y) = b {
+                    return .IntegerSum(sign < 0 ? x.saturatingSub(y) : x.saturatingAdd(y))
+                }
+
+                if case .Sum(let y) = b {
+                    return .Sum(F64(x) + F64(sign) * y)
+                }
+            }
+            case .IntegerGauge(let x) => {
+                if case .IntegerGauge(_) = b {
+                    return .IntegerGauge(x)
                 }
             }
             case .Gauge(let x) => {

@@ -65,7 +65,7 @@ extension Bindgen {
                 continue
             }
 
-            let member = Bindgen.identifier(Bindgen.nameOf(field))
+            let member = Bindgen.fieldName(field, context)
             let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
             body.append("\n    public init(\(member): \(type)) {\n        storage = \(zero)\n        self.\(member) = \(member)\n    }\n")
             var getter = ""
@@ -101,9 +101,37 @@ extension Bindgen {
                     }
 
                 """)
+            if let record = Bindgen.namelessRecord(field, context) {
+                Bindgen.forwarded(body, record, member, context, unbindable)
+            }
         }
 
         body.append("}\n")
+    }
+
+    /// The members of a struct or union with no name, which C has as the
+    /// outer's: a property for each, of the field that holds them.
+    static fn forwarded(_ accessors: TextBuilder, _ record: ClangNode, _ holder: String, _ context: BindgenContext, _ unbindable: [String: String]) {
+        for (name, type) in Bindgen.members(record, context, unbindable) {
+            accessors.append("\n    public var \(name): \(type) {\n        get => \(holder).\(name)\n        set {\n            \(holder).\(name) = newValue\n        }\n    }\n")
+        }
+    }
+
+    /// Each member a struct or union has by a name, those of its own with no name among them, and its type.
+    static fn members(_ record: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> (name: String, type: String)[] {
+        var all: (name: String, type: String)[] = []
+        for field in Bindgen.fields(record) {
+            if let inner = Bindgen.namelessRecord(field, context) {
+                all.append(contentsOf: Bindgen.members(inner, context, unbindable))
+            } else if !Bindgen.nameOf(field).isEmpty {
+                let type = Bindgen.isBitfield(field)
+                    ? Bindgen.bitFieldType(field, "U\(Bindgen.bitFieldBytes(field, context) * 8)", context, unbindable)
+                    : Bindgen.mapField(field, context, unbindable).sable ?? ""
+                all.append((name: Bindgen.fieldName(field, context), type: type))
+            }
+        }
+
+        return all
     }
 
     /// A bit-field's width in bits: 0 for the unnamed 'int :0'.
@@ -235,7 +263,7 @@ extension Bindgen {
 
         body.append("\n    /// Each function 'library' has, which keeps it open while the table is.\n    public unsafe init(_ library: DynamicLibrary) {\n")
         for function in functions {
-            body.append("        PFN_\(function.name) = library.symbol(\"\(function.name)\")\n")
+            body.append("        PFN_\(function.name) = library.symbol(\"\(function.symbol)\")\n")
         }
 
         body.append("    }\n\n")
@@ -244,7 +272,7 @@ extension Bindgen {
         body.append("    /// Each function 'loader' gives the address of, by its name alone: a context's\n    /// getProcAddress (eglGetProcAddress, SDL_GL_GetProcAddress).\n")
         body.append("    public unsafe init(loader: (String) -> RawPtr<Opaque>) {\n")
         for function in functions {
-            body.append("        PFN_\(function.name) = \(table).find(loader, \"\(function.name)\")\n")
+            body.append("        PFN_\(function.name) = \(table).find(loader, \"\(function.symbol)\")\n")
         }
 
         body.append("""
@@ -475,7 +503,13 @@ extension Bindgen {
         for index in 0..<fields.count {
             let field = fields[index]
             let fieldName = Bindgen.nameOf(field)
-            guard let (returnedSpelling, parameterList) = Bindgen.functionSpelling(Bindgen.strip(Bindgen.qualType(field)), pointer: true) else {
+            let spelled = Bindgen.strip(Bindgen.qualType(field))
+            if let convention = Bindgen.convention(spelled, context.target), spelled.contains("(*") {
+                skipped.append("\(name).\(fieldName): it is called by the convention \(convention), which Sable has no call of")
+                continue
+            }
+
+            guard let (returnedSpelling, parameterList) = Bindgen.functionSpelling(Bindgen.withoutAttributes(spelled), pointer: true) else {
                 continue
             }
 
@@ -501,10 +535,10 @@ extension Bindgen {
 
             let returned = Bindgen.strip(returnedSpelling)
             var result: String? = none
-            if why == none && returned != "void" {
+            if why == none {
                 let mapped = Bindgen.mapSpelling(returned, context, unbindable, 0)
                 why = mapped.sable == none ? "it returns \(mapped.reason ?? "")" : none
-                result = mapped.sable
+                result = mapped.sable.flatMap { Bindgen.result($0) }
             }
 
             let method = Bindgen.identifier(fieldName)
@@ -800,10 +834,10 @@ extension Bindgen {
                 var result: String? = none
                 if why == none && returned == "instancetype" {
                     result = sable
-                } else if why == none && returned != "void" {
+                } else if why == none {
                     let mapped = Bindgen.mapSpelling(returned, context, unbindable, 0)
                     why = mapped.sable == none ? "it returns \(mapped.reason ?? "")" : none
-                    result = mapped.sable
+                    result = mapped.sable.flatMap { Bindgen.result($0) }
                 }
 
                 let parts = selector.split(separator: ':')

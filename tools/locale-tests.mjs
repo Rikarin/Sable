@@ -22,10 +22,22 @@ const tables = fs.readFileSync(path.join(root, "lib/Sable.Globalization/LocaleTa
 const tags = /const localeTags = """\n([^"]*)"""/.exec(tables)[1].trim().split(/\s+/);
 const others = ["zh-TW", "nb-NO", "ar-EG-u-nu-latn", "hi-u-nu-deva", "th-u-nu-thai", "bn-u-nu-latn"];
 
+// A file is not written over with one that has lost a locale: what is wrong
+// is most often what this script reads of the tables. Where a locale is
+// meant to go, delete the file first.
 const write = (name, lines) => {
+    const localesOf = all => new Set(all.filter(line => line !== "" && !line.startsWith("#")).map(line => line.split("\t")[0]));
+    const file = path.join(out, name);
+    const before = fs.existsSync(file) ? localesOf(fs.readFileSync(file, "utf8").split("\n")) : new Set();
+    const now = localesOf(lines);
+    const lost = [...before].filter(tag => !now.has(tag));
+    if (lost.length > 0) {
+        throw new Error(`${name}: there are no cases for ${lost.join(" ")}, which the file has`);
+    }
+
     const header = `# Written by tools/locale-tests.mjs from Node's Intl (ICU ${process.versions.icu}, CLDR ${process.versions.cldr}); do not edit.`;
-    fs.writeFileSync(path.join(out, name), [header, ...lines].join("\n") + "\n");
-    console.log(name, lines.length);
+    fs.writeFileSync(file, [header, ...lines].join("\n") + "\n");
+    console.log(name, lines.length, "of", now.size, "locales");
 };
 
 // ---- Numbers -----------------------------------------------------------------
@@ -53,6 +65,35 @@ for (const tag of [...tags, ...others]) {
     }
 }
 write("numbers.txt", numbers);
+
+// ---- Currencies by name, and units -------------------------------------------
+
+// Of a number in compact notation ICU takes the plural of the number before it
+// is rounded, "1,2 tys. kilometry" by 1234, and the library that of the one
+// written: the numbers here are written exactly.
+const amounts = [];
+const widths = { wide: "long", short: "short", narrow: "narrow" };
+for (const tag of ["en", "de", "fr", "es", "pt", "it", "ro", "pl", "cs", "ru", "lt", "lv", "sl", "cy", "ga", "ar", "ar-EG", "he", "hi", "ja", "zh-Hant"]) {
+    const add = (format, values, options) => {
+        for (const value of values) {
+            amounts.push([tag, format, value, new Intl.NumberFormat(tag, { roundingMode: "halfEven", ...options }).format(Number(value))].join("\t"));
+        }
+    };
+    for (const currency of ["USD", "EUR", "JPY"]) {
+        const money = { style: "currency", currency, currencyDisplay: "name" };
+        add(`name:${currency}`, ["1", "-1234.5"], money);
+        add(`whole:${currency}`, ["0", "1", "2", "3", "11"], { ...money, maximumFractionDigits: 0 });
+        add(`million:${currency}`, ["1000000", "2500000"], { ...money, notation: "compact", compactDisplay: "long" });
+    }
+    for (const [width, unitDisplay] of Object.entries(widths)) {
+        // CLDR 49, the tables', has a space in Portuguese "5 km/h", 48 none.
+        for (const unit of tag === "pt" && width === "narrow" ? ["kilometer"] : ["kilometer", "day", "kilometer-per-hour", "gram-per-liter", "kilobyte-per-second", "meter-per-day"]) {
+            add(`${width}:${unit}`, ["1", "2", "5", "-1234.5"], { style: "unit", unit, unitDisplay });
+        }
+    }
+    add("fewest", ["1234", "12345", "999999.9", "1234567"], { notation: "compact", minimumFractionDigits: 1 });
+}
+write("amounts.txt", amounts);
 
 // ---- Plurals -----------------------------------------------------------------
 
@@ -147,7 +188,13 @@ const alphabets = {
 const scripts = { ru: ["cyrillic"], uk: ["cyrillic"], bg: ["cyrillic"], sr: ["cyrillic"], el: ["greek"], he: ["hebrew"], ar: ["arabic"], fa: ["arabic"],
     hi: ["devanagari"], mr: ["devanagari"], bn: ["bengali", "devanagari"], ta: ["tamil", "devanagari"], th: ["thai"] };
 const collationTables = fs.readFileSync(path.join(root, "lib/Sable.Globalization/CollationTables.sb"), "utf8");
-const collations = ["und", "en", "de", "fr", ...new Set([...collationTables.matchAll(/case "([^"]*)" => tailoring/g)].map(m => m[1]))];
+const tailored = new Set([...collationTables.matchAll(/case "([^"]*)"\s*=> tailoring/g)].map(m => m[1]));
+const collationCount = Number(/const collationCount = (\d+)/.exec(collationTables)[1]);
+if (tailored.size !== collationCount) {
+    throw new Error(`${tailored.size} tailorings were found in CollationTables.sb, which has ${collationCount}`);
+}
+
+const collations = ["und", "en", "de", "fr", ...tailored];
 const collation = [];
 for (const tag of collations) {
     const language = tag.split("-")[0];

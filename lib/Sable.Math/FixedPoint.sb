@@ -9,55 +9,67 @@ module Sable.Math
 // series in Q60 — an I64 over 2^60 — then rounded once to the type's
 // places, to nearest with ties to even. No float is touched on the way.
 
-/// v / 2^s, rounded by the rule; s is 0 to 126.
-fn shiftedRounding(_ v: I128, _ s: Int, _ rule: RoundingRule) -> I128 {
+// The first three are worked in the integer they are given: an I64 holds what
+// Fixed32 needs, a product of two counts or a dividend moved up by 16, and
+// Fixed64 needs an I128.
+
+/// v / 2^s, rounded by the rule; s is 0 to two less than the width.
+@inline(always)
+fn shiftedRounding<T: FixedWidthInteger & SignedInteger>(_ v: T, _ s: Int, _ rule: RoundingRule) -> T {
     if s == 0 {
         return v
     }
 
-    let shift = I128(s)
+    let zero = T.zero
+    let one = T.one
+    let shift = T.truncating(s)
     let q = v >> shift
-    let r = v - (q << shift)
-    if r == 0 {
+    let r = v &- (q << shift)
+    if r == zero {
         return q
     }
 
-    let half: I128 = 1 << (shift - 1)
+    let half = one << (shift - one)
     let up = match rule {
         case .Down                    => false
         case .Up                      => true
-        case .TowardZero              => v < 0
-        case .AwayFromZero            => v > 0
-        case .ToNearestOrEven         => r > half || r == half && (q & 1) == 1
-        case .ToNearestOrAwayFromZero => r > half || r == half && v > 0
+        case .TowardZero              => v < zero
+        case .AwayFromZero            => v > zero
+        case .ToNearestOrEven         => r > half || r == half && (q & one) == one
+        case .ToNearestOrAwayFromZero => r > half || r == half && v > zero
     }
 
-    return up ? q + 1 : q
+    return up ? q + one : q
 }
 
-/// n / d, of a d that is not zero, rounded to nearest with ties to even.
-fn dividedNearest(_ n: I128, _ d: I128) -> I128 {
-    let negative = (n < 0) != (d < 0)
-    let num = n < 0 ? .truncating(0 - n) : U128.truncating(n)
-    let den = d < 0 ? .truncating(0 - d) : U128.truncating(d)
-    var q = num / den
-    let r = num - q * den
-    let twice = r << 1
-    if twice > den || twice == den && (q & 1) == 1 {
-        q += 1
+/// n / d, of a d that is not zero, rounded to nearest with ties to even; both
+/// are below half the width's range, so that nothing here overflows.
+@inline(always)
+fn dividedNearest<T: FixedWidthInteger & SignedInteger>(_ n: T, _ d: T) -> T {
+    let zero = T.zero
+    let one = T.one
+    let q = n / d
+    let r = n &- q &* d
+    if r == zero {
+        return q
     }
 
-    let result = I128.truncating(q)
-    return negative ? 0 - result : result
+    let twice = (r < zero ? zero &- r : r) << one
+    let size = d < zero ? zero &- d : d
+    if twice > size || twice == size && (q & one) == one {
+        return (n < zero) != (d < zero) ? q - one : q + one
+    }
+
+    return q
 }
 
 /// The square root of v / 2^bits, as a count of 2^-bits, to nearest: v is
-/// not negative and below 2^63.
-fn fixedSquareRoot(_ v: I128, _ bits: Int) -> I128 {
-    let n = U128.truncating(v) << U128(bits)
+/// not negative, and v × 2^bits fits.
+fn fixedSquareRoot<T: FixedWidthInteger & SignedInteger>(_ v: T, _ bits: Int) -> T {
+    let n = v << T.truncating(bits)
     let r = n.isqrt()
     // (r + 1/2)² = r² + r + 1/4, and n is an integer: past r² + r, nearer r + 1.
-    return .truncating(n - r * r > r ? r + 1 : r)
+    return n - r * r > r ? r + T.one : r
 }
 
 // ---- Q60 ---------------------------------------------------------------------
@@ -239,8 +251,8 @@ fn fixedText(_ negative: Bool, _ magnitude: U128, _ bits: Int, _ spec: FormatSpe
     var places = 1
     while places <= bits {
         let scale = powerOfTen(places)
-        let nearest = U128.truncating(dividedNearest(.truncating(fraction * scale), .truncating(1 << shift)))
-        if nearest < scale && .truncating(dividedNearest(.truncating(nearest << shift), .truncating(scale))) == fraction {
+        let nearest = U128.truncating(dividedNearest(I128.truncating(fraction * scale), .truncating(1 << shift)))
+        if nearest < scale && .truncating(dividedNearest(I128.truncating(nearest << shift), .truncating(scale))) == fraction {
             var digits = "\(nearest)"
             while digits.utf8Count < places {
                 digits = "0" + digits

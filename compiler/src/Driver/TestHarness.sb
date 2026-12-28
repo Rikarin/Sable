@@ -93,6 +93,9 @@ struct HarnessFront {
 
     /// Whether the library was checked with it, and it is to be made again.
     var again: Bool = false
+
+    /// Whether modules of other packages were left out of it (ModuleReach).
+    var leftOut: Bool = false
 }
 
 struct TestHarness {
@@ -113,20 +116,32 @@ struct TestHarness {
     /// when none); 'apart' keeps each test a function of its own, inlined
     /// nowhere, to look at what it became; 'only' is the qualified name of
     /// the one test the harness has, the others being code nothing calls.
+    /// 'own' are the files of the program's own package, where it is of one:
+    /// of the others only the modules those reach are in the harness
+    /// (ModuleReach), as in any program.
     /// 'fuzzing' picks the fuzz targets the harness runs, numbered in their
     /// order (every one of them when none): a program that is checked alone
     /// where it picks none. TestHarness.Compile.
-    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, only: String? = none, target: NativeTarget? = none, profile: (any SilPass)? = none, parts: UnitPartsContext? = none, compiling: PartsCompiler? = none, selecting: HarnessSelection? = none, fuzzing: ((TestFunction) -> Bool)? = none) -> HarnessResult {
+    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, only: String? = none, target: NativeTarget? = none, profile: (any SilPass)? = none, parts: UnitPartsContext? = none, compiling: PartsCompiler? = none, selecting: HarnessSelection? = none, fuzzing: ((TestFunction) -> Bool)? = none, own: Set<String>? = none) -> HarnessResult {
         // What is made of its files is let go of before a line of LLVM's is
         // written, which needs as much memory again (#5896).
         var front = HarnessFront()
-        TestHarness.lower(trees, &front, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugged: debugDirectory != none, optLevel: optLevel, apart: apart, only: only, selecting: selecting, fuzzing: fuzzing)
+        TestHarness.lower(trees, &front, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugged: debugDirectory != none, optLevel: optLevel, apart: apart, only: only, selecting: selecting, fuzzing: fuzzing, own: own)
+        // Something is wrong with it: said with the modules left out of it
+        // there, one of which may have the name looked for.
+        var made = own
+        if front.leftOut && !front.result.errors.isEmpty {
+            front = HarnessFront()
+            made = none
+            TestHarness.lower(trees, &front, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugged: debugDirectory != none, optLevel: optLevel, apart: apart, only: only, selecting: selecting, fuzzing: fuzzing, own: made)
+        }
+
         // Checked and lowered with the whole library, which checks cleanly:
         // made again with it lowered on demand, as every later one is
         // (Pipeline.compileOnce, #750).
         if front.again {
             front = HarnessFront()
-            TestHarness.lower(trees, &front, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugged: debugDirectory != none, optLevel: optLevel, apart: apart, only: only, madeAgain: true, selecting: selecting, fuzzing: fuzzing)
+            TestHarness.lower(trees, &front, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugged: debugDirectory != none, optLevel: optLevel, apart: apart, only: only, madeAgain: true, selecting: selecting, fuzzing: fuzzing, own: made)
         }
 
         var result = front.result
@@ -199,7 +214,7 @@ struct TestHarness {
     /// The program checked with its harness and lowered, into 'front': what
     /// is wrong with it, or its SIL, counted for coverage where that is asked
     /// for. Its trees, declarations and bodies are let go of with this.
-    static fn lower(_ trees: SourceFile[], _ front: inout HarnessFront, kind: TestKind, docExamples: Bool, coverage: CoverageRequest?, documented: ((String) -> Bool)?, checkExclusivity: Bool, debugged: Bool, optLevel: String?, apart: Bool, only: String?, madeAgain: Bool = false, selecting: HarnessSelection?, fuzzing: ((TestFunction) -> Bool)?) {
+    static fn lower(_ trees: SourceFile[], _ front: inout HarnessFront, kind: TestKind, docExamples: Bool, coverage: CoverageRequest?, documented: ((String) -> Bool)?, checkExclusivity: Bool, debugged: Bool, optLevel: String?, apart: Bool, only: String?, madeAgain: Bool = false, selecting: HarnessSelection?, fuzzing: ((TestFunction) -> Bool)?, own: Set<String>?) {
         var result = HarnessResult()
         defer {
             front.result = result
@@ -232,6 +247,12 @@ struct TestHarness {
         }
 
         program = expanded
+        if let owned = own {
+            // A doc example has the path of the file it is written in.
+            let reached = ModuleReach.of(program, isOwn: { owned.contains($0.path) || $0.packageName == none })
+            front.leftOut = reached.contains(false)
+            program = program.enumerated().filter({ reached[$0.0] }).map { $0.1 }
+        }
 
         // Every test build has Sable.Testing, whether or not a file imports
         // it. What the compiler writes is parsed as the program is.
@@ -449,13 +470,13 @@ struct TestHarness {
         // tests' files are not measured, nor the library's — unless the
         // library's are what was asked for ('--cover').
         if let wanted = coverage {
-            var own = Set<String>()
+            var given = Set<String>()
             for tree in trees {
-                own.insert(tree.path)
+                given.insert(tree.path)
             }
 
             var measuredFiles = Set<String>()
-            for file in own {
+            for file in given {
                 if wanted.measured(file) {
                     measuredFiles.insert(file)
                 }
@@ -463,7 +484,7 @@ struct TestHarness {
 
             let library = wanted.library
             let measured = { (file: String) in
-                measuredFiles.contains(file) || (library != none && !own.contains(file) && library(file))
+                measuredFiles.contains(file) || (library != none && !given.contains(file) && library(file))
             }
 
             let map = Coverage.instrument(silModule, measured)

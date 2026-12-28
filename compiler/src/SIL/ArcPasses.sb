@@ -923,7 +923,7 @@ struct LastingBorrow {
 /// held as the call was made, not what the call has put there.
 struct LentRanges {
     var lends: BuiltinInst[] = []
-    var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
+    var predecessors: Predecessors = Predecessors()
 
     /// Of inline arrays, whose elements stay where they are and are changed
     /// there, or of those that keep theirs in a buffer.
@@ -940,11 +940,7 @@ struct LentRanges {
             return
         }
 
-        for block in function.blocks {
-            for successor in block.successors {
-                predecessors[successor, default: []].append(block)
-            }
-        }
+        predecessors = Predecessors(function)
     }
 
     /// Whether a range of the storage at the address may be lent where the
@@ -979,7 +975,7 @@ struct LentRanges {
                 continue
             }
 
-            for predecessor in predecessors[next.block] ?? [] {
+            for predecessor in predecessors.of(next.block) {
                 if seen.insert(predecessor) {
                     pending.append((block: predecessor, before: predecessor.instructions.count))
                 }
@@ -1108,16 +1104,7 @@ public final class BorrowLoads: SilFunctionPass {
 
     fn run(_ function: SilFunction, _ switches: BlockSwitches) {
         let uses = Uses(function)
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in function.blocks {
-            predecessors[block] = []
-        }
-
-        for block in function.blocks {
-            for successor in block.successors {
-                predecessors[successor, default: []].append(block)
-            }
-        }
+        let predecessors = Predecessors(function)
 
         let lent = LentRanges(function)
         let inPlace = LentRanges(function, inline: true)
@@ -1256,7 +1243,7 @@ public final class BorrowLoads: SilFunctionPass {
     /// the way may write the storage. A 'match' of several cases that hold
     /// something asks for each in a block of its own, which does nothing
     /// else: where those lead is where it is destroyed (#6287).
-    static fn destroyersAcrossBranch(_ load: LoadInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> DestroyValueInst[]? {
+    static fn destroyersAcrossBranch(_ load: LoadInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ predecessors: Predecessors) -> DestroyValueInst[]? {
         guard let terminator = block.terminator, terminator is SwitchEnumInst || terminator is CondBranchInst || terminator is TryApplyInst else {
             return none
         }
@@ -1276,7 +1263,7 @@ public final class BorrowLoads: SilFunctionPass {
         var asking = Set<SilBlock>()
         var following = SilEdit.distinct(block.successors)
         while let next = following.popLast() {
-            if BorrowLoads.asksOnly(next, load), (predecessors[next] ?? []).count == 1 {
+            if BorrowLoads.asksOnly(next, load), predecessors.ways(to: next) == 1 {
                 asking.insert(next)
                 following.append(contentsOf: SilEdit.distinct(next.successors))
             } else {
@@ -1301,7 +1288,7 @@ public final class BorrowLoads: SilFunctionPass {
         // Every way out of the block ends the borrow, in a block only it
         // leads to — or only traps, as the none case of a '!' does.
         for s in successors {
-            if (ends[s] == none && !(s.terminator is UnreachableInst)) || (predecessors[s] ?? []).count != 1 {
+            if (ends[s] == none && !(s.terminator is UnreachableInst)) || predecessors.ways(to: s) != 1 {
                 return none
             }
         }
@@ -2263,7 +2250,7 @@ public final class ForwardCopies: SilFunctionPass {
         let dominators: DominatorsOnce
         let loops: LoopBlocks
         let function: SilFunction
-        var before: Dictionary<SilBlock, SilBlock[]>? = none
+        var before: Predecessors? = none
 
         init(_ function: SilFunction) {
             dominators = DominatorsOnce(function)
@@ -2272,17 +2259,12 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         /// The blocks before each.
-        fn predecessors() -> Dictionary<SilBlock, SilBlock[]> {
+        fn predecessors() -> Predecessors {
             if let known = before {
                 return known
             }
 
-            var found: Dictionary<SilBlock, SilBlock[]> = [:]
-            for block in function.blocks {
-                for next in block.successors {
-                    found[next, default: []].append(block)
-                }
-            }
+            let found = Predecessors(function)
 
             before = found
             return found
@@ -3395,7 +3377,7 @@ public final class ForwardCopies: SilFunctionPass {
 
         let before = flow.predecessors()
         for each in entered {
-            if !(before[each] ?? []).allSatisfy({ left.contains($0) }) {
+            if !before.of(each).allSatisfy({ left.contains($0) }) {
                 return false
             }
         }

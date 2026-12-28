@@ -9,23 +9,65 @@ import Sable.IO
 import Sable.Testing
 import Sable.Time
 
-fn cases(_ name: String) -> String[][] {
+/// The path of a file of the repository from where the tests run.
+fn repositoryPath(_ path: String) -> String {
     var up = ""
     var depth = 0
-    while depth < 8 && !File.exists("\(up)tests/lib/Sable.Globalization/data/\(name)") {
+    while depth < 8 && !File.exists(up + path) {
         up = up + "../"
         depth += 1
     }
 
+    return up + path
+}
+
+fn cases(_ name: String) -> String[][] {
     var all: String[][] = []
-    for line in try! File.readLines("\(up)tests/lib/Sable.Globalization/data/\(name)") {
+    for line in try! File.readLines(repositoryPath("tests/lib/Sable.Globalization/data/\(name)")) {
         if !line.hasPrefix("#") {
             all.append(line.split('\t'))
         }
     }
 
-    expect(all.count > 50)
     return all
+}
+
+/// The tags of the root, of three languages without a tailoring, and of the
+/// tailorings in CollationTables.sb: 'collationCount' of them.
+fn collatedTags() -> String[] {
+    var tags = ["und", "en", "de", "fr"]
+    var count = 0
+    for line in try! File.readLines(repositoryPath("lib/Sable.Globalization/CollationTables.sb")) {
+        if let (_, number) = line.splitOnce("const collationCount = ") {
+            count = number.toInt()!
+        } else if line.contains("=> tailoring") {
+            tags.append(line.split('"')[1])
+        }
+    }
+
+    assertEqual(tags.count, count + 4)
+    expect(count > 0)
+    return tags
+}
+
+// #4192: a file written again had lost 35 of its 40 locales, and every case
+// left in it held.
+@test(arguments: ["numbers.txt", "plurals.txt", "lists.txt", "dates.txt", "collation.txt"])
+fn everyLocaleOfTheTablesHasCases(_ name: String) {
+    var counts: [String: Int] = [:]
+    for c in cases(name) {
+        counts[c[0]] = (counts[c[0]] ?? 0) + 1
+    }
+
+    let wanted = name == "collation.txt" ? collatedTags() : Locale.available
+    let missing = wanted.filter { counts[$0] == none }.toArray()
+    expect(missing.isEmpty, "no cases for \(missing)")
+    if name != "collation.txt" {
+        // As many for each, but Spanish and Hebrew lists, which have more.
+        let least = counts["en"]!
+        let fewer = wanted.filter { counts[$0]! < least }.toArray()
+        expect(fewer.isEmpty, "fewer than \(least) for \(fewer)")
+    }
 }
 
 /// Locales, each made once.
@@ -64,11 +106,35 @@ struct Mismatches {
     }
 }
 
+/// A format of amounts.txt's: a currency by name, a unit or a compact number.
+fn amountFormat(_ text: String) -> NumberFormat {
+    guard let (kind, name) = text.splitOnce(':') else {
+        var compact = NumberFormat.decimal
+        compact.notation = .compact()
+        compact.minimumFractionDigits = 1
+        return compact
+    }
+
+    if kind == "wide" || kind == "short" || kind == "narrow" {
+        return .unit(name, width: kind == "wide" ? .Wide : kind == "short" ? .Short : .Narrow)
+    }
+
+    var money = NumberFormat.currency(name)
+    money.currencyDisplay = .name
+    if kind == "whole" {
+        money.maximumFractionDigits = 0
+    } else if kind == "million" {
+        money.notation = .compact(.Wide)
+    }
+
+    return money
+}
+
 fn numberFormat(_ text: String) -> NumberFormat {
     if let (kind, code) = text.splitOnce(':') {
         var money = NumberFormat.currency(code)
         money.accounting = kind == "accounting"
-        money.currencyDisplay = kind == "code" ? .Code : kind == "narrow" ? .Narrow : .Symbol
+        money.currencyDisplay = kind == "code" ? .code : kind == "narrow" ? .narrow : .symbol
         return money
     }
 
@@ -95,6 +161,22 @@ fn numbersAreWrittenAsIcuWritesThem() {
     for c in cases("numbers.txt") {
         let written = (try! F64.parse(c[2])).format(numberFormat(c[1]), locale: locales.of(c[0]))
         wrong.check("\(c[0]) \(c[1]) \(c[2])", written, c[3])
+    }
+
+    wrong.report()
+}
+
+// Currencies by name, units of measure and compact numbers of a fewest digits
+// (#4030), and each read back as a number written the same.
+@test
+fn amountsAreWrittenAsIcuWritesThemAndReadBack() {
+    var locales = Locales()
+    var wrong = Mismatches()
+    for c in cases("amounts.txt") {
+        let formatter = NumberFormatter(amountFormat(c[1]), locale: locales.of(c[0]))
+        wrong.check("\(c[0]) \(c[1]) \(c[2])", formatter.format(try! F64.parse(c[2])), c[3])
+        let read: F64? = try? formatter.parse(c[3])
+        wrong.check("\(c[0]) \(c[1]) \(c[2]) read", read.map({ formatter.format($0) }) ?? "nothing", c[3])
     }
 
     wrong.report()
@@ -143,7 +225,7 @@ fn listsAreAsIcus() {
             case _             => .Unit
         }
 
-        let width: ListWidth = match c[2] {
+        let width: NameWidth = match c[2] {
             case "long"  => .Wide
             case "short" => .Short
             case _       => .Narrow

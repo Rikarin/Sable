@@ -48,6 +48,9 @@ struct TestOptions {
     /// The workspace members '-p' names, each given once or more.
     var packageNames: String[] = []
 
+    /// '--locked': the package's lock file is not to change.
+    var locked: Bool = false
+
     /// The JavaScript modules that give a browser's harness the page's
     /// imports ('--imports', #619), full paths.
     var imports: String[] = []
@@ -62,7 +65,7 @@ struct TestOptions {
     var cobertura: String? = none
     var attachments: String? = none
 
-    // '--json -', the results' files and '--target'.
+    // '--json', the results' files and '--target'.
     var events: Bool = false
     var reports: TestReport[] = []
     var target: NativeTarget? = none
@@ -108,8 +111,6 @@ union HarnessBuild {
 }
 
 struct TestCommand {
-    static var usage: String => Commands.find("test")!.help()
-
     /// The harness's options, passed on as they are in the order given:
     /// its flags, and those that take a value.
     static let harnessFlags: String[] = ["list", "exact", "show-output", "in-process", "explicit"]
@@ -122,11 +123,6 @@ struct TestCommand {
     /// The options each run of the selection is given as they were, after
     /// its own: how the harness is built and run.
     static let passedNames: String[] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "harness-out", "emit", "function"]
-
-    static fn badUsage() -> Int {
-        Lines.writeError("\(TestCommand.usage)\(Platform.newline)")
-        return 2
-    }
 
     /// 'sable test' as parsed; with 'generatorCases' and 'harness', as
     /// TestOptions says.
@@ -175,7 +171,7 @@ struct TestCommand {
 
         if let text = parsed.value("timeout") {
             guard let seconds = try? F64.parse(text), seconds > 0 else {
-                return TestCommand.badUsage()
+                return ToolCommands.badUsage("test", "--timeout takes a number of seconds, not '\(text)'")
             }
 
             options.timeout = Int.clamping(seconds * 10_000_000.0) * 100
@@ -205,10 +201,14 @@ struct TestCommand {
             options.attachments = NativeBuild.fullPath(path)
         }
 
-        // '--json -' is the run as events; a path, its results there.
+        if let problem = PackageCommand.notAFile(parsed, ["json", "junit", "trx", "lcov", "cobertura"]) {
+            return ToolCommands.badUsage("test", problem)
+        }
+
+        // '--json' alone is the run as events; with a path, its results there.
         for (option, value) in parsed.occurrences(["json", "junit", "trx"]) {
             let path = value ?? ""
-            if option == "json" && path == "-" {
+            if option == "json" && path.isEmpty {
                 options.events = true
             } else if option == "json" {
                 options.reports.append(TestReport(format: .Json, path: NativeBuild.fullPath(path)))
@@ -217,7 +217,7 @@ struct TestCommand {
             }
         }
 
-        // Where messages are JSON, the run is its events, as with '--json -'
+        // Where messages are JSON, the run is its events, as with '--json'
         // (docs/05 §5.1, "JSON messages").
         if GlobalOptions.current.messageFormat == "json" {
             options.events = true
@@ -244,15 +244,14 @@ struct TestCommand {
         if let named = parsed.value("target") {
             let (target, error) = NativeTarget.parse(named)
             guard let found = target else {
-                Lines.fail("\(error ?? "")")
-                return TestCommand.badUsage()
+                return ToolCommands.badUsage("test", error ?? "")
             }
 
             options.target = found
         }
 
         guard let imports = BuildCommand.pageImports(parsed, options.target) else {
-            return TestCommand.badUsage()
+            return ToolCommands.seeHelp("test")
         }
 
         options.imports = imports
@@ -260,6 +259,7 @@ struct TestCommand {
         options.docExamples = parsed.flag("doc")
         options.bless = parsed.flag("bless")
         options.packageNames = parsed.values("package")
+        options.locked = parsed.flag("locked")
         if let path = parsed.value("harness-out") {
             options.output = NativeBuild.fullPath(path)
         }
@@ -268,7 +268,7 @@ struct TestCommand {
         options.emitsIr = stages.contains("llvm-ir") && options.output != none
         options.emits = EmittedFunctions(sil: stages.contains("sil"), ir: stages.contains("llvm-ir") && !options.emitsIr, asm: stages.contains("asm"), named: parsed.values("function"))
         if options.emits.isAsked ? options.emitsIr || options.output != none || options.coverage : !options.emits.named.isEmpty {
-            return TestCommand.badUsage()
+            return ToolCommands.badUsage("test", options.emits.isAsked ? "--emit prints what the tests were compiled to and runs nothing, so it goes with neither --harness-out nor --coverage" : "--function chooses what --emit shows, and there is no --emit")
         }
 
         options.harnessArguments.append(contentsOf: TestCommand.written(parsed, TestCommand.harnessOptions))
@@ -280,7 +280,7 @@ struct TestCommand {
                 let under = TestCommand.filesUnder(argument)
                 if under.isEmpty {
                     Lines.fail("no .sb files under '\(argument)'")
-                    return TestCommand.badUsage()
+                    return 1
                 }
 
                 options.files.append(contentsOf: under)
@@ -288,6 +288,10 @@ struct TestCommand {
                 // Anything else selects tests by name.
                 options.harnessArguments.append(argument)
             }
+        }
+
+        if let problem = HarnessPrograms.lockedFiles(parsed, options.files) {
+            return ToolCommands.badUsage("test", problem)
         }
 
         options.harnessArguments.append(contentsOf: parsed.values("harness"))
@@ -320,6 +324,12 @@ struct TestCommand {
     static fn written(_ parsed: ParsedArguments, _ names: String[]) -> String[] {
         var written: String[] = []
         for (option, value) in parsed.occurrences(names) {
+            // An option whose value may be left out takes no word after it.
+            if option == "json" {
+                written.append((value ?? "").isEmpty ? "--json" : "--json=\(value!)")
+                continue
+            }
+
             written.append("--" + option)
             if let given = value {
                 written.append(given)
@@ -422,7 +432,11 @@ struct TestCommand {
         var testFiles = Set<String>()
         for file in options.files {
             let name = BuildCommand.shown(file)
-            let tree = SourceFile(name, .parse(Library.source(file), parseOptions), directory: BuildCommand.directoryOf(file))
+            guard let text = Library.sourceSaid(file) else {
+                return 1
+            }
+
+            let tree = SourceFile(name, .parse(text, parseOptions), directory: BuildCommand.directoryOf(file))
             trees.append(tree)
             own.insert(name)
             if TestCommand.isTestFile(name) || TestCommand.isTestFile(TestCommand.withinPackage(NativeBuild.fullPath(file))) {
@@ -483,6 +497,7 @@ struct TestCommand {
         request.packageNames = [member.name]
         request.profile = options.optimize ? "release" : "dev"
         request.binariesOnly = true
+        request.locked = options.locked
         request.target = options.target
         // A browser's harness is given the page's imports of the package's
         // own 'tests/**/*.imports.mjs' first, then '--imports''s (#619).
@@ -549,8 +564,8 @@ struct TestCommand {
 
     /// Whether a package has a library or 'tests/' or 'benches/' files:
     /// something a harness can be built of.
-    static fn hasFilesToTest(_ member: LocalPackage) -> Bool {
-        return !member.librarySources().isEmpty || !PackageBuilder.testFiles(member).isEmpty
+    static fn hasFilesToTest(_ member: LocalPackage, _ directories: String[] = PackageBuilder.harnessDirectories) -> Bool {
+        return !member.librarySources().isEmpty || !PackageBuilder.testFiles(member, directories).isEmpty
     }
 
     /// What is said of a package 'hasFilesToTest' finds nothing in: what
@@ -638,7 +653,7 @@ struct TestCommand {
                 PartsCompiler(context, native, steps.packageName, "tests", CodegenPool(none, plan), isFirst: !context.seen(harnessName) && (selection == none || !context.seen(filteredName)))
             }
 
-            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, compiling: compiler, selecting: selection)
+            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, compiling: compiler, selecting: selection, own: own)
 
             plan.step()
             plan.step()

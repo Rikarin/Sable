@@ -324,6 +324,7 @@ T[:]                // slice view
                     // (the '?' of 'T?[]' and 'T?[:]' touches its type:
                     // 'c ? [] : a' is a conditional)
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
+                    // as long as nothing is removed (docs/06 §6.4)
 (A, B, C)           // tuple
 (label: A, b: B)    // labeled tuple
 (A, B) -> C         // function type
@@ -2577,6 +2578,15 @@ it leads to is optional, `KeyPath<T, V>` and `KeyPath<T, V?>`, it is passed to
 the one it fits. There are no key paths through subscripts, nor to the value
 itself.
 
+Where a `FieldPath<Output, Signal>` is wanted, `\.events.frame` is where that
+field is in the struct, a constant known as the program is compiled:
+`pointer.pointer(to: \.events.frame)` is the field's address and
+`MemoryLayout<Output>.offset(of: \.events.frame)` its offset in bytes. It goes
+by `.` alone, through stored fields of structs and elements of tuples. What has
+no address of its own is an error (S3682): a computed or lazy property, a weak
+or unowned reference, a field of a class or of a `@packed` struct, what an
+optional holds.
+
 ### Metatypes
 
 `T.self` is the type `T` as a value. Any type may be written this way, not
@@ -2912,6 +2922,11 @@ name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 `All`, not one of an Int. Of two members of extensions of one type that fit
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
+
+A same-type clause gives the function's type parameters what the type's own
+arguments make them, and an overload whose clause cannot hold is left out: on a
+`Chain<(Int, String, Bool)>`, of `fn add<A>() where R == (Int, A)` and `fn add<A,
+B>() where R == (Int, A, B)` the second is called, of String and Bool.
 
 Written as an operator's operand, a leading dot names a member of the type the
 operator takes there beside the other operand: `deadline + .seconds(2)` and
@@ -3909,7 +3924,11 @@ in every run (S3220): not a random number of the system's, though one from a
 each run's own. An `override` of a `const` member is `const` itself. What only running
 the code shows, a method called through a protocol, a `deinit` or an `==`
 of the program's, may be any, and is an error (S3220) where it prints, reads, writes or asks
-the system for anything. Its type may not be `@noncopy`, nor hold a `@noncopy` value
+the system for anything. The body of a closure may do anything where the closure
+is only kept, to be called as the program runs; one called while compiling is
+held to what a `const fn` is, and is an error (S3220) at what is being computed. One
+passed for a parameter that is not `@escaping` is never kept, so it is held to it where
+it is written. A constant's type may not be `@noncopy`, nor hold a `@noncopy` value
 (S3058): each read would make another one, with a `deinit` of its own. Declare
 that with `let`. A constant that holds a dictionary with entries is computed
 again as the program starts, since where they lie depends on that seed. A trap while
@@ -4021,6 +4040,13 @@ written into the program as a constant is. A parameter may be an
   beside one that takes a type made from one is ambiguous for a closure
   (S3008); give them two names.
 - `expression.function` is the closure itself, to call when the program runs.
+- **A member for such closures alone** is a function or a computed property
+  marked `@expressionOnly("why")`: a relationship of a query's row, a function
+  that SQL has and the program has not. Its use anywhere else is S3217, which
+  says why; so is one in a part of the closure that is captured, which the
+  program works out. It has a body all the same, which runs where the use is
+  not seen: `expression.function` called, or the member reached as what a
+  protocol requires.
 - **In generic code** each instance has its own value, so an error that
   depends on `T` is reported by a build, for the instances it has.
 
@@ -4047,6 +4073,7 @@ written into the program as a constant is. A parameter may be an
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
+| `@expressionOnly("why")` | fn, computed property | Has a meaning only in a closure read while compiling (§21.2): a use anywhere else is S3217, with the message |
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |
 | `@export("name")` | fn, var | Foreign export |

@@ -1,0 +1,344 @@
+module ProblemTests
+
+// What the SDK says of its own failures (OpenTelemetryProblem, #3995): each
+// setting it passes over, and why what it sends does not arrive. Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import OtelSupport
+import OtlpGrpcSupport
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.IO
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import Sable.Time
+
+@immutable
+final class Told {
+    let kept: Mutex<OpenTelemetryProblem[]> = Mutex([])
+
+    init() { }
+
+    var all: OpenTelemetryProblem[] => kept.withLock { $0 }
+
+    fn tell(_ problem: OpenTelemetryProblem) {
+        kept.withLock { $0.append(problem) }
+    }
+}
+
+fn span(_ name: String) -> SpanRecord {
+    return SpanRecord {
+        name: name, context: SpanContext(traceId: .random(), spanId: .random()), parentSpanId: none, kind: .Internal,
+        tracer: "t", tracerVersion: "", startTime: 1, endTime: 2, attributes: [], events: [], status: .Unset, duration: 1,
+    }
+}
+
+// A setting's name and the beginning of its reason.
+fn settings(_ problems: OpenTelemetryProblem[]) -> String[] {
+    return problems.map { problem in
+        if case .Setting(let name, let value, let reason) = problem {
+            return "\(name)=\(value) \(reason)"
+        }
+
+        return problem.description()
+    }
+}
+
+@test(arguments: [
+    ("OTEL_TRACES_SAMPLER", "tracidratio", "is no sampler"), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuff", "is no protocol"),
+    ("OTEL_EXPORTER_OTLP_COMPRESSION", "zstd", "is no compression"), ("OTEL_EXPORTER_OTLP_TIMEOUT", "10s", "is no whole number of milliseconds"),
+    ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "0", "is no whole number of milliseconds"), ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "thrift", "is no protocol"),
+    ("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "br", "is no compression"), ("OTEL_BSP_MAX_QUEUE_SIZE", "-1", "is no whole number"),
+    ("OTEL_SPAN_EVENT_COUNT_LIMIT", "many", "is no whole number"), ("OTEL_METRICS_EXPORTER", "prometheus", "names an exporter this SDK does not have ('prometheus')"),
+    ("OTEL_PROPAGATORS", "tracecontext,baggage,xray", "names a propagator there is not ('xray')"), ("OTEL_METRICS_EXEMPLAR_FILTER", "some", "is no filter"),
+    ("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "lowmemory", "is no preference"), ("OTEL_SDK_DISABLED", "yes", "is neither true nor false"),
+    ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/no/such/ca.pem", "cannot be read"), ("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "/no/such/ca.pem", "cannot be read"),
+    ("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "/no/such/client.pem", "is a client's certificate without its key"),
+    ("OTEL_EXPORTER_OTLP_CLIENT_KEY", "/no/such/key.pem", "is a client's key without its certificate"),
+])
+fn aVariableThatIsNotOneIsToldOnce(_ name: String, _ value: String, _ reason: String) {
+    let options = OpenTelemetryOptions.fromEnvironment([name: value, "OTEL_SERVICE_NAME": "orders"])
+    let said = settings(options.problems)
+    expect(said.count == 1 && said[0].hasPrefix("\(name)=\(value) \(reason)"), "\(said)")
+}
+
+@test
+fn aRatioThatIsNoNumberIsTold() {
+    let options = OpenTelemetryOptions.fromEnvironment(["OTEL_TRACES_SAMPLER": "parentbased_traceidratio", "OTEL_TRACES_SAMPLER_ARG": "a quarter"])
+    expect(settings(options.problems) == ["OTEL_TRACES_SAMPLER_ARG=a quarter is no number: every trace is sampled"], "\(settings(options.problems))")
+}
+
+@test
+fn variablesThatAreOnesAreNoProblem() {
+    let options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_TRACES_SAMPLER": "TraceIdRatio", "OTEL_TRACES_SAMPLER_ARG": "0.5", "OTEL_EXPORTER_OTLP_PROTOCOL": " grpc ", "OTEL_EXPORTER_OTLP_COMPRESSION": "none",
+        "OTEL_EXPORTER_OTLP_TIMEOUT": "", "OTEL_LOGS_EXPORTER": "OTLP", "OTEL_METRICS_EXPORTER": "none", "OTEL_PROPAGATORS": "b3,none", "OTEL_SDK_DISABLED": "False",
+        "OTEL_EXPORTER_OTLP_HEADERS": "api-key=secret", "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE": "0",
+    ])
+    expect(options.problems.isEmpty, "\(settings(options.problems))")
+    expect(options.logs && !options.metrics && !options.disabled && options.exportProtocol == .Grpc)
+}
+
+// A file that holds no certificate, and the client's two that cannot be read.
+@test
+fn eachFileThatIsNoCertificateIsTold() throws {
+    let file = "\(Environment.temporaryDirectory)/sable-otlp-problem-\(Runtime.processId()).pem"
+    try File.write(file, "not a certificate")
+    defer {
+        try? File.remove(file)
+    }
+
+    let options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_EXPORTER_OTLP_CERTIFICATE": file, "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": "/no/such/client.pem", "OTEL_EXPORTER_OTLP_CLIENT_KEY": "/no/such/key.pem",
+    ])
+    let names = options.problems.map { problem in
+        if case .Setting(let name, _, _) = problem {
+            return name
+        }
+
+        return ""
+    }
+
+    expect(names == ["OTEL_EXPORTER_OTLP_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_KEY"], "\(settings(options.problems))")
+}
+
+// What was to be checked by a file, or shown from one, that cannot be read
+// is not sent, though the system trusts the collector (SSL_CERT_FILE names
+// its authority); a file that can be read is what the rest is told by.
+@test(arguments: [
+    ("ca", "", ""), ("", "", ""), ("/no/such/ca.pem", "", "'/no/such/ca.pem' cannot be read"),
+    ("ca", "/no/such/client.pem", "'/no/such/client.pem' is a client's certificate without its key"),
+    ("", "/no/such/client.pem", "'/no/such/client.pem' is a client's certificate without its key"),
+])
+fn nothingIsSentOverTlsThatIsNotAsItWasSet(_ certificate: String, _ client: String, _ reason: String) async throws {
+    let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var authority = CertificateBuilder(subject: DistinguishedName(commonName: "Collector CA"), isAuthority: true)
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "localhost"), host: "localhost")
+    builder.purposes = [.serverAuth]
+    // Whatever the time is.
+    let start = UtcDateTime.of(year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    let end = UtcDateTime.of(year: 2200, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    (authority.notBefore, authority.notAfter) = (start, end)
+    (builder.notBefore, builder.notAfter) = (start, end)
+    let root = try authority.selfSigned(with: rootKey)
+    let leaf = try builder.issued(to: key.publicKey, by: root, signingKey: rootKey)
+    let file = "\(Environment.temporaryDirectory)/sable-otlp-tls-\(Runtime.processId()).pem"
+    try File.write(file, root.pem)
+    defer {
+        try? File.remove(file)
+    }
+
+    unsafe {
+        Environment.set("SSL_CERT_FILE", file)
+    }
+
+    var variables: [String: String] = [:]
+    if !certificate.isEmpty {
+        variables["OTEL_EXPORTER_OTLP_CERTIFICATE"] = certificate == "ca" ? file : certificate
+    }
+
+    if !client.isEmpty {
+        variables["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"] = client
+    }
+
+    let options = OpenTelemetryOptions.fromEnvironment(variables)
+    expect(options.problems.count == (reason.isEmpty ? 0 : 1), "\(settings(options.problems))")
+    var connection = HttpConnectionOptions()
+    connection.useEnvironmentProxy = false
+    if let tls = options.tls {
+        connection.tls = tls
+    }
+
+    let collector = TestCollector(tls: TlsServerOptions(certificateChain: [leaf], privateKey: key))
+    let serving = collector.serve()
+    let told = Told()
+    let exporter = OtlpExporter(
+        endpoint: collector.endpoint, resource: Resource([]), onProblem: { problem in told.tell(problem) }, pipeline: HttpClientHandler(options: connection),
+        retry: { _, _, _ in .Stop },
+    )
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    await serving.value
+    if reason.isEmpty {
+        expect(collector.requests.count == 1 && told.all.isEmpty, "\(told.all)")
+    } else {
+        expect(collector.requests.isEmpty && exporter.failed == 1)
+        require(told.all.count == 1, "\(told.all)")
+        expect(told.all[0].description().contains(reason), "\(told.all)")
+    }
+}
+
+@test
+fn theSdkTellsWhatItsSettingsAre() async {
+    let told = Told()
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var options = OpenTelemetryOptions.fromEnvironment(["OTEL_TRACES_SAMPLER": "x", "OTEL_BSP_SCHEDULE_DELAY": "y"])
+    options.onProblem = { problem in told.tell(problem) }
+    options.exporter = OtlpExporter(resource: Resource([]), pipeline: fake)
+    options.runtimeMetrics = false
+    await OpenTelemetry(options).shutdown()
+    expect(told.all.count == 2 && told.all == options.problems)
+}
+
+// The exporters of signals set apart share it, and it is told once.
+@test
+fn anEndpointThatIsNoAddressIsToldOnce() async {
+    let told = Told()
+    var options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc", "OTEL_EXPORTER_OTLP_ENDPOINT": "collector", "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT": "100",
+        "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT": "100",
+    ])
+    options.onProblem = { problem in told.tell(problem) }
+    options.traces = false
+    options.metrics = false
+    options.logs = false
+    await OpenTelemetry(options).shutdown()
+    expect(told.all.count == 1 && settings(told.all)[0].hasPrefix("endpoint=collector is no address"), "\(told.all)")
+}
+
+// The status and what the collector says, the values of the headers sent and
+// the endpoint's user left out.
+@test
+fn aRefusalIsToldWithItsReason() async {
+    let told = Told()
+    let fake = FakeHttpHandler()
+    fake.respond(.unauthorized, text: "the key s3cret-key is not known\n")
+    var status = ProtoWriter()
+    status.writeInt32(1, 3)
+    status.writeString(2, "span too old")
+    var headers = HttpHeaders()
+    headers.set("Content-Type", "application/x-protobuf")
+    fake.respond(.badRequest, headers: headers, bytes: status.bytes)
+    fake.respond(.internalServerError, text: "x".repeated(1000))
+    let exporter = OtlpExporter(
+        endpoint: "http://me:pass@collector:4318", headers: HttpHeaders([HttpField("Authorization", "Bearer s3cret-key")]), resource: Resource([]),
+        onProblem: { problem in told.tell(problem) }, pipeline: fake,
+    )
+    for i in 0..<3 {
+        exporter.export([span("a"), span("b")][0..<(i == 0 ? 2 : 1)].toArray())
+    }
+
+    await exporter.shutdown()
+    let at = "from http://***@collector:4318/v1/traces: "
+    expect(told.all == [
+        .ExportFailed(signal: .Traces, items: 2, reason: "401 \(at)the key *** is not known"), .ExportFailed(signal: .Traces, items: 1, reason: "400 \(at)span too old"),
+        .ExportFailed(signal: .Traces, items: 1, reason: "500 \(at)" + "x".repeated(256) + "…"),
+    ], "\(told.all)")
+    expect(exporter.failed == 4)
+}
+
+@test
+fn aConnectionThatFailsIsTold() async {
+    let told = Told()
+    let fake = FakeHttpHandler()
+    fake.respond(always: true) { _ throws(HttpError) in
+        throw .Io(.TimedOut)
+    }
+
+    let exporter = OtlpExporter(resource: Resource([]), onProblem: { problem in told.tell(problem) }, pipeline: fake, retry: { _, _, _ in .Stop })
+    exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: []))
+    await exporter.shutdown()
+    require(told.all.count == 1, "\(told.all)")
+    expect(told.all[0].description().hasPrefix("1 of the logs could not be exported: http://localhost:4318/v1/logs: "), "\(told.all)")
+}
+
+// Of what the collector took, how many it refused and why; and a warning of
+// none.
+@test(arguments: [OtlpProtocol.HttpProtobuf, .HttpJson])
+fn aPartialSuccessIsToldWithItsMessage(_ chosen: OtlpProtocol) async {
+    let told = Told()
+    let fake = FakeHttpHandler()
+    for (count, message) in [(1, "too old"), (0, "send less")] {
+        if chosen == .HttpJson {
+            fake.respond(.ok, text: "{\"partialSuccess\":{\"errorMessage\":\"\(message)\",\"rejectedSpans\":\"\(count)\"}}")
+        } else {
+            var w = ProtoWriter()
+            w.beginLengthDelimited(1)
+            w.writeInt64(1, count)
+            w.writeString(2, message)
+            w.endLengthDelimited()
+            fake.respond(.ok, bytes: w.bytes)
+        }
+    }
+
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(exportProtocol: chosen, resource: Resource([]), onProblem: { problem in told.tell(problem) }, pipeline: fake)
+    for _ in 0..<3 {
+        exporter.export([span("a"), span("b")])
+    }
+
+    await exporter.shutdown()
+    expect(told.all == [.Rejected(signal: .Traces, items: 1, message: "too old"), .Rejected(signal: .Traces, items: 0, message: "send less")], "\(told.all)")
+    expect(exporter.exported == 5 && exporter.failed == 1)
+}
+
+@test
+fn aGrpcFailureIsTold() async {
+    let told = Told()
+    let collector = await GrpcCollector.start(statuses: [GrpcStatus(.unauthenticated, "the key s3cret-key is not known")])
+    let exporter = OtlpExporter(
+        endpoint: collector.endpoint, headers: HttpHeaders([HttpField("api-key", "s3cret-key")]), exportProtocol: .Grpc, resource: Resource([]),
+        logsEndpoint: "collector", onProblem: { problem in told.tell(problem) }, pipeline: directHandler(),
+    )
+    // The endpoint that is no address, once, as the exporter is made.
+    expect(told.all.count == 1 && settings(told.all)[0].hasPrefix("endpoint=collector is no address"), "\(told.all)")
+    exporter.export([span("a")])
+    await exporter.forceFlush()
+    exporter.export([span("b")])
+    exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: []))
+    await exporter.shutdown()
+    await collector.stop()
+    // The other signals' endpoints are used.
+    expect(exporter.exported == 1 && exporter.failed == 2)
+    require(told.all.count == 3)
+    let said = told.all[1...].map { $0.description() }.toArray().sorted()
+    expect(said[0].hasPrefix("1 of the logs could not be exported: the endpoint is no address"), "\(said)")
+    expect(said[1].hasPrefix("1 of the traces could not be exported: ") && said[1].contains("the key *** is not known"), "\(said)")
+}
+
+// Those that found the queue full, by the task that empties it, together.
+@test
+fn whatIsDroppedIsTold() async {
+    let told = Told()
+    let gate = Oneshot<Bool>()
+    let started = Oneshot<Bool>()
+    let fake = FakeHttpHandler()
+    fake.respond(always: true) { _ in
+        started.send(true)
+        _ = await gate.receive()
+        return HttpResponse(.ok)
+    }
+
+    let exporter = OtlpExporter(resource: Resource([]), maxQueueSize: 1, onProblem: { problem in told.tell(problem) }, pipeline: fake)
+    exporter.export([span("sent")])
+    _ = await started.receive()
+    exporter.export([span("queued")])
+    exporter.export([span("a"), span("b")])
+    exporter.export([span("c")])
+    expect(told.all.isEmpty)
+    gate.send(true)
+    await exporter.shutdown()
+    expect(told.all == [.Dropped(signal: .Traces, items: 3)] && exporter.dropped == 3, "\(told.all)")
+}
+
+// Unless set, to SelfLog where something listens.
+@test
+fn aProblemIsSaidToSelfLog() {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    OpenTelemetryProblem.say(.Setting(name: "OTEL_TEST_ONLY", value: "a\nb", reason: "is not one"))
+    SelfLog.disable()
+    expect(said.withLock { $0 }.contains("OpenTelemetry: OTEL_TEST_ONLY 'a\\nb' is not one"), "\(said.withLock { $0 })")
+    expect(!SelfLog.isEnabled)
+}

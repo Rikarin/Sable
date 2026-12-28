@@ -14,7 +14,10 @@ module Sable.Text
 /// `hyphens: auto` asks of a user agent, and TeX does. A language without
 /// patterns has no hyphenator (`forLanguage` is none), and
 /// `Hyphenator.languages` says which have them: American English
-/// ("en-US"), as yet.
+/// ("en-US"), as yet. A program that has another language's patterns, as
+/// hyph-utf8 publishes them, makes one of them
+/// (`init(language:patterns:exceptions:leastBefore:leastAfter:)`), and one
+/// that has words of its own adds them (`adding(exceptions:)`).
 ///
 /// The answer is the places in the word, as indices of it (a slice's are
 /// those of the text it is of), so that a caller slices it, and measures
@@ -46,6 +49,11 @@ public struct Hyphenator {
     let alphabet: String
     let buckets: String
     let patterns: String
+
+    // The patterns of one letter, in the order of these.
+    let singles: String
+
+    // In the order of their letters' scalars.
     let exceptions: String
 
     /// The languages there are patterns for, as their tags.
@@ -69,7 +77,152 @@ public struct Hyphenator {
             return none
         }
 
-        return Hyphenator(language: hyphenationEnUsTag, leastBefore: hyphenationEnUsLeastBefore, leastAfter: hyphenationEnUsLeastAfter, alphabet: hyphenationEnUsAlphabet, buckets: hyphenationEnUsBuckets, patterns: hyphenationEnUsPatterns, exceptions: hyphenationEnUsExceptions)
+        return Hyphenator(language: hyphenationEnUsTag, leastBefore: hyphenationEnUsLeastBefore, leastAfter: hyphenationEnUsLeastAfter, alphabet: hyphenationEnUsAlphabet, buckets: hyphenationEnUsBuckets, patterns: hyphenationEnUsPatterns, singles: "", exceptions: hyphenationEnUsExceptions)
+    }
+
+    init(language: String, leastBefore: Int, leastAfter: Int, alphabet: String, buckets: String, patterns: String, singles: String, exceptions: String) {
+        self.language = language
+        self.leastBefore = leastBefore
+        self.leastAfter = leastAfter
+        self.alphabet = alphabet
+        self.buckets = buckets
+        self.patterns = patterns
+        self.singles = singles
+        self.exceptions = exceptions
+    }
+
+    /// The hyphenator of the patterns and exceptions, each set apart by
+    /// white space, as hyph-utf8's `hyph-<tag>.pat.txt` and
+    /// `hyph-<tag>.hyp.txt` have them: a pattern is a piece of a word, its
+    /// start or end marked by a '.', with Liang's digits between its
+    /// letters (".hy3ph"), and an exception a word with a '-' wherever it
+    /// may be broken ("ta-ble"), or nowhere. The case of letters is not
+    /// looked at. 'leastBefore' and 'leastAfter' are what the language's
+    /// patterns are made for, one letter at least (hyph-utf8's hyphenmins).
+    ///
+    /// The patterns are put in order once, here: keep the hyphenator
+    /// rather than make it for each word.
+    ///
+    /// ```sable
+    /// let toy = try! Hyphenator(language: "x-toy", patterns: "1b 1n o2n", exceptions: "ba-nana")
+    /// assert(toy.parts(of: "bonbon") == ["bon", "bon"])
+    /// assert(toy.parts(of: "Banana", leastAfter: 4) == ["Ba", "nana"])
+    /// ```
+    public init(language: String, patterns: String, exceptions: String = "", leastBefore: Int = 2, leastAfter: Int = 3) throws(HyphenationError) {
+        precondition(leastBefore >= 1 && leastAfter >= 1, "a part of a word has a letter at least")
+        var read: PatternRead[] = []
+        for (word, at) in wordsWithPlaces(patterns) {
+            guard let pattern = PatternRead.of(word) else {
+                throw .InvalidPattern(word.toString(), at: at)
+            }
+
+            read.append(pattern)
+        }
+
+        var kept: ExceptionRead[] = []
+        for (word, at) in wordsWithPlaces(exceptions) {
+            guard let exception = ExceptionRead.of(word, kept.count) else {
+                throw .InvalidException(word.toString(), at: at)
+            }
+
+            kept.append(exception)
+        }
+
+        // The letters, '.' first, in the order of their scalars.
+        var scalars: Int[] = []
+        for pattern in read {
+            for letter in pattern.letters {
+                if letter != '.' {
+                    scalars.append(letter.codePoint)
+                }
+            }
+        }
+
+        scalars.sort()
+        var alphabet = "."
+        var ranks = [0x2E: 0]
+        for scalar in scalars {
+            if ranks[scalar] == none {
+                ranks[scalar] = ranks.count
+                alphabet = alphabet + String.fromChar(Char.fromCodePoint(scalar)!)
+            }
+        }
+
+        let size = ranks.count
+        if size > 254 {
+            throw .TooManyLetters(size - 1)
+        }
+
+        // By the first two letters, and among those of the same by all.
+        for i in 0..<read.count {
+            read[i].bucket = read[i].second < 0 ? -1 : ranks[read[i].first]! * size + ranks[read[i].second]!
+        }
+
+        read.sort(by: { a, b in a.bucket != b.bucket ? a.bucket < b.bucket : a.letters < b.letters })
+        let singles = TextBuilder()
+        let ordered = TextBuilder()
+        let buckets = TextBuilder()
+        var length = 0
+        var next = 0
+        for pattern in read {
+            if pattern.bucket < 0 {
+                if !singles.isEmpty {
+                    singles.append(' ')
+                }
+
+                singles.append(pattern.text)
+                continue
+            }
+
+            while next <= pattern.bucket {
+                addBucket(next, length, buckets)
+                next += 1
+            }
+
+            ordered.append(pattern.text)
+            ordered.append(' ')
+            length += pattern.text.utf8Count + 1
+        }
+
+        if length > 0xFFFFF {
+            throw .TooLong(length)
+        }
+
+        while next <= size * size {
+            addBucket(next, length, buckets)
+            next += 1
+        }
+
+        self.init(language: language, leastBefore: leastBefore, leastAfter: leastAfter, alphabet: alphabet, buckets: buckets.build(), patterns: ordered.build(), singles: singles.build(), exceptions: exceptionTable(kept))
+    }
+
+    /// The same hyphenator with more exceptions: words with a '-' wherever
+    /// they may be broken, "Sa-ble", and those without one, "GitHub", which
+    /// are not broken at all. One that the hyphenator has already is broken
+    /// as it says now. A word that is in one of its other forms (a plural)
+    /// is another word.
+    ///
+    /// ```sable
+    /// let english = try! Hyphenator.forLanguage("en-US")!.adding(exceptions: ["data-base", "Anthology"])
+    /// assert(english.parts(of: "database") == ["data", "base"])
+    /// assert(english.parts(of: "anthology") == ["anthology"])
+    /// assert(english.parts(of: "hyphenation") == ["hy", "phen", "ation"])
+    /// ```
+    public fn adding(exceptions added: String[:]) throws(HyphenationError) -> Hyphenator {
+        var kept: ExceptionRead[] = []
+        for (word, _) in wordsWithPlaces(exceptions) {
+            kept.append(ExceptionRead.of(word, kept.count)!)
+        }
+
+        for i in 0..<added.count {
+            guard let exception = ExceptionRead.of(added[i].asSubstring, kept.count) else {
+                throw .InvalidException(added[i], at: i)
+            }
+
+            kept.append(exception)
+        }
+
+        return Hyphenator(language: language, leastBefore: leastBefore, leastAfter: leastAfter, alphabet: alphabet, buckets: buckets, patterns: patterns, singles: singles, exceptions: exceptionTable(kept))
     }
 
     /// Where the word may be broken with a hyphen, in order: the index of
@@ -200,32 +353,42 @@ public struct Hyphenator {
     }
 
     /// The levels of the exception that is the word, where '-' is odd:
-    /// whether there is one.
+    /// whether there is one. They are in order, so half of those left are
+    /// passed over at each step.
     fn exceptionLevels(_ letters: SIMD<U32, 64>, _ count: Int, _ levels: inout SIMD<U8, 64>) -> Bool {
         let bytes = exceptions.utf8
-        let end = exceptions.utf8Count
-        var at = 0
-        while at < end {
-            // One exception, to the next ' ' or line's end: whether its
-            // letters are the word's.
-            var seen = 0
-            var same = true
-            var k = at
-            while k < end && bytes[k] != 0x20 && bytes[k] != 0x0A {
-                if bytes[k] != 0x2D {
-                    let (letter, length) = scalarAt(bytes, k)
-                    seen += 1
-                    same = same && seen <= count && letters[seen] == U32(letter)
-                    k += length
-                } else {
-                    k += 1
-                }
+        var low = 0
+        var high = exceptions.utf8Count
+        while low < high {
+            // The exception in the middle: from the space or line's end
+            // before it to that after.
+            var at = (low + high) / 2
+            while at > low && !isSpace(bytes[at - 1]) {
+                at -= 1
             }
 
-            if same && seen == count {
+            var seen = 0
+            var order = 0
+            var k = at
+            while k < high && !isSpace(bytes[k]) {
+                if bytes[k] == 0x2D {
+                    k += 1
+                    continue
+                }
+
+                let (letter, length) = scalarAt(bytes, k)
+                seen += 1
+                if order == 0 {
+                    order = seen > count || U32(letter) > letters[seen] ? 1 : U32(letter) < letters[seen] ? -1 : 0
+                }
+
+                k += length
+            }
+
+            if order == 0 && seen == count {
                 seen = 0
                 k = at
-                while k < end && bytes[k] != 0x20 && bytes[k] != 0x0A {
+                while k < high && !isSpace(bytes[k]) {
                     if bytes[k] == 0x2D {
                         levels[seen + 1] = 1
                         k += 1
@@ -238,7 +401,11 @@ public struct Hyphenator {
                 return true
             }
 
-            at = k + 1
+            if order > 0 {
+                high = at
+            } else {
+                low = k + 1
+            }
         }
 
         return false
@@ -246,66 +413,78 @@ public struct Hyphenator {
 
     /// The levels Liang's patterns give the places of the word: of each
     /// pattern found at each place of it, among those that begin with its
-    /// two letters there.
+    /// two letters there, and those of one letter.
     fn patternLevels(_ letters: SIMD<U32, 64>, _ places: SIMD<U8, 64>, _ count: Int, _ levels: inout SIMD<U8, 64>) {
-        let bytes = patterns.utf8
-        let size = alphabet.utf8Count
+        let size = alphabet.count
+        let hasSingles = !singles.isEmpty
         let length = count + 2
         for i in 0..<(length - 1) {
-            if places[i] == 255 || places[i + 1] == 255 {
+            if places[i] == 255 {
                 continue
             }
 
-            let bucket = Int(places[i]) * size + Int(places[i + 1])
-            var at = bucketStart(bucket)
-            let end = bucketStart(bucket + 1)
-            var past = false
-            while at < end && !past {
-                // One pattern: whether its letters are the word's from i.
-                // They are in order of their scalars: once one is past
-                // the word's (a scalar greater, or longer than what is
-                // left of the word), so are the rest.
-                var p = i
-                var same = true
-                var k = at
-                while k < end && bytes[k] != 0x20 && bytes[k] != 0x0A {
-                    let byte = bytes[k]
-                    if byte >= 0x30 && byte <= 0x39 {
-                        k += 1
-                    } else {
-                        let (letter, step) = scalarAt(bytes, k)
-                        if same && (p >= length || letters[p] != U32(letter)) {
-                            same = false
-                            past = p >= length || U32(letter) > letters[p]
-                        }
-
-                        p += 1
-                        k += step
-                    }
-                }
-
-                if same {
-                    // Its digits, each at the place before the letter after it.
-                    p = i
-                    var q = at
-                    while q < k {
-                        let byte = bytes[q]
-                        if byte >= 0x30 && byte <= 0x39 {
-                            let level = byte - 0x30
-                            if p < 64 && level > levels[p] {
-                                levels[p] = level
-                            }
-
-                            q += 1
-                        } else {
-                            p += 1
-                            q += scalarAt(bytes, q).1
-                        }
-                    }
-                }
-
-                at = k + 1
+            if hasSingles {
+                addLevels(singles.utf8, 0, singles.utf8Count, letters, i, length, &levels)
             }
+
+            if places[i + 1] != 255 {
+                let bucket = Int(places[i]) * size + Int(places[i + 1])
+                addLevels(patterns.utf8, bucketStart(bucket), bucketStart(bucket + 1), letters, i, length, &levels)
+            }
+        }
+    }
+
+    /// The levels of the patterns from 'start' to 'end' that are the word's
+    /// letters from the i-th.
+    @inline(always)
+    fn addLevels(_ bytes: Utf8View, _ start: Int, _ end: Int, _ letters: SIMD<U32, 64>, _ i: Int, _ length: Int, _ levels: inout SIMD<U8, 64>) {
+        var at = start
+        var past = false
+        while at < end && !past {
+            // One pattern: whether its letters are the word's from i.
+            // They are in order of their scalars: once one is past
+            // the word's (a scalar greater, or longer than what is
+            // left of the word), so are the rest.
+            var p = i
+            var same = true
+            var k = at
+            while k < end && !isSpace(bytes[k]) {
+                let byte = bytes[k]
+                if byte >= 0x30 && byte <= 0x39 {
+                    k += 1
+                } else {
+                    let (letter, step) = scalarAt(bytes, k)
+                    if same && (p >= length || letters[p] != U32(letter)) {
+                        same = false
+                        past = p >= length || U32(letter) > letters[p]
+                    }
+
+                    p += 1
+                    k += step
+                }
+            }
+
+            if same {
+                // Its digits, each at the place before the letter after it.
+                p = i
+                var q = at
+                while q < k {
+                    let byte = bytes[q]
+                    if byte >= 0x30 && byte <= 0x39 {
+                        let level = byte - 0x30
+                        if p < 64 && level > levels[p] {
+                            levels[p] = level
+                        }
+
+                        q += 1
+                    } else {
+                        p += 1
+                        q += scalarAt(bytes, q).1
+                    }
+                }
+            }
+
+            at = k + 1
         }
     }
 
@@ -317,6 +496,153 @@ public struct Hyphenator {
         return ((Int(bytes[at]) - 48) << 15) | ((Int(bytes[at + 1]) - 48) << 10) | ((Int(bytes[at + 2]) - 48) << 5) | (Int(bytes[at + 3]) - 48)
     }
 }
+
+/// A pattern as it is read: in lower case, its letters without the digits,
+/// and the first two of them, the second -1 where it has one.
+struct PatternRead {
+    let text: String
+    let letters: String
+    let first: Int
+    let second: Int
+    var bucket: Int = 0
+
+    /// None for what is no pattern (`HyphenationError.InvalidPattern`).
+    static fn of(_ word: Substring) -> PatternRead? {
+        var text = ""
+        var letters: Char[] = []
+        var afterDigit = false
+        var edges = 0
+        for letter in word {
+            let isDigit = letter.isAsciiDigit
+            if isDigit && afterDigit || letter == '\\' || letter == '{' || letter == '}' || letter == '%' {
+                return none
+            }
+
+            afterDigit = isDigit
+            let lower = letter.simpleLowercase
+            text = text + String.fromChar(lower)
+            if !isDigit {
+                // A '.' that others come before is the last of them.
+                if edges > 0 {
+                    return none
+                }
+
+                if letter == '.' && !letters.isEmpty {
+                    edges += 1
+                }
+
+                letters.append(lower)
+            }
+        }
+
+        if letters.isEmpty || !letters.contains(where: { $0 != '.' }) {
+            return none
+        }
+
+        return PatternRead { text: text, letters: String(letters), first: letters[0].codePoint, second: letters.count > 1 ? letters[1].codePoint : -1 }
+    }
+}
+
+/// An exception as it is read: in lower case, its letters without the '-',
+/// and which it is of those read.
+struct ExceptionRead {
+    let text: String
+    let letters: String
+    let place: Int
+
+    /// None for what is no word (`HyphenationError.InvalidException`).
+    static fn of(_ word: Substring, _ place: Int) -> ExceptionRead? {
+        var text = ""
+        var letters = ""
+        var afterLetter = false
+        for letter in word {
+            if letter == '-' {
+                if !afterLetter {
+                    return none
+                }
+
+                text = text + "-"
+                afterLetter = false
+                continue
+            }
+
+            if letter == '.' || letter.isAsciiDigit || letter.isWhitespace {
+                return none
+            }
+
+            let lower = String.fromChar(letter.simpleLowercase)
+            text = text + lower
+            letters = letters + lower
+            afterLetter = true
+        }
+
+        if !afterLetter {
+            return none
+        }
+
+        return ExceptionRead { text: text, letters: letters, place: place }
+    }
+}
+
+/// The exceptions as `Hyphenator.exceptions` has them: in order, the last
+/// of those of one word alone, a space between them.
+fn exceptionTable(_ exceptions: ExceptionRead[]) -> String {
+    let ordered = exceptions.sorted(by: { a, b in a.letters != b.letters ? a.letters < b.letters : a.place < b.place })
+    let table = TextBuilder()
+    for i in 0..<ordered.count {
+        if i + 1 < ordered.count && ordered[i + 1].letters == ordered[i].letters {
+            continue
+        }
+
+        if !table.isEmpty {
+            table.append(' ')
+        }
+
+        table.append(ordered[i].text)
+    }
+
+    return table.build()
+}
+
+/// The words of a text, which white space sets apart, and where each
+/// begins, in bytes.
+fn wordsWithPlaces(_ text: String) -> (Substring, Int)[] {
+    var words: (Substring, Int)[] = []
+    let spaces = CharSet.whitespace
+    var start: String.Index? = none
+    var at = text.startIndex
+    while at < text.endIndex {
+        if spaces.contains(text[at]) {
+            if let from = start {
+                words.append((text[from..<at], from.utf8Offset))
+                start = none
+            }
+        } else if start == none {
+            start = at
+        }
+
+        at = text.index(after: at)
+    }
+
+    if let from = start {
+        words.append((text[from...], from.utf8Offset))
+    }
+
+    return words
+}
+
+/// Adds where the patterns of a bucket begin (`Hyphenator.bucketStart`).
+fn addBucket(_ bucket: Int, _ start: Int, _ buckets: TextBuilder) {
+    if bucket > 0 && bucket % 24 == 0 {
+        buckets.append('\n')
+    }
+
+    for shift in [15, 10, 5, 0] {
+        buckets.append(Char.fromCodePoint(48 + (start >> shift & 31))!)
+    }
+}
+
+fn isSpace(_ byte: U8) -> Bool => byte == 0x20 || byte == 0x0A
 
 /// The scalar the UTF-8 from byte 'at' begins with, and its bytes.
 fn scalarAt(_ bytes: Utf8View, _ at: Int) -> (Int, Int) {

@@ -396,3 +396,129 @@ fn anEditedTreeIsTheTreeOfItsText() {
         }
     }
 }
+
+@test
+fn nodesOfNoWidthAtOnePlaceAreToldApart() {
+    // One green node, of a missing token, in two slots, and in two nodes of
+    // no width in a third.
+    let missing = GreenNode.missing(CalcKind.Number.raw)
+    let empty = LiteralSyntax.make(value: missing)
+    let holder = GreenNode.node(CalcKind.Group.raw, [empty, missing, missing])
+    let root = SyntaxNode(.node(CalcKind.Program.raw, [.list([empty, empty, holder, holder])]))
+    let list = require(root.childNode(0))
+    let nodes = list.childNodes
+    let all = [nodes[0], nodes[1], require(nodes[2].childNode(0)), require(nodes[3].childNode(0))]
+    for i in 0..<all.count {
+        for j in 0..<all.count {
+            assertEqual(all[i] == all[j], i == j)
+        }
+    }
+
+    // Each a key of its own, found by a node walked to again.
+    var seen: [SyntaxNode: Int] = [:]
+    for (i, node) in all.enumerated() {
+        seen[node] = i
+    }
+
+    assertEqual(seen.count, 4)
+    assertEqual(seen[require(SyntaxNode(root.green).childNode(0)?.childNode(1))], 1)
+    let tokens = [require(nodes[2].childToken(1)), require(nodes[2].childToken(2)), require(nodes[3].childToken(1))]
+    expect(tokens[0] != tokens[1] && tokens[0] != tokens[2] && tokens[0] == require(nodes[2].childToken(1)))
+    var places: [SyntaxToken: Int] = [:]
+    for token in tokens {
+        places[token] = 0
+    }
+
+    assertEqual(places.count, 3)
+    // An edit of one leaves the others.
+    assertEqual(require(root.removing([nodes[0]]).childNode(0)).slotCount, 3)
+    let made = root.replacing(nodes: [nodes[1]], with: { (_, _) in LiteralSyntax.make(value: .token(CalcKind.Number.raw, "1")) })
+    expect(require(made.childNode(0)?.childNode(0)).green === empty)
+    assertEqual(made.fullText, "1")
+    let filled = root.replacing(tokens: [tokens[1]], with: { (_, _) in GreenNode.token(CalcKind.Number.raw, "2") })
+    assertEqual(require(filled.childNode(0)?.childNode(2)?.childToken(2)).text, "2")
+    assertEqual(filled.fullText, "2")
+}
+
+@test
+fn removingARunOfNodesAndKeepingTheirTriviaIsLinear() {
+    // Every statement but the first and the last, or but the first, or the
+    // arguments of a call, each with a comment.
+    fn work(_ count: Int, _ separated: Bool, _ stays: Int) -> Int {
+        let space = GreenNode.trivia(CalcKind.Comment.raw, "#\n")
+        var slots: GreenNode[] = []
+        for i in 0..<count {
+            if separated && i > 0 {
+                slots.append(.token(CalcKind.Comma.raw, ","))
+            }
+
+            slots.append(LiteralSyntax.make(value: .token(CalcKind.Number.raw, "1", leading: [space])))
+        }
+
+        let root = SyntaxNode(.node(CalcKind.Program.raw, [.list(slots)]))
+        let nodes = require(root.childNode(0)).childNodes
+        let gone = nodes[1..<(count - stays)]
+        var width = 0
+        let made = allocations(during: {
+            width = root.removing(gone, keeping: .LeadingTrivia).green.width
+        })
+        assertEqual(width, count * 2 + 1 + stays + (separated ? stays : 0))
+        return made
+    }
+
+    for separated in [false, true] {
+        for stays in [0, 1] {
+            let small = work(500, separated, stays)
+            let large = work(4000, separated, stays)
+            expect(large < small * 10, "\(small) allocations for 500 nodes, \(large) for 4000")
+        }
+    }
+}
+
+@test
+fn anEditOfWhatIsNotInTheTreeIsSaid() {
+    let text = "# c\na = f(1, 2);\nb = 2;\n"
+    let root = program(text)
+    let other = program(text)
+    let node = statements(other)[1]
+    let token = require(other.lastToken?.previous)
+    let piece = require(other.descendantTrivia().first(where: { $0.kind == CalcKind.Comment.raw }))
+    let one = LiteralSyntax.make(value: .token(CalcKind.Number.raw, "1"))
+    let told = "is not in this node: it is of another tree, or of this one before an edit"
+    expectPanic("a node to edit \(told)") { _ = root.replacing(nodes: [node], with: { (_, made) in made }) }
+    expectPanic("a node to edit \(told)") { _ = root.removing([statements(root)[0], node]) }
+    expectPanic("a node to edit \(told)") { _ = root.removing([node], keeping: .ExteriorTrivia) }
+    expectPanic("a node to edit \(told)") { _ = root.inserting([one], before: node) }
+    expectPanic("a node to edit \(told)") { _ = root.inserting([one], after: node) }
+    expectPanic("a node to edit \(told)") { _ = root.tracking([node]) }
+    expectPanic("a token to edit \(told)") { _ = root.replacing(tokens: [token], with: { (_, _) in none }) }
+    expectPanic("trivia to edit \(told)") { _ = root.replacing(trivia: [piece], with: { _ in none }) }
+    // Of the tree before an edit, and of the tree but not in the node asked.
+    let edited = root.removing([statements(root)[0]])
+    expectPanic(told) { _ = edited.removing([statements(root)[1]]) }
+    expectPanic(told) { _ = statements(root)[0].removing([statements(root)[1]]) }
+    // Tracked, it is found.
+    let tracked = root.tracking([statements(root)[1]])
+    let once = tracked.removing([statements(tracked)[0]])
+    assertEqual(once.removing([require(once.currentNode(of: statements(root)[1]))]).fullText, "\n")
+}
+
+@test
+fn anEditOfWhatIsInTheTreeIsNotSaidToBeOutside() {
+    let root = program("a = f(1, 2, 3); # c\nb = 2;\n")
+    // The same green tree, walked again.
+    let again = SyntaxNode(root.green)
+    assertEqual(root.removing([statements(again)[1]]).fullText, "a = f(1, 2, 3);\n")
+    // A node in the trivia of the separator that goes with the item before it.
+    let one = LiteralSyntax.make(value: .token(CalcKind.Number.raw, "1"))
+    let doc = GreenNode.trivia(CalcKind.Comment.raw, structure: LiteralSyntax.make(value: .token(CalcKind.Number.raw, "#d")))
+    let list = SyntaxNode(.list([one, .token(CalcKind.Comma.raw, ",", leading: [doc]), one]))
+    let inner = require(list.descendantTrivia().first(where: { $0.structure != none })?.structure)
+    assertEqual(list.removing([list.childNodes[0], inner]).fullText, "1")
+    // One given twice, and none.
+    let two = statements(root)[1]
+    assertEqual(root.removing([two, two]).fullText, "a = f(1, 2, 3);\n")
+    let comment = require(root.descendantTrivia().first(where: { $0.kind == CalcKind.Comment.raw }))
+    assertEqual(root.replacing(trivia: [comment, comment], with: { _ in none }).fullText, "a = f(1, 2, 3); \nb = 2;\n")
+    expect(root.removing([]) == root)
+}

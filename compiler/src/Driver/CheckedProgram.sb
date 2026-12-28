@@ -30,6 +30,70 @@ struct ProgramCheck {
     var parts: CheckedProgram?[] = []
 }
 
+/// What a command that checks several members of a workspace keeps of each
+/// for those after it that depend on it: a dependency's files, and those of
+/// what it depends on, are checked once, and not again in the program of each
+/// member that has them (#4299).
+final class MemberChecks {
+    let graph: PackageGraph
+
+    /// The members still to be checked, in order.
+    var left: String[]
+    var known: Dictionary<String, CheckedProgram> = [:]
+
+    init(_ graph: PackageGraph, _ members: LocalPackage[]) {
+        self.graph = graph
+        left = members.map { $0.name }
+    }
+
+    /// The members, each after those it depends on, and else as given.
+    static fn dependenciesFirst(_ graph: PackageGraph, _ members: LocalPackage[]) -> LocalPackage[] {
+        var ordered: LocalPackage[] = []
+        for member in members {
+            for pkg in graph.closure(member.name, dev: true).reversed() {
+                if let selected = members.first(where: { $0.name == pkg.name }), !ordered.contains(where: { $0.name == pkg.name }) {
+                    ordered.append(selected)
+                }
+            }
+        }
+
+        return ordered
+    }
+
+    /// What to go by for a member: of the members it depends on, the one
+    /// whose check had the most files.
+    fn before(_ member: String) -> CheckedProgram? {
+        var most: CheckedProgram? = none
+        for pkg in graph.closure(member, dev: true) {
+            if let checked = known[pkg.name], checked.files.count > (most?.files.count ?? 0) {
+                most = checked
+            }
+        }
+
+        return most
+    }
+
+    /// The member is checked: what its library's check found is kept while
+    /// a member after it needs it, and what none does is let go of.
+    fn checked(_ member: String, _ library: CheckedProgram?) {
+        left.removeAll(where: { $0 == member })
+        if let found = library {
+            known[member] = found
+        }
+
+        var needed = Set<String>()
+        for other in left {
+            for pkg in graph.closure(other, dev: true) {
+                needed.insert(pkg.name)
+            }
+        }
+
+        for name in known.keys.filter({ !needed.contains($0) }) {
+            known[name] = none
+        }
+    }
+}
+
 /// A program that checked without an error: what a check of one with its
 /// files and others need not work out again, where the others leave them as
 /// they are (Compilation.leavesAsTheyAre).
@@ -79,7 +143,12 @@ struct CheckedProgram {
 
         // The standard library's files are parsed once and kept.
         let trees = Set(compilation.syntaxTrees)
-        if library.contains(where: { !trees.contains($0) }) || !compilation.leavesAsTheyAre(same, library: library, calls: { functions.reach($0) }) {
+        if library.contains(where: { !trees.contains($0) }) {
+            return none
+        }
+
+        let isLeft = compilation.leavesAsTheyAre(same, library: library, calls: { functions.reach($0) })
+        if !isLeft && !compilation.standBefore(same, library: library, calls: { functions.reach($0) }) {
             return none
         }
 

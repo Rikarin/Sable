@@ -80,29 +80,20 @@ public struct Otlp {
     }
 
     /// The records as an ExportLogsServiceRequest: each logger's category
-    /// its scope, the message its body, its fields its attributes (as many
-    /// as the limits keep), its 'trace_id' and 'span_id' (a record logged in
+    /// its scope, the message its body, its fields its attributes, each with
+    /// its type (as many as the limits keep), its 'trace_id' and 'span_id' (a record logged in
     /// a span) its trace context, and its 'event.name' its event's name. A
     /// record without a time is stamped with 'observed'. A time before 1970
     /// is left out (sent as 0, which OTLP reads as unknown), one after
     /// 2262-04-11T23:47:16.854775807Z sent as that, the last an I64 of
     /// nanoseconds holds.
     ///
-    /// 'attributes' are more of each record's attributes, by its place, with
-    /// a type each: a number, a list, a structure. A field is always text.
-    ///
     /// ```sable
-    /// var id = OtlpProto.KeyValue()
-    /// id.key = "Id"
-    /// id.value = OtlpProto.AnyValue()
-    /// id.value!.value = .IntValue(7)
-    /// let bytes = Otlp.logs([LogRecord(level: .Info, name: "", message: "m", fields: [])], resource: Resource([]), observed: 1, attributes: [[id]])
+    /// let bytes = Otlp.logs([LogRecord(level: .Info, name: "", message: "m", fields: [field("Id", 7)])], resource: Resource([]), observed: 1)
     /// let read = try! OtlpProto.ExportLogsServiceRequest.parse(bytes)
-    /// assert(read.resourceLogs[0].scopeLogs[0].logRecords[0].attributes == [id])
+    /// assert(read.resourceLogs[0].scopeLogs[0].logRecords[0].attributes[0].value!.value == .IntValue(7))
     /// ```
-    public static fn logs(
-        _ records: LogRecord[:], resource: Resource, observed: Int, limits: LogRecordLimits = LogRecordLimits(), attributes: OtlpProto.KeyValue[][:] = []
-    ) -> U8[] {
+    public static fn logs(_ records: LogRecord[:], resource: Resource, observed: Int, limits: LogRecordLimits = LogRecordLimits()) -> U8[] {
         var w = ProtoWriter()
         w.beginLengthDelimited(1)
         Otlp.resource(&w, 1, resource)
@@ -115,9 +106,9 @@ public struct Otlp {
             scopes.append(record.name)
             w.beginLengthDelimited(2)
             Otlp.scope(&w, record.name, "")
-            for (i, each) in records.enumerated() {
+            for each in records {
                 if each.name == record.name {
-                    Otlp.log(&w, each, observed, limits, i < attributes.count ? attributes[i] : [])
+                    Otlp.log(&w, each, observed, limits)
                 }
             }
 
@@ -165,16 +156,37 @@ public struct Otlp {
     static fn keyValue(_ w: inout ProtoWriter, _ field: Int, _ attribute: KeyValue) {
         w.beginLengthDelimited(field)
         w.writeString(1, attribute.key)
-        w.beginLengthDelimited(2)
-        match attribute.value {
-            case .Text(let text) => w.writeString(1, text)
-            case .Boolean(let b) => w.writeBool(2, b)
-            case .Integer(let n) => w.writeInt64(3, n)
-            case .Number(let x)  => w.writeDouble(4, x)
-            default              => w.writeString(1, attribute.value.description())
+        Otlp.anyValue(&w, 2, attribute.value)
+        w.endLengthDelimited()
+    }
+
+    // An AnyValue; of no value for an empty one.
+    static fn anyValue(_ w: inout ProtoWriter, _ field: Int, _ value: AttributeValue) {
+        w.beginLengthDelimited(field)
+        match value {
+            case .Text(let text) => { w.writeString(1, text) }
+            case .Boolean(let b) => { w.writeBool(2, b) }
+            case .Integer(let n) => { w.writeInt64(3, n) }
+            case .Number(let x)  => { w.writeDouble(4, x) }
+            case .Sequence(let values) => {
+                w.beginLengthDelimited(5)
+                for each in values {
+                    Otlp.anyValue(&w, 1, each)
+                }
+
+                w.endLengthDelimited()
+            }
+            case .Structure(let attributes) => {
+                w.beginLengthDelimited(6)
+                for each in attributes {
+                    Otlp.keyValue(&w, 1, each)
+                }
+
+                w.endLengthDelimited()
+            }
+            default => { }
         }
 
-        w.endLengthDelimited()
         w.endLengthDelimited()
     }
 
@@ -217,6 +229,7 @@ public struct Otlp {
             Otlp.keyValue(&w, 9, attribute)
         }
 
+        Otlp.dropped(&w, 10, span.droppedAttributes)
         for event in span.events {
             w.beginLengthDelimited(11)
             w.writeFixed64(1, U64(event.time))
@@ -225,8 +238,11 @@ public struct Otlp {
                 Otlp.keyValue(&w, 3, attribute)
             }
 
+            Otlp.dropped(&w, 4, event.droppedAttributes)
             w.endLengthDelimited()
         }
+
+        Otlp.dropped(&w, 12, span.droppedEvents)
 
         for link in span.links {
             w.beginLengthDelimited(13)
@@ -240,12 +256,15 @@ public struct Otlp {
                 Otlp.keyValue(&w, 4, attribute)
             }
 
+            Otlp.dropped(&w, 5, link.droppedAttributes)
+
             // The flags, and whether the context is known to be remote (bit
             // 8) and is (bit 9).
             w.writeFixed32(6, U32(link.context.flags & 0xFF) | 0x100 | (link.context.isRemote ? 0x200 : 0))
             w.endLengthDelimited()
         }
 
+        Otlp.dropped(&w, 14, span.droppedLinks)
         match span.status {
             case .Unset => { }
             case .Ok => {
@@ -267,6 +286,13 @@ public struct Otlp {
 
         w.writeFixed32(16, U32(span.context.flags & 0xFF))
         w.endLengthDelimited()
+    }
+
+    // How many were dropped, where any were.
+    static fn dropped(_ w: inout ProtoWriter, _ field: Int, _ count: Int) {
+        if count > 0 {
+            w.writeUInt32(field, .clamping(count))
+        }
     }
 
     static fn kind(_ kind: SpanKind) -> I32 {
@@ -303,8 +329,10 @@ public struct Otlp {
         w.beginLengthDelimited(field)
         for point in metric.points {
             match point.value {
-                case .Sum(let n)                  => Otlp.number(&w, point, n, metric.isInteger, start, metric.time)
-                case .Gauge(let n)                => Otlp.number(&w, point, n, metric.isInteger, start, metric.time)
+                case .Sum(let n)                  => Otlp.number(&w, point, n, metric.isInteger ? n.metricInteger : none, start, metric.time)
+                case .Gauge(let n)                => Otlp.number(&w, point, n, metric.isInteger ? n.metricInteger : none, start, metric.time)
+                case .IntegerSum(let n)           => Otlp.number(&w, point, 0.0, n, start, metric.time)
+                case .IntegerGauge(let n)         => Otlp.number(&w, point, 0.0, n, start, metric.time)
                 case .Histogram(let h)            => Otlp.histogram(&w, point, h, start, metric.time)
                 case .ExponentialHistogram(let h) => Otlp.exponential(&w, point, h, start, metric.time)
                 default                           => { }
@@ -330,17 +358,17 @@ public struct Otlp {
         return false
     }
 
-    static fn number(_ w: inout ProtoWriter, _ point: MetricPoint, _ value: F64, _ isInteger: Bool, _ start: Int, _ time: Int) {
+    static fn number(_ w: inout ProtoWriter, _ point: MetricPoint, _ value: F64, _ integer: Int?, _ start: Int, _ time: Int) {
         w.beginLengthDelimited(1)
         w.writeFixed64(2, U64(start))
         w.writeFixed64(3, U64(time))
-        if isInteger {
-            w.writeSFixed64(6, value.metricInteger)
+        if let n = integer {
+            w.writeSFixed64(6, n)
         } else {
             w.writeDouble(4, value)
         }
 
-        Otlp.exemplars(&w, 5, point.exemplars, isInteger)
+        Otlp.exemplars(&w, 5, point.exemplars, integer != none)
         for attribute in point.attributes {
             Otlp.keyValue(&w, 7, attribute)
         }
@@ -424,7 +452,7 @@ public struct Otlp {
             w.beginLengthDelimited(field)
             w.writeFixed64(2, U64(exemplar.time))
             if isInteger {
-                w.writeSFixed64(6, exemplar.value.metricInteger)
+                w.writeSFixed64(6, exemplar.integer ?? exemplar.value.metricInteger)
             } else {
                 w.writeDouble(3, exemplar.value)
             }
@@ -444,7 +472,7 @@ public struct Otlp {
 
     // ---- Logs ----------------------------------------------------------------
 
-    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int, _ limits: LogRecordLimits, _ attributes: OtlpProto.KeyValue[]) {
+    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int, _ limits: LogRecordLimits) {
         w.beginLengthDelimited(2)
         var time = observed
         if let stamped = record.time {
@@ -463,23 +491,25 @@ public struct Otlp {
         var kept = 0
         var dropped = 0
         for f in record.fields {
-            if f.key == "trace_id" {
-                traceId = TraceId.parse(hex: f.value)
-                if traceId != none {
+            if case .Text(let text) = f.value {
+                if f.key == "trace_id" {
+                    traceId = TraceId.parse(hex: text)
+                    if traceId != none {
+                        continue
+                    }
+                }
+
+                if f.key == "span_id" {
+                    spanId = SpanId.parse(hex: text)
+                    if spanId != none {
+                        continue
+                    }
+                }
+
+                if f.key == "event.name" && eventName == none {
+                    eventName = text
                     continue
                 }
-            }
-
-            if f.key == "span_id" {
-                spanId = SpanId.parse(hex: f.value)
-                if spanId != none {
-                    continue
-                }
-            }
-
-            if f.key == "event.name" && eventName == none {
-                eventName = f.value
-                continue
             }
 
             if kept >= limits.attributeCount {
@@ -488,26 +518,10 @@ public struct Otlp {
             }
 
             kept += 1
-            Otlp.keyValue(&w, 6, KeyValue(f.key, limits.cut(f.value)))
+            Otlp.keyValue(&w, 6, KeyValue(f.key, value: limits.cut(f.value)))
         }
 
-        for attribute in attributes {
-            if kept >= limits.attributeCount {
-                dropped += 1
-                continue
-            }
-
-            kept += 1
-            if limits.attributeValueLength == none {
-                attribute.serialize(field: 6, into: &w)
-            } else {
-                limits.cut(attribute).serialize(field: 6, into: &w)
-            }
-        }
-
-        if dropped > 0 {
-            w.writeUInt32(7, U32(dropped))
-        }
+        Otlp.dropped(&w, 7, dropped)
 
         if let id = traceId {
             w.writeBytes(9, Otlp.traceId(id))

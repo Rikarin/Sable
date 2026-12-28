@@ -1,0 +1,122 @@
+module Sable.Globalization
+
+// Compact notation's patterns, "0K" for a thousand: the records of
+// CompactTables.sb, which tools/locale-tables.py --compact generates and
+// describes. They are reached from 'NumberNotation.compact(_:)' alone.
+
+/// What a pattern puts around a number, and whether the number is there:
+/// French has "mille" for 1000.
+struct CompactForm {
+    let pattern: LocalePattern
+    let hasNumber: Bool
+
+    init(_ text: String) {
+        self.hasNumber = text.contains('0')
+        self.pattern = LocalePattern(hasNumber ? text : text + "0")
+    }
+}
+
+/// How numbers of one power of ten are written.
+struct CompactStep {
+    /// The power of ten the number is divided by.
+    let shift: Int
+
+    /// The form of each plural category, where they differ, and that of
+    /// just 1; then the one of all others. None for a number written as it
+    /// is, as Japanese writes 1234.
+    let forms: [PluralCategory: CompactForm]
+    let one: CompactForm?
+    let other: CompactForm?
+}
+
+/// A locale's patterns of one width, of numbers or of money.
+@immutable
+final class CompactPatterns {
+    /// Those of a thousand, ten thousand and so on; a larger number has the
+    /// last.
+    let steps: CompactStep[]
+    let rules: PluralRule[]
+
+    init(_ line: String, _ rules: PluralRule[]) {
+        var steps: CompactStep[] = []
+        for item in line.split('|') {
+            let (place, written) = item.splitOnce(':')!
+            let magnitude = place.toInt()!
+            // What is not said goes on from the one before, with a digit more.
+            while steps.count < magnitude - 3 {
+                steps.append(steps[^1])
+            }
+
+            var forms: [PluralCategory: CompactForm] = [:]
+            var one: CompactForm? = none
+            var other: CompactForm? = none
+            var zeros = 0
+            for form in written.split(';') {
+                if let (name, text) = form.splitOnce('=') {
+                    if name == "1" {
+                        one = CompactForm(text)
+                    } else {
+                        forms[PluralCategory.of(name)!] = CompactForm(text)
+                    }
+                } else if form != "0" {
+                    other = CompactForm(form)
+                    zeros = form.count(where: { $0 == '0' })
+                }
+            }
+
+            steps.append(CompactStep { shift: other == none ? 0 : magnitude + 1 - zeros, forms: forms, one: one, other: other })
+        }
+
+        // To the last the CLDR has.
+        while steps.count < 12 {
+            steps.append(steps[^1])
+        }
+
+        self.steps = steps
+        self.rules = rules
+    }
+
+    /// How a number whose first digit stands for that power of ten is
+    /// written; none for one below a thousand.
+    fn step(_ magnitude: Int) -> CompactStep? {
+        if magnitude < 3 {
+            return none
+        }
+
+        return steps[magnitude - 3 < steps.count ? magnitude - 3 : steps.count - 1]
+    }
+
+    /// The step's form for the digits written.
+    fn form(_ step: CompactStep, _ parts: NumberParts) -> CompactForm? {
+        if parts.whole == "1" && parts.fraction.isEmpty {
+            if let found = step.one {
+                return found
+            }
+        }
+
+        if step.forms.isEmpty {
+            return step.other
+        }
+
+        return step.forms[pluralCategory(rules, PluralOperands(parts))] ?? step.other
+    }
+}
+
+/// Each record's patterns, read the first time they are asked for: short,
+/// wide and money's, then the root's.
+static let compactPatternSlots: OnceSlots<CompactPatterns> = OnceSlots(count: (localeRecordCount + 1) * 3)
+
+fn compactPatterns(_ data: LocaleData, _ width: NameWidth, _ isMoney: Bool) -> CompactPatterns {
+    let record = localeRecordIndex(data.tag) ?? localeRecordCount
+    let kind = isMoney ? 2 : width == .Wide ? 1 : 0
+    return compactPatternSlots.getOrInit(record * 3 + kind) {
+        let key = kind == 2 ? "money" : kind == 1 ? "wide" : "short"
+        // The root, the last, has every line.
+        var line: String? = none
+        for index in recordChain(data.tag) {
+            line = line ?? listed(compactRecord(at: index), key)
+        }
+
+        return CompactPatterns(line!, pluralRules(data, "plurals"))
+    }
+}

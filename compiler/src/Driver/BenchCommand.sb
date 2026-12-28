@@ -34,8 +34,9 @@ struct BenchOptions {
     var optLevel: String? = none
     var vectorizeReport: Bool = false
 
-    /// The workspace member '-p' names (Commands.onePackage: once).
+    /// The workspace member '-p' names, once.
     var packageNames: String[] = []
+    var locked: Bool = false
 
     /// '--apart': each benchmark in a program of its own.
     var apart: Bool = false
@@ -74,7 +75,7 @@ struct BenchCommand {
 
     static let harnessValues: String[] = [
         "filter", "save-baseline", "baseline", "baseline-dir", "samples", "sample-ms", "warm-up-ms", "budget-ms", "metric", "outliers",
-        "launches", "threshold", "markdown", "csv", "json", "history",
+        "launches", "threshold", "markdown", "csv", "history",
     ]
 
     /// '--emit sil' and '--emit asm', and '--function': what the benchmarks
@@ -169,8 +170,9 @@ struct BenchCommand {
             }
         }
 
-        guard var options = BenchCommand.parse(parsed) else {
-            return ToolCommands.seeHelp("bench")
+        var failed = false
+        guard var options = BenchCommand.parse(parsed, failed: &failed) else {
+            return failed ? 1 : ToolCommands.seeHelp("bench")
         }
 
         baselines.append(contentsOf: options.harnessArguments)
@@ -236,22 +238,40 @@ struct BenchCommand {
     }
 
     /// The command line, for bench: HarnessCommand.Parse; none for one that
-    /// is not one. The harness's options go to it in the order given, a
+    /// is not one, or whose folder has no source ('failed'). The harness's options go to it in the order given, a
     /// history's stamped; then the names that select benchmarks, and what
     /// follows '--'.
-    static fn parse(_ parsed: ParsedArguments) -> BenchOptions? {
+    static fn parse(_ parsed: ParsedArguments, failed: inout Bool) -> BenchOptions? {
         var options = BenchOptions()
         var names = BenchCommand.harnessFlags
         names.append(contentsOf: BenchCommand.harnessValues)
+        names.append("json")
+        if let problem = PackageCommand.notAFile(parsed, ["json", "markdown", "csv", "history"]) {
+            Lines.fail(problem)
+            return none
+        }
+
         for (option, value) in parsed.occurrences(names) {
             if option == "history" {
                 options.harnessArguments.append(contentsOf: ["--stamp", BenchCommand.stamp()])
+            }
+
+            // '--json' alone is the run as events; with a path, the results there.
+            if option == "json" && (value ?? "").isEmpty {
+                options.harnessArguments.append("--events")
+                continue
             }
 
             options.harnessArguments.append("--" + option)
             if let given = value {
                 options.harnessArguments.append(given)
             }
+        }
+
+        // Where messages are JSON, the run is its events (docs/05 §5.1, "JSON
+        // messages").
+        if GlobalOptions.current.messageFormat == "json" && !options.harnessArguments.contains("--events") {
+            options.harnessArguments.append("--events")
         }
 
         let level = parsed.value("opt-level")
@@ -270,6 +290,7 @@ struct BenchCommand {
         }
 
         options.packageNames = parsed.values("package")
+        options.locked = parsed.flag("locked")
         if let kept = parsed.value("exclusivity") {
             options.exclusivity = kept == "checked"
         }
@@ -290,6 +311,7 @@ struct BenchCommand {
                 let under = TestCommand.filesUnder(argument)
                 if under.isEmpty {
                     Lines.fail("no .sb files under '\(argument)'")
+                    failed = true
                     return none
                 }
 
@@ -298,6 +320,11 @@ struct BenchCommand {
                 // Anything else selects benchmarks by name.
                 options.harnessArguments.append(argument)
             }
+        }
+
+        if let problem = HarnessPrograms.lockedFiles(parsed, options.files) {
+            Lines.fail(problem)
+            return none
         }
 
         options.harnessArguments.append(contentsOf: parsed.values("harness"))
@@ -329,7 +356,14 @@ struct BenchCommand {
                 return 0
             }
 
-            guard let program = try HarnessPrograms.ofPackage(members[0], optimize: options.optimize, directories: ["benches"]) else {
+            // Nothing to measure is no failure (docs/05 §5.1, "Exit codes");
+            // a harness asked to be written is, as for 'sable test'.
+            if !TestCommand.hasFilesToTest(members[0], ["benches"]) && options.output == none {
+                GlobalOptions.status(TestCommand.nothingToTest(members[0], "measure", ["benches"]))
+                return 0
+            }
+
+            guard let program = try HarnessPrograms.ofPackage(members[0], optimize: options.optimize, directories: ["benches"], locked: options.locked) else {
                 return 1
             }
 
@@ -516,7 +550,7 @@ struct BenchCommand {
         }
 
         let own = program.own
-        var result = TestHarness.compile(program.trees, kind: .Bench, documented: { file in own.contains(file) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug || options.vectorizeReport ? program.directory : none, optLevel: options.optLevel, apart: !BenchCommand.keepsHarness, only: only, target: program.target, profile: profile)
+        var result = TestHarness.compile(program.trees, kind: .Bench, documented: { file in own.contains(file) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug || options.vectorizeReport ? program.directory : none, optLevel: options.optLevel, apart: !BenchCommand.keepsHarness, only: only, target: program.target, profile: profile, own: own)
         plan.step()
         plan.step()
         for warning in result.warnings {
@@ -664,7 +698,7 @@ struct BenchCommand {
             var place = current
             if !isBuilt, let at = job.reference {
                 guard let extracted = BenchCommand.extract(at, Path.join(directory, "ref\(i)")) else {
-                    return 2
+                    return 1
                 }
 
                 place = extracted
@@ -699,6 +733,10 @@ struct BenchCommand {
         var arguments: String[] = []
         for name in options.packageNames {
             arguments.append(contentsOf: ["-p", name])
+        }
+
+        if options.locked {
+            arguments.append("--locked")
         }
 
         if let level = options.optLevel {

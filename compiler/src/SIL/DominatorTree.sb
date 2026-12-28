@@ -98,6 +98,152 @@ public final class DominatorTree {
     }
 }
 
+/// The blocks that lead to each block of a function, as it was when made or
+/// as a pass that changes where blocks lead keeps it ('set', 'add'): the one
+/// table of them the passes ask (#2074).
+public final class Predecessors {
+    /// Those of each block, in the order of the function's blocks and each
+    /// once; and how many more ways than blocks lead to one that a branch
+    /// names twice.
+    var table: Dictionary<SilBlock, SilBlock[]> = [:]
+    var twice: Dictionary<SilBlock, Int> = [:]
+
+    /// None yet.
+    init() { }
+
+    public init(_ function: SilFunction) {
+        find(function.blocks)
+    }
+
+    /// Those among 'blocks', in their order, of each block that one of them leads to.
+    init(among blocks: SilBlock[]) {
+        find(blocks)
+    }
+
+    /// Those of the blocks 'wanted' says yes to alone.
+    init(_ function: SilFunction, of wanted: (SilBlock) -> Bool) {
+        for block in function.blocks {
+            for successor in block.successors where wanted(successor) {
+                add(block, to: successor)
+            }
+        }
+    }
+
+    fn find(_ blocks: SilBlock[]) {
+        table.reserveCapacity(blocks.count)
+        for block in blocks {
+            for successor in block.successors {
+                add(block, to: successor)
+            }
+        }
+    }
+
+    /// The blocks that lead to the block, each once; empty where none does.
+    public fn of(_ block: SilBlock) -> SilBlock[] => table[block] ?? []
+
+    /// How many ways lead to the block: a branch that names it twice, with
+    /// an argument of its own on each side, is two.
+    public fn ways(to block: SilBlock) -> Int => (table[block]?.count ?? 0) + (twice[block] ?? 0)
+
+    /// Notes that a block leads to another: once for each way it does, one after the other.
+    fn add(_ from: SilBlock, to block: SilBlock) {
+        if table[block]?.last === from {
+            twice[block, default: 0] += 1
+        } else {
+            table[block, default: []].append(from)
+        }
+    }
+
+    /// The block is led to by these alone, each by one way.
+    fn set(_ block: SilBlock, _ from: SilBlock[]) {
+        table[block] = from
+        twice.remove(block)
+    }
+}
+
+/// A natural loop: its header, and its blocks in the order they were found,
+/// the header first.
+final class NaturalLoop {
+    let header: SilBlock
+    var blocks: SilBlock[] = []
+    var members = Set<SilBlock>()
+
+    init(_ header: SilBlock) {
+        self.header = header
+        _ = add(header)
+    }
+
+    /// Adds a block; false when it was there.
+    fn add(_ block: SilBlock) -> Bool {
+        if !members.insert(block) {
+            return false
+        }
+
+        blocks.append(block)
+        return true
+    }
+
+    fn contains(_ block: SilBlock) -> Bool => members.contains(block)
+
+    var count: Int => blocks.count
+
+    /// Adds every block that reaches 'latch', which branches back to the
+    /// header, without passing the header; false, and no more, once the loop
+    /// has more blocks than 'most'. 'work' counts the blocks looked at.
+    fn gather(from latch: SilBlock, _ predecessors: Predecessors, atMost most: Int, _ work: inout Int) -> Bool {
+        var pending = [latch]
+        while let next = pending.popLast() {
+            work += 1
+            if add(next) {
+                if count > most {
+                    return false
+                }
+
+                pending.append(contentsOf: predecessors.of(next))
+            }
+        }
+
+        return true
+    }
+}
+
+/// The natural loops of a function: a header, and every block that reaches a
+/// branch back to it without passing it.
+struct NaturalLoops {
+    /// Each header that a block it dominates branches to, with those blocks,
+    /// in the order the first of them is met going through the function; one
+    /// that names it twice is there twice.
+    static fn headers(_ function: SilFunction, _ dominators: DominatorTree) -> (header: SilBlock, latches: SilBlock[])[] {
+        var found: (header: SilBlock, latches: SilBlock[])[] = []
+        var place: Dictionary<SilBlock, Int> = [:]
+        for block in function.blocks {
+            for header in block.successors where dominators.dominates(header, block) {
+                if let at = place[header] {
+                    found[at].latches.append(block)
+                } else {
+                    place[header] = found.count
+                    found.append((header: header, latches: [block]))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The loops, each with all its blocks, in the order of 'headers'.
+    static fn of(_ function: SilFunction, _ dominators: DominatorTree, _ predecessors: Predecessors) -> NaturalLoop[] {
+        var work = 0
+        return NaturalLoops.headers(function, dominators).map({ (header, latches) in
+            let loop = NaturalLoop(header)
+            for latch in latches {
+                _ = loop.gather(from: latch, predecessors, atMost: .max, &work)
+            }
+
+            return loop
+        }).toArray()
+    }
+}
+
 /// The one block that branches to each of a function's blocks, as it was
 /// when made: found for all of them in one walk, where looking for one
 /// block's walks the whole function.

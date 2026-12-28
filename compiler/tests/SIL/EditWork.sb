@@ -48,3 +48,71 @@ public fn lookedAtForConstants(_ compilation: Compilation) -> Int {
 public fn unmanagedSlots(_ silModule: SilModule, _ name: String) -> Int {
     return instructions(silModule.find(name)!).count(where: { ($0 as? AllocStackInst)?.unmanaged ?? false })
 }
+
+/// How much work the first pass of that name did over the module where the
+/// passes of '-O' and the level run it: the instructions, blocks and facts
+/// it looked at. Of a pass over a function on its own, over that of 'name'.
+public fn workOf(_ pass: String, _ silModule: SilModule, _ name: String, atLevel level: String) -> Int {
+    var before: (any SilPass)[] = []
+    for each in SilPassManager.forLevel(level) {
+        if each.name == pass {
+            break
+        }
+
+        before.append(each)
+    }
+
+    do {
+        try SilPassManager.run(silModule, before)
+    } catch {
+        fatalError(error.message)
+    }
+
+    let function = silModule.find(name)!
+    var work = 0
+    match pass {
+        case "canonical-loops"   => CanonicalLoops.run(function, &work)
+        case "prove-no-overflow" => work = ProveNoOverflow.prove(function)
+        case "lend-inline-arrays" => {
+            let edits = FunctionEdits(function)
+            LendInlineArrays().run(edits)
+            edits.verify()
+            work = edits.work
+        }
+        case "expand-views" => {
+            let expanding = ExpandViews()
+            expanding.run(function)
+            work = expanding.work
+        }
+        case "inline" => {
+            let known = KnownCallees()
+            Inliner.runModule(silModule, known)
+            work = known.work
+        }
+        default => fatalError(pass)
+    }
+
+    let problems = SilVerifier.verify(silModule)
+    if !problems.isEmpty {
+        fatalError(problems.joined(separator: "\n"))
+    }
+
+    return work
+}
+
+/// How many values came to the blocks of a function as what is live into
+/// each was found, without those its entry makes.
+public fn liveValues(_ silModule: SilModule, _ name: String) -> Int {
+    return CoroutineSplit.liveIn(silModule.find(name)!, entrys: false).work
+}
+
+/// How many functions, and calls, were gone over to find what the module's may write.
+public fn lookedAtForWrites(_ silModule: SilModule, _ name: String) -> (looked: Int, joined: Int, unknown: Bool) {
+    let writes = ObjectWrites(silModule)
+    let effects = writes.everything(name)
+    for function in silModule.functions {
+        _ = writes.everything(function.name)
+    }
+
+    return (looked: writes.looked, joined: writes.joined, unknown: effects.unknown)
+}

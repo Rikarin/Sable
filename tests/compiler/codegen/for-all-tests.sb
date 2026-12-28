@@ -1,0 +1,87 @@
+//=== what-a-filter-refused-is-no-counterexample
+//@ run: test {file}
+//@ view: grep -o (?m)^ +expectation failed: .*|^ +made simpler from .*|^ +case \d+ of \d+, of seed .*|^ +fatal error: .*|^test result: .*?(?=; finished in)
+// #4150: a `map` or a `flatMap` after a `filter` is given only what the filter
+// lets through, also once a replay has no more choices to say again.
+module M
+import Sable.Testing
+
+let digit: Gen<Int> = Gen.number(in: 0...9).filter { $0 > 0 }
+
+@test
+fn mapped() {
+    let quotients = digit.map { 100 / $0 }
+    forAll(quotients) { n in expect(n >= 11) }
+    forAll(quotients) { n in expect(n > 20) }
+}
+
+@test
+fn flatMapped() {
+    forAll(digit.flatMap { d in Gen.number(in: 0...100 / d).map { (d, $0) } }) { pair in
+        expect(pair.0 * pair.1 < 30)
+    }
+}
+
+@test
+async fn awaited() {
+    await forAll(digit.map { 100 / $0 }) { n in
+        await Task.yield()
+        expect(n > 20)
+    }
+}
+
+@test
+fn trapped() {
+    forAll(digit.map { 100 / $0 }, digit) { (n, d) in _ = [0, 1, 2][n / d / 10] }
+}
+
+// Nothing is let through, and what is made of that traps.
+@test
+fn nothing() {
+    forAll(Gen.number(in: 0...0).filter { $0 > 0 }.map { 100 / $0 }) { n in expect(n > 20) }
+}
+//=== a-process-run-for-a-case-tears-its-fixtures-down
+//@ steps
+// #4156: to find the simplest case that traps, the test is run again in many
+// processes, and one whose case held ended in the middle of it.
+sable test traps.sb | grep -o (?m)^ +fatal error: .*|^test result: .*?(?=; finished in)
+$ {python} -I count.py
+//--- traps.sb
+module M
+
+import Sable.IO
+import Sable.Testing
+
+final class Marker: Fixture {
+    init() { }
+
+    async fn setUp() throws {
+        try mark("up")
+    }
+
+    async fn tearDown() throws {
+        try mark("down")
+    }
+
+    fn mark(_ text: String) throws {
+        try File.append("marks.txt", text + "\n")
+    }
+}
+
+@test
+fn trapped(marker: Marker) {
+    forAll { (n: U8) in precondition(n < 100, "too large") }
+}
+
+// What is made of a value a filter refused traps in a process of its own too.
+@test
+async fn awaited(marker: Marker) {
+    await forAll(Gen<U8>.number(in: 0...200).filter { $0 % 2 == 1 }) { n in
+        await Task.yield()
+        precondition(n < 100, "too large")
+    }
+}
+//--- count.py
+lines = open("marks.txt", encoding="utf-8").read().split()
+up, down = lines.count("up"), lines.count("down")
+print("many" if up > 10 else f"only {up}", "all torn down" if up == down else f"{down} of {up} torn down")

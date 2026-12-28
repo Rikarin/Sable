@@ -1,0 +1,60 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// What logging and telemetry say of their own failures, where they have been
+/// told to: a sink of Sable.Logging that failed, a batch dropped, a
+/// configuration that could not be followed, and what OpenTelemetry's SDK
+/// has to say (`OpenTelemetryProblem`). Serilog's `SelfLog`. Off until
+/// enabled.
+///
+/// ```sable
+/// let said = Mutex<String[]>([])
+/// SelfLog.enable { line in said.withLock { $0.append(line) } }
+/// SelfLog.write("a sink failed")
+/// SelfLog.disable()
+/// SelfLog.write("not said")
+/// assert(said.withLock { $0 } == ["a sink failed"])
+/// ```
+public struct SelfLog {
+    static let output: Mutex<SelfLogOutput?> = Mutex(none)
+
+    /// Says what fails to the function.
+    public static fn enable(_ write: @escaping @Sendable (String) -> Void) {
+        SelfLog.set(SelfLogOutput { write: write })
+    }
+
+    /// Says what fails on standard error.
+    public static fn enableStandardError() {
+        SelfLog.enable { line in Runtime.writeError("Sable: " + line + "\n") }
+    }
+
+    public static fn disable() {
+        SelfLog.set(none)
+    }
+
+    /// Whether anything listens.
+    public static var isEnabled: Bool => SelfLog.output.withLock { $0 != none }
+
+    // The one before is let go of once the lock is released: what goes with
+    // it may say something.
+    static fn set(_ output: SelfLogOutput?) {
+        _ = SelfLog.output.withLock { held in
+            let before = held
+            held = output
+            return before
+        }
+    }
+
+    /// Says the line, if anything listens.
+    public static fn write(_ line: String) {
+        if let output = SelfLog.output.withLock({ $0 }) {
+            output.write(line)
+        }
+    }
+}
+
+// Where failures are said, from whichever thread has one.
+struct SelfLogOutput {
+    let write: @Sendable (String) -> Void
+}

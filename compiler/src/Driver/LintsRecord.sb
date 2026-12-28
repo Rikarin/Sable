@@ -1,0 +1,151 @@
+module Main
+
+// What the lints of a package's check found, kept file by file (#4300,
+// docs/05 §5.4): after a change of one body, the lints that look at a file
+// by itself are run over the file it is in, and what they said of the others
+// is read. 'sable check' keeps what a whole check says as well (ResultCache),
+// which holds while no file changes.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// The record of a package's lints, 'target/check/<package>.lints'.
+struct LintsRecord {
+    /// Format version: bump when what is kept, or how it is keyed, changes
+    /// meaning.
+    static var version: String => "sable-lints-1"
+
+    let path: String
+
+    /// What everything kept depends on: the compiler, the levels, how the
+    /// files are parsed, and what every file of the program declares.
+    let key: String
+
+    /// Each linted file's text, by its path.
+    let texts: Dictionary<String, String>
+
+    /// The record of the lints of 'program' under 'settings', at 'path'. A
+    /// file's print has all of it but the bodies nothing outside them
+    /// depends on (GeneratorFrontKey), so a lint that reads another file's
+    /// declarations finds in them what it found.
+    init(_ path: String, _ program: LintProgram, _ settings: String) {
+        self.path = path
+        let text = TextBuilder()
+        text.append("\(LintsRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n")
+        for tree in program.files {
+            text.append("\(tree.path)\n\(tree.workspace ?? "")\n\(GeneratorFrontKey.optionsText(tree.options))\n\(GeneratorFrontKey.print(tree))\n")
+        }
+
+        key = IncrementalBuild.hash(text.build())
+        var texts: Dictionary<String, String> = [:]
+        for tree in program.linted {
+            texts[tree.path] = IncrementalBuild.hash(tree.text)
+        }
+
+        self.texts = texts
+    }
+
+    /// What is kept of the files that read as they did.
+    fn read() -> KeptLints {
+        var known: Dictionary<String, Dictionary<String, SableDiagnostic[]>> = [:]
+        guard let text = try? File.read(path) else {
+            return KeptLints(known)
+        }
+
+        var reader = JsonStrings(text)
+        guard let fields = reader.object(), fields[""] == [key] else {
+            return KeptLints(known)
+        }
+
+        for (file, written) in fields {
+            if let hash = texts[file], written.first == hash, let found = LintsRecord.lints(written) {
+                known[file] = found
+            }
+        }
+
+        return KeptLints(known)
+    }
+
+    /// Keeps what was read and what the run found besides.
+    fn write(_ kept: KeptLints) {
+        let text = TextBuilder()
+        text.append("{\"\":[\(JsonText.quoted(key))]")
+        for found in [kept.known, kept.fresh] {
+            for file in found.keys.sorted() {
+                text.append(",\n\(JsonText.quoted(file)):[\(LintsRecord.fields(texts[file] ?? "", found[file]!).map({ JsonText.quoted($0) }).joined(separator: ","))]")
+            }
+        }
+
+        text.append("}\n")
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        // A record that cannot be written is only slower.
+        try? File.replaceContents(path, text.build(), sync: false)
+    }
+
+    /// A file's entry: its text's hash, then of each report the lint, whether
+    /// it is an error, its span, its message, and each fix, a title and
+    /// changes, after how many there are.
+    static fn fields(_ hash: String, _ found: Dictionary<String, SableDiagnostic[]>) -> String[] {
+        var fields = [hash]
+        for lint in found.keys.sorted() {
+            for diagnostic in found[lint]! {
+                fields.append(contentsOf: [lint, diagnostic.severity == .Error ? "error" : "warning", "\(diagnostic.span.start)", "\(diagnostic.span.length)", diagnostic.message, "\(diagnostic.fixes.count)"])
+                for fix in diagnostic.fixes {
+                    fields.append(contentsOf: [fix.title, "\(fix.changes.count)"])
+                    for change in fix.changes {
+                        fields.append(contentsOf: ["\(change.span.start)", "\(change.span.length)", change.newText])
+                    }
+                }
+            }
+        }
+
+        return fields
+    }
+
+    /// What 'fields' wrote; none where it is not that.
+    static fn lints(_ fields: String[]) -> Dictionary<String, SableDiagnostic[]>? {
+        var found: Dictionary<String, SableDiagnostic[]> = [:]
+        var at = 1
+        let next = { () -> String? in
+            if at >= fields.count {
+                return none
+            }
+
+            at += 1
+            return fields[at - 1]
+        }
+
+        let number = { next().flatMap({ try? Int.parse($0) }) }
+        while at < fields.count {
+            guard let name = next(), let lint = Lints.find(name), let level = next(), let start = number(), let length = number(), let message = next(), let fixes = number() else {
+                return none
+            }
+
+            var diagnostic = SableDiagnostic(lint.code, level == "error" ? .Error : .Warning, TextSpan(start: start, length: length), message)
+            for _ in 0..<fixes {
+                guard let title = next(), let count = number() else {
+                    return none
+                }
+
+                var changes: TextChange[] = []
+                for _ in 0..<count {
+                    guard let from = number(), let size = number(), let text = next() else {
+                        return none
+                    }
+
+                    changes.append(TextChange(TextSpan(start: from, length: size), text))
+                }
+
+                diagnostic.fixes.append(DiagnosticFix(title, changes))
+            }
+
+            found[name, default: []].append(diagnostic)
+        }
+
+        return found
+    }
+}

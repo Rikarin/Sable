@@ -9,6 +9,7 @@ import DataSupport
 import Sable.Data
 import Sable.Serialize
 import Sable.Testing
+import Sable.Transactions
 
 @derive(Serializable, Equatable, Debug)
 struct Part {
@@ -350,4 +351,43 @@ fn aPooledConnectionFreesAStatementBeforeItIsLentAgain() async throws {
 
     _ = try await pool.execute("next")
     expect(driver.log == ["connect", "prepare select", "run select", "unprepare select", "reset", "next"])
+}
+
+// #6513: the driver waits once for each message of rows, in a transaction
+// or not, and however they are read.
+@test
+fn rowsTheDriverHasReadAreNotWaitedFor() async throws {
+    let driver = MessagesDriver()
+    let connection = try await Connection.open(driver, ConnectionString())
+    let waits = ["SELECT n", "next", "next", "next", "next"]
+    expect(try await connection.query(Int.self, "SELECT n") == [1, 2, 3, 4, 5, 6, 7])
+    expect(driver.log == waits && !connection.isReading)
+
+    let rows = try await connection.query("SELECT n")
+    var sum = 0
+    for try await row in rows {
+        sum += try row.get(Int.self, "n")
+    }
+
+    expect(sum == 28 && rows.isClosed && rows.rowsAffected == 7)
+    expect(try await rows.next() == none)
+    expect(driver.log == [waits, waits].flatMap { $0 }.toArray())
+
+    try await Transaction.scope {
+        expect(try await connection.query(Int.self, "SELECT n").count == 7)
+    }
+
+    expect(driver.log == [waits, waits, ["begin"], waits, ["commit"]].flatMap { $0 }.toArray())
+}
+
+@test
+fn rowsReadAreNoneOnceTheConnectionIsClosed() async throws {
+    let connection = try await Connection.open(MessagesDriver(), ConnectionString())
+    let rows = try await connection.query("SELECT n")
+    let first = try await rows.next()
+    let second = try await rows.next()
+    expect(first?[0] == .Int(1) && second?[0] == .Int(2))
+    await connection.close()
+    let error = await expectThrows(DataError.self) { _ = try await rows.next() }
+    expect(error?.kind == .Closed && rows.isClosed)
 }

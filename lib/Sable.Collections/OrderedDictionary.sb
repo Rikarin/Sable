@@ -5,31 +5,29 @@ module Sable.Collections
 /// read by position. It is a dictionary none of whose entries leaves a gap
 /// (Dictionary+Order.sb). Looking up, adding and
 /// changing are constant time; removing is linear, as every later position
-/// moves down one. (A `[Key: Value]` keeps its insertion order too, and
-/// removes in constant time; this is for reading and changing by position.)
+/// moves down one. (A `[Key: Value]` is in insertion order too as long as no key
+/// is removed, and removes in constant time; one added after that takes a
+/// removed one's place.)
 /// Two are equal when their keys are in the same order, with equal values.
 ///
-/// While one of its values is being changed in place, nothing else of it may
-/// be: a change made from inside that one, `d["a"]!.grow(d)`, traps once that
-/// one is done, "overlapping accesses", in every build. So does one made by
-/// what `retain(where:)` or `sort(by:)` is given.
+/// A value, as a dictionary is: a copy is a dictionary of its own, and the
+/// two share their storage until one of them changes.
 ///
 /// It is subscripted by key, as every map is; `key(at:)`, `value(at:)` and
 /// the methods that take a position count from 0, the first key's.
 ///
 /// ```sable
-/// let ages = OrderedDictionary([("bo", 42), ("ann", 31)])
+/// var ages = OrderedDictionary([("bo", 42), ("ann", 31)])
 /// ages["cy"] = 7
 /// ages["bo"]! += 1
 /// assert(ages["bo"] == 43 && ages["di"] == none)
 /// assert(ages.key(at: 1) == "ann" && ages.index(of: "cy") == 2)
+/// let before = ages
+/// ages["bo"] = none
+/// assert(before.count == 3 && ages.count == 2)
 /// ```
-public final class OrderedDictionary<Key: Hashable, Value> {
+public struct OrderedDictionary<Key: Hashable, Value> {
     var map: [Key: Value] = [:]
-
-    // How many times it was changed: a value's change that finds others were
-    // made meanwhile traps (settled).
-    var changes: Int = 0
 
     /// An empty dictionary.
     public init() { }
@@ -68,7 +66,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
             // the same and leaves the same after a caught panic (docs/06,
             // "Panics"), but half again as slowly (#6438): `counts[key]! += 1`
             // then opens and closes the order around the Dictionary's own.
-            let turn = begun()
+            whole()
             let at = map.order(of: key)
             var stored: Key? = none
             var place = 0
@@ -78,7 +76,6 @@ public final class OrderedDictionary<Key: Hashable, Value> {
             }
 
             yield &value
-            settled(turn)
             match move value {
                 case .Some(let changed) => {
                     if at >= 0 {
@@ -100,7 +97,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// place adds the key with the fallback first if it is new.
     ///
     /// ```sable
-    /// let counts = OrderedDictionary<String, Int>()
+    /// var counts = OrderedDictionary<String, Int>()
     /// for word in ["b", "a", "b"] {
     ///     counts[word, default: 0] += 1
     /// }
@@ -114,46 +111,24 @@ public final class OrderedDictionary<Key: Hashable, Value> {
         modify {
             // As above; and `&map[key, default: fallback]` would be read out,
             // copied and set back, in an object (#6438).
-            let turn = begun()
+            whole()
             let at = map.order(of: key, default: fallback)
             var stored: Key? = none
             var place = 0
             var value = map.lendValue(at: at, &stored, &place)
             yield &value
-            settled(turn)
             map.putBack(move stored, move value, place, at: at)
         }
     }
 
     // A value being changed as a caught panic came is gone, with its key
-    // (docs/06, "Panics"): the order closed up over it, before anything is
-    // done by position or a key is added. One that is being changed still, as
-    // the dictionary is read by position from inside the change, is gone too,
-    // and the change traps.
-    fn whole() {
-        if map.hasHoles {
-            begun()
-        }
-    }
+    // (docs/06, "Panics"): what reads by position passes over the hole that it
+    // leaves (`Dictionary.orderedEntry(at:)`), and the next change closes it.
 
-    // What every change begins with: the order closed up, and the change
-    // counted. Which it is.
-    @discardable
-    fn begun() -> Int {
+    mutating fn whole() {
         if map.hasHoles {
             map.closeHoles()
         }
-
-        changes &+= 1
-        return changes
-    }
-
-    // Traps where another change was made since the one that 'begun' gave the
-    // number of: what is known of where its value goes is no longer so. (An
-    // object's field is checked for this only in a debug build, and 'map' is
-    // free while a value of it is out; #6439.)
-    fn settled(_ turn: Int) {
-        precondition(turn == changes, "overlapping accesses to an OrderedDictionary: it was changed from inside another change of it")
     }
 
     /// Whether the dictionary holds the key.
@@ -163,16 +138,15 @@ public final class OrderedDictionary<Key: Hashable, Value> {
 
     /// Where the key is in the order, or none.
     public fn index(of key: Key) -> Int? {
-        whole()
         let at = map.order(of: key)
-        return at < 0 ? none : at
+        return at < 0 ? none : map.position(ofEntry: at)
     }
 
     /// Sets the key's value: a new key goes at the end, a key already there
     /// keeps its place. The value it replaced, or none when the key is new.
     @discardable
-    public fn updateValue(_ value: Value, forKey key: Key) -> Value? {
-        begun()
+    public mutating fn updateValue(_ value: Value, forKey key: Key) -> Value? {
+        whole()
         return map.updateValue(value, forKey: key)
     }
 
@@ -180,13 +154,13 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// hashed, and gives back the one it replaced; traps outside 0..<count.
     ///
     /// ```sable
-    /// let ages = OrderedDictionary([("bo", 42), ("ann", 31)])
+    /// var ages = OrderedDictionary([("bo", 42), ("ann", 31)])
     /// assert(ages.updateValue(32, at: 1) == 31)
     /// assert(ages["ann"] == 32)
     /// ```
     @discardable
-    public fn updateValue(_ value: Value, at position: Int) -> Value {
-        begun()
+    public mutating fn updateValue(_ value: Value, at position: Int) -> Value {
+        whole()
         return map.replaceValue(at: position, with: value)
     }
 
@@ -195,37 +169,36 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// while it runs.
     ///
     /// ```sable
-    /// let stock = OrderedDictionary([("pears", 3)])
+    /// var stock = OrderedDictionary([("pears", 3)])
     /// assert(stock.modify("pears") { $0 -= 1 })
     /// assert(stock["pears"] == 2 && !stock.modify("plums") { $0 -= 1 })
     /// ```
     @discardable
-    public fn modify(_ key: Key, _ change: (inout Value) throws -> Void) rethrows -> Bool {
-        let turn = begun()
+    public mutating fn modify(_ key: Key, _ change: (inout Value) throws -> Void) rethrows -> Bool {
+        whole()
         let at = map.order(of: key)
         if at < 0 {
             return false
         }
 
-        try changeValue(at, turn, change)
+        try changeValue(at, change)
         return true
     }
 
     /// Changes the key's value where it is, the key first added at the end
     /// with the fallback if it is new.
-    public fn modify(_ key: Key, default fallback: Value, _ change: (inout Value) throws -> Void) rethrows {
-        let turn = begun()
-        try changeValue(map.order(of: key, default: fallback), turn, change)
+    public mutating fn modify(_ key: Key, default fallback: Value, _ change: (inout Value) throws -> Void) rethrows {
+        whole()
+        try changeValue(map.order(of: key, default: fallback), change)
     }
 
     // The value at the position given to the closure, out of the dictionary
     // while it runs; where it throws, what it made of the value stays.
-    fn changeValue(_ at: Int, _ turn: Int, _ change: (inout Value) throws -> Void) rethrows {
+    mutating fn changeValue(_ at: Int, _ change: (inout Value) throws -> Void) rethrows {
         var stored: Key? = none
         var place = 0
         var value = map.lendValue(at: at, &stored, &place)
         defer {
-            settled(turn)
             map.putBack(move stored, move value, place, at: at)
         }
 
@@ -234,46 +207,42 @@ public final class OrderedDictionary<Key: Hashable, Value> {
 
     /// The key's value, the key first added at the end with this one if it
     /// is new.
-    public fn orInsert(_ key: Key, _ value: Value) -> Value {
-        begun()
+    public mutating fn orInsert(_ key: Key, _ value: Value) -> Value {
+        whole()
         return map.orInsert(key, value)
     }
 
     /// The key's value, the key first added at the end with what `make`
-    /// gives if it is new: `make` is called only then. It may add keys of its
-    /// own, as a function that keeps what it worked out does; one that adds
-    /// this key has its value stay.
-    public fn orInsertWith(_ key: Key, _ make: () throws -> Value) rethrows -> Value {
-        begun()
+    /// gives if it is new: `make` is called only then, and where it throws the
+    /// key is not added.
+    public mutating fn orInsertWith(_ key: Key, _ make: () throws -> Value) rethrows -> Value {
+        whole()
         let at = map.order(of: key)
         if at >= 0 {
             return map.orderedValue(at: at)
         }
 
         let value = try make()
-        begun()
         return map.orInsert(key, value)
     }
 
     /// Removes the key, closing up the order behind it; its value, or none
     /// if it was not there.
     @discardable
-    public fn remove(_ key: Key) -> Value? {
-        begun()
+    public mutating fn remove(_ key: Key) -> Value? {
+        whole()
         let at = map.order(of: key)
         return at < 0 ? none : map.closeUp(at: at).1
     }
 
     /// The key at 'position' in the order; traps outside 0..<count.
     public fn key(at position: Int) -> Key {
-        whole()
-        return map.orderedKey(at: position)
+        return map.orderedKey(at: map.orderedEntry(at: position))
     }
 
     /// The value at 'position' in the order; traps outside 0..<count.
     public fn value(at position: Int) -> Value {
-        whole()
-        return map.orderedValue(at: position)
+        return map.orderedValue(at: map.orderedEntry(at: position))
     }
 
     /// Keeps the entries `keep` says to keep, in their order, with no gap
@@ -281,19 +250,17 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// closure throws, nothing is changed.
     ///
     /// ```sable
-    /// let ages = OrderedDictionary([("bo", 42), ("cy", 7), ("ann", 31)])
+    /// var ages = OrderedDictionary([("bo", 42), ("cy", 7), ("ann", 31)])
     /// ages.retain(where: { name, age in age > 17 })
     /// assert(ages.keys == ["bo", "ann"] && ages.index(of: "ann") == 1)
     /// ```
-    public fn retain(where keep: (Key, Value) throws -> Bool) rethrows {
-        let turn = begun()
+    public mutating fn retain(where keep: (Key, Value) throws -> Bool) rethrows {
+        whole()
         var refused: Int[] = []
         for i in 0..<map.count {
             if !(try keep(map.orderedKey(at: i), map.orderedValue(at: i))) {
                 refused.append(i)
             }
-
-            settled(turn)
         }
 
         map.removeEntries(at: refused)
@@ -301,15 +268,15 @@ public final class OrderedDictionary<Key: Hashable, Value> {
 
     /// Room for so many keys in all, so that adding up to that many grows
     /// nothing.
-    public fn reserveCapacity(_ minimumCapacity: Int) {
-        begun()
+    public mutating fn reserveCapacity(_ minimumCapacity: Int) {
+        whole()
         map.reserveCapacity(minimumCapacity)
     }
 
     /// Removes every key; with `keepingCapacity: true` the room is kept, for
     /// as many again.
-    public fn removeAll(keepingCapacity: Bool = false) {
-        begun()
+    public mutating fn removeAll(keepingCapacity: Bool = false) {
+        whole()
         map.removeAll(keepingCapacity: keepingCapacity)
     }
 
@@ -318,13 +285,13 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// where it is, its value too.
     ///
     /// ```sable
-    /// let ordered = OrderedDictionary([("a", 1), ("c", 3)])
+    /// var ordered = OrderedDictionary([("a", 1), ("c", 3)])
     /// assert(ordered.insert(2, forKey: "b", at: 1))
     /// assert(ordered.keys == ["a", "b", "c"])
     /// ```
     @discardable
-    public fn insert(_ value: Value, forKey key: Key, at position: Int) -> Bool {
-        begun()
+    public mutating fn insert(_ value: Value, forKey key: Key, at position: Int) -> Bool {
+        whole()
         if map.contains(key) {
             return false
         }
@@ -342,20 +309,20 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// The entry at the position, taken out, those after it moved up.
     ///
     /// ```sable
-    /// let ordered = OrderedDictionary([("a", 1), ("b", 2)])
+    /// var ordered = OrderedDictionary([("a", 1), ("b", 2)])
     /// let (key, value) = ordered.remove(at: 0)
     /// assert(key == "a" && value == 1 && ordered.keys == ["b"])
     /// ```
     @discardable
-    public fn remove(at position: Int) -> (Key, Value) {
-        begun()
+    public mutating fn remove(at position: Int) -> (Key, Value) {
+        whole()
         return map.closeUp(at: position)
     }
 
     /// The entries at the two positions exchanged; traps, with nothing
     /// changed, where either is outside 0..<count.
-    public fn swapAt(_ i: Int, _ j: Int) {
-        begun()
+    public mutating fn swapAt(_ i: Int, _ j: Int) {
+        whole()
         precondition(index: i, inBounds: map.count)
         precondition(index: j, inBounds: map.count)
         if i == j {
@@ -369,16 +336,15 @@ public final class OrderedDictionary<Key: Hashable, Value> {
     /// is true): stable.
     ///
     /// ```sable
-    /// let ordered = OrderedDictionary([("b", 1), ("a", 2)])
+    /// var ordered = OrderedDictionary([("b", 1), ("a", 2)])
     /// ordered.sort(by: { $0.0 < $1.0 })
     /// assert(ordered.keys == ["a", "b"])
     /// ```
-    public fn sort(by before: ((Key, Value), (Key, Value)) -> Bool) {
-        let turn = begun()
+    public mutating fn sort(by before: ((Key, Value), (Key, Value)) -> Bool) {
+        whole()
         var order = (0..<map.count).toArray()
         let held = map
         order.sort(by: (a, b) => before((held.orderedKey(at: a), held.orderedValue(at: a)), (held.orderedKey(at: b), held.orderedValue(at: b))))
-        settled(turn)
         map.reorder(order)
     }
 
@@ -411,7 +377,7 @@ public final class OrderedDictionary<Key: Hashable, Value> {
 
 extension OrderedDictionary where Key: Comparable {
     /// The entries put in their keys' order.
-    public fn sortByKeys() {
+    public mutating fn sortByKeys() {
         sort(by: { $0.0 < $1.0 })
     }
 }
@@ -443,15 +409,15 @@ extension OrderedDictionary: RandomAccessCollection, FromSequence<(Key, Value)> 
     /// The entry at the position; traps outside the order.
     ///
     /// ```sable
-    /// let ages = OrderedDictionary([("ann", 31), ("bo", 42)])
+    /// var ages = OrderedDictionary([("ann", 31), ("bo", 42)])
     /// assert(ages[OrderedIndex(1)].0 == "bo" && ages[^1].1 == 42)
     /// let adult = ages.firstIndex(where: { $0.1 > 40 })!
     /// assert(adult.position == 1)
     /// ```
     public subscript(position: OrderedIndex) -> (Key, Value) {
         get {
-            whole()
-            return (map.orderedKey(at: position.position), map.orderedValue(at: position.position))
+            let at = map.orderedEntry(at: position.position)
+            return (map.orderedKey(at: at), map.orderedValue(at: at))
         }
     }
 
@@ -476,11 +442,10 @@ extension OrderedDictionary: RandomAccessCollection, FromSequence<(Key, Value)> 
 
 extension OrderedDictionary: Equatable where Value: Equatable {
     /// The same keys in the same order, each with an equal value: the order
-    /// counts, as it does not for a `[Key: Value]`. (An ordered dictionary
-    /// changes in place, so it is no key: it is not Hashable.)
+    /// counts, as it does not for a `[Key: Value]`.
     ///
     /// ```sable
-    /// let ages = OrderedDictionary([("bo", 42), ("ann", 31)])
+    /// var ages = OrderedDictionary([("bo", 42), ("ann", 31)])
     /// assert(ages == OrderedDictionary([("bo", 42), ("ann", 31)]))
     /// assert(ages != OrderedDictionary([("ann", 31), ("bo", 42)]))
     /// ```
@@ -497,5 +462,16 @@ extension OrderedDictionary: Equatable where Value: Equatable {
         }
 
         return true
+    }
+}
+
+extension OrderedDictionary: Hashable where Value: Hashable {
+    /// Of the entries in their order, so that equal dictionaries hash alike.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(count)
+        for (key, value) in self {
+            key.hash(into: &hasher)
+            value.hash(into: &hasher)
+        }
     }
 }

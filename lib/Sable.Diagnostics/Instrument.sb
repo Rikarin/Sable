@@ -183,7 +183,7 @@ final class Instrument {
         }
 
         if unlikely(.atomicLoad(Metrics.exemplarCell, 0) != 0) {
-            offer(number, 0, series)
+            offer(number, isInteger ? integer : none, 0, series)
         }
     }
 
@@ -191,7 +191,7 @@ final class Instrument {
     // the last one wins; in a reservoir, the slot is the n-th measurement's
     // since the last collection, or past the slots, a random one of n.
     @inline(never)
-    fn offer(_ value: F64, _ given: Int, _ series: MetricSeries) {
+    fn offer(_ value: F64, _ integer: Int?, _ given: Int, _ series: MetricSeries) {
         let filter = Int.atomicLoad(Metrics.exemplarCell, 0)
         let context = Tracing.currentContext
         if filter == 2 {
@@ -213,7 +213,7 @@ final class Instrument {
             }
         }
 
-        let exemplar = Exemplar(value: value, time: Runtime.wallClockNanoseconds(), context: context)
+        let exemplar = Exemplar(value: value, time: Runtime.wallClockNanoseconds(), context: context, integer: integer)
         series.exemplars.withLock { $0[slot] = exemplar }
     }
 
@@ -252,7 +252,7 @@ final class Instrument {
         }
 
         if unlikely(.atomicLoad(Metrics.exemplarCell, 0) != 0) {
-            offer(value, exemplarSlots > 1 ? bucket(value) : 0, series)
+            offer(value, none, exemplarSlots > 1 ? bucket(value) : 0, series)
         }
     }
 
@@ -310,8 +310,8 @@ final class Instrument {
     fn collect(_ time: Int) -> MetricData {
         var points: MetricPoint[] = []
         if let observation = observe.withLock({ $0 }) {
-            for (value, attributes) in observation.ask() {
-                points.append(MetricPoint(attributes: attributes, value: kind == .ObservableGauge ? .Gauge(value) : .Sum(value)))
+            for (integer, number, attributes) in observation.ask() {
+                points.append(MetricPoint(attributes: attributes, value: made(integer, number)))
             }
         } else {
             var all = [plain]
@@ -369,14 +369,24 @@ final class Instrument {
                 return none
             }
 
-            return .Gauge(isInteger ? F64(cells.load(0)) : cells.loadF64(0))
+            return made(cells.load(0), cells.loadF64(0))
         }
 
         if series.attributes.isEmpty && cells.load(0) == 0 && cells.load(1) == 0 {
             return none
         }
 
-        return .Sum(isInteger ? F64(cells.load(0)) : cells.loadF64(0))
+        return made(cells.load(0), cells.loadF64(0))
+    }
+
+    // The sum or the gauge's value: the integer, of an instrument of them, or
+    // the number.
+    fn made(_ integer: Int, _ number: F64) -> MetricValue {
+        if kind == .Gauge || kind == .ObservableGauge {
+            return isInteger ? .IntegerGauge(integer) : .Gauge(number)
+        }
+
+        return isInteger ? .IntegerSum(integer) : .Sum(number)
     }
 }
 
@@ -646,11 +656,12 @@ final class SeriesTable {
     }
 }
 
-// What an observable instrument's values are asked for with.
+// What an observable instrument's values are asked for with: each as an
+// integer, 0 where it is none, and as a number.
 struct Observation: Sendable {
-    let ask: @Sendable () -> (F64, KeyValue[])[]
+    let ask: @Sendable () -> (Int, F64, KeyValue[])[]
 
-    init(_ ask: @escaping @Sendable () -> (F64, KeyValue[])[]) {
+    init(_ ask: @escaping @Sendable () -> (Int, F64, KeyValue[])[]) {
         self.ask = ask
     }
 }

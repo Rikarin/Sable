@@ -461,52 +461,46 @@ struct UnusedDeclarations {
             return .Used
         }
 
-        var set = false
-        for place in uses.places[symbol.name] ?? [] {
-            if place.tree == context.tree && declaration.span.contains(place.token.span.start) {
-                continue
-            }
+        let places = uses.named(symbol.name)
+        let isOutside = { (place: NamePlace) in !(place.tree == context.tree && declaration.span.contains(place.token.span.start)) }
 
-            // 'case { x }' reads the field into a local of its name, which is
-            // what the model gives.
-            if symbol is FieldSymbol, let parent = place.token.parent, let field = FieldPatternSyntax.cast(parent), field.colonToken == none {
-                return .Used
-            }
-
-            // 'if let x' reads an 'x' the binding's own name hides; and the
-            // model is not asked for a constant a type's argument names
-            // ('SIMD<F32, lanes>') nor for a generic type a record names
-            // ('Pair { first: 1 }').
-            if UnusedDeclarations.bindsShorthand(place.token) || (symbol as? FieldSymbol) != none && UnusedDeclarations.inTypeArguments(place.token) || (symbol as? NamedTypeSymbol) != none && UnusedDeclarations.namesRecord(place.token) {
-                return .Used
-            }
-
-            if !SemanticModel.sameSymbol(place.symbol(context.compilation), symbol) {
-                continue
-            }
-
-            if let type = symbol as? NamedTypeSymbol, UnusedDeclarations.inOwnExtension(context.compilation, place.token, type) {
-                continue
-            }
-
-            if making && UnusedDeclarations.inPattern(place.token) {
-                continue
-            }
-
-            if UnusedDeclarations.isAssigned(place.token) {
-                set = true
-                continue
-            }
-
+        // 'case { x }' reads the field into a local of its name, which is
+        // what the model gives; 'if let x' reads an 'x' the binding's own
+        // name hides; and the model is not asked for a constant a type's
+        // argument names ('SIMD<F32, lanes>') nor for a generic type a record
+        // names ('Pair { first: 1 }').
+        if places.isUnasked(symbol, isOutside) {
             return .Used
         }
 
-        return set ? .SetOnly : .Unused
+        var use = DeclarationUse.Unused
+        places.each(symbol, context.compilation) { place in
+            if !isOutside(place) {
+                return false
+            }
+
+            if let type = symbol as? NamedTypeSymbol, UnusedDeclarations.inOwnExtension(context.compilation, place.token, type) {
+                return false
+            }
+
+            if making && UnusedDeclarations.inPattern(place.token) {
+                return false
+            }
+
+            use = UnusedDeclarations.isAssigned(place.token) ? .SetOnly : .Used
+            return use == .Used
+        }
+
+        return use
     }
 
     /// Whether a name may be taken as a use by how it is written, whatever
     /// it names ('useOf').
     static fn isUnasked(_ token: SyntaxToken) -> Bool => UnusedDeclarations.bindsShorthand(token) || UnusedDeclarations.inTypeArguments(token) || UnusedDeclarations.namesRecord(token)
+
+    /// Whether a name is that of a field a pattern reads into a local of its
+    /// name: 'case { x }'.
+    static fn readsField(_ token: SyntaxToken) -> Bool => token.parent.flatMap({ FieldPatternSyntax.cast($0) }).map({ $0.colonToken == none }) ?? false
 
     /// Whether a name is that of a binding written alone, 'if let x' or
     /// 'guard let x', which reads the 'x' around it: what it reads is not
@@ -663,6 +657,7 @@ final class UnusedPrivateLint: Lint {
     public override var code: ErrorCode => .LNT_UnusedPrivate
     public override var defaultLevel: LintLevel => .Warn
     public override var description: String => "a private function, type, property or constant that nothing outside its own declaration uses, or a stored one only ever set"
+    public override var readsOtherFiles: Bool => true
 
     public override fn check(_ context: LintContext) {
         for (declaration, symbol) in UnusedDeclarations.declarations(context) {
@@ -708,6 +703,7 @@ final class UnusedInternalLint: Lint {
     public override var code: ErrorCode => .LNT_UnusedInternal
     public override var defaultLevel: LintLevel => .Warn
     public override var description: String => "a declaration that is not public and that no file of its module uses, or a case of an enum or union not public that nothing makes"
+    public override var readsOtherFiles: Bool => true
 
     public override fn check(_ context: LintContext) {
         var madeUnnamed: Dictionary<NamedTypeSymbol, Bool> = [:]

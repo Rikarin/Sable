@@ -1,0 +1,84 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'RawPtr.pointer(to:)' and 'MemoryLayout.offset(of:)' (#6504): where a field is, natively and in
+// the interpreter.
+//=== a-fields-offset-is-where-the-value-has-it
+module P
+
+struct Signal { var count: I32, var next: I64 }
+struct Events { var frame: Signal, var damage: Signal }
+@align(16)
+struct Wide { var a: U8 }
+struct Output { var name: U8, var size: I16[3], var pair: (U8, F64), var wide: Wide, var events: Events, var text: String, var last: U8 }
+struct Box<T> { var tag: U8, var held: T, var after: U8 }
+
+fn heldOffset<T>(_ value: T) -> Int {
+    let at = RawPtr<Box<T>>(address: 0x1000)
+    return at.pointer(to: \.held).address - 0x1000
+}
+
+@main
+fn main() {
+    let blank = Output(
+        name: 1, size: [1, 2, 3], pair: (4, 5.0), wide: Wide(a: 6),
+        events: Events(frame: Signal(count: 7, next: 8), damage: Signal(count: 9, next: 10)), text: "text", last: 11)
+    print("\(MemoryLayout<Output>.offset(of: \.size)) \(MemoryLayout<Output>.offset(of: \.wide)) \(MemoryLayout<Output>.offset(of: \.events.damage.next))")
+    print("\(MemoryLayout<Output>.offset(of: \.pair.1)) \(MemoryLayout<Output>.offset(of: \.name))")
+    print("\(heldOffset(1 as U8)) \(heldOffset(1 as I16)) \(heldOffset("x")) \(heldOffset(1 as I128))")
+
+    var output = blank
+    Memory.withPointer(to: &output) { p in
+        unsafe {
+            p.pointer(to: \.events.damage.count).store(42)
+            p.pointer(to: \.text).store("changed")
+            p.pointer(to: \.size).store([4, 5, 6])
+            p.pointer(to: \.wide.a).store(60)
+            p.pointer(to: \.events.damage.next).store(100)
+            p.pointer(to: \.last).store(110)
+            print(p.pointer(to: \.events.frame).load().next)
+            print(p.pointer(to: \.pair.1).load())
+        }
+    }
+    print("\(output.events.damage.count) \(output.text) \(output.events.frame.count) \(output.last)")
+    print("\(output.name) \(output.size[0]) \(output.size[2]) \(output.wide.a) \(output.events.damage.next) \(output.pair.0)")
+}
+//=== a-struct-with-an-inline-array-of-aligned-structs-is-padded-for-them
+// An inline array of '@align' structs was put right after what is before it, where the offset, C
+// and the array's own alignment have it further on.
+module P
+
+@align(16)
+struct Wide { var a: I64, var b: U8 }
+struct Many { var tag: U8, var wide: Wide[2], var after: U8 }
+struct Outer { var tag: U8, var many: Many, var pair: (U8, Wide[1]), var last: U8 }
+
+@main
+fn main() {
+    print("\(MemoryLayout<Many>.size) \(MemoryLayout<Many>.alignment) \(MemoryLayout<Many>.offset(of: \.wide)) \(MemoryLayout<Many>.offset(of: \.after))")
+    print("\(MemoryLayout<Outer>.size) \(MemoryLayout<Outer>.offset(of: \.many)) \(MemoryLayout<Outer>.offset(of: \.pair.1)) \(MemoryLayout<Outer>.offset(of: \.last))")
+    var many = Many(tag: 1, wide: [Wide(a: 2, b: 3), Wide(a: 4, b: 5)], after: 6)
+    Memory.withPointer(to: &many) { p in
+        unsafe {
+            p.pointer(to: \.wide).cast(to: Wide.self).advanced(by: 1).store(Wide(a: 40, b: 50))
+            p.pointer(to: \.after).store(60)
+        }
+    }
+    print("\(many.tag) \(many.wide[0].a) \(many.wide[0].b) \(many.wide[1].a) \(many.wide[1].b) \(many.after)")
+}
+//=== a-bounded-inline-arrays-aligned-elements-are-where-its-layout-has-them
+module P
+
+@align(16)
+struct Wide { var a: I64, var text: String }
+struct Rows { var tag: U8, var rows: Wide[..2], var after: U8 }
+
+@main
+fn main() {
+    print("\(MemoryLayout<Wide[..2]>.size) \(MemoryLayout<Rows>.size) \(MemoryLayout<Rows>.offset(of: \.rows)) \(MemoryLayout<Rows>.offset(of: \.after))")
+    var held = Rows(tag: 1, rows: [Wide(a: 2, text: "two")], after: 3)
+    held.rows.append(Wide(a: 4, text: "four" + "\(held.after)"))
+    Memory.withPointer(to: &held) { p in unsafe { p.pointer(to: \.after).store(30) } }
+    let copy = held
+    print("\(copy.tag) \(copy.rows.count) \(copy.rows[0].text) \(copy.rows[1].a) \(copy.rows[1].text) \(copy.after)")
+}

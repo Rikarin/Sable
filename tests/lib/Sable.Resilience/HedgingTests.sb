@@ -173,3 +173,59 @@ fn whereEveryValueFailsTheLastIsKept() async {
     assertEqual(try! await pipeline.execute { calls.add(1) }, 2)
     assertEqual(discarded.withLock { $0 }, [0, 1])
 }
+
+// #4168: a cancellation ends the delay's wait at once, which is not the
+// delay over, and fails an attempt, which starts no other.
+@test(arguments: [Duration.seconds(2), none])
+fn noAttemptIsStartedOnceTheTaskIsCanceled(_ delay: Duration?) async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addHedging(HedgingOptions(maxHedgedAttempts: 3, delay: delay))
+        .onEvent(events.add)
+        .build()
+    let calls = Atomic(0)
+    let begun = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let task = Task.spawn {
+        await pipeline.executeOutcome {
+            // Its wait does not look at whether it is canceled.
+            calls.add(1)
+            begun.succeed(true)
+            _ = await gate.value()
+            throw Broken.Down
+        }
+    }
+
+    _ = await begun.value()
+    task.cancel()
+    await Task.settle()
+    gate.succeed(true)
+    let outcome = await task.value
+    expect(outcome.error is Broken)
+    expect(calls.load() == 1 && events.text == "", "\(calls.load()) calls, \(events.text)")
+}
+
+@test
+fn aHedgedCallThatSleepsIsCanceledWithItsTask() async throws {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addHedging(HedgingOptions(maxHedgedAttempts: 3, delay: .seconds(2)))
+        .onEvent(events.add)
+        .build()
+    let calls = Atomic(0)
+    let task = Task.spawn {
+        await pipeline.executeOutcome {
+            calls.add(1)
+            try await clock.sleep(for: .minutes(1))
+            return 1
+        }
+    }
+
+    // The call's and the delay's.
+    try await clock.waitForSleepers(2)
+    task.cancel()
+    expect(await task.value.error is CancellationError)
+    expect(calls.load() == 1 && events.text == "", "\(calls.load()) calls, \(events.text)")
+}

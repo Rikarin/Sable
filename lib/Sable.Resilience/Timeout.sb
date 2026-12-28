@@ -62,10 +62,54 @@ final class TimeoutStrategy<T>: Sendable {
                 throw CancellationError()
             }
 
-            context.telemetry.report("Timeout", "OnTimeout", duration: timeout)
-            throw TimeoutError(timeout)
+            throw expired(context)
         }
 
         return try outcome!.get()
     }
+
+    // As `execute` on the monotonic clock, by the runtime's own timer, as
+    // `withTimeout` does: the call alone is a task, and tells whether it was
+    // canceled as it ended. It is given what the call is made of, the
+    // pipeline from a place on, rather than one more closure of them.
+    fn limited(_ pipeline: ResiliencePipeline<T>, _ at: Int, _ repeats: Bool, _ body: @escaping @Sendable async () throws -> T) async throws -> T {
+        let context = pipeline.context
+        // The call's task has ended before this one reads what it left.
+        let slot = OutcomeSlot<T>()
+        var wasCanceled: Bool? = none
+        unsafe {
+            wasCanceled = await Task.limited(nanoseconds: timeout.totalNanoseconds) {
+                do {
+                    slot.outcome = .Ok(try await pipeline.run(at, repeats, body))
+                } catch {
+                    slot.outcome = .Err(error)
+                }
+
+                return Task.isCanceled
+            }
+        }
+
+        let outcome = slot.outcome!
+        if !wasCanceled! {
+            return try outcome.get()
+        }
+
+        context.drop(outcome)
+        if Task.isCanceled {
+            throw CancellationError()
+        }
+
+        throw expired(context)
+    }
+
+    fn expired(_ context: PipelineContext<T>) -> TimeoutError {
+        context.telemetry.report("Timeout", "OnTimeout", duration: timeout)
+        return TimeoutError(timeout)
+    }
+}
+
+// Where a call's task leaves its outcome, which need not be Sendable, for
+// the one that waits for it.
+final class OutcomeSlot<T> {
+    var outcome: Outcome<T, any Error>? = none
 }

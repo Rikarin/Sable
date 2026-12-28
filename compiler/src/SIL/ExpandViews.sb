@@ -17,6 +17,12 @@ import Sable.Collections
 /// parameter lent: what it makes from them is all it does, so making it at
 /// the call changes nothing a program sees but the call.
 public final class ExpandViews: SilPass {
+    /// What 'views' says of a function, once asked, until it is changed.
+    var known: Dictionary<SilFunction, Bool> = [:]
+
+    /// How many instructions were looked at: what a test bounds.
+    var work: Int = 0
+
     public init() { }
 
     public var name: String => "expand-views"
@@ -26,42 +32,90 @@ public final class ExpandViews: SilPass {
             return
         }
 
+        // What each call's result has become, never itself such a result,
+        // and the callees' references the calls no longer use.
+        var results: Dictionary<SilValue, SilValue> = [:]
+        var references = Set<SilInstruction>()
         for block in function.blocks {
-            var i = 0
-            while i < block.instructions.count {
-                guard let call = block.instructions[i] as? ApplyInst, let reference = call.callee as? FunctionRefInst,
-                    let callee = silModule.find(reference.function), callee !== function, ExpandViews.views(callee) else {
-                    i += 1
+            work += block.instructions.count
+            var expanded: SilInstruction[] = []
+            for (i, instruction) in block.instructions.enumerated() {
+                guard let call = instruction as? ApplyInst, let reference = call.callee as? FunctionRefInst, let callee = silModule.find(reference.function), callee !== function,
+                    isView(callee) else {
+                    if !expanded.isEmpty {
+                        expanded.append(instruction)
+                    }
+
                     continue
                 }
 
+                if expanded.isEmpty {
+                    expanded = block.instructions[..<i].toArray()
+                }
+
                 var map: Dictionary<SilValue, SilValue> = [:]
-                let arguments = call.arguments
-                for k in 0..<arguments.count {
-                    map[callee.entry.arguments[k]] = arguments[k]
+                for (k, argument) in call.arguments.enumerated() {
+                    map[callee.entry.arguments[k]] = results[argument] ?? argument
                 }
 
                 let body = callee.entry.instructions
-                for n in 0..<(body.count - 1) {
-                    let instruction = body[n]
-                    let known = map
-                    let copy = instruction.clone({ v in known[v] ?? v }, { $0 })
+                for made in body.dropLast(1) {
+                    let copy = made.clone({ v in map[v] ?? v }, { $0 })
                     copy.block = block
                     copy.location = call.location
-                    block.instructions.insert(copy, at: i)
-                    i += 1
-                    map[instruction] = copy
+                    expanded.append(copy)
+                    map[made] = copy
                 }
 
                 let result = (body[body.count - 1] as! ReturnInst).operands[0]
-                Uses.replace(function, call, map[result] ?? result)
-                block.instructions.remove(at: i)
-                if !function.blocks.contains(where: { b in
-                    b.instructions.contains(where: { x in SilEdit.holds(x.operands, reference) })
-                }) {
-                    SilEdit.remove(reference.block!, reference)
+                results[call] = map[result] ?? result
+                references.insert(reference)
+            }
+
+            if !expanded.isEmpty {
+                block.instructions = expanded
+            }
+        }
+
+        if !results.isEmpty {
+            finish(function, results, references)
+        }
+
+        // Its own callers' question has another answer now.
+        known.remove(function)
+    }
+
+    /// Whether 'views' is true of the callee, which it is asked of once.
+    fn isView(_ callee: SilFunction) -> Bool {
+        if let isKnown = known[callee] {
+            return isKnown
+        }
+
+        let found = ExpandViews.views(callee)
+        known[callee] = found
+        return found
+    }
+
+    /// What used a call's result uses what it has become, and the references nothing uses go.
+    fn finish(_ function: SilFunction, _ results: Dictionary<SilValue, SilValue>, _ references: Set<SilInstruction>) {
+        var unused = references
+        for block in function.blocks {
+            work += block.instructions.count
+            for instruction in block.instructions {
+                for k in 0..<instruction.operandList.count {
+                    let operand = instruction.operandList[k]
+                    if let result = results[operand] {
+                        instruction.setOperand(k, result)
+                    } else if let reference = operand as? FunctionRefInst {
+                        unused.remove(reference)
+                    }
                 }
             }
+        }
+
+        for block in Set(unused.map({ $0.block! })) {
+            work += block.instructions.count
+            block.instructions = block.instructions.filter({ !unused.contains($0) }).toArray()
         }
     }
 

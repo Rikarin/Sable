@@ -810,8 +810,8 @@ A **generic class** is compiled once as a struct is, the
 reference passed as it is; any method may change self's fields. One whose
 stored fields hold its type parameters' values only behind references —
 arrays and slices of them, plain generic structs that do (`[Key: Int]`),
-other such classes — is laid out alike whatever its arguments (`Stack`,
-`Deque`, `OrderedDictionary`). One with no deinit may hold them by
+other such classes — is laid out alike whatever its arguments
+(`ConcurrentDictionary`). One with no deinit may hold them by
 value too, laid out as an optional's or a tuple's fields are: its fields are
 where the class's metadata says (`sable_field_address`). That metadata is
 made at run time from the fields' and the type arguments' metadata
@@ -2415,7 +2415,8 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     observable ones, MetricReader MetricExporter MetricData,
                     Exemplar and ExemplarFilter; Instrumentation (what the
                     library records of itself, its propagator,
-                    suppression); ConsoleExporter (below);
+                    suppression); ConsoleExporter (below); SelfLog (what
+                    logging and telemetry say of their own failures);
                     Severity (a validation's failure, a compiler's
                     diagnostic)
 Sable.Diagnostics.OpenTelemetry
@@ -2425,10 +2426,13 @@ Sable.Diagnostics.OpenTelemetry
                     process, host, OS, container, Kubernetes, the clouds
                     from their environments), OtlpExporter (OTLP/HTTP
                     protobuf or JSON of spans, metrics and logs, gzip,
-                    headers, retries; a span and metric exporter and a log
-                    sink), Otlp and OtlpJson (the messages), OtlpProtocol,
+                    headers, retries, a queue for each signal; a span and
+                    metric exporter and a log sink), Otlp and OtlpJson (the messages), OtlpProtocol,
                     MetricView, MetricTemporality (cumulative or delta),
-                    OtlpCompression, PrometheusText (the text format and
+                    OtlpCompression, OpenTelemetryProblem (a setting passed
+                    over, or what a collector did not take and why, told to
+                    `onProblem`: SelfLog or standard error, once a minute
+                    of a kind, unless set), PrometheusText (the text format and
                     OpenMetrics'; Sable.Web's scraping endpoint)
 Sable.Logging       A structured pipeline, Serilog's shape (below):
                     LoggerConfiguration (levels and overrides, a
@@ -2474,6 +2478,13 @@ Mediator. A core module never imports
 an extension, directly or through another (S3239), so a conformance joining
 the two lives in the extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
+
+A program has the modules it reaches by its imports, of the standard library
+and of every other package it depends on: what no file of its own imports,
+directly or through another module, is not in it, and none of its globals is
+set up as it starts (#6518; docs/05 §5.4, "What a program is made of"). So a
+library may be as wide as this one, in modules, at no cost to a program that
+uses a part of it.
 
 ### Naming a type at a call
 
@@ -2649,10 +2660,17 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   or a matcher with its type, `on.get(Matcher<Int>.any)`: `on.get()` and
   `on.get(.any)` are ambiguous. And to verify them, `.verify(.once)` with `Times`, `.arguments`,
   `verifyInOrder(...)` across mocks and `verifyNoOtherCalls(mock)`. A
-  property is `on.name` and `on.setName(_:)`. A loose mock (the default)
+  property is `on.name` and `on.setName(_:)`. Where the protocol has a
+  property `on`, the mock's is `on_`, and where it has that very method
+  `setName(_:)`, or a property of that name, the writes are
+  `on.setName_(_:)`; one with a property `recorder` cannot be mocked. A loose mock (the default)
   answers what no stub does with the empty value of its type, where it has
   one; `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
-  be called from any task. A protocol that needs a mock but not in the code
+  be called from any task, by several at once: each call is kept and
+  answered once, a stub's answers going to the calls in the order they are
+  made, and its body and the matchers are run by the caller, outside any
+  lock, so that they may ask and call the mock. They are `@Sendable`: a stub
+  that counts has an `Atomic` or a `Mutex`, not a `var`. A protocol that needs a mock but not in the code
   it is declared in can be refined in the tests: `@mockable protocol
   TestGateway: Gateway { }` makes a `MockTestGateway` that is a `Gateway`.
   What cannot be mocked — a static or generic member, an `inout` or
@@ -2705,7 +2723,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   test, with its report, and so does an assertion or a `require`, but where the
   text wanted of `expectPanic` is of its report.
 - `assertSnapshot(value, named:)` compares with
-  `__snapshots__/<file>.<test>.<name>.snap` beside the test's file.
+  `__snapshots__/<file>.<test>.<name>.snap` beside the test's file, the
+  test's suite and function in it whichever function asks; a name is given
+  once in a test.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not
   there is a failure.
 - `forAll { (xs: Int[]) in … }` tries a body with a hundred arbitrary values,
@@ -2717,8 +2737,13 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   makes a struct of its fields, an enum's case and a union's of its payload,
   coming to an end when it holds its own kind. The built-in types, optionals,
   arrays, dictionaries, sets, ranges and `Outcome` are Arbitrary; `Gen` is for
-  anything else (`Gen.number(in: 0...9).array(count: 1...5)`). A body that
-  traps is shrunk by running the test again, a process for each case.
+  anything else (`Gen.number(in: 0...9).array(count: 1...5)`). `Gen.number(in:)`
+  and `Gen.float(in:)` draw much as the types themselves do: both ends of the
+  range now and then, 0 where it is in it, and a small distance from the
+  simplest, the number nearest 0, as often as a large one, most of them small in
+  the first cases (#4157). A body that
+  traps is shrunk by running the test again, a process for each case, which
+  tears its fixtures down before it ends, whether the case held or not (#4156).
   `--cases-scale <f>` or SABLE_TEST_CASES_SCALE multiplies every `forAll`'s
   `cases`, rounded up (a nightly run's 15×, with the same tests), and is said
   beside the seed in the run's header and in a failure; `maxHeapGrowth:` fails,
@@ -2747,20 +2772,27 @@ it moves to the heap. Inline arrays' elements are where the value is (docs/02
 (`benchmarks/library/small-vec`). There is no `List`, `Stack`, `ArrayVec` or
 `InlineArray` type: the arrays are them (#1168).
 
-- **Layout.** An array of entries (key, value, the key's full hash) in the
-  order keys were added, none where one was removed, and beside it an index:
-  a power of two of `I32` slots, at most half of them used, each empty (-1),
-  left by a removal (-2), or the entry's position with bits of its hash above
-  it, as many as the position leaves of 31: four bytes a slot, so that the
-  index of a large dictionary is in cache twice as often. A probe starts where the hash's bottom bits say and moves
-  one slot at a time, comparing the stored hash bits before any key —
+- **Layout.** An array of entries (key, value), a removed one leaving a hole
+  that the next key added fills, and beside it one array of 32-bit words: a
+  power of two of slots, at most half of them used, each empty (-1) or an
+  entry's position with bits of its hash above it, as many as the position
+  leaves of 31, then each entry's hash, or for a hole which one is filled
+  after it. Four bytes a slot, so that the index of a large dictionary is in
+  cache twice as often. A probe starts where the hash's bottom bits say and
+  moves one slot at a time, comparing the stored hash bits before any key —
   SwissTable's metadata filter, without its SIMD groups: at most half full,
-  a probe looks at a slot and a half on average. Growing drops removed entries and rebuilds the index from
-  the stored hashes; no key is hashed twice.
-- **Order.** Iteration is in insertion order, and the language guarantees
-  it: removing a key keeps the others' order, setting an existing key keeps
-  its place, and a key removed and added again goes last. It does not depend
-  on hashes, so a native program and the interpreter agree whatever the seed.
+  a probe looks at a slot and a half on average. A removal leaves no mark in
+  the slots, and removing and adding keys allocates nothing. Growing rebuilds
+  the slots from the stored hashes; no key is hashed twice.
+  `lib/Sable.Core/Dictionary.sb` says it whole.
+- **Order.** Iteration is in the order the keys were added, and the language
+  guarantees it, as long as none is removed; setting an existing key keeps
+  its place. Removing a key keeps the others' order, but a key added after
+  that takes the place of the one removed last, as .NET's `Dictionary` does:
+  an order kept whatever is removed (`OrderedDictionary`, `OrderedSet`) costs
+  either a removal in linear time or holes that adding keys would have to
+  clear out again and again. The order does not depend on hashes, so a native
+  program and the interpreter agree whatever the seed.
 - **Value semantics.** A dictionary is a value; its arrays are shared until
   one copy changes (copy on write), as an array's elements are.
 - **Hashing.** `Hashable` is `fn hash(into hasher: inout Hasher)`, which
@@ -2834,7 +2866,7 @@ name.
 
 | Type | What it gives |
 |---|---|
-| `Set` | distinct values by hash, in the order they were added |
+| `Set` | distinct values by hash, in the order they were added as long as none is removed |
 | `Deque` | adding and taking at both ends in constant time: a queue, at either end |
 | `PriorityQueue` | the least element out first, or, of elements of any type, the first by a closure or a `Comparator`; `Prioritized` for a priority that is not in the element |
 | `SortedSet`, `SortedDictionary` | keys in their order: ranks, the next above or below, ranges that are collections and can be counted and removed (B-trees), and the operations of `Set` and `Dictionary` |
@@ -2843,6 +2875,17 @@ name.
 | `SmallVec` | elements inline up to a count, spilling to the heap past it |
 | `BitSet` | a set of small integers, a bit each, ranges of them added and removed a word at a time |
 | `WeakKeyDictionary` | values for objects that the table does not keep alive |
+
+Each is a value, as an array and a dictionary are: a copy is its own, made
+as the first of the two changes (copy-on-write), so a collection held in one
+place is changed where it is. Only a `var` changes, what a function is to
+change it is given `inout`, and what several places are to share is a field
+of a class of the program's. A collection is `Sendable` where what it holds
+is; a `PriorityQueue` keeps its ordering, so a closure that gives one is
+`@Sendable`. A change from inside another of the same collection, by a
+closure it calls, is an overlapping access, as it is of an array (docs/02
+"Exclusivity"): refused where it is seen, else a panic in a debug build. An
+optimized build does not look, and what the closure changed is lost.
 
 Keys told apart other than by their own equality — .NET's
 `IEqualityComparer`, Rust's `BuildHasher` — are Swift's way here: the key's
@@ -3094,7 +3137,15 @@ lane — `simd_add` on `@simd(I32, 4)` is `add_I32` four times — and means
 what it does: an integer's `+`, `-` and `*` trap if any lane overflows
 (`&+`, `&-`, `&*` and `saturatingAdd` do not), a division traps on a zero
 divisor in any lane, a shift on a count outside the width, as the scalar
-operators do; a float's follow IEEE 754. Natively each is the vector
+operators do; a float's follow IEEE 754, and `rounded()` goes from a half
+away from zero in a lane as it does alone (Rust's rule; .NET's `Round` goes
+to even, which is `roundedToNearestOrEven()` of both). What a number has a
+vector has too, by the same name and in each lane: `rotatedLeft(by:)`,
+`popCount`, `leadingZeroCount`, `byteSwapped`, `multipliedHigh(by:)`,
+`copySign` (`SIMD+Bits.sb`), written over the builtins there are, from which
+LLVM makes the machine's rotation or count; and an operator, a comparison or
+`min` takes a number for one side, which stands for every lane
+(`SIMD+Scalars.sb`). Natively each is the vector
 instruction or intrinsic, the overflow of a checked one reduced to one
 trap; the interpreter computes each lane with the scalar builtin, so the
 two agree by construction. The rest move lanes (`swizzled`, `concat`,
@@ -3699,7 +3750,13 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
 - **Errors are in the tree.** A parser puts a missing token (no text, no
   width) where it expected one, and a `SyntaxDiagnostic` on the token or node
   it is about, relative to it. A node knows whether anything in it has
-  either.
+  either. A node's own stays on the text it is on when what is in the node is
+  edited, rewritten or laid out: it moves with that text, is empty at the
+  place where the text was once that is gone, and is on what is in its place
+  where that was replaced; one of no text stays after what is before it. The
+  edits of `SyntaxNode` know what became of each token; a program's own
+  rewriter, `withSlots` and `with<Slot>` go by which tokens the old children
+  and the new have in common.
 - **Diagnostics.** A language declares each kind of diagnostic once, a
   `DiagnosticDescriptor`: a code, a title, a message with holes (`{0}`), a
   category and a default `Severity` (Sable.Diagnostics', which validation
@@ -3747,10 +3804,17 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
 - **Changing trees.** A `SyntaxRewriter` makes a tree again, the nodes on a
   path to a change only; `@syntax` writes `<Language>Rewriter`, a `visit` per
   kind giving the green node to put in its place (none takes it out of a
-  list, a separated list's separator with it). Each view has a `with<Slot>`.
+  list, a separated list's separator with it). Each view has a `with<Slot>`,
+  which, as `make`, ends the program where what it is given is not of the
+  slot's kinds: those of `@tokens`, or of the slot's view (a `GreenNode` does
+  not say its kind in its type; the items of a list are not looked at).
   `replacing(nodes:)`, `replacing(tokens:)`, `replacing(trivia:)`,
   `inserting(_:before:)`/`after:` and `removing(_:keeping:)` make many changes
-  in one rebuild, in the trees of structured trivia too. A `SyntaxAnnotation`
+  in one rebuild, in the trees of structured trivia too. What they are given
+  is in the node they are asked of: a node, token or piece of trivia of
+  another tree, or of the same tree before an earlier edit, ends the program,
+  for the edit would be lost with nothing said. To edit a node again, mark it
+  with `tracking` and take it from the edited tree with `currentNode(of:)`. A `SyntaxAnnotation`
   on a green node survives rewrites, edits and reuse; `tracking` marks nodes
   and `currentNode(of:)` finds one again in a later tree, by the tree it was
   tracked in and its place there. `SyntaxReference` is a tree and a path of
@@ -4473,7 +4537,9 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   headers its metadata, gzip its messages'. Each signal may have its own
   endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...), and the connections
   their own authority and client certificate
-  (`OTEL_EXPORTER_OTLP_CERTIFICATE`, `_CLIENT_CERTIFICATE`, `_CLIENT_KEY`).
+  (`OTEL_EXPORTER_OTLP_CERTIFICATE`, `_CLIENT_CERTIFICATE`, `_CLIENT_KEY`);
+  where one of those files cannot be used, nothing is sent over TLS and
+  each export that fails says which.
   Log records carry their span's `trace_id` and `span_id` as the record's
   trace context, an `event.name` field as the event's name, and as many
   attributes as `LogRecordLimits` keep.
@@ -4489,7 +4555,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   OpenMetrics', and `mapPrometheusScrapingEndpoint()` (Sable.Web) answers a
   scrape with it. Names and labels are by OpenTelemetry's Prometheus
   mapping: a family is written once for all meters, which the labels
-  `otel_scope_name` and `otel_scope_version` tell apart; keys that become
+  `otel_scope_name` and `otel_scope_version` tell apart, and what meters of
+  one name and version have under the same labels is added up; keys that become
   one label have their values joined by `;`; `By/s` is
   `_bytes_per_second`; `_total` is written once.
 - **The library instruments itself** (`Instrumentation`), recording only
@@ -4644,6 +4711,8 @@ $row
   a `Logger`'s field, an enricher, `RequestLogContext`. The masks are applied
   after the enrichers and before the filters, and a `WriteTo.Logger` below
   has them too. What a program puts in a message's own text is not masked.
+  A sensitive field of a `Logger.withScope` that `FromContext` brings is
+  redacted as a `Logger` does it: erased, or by `LoggerConfiguration.redactor`.
 - **One of a name.** An event, as a record of `Sable.Diagnostics`' loggers,
   has each name once: the value given last, a call's over its scopes', the
   inner one's over the outer one's, and those over the logger's.
@@ -4884,8 +4953,12 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   `$XDG_RUNTIME_DIR`, which a session has and the same user's cron job or
   service has not), or `/tmp`, writable by all, for `.AnyUser`, or
   `/tmp` with the file the group's and 0660 for `.Group(name:)`; a socket
-  left by a server that ended is taken over (connecting to it is refused),
-  and the listener removes its file. A server for this user alone lets go of
+  left by a server that ended is taken over, and the listener removes its
+  file. The name is this user's one listener's by a lock (`flock`) on
+  `<name>.own-socket`, or `<name>.shared-socket` of one others may connect
+  to, in the user's own directory, held from before the socket is bound until
+  it is removed; so of several that bind at once one has it, and the others
+  AddressInUse. A server for this user alone lets go of
   a peer of another uid; a client asking so connects only to a server of its
   own uid (SO_PEERCRED, getpeereid). On Windows a named pipe
   `\\.\pipe\<name>`: duplex and overlapped, its first instance made with
@@ -4976,19 +5049,29 @@ that commits across every resource enlisted in it, or across none.
   `ISinglePhaseNotification` in one protocol: `prepare` votes `Prepared`
   or `ReadOnly`, or throws to roll back; then `commit`, `rollback` or
   `inDoubt`, which cannot fail, and are told shielded from the task's
-  cancellation, as a unit's undos run. `commitSinglePhase` (by default prepare,
-  then commit) is asked of a resource alone, and of the one durable
-  resource after the volatile ones have prepared, so a transaction of one
-  database is that database's own transaction (#117's connections enlist
-  so). Several durable resources go through both phases. Volatile ones are
-  prepared first, so what they do as they prepare is inside the durable
-  ones' work, and are told the outcome after them. A resource that throws
-  from `prepare` is rolled back with the rest; one that voted `ReadOnly`
-  hears no more.
+  cancellation, as a unit's undos run. They are rolled back the last
+  enlisted first, so two units of work in one transaction are undone in
+  that order too. `commitSinglePhase` (by default prepare, then commit) is
+  asked of the one durable resource, after the volatile ones have prepared,
+  so a transaction of one database is that database's own transaction
+  (#117's connections enlist so). Several durable resources go through both phases. Volatile ones are
+  prepared first, with the transaction current, and may enlist more as they
+  do, so what they write then is inside the durable ones' work, whether the
+  connection was enlisted before or not (#4182); the last of them having
+  voted, the transaction takes no more. They are told the outcome after the
+  durable ones. A resource that throws from `prepare` is rolled back with the
+  rest; one that voted `ReadOnly` hears no more.
 - **Timeouts are a scope's,** on the clock given (a `TestClock` in tests),
   monotonic otherwise: a timer task rolls the transaction back at the
   deadline, its resources told at once, though the work goes on, and the
-  scope's end checks again. The cause is the library's `TimeoutError`.
+  scope's end checks again. The time runs until the last resource has voted:
+  each prepares in a child task, and at the deadline the one asked is
+  canceled, no other is asked, those there are are told to roll back, and
+  the scope throws without waiting for that one, which is told so once it
+  answers (#4180). `rollback()` from another task does the same. The decision
+  to commit, or asking the only resource for a single phase of its own, a
+  database's COMMIT, is where the timeout stops: nothing can say after it
+  that the work was undone. The cause is the library's `TimeoutError`.
   There is no default timeout (.NET's is a minute), so a scope that asks
   for none starts no task; the default isolation is `ReadCommitted`, not
   .NET's `Serializable`, which deadlocks where most databases would not.
@@ -5030,7 +5113,8 @@ the query layer, `sable-db`, which no driver is part of.
   `DriverConnection` (runs a `Statement`, prepares, begins, commits and
   rolls back, savepoints, two-phase commit, `cancel()`, `ping()`,
   `reset()`, `close()`), `DriverResult` (columns, then rows of `DataValue`s one at a
-  time, then the count changed) and `DriverStatement` (a prepared one).
+  time, waited for by `next()` or, where the driver has read them already,
+  given at once by `nextRead()`, then the count changed) and `DriverStatement` (a prepared one).
   A program uses the library's classes over them, `Connection`,
   `DataTransaction`, `PreparedStatement`, `RowStream` and `DataSource`,
   which keep the state each driver would otherwise keep again: whether
@@ -5090,7 +5174,12 @@ the query layer, `sable-db`, which no driver is part of.
 - **Cancellation is the task's.** A statement checks for it before it
   starts; canceling the task while it runs calls the driver's `cancel()`
   from the canceling task (Npgsql's cancel request, SQLite's
-  `sqlite3_interrupt`), and the statement throws `CancellationError`. A
+  `sqlite3_interrupt`), and the statement throws `CancellationError`. Its
+  rows are part of it: a cancellation that falls between two of them, or as
+  the rest are skipped, calls `cancel()` too, before the driver closes them,
+  so that a statement is not read to its end for nobody. It is called once
+  for a statement, and the `Canceled` a close then throws says that the
+  statement has ended, so the connection is lent again. A
   rollback runs in a canceled task too. A command timeout is
   `withTimeout` around the work, not a property of each command.
 - **Transactions** are begun on a connection (`begin`, or `transaction {
@@ -5171,7 +5260,7 @@ drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
 | Provider factory, by name | `NpgsqlFactory` | `SqliteFactory` | `MySqlConnectorFactory` | `SqlClientFactory` | `DataDrivers.register`, `named` |
 | Server version | `PostgresVersion` | `ServerVersion` | `ServerVersion` | `ServerVersion` | `serverVersion` |
 | Non-query, rows affected | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `execute(_:)` → `DriverResult.rowsAffected` |
-| Reader, streamed | `NpgsqlDataReader` | `SqliteDataReader` (`sqlite3_step`) | `MySqlDataReader` | `SqlDataReader` | `DriverResult.next()` |
+| Reader, streamed | `NpgsqlDataReader` | `SqliteDataReader` (`sqlite3_step`) | `MySqlDataReader` | `SqlDataReader` | `DriverResult.next()`, `nextRead()` |
 | Column names and types | `GetName`, `GetDataTypeName` | the same | the same | the same | `DriverResult.columns` (`Column`) |
 | Positional parameters | `$1` | `?`, `?1` | `?` | (none) | `Parameter(_:)` |
 | Named parameters | `@p` (rewritten) | `@p`, `:p`, `$p` | `@p` | `@p` | `Parameter(_:_:)` |
@@ -5850,8 +5939,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   jitter and chaos draw from `withRandom`, so tests run on a `TestClock`
   with fixed numbers.
 - **HTTP.** `ResilienceHandler` is an `HttpHandler` in front of another,
-  each attempt sending the request's body from its start (a stream's is
-  sent once), responses let go closed; what the pipeline throws becomes an
+  each attempt sending the request's body from its start (a request with a
+  stream's goes through the pipeline once, its limits, timeouts and circuit
+  breaker holding as for any other), responses let go closed; what the pipeline throws becomes an
   `HttpError` (`Timeout`, `Canceled`, or `Rejected` with the strategy's
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
@@ -5916,12 +6006,36 @@ So are the fields that `secretHeaders` names, whatever their case, in the
 debug text of what names them: an `HttpRequest`, a `WebSocketOptions`, an
 `HttpClientOptions` or an `HttpClient` (#6479).
 
-The password of a `Url` is `***` too (#6478): in its debug text (`"\(url:?)"`,
-and that of what it is in, as a request, a proxy or a list of URLs), in a
-`UrlError`'s text and in the messages of the library that name a URL.
-`url.href`, and `"\(url)"`, are the whole address, with the password, and what
-is sent has not changed. `url.redacted` is the address for a log, and
-`Url.redact(text)` that of a text which may be no URL.
+A URL has one rule (#6478, #6516): `***` stands for all before the host's
+`@`, a user with no password too, as that is where some services take a
+token, and for the value of every parameter of its query and of its fragment.
+It is every parameter's, and not those of names that say a secret, as no list
+has them all (`sig`, `code`, `X-Amz-Signature`). The scheme, the host, the
+port, the path and the parameters' names stay, which is what an error is read
+for. So `https://t0ken@example.com:8443/a?page=2&key=x` is
+`https://***@example.com:8443/a?page=***&key=***`. `url.redacted` is that
+text, and `Url.redact(text)` that of a text which may be no URL, or of a
+request's target.
+
+It is a `Url`'s debug text (`"\(url:?)"`, and that of what it is in, as a
+request, a proxy or a list of URLs), a `UrlError`'s text, and what the
+messages of the library that name a URL have; and that of the target of an
+`HttpServerRequest`, an `Http1RequestHead` or an `OpenApiRequest`, of the
+query of a `RequestResource`, of the `Location`, `Content-Location` and
+`Referer` of an `HttpHeaders`, and of where a `CreatedResult`, an
+`ActionResult` or `AuthenticationProperties` leads. `url.href`, and
+`"\(url)"`, are the whole address, and what is sent has not changed.
+
+Shown on purpose: a path, whatever is in it (a webhook's address is a secret,
+and has no more to tell it by), a parameter that is only a name, a fragment
+with no parameters, the address of a `mailto`, and a `QueryItem`, which a
+program has taken out of its URL. The logs of requests
+(`HttpLoggingHandler`, `HttpLoggingMiddleware`, `RequestLoggingMiddleware`)
+have no query, not its names either, and the spans of requests `*` for it;
+`logQuery` and `recordsUrlQuery`, which are off, put it there whole.
+`DeveloperExceptionPageMiddleware` answers with the query to who sent it. A
+program that is started, and what `Process.open` opens, are named whole in a
+`ProcessError`.
 
 What holds credentials of its own hides them by the same rule (#6487):
 `BearerTokenHandler`, `BasicAuthHandler`, `DigestAuthHandler` and an
@@ -5929,6 +6043,17 @@ What holds credentials of its own hides them by the same rule (#6487):
 their address, a key or a token, and the value of every field given for that
 server are `***`; and `OtlpExporter`, `OpenTelemetryOptions`,
 `OtlpSignalOptions` and `JaegerRemoteSampler` likewise.
+
+The rest of the library follows (#6497): `***` stands for the password of
+`ZipOptions`, the metadata of `GrpcCallOptions`, the client's secret of
+`OpenIdConnectOptions`, an `AntiforgeryTokenSet`'s token, a `Session`'s
+identifier (and it names its values without them), the signature of a
+`JsonWebToken`, QUIC's stateless reset tokens, and the password and the
+variables of a `Command`; a `SentCode` says `<hidden>`, as Sable.Security
+does; and `ConfigurationValues` and `CommandLineConfigurationProvider` say
+`[redacted]`, as `Configuration.debugView` does. A key is a `SymmetricKey` or
+a private key, which say their size alone; a field that holds a secret as a
+text or as bytes has a debug text of its type's own.
 
 ### Typed fields, and what networking leaves out
 
@@ -7361,6 +7486,17 @@ What holds it together:
   `RawPtr`. Making a pointer is safe and using it is `unsafe`, and giving one
   to C is using it (S3225). A `CStr` safe code may read, so the closure lent
   one lets it go nowhere else (S3227, docs/02 §2.7).
+- **A field has an address and an offset**, both of a `FieldPath`, which a key
+  path written to a stored field is (#6504): `output.pointer(to:
+  \.events.frame)` is C's `&output->events.frame`, and
+  `MemoryLayout<wlr_output>.offset(of: \.events.frame)` its `offsetof`. The
+  offset is a constant of the layout the type has on the target, a struct of
+  `sable bindgen`'s as C has it, and nothing is read or made to find it. The
+  path goes through fields of structs and elements of tuples; what has no
+  address of its own — a computed or lazy property, a bit-field of a bound
+  struct, a weak reference, a field of a class or of a `@packed` struct — is an
+  error (S3682). A bound union's members are computed, all of them at its
+  start: `p.pointer(to: \.value).cast(to: F64.self)`.
 - **A function value is C's function and back.** `cFunction(f)` is the address
   of an entry of C's convention over `f`, which captures nothing (S3226): one
   in a program, whichever units and parts of units ask for it, as the linker
@@ -7604,7 +7740,8 @@ module with why: templates (`Ref<T>`, `std::function`), operators, pointers
 and references to numbers, function pointers, `void *`, unbound types, and
 subclassing a C++ class from Sable (a virtual method of Sable's). The shim and
 the headers must be compiled with the flags the library was built with.
-`CppBindgenTests` binds tests/cpp/shelf; examples/jolt-falling-boxes drops
+`tests/compiler/cli/cpp-bindgen-tests.sb` binds tests/cpp/shelf, compiles the
+module and its shim and runs a program on them; examples/jolt-falling-boxes drops
 boxes in Jolt Physics with nothing but its headers bound.
 
 ### Source layout

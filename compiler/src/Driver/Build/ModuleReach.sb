@@ -1,0 +1,117 @@
+module Main
+
+// Which modules of other packages a program is made of (docs/05 §5.4, "What
+// a program is made of", #6518): those its own package's files reach by
+// their imports, and by theirs in turn. The rest of a dependency is neither
+// checked, lowered, compiled nor linked for the program, and none of its
+// globals is set up as the program starts.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+struct ModuleReach {
+    /// Of a program's files, those that are compiled for it: 'isOwn''s, which
+    /// the program is, those that declare no module, and those of each module
+    /// one of these imports or names in full ('Shapes.area(2)' needs no
+    /// import), directly or through another such module. An import of a
+    /// platform's own ('#if os(...)') counts where the file is compiled for
+    /// it. Read off the files' first lines: one is parsed only where its text
+    /// has the name of a module nothing has imported.
+    static fn of(_ files: SourceFile[], isOwn: (SourceFile) -> Bool) -> Bool[] {
+        var declaring: Dictionary<String, Int[]> = [:]
+        var reached: Bool[] = []
+        var pending: Int[] = []
+        for (i, file) in files.enumerated() {
+            let name = file.header.moduleName
+            let starts = name == none || isOwn(file)
+            reached.append(starts)
+            if starts {
+                pending.append(i)
+            }
+
+            if let declared = name {
+                declaring[declared, default: []].append(i)
+            }
+        }
+
+        // The modules nothing reaches yet.
+        var left = Set<String>()
+        for (name, places) in declaring where places.contains(where: { !reached[$0] }) {
+            left.insert(name)
+        }
+
+        fn reach(_ name: String) {
+            if !left.remove(name) {
+                return
+            }
+
+            for i in declaring[name] ?? [] where !reached[i] {
+                reached[i] = true
+                pending.append(i)
+            }
+        }
+
+        // Every import first, and the names written in full only for what is
+        // left after them.
+        var looked: Int[] = []
+        var next = 0
+        while !left.isEmpty {
+            if let i = pending.popLast() {
+                looked.append(i)
+                for name in files[i].header.imports {
+                    reach(name)
+                }
+
+                continue
+            }
+
+            if next == looked.count {
+                break
+            }
+
+            for name in ModuleReach.named(files[looked[next]], of: left) {
+                reach(name)
+            }
+
+            next += 1
+        }
+
+        return reached
+    }
+
+    /// Those of the modules a file names in full, or by an alias of one above
+    /// them ('import Shapes as S', then 'S.Round.area(2)').
+    static fn named(_ file: SourceFile, of modules: Set<String>) -> String[] {
+        // A name may be written over two lines, or in backticks: its parts are
+        // looked for, the last first, as fewest files have it. A letter
+        // outside ASCII may be written in two ways, and only a token's name is
+        // in one: such a name is looked for in every file.
+        let text = file.text
+        let imports = file.header.imports
+        let asked = modules.filter({ name in
+            guard name.isAscii else {
+                return true
+            }
+
+            let parts = name.split(separator: '.')
+            return text.contains(parts[parts.count - 1]) && (parts.allSatisfy({ text.contains($0) }) || imports.contains(where: { name.hasPrefix($0 + ".") }))
+        })
+
+        if asked.isEmpty {
+            return []
+        }
+
+        var tokens: SyntaxToken[] = []
+        for token in file.root.descendantTokens() {
+            tokens.append(token)
+        }
+
+        let aliased = UnitFacts.of(file).aliased
+        let written = UnitFacts.dottedNames(tokens)
+        return asked.filter({ name in
+            aliased.contains(where: { name.hasPrefix($0 + ".") }) || written.contains(where: { $0 == name || $0.hasPrefix(name + ".") })
+        }).toArray()
+    }
+}

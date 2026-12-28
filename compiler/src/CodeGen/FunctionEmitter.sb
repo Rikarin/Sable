@@ -2040,7 +2040,7 @@ extension FunctionEmitter {
 
             let given = parameters[i]
             let slotName = builder.name(given, ".debug")
-            var declarations: (variable: LlvmMetadata?, steps: LlvmDebugStep[])[] = []
+            var declarations: (variable: LlvmMetadata?, steps: LlvmDebugStep[], at: LlvmMetadata)[] = []
             let pointee = (argument.type as? AddressType)?.pointee ?? argument.type
             if argument.type == .object, let frame = contextType(argument), frame.isCoroutineFrame {
                 // An async function's resume function is given its
@@ -2054,22 +2054,31 @@ extension FunctionEmitter {
                     }
 
                     let shown = FunctionEmitter.shownName(fieldName)
-                    let declared = frame.declaredAt[fieldName] ?? line
-                    if frame.declaredAt[fieldName] != none {
+                    let declaration = frame.declaredAt[fieldName]
+                    let declared = declaration?.line ?? line
+
+                    // A local is in the block it is declared in alone, as one with a slot is (allocStack).
+                    var holder = subprogram
+                    var at = entryLocation
+                    if let place = declaration {
                         info.declares(function.header, suffix, shown, declared)
+                        if place.scope > 0 {
+                            holder = scopeNode(place.scope)
+                            at = info.location(place.line, place.column, holder)
+                        }
                     }
 
                     // One whose type only metadata knows: its address is in the frame.
                     if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
                         let loaded = builder.atEntry { builder.load(.pointer, builder.advance(given, by: builder.integer(.i64, offset), .i8)) }
-                        declareDynamic(builder.name(given, ".\(offset).debug"), loaded, address.pointee, shown, subprogram, file, declared, 0, entryLocation)
+                        declareDynamic(builder.name(given, ".\(offset).debug"), loaded, address.pointee, shown, holder, file, declared, 0, at)
                         continue
                     }
 
                     if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
-                        declarations.append((variable: info.variable(shown, subprogram, file, declared, inner), steps: boxedIn(offset)))
+                        declarations.append((variable: info.variable(shown, holder, file, declared, inner), steps: boxedIn(offset), at: at))
                     } else {
-                        declarations.append((variable: info.variable(shown, subprogram, file, declared, fieldType), steps: field(offset)))
+                        declarations.append((variable: info.variable(shown, holder, file, declared, fieldType), steps: field(offset), at: at))
                     }
                 }
 
@@ -2088,17 +2097,17 @@ extension FunctionEmitter {
             } else if i < function.parameterNames.count, let inoutAddress = argument.type as? AddressType, inoutAddress.pointee is StructType || inoutAddress.pointee is ArrayType || inoutAddress.pointee is SliceType, SilType.mentionsOpaque(inoutAddress) {
                 // So is an inout parameter whose type's name has a type
                 // parameter in it, shown as the value.
-                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, inoutAddress.pointee, i + 1), steps: [.Dereference]))
+                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, inoutAddress.pointee, i + 1), steps: [.Dereference], at: entryLocation))
             } else if i < function.parameterNames.count && SilType.isInMemory(argument.type) {
                 // A value held in memory is given by its address.
-                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), steps: [.Dereference]))
+                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), steps: [.Dereference], at: entryLocation))
             } else if i < function.parameterNames.count {
-                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), steps: []))
+                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), steps: [], at: entryLocation))
             } else if argument.type == .object, let context = contextType(argument) {
                 if let boxed = LlvmEmitter.boxedType(context), !SilType.isIndirect(boxed) {
                     // A protocol witness's context is the box an
                     // existential keeps its value in: that value is its self.
-                    declarations.append((variable: info.variable("self", subprogram, file, line, boxed, i + 1), steps: field(LlvmEmitter.objectHeaderSize)))
+                    declarations.append((variable: info.variable("self", subprogram, file, line, boxed, i + 1), steps: field(LlvmEmitter.objectHeaderSize), at: entryLocation))
                 } else if context.name.hasSuffix("$context") {
                     // A closure's: what it captured, each by its own
                     // name, as if a local — through the box of one
@@ -2110,9 +2119,9 @@ extension FunctionEmitter {
                         }
 
                         if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
-                            declarations.append((variable: info.variable(fieldName, subprogram, file, line, inner), steps: boxedIn(offset)))
+                            declarations.append((variable: info.variable(fieldName, subprogram, file, line, inner), steps: boxedIn(offset), at: entryLocation))
                         } else {
-                            declarations.append((variable: info.variable(fieldName, subprogram, file, line, fieldType), steps: field(offset)))
+                            declarations.append((variable: info.variable(fieldName, subprogram, file, line, fieldType), steps: field(offset), at: entryLocation))
                         }
                     }
                 }
@@ -2127,10 +2136,9 @@ extension FunctionEmitter {
                 ? builder.slot(.pointer, as: slotName)
                 : builder.slot(LlvmEmitter.llvmType(argument.type), align: LlvmEmitter.storageAlign(argument.type), as: slotName)
             let held = value(argument)
-            let location = entryLocation
             builder.atEntry {
                 builder.store(held, slot)
-                for (variable, steps) in declarations {
+                for (variable, steps, location) in declarations {
                     builder.declareVariable(variable!, slot, steps, at: location)
                 }
             }
@@ -2169,6 +2177,15 @@ extension FunctionEmitter {
         }
 
         let object = kept(frameAddress, held, "captures")
+        if let boxed = LlvmEmitter.boxedType(context) {
+            // A protocol witness's: the value an existential keeps, its self.
+            if !SilType.isIndirect(boxed), let itself = info.variable("self", subprogram, file, line, boxed) {
+                builder.atEntry { builder.declareVariable(itself, object.slot, [.Dereference, .Offset(LlvmEmitter.objectHeaderSize)], at: location) }
+            }
+
+            return
+        }
+
         for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(context) {
             if DebugInfo.keepsItself(frame, fieldName, fieldType) {
                 continue

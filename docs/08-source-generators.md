@@ -141,9 +141,12 @@ A doc example's code is the body of a test function (`sable test --doc`), so
 what it declares is local, and a local declaration is given to no generator
 (S3093). A declaration with a generator's attribute that has its lines to
 itself in an example is the exception: it is lifted out of the example's
-test to the top level of the example's module, on the lines it was written
-on, and given to the declaration generators as a test file's would be. A
-package generator, run over the package's own files, is not given it, and
+test to the top level of a module, on the lines it was written on, and given
+to the declaration generators as a test file's would be. The example is then a
+module of its own, which imports the one documented: two examples may each
+declare an `Order`, and such an example sees what is `public` and what is
+`package`, as its reader does, where any other sees the module's internal
+declarations too. A package generator, run over the package's own files, is not given it, and
 is not run again for the examples.
 
 If two generators visible to one package share a name, that is an error
@@ -165,7 +168,7 @@ not the compiler's symbols:
 | Member | What it is |
 |---|---|
 | `keyword` | How it is declared: `"struct"`, `"class"`, `"actor"`, `"union"`, `"enum"`, `"protocol"` or `"fn"` |
-| `name` | Its name, as declared (`typeName` adds a type's generic parameters) |
+| `name` | Its name, as declared but for the backticks of a keyword, which `keywordEscaped()` puts back (`typeName` adds a type's generic parameters) |
 | `container` | For a nested type or a method, the type it is in, as `Outer.Inner`; otherwise `""` |
 | `moduleName` | The module of the file it is in |
 | `isPublic`, `isStatic` | Its modifiers |
@@ -341,7 +344,8 @@ checked the same way:
   without a seed, and no `Platform`: the machine that runs a generator is not
   the one its output is for. What hashes without a name for it, a
   dictionary's keys, does so with one seed while compiling, and a dictionary
-  and a set are gone through in the order they were filled. A runtime call
+  and a set are gone through in an order that is the same every time (that
+  of insertion, as long as nothing is removed). A runtime call
   that would ask the system for anything stops the run (S3231).
 - **No conditional compilation.** No `#if` in a generator file. Code that
   depends on the platform belongs in the generated output, behind its own

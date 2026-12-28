@@ -36,12 +36,13 @@ struct BindgenError: Error {
 /// How Bindgen binds, beyond the headers: 'sable bindgen''s flags
 /// (BindgenOptions).
 struct BindgenOptions {
-    /// Directories whose headers are bound too where the headers given
-    /// include them ('--bind-from'): an umbrella's, SDL's 'SDL.h'.
+    /// Headers, or directories of them, that are bound too where the
+    /// headers given include them ('--bind-from'): an umbrella's, SDL's
+    /// 'SDL.h', or one of those in a directory many libraries share.
     var bindFrom: String[] = []
 
-    /// Directories whose headers another module binds ('--import'): a type
-    /// the headers take from one of them is that module's, by the name it
+    /// Directories whose headers another module binds ('--import'), or one
+    /// such header: a type the headers take from one of them is that module's, by the name it
     /// binds it as ('Vulkan.VkInstance'), and is not declared again.
     var imports: BindgenImport[] = []
 
@@ -59,11 +60,33 @@ struct BindgenOptions {
     var bind: String[] = []
 }
 
-/// A module that binds the headers of a directory: '--import
+/// A module that binds the headers of a directory, or one header: '--import
 /// Vulkan=include/vulkan' (BindgenImport).
 struct BindgenImport {
     let importedModule: String
-    let directory: String
+    let place: String
+}
+
+/// Where headers are, as an option names it: a directory, of every header
+/// under it, or one header.
+struct HeaderPlace {
+    /// The header's full path, or the directory's, ending with a separator.
+    let path: String
+    let isDirectory: Bool
+
+    init(_ given: String) {
+        isDirectory = Directory.exists(given) || !File.exists(given)
+        path = isDirectory ? Bindgen.directoryRoot(given) : NativeBuild.fullPath(given)
+    }
+
+    /// Whether the header of this full path is there.
+    fn holds(_ header: String) -> Bool {
+        if !isDirectory {
+            return Bindgen.samePath(header, path)
+        }
+
+        return NativeTarget.host.platform == .Windows ? header.lowercased().hasPrefix(path.lowercased()) : header.hasPrefix(path)
+    }
 }
 
 /// A header bound: its full path and its text (Bindgen.Source).
@@ -143,6 +166,9 @@ struct BindgenTarget {
     /// on Arm's 64-bit targets but Apple's.
     let alignsUnnamed: Bool
 
+    /// What a C name's symbol starts with: macOS' '_', nothing elsewhere.
+    let symbolPrefix: String
+
     init(_ defined: [String: String]?) {
         let macros = defined ?? [:]
         let windows = defined == none ? NativeTarget.host.platform == .Windows : macros["_WIN32"] != none
@@ -151,6 +177,7 @@ struct BindgenTarget {
         microsoft = windows
         microsoftUnions = defined == none ? windows : macros["_MSC_VER"] != none
         alignsUnnamed = macros["__aarch64__"] != none && macros["__APPLE__"] == none
+        symbolPrefix = (macros["__USER_LABEL_PREFIX__"] ?? (defined == none && NativeTarget.host.platform == .MacOS ? "_" : "")).trimmed()
     }
 }
 
@@ -184,6 +211,9 @@ struct Probed {
 /// A function bound: for the dispatch tables (Bindgen.BoundFunction).
 struct BoundFunction {
     let name: String
+
+    /// What a library has it as: its name, but where C says another ('__asm__("open64")').
+    let symbol: String
     let sableName: String
     let parameters: (String, String)[]
     let result: String?
@@ -194,6 +224,9 @@ struct BoundFunction {
 final class BindgenContext {
     /// Every typedef clang saw, the header's and its includes': what each name stands for.
     var typedefs: [String: ClangNode] = [:]
+
+    /// The symbols C gives functions with '__asm__("name")', by the functions' names.
+    var labels: [String: String] = [:]
 
     /// The header's structs and unions, by clang's id, with their Sable names.
     var structs: [String: String] = [:]
@@ -212,6 +245,18 @@ final class BindgenContext {
 
     /// The header's records by id, as C spells their type for a probe.
     var cSpelling: [String: String] = [:]
+
+    /// The fields of a struct or union C gives no name ('union { int x; };'),
+    /// by id: the name each has in Sable. Their members are the outer's too.
+    var nameless: [String: String] = [:]
+
+    /// The records of those fields, by id: how C spells the type of the
+    /// record whose members theirs are, "" where it has no spelling.
+    var membersOf: [String: String] = [:]
+
+    /// Records with no name that clang's spelling does not tell apart, as a
+    /// macro declares each at the same place.
+    var alike: Set<String> = Set()
 
     /// The records packed, or aligned, their own way that are bound, by id.
     var ownLayouts: [String: OwnLayout] = [:]
@@ -284,6 +329,12 @@ final class BindgenContext {
 
     /// Every enum clang saw, named or not, by id.
     var enumDecls: [String: ClangNode] = [:]
+
+    /// The integers of those clang gives another width than an int's, by id, as C spells them.
+    var enumIntegers: [String: String] = [:]
+
+    /// Those of no name declared in a field of the headers', by id: how C spells their type.
+    var enumFields: [String: String] = [:]
 
     /// Those, by clang's spelling of their type: 'enum Heat', and of one of
     /// no name that a record's field declares, the field's type's.
@@ -394,7 +445,7 @@ struct Bindgen {
             sources.append(Bindgen.source(NativeBuild.fullPath(header)))
         }
 
-        for included in Bindgen.included(errors, options.bindFrom) {
+        for included in try Bindgen.included(errors, options.bindFrom, headers) {
             if !sources.contains(where: { Bindgen.samePath($0.path, included) }) {
                 sources.append(Bindgen.source(included))
             }
@@ -458,14 +509,11 @@ struct Bindgen {
     }
 
     /// The headers clang's '-H' says were included that are in one of the
-    /// directories, each after those it includes, as clang finishes reading
-    /// them: a macro naming another's is after it.
-    static fn included(_ listing: String, _ directories: String[]) -> String[] {
-        var roots: String[] = []
-        for directory in directories {
-            roots.append(Bindgen.directoryRoot(directory))
-        }
-
+    /// places '--bind-from' names, each after those it includes, as clang
+    /// finishes reading them: a macro naming another's is after it. A place
+    /// that none of them is in, nor a header given, is an error.
+    static fn included(_ listing: String, _ places: String[], _ headers: String[]) throws(BindgenError) -> String[] {
+        let roots = places.map { HeaderPlace($0) }
         var found: String[] = []
         var opened: (Int, String)[] = []
         for line in listing.split(separator: '\n') {
@@ -490,6 +538,16 @@ struct Bindgen {
             Bindgen.finish(opened.removeLast().1, roots, &found)
         }
 
+        var bound = found
+        bound.append(contentsOf: headers.map { NativeBuild.fullPath($0) })
+        for i in 0..<places.count {
+            if !bound.contains(where: { roots[i].holds($0) }) {
+                let there = File.exists(places[i]) || Directory.exists(places[i])
+                let why = !there ? "there is no such file or directory" : roots[i].isDirectory ? "'\(headers.joined(separator: "', '"))' includes no header from there" : "'\(headers.joined(separator: "', '"))' does not include it"
+                throw BindgenError("'--bind-from \(places[i])' matches nothing: \(why)")
+            }
+        }
+
         return found
     }
 
@@ -510,16 +568,8 @@ struct Bindgen {
         return path == "/" || path == "\\" || (path.utf8Count == 3 && path.utf8[1] == 0x3A)
     }
 
-    static fn finish(_ path: String, _ roots: String[], _ found: inout String[]) {
-        let windows = NativeTarget.host.platform == .Windows
-        var under = false
-        for root in roots {
-            if windows ? path.lowercased().hasPrefix(root.lowercased()) : path.hasPrefix(root) {
-                under = true
-            }
-        }
-
-        if under && !found.contains(where: { Bindgen.samePath($0, path) }) && File.exists(path) {
+    static fn finish(_ path: String, _ roots: HeaderPlace[], _ found: inout String[]) {
+        if roots.contains(where: { $0.holds(path) }) && !found.contains(where: { Bindgen.samePath($0, path) }) && File.exists(path) {
             found.append(path)
         }
     }
@@ -627,11 +677,39 @@ struct Bindgen {
 
     /// The structs and unions declared in the fields of the record, and in
     /// theirs: each a type of its own, named by its own name or, with none,
-    /// by the struct's and the field's ('WGPUNativeDisplayHandle_data').
+    /// by the struct's and the field's ('WGPUNativeDisplayHandle_data'). One
+    /// that is the type of no field is only declared there. A field with no
+    /// name either, whose members C has as the struct's, is 'anonymous'.
     static fn nestedRecords(_ record: ClangNode, _ outer: String, _ context: BindgenContext) {
         let parts = ClangJson.objects(record, "inner")
+        let outerId = ClangJson.id(record)
+        let outerSpelling = context.cSpelling[outerId] ?? context.membersOf[outerId] ?? ""
+        var members: Set<String> = Set()
+        for part in parts {
+            members.insert(Bindgen.nameOf(part))
+        }
+
+        for part in parts where ClangJson.kind(part) == "FieldDecl" && !Bindgen.isBitfield(part) && Bindgen.nameOf(part).isEmpty {
+            var name = "anonymous"
+            var count = 1
+            while !members.insert(name) {
+                count += 1
+                name = "anonymous\(count)"
+            }
+
+            context.nameless[ClangJson.id(part)] = name
+        }
+
         for p in 0..<parts.count {
             let tag = ClangJson.string(parts[p], "tagUsed")
+            if ClangJson.kind(parts[p]) == "EnumDecl" && Bindgen.nameOf(parts[p]).isEmpty && !outerSpelling.isEmpty,
+                let field = parts[(p + 1)...].first(where: { ClangJson.kind($0) == "FieldDecl" }) {
+                let (spelled, steps) = Bindgen.declaredType(Bindgen.strip(Bindgen.qualType(field)))
+                if spelled.hasPrefix("enum ("), let through = steps {
+                    context.enumFields[ClangJson.id(parts[p])] = Bindgen.fieldTypeProbe(outerSpelling, Bindgen.nameOf(field), through)
+                }
+            }
+
             if ClangJson.kind(parts[p]) != "RecordDecl" || !ClangJson.has(parts[p], "completeDefinition") || (tag != "struct" && tag != "union") {
                 continue
             }
@@ -645,27 +723,42 @@ struct Bindgen {
                 }
             }
 
-            guard let fieldNode = field, !ClangJson.has(fieldNode, "isImplicit"), let fieldName = ClangJson.string(fieldNode, "name"), !fieldName.isEmpty else {
-                continue
+            // The field may be an array of it, or a pointer to it or to a function that gives it.
+            let ownName = Bindgen.nameOf(parts[p])
+            let ownSpelling = Bindgen.tagSpelling(parts[p])
+            let (declared, steps) = Bindgen.declaredType(field.map { Bindgen.strip(Bindgen.qualType($0)) } ?? "")
+            var spelled = Bindgen.strip(declared)
+            var fieldName = ""
+            if ownName.isEmpty {
+                guard let fieldNode = field, spelled.contains(character: '(') else {
+                    continue
+                }
+
+                fieldName = context.nameless[ClangJson.id(fieldNode)] ?? Bindgen.nameOf(fieldNode)
+            } else {
+                // One of a name may be no field's, and is bound for itself.
+                spelled = ownSpelling
             }
 
-            // The field may be an array of it, or a pointer to it or to a function that gives it.
-            let (declared, steps) = Bindgen.declaredType(Bindgen.strip(Bindgen.qualType(fieldNode)))
-            let spelled = Bindgen.strip(declared)
-            let ownName = ClangJson.string(parts[p], "name") ?? ""
             let name = Bindgen.identifier(ownName.isEmpty ? "\(outer)_\(fieldName)" : ownName)
             let id = ClangJson.id(parts[p])
+            if let other = context.recordBySpelling[spelled], ClangJson.id(other) != id {
+                context.alike.insert(id)
+                context.alike.insert(ClangJson.id(other))
+            }
+
             context.structs[id] = name
             context.structByName[spelled] = name
             context.kinds[name] = tag == "union" ? .Union : .Struct
             context.records[id] = parts[p]
             context.recordBySpelling[spelled] = parts[p]
-            let outerId = ClangJson.id(record)
             if !ownName.isEmpty {
-                context.cSpelling[id] = (tag ?? "") + " " + ownName
-            } else if let outerSpelling = context.cSpelling[outerId], let through = steps {
+                context.cSpelling[id] = ownSpelling
+            } else if let fieldNode = field, context.nameless[ClangJson.id(fieldNode)] != none {
+                context.membersOf[id] = outerSpelling
+            } else if !outerSpelling.isEmpty, let through = steps {
                 // An element of the field's type, through each of its pointers and its arrays' dimensions.
-                context.cSpelling[id] = "__typeof__(((\(outerSpelling) *)0)->\(fieldName)\("[0]".repeated(through)))"
+                context.cSpelling[id] = Bindgen.fieldTypeProbe(outerSpelling, fieldName, through)
             }
 
             context.nested[outerId, default: []].append(parts[p])
@@ -708,12 +801,16 @@ struct Bindgen {
 
     /// The spelling of the integer an enum is fixed to ('enum Heat : long'),
     /// through every typedef, or is of for a constant past an unsigned int's
-    /// ('1ull << 40', but on Windows), as clang types its constants; none for
-    /// one that is C's int.
-    static fn fixedInteger(_ node: ClangNode) -> String? {
+    /// ('1ull << 40', but on Windows), as clang types its constants, or that
+    /// clang says it is as wide as (noteEnumWidths); none for one that is C's int.
+    static fn fixedInteger(_ node: ClangNode, _ context: BindgenContext) -> String? {
         let fixed = ClangJson.get(node, "fixedUnderlyingType")
         if let given = ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType") {
             return Bindgen.strip(given)
+        }
+
+        if let asked = context.enumIntegers[ClangJson.id(node)] {
+            return asked
         }
 
         for constant in ClangJson.objects(node, "inner") {
@@ -729,10 +826,77 @@ struct Bindgen {
         return none
     }
 
+    /// Asks clang how wide each enum is that no type fixes: a clang makes one
+    /// 64 bits wide where its constants do not fit in 32 ('{ A = -1, B =
+    /// 0xFFFFFFFFu }'), and less than 32 where it is packed ('-fshort-enums').
+    static fn noteEnumWidths(_ own: ClangNode[], _ context: BindgenContext, _ probe: (String[]) throws(BindgenError) -> [String: Probed]) throws(BindgenError) {
+        var asked: (id: String, c: String)[] = []
+        var ofHeaders: Set<String> = Set()
+        for (i, node) in own.enumerated() {
+            if ClangJson.kind(node) == "EnumDecl" && Bindgen.nameOf(node).isEmpty, let name = Bindgen.ownName(node, own, i) {
+                asked.append((id: ClangJson.id(node), c: name))
+            }
+
+            for each in Bindgen.enums(node) {
+                ofHeaders.insert(ClangJson.id(each))
+            }
+        }
+
+        // One in a field, by the field: its type, or what it is an array of.
+        for (id, c) in context.enumFields {
+            asked.append((id: id, c: c))
+        }
+
+        // One of a header only included is an int, but for what may make it none.
+        for (spelled, node) in context.enumBySpelling where !spelled.contains(character: '(') {
+            if ofHeaders.contains(ClangJson.id(node)) || Bindgen.mayBeNoInt(node) {
+                asked.append((id: ClangJson.id(node), c: spelled))
+            }
+        }
+
+        asked = asked.filter({ context.enumDecls[$0.id].map({ ClangJson.get($0, "fixedUnderlyingType") == none }) ?? false })
+
+        let probed = try probe(asked.flatMap({ ["sizeof(\($0.c))", "(\($0.c))-1 < 0"] }))
+        for (id, c) in asked {
+            let isSigned = probed["(\(c))-1 < 0"]?.bits == 1
+            let integer = match probed["sizeof(\(c))"]?.bits ?? 4 {
+                case 1  => "char"
+                case 2  => "short"
+                case 8  => context.target.longBytes == 8 ? "long" : "long long"
+                default => ""
+            }
+
+            if !integer.isEmpty {
+                context.enumIntegers[id] = isSigned ? (integer == "char" ? "signed char" : integer) : "unsigned " + integer
+            }
+        }
+    }
+
+    /// Whether an enum is packed, or has a constant that is no int's.
+    static fn mayBeNoInt(_ node: ClangNode) -> Bool {
+        return ClangJson.objects(node, "inner").contains(where: { part in
+            if ClangJson.kind(part) == "PackedAttr" {
+                return true
+            }
+
+            guard ClangJson.kind(part) == "EnumConstantDecl", let text = Bindgen.firstValue(part) else {
+                return false
+            }
+
+            return (try? I32.parse(text)) == none
+        })
+    }
+
+    /// The enum a declaration is, or those declared in the fields of the struct or union it is.
+    static fn enums(_ node: ClangNode) -> ClangNode[] {
+        let kind = ClangJson.kind(node)
+        return kind == "EnumDecl" ? [node] : kind == "RecordDecl" ? ClangJson.objects(node, "inner").flatMap({ Bindgen.enums($0) }) : []
+    }
+
     /// The Sable type of an enum's integer: the type it is fixed to
     /// ('enum Shade : NSInteger', a CLong), else C's int.
     static fn enumInteger(_ node: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> String {
-        guard let spelled = Bindgen.fixedInteger(node), let mapped = Bindgen.mapSpelling(spelled, context, unbindable, 0).sable else {
+        guard let spelled = Bindgen.fixedInteger(node, context), let mapped = Bindgen.mapSpelling(spelled, context, unbindable, 0).sable else {
             return "CInt"
         }
 
@@ -742,7 +906,7 @@ struct Bindgen {
 
     /// An enum's layout: its integer's.
     static fn enumLayout(_ node: ClangNode, _ context: BindgenContext, _ depth: Int) -> CLayout {
-        if let spelled = Bindgen.fixedInteger(node) {
+        if let spelled = Bindgen.fixedInteger(node, context) {
             let layout = Bindgen.layout(spelled, context, depth + 1)
             if layout.size > 0 {
                 return layout
@@ -1028,6 +1192,31 @@ struct Bindgen {
 
     /// Whether a field is a bit-field.
     static fn isBitfield(_ field: ClangNode) -> Bool => ClangJson.has(field, "isBitfield")
+
+    /// What a field is called in Sable: a name of its own where C gives it none.
+    static fn fieldName(_ field: ClangNode, _ context: BindgenContext) -> String {
+        return context.nameless[ClangJson.id(field)] ?? Bindgen.identifier(Bindgen.nameOf(field))
+    }
+
+    /// The struct or union a field with no name is.
+    static fn namelessRecord(_ field: ClangNode, _ context: BindgenContext) -> ClangNode? {
+        if context.nameless[ClangJson.id(field)] == none {
+            return none
+        }
+
+        let spelled = Bindgen.strip(Bindgen.qualType(field))
+        if let nested = context.recordBySpelling[spelled] {
+            return nested
+        }
+
+        for (_, record) in context.records {
+            if Bindgen.tagSpelling(record) == spelled {
+                return record
+            }
+        }
+
+        return none
+    }
 
     /// A node's name, "" for none.
     static fn nameOf(_ node: ClangNode) -> String => ClangJson.string(node, "name") ?? ""

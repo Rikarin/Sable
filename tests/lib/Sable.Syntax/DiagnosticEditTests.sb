@@ -1,0 +1,243 @@
+module DiagnosticEditTests
+
+// A node's own diagnostics through edits of what is in it: each stays on the
+// text it is on.
+
+import CalcSupport
+import CalcSyntax
+import Sable.Diagnostics
+import Sable.Syntax
+import Sable.Testing
+
+let odd = DiagnosticDescriptor("E1", "Odd", "odd", "Syntax", .Warning)
+
+fn on(_ start: Int, _ length: Int) -> SyntaxDiagnostic {
+    return SyntaxDiagnostic(odd, TextSpan(start: start, length: length))
+}
+
+fn number(_ text: String, _ space: String = "") -> GreenNode {
+    return .token(CalcKind.Number.raw, text, leading: space.isEmpty ? [] : [.trivia(CalcKind.Space.raw, space)])
+}
+
+fn spans(_ node: SyntaxNode) -> String[] {
+    return node.green.ownDiagnostics.map({ "\($0.span.start)+\($0.span.length)" })
+}
+
+@test
+fn aNodesDiagnosticMovesWithTheTextBeforeIt() {
+    let green = GreenNode.node(20, [number("1"), number("2")], diagnostics: [on(1, 1), on(0, 1), on(0, 2), on(2, 0)])
+    let root = SyntaxNode(green)
+    let made = root.replacing(tokens: [root.firstToken!], with: { (_, _) in number("1", "  ") })
+    assertEqual(made.fullText, "  12")
+    assertEqual(spans(made), ["3+1", "2+1", "2+2", "4+0"])
+    // The same by another slot, and by the trees above the edit.
+    assertEqual(spans(SyntaxNode(green.replacing(slot: 0, with: number("1", "  ")))), ["3+1", "2+1", "2+2", "4+0"])
+    let outer = SyntaxNode(.node(21, [number("0"), .node(22, [number("1")]), number("2")], diagnostics: [on(0, 1), on(1, 1), on(2, 1)]))
+    let inner = outer.childNode(1)!.replacing(with: .node(22, [number("1", " "), number("5")]))
+    assertEqual(inner.root.fullText, "0 152")
+    assertEqual(spans(inner.root), ["0+1", "2+2", "4+1"])
+}
+
+@test
+fn aDiagnosticOfTextThatIsGoneIsWhereItWas() {
+    let items = GreenNode.list([number("1"), number("22"), number("3")]).adding(diagnostics: [on(0, 1), on(1, 2), on(2, 2), on(3, 1), on(0, 4)])
+    let root = SyntaxNode(.node(20, [items], diagnostics: [on(1, 2)]))
+    let list = root.childNode(0)!
+    let two = list.childToken(1)!
+    let without = root.replacing(tokens: [two], with: { (_, _) in none })
+    assertEqual(without.fullText, "13")
+    assertEqual(spans(without.childNode(0)!), ["0+1", "1+0", "1+1", "1+1", "0+2"])
+    assertEqual(spans(without), ["1+0"])
+    // On what is in its place.
+    let other = root.replacing(tokens: [two], with: { (_, _) in number("456", " ") })
+    assertEqual(other.fullText, "1 4563")
+    assertEqual(spans(other.childNode(0)!), ["0+1", "2+3", "2+4", "5+1", "0+6"])
+    // And of a slot left empty.
+    let green = GreenNode.node(20, [number("1"), number("2"), number("3")], diagnostics: [on(1, 1), on(2, 1)])
+    assertEqual(spans(SyntaxNode(green.replacing(slot: 1, with: none))), ["1+0", "1+1"])
+    assertEqual(spans(SyntaxNode(green.withSlots([green.slot(0), green.slot(1)]))), ["1+1", "2+0"])
+}
+
+@test
+fn aTriviaTreesDiagnosticMovesToo() {
+    let tree = GreenNode.node(30, [number("#"), number("doc")], diagnostics: [on(1, 3)])
+    let doc = GreenNode.trivia(CalcKind.Comment.raw, structure: tree).adding(diagnostics: [on(1, 3)])
+    let root = SyntaxNode(.node(20, [.token(1, "x", leading: [doc]), number("2")], diagnostics: [on(1, 3), on(5, 1)]))
+    let word = root.descendantTokens(intoTrivia: true).first(where: { $0.text == "#" })!
+    let made = root.replacing(tokens: [word], with: { (_, _) in number("#", "   ") })
+    assertEqual(made.fullText, "   #docx2")
+    assertEqual(spans(made), ["4+3", "8+1"])
+    let piece = made.descendantTrivia().first(where: { $0.structure != none })!
+    assertEqual(piece.green.ownDiagnostics[0].span, TextSpan(start: 4, length: 3))
+    assertEqual(spans(piece.structure!), ["4+3"])
+}
+
+// The program with every token marked with its number, and on every node a
+// diagnostic for each token in it.
+fn marked(_ text: String) -> SyntaxNode {
+    let parsed = CalcParser.parse(text).root
+    var number = 0
+    let numbered = parsed.replacing(tokens: parsed.descendantTokens().toArray(), with: { (_, token) in
+        number += 1
+        return token.withAnnotations([SyntaxAnnotation("Number", "\(number)")])
+    })
+
+    return numbered.replacing(nodes: numbered.descendantNodesAndSelf().toArray(), with: { (_, made) in
+        made.adding(diagnostics: SyntaxNode(made).descendantTokens().map({ token in
+            SyntaxDiagnostic(odd, token.span, [token.green.annotations[0].data])
+        }).toArray())
+    })
+}
+
+// Every diagnostic is on its token's text, where that is still in the node,
+// and otherwise within the node. Of a separator that is there twice, an item
+// put in having a copy, either may be meant.
+fn check(_ root: SyntaxNode, _ what: String, _ doubled: inout [String: Bool]) {
+    for node in root.descendantNodesAndSelf() {
+        if node.green.ownDiagnostics.isEmpty {
+            continue
+        }
+
+        var places: [String: TextSpan] = [:]
+        for token in node.descendantTokens() {
+            if let mark = token.green.annotations.first {
+                doubled[mark.data] = (doubled[mark.data] ?? false) || places[mark.data] != none
+                places[mark.data] = TextSpan(start: token.span.start - node.position, length: token.span.length)
+            }
+        }
+
+        for diagnostic in node.green.ownDiagnostics {
+            let span = diagnostic.span
+            require(span.start >= 0 && span.end <= node.green.width, "\(what): \(span) in '\(node.fullText)'")
+            // One of no text, as of the end of the file, stays after what is
+            // before it.
+            if let place = places[diagnostic.arguments[0]], !place.isEmpty && !(doubled[diagnostic.arguments[0]] ?? false) {
+                require(place == span, "\(what): \(span) is not \(place) from \(node.position) in '\(root.fullText)'")
+            }
+        }
+    }
+}
+
+struct Thinner: CalcRewriter {
+    let seed: Int
+    var seen: Int = 0
+
+    mutating fn visit(_ node: LiteralSyntax) -> GreenNode? {
+        seen += 1
+        return ((seed >> (seen % 16)) & 1) == 1 && node.node.parent!.isList ? none : node.node.green
+    }
+
+    mutating fn visit(_ node: PrintSyntax) -> GreenNode? {
+        seen += 1
+        return ((seed >> (seen % 16)) & 1) == 1 ? none : rewriteChildren(node.node)
+    }
+}
+
+struct Spacer: CalcRewriter {
+    let seed: Int
+    var seen: Int = 0
+
+    mutating fn rewrite(token: SyntaxToken) -> GreenNode? {
+        seen += 1
+        return ((seed >> (seen % 16)) & 1) == 1 ? spaced(token.green) : token.green
+    }
+}
+
+struct Loose: SyntaxLayout {
+    var spaceKind: U16 => CalcKind.Space.raw
+    var lineBreakKind: U16 => CalcKind.Space.raw
+
+    fn isWhitespace(_ kind: U16) -> Bool {
+        return kind == CalcKind.Space.raw
+    }
+
+    fn endsLine(_ kind: U16) -> Bool {
+        return kind == CalcKind.Comment.raw
+    }
+
+    fn spacing(between previous: SyntaxToken, and next: SyntaxToken) -> SyntaxSpacing {
+        return previous.kind == CalcKind.Semicolon.raw ? .Line : .Space
+    }
+}
+
+fn spaced(_ token: GreenNode) -> GreenNode {
+    var leading = token.leadingTrivia
+    leading.append(.trivia(CalcKind.Space.raw, "   "))
+    return token.withTrivia(leading: leading, trailing: [])
+}
+
+@test
+fn diagnosticsStayOnTheirTextThroughAnyEdits() {
+    let edits = Gen.number(in: 0...9).zip(Gen.number(in: 0...65535)).array(count: 1...5)
+    let nine = LiteralSyntax.make(value: number("9", " "))
+    let comma = GreenNode.token(CalcKind.Comma.raw, ",")
+    forAll(CalcText.statements(), edits, cases: 400) { statements, edits in
+        var root = marked(statements.joined(separator: ""))
+        var doubled: [String: Bool] = [:]
+        check(root, "as made", &doubled)
+        for (kind, pick) in edits {
+            // Some of what there is, by the bits of the number.
+            fn chosen<T>(_ all: T[]) -> T[] {
+                return all.enumerated().filter({ (i, _) in ((pick >> (i % 16)) & 1) == 1 }).map({ (_, each) in each }).toArray()
+            }
+
+            let nodes = root.descendantNodes().filter({ !$0.isList }).toArray()
+            let items = nodes.filter({ $0.parent!.isList })
+            let values = nodes.filter({ ExpressionSyntax.cast($0) != none })
+            let keeping = [SyntaxRemoveOptions.None, .LeadingTrivia, .ExteriorTrivia][pick % 3]
+            match kind {
+                case 0 => root = root.removing(chosen(items), keeping: keeping)
+                case 1 => {
+                    if !items.isEmpty {
+                        let item = items[pick % items.count]
+                        let isValue = ExpressionSyntax.cast(item) != none
+                        let new = isValue ? nine : PrintSyntax.make(value: nine)
+                        let separator = isValue ? comma : none
+                        root = pick % 2 == 0 ? root.inserting([new], before: item, separator: separator) : root.inserting([new], after: item, separator: separator)
+                    }
+                }
+                case 2 => root = root.replacing(tokens: chosen(root.descendantTokens().toArray()), with: { (_, made) in spaced(made) })
+                case 3 => root = root.replacing(nodes: chosen(values), with: { (_, made) in GroupSyntax.make(inner: made) })
+                case 4 => root = root.replacing(nodes: chosen(values), with: { (_, _) in nine })
+                case 5 => {
+                    // All at once: taken out, put in others, replaced, and
+                    // what is in them too.
+                    var turn = 0
+                    root = root.replacing(nodes: chosen(nodes), with: { (old, made) in
+                        turn += 1
+                        if old.parent!.isList && turn % 3 == 0 {
+                            return none
+                        }
+
+                        if ExpressionSyntax.cast(old) == none {
+                            return made
+                        }
+
+                        return turn % 3 == 1 ? GroupSyntax.make(inner: made) : turn % 2 == 0 ? nine : made.withAnnotations([SyntaxAnnotation("Seen")])
+                    })
+                }
+                case 6 => root = root.replacing(trivia: chosen(root.descendantTrivia().toArray()), with: { pick % 5 == 0 ? none : .trivia($0.kind, $0.text + $0.text) })
+                case 7 => {
+                    if pick % 2 == 0 {
+                        var thinner = Thinner { seed: pick }
+                        root = thinner.rewritten(root)
+                    } else {
+                        var spacer = Spacer { seed: pick }
+                        root = spacer.rewritten(root)
+                    }
+                }
+                case 8 => {
+                    // Asked of a node in the tree: those above it follow.
+                    if !nodes.isEmpty {
+                        let node = nodes[pick % nodes.count]
+                        let inner = node.descendantNodes().filter({ $0.parent!.isList }).toArray()
+                        root = pick % 2 == 0 ? node.removing(chosen(inner)).root : node.replacing(tokens: chosen(node.descendantTokens().toArray()), with: { (_, made) in spaced(made) }).root
+                    }
+                }
+                default => root = root.normalizingWhitespace(Loose())
+            }
+
+            check(root, "edit \(kind) of \(pick)", &doubled)
+        }
+    }
+}

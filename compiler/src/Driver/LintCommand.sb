@@ -134,7 +134,11 @@ struct LintCommand {
 
         var trees: SourceFile[] = []
         for file in files {
-            trees.append(LintCommand.parse(file, file, target))
+            do {
+                trees.append(try LintCommand.parse(file, file, target))
+            } catch {
+                return PackageCommand.report(error)
+            }
         }
 
         guard let outcome = LintCommand.lint(LintProgram(files: trees, linted: trees), LintConfiguration.`default`.with(levels), target) else {
@@ -201,8 +205,10 @@ struct LintCommand {
         let graph = try PackageBuilder.resolve(workspace, request)
         var found = 0
         var failed = 0
-        for member in try PackageBuilder.selected(workspace, request.packageNames) {
-            guard let (reported, errors) = try LintCommand.lintMember(workspace, graph, member, levels) else {
+        let selected = MemberChecks.dependenciesFirst(graph, try PackageBuilder.selected(workspace, request.packageNames))
+        let checks = MemberChecks(graph, selected)
+        for member in selected {
+            guard let (reported, errors) = try LintCommand.lintMember(workspace, graph, member, levels, checks) else {
                 return 1
             }
 
@@ -243,7 +249,7 @@ struct LintCommand {
     /// what its programs have in common and keeps what it says
     /// (PackageBuilder.checkMember); none, having said so, when it does not
     /// compile.
-    static fn lintMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[]) throws(PackageError) -> (Int, Int)? {
+    static fn lintMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ checks: MemberChecks) throws(PackageError) -> (Int, Int)? {
         graph.reads = PackageReads()
         let generated = PackageLints.generated(graph, member)
         if !PackageLints.reportGenerated(generated) {
@@ -251,7 +257,8 @@ struct LintCommand {
             return none
         }
 
-        let checked = try PackageBuilder.checkMember(workspace, graph, member, generated.library ?? .nothing, none, tests: generated.tests, levels: levels)
+        let checked = try PackageBuilder.checkMember(workspace, graph, member, generated.library ?? .nothing, none, tests: generated.tests, levels: levels, before: checks.before(member.name))
+        checks.checked(member.name, checked.library)
         let failing = Set(checked.errors)
         var failed = 0
         for lint in checked.lints {
@@ -321,8 +328,8 @@ struct LintCommand {
     /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,
     /// for 'target' (the host when none) with no symbol defined, named as
     /// given, in its directory, which what it '#embed's is found from (#805).
-    static fn parse(_ path: String, _ name: String, _ target: NativeTarget? = none) -> SourceFile {
-        return SourceFile(name, .parse(Library.source(path), LintCommand.options(target)), directory: Path.directory(NativeBuild.fullPath(path)))
+    static fn parse(_ path: String, _ name: String, _ target: NativeTarget? = none) throws(PackageError) -> SourceFile {
+        return SourceFile(name, .parse(try Library.source(path, named: name), LintCommand.options(target)), directory: Path.directory(NativeBuild.fullPath(path)))
     }
 
     /// The program compiled with what the library's generators write for
@@ -476,12 +483,18 @@ struct FixCommand {
             }
 
             byName[name] = file
+            if Library.sourceSaid(file) == none {
+                return 1
+            }
         }
 
         return LintFixer.run({
             var trees: SourceFile[] = []
             for name in names {
-                trees.append(LintCommand.parse(byName[name]!, name, request.target))
+                // Read above: one gone since has nothing to fix.
+                if let tree = try? LintCommand.parse(byName[name]!, name, request.target) {
+                    trees.append(tree)
+                }
             }
 
             return LintProgram(files: trees, linted: trees)

@@ -30,6 +30,7 @@ in a suffix saying what kind of thing it is:
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    String?         -> String?$some           $some (the String, null for none)
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
                                               cases, values the payload never has); a union or an optional of an enum may be too,
                                               and a union of an empty case, the null, and one that holds a String or an object
@@ -104,13 +105,12 @@ VALUE_LIMIT = 256
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
 
-# What the types of Sable.Collections are called, and which of them are
-# structs: the others are classes, whose objects say what they are.
+# What the types of Sable.Collections are called: each is a struct.
 COLLECTIONS = "Sable.Collections."
-STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(BitSet|(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
+STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(BitSet|(Set|Deque|SmallVec|PriorityQueue|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
 # What an optional of what has elements is called, under its count shown with
 # them as that is: 'Int[]?', '[String: Int]?', 'Set<Int>?'.
-OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"
+OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|Deque|SmallVec|PriorityQueue|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"
 
 
 
@@ -1183,7 +1183,7 @@ def _value_depth(valobj):
 
 
 class ObjectProvider(object):
-    """An object's fields, as its dynamic class has them, then [strong], its reference count; a collection's elements."""
+    """An object's fields, as its dynamic class has them, then [strong], its reference count."""
 
     def get_type_name(self):
         return _type_name(self.valobj)
@@ -1201,10 +1201,6 @@ class ObjectProvider(object):
         dynamic = _metadata_name(process, address)
         info = _object_info(process, address)
         if dynamic is None or info is None:
-            return False
-        collection = _collection(self.valobj)
-        if collection is not None:
-            self.children = collection.children()
             return False
         reference = self.valobj
         made = False
@@ -1498,12 +1494,6 @@ class Collection(object):
 def _collection(valobj):
     """What a value holds that is one of the collections; None for any other."""
     name = _canonical_name(valobj)
-    if name.endswith("$ref"):
-        address = _object_address(valobj)
-        name = _metadata_name(valobj.GetProcess(), address) if address else None
-        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
-        reference = _reference_of_type(valobj, "collection", address) if read is not None else None
-        return read(_object_body(reference)) if reference is not None else None
     read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
     return read(_raw(valobj)) if read is not None else None
 
@@ -1661,9 +1651,6 @@ def object_summary(valobj, internal_dict):
     name = _metadata_name(process, address)
     if name is None or _object_info(process, address) is None:
         return "<invalid object at 0x%x>" % address
-    collection = _collection(raw)
-    if collection is not None:
-        return collection.summary()
     # The metadata names a generic class's instance as its symbols do,
     # Box$of$String; its type is named as Sable writes it.
     sbtype = _find_type(valobj.GetTarget(), name)
@@ -2048,13 +2035,13 @@ def tuple_summary(valobj, internal_dict):
 
 
 def some_summary(valobj, internal_dict):
-    """An optional String from a PDB, 'String?$some': none, or the string."""
+    """An optional String, 'String?$some': none, or the string."""
     held = _raw(valobj).GetChildMemberWithName("$some")
     return "none" if held.GetValueAsUnsigned(0) == 0 else string_summary(held, internal_dict)
 
 
 class SomeProvider(object):
-    """An optional String from a PDB: named 'String?', with no children of its own."""
+    """An optional String: named 'String?', with no children of its own."""
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj

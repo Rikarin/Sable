@@ -6,6 +6,7 @@ module MockTests
 // Run with
 //     tools/stdlib-coverage.sh Sable.Testing
 
+import Sable.Concurrency
 import Sable.Testing
 
 @derive(Debug, Equatable)
@@ -283,14 +284,94 @@ fn aMocksTypesAreWrittenWhole() {
     })
 
     expectThrows(PaymentError.Limit(3)) { _ = try any.parser()("abc") }
+    let changed = Mutex(0)
     wires.on.watch().does { arguments in
         arguments.0(1)
-        arguments.1(&n)
+        var given = 0
+        arguments.1(&given)
+        let now = given
+        changed.withLock { $0 = now }
     }
 
     any.watch({ _n in }, by: { $0 = 7 })
-    assertEqual(n, 7)
+    assertEqual(changed.withLock { $0 }, 7)
     expect(any.all().isEmpty)
+}
+
+// #4167: a tuple's labels and the type a closure throws were left out.
+@mockable
+protocol Pairing {
+    fn pair() -> (name: String, age: Int)
+    fn put(_ p: (name: String, age: Int))
+    fn run(_ body: @escaping () throws(PaymentError) -> Void)
+}
+
+@test
+fn aMockHasATuplesLabelsAndAClosuresError() {
+    let mock = MockPairing()
+    let any: any Pairing = mock
+    mock.on.pair().returns((name: "Ada", age: 36))
+    assertEqual(any.pair().name, "Ada")
+    any.put((name: "Bo", age: 7))
+    mock.on.put(.matching { $0.age == 7 }).verify(.once)
+    let thrown = Mutex<PaymentError?>(none)
+    mock.on.run().does { body in
+        do {
+            try body()
+        } catch {
+            thrown.withLock { $0 = error }
+        }
+    }
+
+    any.run {
+        throw .Limit(4)
+    }
+
+    assertEqual(thrown.withLock { $0 }, PaymentError.Limit(4))
+}
+
+// Names the mock has for itself.
+@mockable
+protocol Owned {
+    var owner: String { get }
+    var on: Bool { get }
+    var member0: Int { get set }
+    var member0Set: Int { get }
+    var name: String { get set }
+    fn setName(_ value: String)
+    var title: String { get set }
+    fn setTitle(_ value: Int)
+    var setSize: Int { get }
+    var size: Int { get set }
+    fn recorder() -> Int
+    fn move(owner: String, on: Int)
+}
+
+// #4165: the generated file did not compile.
+@test
+fn aMocksOwnNamesAreNoneOfTheProtocols() {
+    let mock = MockOwned()
+    var any: any Owned = mock
+    mock.on_.owner.returns("Ada")
+    mock.on_.on.returns(true)
+    mock.on_.member0.returns(3)
+    mock.on_.member0Set.returns(4)
+    mock.on_.recorder().returns(5)
+    expect(any.owner == "Ada" && any.on)
+    assertEqual([any.member0, any.member0Set, any.recorder()], [3, 4, 5])
+    any.name = "a"
+    any.setName("b")
+    mock.on_.setName_(.equal("a")).verify(.once)
+    mock.on_.setName("b").verify(.once)
+    mock.on_.setName("a").verify(.never)
+    any.title = "c"
+    any.setTitle(6)
+    mock.on_.setTitle(Matcher<String>.equal("c")).verify(.once)
+    mock.on_.setTitle(6).verify(.once)
+    any.size = 7
+    mock.on_.setSize_(.equal(7)).verify(.once)
+    any.move(owner: "x", on: 1)
+    mock.on_.move(owner: "x", on: 1).verify(.once)
 }
 
 protocol Source<T, Failure: Error> {
@@ -402,4 +483,55 @@ fn whatIsMadeOfEquatableTypesIsGivenByValue() {
     expect(mock.find(none) == 6)
     expect(mock.count(of: [1, 2], in: none) == 7)
     mock.on.find(none).verify(.once)
+}
+
+@mockable
+protocol Shelves: Sendable {
+    fn read(_ key: Int) -> Int
+}
+
+// A matcher is the test's code: it may ask the member it is of what it was
+// called with, and call it (#4152).
+@test
+fn aMatcherMayAskAndCallItsMock() {
+    let mock = MockShelves()
+    mock.on.read(.any).returns(1)
+    mock.on.read(.matching("the first") { _ in mock.on.read(.any).arguments.count <= 1 }).returns(2)
+    expect(mock.read(5) == 2)
+    expect(mock.read(6) == 1)
+    mock.on.read(.matching("what 7 is told") { key in key == 8 && mock.read(7) == 1 }).returns(3)
+    expect(mock.read(8) == 3)
+    expect(mock.on.read(.any).arguments == [5, 6, 8, 7])
+}
+
+// Several tasks may call a mock at once: each call is kept, and answered
+// once (#4153).
+@test
+async fn aMockIsCalledByManyTasks() {
+    let mock = MockShelves()
+    let ran = Atomic(0)
+    let first = Atomic(0)
+    mock.on.read(.any).does { key in
+        ran.add(1)
+        return key
+    }
+
+    mock.on.read(.matching("odd") { $0 % 2 == 1 }).returns(-1).returns(-2)
+    await withTaskGroup(of: Void.self) { group in
+        for _ in 0..<8 {
+            group.spawn {
+                for i in 0..<500 {
+                    if mock.read(i) == -1 {
+                        first.add(1)
+                    }
+                }
+            }
+        }
+
+        while await group.next() != none { }
+    }
+
+    expect(ran.load() == 2000 && first.load() == 1)
+    expect(mock.on.read(.any).arguments.count == 4000)
+    mock.on.read(3).verify(.exactly(8))
 }

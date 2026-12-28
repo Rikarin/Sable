@@ -135,7 +135,7 @@ struct DocExamples {
                     text.append("#else\n@test(skip: \"\(why)\") fn \(name)() {}\n#endif\n")
                 }
 
-                files.append(contentsOf: DocExamples.lifting(text.build(), name, tree, conditioned: condition != none))
+                files.append(contentsOf: DocExamples.lifting(text.build(), name, moduleName, tree, conditioned: condition != none))
             }
         }
 
@@ -149,15 +149,19 @@ struct DocExamples {
     /// declaration is lifted out where its lines are its own, and its
     /// attribute is one of a generator the file can see. 'conditioned':
     /// whether the example is under an '#if' of the systems it is for.
-    static fn lifting(_ text: String, _ name: String, _ tree: SourceFile, conditioned: Bool) -> SourceFile[] {
+    ///
+    /// The two are a module of the example's own, 'App.doc_order_1' in 'App',
+    /// which imports the one documented: what one example declares is apart
+    /// from the others' and from the module's own (#6508).
+    static fn lifting(_ text: String, _ name: String, _ moduleName: String, _ tree: SourceFile, conditioned: Bool) -> SourceFile[] {
         let example = SourceFile(tree.path, .parse(text, tree.options), packageName: tree.packageName, workspace: tree.workspace)
         guard let unit = CompilationUnitSyntax.cast(example.root) else {
             return [example]
         }
 
         var generators = tree.options.generatorAttributes
-        for (moduleName, types, _) in Compilation.libraryGeneratorAttributes() {
-            if unit.imports.contains(where: { $0.name.node.text.trimmed() == moduleName }) {
+        for (imported, types, _) in Compilation.libraryGeneratorAttributes() {
+            if unit.imports.contains(where: { $0.name.node.text.trimmed() == imported }) {
                 for attribute in types {
                     generators.insert(attribute)
                 }
@@ -165,7 +169,7 @@ struct DocExamples {
         }
 
         var block: BlockSyntax? = none
-        if generators.contains(where: { text.contains("@\($0)") }) {
+        if generators.contains(where: { text.contains($0) }) {
             for node in unit.node.descendantNodes() {
                 if let function = FunctionDeclarationSyntax.cast(node), function.identifier.name == name, let body = function.body {
                     block = body
@@ -216,8 +220,13 @@ struct DocExamples {
         let kept = TextBuilder()
         let moved = TextBuilder()
         var condition = conditioned
+        let importing = unit.imports.contains(where: { $0.name.node.text.trimmed() == moduleName }) ? "" : " import \(moduleName)"
         for line in 1...lines.lineCount {
-            let written = lines.lineText(line)
+            var written = lines.lineText(line)
+            if line == 1 {
+                written = "module \(moduleName).\(name)\(importing)" + String(written.dropFirst("module \(moduleName)".count))
+            }
+
             let ending = line < lines.lineCount ? "\n" : ""
             kept.append(lifted.contains(line) ? ending : written + ending)
             if line == 1 {
@@ -402,6 +411,11 @@ extension DocExamples {
         for name in names {
             let pkg = graph.packages[name]!
             if let generatorSet = GeneratorSet.load(name, pkg.pkg.directory, { PackageGenerators.fileName(graph, pkg, $0) }) {
+                if let problem = generatorSet.unread.first {
+                    _ = PackageCommand.report(problem)
+                    return none
+                }
+
                 visible.append(generatorSet)
             }
         }

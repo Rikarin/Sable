@@ -267,3 +267,69 @@ fn aCallerCanceledWhileItsCallGoesOnIsNotTimedOut() async {
     expect(outcome.error is CancellationError, "\(outcome)")
     expect(events.text.isEmpty)
 }
+
+// #4173: on the monotonic clock the runtime's timer does the waiting. What
+// waits here waits for that alone, however long it takes, or not at all.
+@test
+fn aTimeoutOnTheMonotonicClockStopsTheCall() async {
+    let events = EventLog()
+    let discarded = Mutex<String[]>([])
+    let pipeline = ResiliencePipelineBuilder<String>()
+        .addTimeout(.milliseconds(1))
+        .onEvent(events.add)
+        .onDiscard { value in
+            discarded.withLock { $0.append(value) }
+        }
+        .build()
+
+    let never = Channel<Int>()
+    let late = await pipeline.executeOutcome {
+        _ = await never.receive()
+        return "late"
+    }
+
+    expect((late.error as? TimeoutError)?.duration == .milliseconds(1))
+    expect(await pipeline.executeOutcome {
+        _ = await never.receive()
+        throw Broken.Down
+    }.error is TimeoutError)
+
+    expect(discarded.withLock { $0 } == ["late"])
+    expect(events.text == "Timeout.OnTimeout 1ms, Timeout.OnTimeout 1ms", events.text)
+}
+
+@test
+fn aCallWithinItsTimeoutOnTheMonotonicClockIsItsOwn() async {
+    let events = EventLog()
+    let discarded = Atomic(0)
+    let pipeline = ResiliencePipelineBuilder<Int[]>()
+        .addTimeout(.hours(1))
+        .addTimeout(.hours(1))
+        .onEvent(events.add)
+        .onDiscard { _ in _ = discarded.add(1) }
+        .build()
+    expect(try! await pipeline.execute { [1, 2] } == [1, 2])
+    expect(await pipeline.executeOutcome {
+        throw Broken.Down
+    }.error is Broken)
+
+    let own = await pipeline.executeOutcome {
+        throw TimeoutError(.seconds(1))
+    }
+
+    expect((own.error as? TimeoutError)?.duration == .seconds(1))
+    let never = Channel<Int>()
+    let begun = Promise<Bool, Never>()
+    let task = Task.spawn {
+        await pipeline.executeOutcome {
+            begun.succeed(true)
+            _ = await never.receive()
+            return [3]
+        }
+    }
+
+    _ = await begun.value()
+    task.cancel()
+    expect(await task.value.error is CancellationError)
+    expect(discarded.load() == 1 && events.text == "", events.text)
+}

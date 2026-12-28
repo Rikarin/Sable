@@ -1,0 +1,530 @@
+//@ requires: clang
+// 'sable bindgen' of headers as C libraries write them, each binding compiled and run with the
+// library, whose own sizes and offsets it is held to.
+//=== one-header-of-a-directory-others-share-is-bound-and-libcs-structs-where-needed
+//@ steps
+// #6505: 'sys/list.h' lies beside headers of other libraries, so it is named itself; 'struct
+// timespec' is <time.h>'s, bound since a struct holds it. What is pointed at alone stays opaque.
+sable bindgen all.h --module Lib -o src/lib.sb --bind-from inc --bind-from sys/list.h -- -Iinc -Isys | -
+file src/lib.sb | grep ^public (struct|enum|alias|let|unsafe fn|fn)|^// |^//   
+$ {python} -I native.py
+sable run -q
+//--- all.h
+#include <lib/item.h>
+//--- inc/lib/item.h
+#include <list.h>
+#include <other.h>
+#include <time.h>
+struct item { struct list link; int n; struct other *other; };
+struct stamped { struct timespec when; int id; };
+typedef struct outer_pair pair_t;
+int use(struct item *i, struct stamped *s);
+long long seconds(const struct timespec *when);
+struct timespec later(struct timespec when, int by);
+int sum(const outer_t *given, const named_t many[2]);
+//--- sys/list.h
+#pragma once
+struct list { struct list *prev, *next; };
+#define LIST_LIMIT 12
+//--- sys/other.h
+#pragma once
+#define OTHER_LIMIT 13
+struct other { int hidden; };
+struct outer_inner { short low; enum { OUTER_ONE = 1 } kind; };
+typedef struct { char tag; struct outer_inner inner[2]; union { int whole; float real; } value; } outer_t;
+typedef struct named { long long wide; } named_t;
+struct outer_pair { int a, b; };
+int other_function(void);
+//--- lib.c
+#include "all.h"
+int use(struct item *i, struct stamped *s) { return i->n + (i->link.next == &i->link) * 100 + (int)s->when.tv_sec + s->id; }
+long long seconds(const struct timespec *when) { return when->tv_sec * 1000 + when->tv_nsec / 1000000; }
+struct timespec later(struct timespec when, int by) { when.tv_sec += by; return when; }
+int sum(const outer_t *given, const named_t many[2]) { return given->tag + given->inner[1].low + given->value.whole + (int)many[1].wide; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-Iinc", "-Isys", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn main() {
+    var one = item(n: 5)
+    var stamp = stamped(when: timespec(tv_sec: 20, tv_nsec: 5_000_000), id: 3)
+    Memory.withPointer(to: &one) { i in
+        unsafe {
+            let link = i.pointer(to: \.link)
+            link.store(list(prev: link, next: link))
+            print(Memory.withPointer(to: &stamp) { s in
+                unsafe {
+                    print(seconds(s.pointer(to: \.when)))
+                    return use(i, s)
+                }
+            })
+        }
+    }
+
+    print(later(stamp.when, 4).tv_sec)
+    var given = outer_t(tag: 1, value: outer_t_value(whole: 30))
+    given.inner[1].low = 200
+    var many: named_t[2] = [named_t(wide: 0), named_t(wide: 4000)]
+    Memory.withPointer(to: &given) { g in
+        Memory.withPointer(to: &many) { m in
+            unsafe { print(sum(g, m.cast(to: named_t.self))) }
+        }
+    }
+}
+//=== bind-from-what-nothing-is-included-from-is-an-error
+//@ steps
+// #6505: a misspelled directory or header, or one that is not included, bound nothing in silence.
+sable bindgen all.h --module M --bind-from misspelled -- -Isys
+sable bindgen all.h --module M --bind-from sys/lost.h -- -Isys
+sable bindgen all.h --module M --bind-from sys/other.h -- -Isys
+sable bindgen all.h --module M --bind-from empty -- -Isys
+sable bindgen all.h sys/list.h --module M --bind-from sys/list.h -o m.sb -- -Isys | -
+//--- all.h
+#include <list.h>
+//--- sys/list.h
+#pragma once
+struct list { struct list *prev, *next; };
+//--- sys/other.h
+struct other { int hidden; };
+//--- empty/README
+No header.
+//=== one-header-may-be-another-modules
+//@ steps
+// '--import' names one header as '--bind-from' does.
+sable bindgen sys/list.h --module Lists -o src/lists.sb | -
+sable bindgen item.h --module Items --import Lists=sys/list.h -o src/items.sb -- -Isys | -
+file src/items.sb | grep .
+sable run -q
+//--- item.h
+#include <list.h>
+#include <other.h>
+struct item { struct list link; struct other held; };
+//--- sys/list.h
+struct list { struct list *prev, *next; };
+//--- sys/other.h
+struct other { int hidden; };
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module Main
+
+import Items
+import Lists
+
+fn main() {
+    let made = item(link: list(), held: other(hidden: 4))
+    print("\(made.link.next.isNull) \(made.held.hidden)")
+}
+//=== the-members-of-a-struct-or-union-with-no-name-are-the-outer-ones
+//@ steps
+// #3246: C11's nameless members were no field's, so the whole struct was left out. Sizes, offsets
+// and values are C's: a union, a struct, one in the other, more than one, after a bit-field, under
+// a '#pragma pack' that changes nothing, and in a header only included. One declared with its name
+// and no field is a member to Microsoft's compilers alone.
+sable bindgen shapes.h --module Shapes -o linux.sb -- -I. --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep public (var|struct)|^//   
+sable check --target x86_64-unknown-linux-gnu linux.sb | -
+sable bindgen alone.h --module Alone -o windows.sb -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep public (var|struct)
+sable bindgen alone.h --module Alone -o windows.sb -- --target=x86_64-unknown-linux-gnu | -
+file windows.sb | grep public (var|struct)
+sable bindgen shapes.h --module Shapes -o src/shapes.sb -- -I. | -
+$ {python} -I native.py
+sable run -q
+//--- inner.h
+struct included { char tag; union { short low; double real; }; };
+//--- alone.h
+struct Named { struct Declared { int q; } *at; struct Alone { long long w; }; struct Alone after; };
+//--- shapes.h
+#include <stddef.h>
+#include "inner.h"
+struct A { int k; union { int x; float y; }; int z; };
+struct B { int k; struct { int x; float y; }; int z; };
+struct Aligned { char k; struct { char a; double b; }; char z; };
+union Vector { struct { float x, y; union { float z; int bits; }; }; float all[3]; };
+struct Two { char tag; union { int one; char first; }; struct { short in; void *there; }; int anonymous3; };
+struct Bits { unsigned on : 3; union { unsigned char low; unsigned short both; struct { unsigned mode : 4, level : 12; }; }; int last; };
+#pragma pack(push, 8)
+struct Marked { char tag; union { int i; double d; }; int last; };
+#pragma pack(pop)
+#pragma pack(push, 1)
+struct Tight { char tag; union { int i; double d; }; int last; };
+#pragma pack(pop)
+struct Long { int first; union { long double wide; int narrow; }; };
+#define PAIR(a, b) struct { int a; } a##_; struct { double b; } b##_;
+struct FromMacro { PAIR(p, q) int last; };
+struct Holds { char c; struct included in; union Vector v; };
+size_t shape(int which);
+int read_a(const struct A *a);
+int read_two(const struct Two *t);
+void set_bits(struct Bits *b);
+float length(const union Vector *v);
+int by_value(struct A a);
+struct A given(int x);
+//--- shapes.c
+#include "shapes.h"
+#define SIZE(n, T, m) case n: return sizeof(T) * 1000 + offsetof(T, m);
+size_t shape(int which) {
+    switch (which) {
+    SIZE(0, struct A, z)
+    SIZE(1, struct B, z)
+    SIZE(2, struct Aligned, b)
+    SIZE(3, union Vector, bits)
+    SIZE(4, struct Two, there)
+    SIZE(5, struct Bits, last)
+    SIZE(6, struct Marked, d)
+    SIZE(7, struct Holds, v)
+    SIZE(8, struct included, real)
+    }
+    return 0;
+}
+int read_a(const struct A *a) { return a->k * 100 + a->x * 10 + a->z; }
+int read_two(const struct Two *t) { return t->one + t->in + (t->there == t) * 1000 + t->anonymous3; }
+void set_bits(struct Bits *b) { b->on = 5; b->mode = 9; b->level = 300; b->last = 4; }
+float length(const union Vector *v) { return v->x + v->y * 10 + v->z * 100; }
+int by_value(struct A a) { return a.k * 100 + a.x * 10 + a.z; }
+struct A given(int x) { struct A a = { .k = 5, .x = x, .z = 6 }; return a; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "shapes.c", "-o", "shapes.o"], check=True)
+made = "c/shapes_c.lib" if os.name == "nt" else "c/libshapes_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "shapes.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("shapes_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+import Shapes
+
+fn hold<T, F>(_ which: CInt, _ field: FieldPath<T, F>) {
+    let ours = MemoryLayout<T>.size * 1000 + MemoryLayout<T>.offset(of: field)
+    print("\(which): \(ours as CSize == shape(which) ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, \A.z)
+    hold(1, \B.z)
+    hold(2, \Aligned.anonymous.b)
+    hold(4, \Two.anonymous2.there)
+    hold(5, \Bits.last)
+    hold(7, \Holds.v)
+    print("\(MemoryLayout<Vector>.size) \(MemoryLayout<Marked>.size) \(MemoryLayout<included>.size)")
+
+    var a = A(k: 1, z: 3)
+    a.x = 2
+    unsafe { print(Memory.withPointer(to: &a) { p in unsafe { return read_a(p) } }) }
+    a.y = 1.0
+    print("\(a.x) \(a.z)")
+    var b = B()
+    b.x = 4
+    b.y = 2.5
+    print("\(b.anonymous.x) \(b.y)")
+
+    var two = Two(anonymous3: 7)
+    two.one = 20
+    two.in_ = 300
+    print(Memory.withPointer(to: &two) { p in
+        unsafe {
+            p.pointer(to: \.anonymous2.there).store(p.cast(to: Opaque.self))
+            return read_two(p)
+        }
+    })
+    var bits = Bits()
+    Memory.withPointer(to: &bits) { p in unsafe { set_bits(p) } }
+    print("\(bits.on) \(bits.mode) \(bits.level) \(bits.last)")
+    bits.level = 5
+    print("\(bits.mode) \(bits.level) \(bits.low)")
+
+    var vector = Vector(all: [1.0, 2.0, 0.0])
+    vector.z = 3.0
+    let sum = Memory.withPointer(to: &vector) { p in unsafe { return length(p) } }
+    print("\(sum) \(vector.all[2]) \(vector.anonymous.bits)")
+    a.x = 9
+    print("\(by_value(a)) \(given(8).x) \(given(8).z)")
+}
+//=== an-enum-is-as-wide-as-clang-makes-it
+//@ steps
+// #2879: an enum whose constants need more than an int was an int, and the struct that holds it
+// too small. C says each size, by the target; on Windows every enum is an int, whose constants
+// keep their low bits.
+sable bindgen mix.h --module Mix -o linux.sb -- --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep public (struct|enum|let|var|static)|^    \w+ = 
+sable check --target x86_64-unknown-linux-gnu linux.sb | -
+sable bindgen mix.h --module Mix -o mac.sb -- --target=arm64-apple-macosx14 | -
+$ {python} -I same.py
+sable bindgen mix.h --module Mix -o windows.sb -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep public (struct|enum|let|var|static)|^    \w+ = 
+sable check windows.sb | -
+sable bindgen mix.h --module Mix -o src/mix.sb | -
+$ {python} -I native.py
+sable run -q
+//--- mix.h
+#include <stddef.h>
+enum Mixed { MIXED_NONE = -1, MIXED_ALL = 0xFFFFFFFFu };
+struct Holds { enum Mixed what; int after; };
+typedef enum { BIG_ONE = 1, BIG_TWO = 0x100000000LL } Big;
+enum Top { TOP_ALL = 0xFFFFFFFFFFFFFFFFull, TOP_ONE = 1 };
+enum __attribute__((packed)) Tiny { TINY_A, TINY_B = 200 };
+enum __attribute__((packed)) Short { SHORT_A = -2, SHORT_B = 200 };
+enum WideFlagBits { WIDE_LOW = 1, WIDE_HIGH = 0x200000000LL };
+enum { LOOSE_LOW = -5, LOOSE_HIGH = 0xFFFFFFFEu };
+struct All { char c; Big big; enum Top top; enum Tiny tiny; enum Short narrow; char d; enum { IN_A = -1, IN_B = 0xFFFFFFFFu } in[2]; char last; };
+struct Plain { enum Small { SMALL_A, SMALL_B = 0x7FFFFFFF } small; enum Unsigned { UNSIGNED_TOP = 0x80000001u } top; char last; };
+size_t shape(int which);
+enum Mixed pass(enum Mixed m, struct Holds h);
+//--- mix.c
+#include "mix.h"
+size_t shape(int which) {
+    switch (which) {
+    case 0: return sizeof(struct Holds) * 1000 + offsetof(struct Holds, after);
+    case 1: return sizeof(struct All) * 1000 + offsetof(struct All, last);
+    case 2: return sizeof(struct Plain) * 1000 + offsetof(struct Plain, last);
+    }
+    return 0;
+}
+enum Mixed pass(enum Mixed m, struct Holds h) { return h.after == 7 ? h.what : m; }
+//--- same.py
+# macOS' are Linux'.
+print("the same" if open("linux.sb", encoding="utf-8").read() == open("mac.sb", encoding="utf-8").read() else "not the same")
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "mix.c", "-o", "mix.o"], check=True)
+made = "c/mix_c.lib" if os.name == "nt" else "c/libmix_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "mix.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("mix_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Mix
+import Sable.Interop
+
+fn hold<T, F>(_ which: CInt, _ field: FieldPath<T, F>) {
+    let ours = MemoryLayout<T>.size * 1000 + MemoryLayout<T>.offset(of: field)
+    print("\(which): \(ours as CSize == shape(which) ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, \Holds.after)
+    hold(1, \All.last)
+    hold(2, \Plain.last)
+    let given = Holds(what: .MIXED_ALL, after: 7)
+    print("\(pass(.MIXED_NONE, given) == .MIXED_ALL) \(pass(.MIXED_NONE, Holds(what: .MIXED_ALL, after: 1)) == .MIXED_NONE)")
+}
+//=== a-function-that-does-not-return-is-bound-and-one-of-another-convention-said
+//@ steps
+// #2880: an attribute clang spells in a function's type was taken for its parameters.
+sable bindgen ends.h --module Ends -o ends.sb -- --target=x86_64-pc-windows-msvc | -
+file ends.sb | grep .
+sable check ends.sb | -
+sable bindgen ends.h --module Ends -o ends.sb -- --target=x86_64-unknown-linux-gnu | -
+file ends.sb | grep .
+sable check ends.sb | -
+//--- ends.h
+void die(int code) __attribute__((noreturn));
+_Noreturn void die2(int code);
+__attribute__((noreturn)) void die3(void);
+typedef void (*Fatal)(int) __attribute__((noreturn));
+typedef int Step(int);
+typedef int Fast(int) __attribute__((vectorcall));
+struct hooks { Fatal fatal; void (*end)(int, const char *) __attribute__((noreturn)); int (__vectorcall *fast)(float); int (__attribute__((ms_abi)) *efi)(int); int (__stdcall *std)(int); };
+int __vectorcall vec(float a, float b);
+__attribute__((ms_abi)) int efi(int a, int b);
+__attribute__((sysv_abi)) int unix_(int a, int b);
+int __attribute__((preserve_most)) keeps(int a);
+Step a_step;
+void each(Step *step, Fast *fast, Fatal fatal);
+int (*gives(int which))(int);
+int keeps_given(int (*kept)(int) __attribute__((preserve_most)), int (*given)(float) __attribute__((vectorcall)));
+struct Table;
+typedef const struct Table *Env;
+struct Table { void (*stop)(Env *env, int code) __attribute__((noreturn)); int (__vectorcall *quick)(Env *env, float x); };
+//=== a-typedef-of-void-is-no-result
+//@ steps
+// #2881: 'VOID' was written as the result, 'void', which is no type; of a function, of a function
+// pointer, of an interface table's function and of a message.
+sable bindgen none.h --module Nothing -o src/none.sb | -
+file src/none.sb | grep fn 
+$ {python} -I native.py
+sable run -q
+sable bindgen --objc none.m.h --module Sent -o sent.sb | -
+file sent.sb | grep unsafe fn|: unsafe |-> void
+sable check sent.sb | -
+//--- none.h
+typedef void VOID;
+typedef VOID GLvoid;
+extern int naps;
+VOID nap(unsigned ms);
+const GLvoid *place(GLvoid);
+struct Table;
+typedef const struct Table *Env;
+struct Table { GLvoid (*nap)(Env *env, int ms); int (*total)(Env *env); };
+Env *the_env(void);
+typedef VOID (*Napper)(unsigned);
+Napper napper(void);
+//--- none.m.h
+typedef void VOID;
+@interface Thing
+- (VOID)rest:(int)ms;
+@end
+//--- none.c
+#include "none.h"
+static int napped;
+VOID nap(unsigned ms) { napped += ms; }
+const GLvoid *place(GLvoid) { return &napped; }
+static GLvoid table_nap(Env *env, int ms) { napped += ms * 100; }
+static int table_total(Env *env) { return napped; }
+static const struct Table table = { table_nap, table_total };
+static Env env = &table;
+Env *the_env(void) { return &env; }
+Napper napper(void) { return nap; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "none.c", "-o", "none.o"], check=True)
+made = "c/none_c.lib" if os.name == "nt" else "c/libnone_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "none.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("none_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Nothing
+import Sable.Interop
+
+fn main() {
+    nap(3)
+    let env = the_env()
+    unsafe {
+        env.nap(2)
+        napper().function()(4)
+        print(env.total())
+    }
+}
+//=== a-function-with-a-symbol-of-its-own-is-bound-by-it
+//@ steps
+// #2882: '__asm__("name")' says which symbol a function is, of any of its declarations; one named
+// alone was linked by its C name, which nothing defines. On macOS a symbol starts with '_', which
+// Sable's names leave out as C's do.
+sable bindgen label.h --module Label -o src/label.sb | -
+file src/label.sb | grep extern|fn |^//   
+sable bindgen label.h --module Label --dynamic Labels -o dynamic.sb | -
+file dynamic.sb | grep symbol\(|find\(loader
+sable check dynamic.sb | -
+sable bindgen mac.h --module Mac -o mac.sb -- --target=arm64-apple-macosx14 | -
+file mac.sb | grep extern|fn |^//   
+$ {python} -I native.py
+sable run -q
+//--- label.h
+#ifdef __APPLE__
+#define LABEL(name) __asm__("_" name)
+#else
+#define LABEL(name) __asm__(name)
+#endif
+int plain(int x) LABEL("renamed_symbol");
+int normal(int x);
+int late(int x);
+int late(int x) LABEL("late_symbol");
+int is(int x) LABEL("is_symbol");
+int same(int x) LABEL("same");
+//--- mac.h
+int opened(int x) __asm__("_opened$INODE64");
+int normal(int x);
+int bare(int x) __asm__("bare_symbol");
+//--- label.c
+int renamed_symbol(int x) { return x + 1; }
+int normal(int x) { return x + 2; }
+int late_symbol(int x) { return x + 3; }
+int is_symbol(int x) { return x + 4; }
+int same(int x) { return x + 5; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-c", "label.c", "-o", "label.o"], check=True)
+made = "c/label_c.lib" if os.name == "nt" else "c/liblabel_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "label.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("label_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Label
+
+fn main() {
+    print("\(plain(10)) \(normal(10)) \(late(10)) \(is_(10)) \(same(10))")
+}
+//=== an-enum-declared-in-a-field-is-bound-with-its-constants
+//@ steps
+// #2883: C has the constants of an enum declared in a struct's field as it has any other's.
+sable bindgen dev.h --module Dev -o src/dev.sb | -
+file src/dev.sb | grep .
+sable run -q
+//--- dev.h
+struct dev {
+    enum { DEV_OFF, DEV_ON = 7 } state;
+    enum Mode { MODE_R, MODE_W } mode;
+    union { enum Deep { DEEP_ONE = 1 } deep; int n; } in;
+    union { enum { NAMELESS_TWO = 2 } two; int three; };
+    enum { LIST_A, LIST_B } list[3];
+};
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module Main
+
+import Dev
+
+fn main() {
+    var made = dev(state: DEV_ON, mode: .MODE_W)
+    made.in_.deep = .DEEP_ONE
+    made.two = NAMELESS_TWO
+    made.list[1] = LIST_B
+    print("\(made.state) \(made.mode.rawValue) \(made.in_.n) \(made.three) \(made.list[1]) \(MemoryLayout<dev>.size)")
+}

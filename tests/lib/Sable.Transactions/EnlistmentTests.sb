@@ -135,7 +135,7 @@ fn aVolatileResourceThatCannotPrepareRollsEveryOneBack() async {
 
     assertEqual(error?.cause as? Failure, Failure("cache cannot prepare"))
     assertEqual(require(error).description(), "the transaction was rolled back: cache cannot prepare")
-    assertEqual(journal.text, "reader:prepare cache:prepare cache:rollback db:rollback")
+    assertEqual(journal.text, "reader:prepare cache:prepare db:rollback cache:rollback")
 }
 
 @test
@@ -149,7 +149,7 @@ fn aDurableResourceThatCannotPrepareRollsEveryOneBack() async {
     let error = await expectThrows(TransactionError.self) { try await transaction.commit() }
     assertEqual(error?.cause as? Failure, Failure("queue cannot prepare"))
     assertEqual(transaction.status, .Aborted)
-    assertEqual(journal.text, "cache:prepare orders:prepare queue:prepare cache:rollback orders:rollback queue:rollback audit:rollback")
+    assertEqual(journal.text, "cache:prepare orders:prepare queue:prepare audit:rollback queue:rollback orders:rollback cache:rollback")
 }
 
 @test
@@ -291,7 +291,7 @@ fn anOutcomeIsToldUncanceled() async {
         [(Heeding("a", refused), .Durable), (Heeding("b", refused, gate: gate, ending: .Aborts), .Durable)]
     }
 
-    assertEqual(refused.text, "a:rollback b:rollback")
+    assertEqual(refused.text, "b:rollback a:rollback")
 
     // By the default single phase too.
     let alone = Journal()
@@ -307,4 +307,124 @@ fn aSinglePhasesOutcomeIsToldUncanceled(_ ending: SinglePhase, _ told: String) a
     let journal = Journal()
     await commitCanceled { gate in [(Heeding("v", journal), .Volatile), (HeedingAlone(gate, ending), .Durable)] }
     assertEqual(journal.text, told)
+}
+
+// Enlists another as it prepares, and notes whether the transaction is
+// current as it does.
+@immutable
+final class Enlisting: TransactionResource {
+    let journal: Journal
+    let next: Recorder
+    let durability: ResourceDurability
+
+    init(_ journal: Journal, _ next: Recorder, _ durability: ResourceDurability) {
+        self.journal = journal
+        self.next = next
+        self.durability = durability
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        guard let transaction = Transaction.current else {
+            journal.add("none")
+            return .Prepared
+        }
+
+        try transaction.enlist(next, durability: durability)
+        journal.add("enlisted")
+        return .Prepared
+    }
+
+    fn commit() async { journal.add("e:commit") }
+
+    fn rollback() async { journal.add("e:rollback") }
+}
+
+/// What a volatile resource enlists as it prepares takes part, volatile or
+/// durable (#4182); a durable one asked after finds the transaction closed.
+@test
+fn aVolatileResourceEnlistsMoreAsItPrepares() async throws {
+    for (durability, expected) in [
+        (ResourceDurability.Volatile, "enlisted n:prepare db:prepare db:commit e:commit n:commit"),
+        (.Durable, "enlisted db:prepare n:prepare db:commit n:commit e:commit"),
+    ] {
+        let journal = Journal()
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Recorder("db", journal), durability: .Durable)
+            try transaction.enlist(Enlisting(journal, Recorder("n", journal), durability))
+        }
+
+        assertEqual(journal.text, expected)
+    }
+
+    // By hand: the volatile one has it current, the durable one has not, nor
+    // does it take what it is given then.
+    let journal = Journal()
+    let transaction = Transaction()
+    try transaction.enlist(Enlisting(journal, Recorder("n", journal), .Volatile))
+    try transaction.enlist(Enlisting(journal, Recorder("never", journal), .Volatile), durability: .Durable)
+    try transaction.enlist(Closed(transaction, journal), durability: .Durable)
+    try await transaction.commit()
+    assertEqual(journal.text, "enlisted n:prepare none closed e:commit e:commit n:commit")
+}
+
+// Tries to enlist, though it is durable.
+@immutable
+final class Closed: TransactionResource {
+    let transaction: Transaction
+    let journal: Journal
+
+    init(_ transaction: Transaction, _ journal: Journal) {
+        self.transaction = transaction
+        self.journal = journal
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        do {
+            try transaction.enlist(Recorder("late", journal))
+        } catch {
+            journal.add("closed")
+        }
+
+        return .ReadOnly
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
+}
+
+/// Committing again from a resource that prepares is refused.
+@test
+fn aTransactionBeingCommittedIsNotCommittedAgain() async throws {
+    let transaction = Transaction()
+    let again = Again(transaction)
+    try transaction.enlist(again)
+    try await transaction.commit()
+    expect(again.isRefused.load())
+}
+
+@immutable
+final class Again: TransactionResource {
+    let transaction: Transaction
+    let isRefused: Atomic<Bool>
+
+    init(_ transaction: Transaction) {
+        self.transaction = transaction
+        isRefused = Atomic(false)
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        do {
+            try await transaction.commit()
+        } catch {
+            isRefused.store(true)
+        }
+
+        return .Prepared
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
 }

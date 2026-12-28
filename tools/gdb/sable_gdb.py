@@ -24,6 +24,7 @@ it is:
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    String?         -> String?$some           $some (the String, null for none)
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
                                               cases, values the payload never has); a union or an optional of an enum may be too,
                                               and a union of an empty case, the null, and one that holds a String or an object
@@ -77,10 +78,9 @@ VALUE_LIMIT = 256
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = r"^Sable\.Core\.Dictionary<.*>$"
 
-# What the types of Sable.Collections are called, and which of them are
-# structs: the others are classes, whose objects say what they are.
+# What the types of Sable.Collections are called: each is a struct.
 COLLECTIONS = "Sable.Collections."
-STRUCT_COLLECTIONS = r"^Sable\.Collections\.(BitSet|(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
+STRUCT_COLLECTIONS = r"^Sable\.Collections\.(BitSet|(Set|Deque|SmallVec|PriorityQueue|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
 
 
 # ---------------------------------------------------------------------------
@@ -560,9 +560,17 @@ class StringPrinter(_Printer):
         if text is None:
             address = _unsigned(self.value)
             if address == 0:
-                return "none" if (self.value.type.name or "").endswith("?") else "<null>"
+                return "<null>"
             return "<invalid string at 0x%x>" % address
         return _quote(text)
+
+
+class SomePrinter(_Printer):
+    """An optional String: none, or the string."""
+
+    def to_string(self):
+        held = self.value["$some"]
+        return "none" if _unsigned(held) == 0 else StringPrinter(held).to_string()
 
 
 class CharPrinter(_Printer):
@@ -909,12 +917,6 @@ class Collection(object):
 def _collection(value):
     """What a value holds that is one of the collections; None for any other."""
     name = _canonical_name(value)
-    if name.endswith("$ref"):
-        address = _object_address(value)
-        name = _metadata_name(address) if address else None
-        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
-        reference = _reference_of_type(address) if read is not None and _object_info(address) is not None else None
-        return read(reference["$object"].dereference()) if reference is not None else None
     read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
     return read(value) if read is not None else None
 
@@ -1431,7 +1433,8 @@ class TuplePrinter(_Printer):
 # By the type's name: a pointer to one of these, an inout parameter, is
 # left alone and shows as an address.
 PRINTERS = [(re.compile(regex), printer) for regex, printer in [
-    (r"^String\??$", StringPrinter),
+    (r"^String$", StringPrinter),
+    (r"\$some$", SomePrinter),
     (r"^SableString \*$", StringPrinter),
     (r"^Char$", CharPrinter),
     (r"^Type$", TypePrinter),
@@ -1468,8 +1471,6 @@ def lookup(value):
     for name in names:
         for regex, printer in PRINTERS:
             if name and regex.search(name):
-                if printer is ObjectPrinter and _collection(value) is not None:
-                    return CollectionPrinter(value)
                 if printer is OptionalPrinter:
                     # One that holds what has elements shows them.
                     case, payload = _active_case(value)

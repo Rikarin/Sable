@@ -728,6 +728,7 @@ public struct SilPassManager {
         }
 
         HeldStorage.prune(silModule)
+        finished?("hold storage")
 
         let verifying = verification ?? SilPassManager.verification(optimized: false)
         silModule.verification = verifying
@@ -1139,7 +1140,7 @@ public final class PromoteSlots: SilFunctionPass {
     static fn promote(_ function: SilFunction, _ candidates: AllocStackInst[]) {
         let tree = DominatorTree(function)
         let blocks = function.blocks.filter({ tree.reaches($0) })
-        let predecessors = PromoteSlots.predecessors(blocks)
+        let predecessors = Predecessors(among: blocks)
         var position: Dictionary<SilBlock, Int> = [:]
         position.reserveCapacity(blocks.count)
         for i in 0..<blocks.count {
@@ -1186,31 +1187,13 @@ public final class PromoteSlots: SilFunctionPass {
         }
     }
 
-    static fn predecessors(_ blocks: SilBlock[]) -> Dictionary<SilBlock, SilBlock[]> {
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in blocks {
-            predecessors[block] = []
-        }
-
-        for block in blocks {
-            for successor in block.successors {
-                if let known = predecessors[successor] {
-                    var list = known
-                    list.append(block)
-                    predecessors[successor] = list
-                }
-            }
-        }
-
-        return predecessors
-    }
-
     /// Each block's dominance frontier: the blocks it does not dominate, or
     /// itself, that a block it dominates leads to.
-    static fn frontiers(_ tree: DominatorTree, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> Dictionary<SilBlock, SilBlock[]> {
+    static fn frontiers(_ tree: DominatorTree, _ predecessors: Predecessors) -> Dictionary<SilBlock, SilBlock[]> {
         var frontiers: Dictionary<SilBlock, SilBlock[]> = [:]
         for join in tree.order {
-            guard let leading = predecessors[join], leading.count > 1 else {
+            let leading = predecessors.of(join)
+            guard leading.count > 1 else {
                 continue
             }
 
@@ -1288,7 +1271,7 @@ public final class PromoteSlots: SilFunctionPass {
     }
 
     /// The blocks a slot is live into: those from whose start some path reads the slot before writing it.
-    static fn liveIn(_ accesses: Accesses, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> Set<SilBlock> {
+    static fn liveIn(_ accesses: Accesses, _ predecessors: Predecessors) -> Set<SilBlock> {
         var live = Set<SilBlock>()
         var pending: SilBlock[] = []
         for block in accesses.readsFirst {
@@ -1299,7 +1282,7 @@ public final class PromoteSlots: SilFunctionPass {
 
         while !pending.isEmpty {
             let next = pending.removeLast()
-            for predecessor in predecessors[next]! {
+            for predecessor in predecessors.of(next) {
                 if !accesses.writes.contains(predecessor) && live.insert(predecessor) {
                     pending.append(predecessor)
                 }
@@ -1314,14 +1297,14 @@ public final class PromoteSlots: SilFunctionPass {
     static fn rewrite(
         _ function: SilFunction,
         _ slots: AllocStackInst[],
-        _ predecessors: Dictionary<SilBlock, SilBlock[]>,
+        _ predecessors: Predecessors,
         _ meets: SilBlock[][],
         _ takingArguments: SilBlock[],
     ) {
         // Blocks that take new arguments must only be branched to by 'br',
         // which can carry them; give any other edge a block of its own.
         for target in takingArguments {
-            for predecessor in SilEdit.distinct(predecessors[target]!) {
+            for predecessor in predecessors.of(target) {
                 if predecessor.terminator is BranchInst {
                     continue
                 }

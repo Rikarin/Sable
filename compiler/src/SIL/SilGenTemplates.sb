@@ -481,19 +481,25 @@ extension SilGen {
             }
 
             if !served {
-                untemplated.insert(SilGen.templateKey(SilGen.qualifiedName(definition), conformance.protocolName))
-
-                // Of a protocol with no tables, a marker's, the record alone is asked.
-                if SilGen.isTabledProtocol(protocolType) && !SilGen.isMarker(protocolType) && protocolType.typeParameters.isEmpty
-                    && definition.extendedOptional == none && definition.extendedArray == none {
-                    silModule.untemplated.append((type: SilGen.qualifiedName(definition), protocolName: conformance.protocolName))
-                }
+                noteUntemplated(definition, protocolType)
             }
 
             templatesMade.remove(TypePairKey(definition, protocolType))
         }
 
         return made
+    }
+
+    /// Records that no template serves a generic type's conformance.
+    fn noteUntemplated(_ definition: NamedTypeSymbol, _ protocolType: NamedTypeSymbol) {
+        let (typeName, protocolName) = (SilGen.qualifiedName(definition), SilGen.qualifiedName(protocolType))
+        untemplated.insert(SilGen.templateKey(typeName, protocolName))
+
+        // Of a protocol with no tables, a marker's, the record alone is asked.
+        if SilGen.isTabledProtocol(protocolType) && !SilGen.isMarker(protocolType) && protocolType.typeParameters.isEmpty
+            && definition.extendedOptional == none && definition.extendedArray == none {
+            silModule.untemplated.append((type: typeName, protocolName: protocolName))
+        }
     }
 
     /// The template tables of arrays, slices, optionals and structural
@@ -575,8 +581,8 @@ extension SilGen {
             return has
         }
 
-        // Asked again while it is made, from a witness of its own: not.
-        templatesAsked[key] = false
+        // Asked again before it is made, from a witness of a protocol it
+        // refines, it is made then: 'templates' makes each once.
         let restore = enterOpaque(GenericShape(definition.typeParameters, []))
         diagnosticBag.suppress()
         let instance = lower(definition.construct(SilGen.ownArguments(definition))) as? NominalType
@@ -595,7 +601,7 @@ extension SilGen {
         _ = templates(definition, made, names)
         var has = true
         for each in closure {
-            guard let table = silModule.findWitnessTable(made, SilGen.qualifiedName(each)), table.isTemplate else {
+            guard isTemplated(made, SilGen.qualifiedName(each)) else {
                 has = false
                 break
             }
@@ -615,20 +621,7 @@ extension SilGen {
             return false
         }
 
-        // A struct has extensions for an optional, an array for its
-        // elements' kinds.
-        var family: String? = none
-        if let array = type as? ArrayTypeSymbol {
-            if array.arrayKind == .Slice {
-                family = "slice"
-            } else if array.arrayKind == .Fixed || array.arrayKind == .Grow {
-                family = "array"
-            }
-        } else if type is OptionalTypeSymbol {
-            family = "optional"
-        }
-
-        guard let kind = family else {
+        guard let kind = SilGen.familyOf(type) else {
             return false
         }
 
@@ -647,6 +640,16 @@ extension SilGen {
         let has = makeStructuralTemplate(type, kind, protocolType)
         structuralAsked[key] = has
         return has
+    }
+
+    /// The family of an array, a slice or an optional, each with templates of
+    /// its own; none for any other type.
+    static fn familyOf(_ type: TypeSymbol) -> String? {
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind == .Slice ? "slice" : array.arrayKind == .Fixed || array.arrayKind == .Grow ? "array" : none
+        }
+
+        return type is OptionalTypeSymbol ? "optional" : none
     }
 
     /// Whether every structural union, 'A | B' of types known at run time,
@@ -1102,9 +1105,23 @@ extension SilGen {
         return found
     }
 
-    /// The template table of a generic type's conformance to a protocol,
-    /// for its instance made at run time; none when an entry cannot be
-    /// made.
+    /// Whether a type has a template of a conformance: one the module has, or
+    /// one that waits for what it refines, or that is being made.
+    fn isTemplated(_ instance: SilType, _ protocolName: String) -> Bool {
+        if let table = silModule.findWitnessTable(instance, protocolName) {
+            return table.isTemplate
+        }
+
+        return templatesInMaking.contains(SilModule.witnessKey(instance, protocolName))
+            || templatesWaiting.contains(where: { $0.table.protocolName == protocolName && $0.table.conformer == instance })
+    }
+
+    /// Makes the template table of a generic type's conformance to a
+    /// protocol, for its instance made at run time: false when an entry
+    /// cannot be made. A witness that is the default a refining protocol's
+    /// extension gives ('extension BidirectionalCollection', of a requirement
+    /// of Collection's) asks for that one's template while this one is being
+    /// made, so that one waits for it, and is dropped with it (#6525).
     fn templateTable(
         _ definition: NamedTypeSymbol,
         _ concrete: TypeSymbol,
@@ -1112,21 +1129,84 @@ extension SilGen {
         _ protocolType: NamedTypeSymbol,
         _ given: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[]
     ) -> Bool {
+        let key = SilModule.witnessKey(instance, SilGen.qualifiedName(protocolType))
+        templatesInMaking.insert(key)
+        let made = madeTemplateTable(definition, concrete, instance, protocolType, given)
+        templatesInMaking.remove(key)
+        if let table = made {
+            templatesWaiting.append((table: table, definition: definition, concrete: concrete, protocolType: protocolType.originalDefinition))
+            addWaitingTemplates()
+        } else {
+            dropWaitingTemplates(instance, SilGen.qualifiedName(protocolType))
+        }
+
+        return made != none
+    }
+
+    /// Adds the templates that wait for none any more, each after those it
+    /// refines.
+    fn addWaitingTemplates() {
+        var i = 0
+        while i < templatesWaiting.count {
+            let table = templatesWaiting[i].table
+            if table.bases.allSatisfy({ self.silModule.findWitnessTable(table.conformer, $0) != none }) {
+                _ = silModule.addWitnessTable(table)
+                templatesWaiting.remove(at: i)
+                i = 0
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    /// Drops the templates that wait for one that cannot be made: none serves
+    /// their conformances either.
+    fn dropWaitingTemplates(_ instance: SilType, _ protocolName: String) {
+        while let i = templatesWaiting.firstIndex(where: { $0.table.conformer == instance && $0.table.bases.contains(protocolName) }) {
+            let dropped = templatesWaiting.remove(at: i)
+            if let family = SilGen.familyOf(dropped.concrete) {
+                structuralAsked[FamilyKey(family, dropped.protocolType)] = false
+            } else {
+                templatesAsked[TypePairKey(dropped.definition, dropped.protocolType)] = false
+                noteUntemplated(dropped.definition, dropped.protocolType)
+            }
+
+            dropWaitingTemplates(instance, dropped.table.protocolName)
+        }
+    }
+
+    /// The template table 'templateTable' makes; none when an entry cannot be
+    /// made.
+    fn madeTemplateTable(
+        _ definition: NamedTypeSymbol,
+        _ concrete: TypeSymbol,
+        _ instance: SilType,
+        _ protocolType: NamedTypeSymbol,
+        _ given: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[]
+    ) -> SilWitnessTable? {
         // An object's as an AnyObject asks for nothing: what refines it points
         // at it, as a class's own table does (#6310).
         if ClassBound.isAnyObjectProtocol(protocolType), definition.typeKind == .Class || definition.typeKind == .Actor {
-            _ = silModule.addWitnessTable(SilWitnessTable(instance, SilGen.qualifiedName(protocolType), isTemplate: true))
-            return true
+            return SilWitnessTable(instance, SilGen.qualifiedName(protocolType), isTemplate: true)
         }
 
         if !SilGen.isTabledProtocol(protocolType) || !protocolType.typeParameters.isEmpty
             || concrete is NamedTypeSymbol && (definition.extendedOptional != none || definition.extendedArray != none) {
-            return false
+            return none
+        }
+
+        // Why a conformance has no template, for whoever is widening what
+        // can have one.
+        fn refused(_ what: String) {
+            if let trace = Environment.variable("SABLE_GENERICS_TRACE"), !trace.isEmpty {
+                Console.writeErrorLine("no template \(SilGen.qualifiedName(definition)): \(SilGen.qualifiedName(protocolType)): \(what)")
+            }
         }
 
         for base in SilGen.bases(protocolType) {
-            if silModule.findWitnessTable(instance, SilGen.qualifiedName(base)) == none {
-                return false
+            if !isTemplated(instance, SilGen.qualifiedName(base)) {
+                refused("it refines \(SilGen.qualifiedName(base)), which has none")
+                return none
             }
         }
 
@@ -1138,7 +1218,7 @@ extension SilGen {
         }
 
         guard let at = place else {
-            return false
+            return none
         }
 
         // What the witnesses compiled once are given: each argument's
@@ -1149,7 +1229,7 @@ extension SilGen {
             for constraint in parameter.constraints {
                 for part in CompositionTypeSymbol.partsOf(constraint) {
                     guard let each = part as? NamedTypeSymbol, SilGen.isTabledProtocol(each) else {
-                        return false
+                        return none
                     }
 
                     requirements.append((parameter: parameter, protocolType: each.originalDefinition))
@@ -1188,14 +1268,6 @@ extension SilGen {
             openedProtocol(each.protocolType, false, false, at)
         }
 
-        // Why a conformance has no template, for whoever is widening what
-        // can have one.
-        fn refused(_ what: String) {
-            if let trace = Environment.variable("SABLE_GENERICS_TRACE"), !trace.isEmpty {
-                Console.writeErrorLine("no template \(SilGen.qualifiedName(definition)): \(SilGen.qualifiedName(protocolType)): \(what)")
-            }
-        }
-
         let shape = GenericShape(definition.typeParameters, requirements)
         let table = SilWitnessTable(instance, SilGen.qualifiedName(protocolType), isTemplate: true)
         for base in SilGen.bases(protocolType) {
@@ -1205,14 +1277,14 @@ extension SilGen {
         for i in 0..<protocolType.originalDefinition.associatedTypes.count {
             if !templateAssociated(definition, concrete, table, protocolType, i, shape, at) {
                 refused(protocolType.originalDefinition.associatedTypes[i].name)
-                return false
+                return none
             }
         }
 
         for requirement in genericRequirements(protocolType) {
             guard let type = genericEntryType(protocolType, requirement.member) else {
                 refused(requirement.key)
-                return false
+                return none
             }
 
             diagnosticBag.suppress()
@@ -1220,14 +1292,13 @@ extension SilGen {
             diagnosticBag.unsuppress()
             guard let made = witness else {
                 refused(requirement.key)
-                return false
+                return none
             }
 
             table.entries.append((requirement: requirement.key, function: made as String?, type: type as FunctionType?))
         }
 
-        _ = silModule.addWitnessTable(table)
-        return true
+        return table
     }
 
     /// A template's associated type: what the conformance binds it to for

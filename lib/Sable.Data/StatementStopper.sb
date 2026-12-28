@@ -1,0 +1,47 @@
+module Sable.Data
+
+import Sable.Concurrency
+
+// What asks the driver to stop the statement on its connection, from any
+// task, and remembers that it did: a database is asked once for each
+// statement, as a second request may find the next one running.
+@immutable
+final class StatementStopper: Sendable {
+    let cancel: @Sendable () -> Void
+    let state: Atomic<Int> = Atomic(0)
+
+    // The bits of `state`: the driver was asked to stop the last statement;
+    // its rows were let go of, by a deinit, in a task that was canceled.
+    static const asked: Int = 1
+    static const abandoned: Int = 2
+
+    init(_ link: any DriverConnection) {
+        // The one member of a driver that another task calls while a
+        // statement runs, as DriverConnection says.
+        cancel = {
+            unsafe {
+                link.cancel()
+            }
+        }
+    }
+
+    // Asks it, unless it was asked for this statement already.
+    fn stop() {
+        if (state.bitwiseOr(StatementStopper.asked) & StatementStopper.asked) == 0 {
+            cancel()
+        }
+    }
+
+    // The rows let go of by a canceled task, which nobody asked to stop yet:
+    // the connection's turn may be another task's.
+    fn abandon() {
+        state.bitwiseOr(StatementStopper.abandoned)
+    }
+
+    var isAbandoned: Bool => (state.load() & StatementStopper.abandoned) != 0
+
+    // Another statement is about to run.
+    fn reset() {
+        state.store(0)
+    }
+}

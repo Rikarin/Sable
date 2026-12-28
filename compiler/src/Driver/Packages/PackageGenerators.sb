@@ -69,17 +69,23 @@ struct PackageGenerators {
 
         let ranBefore = SourceGenerators.ran.load()
         let reusedBefore = SourceGenerators.reused.load()
+        var unread: String[] = []
         let engine = GeneratorEngine(graph, memberName, dev: dev, { pkg in
             let library = pkg.pkg.librarySources()
             var files: GeneratorPackageFile[] = []
             for path in PackageGenerators.paths(pkg, memberName, dev, directories) {
-                files.append(GeneratorPackageFile(tree: PackageGenerators.deferred(graph, pkg, path, optimize), path: path, isLibrary: library.contains(path)))
+                do {
+                    files.append(GeneratorPackageFile(tree: try PackageGenerators.deferred(graph, pkg, path, optimize), path: path, isLibrary: library.contains(path)))
+                } catch {
+                    unread.append(error.reported.trimmedEnd())
+                }
             }
 
             return files
         }, { pkg in
             for path in PackageGenerators.paths(pkg, memberName, dev, directories) {
-                if File.exists(path) && LibraryGenerators.mayImport(Library.source(path)) {
+                // One that cannot be read is said where it is parsed.
+                if let text = try? Library.source(path), LibraryGenerators.mayImport(text) {
                     return true
                 }
             }
@@ -98,7 +104,7 @@ struct PackageGenerators {
         var warnings: String[] = []
         for pkg in graph.closure(memberName, dev: dev) {
             let outcome = engine.ensure(pkg.name)
-            for problem in outcome.problems {
+            for problem in [unread, outcome.problems].flatMap({ $0 }) {
                 if !errors.contains(problem) {
                     errors.append(problem)
                 }
@@ -251,15 +257,15 @@ struct PackageGenerators {
     /// something reads its nodes: a build whose generators' output is kept
     /// by its front key parses only the files that changed (GeneratorFrontKey).
     /// 'forScript' as optionsFor's.
-    static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimize: Bool, forScript: Bool = false) -> SourceFile {
+    static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimize: Bool, forScript: Bool = false) throws(PackageError) -> SourceFile {
         let name = PackageGenerators.fileName(graph, pkg, path)
         let options = PackageGenerators.optionsFor(graph, pkg, optimize, forScript: forScript)
         let within = graph.embedsWithin(pkg, path)
         if let read = graph.reads {
-            return read.file(name, options, pkg, path, embedsWithin: within)
+            return try read.file(name, options, pkg, path, embedsWithin: within)
         }
 
-        return PackageGenerators.deferred(name, Library.source(path), options, pkg, path, embedsWithin: within)
+        return PackageGenerators.deferred(name, try Library.source(path, named: name), options, pkg, path, embedsWithin: within)
     }
 
     /// A package's file of that text, parsed once something reads its nodes:
@@ -429,21 +435,31 @@ struct PackageGenerators {
     /// write for the script itself (docs/08 §8.2).
     static fn forBuildScript(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ script: SourceFile, quietly: Bool) throws(PackageError) -> (libraries: SourceFile[], written: SourceFile[]) {
         let closure = graph.buildClosure(pkg.name)
+        var errors: String[] = []
         let engine = GeneratorEngine(graph, pkg.name, dev: false, { pkg in
             // Not what its own script wrote, over which no generator runs.
-            pkg.pkg.librarySources().map({ GeneratorPackageFile(tree: PackageGenerators.deferred(graph, pkg, $0, false, forScript: true), path: $0, isLibrary: true) })
+            var files: GeneratorPackageFile[] = []
+            for path in pkg.pkg.librarySources() {
+                do {
+                    files.append(GeneratorPackageFile(tree: try PackageGenerators.deferred(graph, pkg, path, false, forScript: true), path: path, isLibrary: true))
+                } catch {
+                    errors.append(error.reported.trimmedEnd())
+                }
+            }
+
+            return files
         }, { _ in false })
 
         // Without generators, nothing is asked of its runs: no key is made.
+        // A file that cannot be read is said where it is parsed, below.
         if closure.contains(where: { each in
-            PackageGenerators.setOf(graph, each) != none || each.pkg.librarySources().contains(where: { LibraryGenerators.mayImport(Library.source($0)) })
+            PackageGenerators.setOf(graph, each) != none || each.pkg.librarySources().contains(where: { LibraryGenerators.mayImport((try? Library.source($0)) ?? "") })
         }) {
             engine.keeps = "optimize=False"
         }
 
         engine.place = PackageGenerators.scriptsGeneratedName
         var libraries: SourceFile[] = []
-        var errors: String[] = []
         var warnings: String[] = []
         for each in closure {
             let outcome = engine.ensure(each.name)
@@ -708,6 +724,10 @@ final class GeneratorEngine {
 
         visible.append(contentsOf: LibraryGenerators.visibleTo(trees))
         var problems: String[] = []
+        for generatorSet in visible {
+            problems.append(contentsOf: generatorSet.unread.map({ $0.reported.trimmedEnd() }))
+        }
+
         let inputs = PackageGenerators.inputs(pkg.pkg, held: !pkg.isOnDisk, &problems)
 
         // What the run is kept by, its front key (GeneratorFrontKey): all

@@ -572,7 +572,7 @@ extension Binder {
     /// '\.address.city' is Sable.Core's 'KeyPath<Customer, String>' where
     /// that is wanted, made of the path as text and a closure reading it,
     /// '{ $0.address.city }'; where a function is wanted, it is the closure
-    /// alone.
+    /// alone; and where a 'FieldPath' is, the field's place in its struct.
     fn bindKeyPath(_ syntax: KeyPathExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let node = syntax.node
         guard let keyPath = core.keyPath else {
@@ -587,6 +587,7 @@ extension Binder {
 
         let wanted = Binder.expand(unwrapped)
         let function = wanted as? FunctionTypeSymbol
+        let ofField = isFieldPath(wanted)
         var root: TypeSymbol? = none
         var value: TypeSymbol? = none
         if let arguments = keyPathArguments(wanted) {
@@ -610,10 +611,11 @@ extension Binder {
             return BoundError(node)
         }
 
-        // What it leads to is its own to say, unless the context knows.
+        // What it leads to is its own to say, unless the context knows: a
+        // field is of the type it is of, whatever is wanted.
         let savedOpen = openTypeParameters
         var leads: TypeSymbol = keyPath.typeParameters[1]
-        if let known = value, !mentionsOpen(known) {
+        if let known = value, !mentionsOpen(known), !ofField {
             leads = known
         } else {
             openTypeParameters.append(keyPath.typeParameters[1])
@@ -641,6 +643,10 @@ extension Binder {
             return BoundError(node)
         }
 
+        if ofField {
+            return makeFieldPath(node, start, read.returnType, made)
+        }
+
         return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body), serialized: Binder.serializedKeyPathText(syntax.body, made), closure)
     }
 
@@ -665,6 +671,90 @@ extension Binder {
 
         let keys = BoundLiteral(syntax, core.string, .Token(.Text(serialized)))
         return bindCallToGroup(syntax, group, [text, keys, read], ["path", "serializedPath", "read"], [], type)
+    }
+
+    /// 'FieldPath(offset: …)', as the compiler writes it: of a stored field
+    /// of a struct, or of one in it, which has an address of its own.
+    fn makeFieldPath(_ syntax: SyntaxNode, _ root: TypeSymbol, _ value: TypeSymbol, _ read: BoundClosure) -> BoundExpression {
+        // One through an optional is more than a read, which 'field' is none of.
+        let offset = BoundFieldOffset(syntax, core.int, read)
+        guard let field = offset.field else {
+            error(.ERR_FieldHasNoAddress, syntax.span, Binder.noFieldPath)
+            return BoundError(syntax)
+        }
+
+        if let (at, why) = noAddress(field) {
+            error(.ERR_FieldHasNoAddress, at.syntax.span, why)
+            return BoundError(syntax)
+        }
+
+        let fieldPath = core.fieldPath!
+        let type = fieldPath.construct([root, value])
+        var initializers: FunctionSymbol[] = []
+        for member in fieldPath.members(named: "init") {
+            if let initializer = member as? FunctionSymbol, !initializer.isSynthesized {
+                initializers.append(initializer)
+            }
+        }
+
+        let group = BoundFunctionGroup(syntax, none, initializers)
+        group.substitution = .forType(type)
+        return bindCallToGroup(syntax, group, [offset], ["offset"], [], type)
+    }
+
+    static var noFieldPath: String => "a field path goes from a struct to its stored fields alone, by '.': what an optional holds has no address of its own"
+
+    /// The first member on the way to a field that is no part of the struct
+    /// it is read of, and why: what has no address, or none a pointer can
+    /// be used with. None where each is a part of the one before.
+    fn noAddress(_ field: BoundExpression) -> (at: BoundExpression, why: String)? {
+        if field is BoundParameterAccess {
+            return none
+        }
+
+        if let element = field as? BoundTupleElementAccess {
+            return noAddress(element.receiver)
+        }
+
+        guard let access = field as? BoundFieldAccess, let receiver = access.receiver else {
+            return (at: field, why: Binder.noFieldPath)
+        }
+
+        if let before = noAddress(receiver) {
+            return before
+        }
+
+        let member = access.field
+        let of = receiver.type.toDisplayString()
+        if member.isLazy {
+            return (at: field, why: "'\(member.name)' of '\(of)' is lazy, so it may hold no value yet and has no address")
+        }
+
+        if member.isComputed || member.isAbstract || member.backingField != none || member.builtin != none {
+            return (at: field, why: "'\(member.name)' of '\(of)' is computed, so it has no address")
+        }
+
+        if member.isConstant || member.isStatic {
+            return (at: field, why: "'\(member.name)' is the type's, not a value's, so it has no address in a '\(of)'")
+        }
+
+        if member.referenceKind != .Strong {
+            return (at: field, why: "'\(member.name)' of '\(of)' is a weak or unowned reference, which is stored another way than its type is, so it has no address")
+        }
+
+        guard let owner = Binder.expand(receiver.type) as? NamedTypeSymbol, owner.typeKind == .Struct else {
+            return (at: field, why: "'\(member.name)' is in the object a '\(of)' refers to, not where the reference is, so it has no address there")
+        }
+
+        if owner.originalDefinition.isInlineLayout {
+            return (at: field, why: "'\(of)' is '@inline_layout', so '\(member.name)' has no address before a value is made")
+        }
+
+        if owner.originalDefinition.isPacked {
+            return (at: field, why: "'\(of)' is '@packed', so '\(member.name)' may be at an address no pointer to a '\(field.type.toDisplayString())' may be used with")
+        }
+
+        return none
     }
 
     /// The type of what a key path leads to from a root, as a question:
@@ -803,11 +893,22 @@ extension Binder {
             return
         }
 
-        if read.placeholders.count != call.arguments.count - 1 {
+        // 'log(logger, values: […])': as many as the array has, where it is
+        // written there.
+        var given = call.arguments.count - 1
+        if call.arguments.count == 2, let parameter = call.function.parameters.last, parameter.name == "values" {
+            guard let values = call.arguments[1] as? BoundArray else {
+                return
+            }
+
+            given = values.elements.count
+        }
+
+        if read.placeholders.count != given {
             error(
                 .ERR_LogTemplate,
                 call.syntax.span,
-                "the log template \"\(template)\" has \(Binder.placeholdersText(read.placeholders.count)), and this 'log' gives \(Binder.valuesText(call.arguments.count - 1))"
+                "the log template \"\(template)\" has \(Binder.placeholdersText(read.placeholders.count)), and this 'log' gives \(Binder.valuesText(given))"
             )
         }
     }

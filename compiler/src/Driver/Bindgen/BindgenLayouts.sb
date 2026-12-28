@@ -37,6 +37,9 @@ extension Bindgen {
 
     static fn fieldAlignProbe(_ c: String, _ field: String) -> String => "_Alignof(__typeof__(((\(c) *)0)->\(field)))"
 
+    /// A field's type, or what it is an array of, or points at, through so many of them.
+    static fn fieldTypeProbe(_ c: String, _ field: String, _ through: Int) -> String => "__typeof__(((\(c) *)0)->\(field)\("[0]".repeated(through)))"
+
     /// How clang lays out each of the records: its size, its alignment and
     /// its fields' offsets, which clang's JSON does not give
     /// ('MaxFieldAlignmentAttr' has no number). One laid out as any struct
@@ -45,8 +48,13 @@ extension Bindgen {
     static fn ownLayouts(_ records: ClangNode[], _ context: BindgenContext, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ unbindable: inout [String: String]) throws(BindgenError) {
         var asked: (String, Bool, String, String[])[] = []
         for record in records {
+            // One with members of no name, or that is one, is checked whole (checkNameless).
             let id = ClangJson.id(record)
             let fields = Bindgen.fields(record)
+            if context.membersOf[id] != none || (fields.contains(where: { context.nameless[ClangJson.id($0)] != none }) && !fields.contains(where: { Bindgen.isBitfield($0) })) {
+                continue
+            }
+
             var unnamed = false
             for f in fields {
                 if Bindgen.isBitfield(f) || Bindgen.nameOf(f).isEmpty {
@@ -179,6 +187,77 @@ extension Bindgen {
             let align = probed["_Alignof(\(c))"]?.bits.map { $0 unchecked as Int }
             if size != taken.size || align != taken.align {
                 unbindable[id] = "C lays out its bit-fields its own way: \(size ?? 0) bytes aligned to \(align ?? 0), where the target's rules make \(taken.size) aligned to \(taken.align)"
+            }
+        }
+    }
+
+    /// Asks clang whether each struct or union with members of no name of
+    /// their own ('union { int x; };') has every member where a struct of
+    /// structs has it: one that has not, as it is packed or aligned its own
+    /// way, is left out, with those members' own types.
+    static fn checkNameless(_ records: ClangNode[], _ context: BindgenContext, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ unbindable: inout [String: String]) throws(BindgenError) {
+        var asked: (id: String, inner: String[], questions: (c: String, taken: Int)[])[] = []
+        for record in records {
+            let id = ClangJson.id(record)
+            if context.membersOf[id] != none || !Bindgen.fields(record).contains(where: { context.nameless[ClangJson.id($0)] != none }) {
+                continue
+            }
+
+            // One with a member that is not bound is not either, which is found next.
+            if Bindgen.members(record, context, unbindable).contains(where: { $0.type.isEmpty }) {
+                continue
+            }
+
+            guard let c = context.cSpelling[id] else {
+                unbindable[id] = "C has no name for it to ask by where its members with no name of their own are"
+                continue
+            }
+
+            let layout = Bindgen.recordLayout(record, context, 0)
+            var questions = [(c: "sizeof(\(c))", taken: layout.size), (c: "_Alignof(\(c))", taken: layout.align)]
+            var inner: String[] = []
+            Bindgen.memberOffsets(record, c, 0, context, &questions, &inner)
+            asked.append((id: id, inner: inner, questions: questions))
+        }
+
+        if asked.isEmpty {
+            return
+        }
+
+        let probed = try probe(asked.flatMap({ $0.questions.map { $0.c } }))
+        for (id, inner, questions) in asked {
+            for (c, taken) in questions {
+                let bits = probed[c]?.bits.map { $0 unchecked as Int }
+                if bits == taken {
+                    continue
+                }
+
+                let why = "C lays it out its own way: \(c) is \(bits.map { "\($0)" } ?? "unknown"), where a struct of its fields makes it \(taken)"
+                unbindable[id] = why
+                for each in inner where unbindable[each] == none {
+                    unbindable[each] = why
+                }
+
+                break
+            }
+        }
+    }
+
+    /// Where each member of a name is, but bit-fields, whose offsets C does
+    /// not give, those of members with no name among them; and the records
+    /// of those members.
+    static fn memberOffsets(_ record: ClangNode, _ c: String, _ base: Int, _ context: BindgenContext, _ questions: inout (c: String, taken: Int)[], _ inner: inout String[]) {
+        let (_, offsets) = Bindgen.placed(record, context, 0)
+        for (i, field) in Bindgen.fields(record).enumerated() where !Bindgen.isBitfield(field) {
+            let at = base + offsets[i] / 8
+            if let nameless = Bindgen.namelessRecord(field, context) {
+                if context.membersOf[ClangJson.id(nameless)] != none {
+                    inner.append(ClangJson.id(nameless))
+                }
+
+                Bindgen.memberOffsets(nameless, c, at, context, &questions, &inner)
+            } else {
+                questions.append((c: Bindgen.offsetProbe(c, Bindgen.nameOf(field)), taken: at))
             }
         }
     }

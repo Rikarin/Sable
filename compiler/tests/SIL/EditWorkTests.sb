@@ -179,3 +179,170 @@ fn aBorrowMadeInTheBlockBeforeLastsToTheStore() {
     _ = workOf("borrow-lets", silModule, "M.f", after: before)
     expect(unmanagedSlots(silModule, "M.f") >= 1)
 }
+
+// 400 took 9 s (#2054): the blocks before each and the loops were found
+// again after each switch threaded, and what reaches one looked for in the
+// whole function.
+@test
+fn theSwitchesOfManyLoopsAreThreadedWithOneSetOfFacts() {
+    let source = """
+        fn f(_ xs: Int[]) -> Int {
+            var t = 0
+            LINES
+            return t
+        }
+        """
+    var work: Int[] = []
+    for n in [20, 40] {
+        let silModule = lowered(repeated(source, "for x in xs.lazy.filter({ $0 > # }) { t += x }\n", n))
+        work.append(workOf("canonical-loops", silModule, "M.f", atLevel: "2"))
+    }
+
+    expectLinear(work, "canonical-loops")
+}
+
+// 8,000 took 2 s (#2086): the branches above a sum were gone up again for
+// each argument of each block.
+@test
+fn whatTheBranchesAboveASumSayIsFoundOnce() {
+    let source = """
+        fn f(_ xs: Int[], _ n: Int) -> Int {
+            var t = 0
+            LINES
+            return t
+        }
+        """
+    var work: Int[] = []
+    for n in [50, 100] {
+        let silModule = lowered(repeated(source, "if n > # { t += # }\n", n))
+        work.append(workOf("prove-no-overflow", silModule, "M.f", atLevel: "2"))
+    }
+
+    expectLinear(work, "prove-no-overflow")
+}
+
+// 1,600 took a second (#2070): the whole function was gone over for each
+// view made where it was called.
+@test
+fn theViewsOfAFunctionAreMadeInOneWalk() {
+    let source = """
+        struct View { let a: U8[]; let n: Int }
+        struct T { let bytes: U8[]; var view: View => View(a: bytes, n: 1) }
+        @inline(never)
+        fn g(_ v: View) -> Int => v.n
+        fn f(_ v: T) -> Int {
+            var s = 0
+            LINES
+            return s
+        }
+        """
+    var work: Int[] = []
+    for n in [50, 100] {
+        let silModule = lowered(repeated(source, "s += g(v.view)\n", n))
+        work.append(workOf("expand-views", silModule, "M.f", atLevel: "1"))
+    }
+
+    expectLinear(work, "expand-views")
+}
+
+// 2,000 calls of a function of 4,000 statements took 4 s (#2078): it was
+// gone over for each, to find what it costs.
+@test
+fn aLargeCalleeIsGoneOverOnceHoweverOftenItIsCalled() {
+    let source = """
+        @inline(never)
+        fn opaque(_ x: Int) -> Int => x
+        fn big(_ x: Int) -> Int {
+            var s = 0
+            BODY
+            return s
+        }
+        fn f(_ x: Int) -> Int {
+            var t = 0
+            LINES
+            return t
+        }
+        """
+    var work: Int[] = []
+    for n in [50, 100] {
+        let silModule = lowered(repeated(source.replacing("BODY", with: repeated("LINES", "if x == 3 { s = opaque(s + 0) }\n", 100)), "t = t ^ big(x)\n", n))
+        work.append(workOf("inline", silModule, "M.f", atLevel: "2"))
+    }
+
+    expect(work[0] > 0)
+    expect(work[1] < work[0] + work[0] / 4, "\(work)")
+}
+
+// 2,000 took 12 s (#2079): the uses were counted again for each view, and
+// every place lent to change looked through for each.
+@test
+fn theViewsOfAnArrayLaidOutInAreLentWithOneCountOfTheUses() {
+    let source = """
+        fn total(_ xs: Int[:]) -> Int {
+            var t = 0
+            for x in xs { t &+= x }
+            return t
+        }
+        extension Int[:] {
+            @inline(never)
+            mutating fn bump(_ n: Int) { self[0] &+= n }
+        }
+        fn f() -> Int {
+            var xs: Int[4] = [1, 2, 3, 4]
+            var s = 0
+            LINES
+            return s &+ xs[0]
+        }
+        """
+    var work: Int[] = []
+    for n in [50, 100] {
+        let silModule = lowered(repeated(source, "xs.bump(1)\ns = s &+ total(xs[0..<3])\n", n))
+        work.append(workOf("lend-inline-arrays", silModule, "M.f", atLevel: "1"))
+    }
+
+    expectLinear(work, "lend-inline-arrays")
+}
+
+// 1,600 took 14 s (#2052): each variable of a generator is a value its entry
+// makes, live in every block, and was kept for each.
+@test
+fn whatTheEntryOfAGeneratorMakesIsNotCarriedThroughItsBlocks() {
+    for n in [50, 100] {
+        let silModule = lowered(repeated("""
+            fn g(_ a: Int) -> some Sequence<Int> {
+            LINES
+            }
+            fn f() -> Int {
+                var t = 0
+                for x in g(1) { t += x }
+                return t
+            }
+            """, "let v# = a + #\nyield v#\n", n))
+        let split = silModule.functions.filter({ $0.blocks.count > 2 * n }).toArray()
+        expect(!split.isEmpty)
+        for function in split {
+            expect(liveValues(silModule, function.name) <= 4 * function.blocks.count, "\(n)")
+        }
+    }
+}
+
+// 4,000 took a second (#2075): what each calls was gone through again for
+// the next that calls it.
+@test
+fn whatAFunctionAndAllItCallsWriteIsFoundOnce() {
+    var joined: Int[] = []
+    for n in [50, 100] {
+        var text = "final class O { var xs: Int[] = [1, 2]; init() {} }\n@inline(never)\nfn f\(n)(_ x: inout Int, _ o: O) { x += 1 }\n"
+        for i in 0..<n {
+            text += "@inline(never)\nfn f\(i)(_ x: inout Int, _ o: O) { f\(i + 1)(&o.xs[0], o) }\n"
+        }
+
+        let silModule = lowered(text)
+        let found = lookedAtForWrites(silModule, "M.f0")
+        expect(!found.unknown)
+        expect(found.looked <= silModule.functions.count)
+        joined.append(found.joined)
+    }
+
+    expectLinear(joined, "what functions write")
+}

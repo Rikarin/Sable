@@ -154,15 +154,84 @@ fn lanesConvertWithoutTrapping() {
     assertEqual(SIMD<F64, 2>.converting(SIMD<I32, 2>([1, -1])), SIMD([1, -1]))
 }
 
+/// Whether the two are the same float: a NaN as a NaN, a zero of its sign.
+fn isSame<T: BinaryFloatingPoint>(_ a: T, _ b: T) -> Bool {
+    return a.isNaN ? b.isNaN : a == b && T.one / a == T.one / b
+}
+
+/// Every rounding of a vector against that of its name of a number.
+fn expectRoundsAsNumbers<T: SIMDScalar & BinaryFloatingPoint>(_ type: T.Type) {
+    let half = T.one / (T.one + T.one)
+    var values: T[] = [half, half.nextDown, half.nextUp, T.one, T.one + half, T.one + half + T.one, T.one + T.one / T.converting(4), T.zero, T.infinity]
+    for value in values {
+        values.append(-value)
+    }
+
+    values.append(contentsOf: [T.nan, T.greatestFiniteMagnitude, T.leastNormalMagnitude])
+    let rules: RoundingRule[] = [.Down, .Up, .TowardZero, .AwayFromZero, .ToNearestOrEven, .ToNearestOrAwayFromZero]
+    for x in values {
+        // The value beside others, so that a lane is not taken for another.
+        let lanes = SIMD<T, 4>([T.one, x, x, half])
+        expect(isSame(lanes.rounded()[1], x.rounded()), "\(type) \(x)")
+        expect(isSame(lanes.roundedToNearestOrEven()[1], x.roundedToNearestOrEven()), "\(type) \(x) to even")
+        expect(isSame(lanes.floor()[1], x.floor()), "\(type) \(x) down")
+        expect(isSame(lanes.ceiling()[2], x.ceiling()), "\(type) \(x) up")
+        expect(isSame(lanes.truncated()[2], x.truncated()), "\(type) \(x) toward zero")
+        for rule in rules {
+            expect(isSame(lanes.rounded(rule)[2], x.rounded(rule)), "\(type) \(x) \(rule)")
+        }
+    }
+}
+
+// #3224.
+@test
+fn aLaneIsRoundedAsANumberIs() {
+    expectRoundsAsNumbers(F64.self)
+    expectRoundsAsNumbers(F32.self)
+    expectRoundsAsNumbers(F16.self)
+    expectRoundsAsNumbers(BF16.self)
+    assertEqual(SIMD<F64, 2>([2.5, 0.5]).rounded(), SIMD([3, 1]))
+}
+
+// #3223.
+@test
+fn aFloatsSequenceDoesNotGatherItsRounding() {
+    let narrow = SIMD<F16, 64>.sequence(start: 0, step: 0.1)
+    let single = SIMD<F32, 64>.sequence(start: 0.3, step: 0.1)
+    let double = SIMD<F64, 64>.sequence(start: 0, step: 0.1)
+    for i in 0..<64 {
+        expect(narrow[i] == F16(i) * 0.1, "F16 lane \(i)")
+        expect(single[i] == 0.3 + F32(i) * 0.1, "F32 lane \(i)")
+        expect(double[i] == F64(i) * 0.1, "F64 lane \(i)")
+    }
+
+    assertEqual(SIMD<F32, 4>.sequence(start: 16777216, step: 1), SIMD([16777216, 16777216, 16777218, 16777220]))
+    assertEqual(SIMD<BF16, 3>.sequence(start: 1, step: 0.5), SIMD([1, 1.5, 2]))
+    let fromZero = SIMD<F64, 2>.sequence(start: -0.0, step: .infinity)
+    expect(fromZero[0] == 0 && 1 / fromZero[0] < 0 && fromZero[1] == .infinity)
+}
+
+@test
+fn anIntegersSequenceTrapsOnlyWhereALaneOverflows() {
+    // 63 times 3 is past an I8, and no lane is.
+    let lanes = SIMD<I8, 64>.sequence(start: -128, step: 3)
+    expect(lanes[63] == 61)
+}
+
+@test(traps: "integer overflow")
+fn anIntegersSequenceTrapsWhereALaneOverflows() {
+    _ = blackBox(SIMD<I8, 4>.sequence(start: blackBox(100 as I8), step: 10))
+}
+
 @test
 fn floatsHaveTheirIeeeOperations() {
     let x = SIMD<F64, 2>([4.0, 2.25])
     assertEqual(x.squareRoot(), SIMD([2.0, 1.5]))
     assertEqual(x.fusedMultiplyAdd(SIMD(repeating: 2), SIMD(repeating: 1)), SIMD([9.0, 5.5]))
     assertEqual(x.floor(), SIMD([4.0, 2.0]))
-    assertEqual(x.ceil(), SIMD([4.0, 3.0]))
+    assertEqual(x.ceiling(), SIMD([4.0, 3.0]))
     assertEqual(SIMD<F64, 2>([-2.5, 2.5]).truncated(), SIMD([-2.0, 2.0]))
-    assertEqual(SIMD<F64, 2>([2.5, 3.5]).rounded(), SIMD([2.0, 4.0]))
+    assertEqual(SIMD<F64, 2>([2.5, 3.5]).roundedToNearestOrEven(), SIMD([2.0, 4.0]))
     assertEqual(SIMD<F64, 2>([-0.0, 1.0]).minimum(SIMD([0.0, 2.0]))[1], 1.0)
     assertEqual(SIMD<F64, 2>([-0.0, 1.0]).maximum(SIMD([0.0, 2.0])), SIMD([0.0, 2.0]))
 }

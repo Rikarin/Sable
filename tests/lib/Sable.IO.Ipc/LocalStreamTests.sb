@@ -216,18 +216,81 @@ fn aClosedServerIsNotFoundWhileAConnectionOfItsIsOpen() async throws {
 @test
 fn aSocketLeftByAServerThatEndedIsTakenOver() async throws {
     let name = unique()
-    let first = try LocalListener.bind(name: name)
-    // As if the server ended: its socket is left where it was.
-    let left = try UnixListener.bind("\(first.path).left")
-    left.close()
-    try File.rename(from: "\(first.path).left", to: first.path)
+    try leaveSocket(name)
     let second = try LocalListener.bind(name: name)
     let accepting = Task.spawn { try! await second.accept() }
     let client = try await LocalStream.connect(name: name)
     try await client.write([7])
     assertEqual(try await (await accepting.value).read(upTo: 1), [7])
     second.close()
-    _ = first
+}
+
+// The name's socket with no server, as one that ended leaves it.
+fn leaveSocket(_ name: String) throws(IoError) {
+    let server = try LocalListener.bind(name: name)
+    server.close()
+    let left = try UnixListener.bind(server.path)
+    left.close()
+}
+
+// #4132: two that found the socket left over could each take it, and the
+// first of them then listened where no client came.
+@test(arguments: [LocalAccess.CurrentUserOnly, .AnyUser])
+fn ofServersThatBindANameAtOnceOneHasIt(_ access: LocalAccess) async throws {
+    for round in 0..<40 {
+        let name = unique()
+        if round % 2 == 0 && access == .CurrentUserOnly {
+            try leaveSocket(name)
+        }
+
+        // Each on a thread of its own, let go together.
+        let gate = Atomic(0)
+        let binding = (0..<6).map { _ in
+            Thread.spawn {
+                gate.add(1)
+                while gate.load() < 6 { }
+
+                do {
+                    return ([try LocalListener.bind(name: name, access: access)], "")
+                } catch {
+                    return ([] as LocalListener[], error.description())
+                }
+            }
+        }
+
+        var servers: LocalListener[] = []
+        for thread in binding {
+            let (bound, refused) = thread.join()
+            servers.append(contentsOf: bound)
+            if bound.isEmpty {
+                assertEqual(refused, IoError.AddressInUse(address: name).description())
+            }
+        }
+
+        assertEqual(servers.count, 1)
+        let server = servers[0]
+        let accepting = Task.spawn { try! await server.accept() }
+        let client = try await LocalStream.connect(name: name, access: access)
+        try await client.write([U8(round)])
+        assertEqual(try await (await accepting.value).read(upTo: 1), [U8(round)])
+        server.close()
+        expect(!File.exists(server.path))
+    }
+}
+
+@test
+fn aBindOfANameThatIsTakenIsNoClient() async throws {
+    let name = unique()
+    let server = try LocalListener.bind(name: name)
+    expectThrows(saying: IoError.AddressInUse(address: name).description()) {
+        _ = try LocalListener.bind(name: name)
+    }
+
+    let accepting = Task.spawn { try! await server.accept() }
+    let client = try await LocalStream.connect(name: name)
+    try await client.write([3])
+    // The first it accepts is the client, not one that looked and went.
+    assertEqual(try await (await accepting.value).read(upTo: 1), [3])
 }
 
 #endif

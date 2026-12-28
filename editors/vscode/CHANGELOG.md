@@ -32,7 +32,7 @@
   language status item chooses the system, architecture and conditions each package is analyzed
   for (`sable.chooseTarget`), kept in the workspace's state.
 - The Test Explorer shows tests under their suites, with their tags (`@sable:slow` filters) and why
-  one is skipped; follows a run as it goes (`sable test --json -`); and marks a failure where its
+  one is skipped; follows a run as it goes (`sable test --json`); and marks a failure where its
   expectation is.
 - Prefix `^`, counting from the end (`xs[^1]`, `xs[1..<^1]`), highlighted apart from exclusive or.
 - The extension runs the installed toolchain, found in `~/.sable` (on Windows, where a `sable.cmd`

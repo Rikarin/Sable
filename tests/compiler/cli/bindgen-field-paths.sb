@@ -1,0 +1,97 @@
+//@ steps
+//@ requires: clang
+// #6504: 'RawPtr.pointer(to:)' and 'MemoryLayout.offset(of:)' of structs bindgen binds, held to C's
+// 'offsetof' and to what C reads where they point: a field of a field, one after an inline array,
+// one after a union, one after bit-fields, one of an aligned struct and one after an array of those.
+sable bindgen output.h --module Output -o src/output.sb | -
+$ {python} -I native.py
+sable run -q
+sable run -q --release
+//--- output.h
+#include <stddef.h>
+#include <stdint.h>
+struct link { struct link *prev, *next; };
+struct signal { struct link listeners; };
+union value { int32_t whole; double real; uint8_t bytes[12]; };
+struct events { char tag; struct signal frame; struct signal damage; };
+struct output {
+    char name[5];
+    uint16_t sizes[3];
+    union value held;
+    uint8_t after_union;
+    unsigned on : 1, mode : 5;
+    struct events all;
+    float scale;
+};
+struct __attribute__((aligned(16))) wide { int first; char last; };
+struct holder { char tag; struct wide it; };
+struct rows { char tag; struct wide row[2]; char after; };
+size_t output_offset(int which);
+int is_frame(const struct output *output, const struct signal *signal);
+void fill(struct output *output);
+//--- output.c
+#include "output.h"
+size_t output_offset(int which) {
+    switch (which) {
+    case 0: return offsetof(struct output, sizes);
+    case 1: return offsetof(struct output, held);
+    case 2: return offsetof(struct output, after_union);
+    case 3: return offsetof(struct output, all);
+    case 4: return offsetof(struct output, all.frame);
+    case 5: return offsetof(struct output, all.damage.listeners.next);
+    case 6: return offsetof(struct output, scale);
+    case 7: return offsetof(struct holder, it.last);
+    case 8: return offsetof(struct rows, row);
+    case 9: return offsetof(struct rows, after);
+    case 10: return sizeof(struct rows);
+    }
+    return 0;
+}
+int is_frame(const struct output *output, const struct signal *signal) { return signal == &output->all.frame; }
+void fill(struct output *output) { output->sizes[0] = 7; output->after_union = 8; output->on = 1; output->scale = 1.5f; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-c", "output.c", "-o", "output.o"], check=True)
+made = "c/output_c.lib" if os.name == "nt" else "c/liboutput_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "output.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("output_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Output
+import Sable.Interop
+
+fn hold<F>(_ which: CInt, _ name: String, _ field: FieldPath<output, F>) {
+    let offset = MemoryLayout<output>.offset(of: field)
+    print("\(name): \(offset as CSize == output_offset(which) ? "where C has it" : "at \(offset), C's at \(output_offset(which))")")
+}
+
+fn main() {
+    hold(0, "sizes", \.sizes)
+    hold(1, "held", \.held)
+    hold(2, "after_union", \.after_union)
+    hold(3, "all", \.all)
+    hold(4, "all.frame", \.all.frame)
+    hold(5, "all.damage.listeners.next", \.all.damage.listeners.next)
+    hold(6, "scale", \.scale)
+    print("it.last: \(MemoryLayout<holder>.offset(of: \.it.last) as CSize == output_offset(7))")
+    print("rows: \(MemoryLayout<rows>.offset(of: \.row) as CSize == output_offset(8)) \(MemoryLayout<rows>.offset(of: \.after) as CSize == output_offset(9)) \(MemoryLayout<rows>.size as CSize == output_offset(10))")
+    unsafe {
+        let made = RawPtr<output>.allocate(count: 1)
+        defer { made.deallocate() }
+        made.initialize(to: output())
+        fill(made)
+        let frame: RawPtr<signal> = made.pointer(to: \.all.frame)
+        print("C has the frame there: \(is_frame(made, frame))")
+        made.pointer(to: \.after_union).store(9)
+        print("\(made.load().sizes[0]) \(made.load().after_union) \(made.load().on) \(made.pointer(to: \.scale).load())")
+    }
+}

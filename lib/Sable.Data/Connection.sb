@@ -17,8 +17,9 @@ import Sable.Transactions
 /// as it throws.
 ///
 /// A statement checks for cancellation before it starts, and canceling
-/// the task while it runs asks the database to stop it (the driver's
-/// `cancel()`): it throws `CancellationError`. A `DataError` of kind
+/// the task while it runs, or before its rows are read to their end, asks
+/// the database to stop it (the driver's `cancel()`): it throws
+/// `CancellationError`. A `DataError` of kind
 /// `.Connection`, or an error that is no `DataError`, leaves the connection
 /// broken, which a pool drops: what the database still has open on it is
 /// not known.
@@ -49,6 +50,9 @@ public final class Connection: StatementRunner {
     public alias Command = Statement
 
     let link: any DriverConnection
+
+    // What asks the driver to stop the statement, as the task is canceled.
+    let stopper: StatementStopper
 
     /// The name of the driver that opened it.
     public let driverName: String
@@ -97,12 +101,14 @@ public final class Connection: StatementRunner {
     /// pool, make.
     public init(_ link: any DriverConnection, driverName: String) {
         self.link = link
+        stopper = StatementStopper(link)
         self.driverName = driverName
         settings = none
     }
 
     init(_ link: any DriverConnection, _ driverName: String, _ settings: ConnectionString) {
         self.link = link
+        stopper = StatementStopper(link)
         self.driverName = driverName
         self.settings = settings
     }
@@ -398,10 +404,8 @@ public final class Connection: StatementRunner {
         do {
             return try await operation()
         } catch {
-            if let turn = turn {
-                if turn.isStopping {
-                    try Transaction.current?.checkActive()
-                }
+            if isStopping {
+                try Transaction.current?.checkActive()
             }
 
             throw error
@@ -426,6 +430,9 @@ public final class Connection: StatementRunner {
         turn?.give()
     }
 
+    // Whether whoever has the turn was asked to stop.
+    var isStopping: Bool => turn?.isStopping ?? false
+
     // ---- What the other types ask of it ---------------------------------------
 
     // Throws unless a statement can run now: open, not reading rows, the
@@ -442,6 +449,7 @@ public final class Connection: StatementRunner {
         await settle()
         try usable()
         used = true
+        stopper.reset()
         if enlisting {
             try await enlist()
         }
@@ -509,12 +517,15 @@ public final class Connection: StatementRunner {
     fn settle() async {
         if streamSerial != 0 && streamSerial == droppedStream.load() {
             dropRows()
+            if stopper.isAbandoned {
+                stopper.stop()
+            }
         }
 
         while !abandonedResults.isEmpty {
             let result = abandonedResults.removeLast()
             do {
-                try await withTaskCancellationShield { try await result.close() }
+                try await skipRows(of: result)
             } catch {
                 broken = true
             }
@@ -536,6 +547,28 @@ public final class Connection: StatementRunner {
             if !broken {
                 await withTaskCancellationShield { await statement.close() }
             }
+        }
+    }
+
+    // The result closed, the rows left in it skipped to their end, shielded
+    // from a cancellation: of a task canceled before, or meanwhile, the
+    // database is asked to stop the statement, so that there are few. Whether
+    // it said that it was stopped: the statement has ended then as well.
+    @discardable
+    fn skipRows(of result: any DriverResult) async throws -> Bool {
+        let stopper = self.stopper
+        do {
+            try await withTaskCancellationHandler(operation: {
+                try await withTaskCancellationShield { try await result.close() }
+            }, onCancel: { stopper.stop() })
+            return false
+        } catch {
+            if (error as? DataError)?.kind == .Canceled {
+                return true
+            }
+
+            judge(error)
+            throw error
         }
     }
 
@@ -581,32 +614,31 @@ public final class Connection: StatementRunner {
             }
 
             // Asked before the driver was: its cancel() found nothing to stop.
-            if turn?.isStopping == true {
+            if isStopping {
                 throw DataError(.Canceled, "the transaction is being rolled back")
             }
 
-            let link = self.link
-            return try await withTaskCancellationHandler(operation: operation, onCancel: {
-                // The one member of a driver that another task calls while a
-                // statement runs, as DriverConnection says.
-                unsafe {
-                    link.cancel()
-                }
-            })
+            let stopper = self.stopper
+            return try await withTaskCancellationHandler(operation: operation, onCancel: { stopper.stop() })
         } catch {
-            if let failure = error as? DataError {
-                if failure.kind == .Connection {
-                    broken = true
-                }
-            } else if !(error is CancellationError) {
-                broken = true
-            }
-
+            judge(error)
             if cancellable && Task.isCanceled && !(error is CancellationError) {
                 throw CancellationError()
             }
 
             throw error
+        }
+    }
+
+    // Broken, if the driver's error says so: one of kind .Connection, or one
+    // that it did not make a DataError.
+    fn judge(_ error: any Error) {
+        if let failure = error as? DataError {
+            if failure.kind == .Connection {
+                broken = true
+            }
+        } else if !(error is CancellationError) {
+            broken = true
         }
     }
 
@@ -632,6 +664,10 @@ public final class Connection: StatementRunner {
     // The rows of the serial let go of before their end, by a deinit.
     fn letGo(stream serial: Int) {
         if serial > droppedStream.load() {
+            if Task.isCanceled {
+                stopper.abandon()
+            }
+
             droppedStream.store(serial)
         }
     }

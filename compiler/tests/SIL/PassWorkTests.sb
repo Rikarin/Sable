@@ -23,7 +23,8 @@ fn chain(_ n: Int, _ operation: String) -> SilModule {
 @test(arguments: ["mul_Int", "add_Int"])
 fn aValueMadeOfItselfOverAndOverIsLookedAtOnceForEachLine(_ operation: String) {
     let function = require(chain(40, operation).find("f"))
-    let (values, work) = ProveNoOverflow.nonNegative(function, [:])
+    let facts = BranchFacts(DominatorTree(function), Predecessors(function))
+    let (values, work) = ProveNoOverflow.nonNegative(function, [:], facts)
     expect(values.count > 30, "\(values.count)")
     expect(work <= 32 * 40, "\(work)")
 }
@@ -288,6 +289,44 @@ fn whatFunctionsWriteIsFoundLookingAtEachTwiceAtMost(_ callersFirst: Bool) {
 
     expect(!writes.valueOrDefault("quiet", true) && !returning.valueOrDefault("quiet", true))
     expect(fields.fields["quiet"]?.count == 0)
+}
+
+// 'a' and 'b' call each other, 'b' writes a field and 'c' calls into the
+// cycle and out of it, to one that writes another: what is on the cycle
+// does what all on it do, and no more.
+@test
+fn functionsThatCallEachOtherWriteWhatAllOfThemDo() {
+    fn calling(_ name: String, _ calls: String[], writes: String? = none) -> String {
+        var text = "sil @\(name) : $(Cell) -> () {\nbb0(%0 : $Cell):\n"
+        var next = 1
+        for call in calls {
+            text += "  %\(next) = function_ref @\(call) : $(Cell) -> ()\n  apply %\(next)(%0) : $()\n"
+            next += 1
+        }
+
+        if let field = writes {
+            text += "  %\(next) = integer_literal $Int, 1\n  %\(next + 1) = ref_element_addr %0, #\(field)\n  store %\(next) to [assign] %\(next + 1)\n"
+        }
+
+        return text + "  return\n}\n"
+    }
+
+    let bodies = [
+        calling("a", ["b"]), calling("b", ["a"], writes: "value"), calling("c", ["a", "d"]), calling("d", [], writes: "other"), calling("e", ["e", "gone"]), calling("quiet", ["quiet"]),
+    ]
+    for reversed in [false, true] {
+        let order = reversed ? bodies.reversed().toArray() : bodies
+        let silModule = passInput("sil_class Cell { value: $Int, other: $Int }\n\n" + order.joined(separator: "\n"))
+        let fields = ObjectWrites.summarize(silModule, BorrowFields.summarize(silModule)).fields
+        let value = ObjectField("Cell", 0)
+        let other = ObjectField("Cell", 1)
+        expect(fields["a"] == Set([value]))
+        expect(fields["b"] == Set([value]))
+        expect(fields["c"] == Set([value, other]))
+        expect(fields["d"] == Set([other]))
+        expect(fields["e"] == none)
+        expect(fields["quiet"]?.isEmpty ?? false)
+    }
 }
 
 /// A function, 'f', of 'n' 'if let's of an optional it is lent, each
@@ -924,7 +963,7 @@ fn whatIsKeptOfTheLoopsIsAsTheyAreOnceOneInThemHasItsCopy() {
     let outer = function.blocks[1]
     let kept = require(nest.loops[outer])
     let found = require(fresh.loops[outer])
-    expect(found.body.count == 8 && kept.body.set == found.body.set && kept.latches.elementsEqual(found.latches))
+    expect(found.body.count == 8 && kept.body.members == found.body.members && kept.latches.elementsEqual(found.latches))
 }
 
 /// A function, 'f', of 'n' blocks one after another, each of which leads to
@@ -1464,4 +1503,40 @@ fn aRowTheLoopCopiesIsAskedAtEachWrite() {
 
         """))
     expect(found.loop.contains("array_set"), "\(found.loop)")
+}
+
+// A branch may name a block twice, with an argument of its own on each side,
+// and a block may be one nothing leads to; a loop's blocks are found from
+// each branch back to its header.
+@test
+fn whatLeadsToEachBlockIsFoundEachOnce() {
+    let silModule = passInput("""
+        sil @f : $(Bool, Int) -> (Int) {
+        bb0(%0 : $Bool, %1 : $Int):
+          %2 = integer_literal $Int, 1
+          br bb1
+        bb1:
+          cond_br %0, bb2(%1), bb2(%2)
+        bb2(%3 : $Int):
+          cond_br %0, bb1, bb4
+        bb3:
+          br bb4
+        bb4:
+          return %3
+        }
+
+        """)
+    let function = silModule.functions[0]
+    let blocks = function.blocks
+    let predecessors = Predecessors(function)
+    fn leading(_ i: Int) -> Int[] => predecessors.of(blocks[i]).map({ from in
+        blocks.firstIndex(where: { $0 === from })!
+    }).toArray()
+
+    expect((0..<5).map({ leading($0) }).toArray() == [[], [0, 2], [1], [], [2, 3]])
+    expect((0..<5).map({ predecessors.ways(to: blocks[$0]) }).toArray() == [0, 2, 2, 0, 2])
+
+    let loops = NaturalLoops.of(function, DominatorTree(function), predecessors)
+    expect(loops.count == 1)
+    expect(loops[0].header === blocks[1] && loops[0].count == 2 && loops[0].contains(blocks[2]))
 }

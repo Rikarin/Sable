@@ -16,11 +16,20 @@ import Sable.Concurrency
 /// prepared, each that voted `Prepared` is told to `commit`; where one did
 /// not, every one but those read-only is told to `rollback`, the one that
 /// threw too. A transaction rolled back before it commits tells them so
-/// at once.
+/// at once. They are told to roll back in the reverse of the order they
+/// were enlisted in, as a later one's work may stand on an earlier one's: a
+/// file is removed before the directory it was made in.
 ///
-/// A transaction of one resource asks it to `commitSinglePhase` instead,
-/// and so does one of several with one durable resource, once the
-/// volatile ones have prepared: no prepare is needed where no other
+/// The volatile resources prepare first, in the order enlisted, and with the
+/// transaction current (`Transaction.current`): a unit of work, a cache, writes
+/// what it holds back to a database then, inside the transaction. What they
+/// enlist meanwhile, the database's connection or another volatile
+/// resource, takes part as the others do. Once the last volatile one has
+/// voted, before a durable one is asked, the transaction takes no more. A
+/// durable one prepares without it current.
+///
+/// One durable resource, alone or once the volatile ones have prepared, is
+/// asked to `commitSinglePhase` instead: no prepare is needed where no other
 /// resource waits on the answer. Should that resource not know whether it
 /// committed — a connection lost as the commit went — it throws
 /// `TransactionError.InDoubt`, and the prepared ones are told `inDoubt`.
@@ -30,7 +39,11 @@ import Sable.Concurrency
 /// told each at most once, from one task at a time, in a
 /// `withTaskCancellationShield`: a task canceled, the usual reason for a
 /// rollback in a server, does not cancel what the resource awaits as it
-/// rolls back. `prepare` and `commitSinglePhase` run in the task as it is.
+/// rolls back. `prepare` runs in a child of the task that commits,
+/// canceled with it, and where the transaction is rolled back before the
+/// resource has answered: a scope's timeout does not wait for the answer,
+/// and the resource is told to `rollback` once it has given one other than
+/// `ReadOnly`. `commitSinglePhase` runs in the task as it is.
 ///
 /// ```sable
 /// // A value in memory, changed by a transaction only as it commits.
@@ -71,7 +84,7 @@ public protocol TransactionResource: Sendable {
     /// in a single phase could not say. Nothing by default.
     fn inDoubt() async
 
-    /// Commits in one step, the only resource that must: returns once
+    /// Commits in one step, the only durable resource: returns once
     /// committed; throws `TransactionError.InDoubt` where it cannot tell
     /// whether it did, and any other error where it did not, having rolled
     /// back. By default prepares, then commits, and rolls back where the
@@ -83,6 +96,13 @@ extension TransactionResource {
     public fn inDoubt() async { }
 
     public fn commitSinglePhase() async throws {
+        if let transaction = Transaction.finishing.value {
+            if transaction.reopen() {
+                try await commitSinglePhase(in: transaction)
+                return
+            }
+        }
+
         var vote = PrepareVote.ReadOnly
         do {
             vote = try await prepare()
@@ -94,6 +114,36 @@ extension TransactionResource {
         if vote == .Prepared {
             await withTaskCancellationShield { await commit() }
         }
+    }
+
+    // The transaction may be rolled back, its time run out, until the
+    // resource has voted.
+    fn commitSinglePhase(in transaction: Transaction) async throws {
+        let answer = await transaction.ask(self)
+        if case .Voted(let vote) = answer {
+            if transaction.decide(finally: true) {
+                if vote == .Prepared {
+                    await withTaskCancellationShield { await commit() }
+                }
+
+                return
+            }
+
+            if vote == .ReadOnly {
+                throw TransactionError.Aborted(transaction.refusal.cause)
+            }
+        }
+
+        if case .Abandoned = answer {
+            throw TransactionError.Aborted(transaction.refusal.cause)
+        }
+
+        await withTaskCancellationShield { await rollback() }
+        if case .Threw(let error) = answer {
+            throw error
+        }
+
+        throw TransactionError.Aborted(transaction.refusal.cause)
     }
 }
 

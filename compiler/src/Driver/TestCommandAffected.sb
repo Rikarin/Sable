@@ -25,7 +25,7 @@ extension TestCommand {
     static var affectedFilterBudget: Int => 8192
 
     /// 'sable test --affected <base> ...': the runner's options read, then
-    /// the selection listed ('--list'; with '--json' or '--json -', as
+    /// the selection listed ('--list'; with '--json', as
     /// JSON) or run, each run with them.
     static fn affected(_ parsed: ParsedArguments, _ base: String) -> Int {
         var checked = TestOptions()
@@ -33,6 +33,7 @@ extension TestCommand {
             return code
         }
 
+        checked.locked = parsed.flag("locked")
         let packageNames = parsed.values("package")
         // Several '--filter's select what any of them does, as the harness
         // takes them.
@@ -44,7 +45,7 @@ extension TestCommand {
 
         let list = parsed.flag("list")
         let doc = parsed.flag("doc")
-        let json = list && parsed.occurrences(["json"]).contains(where: { $0.value == "-" })
+        let json = list && (GlobalOptions.current.messageFormat == "json" || parsed.occurrences(["json"]).contains(where: { $0.value == "" }))
         let runner = TestCommand.written(parsed, TestCommand.runnerNames)
         var passed = TestCommand.written(parsed, TestCommand.passedNames)
         for argument in parsed.values("inputs") {
@@ -79,7 +80,7 @@ extension TestCommand {
             changes = changed ?? []
             // Every member is in the graph, for one to reach another's tests;
             // the members tested are those selected.
-            let scope = AffectedScopes.of(root, workspace.root, workspace.members)
+            let scope = try AffectedScopes.of(root, workspace.root, workspace.members)
             var why: String? = none
             if let said = problem {
                 why = "\(said); every test is selected"
@@ -114,7 +115,7 @@ extension TestCommand {
             return PackageCommand.report(error)
         }
 
-        // The run as JSON events ('--json -') holds nothing else; a file of
+        // The run as JSON events ('--json') holds nothing else; a file of
         // the results is of one run.
         let events = checked.events
         let reports = checked.reports.count
@@ -124,7 +125,7 @@ extension TestCommand {
         }
 
         if runs.count > 1 && reports > 0 {
-            Lines.fail("--affected runs several harnesses here, and --junit, --trx and --json <path> write one run's results: name a package with -p, or list the selection with --list")
+            Lines.fail("--affected runs several harnesses here, and --junit, --trx and --json=<path> write one run's results: name a package with -p, or list the selection with --list")
             return 2
         }
 
@@ -132,6 +133,11 @@ extension TestCommand {
         for run in runs {
             TestCommand.say(TestOptions(events: events), "\(Platform.newline)\(run.label):\(Platform.newline)")
             var arguments = runner
+            // A directory of files has no lock file.
+            if checked.locked && run.arguments.contains("-p") {
+                arguments.append("--locked")
+            }
+
             arguments.append(contentsOf: run.arguments)
             let ran = TestCommand.run(arguments, generatorCases: run.generatorCases, harness: run.harness)
             if ran > code {
@@ -347,8 +353,9 @@ extension TestCommand {
     /// package, why, its tests (relative to the root) and those of them run
     /// apart, by another tool, for no unit here has them.
     static fn writeAffectedJson(_ since: String, _ changes: AffectedChange[], _ selection: AffectedSelection, _ tests: AffectedEntry[], _ doc: Bool) {
-        let json = JsonText(relaxed: true)
+        let json = JsonText(relaxed: true, compact: GlobalOptions.current.messageFormat == "json")
         json.startObject()
+        json.string("type", "affectedTests")
         json.string("base", since)
         if let why = selection.everything {
             json.string("everything", why)

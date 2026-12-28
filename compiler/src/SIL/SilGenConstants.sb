@@ -625,8 +625,8 @@ extension SilGen {
         }
     }
 
-    /// The error a trap of 'compileError("...")', or of an 'ExpressionError',
-    /// asks for, and where; none for another trap.
+    /// The error a trap of 'compileError("...")', of an 'ExpressionError' or
+    /// of a closure 'refusalOf' refuses asks for, and where; none for another trap.
     fn compileErrorSaid(_ message: String) -> (code: ErrorCode, site: SyntaxNode, tree: SourceFile, message: String)? {
         let marker = SilGen.compileErrorPrefix + " #"
         guard message.hasPrefix(marker), let evaluation = self.evaluation else {
@@ -653,6 +653,31 @@ extension SilGen {
         return (code: at.code, site: at.site, tree: at.tree, message: rest.slice(from: colon + 1, to: rest.count).trimmed())
     }
 
+    /// In compile-time evaluation, the trap of a closure made by code run
+    /// here, where what its body does is for the program alone: it may be
+    /// kept, and is refused where it is called.
+    fn refusalOf(_ closure: BoundClosure) -> String? {
+        guard let evaluation = self.evaluation, evaluation.inInitializer || CompileTimeRules.isInConst(closure.symbol), let (site, message) = CompileTimeRules.whyNotCalled(closure) else {
+            return none
+        }
+
+        evaluation.compileErrors.append((site: site, tree: compilation.treeOf(site) ?? compilation.syntaxTrees[0], code: .ERR_NotConstant))
+        return "\(SilGen.compileErrorPrefix) #\(evaluation.compileErrors.count - 1): \(message)"
+    }
+
+    /// The error for what 'compileErrorSaid' gives, and its file: there, or,
+    /// of a closure that cannot be called while compiling, at the code that
+    /// was being run.
+    static fn errorSaid(_ said: (code: ErrorCode, site: SyntaxNode, tree: SourceFile, message: String), _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> (diagnostic: SableDiagnostic, tree: SourceFile) {
+        if said.code != .ERR_NotConstant {
+            return (diagnostic: .error(said.code, said.site.span, said.message), tree: said.tree)
+        }
+
+        var error = SableDiagnostic.error(said.code, at.span, "\(what) cannot be computed while compiling: \(said.message)")
+        error.related.append(.at(said.site, "in the closure, here"))
+        return (diagnostic: error, tree: tree)
+    }
+
     /// What Run does when the interpreter traps
     /// (src/Sable.SIL/SilGen.Constants.cs:326-347): says why, and is false.
     /// A 'compileError("...")' is reported at its call.
@@ -660,7 +685,7 @@ extension SilGen {
         let evaluation = self.evaluation!
         let table = evaluation.table
         if let said = compileErrorSaid(message) {
-            table.diagnostics.append((diagnostic: .error(said.code, said.site.span, said.message), tree: said.tree))
+            table.diagnostics.append(SilGen.errorSaid(said, at, tree, what))
             return false
         }
 
@@ -705,8 +730,7 @@ extension SilGen {
         while progress {
             progress = false
             while let next = pending.removeFirst() {
-                let declared = declarationsBySymbol[next.symbol]!
-                lowerBody(next.symbol, declared.syntax, declared.model, next.name, next.type, next.substitution)
+                lowerInstance(next)
                 progress = true
             }
 

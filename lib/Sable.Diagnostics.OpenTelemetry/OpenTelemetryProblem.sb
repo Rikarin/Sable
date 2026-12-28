@@ -1,0 +1,121 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+/// One of the three signals: traces, metrics or logs.
+///
+/// ```sable
+/// assert(OtlpSignal.Logs.name == "logs")
+/// ```
+@derive(Equatable, Debug)
+public enum OtlpSignal: Sendable {
+    Traces
+    Metrics
+    Logs
+
+    /// "traces", "metrics" or "logs".
+    public var name: String {
+        get {
+            return match self {
+                case .Traces  => "traces"
+                case .Metrics => "metrics"
+                case .Logs    => "logs"
+            }
+        }
+    }
+
+    // Its place among the exporter's queues and channels.
+    var index: Int => self == .Traces ? 0 : (self == .Metrics ? 1 : 2)
+}
+
+/// What went wrong in the SDK itself, as `OpenTelemetryOptions.onProblem` and
+/// `OtlpExporter`'s are told: a setting that could not be followed, or
+/// telemetry that did not arrive. The values of the headers sent, which may
+/// be keys, are never in it.
+///
+/// ```sable
+/// import Sable.Net.Http
+/// let told = Mutex<OpenTelemetryProblem[]>([])
+/// let collector = FakeHttpHandler()
+/// collector.respond(.unauthorized, text: "bad api key", always: true)
+/// let exporter = OtlpExporter(resource: Resource([]), onProblem: { problem in told.withLock { $0.append(problem) } }, pipeline: collector)
+/// exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: []))
+/// await exporter.shutdown()
+/// let reason = "401 from http://localhost:4318/v1/logs: bad api key"
+/// assert(told.withLock { $0 } == [.ExportFailed(signal: .Logs, items: 1, reason: reason)])
+/// ```
+@derive(Equatable, Debug)
+public union OpenTelemetryProblem: Sendable {
+    /// A setting that was passed over: an environment variable or an option,
+    /// its value, and why.
+    Setting(name: String, value: String, reason: String)
+
+    /// So many spans, points or records given up on.
+    ExportFailed(signal: OtlpSignal, items: Int, reason: String)
+
+    /// So many the collector took with the rest and refused, with what it
+    /// said; of none, what it said alone.
+    Rejected(signal: OtlpSignal, items: Int, message: String)
+
+    /// So many never queued, as the queue was full.
+    Dropped(signal: OtlpSignal, items: Int)
+
+    /// The problem as a line says it.
+    ///
+    /// ```sable
+    /// assert(OpenTelemetryProblem.Dropped(signal: .Traces, items: 3).description() == "3 of the traces were dropped: the queue is full")
+    /// ```
+    public fn description() -> String {
+        return match self {
+            case .Setting(let name, let value, let reason)        => "\(name) '\(value)' \(reason)"
+            case .ExportFailed(let signal, let items, let reason) => "\(items) of the \(signal.name) could not be exported: \(reason)"
+            case .Rejected(let signal, let items, let message)    => "the collector refused \(items) of the \(signal.name)\(message.isEmpty ? "" : ": " + message)"
+            case .Dropped(let signal, let items)                  => "\(items) of the \(signal.name) were dropped: the queue is full"
+        }
+    }
+
+    static let minute: Int = 60_000_000_000
+    static let last: Mutex<[String: Int]> = Mutex([:])
+
+    // What it is of, for the limit: each setting, and each way for each signal
+    // to fail.
+    var kind: String {
+        get {
+            return match self {
+                case .Setting(let name, _, _)        => "setting " + name
+                case .ExportFailed(let signal, _, _) => "failed " + signal.name
+                case .Rejected(let signal, _, _)     => "rejected " + signal.name
+                case .Dropped(let signal, _)         => "dropped " + signal.name
+            }
+        }
+    }
+
+    /// Says the problem where the program's other failures are said, to
+    /// `SelfLog`, and on standard error where nothing listens there: one of a
+    /// kind a minute, as a collector that is down would have every export say
+    /// so. What `onProblem` is unless set.
+    public static fn say(_ problem: OpenTelemetryProblem) {
+        let now = Runtime.monotonicNanoseconds()
+        let kind = problem.kind
+        let isDue = last.withLock { last in
+            if let before = last[kind], now - before < minute {
+                return false
+            }
+
+            last[kind] = now
+            return true
+        }
+
+        if !isDue {
+            return
+        }
+
+        let line = "OpenTelemetry: " + LogText.escaped(problem.description())
+        if SelfLog.isEnabled {
+            SelfLog.write(line)
+        } else {
+            Runtime.writeError("Sable: " + line + "\n")
+        }
+    }
+}

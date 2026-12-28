@@ -12,6 +12,39 @@ import Sable.Collections
 import Sable.Text
 
 extension Bindgen {
+    /// A function's type as clang spells it: through the typedef that is one
+    /// ('Step step;'), and without its attributes.
+    static fn functionType(_ node: ClangNode) -> String {
+        let spelled = Bindgen.qualType(node)
+        let type = spelled.contains(character: '(') ? spelled : ClangJson.string(ClangJson.get(node, "type"), "desugaredQualType") ?? spelled
+        return Bindgen.withoutAttributes(Bindgen.strip(type))
+    }
+
+    /// The calling convention of a function that is not C's own; none for one of C's.
+    static fn otherConvention(_ node: ClangNode, _ context: BindgenContext) -> String? {
+        let type = ClangJson.get(node, "type")
+        let spelled = ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? ""
+
+        // What is within parentheses is of a function a parameter points at, or of the result.
+        var depth = 0
+        for (i, part) in spelled.split("__attribute__((").enumerated() {
+            if i > 0 && depth == 0 {
+                let name = part.split("))")[0]
+                if !Bindgen.keepingAttributes.contains(name), let other = Bindgen.convention("__attribute__((\(name)))", context.target) {
+                    return other
+                }
+            }
+
+            // Each attribute's own two are closed in the part after it.
+            depth += i > 0 ? 2 : 0
+            for byte in part.utf8Bytes() {
+                depth += byte == 0x28 ? 1 : byte == 0x29 ? -1 : 0
+            }
+        }
+
+        return none
+    }
+
     /// A function type's result, from clang's spelling of it ('int (int, int)'); none for one returning a function.
     static fn returnType(_ functionType: String) -> String? {
         var depth = 0
@@ -29,6 +62,10 @@ extension Bindgen {
 
         return none
     }
+
+    /// What a function whose result comes to the type gives: nothing for
+    /// 'void', by whatever typedef C says it ('VOID', 'GLvoid').
+    static fn result(_ type: String) -> String? => type == "void" ? none : type
 
     /// What a C type is in Sable, through every typedef.
     static fn map(_ type: ClangNode?, _ context: BindgenContext, _ unbindable: [String: String], depth: Int = 0) -> Mapped {
@@ -265,6 +302,15 @@ extension Bindgen {
     static fn mapSpelling(_ spelled: String, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped {
         if depth > 32 {
             return .no("a typedef that never ends")
+        }
+
+        // A function of another convention than C's is an address, and no more.
+        if spelled.contains("__attribute__((") {
+            if let convention = Bindgen.convention(spelled, context.target) {
+                return spelled.contains("(*") ? Mapped.of("RawPtr<Opaque>").withPointer() : .no("a function called by the convention \(convention)")
+            }
+
+            return Bindgen.mapSpelling(Bindgen.withoutAttributes(spelled), context, unbindable, depth + 1)
         }
 
         if let named = context.named[spelled] {
@@ -543,7 +589,12 @@ extension Bindgen {
         // A pointer to a function, by the name of the function's type: not one of a function's
         // pointer's ('PFN_xrVoidFunction *'), which is a pointer to that pointer.
         if let typedef = context.typedefs[pointee] {
-            let functionType = Bindgen.strip(Bindgen.qualType(typedef))
+            var functionType = Bindgen.strip(Bindgen.qualType(typedef))
+            if Bindgen.convention(functionType, context.target) != none {
+                return Mapped.of("RawPtr<Opaque>").withPointer()
+            }
+
+            functionType = Bindgen.withoutAttributes(functionType)
             if !functionType.contains("(*"), let (result, parameters) = Bindgen.functionSpelling(functionType, pointer: false) {
                 return Bindgen.function(result, parameters, context, unbindable, depth)
             }
@@ -807,14 +858,62 @@ extension Bindgen {
         return (layout: CLayout(size: Bindgen.round(size, align), align: align, scalars: scalars ?? "int"), offsets: offsets)
     }
 
+    /// What clang spells as part of a function's type, after it or before,
+    /// that leaves how it is called, and what it is to do, as it is: the
+    /// conventions x86-64 and arm64 do not have, and that it does not return.
+    static var plainAttributes: String[] => [
+        "stdcall",
+        "cdecl",
+        "fastcall",
+        "thiscall",
+        "noreturn",
+        "nocf_check",
+        "ns_returns_retained",
+    ]
+
+    /// And what makes it keep more registers than C's functions do: nothing
+    /// to who calls it, but none of Sable's may be given as such a one.
+    static var keepingAttributes: String[] => ["no_caller_saved_registers", "preserve_most", "preserve_all", "aarch64_vector_pcs"]
+
+    /// The calling convention of a function, or of one its type has, that is
+    /// not the target's own for C, as clang spells the attribute: 'vectorcall'.
+    static fn convention(_ spelled: String, _ target: BindgenTarget) -> String? {
+        for part in spelled.split("__attribute__((").dropFirst(1) {
+            let name = part.split("))")[0]
+            if !Bindgen.plainAttributes.contains(name) && name != (target.microsoft ? "ms_abi" : "sysv_abi") {
+                return name
+            }
+        }
+
+        return none
+    }
+
+    /// A function type's spelling without its attributes.
+    static fn withoutAttributes(_ spelled: String) -> String {
+        var left = spelled
+        while let start = left.firstRange(of: "__attribute__((") {
+            let from = start.lowerBound.utf8Offset
+            let rest = Lexer.slice(left, from, left.utf8Count)
+            guard let end = rest.firstRange(of: "))") else {
+                break
+            }
+
+            left = Lexer.slice(left, 0, from).trimmedEnd() + Lexer.slice(rest, end.lowerBound.utf8Offset + 2, rest.utf8Count)
+        }
+
+        return left.trimmed()
+    }
+
     /// A C type's spelling without the qualifiers that do not change how it
     /// is passed, nor the calling conventions that x86-64 and arm64 do not
     /// have: Windows' headers' '__stdcall' (Vulkan's 'VKAPI_CALL', JNI's
     /// 'JNICALL'), which clang spells after the function's type.
     static fn strip(_ given: String) -> String {
         var spelled = given
-        for convention in [" __attribute__((stdcall))", " __attribute__((cdecl))", " __attribute__((fastcall))", " __attribute__((thiscall))"] {
-            spelled = spelled.replacing(convention, with: "")
+        if given.contains("__attribute__((") {
+            for name in Bindgen.plainAttributes {
+                spelled = spelled.replacing(" __attribute__((\(name)))", with: "").replacing("__attribute__((\(name))) ", with: "")
+            }
         }
 
         for qualifier in ["const ", "volatile ", "restrict ", "__restrict ", "_Nullable_result ", "_Nullable ", "_Nonnull ", "_Null_unspecified "] {

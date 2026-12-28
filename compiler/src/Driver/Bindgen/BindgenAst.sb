@@ -80,6 +80,9 @@ extension Bindgen {
         let output = TextBuilder()
 
         Bindgen.nameRecords(own, context)
+        let outside = OutsideTypes(all, context)
+        outside.need(of: own)
+        try Bindgen.noteEnumWidths(own, context, probe)
         Bindgen.noteInterfaces(own, ownSources, context)
         let categories = try Bindgen.noteObjc(all, own, files, options, context)
 
@@ -94,7 +97,9 @@ extension Bindgen {
         // does; one that is not is left out, and so is everything using it.
         // Those declared in a field of one ('union { ... } data') come before it.
         var structs: ClangNode[] = []
-        for n in own {
+        var declared = outside.records()
+        declared.append(contentsOf: own)
+        for n in declared {
             if ClangJson.kind(n) == "RecordDecl" && ClangJson.has(n, "id") && context.structs[ClangJson.id(n)] != none {
                 Bindgen.withNested(n, context, &structs)
             }
@@ -133,6 +138,7 @@ extension Bindgen {
             written.body.append("\n/// A struct that starts with 'sType' and 'pNext' (or 'type' and 'next'), or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n")
         }
 
+        Bindgen.emitStructAliases(written.body, outside.typedefs, context, unbindable)
         Bindgen.emitStructAliases(written.body, own, context, unbindable)
         Bindgen.emitConstants(written, statics, macros, probed, context, unbindable)
         if !written.constants.isEmpty {
@@ -199,6 +205,13 @@ extension Bindgen {
         for node in all {
             Bindgen.noteEnums(node, context)
         }
+
+        // A symbol of a function's own may be said by any of its declarations.
+        for node in all where ClangJson.kind(node) == "FunctionDecl" {
+            if ClangJson.objects(node, "inner").contains(where: { ClangJson.kind($0) == "AsmLabelAttr" }), let label = ClangJson.string(node, "mangledName") {
+                context.labels[Bindgen.nameOf(node)] = label.hasPrefix("\u{1}") ? Lexer.slice(label, 1, label.utf8Count) : label
+            }
+        }
     }
 
     /// The headers' own declarations, each with the header it is in, and
@@ -245,27 +258,14 @@ extension Bindgen {
             return
         }
 
-        var roots: (String, String)[] = []
-        for imported in options.imports {
-            roots.append((imported.importedModule, Bindgen.directoryRoot(imported.directory)))
-        }
-
-        let windows = NativeTarget.host.platform == .Windows
+        let places = options.imports.map { (importer: $0.importedModule, place: HeaderPlace($0.place)) }
         for i in 0..<all.count {
             guard !hasSource[i], let file = files[i], !file.isEmpty else {
                 continue
             }
 
             let path = Bindgen.fullPathOf(file)
-            var importedFrom: String? = none
-            for (importer, directory) in roots {
-                if windows ? path.lowercased().hasPrefix(directory.lowercased()) : path.hasPrefix(directory) {
-                    importedFrom = importer
-                    break
-                }
-            }
-
-            guard let fromModule = importedFrom else {
+            guard let fromModule = places.first(where: { $0.place.holds(path) })?.importer else {
                 continue
             }
 
@@ -287,38 +287,40 @@ extension Bindgen {
     static fn nameRecords(_ own: ClangNode[], _ context: BindgenContext) {
         // Structs and unions, naming the anonymous ones after the typedef that owns them.
         for i in 0..<own.count {
-            let node = own[i]
-            let tag = ClangJson.string(node, "tagUsed") ?? ""
-            if ClangJson.kind(node) != "RecordDecl" || (tag != "struct" && tag != "union") || !ClangJson.has(node, "completeDefinition") {
-                continue
+            let tag = ClangJson.string(own[i], "tagUsed") ?? ""
+            if ClangJson.kind(own[i]) == "RecordDecl" && (tag == "struct" || tag == "union") && ClangJson.has(own[i], "completeDefinition") {
+                Bindgen.nameRecord(own[i], own, i, context)
             }
-
-            let id = ClangJson.id(node)
-            guard let name = Bindgen.ownName(node, own, i) else {
-                continue
-            }
-
-            let sable = Bindgen.identifier(name)
-            context.structs[id] = sable
-            context.cSpelling[id] = Bindgen.nameOf(node).isEmpty ? name : tag + " " + name
-            context.structByName[tag + " " + name] = sable
-            context.kinds[sable] = tag == "union" ? .Union : .Struct
-            Bindgen.nestedRecords(node, sable, context)
         }
 
+        // The enums, those declared in a field too, which C has as it has the others.
         for i in 0..<own.count {
-            let node = own[i]
-            if ClangJson.kind(node) != "EnumDecl" {
-                continue
-            }
-
-            let id = ClangJson.id(node)
-            if let name = Bindgen.ownName(node, own, i) {
-                context.enums[id] = Bindgen.identifier(name)
-                context.enumByName["enum " + name] = Bindgen.identifier(name)
-                context.kinds[Bindgen.identifier(name)] = name.contains("FlagBits") ? .Flags : .Enum
+            for node in Bindgen.enums(own[i]) {
+                let named = Bindgen.nameOf(node)
+                if let name = ClangJson.kind(own[i]) == "EnumDecl" ? Bindgen.ownName(node, own, i) : named.isEmpty ? none : named {
+                    let sable = Bindgen.identifier(name)
+                    context.enums[ClangJson.id(node)] = sable
+                    context.enumByName["enum " + name] = sable
+                    context.kinds[sable] = name.contains("FlagBits") ? .Flags : .Enum
+                }
             }
         }
+    }
+
+    /// Names the struct or union at a place of the declarations, and those in its fields.
+    static fn nameRecord(_ node: ClangNode, _ declarations: ClangNode[], _ at: Int, _ context: BindgenContext) {
+        guard let name = Bindgen.ownName(node, declarations, at) else {
+            return
+        }
+
+        let tag = ClangJson.string(node, "tagUsed") ?? ""
+        let id = ClangJson.id(node)
+        let sable = Bindgen.identifier(name)
+        context.structs[id] = sable
+        context.cSpelling[id] = Bindgen.nameOf(node).isEmpty ? name : tag + " " + name
+        context.structByName[tag + " " + name] = sable
+        context.kinds[sable] = tag == "union" ? .Union : .Struct
+        Bindgen.nestedRecords(node, sable, context)
     }
 
     /// Notes the interface tables, JNI's: a typedef 'T' of a pointer to one of the header's structs, each
@@ -618,6 +620,10 @@ extension Bindgen {
 
         try Bindgen.ownLayouts(laidOwn, context, probe, &unbindable)
         try Bindgen.checkBitFields(structs, context, probe, &unbindable)
+        try Bindgen.checkNameless(structs, context, probe, &unbindable)
+        for n in structs where context.alike.contains(ClangJson.id(n)) {
+            unbindable[ClangJson.id(n)] = "it is one of several with no name that a macro declares, which clang's dump does not tell apart"
+        }
 
         var changed = true
         while changed {
@@ -633,7 +639,7 @@ extension Bindgen {
                 // A field's 'struct wl_display *' that first names the struct declares it, incomplete, at
                 // file scope (C11 6.7.2.3): clang puts it here, with no body, and it is no struct of this one's.
                 if parts.contains(where: { ClangJson.kind($0) == "RecordDecl" && ClangJson.has($0, "completeDefinition") && context.structs[ClangJson.id($0)] == none }) {
-                    unbindable[id] = "it has a struct or union of its own inside it that is no field's: its members are the struct's"
+                    unbindable[id] = "it has a struct or union of its own inside it that is no field's"
                     changed = true
                     continue
                 }
@@ -645,7 +651,8 @@ extension Bindgen {
 
                     let mapped = Bindgen.mapField(field, context, unbindable)
                     if mapped.sable == none {
-                        unbindable[id] = "its field '\(Bindgen.nameOf(field))' is \(mapped.reason ?? "")"
+                        let which = context.nameless[ClangJson.id(field)] == none ? "its field '\(Bindgen.nameOf(field))' is" : "its members with no name of their own are in"
+                        unbindable[id] = "\(which) \(mapped.reason ?? "")"
                         changed = true
                         break
                     }
@@ -683,21 +690,19 @@ extension Bindgen {
         let body = written.body
         let constants = written.constants
 
+        let enums = own.flatMap({ Bindgen.enums($0) })
+
         // An enum declared before it is defined ('typedef enum Shade : NSInteger Shade;', the
         // shape NS_ENUM is) is one: bound once, where it has its constants.
         var defined = Set<String>()
-        for node in own {
-            if ClangJson.kind(node) == "EnumDecl", let name = context.enums[ClangJson.id(node)], ClangJson.objects(node, "inner").contains(where: { ClangJson.kind($0) == "EnumConstantDecl" }) {
+        for node in enums {
+            if let name = context.enums[ClangJson.id(node)], ClangJson.objects(node, "inner").contains(where: { ClangJson.kind($0) == "EnumConstantDecl" }) {
                 defined.insert(name)
             }
         }
 
         var emitted = Set<String>()
-        for node in own {
-            if ClangJson.kind(node) != "EnumDecl" {
-                continue
-            }
-
+        for node in enums {
             let id = ClangJson.id(node)
             var values: (String, Int)[] = []
             var next = 0
@@ -994,8 +999,7 @@ extension Bindgen {
                 continue
             }
 
-            let given = Bindgen.nameOf(field)
-            let fieldName = given.isEmpty ? "_" : Bindgen.identifier(given)
+            let fieldName = Bindgen.fieldName(field, context)
             let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
             var zero = Bindgen.zero(type, context)
             if f == 0, let constant = sType {
@@ -1010,6 +1014,10 @@ extension Bindgen {
             }
 
             members.append("    public var \(fieldName): \(type) = \(zero)\n")
+            if let record = Bindgen.namelessRecord(field, context) {
+                Bindgen.forwarded(accessors, record, fieldName, context, unbindable)
+            }
+
             end = Bindgen.round(end, layout.align) + layout.size
             natural = natural.max(other: layout.align)
             f += 1
@@ -1204,16 +1212,31 @@ extension Bindgen {
                 }
             }
 
-            let returned = Bindgen.returnType(Bindgen.strip(Bindgen.qualType(node)))
+            if let convention = Bindgen.otherConvention(node, context) {
+                why = "it is called by the convention \(convention), which Sable has no call of"
+            }
+
+            // The symbol, as the linker adds the platform's prefix to a name.
+            var symbol = name
+            if let label = context.labels[name] {
+                let prefix = context.target.symbolPrefix
+                if label.hasPrefix(prefix) {
+                    symbol = Lexer.slice(label, prefix.utf8Count, label.utf8Count)
+                } else {
+                    why = "its symbol, '\(label)', has no '\(prefix)' before it, which every symbol of a C name has"
+                }
+            }
+
+            let returned = Bindgen.returnType(Bindgen.functionType(node))
             var result: String? = none
-            if why == none, let returnedType = returned, returnedType != "void" {
+            if why == none, let returnedType = returned {
                 let mapped = Bindgen.mapSpelling(Bindgen.strip(returnedType), context, unbindable, 0)
                 if let type = mapped.sable {
-                    result = type
+                    result = Bindgen.result(type)
                 } else {
                     why = "it returns \(mapped.reason ?? "")"
                 }
-            } else if returned == none {
+            } else if why == none && returned == none {
                 why = "it returns a function"
             }
 
@@ -1231,12 +1254,12 @@ extension Bindgen {
 
             if options.dynamic == none {
                 body.append("\n")
-                body.append(sableName == name ? "@extern(\"c\")\n" : "@extern(\"c\", \"\(name)\")\n")
+                body.append(sableName == symbol ? "@extern(\"c\")\n" : "@extern(\"c\", \"\(symbol)\")\n")
                 body.append("public \(pointers ? "unsafe " : "")fn \(sableName)(\(declaration))\(result.map { " -> \($0)" } ?? "")\n")
             }
 
             if !variadic {
-                functions.append(BoundFunction(name: name, sableName: sableName, parameters: list, result: result, firstType: list.isEmpty ? none : list[0].1))
+                functions.append(BoundFunction(name: name, symbol: symbol, sableName: sableName, parameters: list, result: result, firstType: list.isEmpty ? none : list[0].1))
             }
         }
 

@@ -44,12 +44,18 @@ public final class CanonicalLoops: SilFunctionPass {
     public var name: String => "canonical-loops"
 
     public fn run(_ function: SilFunction) {
+        var work = 0
+        CanonicalLoops.run(function, &work)
+    }
+
+    /// 'work' counts the blocks looked at, and those the facts were found of.
+    static fn run(_ function: SilFunction, _ work: inout Int) {
         if function.blocks.isEmpty {
             return
         }
 
         var threaded = false
-        while CanonicalLoops.threadSwitches(function) {
+        while CanonicalLoops.threadSwitches(function, &work) {
             threaded = true
         }
 
@@ -57,32 +63,14 @@ public final class CanonicalLoops: SilFunctionPass {
             Simplify().run(function)
         }
 
-        CanonicalLoops.testBelow(function)
+        CanonicalLoops.testBelow(function, &work)
         if threaded {
-            while CanonicalLoops.oneHeader(function) { }
+            while CanonicalLoops.oneHeader(function, &work) { }
 
             CanonicalLoops.oneLatch(function)
         }
 
-        CanonicalLoops.countAppends(function)
-    }
-
-    /// The blocks that branch to each block, once per edge.
-    static fn predecessors(_ function: SilFunction) -> Dictionary<SilBlock, SilBlock[]> {
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in function.blocks {
-            predecessors[block] = []
-        }
-
-        for block in function.blocks {
-            for successor in block.successors {
-                if predecessors.contains(successor) {
-                    predecessors[successor, default: []].append(block)
-                }
-            }
-        }
-
-        return predecessors
+        CanonicalLoops.countAppends(function, &work)
     }
 
     /// Where the value is among the arguments, by identity; -1 when it is not.
@@ -92,10 +80,22 @@ public final class CanonicalLoops: SilFunctionPass {
     /// to it makes there and then ('enum'): each branch goes to its case's
     /// block instead, passing the payload, and the block's other arguments,
     /// which each case block now takes.
-    static fn threadSwitches(_ function: SilFunction) -> Bool {
-        let predecessors = CanonicalLoops.predecessors(function)
+    ///
+    /// Every such block is looked at once with the facts of the function as
+    /// it was: threading one leaves fewer ways through the function, so what
+    /// dominated a block still does, and a rank still says what cannot be
+    /// reached (LoopBlocks). The predecessors are kept as they become. One
+    /// that takes from, or hands on to, a block changed since is left for
+    /// the next look, as is one whose arguments a replaced branch used:
+    /// true where another look is wanted.
+    static fn threadSwitches(_ function: SilFunction, _ work: inout Int) -> Bool {
+        let predecessors = Predecessors(function)
         let dominators = DominatorTree(function)
         let known = UsesOnce(function)
+        let loops = LoopBlocks(function)
+        var changed = Set<SilBlock>()
+        var removed: SilBlock[] = []
+        work += function.blocks.count
         for block in function.blocks {
             if block === function.entry || block.instructions.count != 1 {
                 continue
@@ -112,7 +112,11 @@ public final class CanonicalLoops: SilFunctionPass {
             // In a loop, where it stands between the loop and a counted shape: an iterator's next() inlined, its
             // Optional switched on and its position handed on with it. Others are left to LLVM.
             // The switch decides whether the loop goes on: one case goes round again, the rest leave.
-            let round = CanonicalLoops.reaching(block, predecessors)
+            if !loops.contains(block) {
+                continue
+            }
+
+            let round = CanonicalLoops.round(block, predecessors, loops, &work)
             let successors = block.successors
             var inRound = 0
             for successor in successors {
@@ -126,8 +130,8 @@ public final class CanonicalLoops: SilFunctionPass {
             }
 
             // Not a 'try?' — an Optional made of what a call gave or threw, which is no iterator's.
-            if predecessors[block]!.contains(where: { p in
-                predecessors[p]!.contains(where: { q in q.terminator is TryApplyInst })
+            if predecessors.of(block).contains(where: { p in
+                predecessors.of(p).contains(where: { q in q.terminator is TryApplyInst })
             }) {
                 continue
             }
@@ -137,7 +141,11 @@ public final class CanonicalLoops: SilFunctionPass {
             let overArray = CanonicalLoops.overArray(block, round)
 
             let position = CanonicalLoops.argumentIndex(block.arguments, switched)
-            let incoming = predecessors[block]!
+            let incoming = predecessors.of(block)
+            if changed.contains(block) || incoming.contains(where: { changed.contains($0) }) {
+                continue
+            }
+
             if incoming.isEmpty || incoming.contains(where: { p in
                 guard let branch = p.terminator as? BranchInst else {
                     return true
@@ -150,7 +158,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
             // Each case's block is reached from the switch alone, by one edge.
             let targets = successors
-            if SilEdit.distinct(targets).count != targets.count || targets.contains(where: { t in t === block || predecessors[t]!.count != 1 }) {
+            if SilEdit.distinct(targets).count != targets.count || targets.contains(where: { t in t === block || predecessors.ways(to: t) != 1 }) {
                 continue
             }
 
@@ -210,7 +218,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
             if others.contains(where: { o in
                 uses.of(o).contains(where: { u in
-                    !targets.contains(where: { t in dominators.dominates(t, u.block!) })
+                    u.block!.terminator !== u && changed.contains(u.block!) && u.isTerminator || !targets.contains(where: { t in dominators.dominates(t, u.block!) })
                 })
             }) {
                 continue
@@ -248,19 +256,30 @@ public final class CanonicalLoops: SilFunctionPass {
                 let from = branch.block!
                 from.instructions[from.instructions.count - 1] = SilEdit.placed(BranchInst(route.target, passed), from, branch.location)
                 SilEdit.remove(route.made.block!, route.made)
+                changed.insert(from)
             }
 
-            CanonicalLoops.removeBlock(function, block)
-            return true
+            for target in targets {
+                predecessors.set(target, routes.filter({ $0.target === target }).map({ $0.branch.block! }).toArray())
+                changed.insert(target)
+            }
+
+            predecessors.set(block, [])
+            removed.append(block)
         }
 
-        return false
+        CanonicalLoops.removeBlocks(function, removed)
+        return !removed.isEmpty
     }
 
-    /// The C#'s 'function.Blocks.Remove(block)'.
-    static fn removeBlock(_ function: SilFunction, _ block: SilBlock) {
-        if let at = function.blocks.firstIndex(where: { $0 === block }) {
-            function.blocks.remove(at: at)
+    static fn removeBlocks(_ function: SilFunction, _ blocks: SilBlock[]) {
+        if blocks.isEmpty {
+            return
+        }
+
+        let gone = Set(blocks)
+        function.blocks = function.blocks.filter({ !gone.contains($0) })
+        for block in blocks {
             block.letGo()
         }
     }
@@ -280,9 +299,18 @@ public final class CanonicalLoops: SilFunctionPass {
     /// of what it takes ('bb1(%total, %i): br bb2(%i)'). The test's block
     /// takes the rest too, which the turns that go round to it hand on
     /// unchanged, and the block goes.
-    static fn oneHeader(_ function: SilFunction) -> Bool {
-        let predecessors = CanonicalLoops.predecessors(function)
+    ///
+    /// Every such block is looked at once with the facts of the function as
+    /// it was, which taking out a block that only branches on leaves true
+    /// of the others; one beside a block changed since is left for the next
+    /// look (see threadSwitches).
+    static fn oneHeader(_ function: SilFunction, _ work: inout Int) -> Bool {
+        let predecessors = Predecessors(function)
         let dominators = DominatorTree(function)
+        let known = UsesOnce(function)
+        var changed = Set<SilBlock>()
+        var removed: SilBlock[] = []
+        work += function.blocks.count
         for block in function.blocks {
             if block === function.entry || block.instructions.count != 1 {
                 continue
@@ -301,14 +329,14 @@ public final class CanonicalLoops: SilFunctionPass {
                 continue
             }
 
-            if predecessors[block]!.contains(where: { p in !(p.terminator is BranchInst) }) {
+            if predecessors.of(block).contains(where: { p in !(p.terminator is BranchInst) }) {
                 continue
             }
 
             // The block's turns come round from those the test lets in; the header's other ways in, from the turns
             // it let in too.
             var turns: SilBlock[] = []
-            for p in predecessors[block]! {
+            for p in predecessors.of(block) {
                 if dominators.dominates(block, p) {
                     turns.append(p)
                 }
@@ -316,7 +344,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
             var others: SilBlock[] = []
             var fromBlock = 0
-            for p in predecessors[header]! {
+            for p in predecessors.of(header) {
                 if p !== block {
                     others.append(p)
                 } else {
@@ -326,7 +354,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
             var all = turns
             all.append(contentsOf: others)
-            if turns.isEmpty || others.isEmpty || fromBlock != 1 || predecessors[test.whenTrue]!.count != 1
+            if turns.isEmpty || others.isEmpty || fromBlock != 1 || predecessors.ways(to: test.whenTrue) != 1
                 || all.contains(where: { p in !dominators.dominates(test.whenTrue, p) })
                 || others.contains(where: { p in
                     if p.terminator is BranchInst {
@@ -342,9 +370,21 @@ public final class CanonicalLoops: SilFunctionPass {
                 continue
             }
 
+            all.append(contentsOf: predecessors.of(block))
+            all.append(header)
+            if changed.contains(block) || all.contains(where: { changed.contains($0) }) {
+                continue
+            }
+
             // Each of the block's arguments used past it, taken by the header after its own and handed round
             // unchanged; one only passed on to the header is what the header takes already.
-            let uses = Uses(function)
+            let uses = known.get()
+            if block.arguments.contains(where: { a in
+                uses.of(a).contains(where: { u in changed.contains(u.block!) && u.isTerminator && u.block!.terminator !== u })
+            }) {
+                continue
+            }
+
             var kept: SilArgument[] = []
             for a in block.arguments {
                 if uses.of(a).contains(where: { u in u !== forward }) {
@@ -385,7 +425,7 @@ public final class CanonicalLoops: SilFunctionPass {
                 onward.append(a)
             }
 
-            for predecessor in SilEdit.distinct(predecessors[block]!) {
+            for predecessor in predecessors.of(block) {
                 CanonicalLoops.retarget(predecessor, block, header, { passed in
                     var made: SilValue[] = []
                     for v in onward {
@@ -400,11 +440,15 @@ public final class CanonicalLoops: SilFunctionPass {
                 })
             }
 
-            CanonicalLoops.removeBlock(function, block)
-            return true
+            for b in all {
+                changed.insert(b)
+            }
+
+            removed.append(block)
         }
 
-        return false
+        CanonicalLoops.removeBlocks(function, removed)
+        return !removed.isEmpty
     }
 
     /// The turns of a counted loop that go round to its header from more
@@ -413,7 +457,7 @@ public final class CanonicalLoops: SilFunctionPass {
     /// through one block, which takes what they hand round differently: the
     /// block that goes round of a loop whose body is a choice (VersionLoops).
     static fn oneLatch(_ function: SilFunction) {
-        let predecessors = CanonicalLoops.predecessors(function)
+        let predecessors = Predecessors(function)
         let dominators = DominatorTree(function)
         let headers = function.blocks
         for header in headers {
@@ -427,13 +471,13 @@ public final class CanonicalLoops: SilFunctionPass {
             }
 
             var turns: SilBlock[] = []
-            for p in predecessors[header]! {
+            for p in predecessors.of(header) {
                 if dominators.dominates(header, p) {
                     turns.append(p)
                 }
             }
 
-            if turns.count < 2 || SilEdit.distinct(turns).count != turns.count || predecessors[header]!.count - turns.count != 1
+            if turns.count < 2 || predecessors.ways(to: header) - turns.count != 1
                 || turns.contains(where: { p in
                     if !dominators.dominates(test.whenTrue, p) {
                         return true
@@ -546,18 +590,19 @@ public final class CanonicalLoops: SilFunctionPass {
     }
 
     /// A loop header's 'i >= n' that leaves when true, as 'i < n' that stays.
-    static fn testBelow(_ function: SilFunction) {
+    static fn testBelow(_ function: SilFunction, _ work: inout Int) {
+        // As they were: a test turned round leads where it did.
+        let predecessors = Predecessors(function)
         let dominators = DominatorTree(function)
+        work += function.blocks.count
         let uses = Uses(function)
         for header in function.blocks {
             guard let test = header.terminator as? CondBranchInst, let atLeast = test.condition as? BuiltinInst, atLeast.name == "cmp_ge_Int" else {
                 continue
             }
 
-            if atLeast.block !== header || uses.of(atLeast).count != 1
-                || !function.blocks.contains(where: { b in
-                    b.branchesTo(header) && dominators.dominates(header, b)
-                }) {
+            work += predecessors.of(header).count
+            if atLeast.block !== header || uses.of(atLeast).count != 1 || !predecessors.of(header).contains(where: { b in dominators.dominates(header, b) }) {
                 continue
             }
 
@@ -581,10 +626,16 @@ public final class CanonicalLoops: SilFunctionPass {
     }
 
     /// An array a counted loop appends to every turn, given its count first and written by index.
-    static fn countAppends(_ function: SilFunction) {
-        let predecessors = CanonicalLoops.predecessors(function)
+    static fn countAppends(_ function: SilFunction, _ work: inout Int) {
+        let predecessors = Predecessors(function)
         let dominators = DominatorTree(function)
         let uses = Uses(function)
+        let loops = LoopBlocks(function)
+        work += function.blocks.count
+        defer {
+            work += loops.work
+        }
+
         var scopes = 0
         for block in function.blocks {
             for instruction in block.instructions {
@@ -605,7 +656,7 @@ public final class CanonicalLoops: SilFunctionPass {
             }
 
             let body = test.whenTrue
-            if body === header || predecessors[body]!.count != 1 {
+            if body === header || predecessors.ways(to: body) != 1 {
                 continue
             }
 
@@ -613,8 +664,8 @@ public final class CanonicalLoops: SilFunctionPass {
                 continue
             }
 
-            let incoming = predecessors[header]!
-            if incoming.count != 2 {
+            let incoming = predecessors.of(header)
+            if incoming.count != 2 || predecessors.ways(to: header) != 2 {
                 continue
             }
 
@@ -676,13 +727,6 @@ public final class CanonicalLoops: SilFunctionPass {
                 continue
             }
 
-            // A loop known to be short is left as it is: holes and a check before it cost more than it saves.
-            let reaching = CanonicalLoops.reaching(header, predecessors)
-            let shortArray = borrowedFrom == none ? counted : CanonicalLoops.stored(borrowedFrom!, preheader, reaching, dominators, uses)
-            if CanonicalLoops.knownShort(shortArray, preheader, dominators, uses) {
-                continue
-            }
-
             // The one append, every turn, to an array of trivial elements nothing else in the loop touches.
             var appends: BuiltinInst[] = []
             for instruction in body.instructions {
@@ -711,6 +755,13 @@ public final class CanonicalLoops: SilFunctionPass {
                 continue
             }
 
+            // A loop known to be short is left as it is: holes and a check before it cost more than it saves.
+            let isBefore = { (user: SilInstruction) in BorrowFields.reaches(user.block!, header, loops) }
+            let shortArray = borrowedFrom == none ? counted : CanonicalLoops.stored(borrowedFrom!, preheader, isBefore, dominators, uses)
+            if CanonicalLoops.knownShort(shortArray, preheader, predecessors, dominators, uses) {
+                continue
+            }
+
             // Empty before the loop: stored once, from 'array_empty', where every way to the loop passes; used
             // otherwise only where the loop is never reached again, or to make room, which leaves it empty
             // ('Sequence.map' reserves what the sequence says it has).
@@ -732,7 +783,7 @@ public final class CanonicalLoops: SilFunctionPass {
             }
 
             if made.address !== slot || !dominators.dominates(made.block!, preheader)
-                || uses.of(slot).contains(where: { u in u !== made && u !== append && !CanonicalLoops.makesRoom(u, slot) && reaching.contains(u.block!) }) {
+                || uses.of(slot).contains(where: { u in u !== made && u !== append && !CanonicalLoops.makesRoom(u, slot) && isBefore(u) }) {
                 continue
             }
 
@@ -788,10 +839,10 @@ public final class CanonicalLoops: SilFunctionPass {
     /// The array a slot holds as the loop starts, when one store on the way
     /// to it puts it there, and no other store can come before the loop: the
     /// array, a copy of it or a slice of all of it. Else the slot.
-    static fn stored(_ slot: SilValue, _ preheader: SilBlock, _ reaching: Set<SilBlock>, _ dominators: DominatorTree, _ uses: Uses) -> SilValue {
+    static fn stored(_ slot: SilValue, _ preheader: SilBlock, _ isBefore: (SilInstruction) -> Bool, _ dominators: DominatorTree, _ uses: Uses) -> SilValue {
         var stores: StoreInst[] = []
         for u in uses.of(slot) {
-            if let s = u as? StoreInst, s.address === slot, reaching.contains(s.block!) {
+            if let s = u as? StoreInst, s.address === slot, isBefore(s) {
                 stores.append(s)
             }
         }
@@ -815,7 +866,7 @@ public final class CanonicalLoops: SilFunctionPass {
     /// Whether the array's count is known to be below 'shortLoop' where the
     /// loop starts: a branch on its count against a literal
     /// ('items.count <= 1') that the loop is reached from only one way of.
-    static fn knownShort(_ array: SilValue, _ preheader: SilBlock, _ dominators: DominatorTree, _ uses: Uses) -> Bool {
+    static fn knownShort(_ array: SilValue, _ preheader: SilBlock, _ predecessors: Predecessors, _ dominators: DominatorTree, _ uses: Uses) -> Bool {
         for use in uses.of(array) {
             guard let counted = use as? BuiltinInst, counted.name == "array_count" else {
                 continue
@@ -861,17 +912,8 @@ public final class CanonicalLoops: SilFunctionPass {
 
                 let taken = whenTrue ? branch.whenTrue : branch.whenFalse
                 let other = whenTrue ? branch.whenFalse : branch.whenTrue
-                if taken !== other && dominators.dominates(taken, preheader) {
-                    var into = 0
-                    for b in taken.function.blocks {
-                        if b.branchesTo(taken) {
-                            into += 1
-                        }
-                    }
-
-                    if into == 1 {
-                        return true
-                    }
+                if taken !== other && dominators.dominates(taken, preheader) && predecessors.of(taken).count == 1 {
+                    return true
                 }
             }
         }
@@ -964,33 +1006,33 @@ public final class CanonicalLoops: SilFunctionPass {
         return false
     }
 
-    /// The blocks from which the header can be reached, the header among them.
-    static fn reaching(_ header: SilBlock, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> Set<SilBlock> {
-        var reaching = Set<SilBlock>()
-        var pending = [header]
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            if reaching.insert(next) {
-                for predecessor in predecessors[next]! {
-                    pending.append(predecessor)
-                }
+    /// The blocks a way round from the block to itself passes, the block
+    /// among them: of those that did as 'loops' was made.
+    static fn round(_ block: SilBlock, _ predecessors: Predecessors, _ loops: LoopBlocks, _ work: inout Int) -> Set<SilBlock> {
+        let rank = loops.rank(block)
+        var round = Set<SilBlock>()
+        var pending = [block]
+        while let next = pending.popLast() {
+            if loops.rank(next) == rank && round.insert(next) {
+                work += 1
+                pending.append(contentsOf: predecessors.of(next))
             }
         }
 
-        return reaching
+        return round
     }
 
     /// Whether the loop's body reaches its preheader again by a way that
     /// does not pass the block that empties the array, as an outer loop's
     /// next turn does when the array is made before that loop.
-    static fn comesRound(_ preheader: SilBlock, _ emptied: SilBlock, _ body: SilBlock, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> Bool {
+    static fn comesRound(_ preheader: SilBlock, _ emptied: SilBlock, _ body: SilBlock, _ predecessors: Predecessors) -> Bool {
         if preheader === emptied {
             return false
         }
 
         var seen = Set<SilBlock>()
         var pending: SilBlock[] = []
-        pending.append(contentsOf: predecessors[preheader]!)
+        pending.append(contentsOf: predecessors.of(preheader))
         while !pending.isEmpty {
             let next = pending.removeLast()
             if next === body {
@@ -998,7 +1040,7 @@ public final class CanonicalLoops: SilFunctionPass {
             }
 
             if next !== emptied && seen.insert(next) {
-                pending.append(contentsOf: predecessors[next]!)
+                pending.append(contentsOf: predecessors.of(next))
             }
         }
 

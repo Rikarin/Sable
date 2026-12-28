@@ -164,6 +164,12 @@ void sable_register_globals(void (*share)(void)) {
     (void)share;
 }
 
+typedef struct SableSharedGlobal SableSharedGlobal;
+
+void sable_global_shared(SableSharedGlobal *global) {
+    (void)global;
+}
+
 void sable_threads_begin(void) {}
 
 // No executor: no task, no worker.

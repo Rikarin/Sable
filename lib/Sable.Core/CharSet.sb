@@ -16,7 +16,8 @@ public struct CharSet: Pattern {
     var low: U64
     var high: U64
 
-    // The rest, as inclusive ranges of code points: first, last, first, last…
+    // The rest, as inclusive ranges of code points: first, last, first, last…,
+    // in order, none of them touching the next.
     var ranges: Int[]
 
     /// The set of the string's characters.
@@ -24,8 +25,23 @@ public struct CharSet: Pattern {
         self.low = 0
         self.high = 0
         self.ranges = []
+        // Those beyond ASCII are put in order once, after the last.
+        var others: Int[] = []
         for character in characters {
-            self.insert(character)
+            let code = character.codePoint
+            if code < 128 {
+                self.insertAscii(code)
+            } else if others.isEmpty || others[others.count - 1] != code {
+                others.append(code)
+            }
+        }
+
+        if others.count > 1 {
+            others.sort()
+        }
+
+        for code in others {
+            self.append(code, code)
         }
     }
 
@@ -64,16 +80,25 @@ public struct CharSet: Pattern {
             return self.hasAscii(code)
         }
 
-        var i = 0
-        while i < ranges.count {
-            if code >= ranges[i] && code <= ranges[i + 1] {
-                return true
-            }
+        let place = self.firstEnding(at: code)
+        return place < ranges.count && ranges[place] <= code
+    }
 
-            i = i + 2
+    // Where the first range is that ends at the code point or after it, or
+    // 'ranges.count' where each ends before it.
+    fn firstEnding(at code: Int) -> Int {
+        var low = 0
+        var high = ranges.count / 2
+        while low < high {
+            let middle = (low + high) / 2
+            if ranges[middle * 2 + 1] < code {
+                low = middle + 1
+            } else {
+                high = middle
+            }
         }
 
-        return false
+        return low * 2
     }
 
     /// Adds the character.
@@ -84,19 +109,58 @@ public struct CharSet: Pattern {
     /// Adds the characters from 'first' to 'last', both included.
     public mutating fn insert(from first: Char, through last: Char) {
         var code = first.codePoint
-        while code <= last.codePoint && code < 128 {
-            if code < 64 {
-                low = low | 1 << U64(code)
-            } else {
-                high = high | 1 << U64(code - 64)
-            }
-
+        let end = last.codePoint
+        while code <= end && code < 128 {
+            self.insertAscii(code)
             code = code + 1
         }
 
-        if code <= last.codePoint {
-            ranges.append(code)
-            ranges.append(last.codePoint)
+        if code > end {
+            return
+        }
+
+        if ranges.isEmpty || code > ranges[ranges.count - 2] {
+            self.append(code, end)
+            return
+        }
+
+        // The ranges it touches become one with it.
+        let start = self.firstEnding(at: code - 1)
+        var stop = start
+        var low = code
+        var high = end
+        while stop < ranges.count && ranges[stop] <= end + 1 {
+            low = ranges[stop] < low ? ranges[stop] : low
+            high = ranges[stop + 1] > high ? ranges[stop + 1] : high
+            stop = stop + 2
+        }
+
+        if stop == start + 2 {
+            ranges[start] = low
+            ranges[start + 1] = high
+        } else {
+            ranges.replaceSubrange(start..<stop, with: [low, high])
+        }
+    }
+
+    mutating fn insertAscii(_ code: Int) {
+        if code < 64 {
+            low = low | 1 << U64(code)
+        } else {
+            high = high | 1 << U64(code - 64)
+        }
+    }
+
+    // Adds a range that begins no earlier than the last one does.
+    mutating fn append(_ first: Int, _ last: Int) {
+        let end = ranges.count
+        if end > 0 && first <= ranges[end - 1] + 1 {
+            if last > ranges[end - 1] {
+                ranges[end - 1] = last
+            }
+        } else {
+            ranges.append(first)
+            ranges.append(last)
         }
     }
 
@@ -105,8 +169,24 @@ public struct CharSet: Pattern {
         var result = self
         result.low = result.low | other.low
         result.high = result.high | other.high
-        for code in other.ranges {
-            result.ranges.append(code)
+        if ranges.isEmpty || other.ranges.isEmpty {
+            result.ranges = ranges.isEmpty ? other.ranges : ranges
+            return result
+        }
+
+        // Both are in order: the one that begins first goes first.
+        result.ranges = []
+        result.ranges.reserveCapacity(ranges.count + other.ranges.count)
+        var i = 0
+        var j = 0
+        while i < ranges.count || j < other.ranges.count {
+            if j == other.ranges.count || i < ranges.count && ranges[i] <= other.ranges[j] {
+                result.append(ranges[i], ranges[i + 1])
+                i = i + 2
+            } else {
+                result.append(other.ranges[j], other.ranges[j + 1])
+                j = j + 2
+            }
         }
 
         return result

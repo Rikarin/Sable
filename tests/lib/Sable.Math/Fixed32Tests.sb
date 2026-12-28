@@ -54,10 +54,36 @@ fn floatsAndFixed64ConvertToTheNearest() {
     expect(F64.converting(raw(-3)) == -3.0 / 65536.0)
     expect(F32.converting(fx("1.5")) == 1.5)
     // Q32.32 to Q16.16: 2^-17 is a tie, to the even count; 3 × 2^-17 too.
-    expect(Fixed32.exactly(Fixed64(bits: 1 << 15)) == Fixed32.zero)
-    expect(Fixed32.exactly(Fixed64(bits: 3 << 15)) == raw(2))
-    expect(Fixed32.exactly(Fixed64(-40000)) == none)
+    expect(Fixed32.converting(Fixed64(bits: 1 << 15)) == Fixed32.zero)
+    expect(Fixed32.converting(Fixed64(bits: 3 << 15)) == raw(2))
+    expect(Fixed32.converting(Fixed64(bits: -3 << 15)) == raw(-2))
+    expect(Fixed32.converting(Fixed64(Fixed32.min) - Fixed64(bits: 1 << 15)) == Fixed32.min)
     expect(Fixed64(Fixed32.min) == Fixed64(-32768))
+}
+
+// #3286.
+@test
+fn aFixed64IsExactlyAFixed32OnlyWhereNothingIsLost() {
+    for bits in [1, -1, 1 << 15, 0xFFFF, 0x18000] as I64[] {
+        expect(Fixed32.exactly(Fixed64(bits: bits)) == none)
+    }
+
+    for bits in [0, 1, -1, 6554, .min, .max] as I32[] {
+        expect(Fixed32.exactly(Fixed64(raw(bits))) == raw(bits))
+    }
+
+    expect(Fixed32.exactly(Fixed64(-40000)) == none)
+    expect(Fixed32.exactly(Fixed64(Fixed32.max) + Fixed64(Fixed32.ulp)) == none)
+}
+
+@test(traps: "40000 does not fit a Fixed32")
+fn aFixed64PastTheRangeTraps() {
+    _ = Fixed32.converting(Fixed64(40000))
+}
+
+@test(traps: "does not fit a Fixed32")
+fn aFixed64ThatRoundsPastTheRangeTraps() {
+    _ = Fixed32.converting(Fixed64(Fixed32.max) + Fixed64(bits: 1 << 15))
 }
 
 @test(traps: "does not fit a Fixed32")
@@ -141,6 +167,84 @@ fn aZeroDivisorTraps() {
 @test(traps: "division by zero")
 fn aZeroDivisorOfTheRemainderTraps() {
     _ = Fixed32.one % Fixed32.zero
+}
+
+// ---- Against 128 bits (#3287) ------------------------------------------------
+
+// The operations as they were worked in 128 bits, to hold those in 64 to.
+
+/// n / d to nearest, ties to even, by the remainder's distance from a half.
+fn widely(_ n: I128, _ d: I128) -> I128 {
+    let negative = (n < 0) != (d < 0)
+    let (num, den) = (U128(n.abs()), U128(d.abs()))
+    var q = num / den
+    let twice = (num - q * den) * 2
+    if twice > den || twice == den && q % 2 == 1 {
+        q += 1
+    }
+
+    return negative ? -I128(q) : I128(q)
+}
+
+fn expectAsWide(_ a: I32, _ b: I32) {
+    let product = widely(I128(a) * I128(b), 65536)
+    let fits = I32.exactly(product).map { raw($0) }
+    expect(raw(a).checkedMul(raw(b)) == fits, "\(a) * \(b)")
+    expect(raw(a).wrappingMul(raw(b)).bits == .truncating(product), "\(a) &* \(b)")
+    if b != 0 {
+        let quotient = I32.exactly(widely(I128(a) << 16, I128(b))).map { raw($0) }
+        expect(raw(a).checkedDiv(raw(b)) == quotient, "\(a) / \(b)")
+    }
+}
+
+fn expectAloneAsWide(_ a: I32) {
+    let down = I128(a) >> 16
+    let up = -(-I128(a) >> 16)
+    let even = widely(I128(a), 65536)
+    let away = a < 0 ? -((-I128(a) + 32768) >> 16) : (I128(a) + 32768) >> 16
+    let ways: (RoundingRule, I128)[] = [(.Down, down), (.Up, up), (.TowardZero, a < 0 ? up : down), (.AwayFromZero, a < 0 ? down : up), (.ToNearestOrEven, even), (.ToNearestOrAwayFromZero, away)]
+    for (rule, whole) in ways {
+        // Past the range it traps.
+        if let bits = I32.exactly(whole << 16) {
+            expect(raw(a).rounded(rule).bits == bits, "\(a) rounded \(rule)")
+        }
+    }
+
+    if a >= 0 {
+        // The root r is nearest: (r - 1/2)² < n < (r + 1/2)², in quarters.
+        let n = I128(a) << 18
+        let r = I128(raw(a).squareRoot().bits) * 2
+        expect((r - 1) * (r - 1) < n || r == 0, "the root of \(a)")
+        expect(n < (r + 1) * (r + 1), "the root of \(a)")
+    }
+}
+
+@test
+fn everyOperationIsThatOf128Bits() {
+    var edges: I32[] = [0, 3, -3, 98765, .min, .min + 1, .max, .max - 1]
+    for shift in 0 as I32..<31 {
+        let power = 1 as I32 << shift
+        edges.append(contentsOf: [power, -power, power - 1, 1 - power, power | 1])
+    }
+
+    for a in edges {
+        expectAloneAsWide(a)
+        for b in edges {
+            expectAsWide(a, b)
+        }
+    }
+
+    // Values of every size, from Marsaglia's xorshift.
+    var state: U64 = 88172645463325252
+    for _ in 0..<20_000 {
+        state = state ^ state << 13
+        state = state ^ state >> 7
+        state = state ^ state << 17
+        let a = I32.truncating(state) >> .truncating(state >> 58 & 31)
+        let b = I32.truncating(state >> 24) >> .truncating(state >> 53 & 31)
+        expectAloneAsWide(a)
+        expectAsWide(a, b)
+    }
 }
 
 // ---- Rounding and functions --------------------------------------------------

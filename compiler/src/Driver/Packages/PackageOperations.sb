@@ -62,7 +62,7 @@ struct PackageOperations {
     static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ dev: Bool, _ path: String?, git: (url: String, reference: GitReference?)? = none) throws(PackageError) {
         let (name, requirementText) = PackageOperations.splitSpecification(specification)
         if let problem = Manifest.packageNameProblem(name) {
-            throw PackageError(problem)
+            throw .usage(problem)
         }
 
         var requirement: VersionRequirement? = none
@@ -70,7 +70,7 @@ struct PackageOperations {
             do {
                 requirement = try VersionRequirement.parse(text)
             } catch {
-                throw PackageError("'\(text)' is not a version requirement: \(error.description())")
+                throw .usage("'\(text)' is not a version requirement: \(error.description())")
             }
         }
 
@@ -196,6 +196,10 @@ struct PackageOperations {
         }
 
         let graph = try PackageGraph.resolve(workspace, ResolveOptions(update: wanted, dryRun: dryRun))
+        for name in packages where graph.lock.find(name) == none && before?.find(name) == none {
+            throw PackageError("there is no dependency '\(name)' to update")
+        }
+
         var changes: String[] = []
         var old: Dictionary<String, Version> = [:]
         var oldSources: Dictionary<String, String> = [:]
@@ -244,8 +248,8 @@ struct PackageOperations {
     /// one its branch or tag (or default branch) names now. The lock file is
     /// brought up to date first, as a build would. A line each, or with
     /// '--message-format json' an object each (docs/05 §5.1).
-    static fn outdated(_ workspace: Workspace, _ members: LocalPackage[]) throws(PackageError) {
-        let graph = try PackageGraph.resolve(workspace)
+    static fn outdated(_ workspace: Workspace, _ members: LocalPackage[], locked: Bool) throws(PackageError) {
+        let graph = try PackageGraph.resolve(workspace, ResolveOptions(locked: locked))
         let registry = try PackageEnvironment.registryFor(workspace)
         let git = GitCheckouts(PackageEnvironment.cacheDirectory, none, Set())
         let json = GlobalOptions.current.messageFormat == "json"
@@ -255,7 +259,7 @@ struct PackageOperations {
             let kinds = [("normal", member.manifest.dependencies), ("dev", member.manifest.devDependencies), ("build", member.manifest.buildDependencies)]
             for (kind, dependencies) in kinds {
                 for dependency in dependencies {
-                    let locked = graph.lock.find(dependency.name)
+                    let held = graph.lock.find(dependency.name)
                     let line = JsonLine()
                     line.string("type", "dependency")
                     line.string("member", member.name)
@@ -271,7 +275,7 @@ struct PackageOperations {
                             line.null("reference")
                         }
 
-                        let commit = locked.flatMap { GitCheckout.parse($0.source) }?.commit
+                        let commit = held.flatMap { GitCheckout.parse($0.source) }?.commit
                         var newest: String? = none
                         do {
                             newest = try git.resolve(dependency.name, url, dependency.reference)
@@ -289,11 +293,11 @@ struct PackageOperations {
                     } else if dependency.path != none {
                         line.string("source", "path")
                         PackageOperations.optional(line, "requirement", dependency.version?.text)
-                        PackageOperations.optional(line, "locked", locked.map { "\($0.version)" })
+                        PackageOperations.optional(line, "locked", held.map { "\($0.version)" })
                         line.null("compatible")
                         line.null("latest")
                         row[2] = "path"
-                        row[3] = locked.map { "\($0.version)" } ?? "-"
+                        row[3] = held.map { "\($0.version)" } ?? "-"
                         row[4] = "-"
                         row[5] = "-"
                     } else {
@@ -310,11 +314,11 @@ struct PackageOperations {
                             unreachable = unreachable ?? registry.whyUnavailable
                         }
 
-                        PackageOperations.optional(line, "locked", locked.map { "\($0.version)" })
+                        PackageOperations.optional(line, "locked", held.map { "\($0.version)" })
                         PackageOperations.optional(line, "compatible", compatible.map { "\($0)" })
                         PackageOperations.optional(line, "latest", latest.map { "\($0)" })
                         row[2] = requirement.text
-                        row[3] = locked.map { "\($0.version)" } ?? "-"
+                        row[3] = held.map { "\($0.version)" } ?? "-"
                         row[4] = compatible.map { "\($0)" } ?? "?"
                         row[5] = latest.map { "\($0)" } ?? "?"
                     }
@@ -392,7 +396,7 @@ struct PackageOperations {
     /// What 'sable publish' uploads: the package's files in a deterministic
     /// archive, and its index entry. Refuses a package that does not
     /// type-check, or whose dependencies the registry could not hold.
-    static fn plan(_ workspace: Workspace, _ pkg: LocalPackage) throws(PackageError) -> PublishPlan {
+    static fn plan(_ workspace: Workspace, _ pkg: LocalPackage, locked: Bool) throws(PackageError) -> PublishPlan {
         let manifest = pkg.manifest
         if let info = manifest.pkg, !info.publish {
             throw PackageError("\(pkg.manifestPath): \(pkg.name) says 'publish: false', so it is not published")
@@ -426,7 +430,7 @@ struct PackageOperations {
             workspace.held = none
         }
 
-        if try PackageBuilder.check(workspace, BuildRequest(packageNames: [pkg.name])) != 0 {
+        if try PackageBuilder.check(workspace, BuildRequest(packageNames: [pkg.name], locked: locked)) != 0 {
             throw PackageError("\(pkg.name) has errors, so it cannot be published")
         }
 
@@ -584,7 +588,7 @@ struct PackageOperations {
     /// without a tag for the version, and failing tests, unless told
     /// otherwise; then uploads the package, signed with the key at
     /// '$SABLE_HOME/key' (made on first publish).
-    static fn publish(_ workspace: Workspace, _ pkg: LocalPackage, dryRun: Bool, allowDirty: Bool, verify: Bool, allowUntagged: Bool, registry given: (any PackageRegistry)?) throws(PackageError) -> PublishPlan {
+    static fn publish(_ workspace: Workspace, _ pkg: LocalPackage, dryRun: Bool, allowDirty: Bool, verify: Bool, allowUntagged: Bool, locked: Bool, registry given: (any PackageRegistry)?) throws(PackageError) -> PublishPlan {
         if !allowDirty {
             let dirty = PackageOperations.dirtyFiles(pkg.directory)
             if !dirty.isEmpty {
@@ -611,9 +615,9 @@ struct PackageOperations {
             throw PackageError("\(pkg.name) \(pkg.version) is already published, and a published version never changes: publish a new version")
         }
 
-        var plan = try PackageOperations.plan(workspace, pkg)
+        var plan = try PackageOperations.plan(workspace, pkg, locked: locked)
         if verify {
-            try PackageOperations.test(workspace, pkg)
+            try PackageOperations.test(workspace, pkg, locked: locked)
         }
 
         Lines.write(PackageOperations.describe(plan).replacing("\n", with: Platform.newline))
@@ -631,9 +635,11 @@ struct PackageOperations {
     /// Runs the package's tests as 'sable test' does, by what it does them
     /// with, and refuses the publish when they fail (docs/05 §5.5). A
     /// package with nothing to test passes.
-    static fn test(_ workspace: Workspace, _ pkg: LocalPackage) throws(PackageError) {
+    static fn test(_ workspace: Workspace, _ pkg: LocalPackage, locked: Bool) throws(PackageError) {
         var options = TestOptions()
         options.jobs = GlobalOptions.current.jobs ?? Platform.processorCount
+        options.locked = locked
+        options.events = GlobalOptions.current.messageFormat == "json"
         if (TestCommand.runMember(options, workspace, pkg, passOverEmpty: true) ?? 0) != 0 {
             throw PackageError("the tests of \(pkg.name) fail, so it is not published (--no-verify skips them)")
         }
@@ -719,9 +725,9 @@ struct PackageOperations {
     /// registry. A directory there that it wrote before, and no package of
     /// the lock file's is in any more, is removed; every other is the
     /// user's own and stays (#2943).
-    static fn vendor(_ workspace: Workspace) throws(PackageError) -> String[] {
+    static fn vendor(_ workspace: Workspace, locked: Bool) throws(PackageError) -> String[] {
         _ = try workspace.everyMember()
-        let graph = try PackageGraph.resolve(workspace, ResolveOptions(features: FeatureRequest(features: [], noDefaultFeatures: false, allFeatures: true), vendoring: true))
+        let graph = try PackageGraph.resolve(workspace, ResolveOptions(features: FeatureRequest(features: [], noDefaultFeatures: false, allFeatures: true), locked: locked, vendoring: true))
         var vendored: String[] = []
         var keep = Set<String>()
         for locked in graph.lock.packages {

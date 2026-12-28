@@ -11,8 +11,8 @@ module Main
 //
 // Times are nanoseconds (Int) where the C# has TimeSpans.
 //
-// The run as JSON events ('--json -') and the reports ('--junit', '--trx',
-// '--json <path>') are TestReport.sb's.
+// The run as JSON events ('--json') and the reports ('--junit', '--trx',
+// '--json=<path>') are TestReport.sb's.
 
 import Compiler.CodeGen
 import Sable.Collections
@@ -284,7 +284,7 @@ struct TestRunner {
             describing.append(contentsOf: harnessArguments)
             described = TestRunner.capture(harness, describing, settings.environment, none)
             if !described.started || described.status != 0 {
-                errorOutput.write(described.errors)
+                TestRunner.sayErrors(described.errors)
                 return described.started && described.status > 0 ? described.status : 1
             }
 
@@ -677,27 +677,17 @@ struct TestRunner {
                 return (none, none)
             }
 
-            // The seed as written: GetRawText.
-            var seed: String? = none
-            if settings["seed"] != none, let at = line.firstRange(of: "\"seed\":") {
-                let rest = String(line[at.upperBound...])
-                var raw = ""
-                for c in rest {
-                    if c == ',' || c == '}' {
-                        break
-                    }
-
-                    raw += String.fromChar(character: c)
+            // Each as written, whatever a number can hold.
+            let written = { (name: String) -> String? in
+                guard let at = line.firstRange(of: "\"\(name)\":") else {
+                    return none
                 }
 
-                seed = raw.trimmed()
+                return String(line[at.upperBound...]).split(where: { $0 == ',' || $0 == '}' }).first.map { String($0).trimmed() }
             }
 
-            var scale: String? = none
-            if let factor = settings["casesScale"] {
-                scale = factor.string
-            }
-
+            let seed = settings["seed"] == none ? none : written("seed")
+            let scale = settings["casesScale"] == none ? none : written("casesScale")
             return (seed, scale)
         }
 
@@ -755,9 +745,9 @@ struct TestRunner {
             }
 
             var limit: Int? = none
-            if let given = test["timeout"], let nanoseconds = given.float {
+            if let given = test["timeoutMilliseconds"], let milliseconds = given.float {
                 // TimeSpan.FromTicks(nanoseconds / 100).
-                limit = Int.clamping(nanoseconds) / 100 * 100
+                limit = Int.clamping(milliseconds * 1e6) / 100 * 100
             }
 
             var retries = 0
@@ -1141,18 +1131,12 @@ struct TestRunner {
             described = TestRunner.capture(harness, arguments, [], none)
         }
 
-        var errors = StandardError()
-        errors.write(described.errors)
+        TestRunner.sayErrors(described.errors)
         if !described.started || described.status != 0 {
             return described.started ? described.status : 1
         }
 
         var output = StandardOutput()
-        if events && cases == none {
-            output.write(described.output)
-            return 0
-        }
-
         let (tests, filteredOut) = TestRunner.parse(described.output)
         let newline = Platform.newline
         let count = snapshots.tests.count + tests.count
@@ -1166,19 +1150,29 @@ struct TestRunner {
         }
 
         for test in snapshots.tests {
-            let (file, line) = TestReport.place(test.location)
-            output.write("{\"name\":\(JsonText.relaxedQuoted(test.name)),\"file\":\(JsonText.relaxedQuoted(file)),\"line\":\(line),\"suite\":\(JsonText.relaxedQuoted(test.suite)),\"tags\":[]}\(newline)")
+            output.write("{\"type\":\"test\",\"name\":\(JsonText.relaxedQuoted(test.name)),\(TestEvents.place(test.location)),\"suite\":\(JsonText.relaxedQuoted(test.suite)),\"tags\":[]}\(newline)")
         }
 
-        for line in described.output.split("\n") where line.hasPrefix("{") && !line.hasPrefix("{\"filteredOut\":") {
+        for line in described.output.split("\n") where line.hasPrefix("{\"type\":\"test\",") {
             output.write(line.trimmed() + newline)
         }
 
         let (seed, scale) = TestRunner.propertySettings(described.output)
         let leftOut = TestRunner.leftOut(described.output)
-        let settings = seed == none ? "" : ",\"seed\":\(seed!),\"casesScale\":\"\(scale ?? "1")\""
-        output.write("{\"filteredOut\":\(snapshots.filteredOut + filteredOut)\(settings),\"tests\":\(count)\(leftOut == 0 ? "" : ",\"notBuilt\":\(leftOut)")}\(newline)")
+        let settings = seed == none ? "" : ",\"seed\":\(seed!),\"casesScale\":\(scale ?? "1")"
+        output.write("{\"type\":\"testList\",\"filteredOut\":\(snapshots.filteredOut + filteredOut)\(settings),\"tests\":\(count)\(leftOut == 0 ? "" : ",\"notBuilt\":\(leftOut)")}\(newline)")
         return 0
+    }
+
+    /// What a harness wrote to standard error, there; where messages are
+    /// JSON, an error as this command's own is (docs/05 §5.1).
+    static fn sayErrors(_ said: String) {
+        if GlobalOptions.current.messageFormat != "json" {
+            var errors = StandardError()
+            errors.write(said)
+        } else if !said.trimmed().isEmpty {
+            Lines.fail(said.trimmed())
+        }
     }
 
     /// Runs the harness to its end, keeping what it wrote; not started,

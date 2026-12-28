@@ -61,6 +61,23 @@ fn mockable(_ declaration: Declaration, into output: inout Output) {
         return
     }
 
+    // The mock's own names beside the protocol's: one that is taken has a
+    // `_` after it. Those that a test writes, `on` and the setters of `on`,
+    // are as they are beside a method that differs from them.
+    var names = members.map { $0.name }
+    var properties = members.filter { $0.isProperty }.map { $0.name }
+    let on = freeName("on", &properties)
+    let owner = freeName("owner", &names)
+    for i in 0..<members.count {
+        members[i].stored = freeName("member\(i)", &names)
+        members[i].storedSet = freeName("member\(i)Set", &names)
+        if members[i].isSettable {
+            let member = members[i]
+            var called = members.filter { $0.isProperty || $0.takes(member.result) }.map { $0.name }
+            members[i].setter = freeName("set" + member.name.slice(from: 0, to: 1).uppercased() + member.name.slice(from: 1, to: member.name.count), &called)
+        }
+    }
+
     let mock = "Mock" + declaration.name
     let access = declaration.isPublic ? "public " : declaration.isPackage ? "package " : ""
     let body = TextBuilder()
@@ -69,46 +86,58 @@ fn mockable(_ declaration: Declaration, into output: inout Output) {
     body.appendLine("@immutable")
     body.appendLine("\(access)final class \(mock): \(name), Mocked {")
     body.appendLine("    \(access)let recorder: MockRecorder")
-    for (i, member) in members.enumerated() {
-        body.appendLine("    let member\(i): MockMethod<\(member.arguments), \(member.result), \(member.thrown)>")
+    for member in members {
+        body.appendLine("    let \(member.stored): MockMethod<\(member.arguments), \(member.result), \(member.thrown)>")
         if member.isSettable {
-            body.appendLine("    let member\(i)Set: MockMethod<\(member.result), Void, Never>")
+            body.appendLine("    let \(member.storedSet): MockMethod<\(member.result), Void, Never>")
         }
     }
 
     body.appendLine()
     body.appendLine("    \(access)init(_ behavior: MockBehavior = .Loose) {")
     body.appendLine("        recorder = MockRecorder(behavior)")
-    for (i, member) in members.enumerated() {
+    for member in members {
         let otherwise = member.empty.map { ", otherwise: { \($0) }" } ?? ""
         // Of its property's type: no expression says every type.
-        body.appendLine("        member\(i) = MockMethod(recorder, describe: { arguments in \(member.describe("arguments")) }\(otherwise))")
+        body.appendLine("        \(member.stored) = MockMethod(recorder, describe: { arguments in \(member.describe("arguments")) }\(otherwise))")
         if member.isSettable {
-            body.appendLine("        member\(i)Set = MockMethod(recorder, describe: { value in \"\(member.name) = \\(value:?)\" }, otherwise: { () })")
+            body.appendLine("        \(member.storedSet) = MockMethod(recorder, describe: { value in \"\(member.name) = \\(value:?)\" }, otherwise: { () })")
         }
     }
 
     body.appendLine("    }")
-    for (i, member) in members.enumerated() {
+    for member in members {
         body.appendLine()
-        body.append(member.implementation(i, access))
+        body.append(member.implementation(access))
     }
 
     body.appendLine()
     body.appendLine("    /// The calls of each member that the matchers given match, to stub and to verify.")
-    body.appendLine("    \(access)var on: Calls => Calls(owner: self)")
+    body.appendLine("    \(access)var \(on): Calls => Calls(\(owner): self)")
     body.appendLine()
     body.appendLine("    \(access)struct Calls {")
-    body.appendLine("        let owner: \(mock)")
-    for (i, member) in members.enumerated() {
+    body.appendLine("        let \(owner): \(mock)")
+    for member in members {
         body.appendLine()
-        body.append(member.calls(i, access))
+        body.append(member.calls(owner, access))
     }
 
     body.appendLine("    }")
     body.appendLine("}")
     let file = declaration.moduleName.replacing(".", with: "_") + "_" + name.replacing(".", with: "_")
     output.add(file: "\(file).mockable.sb", types.importLines() + "\n" + body.build())
+}
+
+/// The name, or with as many `_` after it as it takes to be none of those
+/// taken; from now on it is one of them.
+fn freeName(_ wanted: String, _ taken: inout String[]) -> String {
+    var name = wanted
+    while taken.contains(name) {
+        name += "_"
+    }
+
+    taken.append(name)
+    return name
 }
 
 fn problem(ofProperty property: Member) -> String? {
@@ -118,6 +147,11 @@ fn problem(ofProperty property: Member) -> String? {
 
     if property.isStatic {
         return "'\(property.name)' is static"
+    }
+
+    // What `Mocked` requires.
+    if property.name == "recorder" {
+        return "its property 'recorder' has the name of the one that holds a mock's calls"
     }
 
     if property.isAsync {
@@ -182,6 +216,12 @@ struct MockedMember {
     let thrown: String
     let empty: String?
 
+    // The mock's names for what answers its calls, or its writes, and for
+    // the matcher of writes.
+    var stored: String = ""
+    var storedSet: String = ""
+    var setter: String = ""
+
     init(_ member: Member, isProperty: Bool, _ writer: inout TypeWriter) {
         name = member.name
         self.isProperty = isProperty
@@ -223,6 +263,11 @@ struct MockedMember {
     fn isSame(as other: MockedMember) -> Bool {
         return !isProperty && !other.isProperty && name == other.name && labels == other.labels && declared == other.declared
             && result == other.result && thrown == other.thrown && isAsync == other.isAsync
+    }
+
+    // Whether it is a method of one parameter with no label, of the type.
+    fn takes(_ type: String) -> Bool {
+        return !isProperty && labels == [""] && types == [type]
     }
 
     // The arguments' type: a tuple of several, Void of none.
@@ -269,7 +314,7 @@ struct MockedMember {
         return parts.joined(separator: ", ")
     }
 
-    fn implementation(_ i: Int, _ access: String) -> String {
+    fn implementation(_ access: String) -> String {
         let text = TextBuilder()
         let waits = isAsync ? "await " : ""
         let tries = isThrowing ? "try " : ""
@@ -277,11 +322,11 @@ struct MockedMember {
         if isProperty {
             text.appendLine("    \(access)var \(name): \(result) {")
             text.appendLine("        get {")
-            text.appendLine("            return member\(i).invoke(())")
+            text.appendLine("            return \(stored).invoke(())")
             text.appendLine("        }")
             if isSettable {
                 text.appendLine("        set(value) {")
-                text.appendLine("            member\(i)Set.invoke(value)")
+                text.appendLine("            \(storedSet).invoke(value)")
                 text.appendLine("        }")
             }
 
@@ -293,24 +338,23 @@ struct MockedMember {
         let returns = result == "Void" ? "" : " -> \(result)"
         let parameters = parameterList({ declared[$0] })
         text.appendLine("    \(access)fn \(name)(\(parameters))\(effects)\(returns) {")
-        text.appendLine("        \(result == "Void" ? "" : "return ")\(tries)\(waits)member\(i).\(invoke)(\(given))")
+        text.appendLine("        \(result == "Void" ? "" : "return ")\(tries)\(waits)\(stored).\(invoke)(\(given))")
         text.appendLine("    }")
         return text.build()
     }
 
-    fn calls(_ i: Int, _ access: String) -> String {
+    fn calls(_ owner: String, _ access: String) -> String {
         let text = TextBuilder()
         let call = "MockCall<\(arguments), \(result), \(thrown)>"
         if isProperty {
             text.appendLine("        /// Reads of '\(name)'.")
-            text.appendLine("        \(access)var \(name): \(call) => MockCall(owner.member\(i), \"\(name)\", { _ in true })")
+            text.appendLine("        \(access)var \(name): \(call) => MockCall(\(owner).\(stored), \"\(name)\", { _ in true })")
             if isSettable {
-                let setter = "set" + name.slice(from: 0, to: 1).uppercased() + name.slice(from: 1, to: name.count)
                 let setCall = "MockCall<\(result), Void, Never>"
                 text.appendLine()
                 text.appendLine("        /// Writes of '\(name)' that the matcher matches.")
                 text.appendLine("        \(access)fn \(setter)(_ value: Matcher<\(result)> = .any) -> \(setCall) {")
-                text.appendLine("            return MockCall(owner.member\(i)Set, \"\(name) = \\(value)\", { value.matches($0) })")
+                text.appendLine("            return MockCall(\(owner).\(storedSet), \"\(name) = \\(value)\", { value.matches($0) })")
                 text.appendLine("        }")
             }
 
@@ -333,7 +377,7 @@ struct MockedMember {
         let matches = tests.isEmpty ? "_ in true" : "arguments in " + tests.joined(separator: " && ")
         text.appendLine("        /// The calls of '\(name)' that the matchers match.")
         text.appendLine("        \(access)fn \(name)(\(parameterList({ "Matcher<\(types[$0])>" }, defaults: " = .any", only: given))) -> \(call) {")
-        text.appendLine("            return MockCall(owner.member\(i), \"\(name)(\(shown.joined(separator: ", ")))\", { \(matches) })")
+        text.appendLine("            return MockCall(\(owner).\(stored), \"\(name)(\(shown.joined(separator: ", ")))\", { \(matches) })")
         text.appendLine("        }")
         if equatable && !types.isEmpty {
             var equal: String[] = []

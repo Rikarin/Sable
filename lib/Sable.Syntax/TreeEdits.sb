@@ -1,0 +1,497 @@
+module Sable.Syntax
+
+// Where the text of a tree is once the tree is made again, for the spans kept
+// in it: a node's own diagnostics are relative to its start, and what is
+// edited in it moves what is after. The edits of SyntaxNode are recorded as
+// they are made, which is exact; of any other change the two trees are
+// compared, by which of their tokens are the same ones. None of it is done
+// for a tree with no diagnostics.
+
+// One stretch of the old text and how wide what is there now is: 0 for text
+// that is gone, a width of 0 for text put in.
+struct TreeEdit {
+    let at: Int
+    let width: Int
+    let made: Int
+
+    // How much the text before it grew.
+    let before: Int
+
+    // How much the text up to its end grew.
+    var after: Int => before + made - width
+}
+
+// The edits, in the old text's order, none over another.
+struct TreeEdits {
+    var all: TreeEdit[] = []
+
+    // Whether what is done to a tree is to be recorded.
+    var isOn: Bool = false
+
+    init(isOn: Bool = false) {
+        self.isOn = isOn
+    }
+
+    var count: Int => all.count
+
+    mutating fn add(_ at: Int, _ width: Int, _ made: Int) {
+        if width > 0 || made > 0 {
+            all.append(TreeEdit { at: at, width: width, made: made, before: all.last?.after ?? 0 })
+        }
+    }
+
+    // Leaves out those from an index on.
+    mutating fn drop(from first: Int) {
+        all.removeLast(all.count - first)
+    }
+
+    // Those from an index on again, with that much text put in at a place
+    // before them.
+    mutating fn insert(_ made: Int, at: Int, before first: Int) {
+        let later = all[first...].toArray()
+        drop(from: first)
+        add(at, 0, made)
+        for edit in later {
+            add(edit.at, edit.width, edit.made)
+        }
+    }
+
+    // Where the text from an offset of the old text on is, or, for an end, the
+    // text up to it: by the edits from an index on, the first of what the
+    // offset is in. What is in an edit is at its start, or its end.
+    fn place(_ offset: Int, isEnd: Bool, from first: Int) -> Int {
+        var low = first
+        var high = all.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if isEnd ? all[middle].at < offset : all[middle].at <= offset {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low == first {
+            return offset
+        }
+
+        let edit = all[low - 1]
+        let base = all[first].before
+        if isEnd && offset <= edit.at + edit.width {
+            return edit.at + edit.before - base + edit.made
+        }
+
+        if !isEnd && offset < edit.at + edit.width {
+            return edit.at + edit.before - base
+        }
+
+        return offset + edit.after - base
+    }
+
+    // A node's own diagnostics where they are after the edits from an index
+    // on, which are those in it: `position` is where the node was and `width`
+    // how wide.
+    fn moved(_ diagnostics: SyntaxDiagnostic[], at position: Int, width: Int, from first: Int = 0) -> SyntaxDiagnostic[] {
+        if first == all.count {
+            return diagnostics
+        }
+
+        let now = width + all[all.count - 1].after - all[first].before
+        return diagnostics.map({ diagnostic in
+            // One of no text stays after what is before it.
+            let span = diagnostic.span
+            let end = (place(position + span.end, isEnd: true, from: first) - position).min(other: now)
+            let start = span.isEmpty ? end : (place(position + span.start, isEnd: false, from: first) - position).min(other: end)
+            return SyntaxDiagnostic(diagnostic.descriptor, TextSpan(from: start, to: end), diagnostic.arguments)
+        })
+    }
+
+    // ---- Comparing --------------------------------------------------------
+
+    // What is still to compare, or an edit that waits its turn.
+    union Step {
+        Compare(GreenNode, Int, GreenNode)
+        Edit(Int, Int, Int)
+    }
+
+    // What became of a node or a token at that place, or none of one gone.
+    mutating fn change(_ old: GreenNode, at: Int, to new: GreenNode?) {
+        guard let new = new else {
+            add(at, old.width, 0)
+            return
+        }
+
+        run([.Compare(old, at, new)])
+    }
+
+    // What became of a node's slots.
+    mutating fn changeSlots(of old: GreenNode, at: Int, to new: GreenNode?[]) {
+        var steps: Step[] = []
+        TreeEdits.slots(old, at, new, into: &steps)
+        run(steps.reversed().toArray())
+    }
+
+    // The steps, the last first.
+    mutating fn run(_ steps: Step[]) {
+        var left = steps
+        while let step = left.popLast() {
+            match step {
+                case .Edit(let at, let width, let made) => add(at, width, made)
+                case .Compare(let old, let at, let new) => {
+                    // In the text's order, so the first goes on last.
+                    let first = left.count
+                    TreeEdits.compare(old, at, new, into: &left)
+                    left[first...].reverse()
+                }
+            }
+        }
+    }
+
+    static fn compare(_ old: GreenNode, _ at: Int, _ new: GreenNode, into all: inout Step[]) {
+        if old === new {
+            return
+        }
+
+        if old.isToken && new.isToken {
+            TreeEdits.tokens(old, at, new, into: &all)
+        } else if old.isNode && new.isNode && old.kind == new.kind {
+            var slots: GreenNode?[] = []
+            slots.reserveCapacity(new.slotCount)
+            for i in 0..<new.slotCount {
+                slots.append(new.slot(i))
+            }
+
+            TreeEdits.slots(old, at, slots, into: &all)
+        } else {
+            TreeEdits.leaves([old], at, [new], into: &all)
+        }
+    }
+
+    // A node's slots: each against the one that is there now, or, for a list,
+    // whose items may be others, and for a node that has none of them still,
+    // which may be another with this one in it, by the tokens in them.
+    static fn slots(_ old: GreenNode, _ at: Int, _ new: GreenNode?[], into all: inout Step[]) {
+        let count = old.slotCount
+        if !old.isList && count == new.count && (0..<count).contains(where: { old.slot($0) != none && SyntaxRewriting.same(old.slot($0), new[$0]) }) {
+            var position = at
+            for i in 0..<count {
+                if let child = old.slot(i) {
+                    if let made = new[i] {
+                        if !(child === made) {
+                            all.append(.Compare(child, position, made))
+                        }
+                    } else {
+                        all.append(.Edit(position, child.width, 0))
+                    }
+
+                    position += child.width
+                } else if let made = new[i] {
+                    all.append(.Edit(position, 0, made.width))
+                }
+            }
+
+            return
+        }
+
+        // Only what is between what the two share at each end.
+        var first = 0
+        while first < count && first < new.count && SyntaxRewriting.same(old.slot(first), new[first]) {
+            first += 1
+        }
+
+        var last = 0
+        while last < count - first && last < new.count - first && SyntaxRewriting.same(old.slot(count - 1 - last), new[new.count - 1 - last]) {
+            last += 1
+        }
+
+        var before: GreenNode[] = []
+        for i in first..<(count - last) {
+            if let child = old.slot(i) {
+                before.append(child)
+            }
+        }
+
+        TreeEdits.leaves(before, at + (first == count ? old.width : old.offset(ofSlot: first)), new[first..<(new.count - last)].compactMap({ $0 }), into: &all)
+    }
+
+    // Nodes and tokens by the tokens they are made of: those that are in both
+    // stay, and what is between two of them is replaced by what is there now.
+    static fn leaves(_ old: GreenNode[], _ at: Int, _ new: GreenNode[], into all: inout Step[]) {
+        let before = TreeEdits.tokens(in: old)
+        let after = TreeEdits.tokens(in: new)
+        TreeEdits.runs(before, after, at, into: &all) { (a, b, position, all) in
+            if a.count == b.count {
+                var start = position
+                for i in 0..<a.count {
+                    all.append(.Compare(a[i], start, b[i]))
+                    start += a[i].width
+                }
+
+                return
+            }
+
+            // The trivia at the edges, and the text between them.
+            let wide = TreeEdits.width(a)
+            let wideNow = TreeEdits.width(b)
+            if a.isEmpty || b.isEmpty {
+                all.append(.Edit(position, wide, wideNow))
+                return
+            }
+
+            let lead = a[0].leadingWidth
+            let leadNow = b[0].leadingWidth
+            let trail = a[^1].trailingWidth
+            let trailNow = b[^1].trailingWidth
+            all.append(.Edit(position, lead, leadNow))
+            all.append(.Edit(position + lead, wide - lead - trail, wideNow - leadNow - trailNow))
+            all.append(.Edit(position + wide - trail, trail, trailNow))
+        }
+    }
+
+    // A token: its trivia piece by piece, and its text.
+    static fn tokens(_ old: GreenNode, _ at: Int, _ new: GreenNode, into all: inout Step[]) {
+        let lead = TreeEdits.width(old.leadingTrivia)
+        TreeEdits.runs(old.leadingTrivia, new.leadingTrivia, at, into: &all, TreeEdits.pieces)
+        let width = old.text.utf8Count
+        if old.text != new.text {
+            all.append(.Edit(at + lead, width, new.text.utf8Count))
+        }
+
+        TreeEdits.runs(old.trailingTrivia, new.trailingTrivia, at + lead + width, into: &all, TreeEdits.pieces)
+    }
+
+    // Pieces of trivia in the place of others: the tree of one against that
+    // of the other.
+    static fn pieces(_ old: GreenNode[:], _ new: GreenNode[:], _ at: Int, _ all: inout Step[]) {
+        if old.count != new.count {
+            all.append(.Edit(at, TreeEdits.width(old), TreeEdits.width(new)))
+            return
+        }
+
+        var position = at
+        for i in 0..<old.count {
+            if let tree = old[i].structure {
+                if let made = new[i].structure {
+                    all.append(.Compare(tree, position, made))
+                    position += tree.width
+                    continue
+                }
+            }
+
+            if old[i].text != new[i].text {
+                all.append(.Edit(position, old[i].width, new[i].width))
+            }
+
+            position += old[i].width
+        }
+    }
+
+    static fn width(_ greens: GreenNode[:]) -> Int {
+        var width = 0
+        for green in greens {
+            width += green.width
+        }
+
+        return width
+    }
+
+    static fn tokens(in trees: GreenNode[]) -> GreenNode[] {
+        var found: GreenNode[] = []
+        var left = trees.reversed().toArray()
+        while let green = left.popLast() {
+            if green.isToken {
+                found.append(green)
+                continue
+            }
+
+            for i in 0..<green.slotCount {
+                if let child = green.slot(green.slotCount - 1 - i) {
+                    left.append(child)
+                }
+            }
+        }
+
+        return found
+    }
+
+    // The runs of one array that are not in the other, each with what the
+    // other has in its place and where it starts.
+    static fn runs(_ old: GreenNode[], _ new: GreenNode[], _ at: Int, into all: inout Step[], _ body: (GreenNode[:], GreenNode[:], Int, inout Step[]) -> Void) {
+        let partners = TreeEdits.partners(old, new)
+        var i = 0
+        var j = 0
+        var position = at
+        while i < old.count || j < new.count {
+            if i < old.count && partners[i] == j {
+                position += old[i].width
+                i += 1
+                j += 1
+                continue
+            }
+
+            var end = i
+            while end < old.count && partners[end] < 0 {
+                end += 1
+            }
+
+            let endNow = end < old.count ? partners[end] : new.count
+            body(old[i..<end], new[j..<endNow], position, &all)
+            while i < end {
+                position += old[i].width
+                i += 1
+            }
+
+            j = endNow
+        }
+    }
+
+    // For each of the old ones the place of the same object among the new, or
+    // -1, in order: what both have at each end, those between that are once
+    // in both, as many as are in the same order, and what is the same next to
+    // those.
+    static fn partners(_ old: GreenNode[], _ new: GreenNode[]) -> Int[] {
+        var partners = Int[](repeating: -1, count: old.count)
+        let (low, high, lowNow, highNow) = TreeEdits.ends(old, 0..<old.count, new, 0..<new.count, &partners)
+        if low == high || lowNow == highNow {
+            return partners
+        }
+
+        // How often each is there, and where it is now.
+        var here: [ObjectIdentity: Int] = [:]
+        for i in low..<high {
+            here[ObjectIdentity(old[i]), default: 0] += 1
+        }
+
+        var now: [ObjectIdentity: Int] = [:]
+        for j in lowNow..<highNow {
+            let identity = ObjectIdentity(new[j])
+            now[identity] = now[identity] == none ? j : -1
+        }
+
+        // The longest run of them in order: `tails[k]` is the one that ends
+        // the best of k + 1.
+        var tails: Int[] = []
+        var previous = Int[](repeating: -1, count: high - low)
+        var places = Int[](repeating: -1, count: high - low)
+        for i in low..<high {
+            let identity = ObjectIdentity(old[i])
+            guard let j = now[identity] else {
+                continue
+            }
+
+            if j < 0 || here[identity] != 1 {
+                continue
+            }
+
+            places[i - low] = j
+            let k = tails.partitionPoint(where: { places[$0 - low] < j })
+            previous[i - low] = k > 0 ? tails[k - 1] : -1
+            if k == tails.count {
+                tails.append(i)
+            } else {
+                tails[k] = i
+            }
+        }
+
+        var anchors: Int[] = []
+        var at = tails.last ?? -1
+        while at >= 0 {
+            anchors.append(at)
+            partners[at] = places[at - low]
+            at = previous[at - low]
+        }
+
+        var i = low
+        var j = lowNow
+        while let anchor = anchors.popLast() {
+            _ = TreeEdits.ends(old, i..<anchor, new, j..<partners[anchor], &partners)
+            i = anchor + 1
+            j = partners[anchor] + 1
+        }
+
+        _ = TreeEdits.ends(old, i..<high, new, j..<highNow, &partners)
+        return partners
+    }
+
+    // Pairs what two ranges have the same at each end: what is left between.
+    static fn ends(_ old: GreenNode[], _ range: Range<Int>, _ new: GreenNode[], _ rangeNow: Range<Int>, _ partners: inout Int[]) -> (Int, Int, Int, Int) {
+        var low = range.lowerBound
+        var high = range.upperBound
+        var lowNow = rangeNow.lowerBound
+        var highNow = rangeNow.upperBound
+        while low < high && lowNow < highNow && old[low] === new[lowNow] {
+            partners[low] = lowNow
+            low += 1
+            lowNow += 1
+        }
+
+        while low < high && lowNow < highNow && old[high - 1] === new[highNow - 1] {
+            high -= 1
+            highNow -= 1
+            partners[high] = highNow
+        }
+
+        return (low, high, lowNow, highNow)
+    }
+
+    // ---- What a rebuild does ----------------------------------------------
+
+    // What a rewrite gave for a node that was made again already, whose edits
+    // are those from an index on.
+    mutating fn replaced(_ old: GreenNode, at: Int, made: GreenNode, by result: GreenNode, from first: Int) {
+        if made === result || TreeEdits.sameSlots(made, result) {
+            return
+        }
+
+        if let offset = TreeEdits.offset(of: made, in: result) {
+            insert(offset, at: at, before: first)
+            add(at + old.width, 0, result.width - made.width - offset)
+            return
+        }
+
+        drop(from: first)
+        change(old, at: at, to: result)
+    }
+
+    // Whether it is the same node but for its annotations and diagnostics.
+    static fn sameSlots(_ a: GreenNode, _ b: GreenNode) -> Bool {
+        if !a.isNode || a.kind != b.kind || a.slotCount != b.slotCount {
+            return false
+        }
+
+        for i in 0..<a.slotCount {
+            if !SyntaxRewriting.same(a.slot(i), b.slot(i)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Where a node is in the tree of another.
+    static fn offset(of node: GreenNode, in tree: GreenNode) -> Int? {
+        var left = [(tree, 0)]
+        while let (green, at) = left.popLast() {
+            if green === node {
+                return at
+            }
+
+            if green.width < node.width {
+                continue
+            }
+
+            var position = at
+            for i in 0..<green.slotCount {
+                if let child = green.slot(i) {
+                    if child.isNode {
+                        left.append((child, position))
+                    }
+
+                    position += child.width
+                }
+            }
+        }
+
+        return none
+    }
+}

@@ -575,7 +575,7 @@ function choosePackage(member) {
         }
 
         /** @type {{ name: string, version: string, description: string | null }[]} */
-        const hits = JSON.parse(result.stdout);
+        const hits = result.stdout.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line)).filter((hit) => hit.type === "searchResult");
         pick.items = hits.length > 0
           ? [onDisk, ...hits.map((h) => ({ label: h.name, description: h.version, detail: h.description ?? undefined, alwaysShow: true, hit: h }))]
           : [onDisk, { label: `No package matches '${query.trim()}'`, alwaysShow: true, unavailable: true }];

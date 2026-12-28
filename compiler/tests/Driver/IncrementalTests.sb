@@ -898,6 +898,34 @@ fn whatAUnitMakesIsRegisteredWithItsType() {
     expect(everything.contains("call void @sable.registers."))
 }
 
+/// A unit names a global set up on first use nowhere but where it is used, so
+/// that the linker leaves it out of a program that reaches it nowhere
+/// (#6518): what shares it is handed to the runtime by its initializer, and by
+/// the function that shares the unit's others for those alone.
+@test
+fn aGlobalSetUpOnFirstUseIsSharedByItsInitializer() {
+    let app = parsedFile("app.sb", "module Main\nimport Kit\nfn main() { print(\"\\(first()) \\(count)\") }")
+    let kit = SourceFile("kit.sb", .parse("""
+        module Kit
+        @immutable
+        public final class Names {
+            public static let lazily: Names = Names("lazily")
+            public let first: String
+            init(_ first: String) { self.first = first }
+        }
+        public fn first() -> String => Names.lazily.first
+        public let count: String = "\\(Names.lazily.first.count)"
+        """, programOptions()), packageName: "kit")
+    let (silModule, diagnostics) = SilGen.lowerUnit(kept(compiledWithLibrary([app, kit])), SilUnit({ $0 === kit }))
+    expect(diagnostics.isEmpty)
+    expect(silModule.lazyGlobals.contains("Kit.Names.lazily"))
+    let functions = LlvmEmitter.emit(silModule).split("\ndefine ")
+    let shares = functions.filter({ $0.contains("sable.globals.share\"() {") || $0.contains("sable.globals.share() {") })
+    expect(!shares.contains(where: { $0.contains("Kit.Names.lazily") }))
+    let handing = functions.filter({ $0.contains("call void @sable_global_shared(ptr @\"sable.global.Kit.Names.lazily$shared\")") })
+    expect(handing.count == 1, "\(handing.count) functions hand it to the runtime")
+}
+
 /// A 'const' table of numbers (#768) is the same LLVM constant in each unit
 /// that has its global, the one that declares it and one that reads it, so
 /// that whichever the linker keeps holds its values; the unit that sets the

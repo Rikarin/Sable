@@ -1,26 +1,142 @@
 module Sable.Diagnostics
 
-/// What an attribute of a span, an event or a measurement holds: text, an
-/// integer, a number, a truth, as OpenTelemetry's attributes do.
+import Sable.Text
+
+/// What an attribute holds, of a span, an event, a measurement or a log
+/// record: text, an integer, a number, a truth, or an array of them, as
+/// OpenTelemetry's attributes do; and what those of its log records may
+/// besides: nothing, and attributes of their own.
 ///
 /// ```sable
 /// assert(AttributeValue.Integer(200).description() == "200")
 /// assert(AttributeValue.Text("GET").description() == "GET")
+/// assert(AttributeValue.Sequence([.Text("a"), .Integer(1)]).description() == "[\"a\",1]")
+/// assert(AttributeValue.Structure([KeyValue("id", 7), KeyValue("paid", true)]).description() == "{\"id\":7,\"paid\":true}")
 /// ```
 @derive(Equatable, Hashable, Debug)
 public union AttributeValue {
+    /// No value: JSON's null.
+    Empty
     Text(String)
     Integer(Int)
     Number(F64)
     Boolean(Bool)
 
-    /// As a log line or the console exporter writes it.
+    /// An array: of one kind of value for a span's or a measurement's
+    /// attribute, by the specification.
+    Sequence(AttributeValue[])
+    Structure(KeyValue[])
+
+    /// As a log line, a metric's label or the console exporter writes it: a
+    /// text as it is, an array and attributes as JSON.
     public fn description() -> String {
         return match self {
             case .Text(let text) => text
             case .Integer(let n) => "\(n)"
             case .Number(let x)  => "\(x)"
             case .Boolean(let b) => b ? "true" : "false"
+            default              => json()
+        }
+    }
+
+    /// The value as JSON; a number that is none in JSON (an infinity) as its
+    /// text.
+    ///
+    /// ```sable
+    /// assert(AttributeValue.Text("a \"b\"").json() == "\"a \\\"b\\\"\"" && AttributeValue.Number(1.5).json() == "1.5")
+    /// ```
+    public fn json() -> String {
+        let text = TextBuilder()
+        writeJson(text)
+        return text.build()
+    }
+
+    fn writeJson(_ line: TextBuilder) {
+        match self {
+            case .Empty => {
+                line.append("null")
+            }
+            case .Text(let text) => {
+                AttributeValue.writeJson(text, line)
+            }
+            case .Integer(let n) => {
+                line.append(n)
+            }
+            case .Number(let x) => {
+                if x.isFinite {
+                    line.append("\(x)")
+                } else {
+                    AttributeValue.writeJson("\(x)", line)
+                }
+            }
+            case .Boolean(let b) => {
+                line.append(b ? "true" : "false")
+            }
+            case .Sequence(let values) => {
+                line.append('[')
+                for (i, value) in values.enumerated() {
+                    if i > 0 {
+                        line.append(',')
+                    }
+
+                    value.writeJson(line)
+                }
+
+                line.append(']')
+            }
+            case .Structure(let attributes) => {
+                line.append('{')
+                for (i, attribute) in attributes.enumerated() {
+                    if i > 0 {
+                        line.append(',')
+                    }
+
+                    AttributeValue.writeJson(attribute.key, line)
+                    line.append(':')
+                    attribute.value.writeJson(line)
+                }
+
+                line.append('}')
+            }
+        }
+    }
+
+    // A text as JSON, in quotes. Sable.Serialize.Json is not for this module,
+    // so that what logs need not take it in.
+    static fn writeJson(_ text: String, _ line: TextBuilder) {
+        line.append('"')
+        for c in text {
+            if c == '"' || c == '\\' {
+                line.append('\\')
+                line.append(c)
+            } else if c.codePoint < 0x20 {
+                let digits = "0123456789abcdef"
+                line.append("\\u00")
+                line.append(digits.at(Int(c.codePoint >> 4)))
+                line.append(digits.at(Int(c.codePoint & 0xF)))
+            } else {
+                line.append(c)
+            }
+        }
+
+        line.append('"')
+    }
+
+    // The value, each text in it cut to so many characters.
+    package fn cut(to length: Int) -> AttributeValue {
+        match self {
+            case .Text(let text) => {
+                return text.count > length ? .Text(text.slice(from: 0, to: length)) : self
+            }
+            case .Sequence(let values) => {
+                return .Sequence(values.map { $0.cut(to: length) })
+            }
+            case .Structure(let attributes) => {
+                return .Structure(attributes.map { KeyValue($0.key, value: $0.value.cut(to: length)) })
+            }
+            default => {
+                return self
+            }
         }
     }
 }

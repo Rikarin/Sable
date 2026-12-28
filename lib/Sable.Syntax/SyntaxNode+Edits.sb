@@ -5,13 +5,17 @@ module Sable.Syntax
 // RemoveNodes, TrackNodes and GetCurrentNode. Each gives this node made again
 // in its new tree, as SyntaxNode.replacing does: the nodes on a path to a
 // change are made again, the rest shared. What is edited may be in the tree
-// of structured trivia: that is made again in its trivia's place.
+// of structured trivia: that is made again in its trivia's place. One that is
+// not in this node, as of the tree before an earlier edit, ends the program:
+// the edit would be lost with nothing said.
 
 extension SyntaxNode {
     /// The nodes' replacements, each given the node and it with what is in it
     /// already replaced (a node under another replaced is replaced first),
     /// none taking it out of its list or slot, or, where it is the tree of
-    /// structured trivia, the trivia out.
+    /// structured trivia, the trivia out. A node to replace is in this one:
+    /// one of another tree, or of this tree before an edit, ends the program,
+    /// as it does in every edit here (`tracking` follows a node through edits).
     ///
     /// ```sable
     /// fn word(_ text: String) -> GreenNode => .node(21, [GreenNode.token(1, text)])
@@ -181,6 +185,7 @@ extension SyntaxNode {
         // In the text's order, each once, and none that is in another: what
         // is kept of the one it is in has its trivia.
         let removed = editor.nodes
+        var staying = StayingTokens(self, removed)
         for node in removed.keys.toArray().sorted(by: { $0.position < $1.position }) {
             if node.ancestors.contains(where: { removed[$0] != none }) {
                 continue
@@ -203,9 +208,9 @@ extension SyntaxNode {
                 continue
             }
 
-            if let next = staying(from: node.lastToken, after: true, of: node, removed) {
+            if let next = staying.next(after: node) {
                 editor.move(kept, before: next)
-            } else if let previous = staying(from: node.firstToken, after: false, of: node, removed) {
+            } else if let previous = staying.previous(before: node) {
                 editor.move(kept, after: previous)
             }
         }
@@ -213,72 +218,17 @@ extension SyntaxNode {
         return edit(with: editor)
     }
 
-    // The token nearest to one of a node's, after it or before it, that is
-    // still there once the nodes are taken out of this one, and is in it.
-    fn staying(from start: SyntaxToken?, after: Bool, of node: SyntaxNode, _ removed: [SyntaxNode: Int]) -> SyntaxToken? {
-        // A node in structured trivia has the trivia's tree around it, not
-        // this one, and its tokens end where that does.
-        let within = node.ancestors.contains(self)
-        var token = after ? start?.next : start?.previous
-        while let each = token {
-            var inside = !within
-            var goes = false
-            var holder = each.parent
-            var index = each.indexInParent
-            while let up = holder {
-                goes = goes || removed[up] != none || (up.green.slot(index)!.isToken && SyntaxNode.separatorGoes(index, of: up, removed))
-                inside = inside || up == self
-                index = up.indexInParent
-                holder = up.parent
-            }
-
-            if !inside {
-                return none
-            }
-
-            if !goes {
-                return each
-            }
-
-            token = after ? each.next : each.previous
-        }
-
-        return none
-    }
-
-    // Whether the separator in a list's slot goes with one of the items taken
-    // out, as rewriteChildren has it: the one after an item, and, where the
-    // list's last item goes, the last one that is left.
-    static fn separatorGoes(_ index: Int, of list: SyntaxNode, _ removed: [SyntaxNode: Int]) -> Bool {
-        if !list.isList || !SyntaxRewriting.isSeparated(list.green) {
-            return false
-        }
-
-        fn itemGoes(_ slot: Int) -> Bool {
-            return removed[list.childNode(slot)!] != none
-        }
-
-        if itemGoes(index - 1) {
-            return true
-        }
-
-        // Every item after it goes, the last of them with no separator.
-        var slot = index + 1
-        while slot < list.slotCount {
-            if !itemGoes(slot) {
-                return false
-            }
-
-            slot += 2
-        }
-
-        return list.slotCount % 2 == 1
-    }
-
     fn edit(with editor: SyntaxEditor) -> SyntaxNode {
         var each = editor
         each.prepare()
-        return each.rewritten(self)
+        let made = each.rebuild(self)
+        if each.found < each.targets {
+            // A separator goes with its item, whatever was to become of it.
+            // What is not in the tree at all is a mistake of the caller.
+            each.checkTargets(in: self)
+        }
+
+        return made
     }
 
     // ---- Annotations and tracking -----------------------------------------
@@ -363,10 +313,141 @@ public enum SyntaxRemoveOptions {
     ExteriorTrivia = 3
 }
 
+// Finds the tokens of a tree that stay as nodes are taken out of it. What is
+// found from one node is kept for it and for those passed over on the way, so
+// a run of nodes is gone through once.
+struct StayingTokens {
+    // An answer: the token, or that there is none.
+    struct Found {
+        let token: SyntaxToken?
+    }
+
+    let root: SyntaxNode
+    let removed: [SyntaxNode: Int]
+    var nexts: [SyntaxNode: Found] = [:]
+    var previouses: [SyntaxNode: Found] = [:]
+
+    // Which lists have a separator between each two items.
+    var separated: [SyntaxNode: Bool] = [:]
+
+    init(_ root: SyntaxNode, _ removed: [SyntaxNode: Int]) {
+        self.root = root
+        self.removed = removed
+    }
+
+    mutating fn next(after node: SyntaxNode) -> SyntaxToken? {
+        return nearest(to: node, after: true)
+    }
+
+    mutating fn previous(before node: SyntaxNode) -> SyntaxToken? {
+        return nearest(to: node, after: false)
+    }
+
+    // The token nearest to a node taken out, after it or before it, that is
+    // still there once all are, and is in the root.
+    mutating fn nearest(to node: SyntaxNode, after: Bool) -> SyntaxToken? {
+        // A node in structured trivia has the trivia's tree around it, not
+        // the root, and its tokens end where that does.
+        let within = node.ancestors.contains(root)
+        var passed = [node]
+        var token = after ? node.lastToken?.next : node.firstToken?.previous
+        var found: SyntaxToken? = none
+        while let each = token {
+            var inside = !within
+            var goes = false
+            var gone: SyntaxNode? = none
+            var holder = each.parent
+            var index = each.indexInParent
+            while let up = holder {
+                if removed[up] != none {
+                    gone = up
+                } else if !goes && up.green.slot(index)!.isToken {
+                    goes = separatorGoes(index, of: up)
+                }
+
+                inside = inside || up == root
+                index = up.indexInParent
+                holder = up.parent
+            }
+
+            if !inside {
+                break
+            }
+
+            if let other = gone {
+                if let known = after ? nexts[other] : previouses[other] {
+                    found = known.token
+                    break
+                }
+
+                passed.append(other)
+                token = after ? other.lastToken?.next : other.firstToken?.previous
+                continue
+            }
+
+            if !goes {
+                found = each
+                break
+            }
+
+            token = after ? each.next : each.previous
+        }
+
+        for each in passed {
+            if after {
+                nexts[each] = Found { token: found }
+            } else {
+                previouses[each] = Found { token: found }
+            }
+        }
+
+        return found
+    }
+
+    // Whether the separator in a list's slot goes with one of the items taken
+    // out, as rewriteChildren has it: the one after an item, and, where the
+    // list's last item goes, the last one that is left.
+    mutating fn separatorGoes(_ index: Int, of list: SyntaxNode) -> Bool {
+        if !list.isList || !isSeparated(list) {
+            return false
+        }
+
+        if itemGoes(index - 1, of: list) {
+            return true
+        }
+
+        // Every item after it goes, the last of them with no separator.
+        var slot = index + 1
+        while slot < list.slotCount {
+            if !itemGoes(slot, of: list) {
+                return false
+            }
+
+            slot += 2
+        }
+
+        return list.slotCount % 2 == 1
+    }
+
+    fn itemGoes(_ slot: Int, of list: SyntaxNode) -> Bool {
+        return removed[list.childNode(slot)!] != none
+    }
+
+    mutating fn isSeparated(_ list: SyntaxNode) -> Bool {
+        if let known = separated[list] {
+            return known
+        }
+
+        let found = SyntaxRewriting.isSeparated(list.green)
+        separated[list] = found
+        return found
+    }
+}
+
 // The rewriter of a batch of edits: the nodes, tokens and pieces of trivia to
 // replace, found by their places, and trivia to put next to tokens. It goes
 // only into nodes that have something to change.
-struct SyntaxEditor: SyntaxRewriter {
+struct SyntaxEditor: TreeRebuilder {
     var nodes: [SyntaxNode: Int] = [:]
     var tokens: [SyntaxToken: Int] = [:]
 
@@ -379,21 +460,41 @@ struct SyntaxEditor: SyntaxRewriter {
     var onToken: ((SyntaxToken, GreenNode) -> GreenNode?)? = none
     var onTrivia: ((SyntaxTrivia) -> GreenNode?)? = none
 
-    // Every target's full span, by where it starts.
+    var edits: TreeEdits = TreeEdits()
+
+    // How many targets there are, and how many were come to.
+    var targets: Int = 0
+    var found: Int = 0
+
+    // Every target's full span, by where it starts, and the least end of each
+    // and those after it.
     var spans: TextSpan[] = []
+    var ends: Int[] = []
 
     mutating fn add(_ node: SyntaxNode) {
-        nodes[node] = 0
+        if nodes[node] == none {
+            nodes[node] = 0
+            targets += 1
+        }
+
         spans.append(node.fullSpan)
     }
 
     mutating fn add(_ token: SyntaxToken) {
-        tokens[token] = 0
+        if tokens[token] == none {
+            tokens[token] = 0
+            targets += 1
+        }
+
         spans.append(token.fullSpan)
     }
 
     mutating fn add(_ piece: SyntaxTrivia) {
-        trivia[piece.position, default: []].append(piece.green)
+        if !(trivia[piece.position]?.contains(where: { $0 === piece.green }) ?? false) {
+            trivia[piece.position, default: []].append(piece.green)
+            targets += 1
+        }
+
         spans.append(piece.span)
     }
 
@@ -409,6 +510,58 @@ struct SyntaxEditor: SyntaxRewriter {
 
     mutating fn prepare() {
         spans.sort(by: { $0.start < $1.start })
+        ends = spans.map({ $0.end })
+        for i in (0..<ends.count).reversed().dropFirst(1) {
+            ends[i] = ends[i].min(other: ends[i + 1])
+        }
+    }
+
+    // Ends the program where a target is not in the tree.
+    fn checkTargets(in root: SyntaxNode) {
+        let advice = "is not in this node: it is of another tree, or of this one before an edit ('tracking' and 'currentNode(of:)' follow a node through edits)"
+        for node in nodes.keys {
+            precondition(SyntaxEditor.has(root, node), "a node to edit \(advice)")
+        }
+
+        for token in tokens.keys {
+            precondition(token.parent.map({ SyntaxEditor.has(root, $0) }) ?? false, "a token to edit \(advice)")
+        }
+
+        for (position, pieces) in trivia {
+            for piece in pieces {
+                precondition(SyntaxEditor.has(root, piece, at: position), "trivia to edit \(advice)")
+            }
+        }
+    }
+
+    // Whether a node is the root or in it, in the trees of structured trivia
+    // too.
+    static fn has(_ root: SyntaxNode, _ node: SyntaxNode) -> Bool {
+        var top = node
+        while true {
+            if top == root {
+                return true
+            }
+
+            guard let up = top.parent else {
+                break
+            }
+
+            top = up
+        }
+
+        // The tree of a piece of trivia, which knows no more than its place.
+        let green = top.green
+        let position = top.position
+        return root.descendantTrivia(within: top.fullSpan, intoTrivia: true).contains(where: { piece in
+            piece.position == position && (piece.green.structure.map({ $0 === green }) ?? false)
+        })
+    }
+
+    static fn has(_ root: SyntaxNode, _ piece: GreenNode, at position: Int) -> Bool {
+        return root.descendantTrivia(within: TextSpan(start: position, length: piece.width), intoTrivia: true).contains(where: {
+            $0.position == position && $0.green === piece
+        })
     }
 
     // Whether a target is within the span.
@@ -424,26 +577,16 @@ struct SyntaxEditor: SyntaxRewriter {
             }
         }
 
-        var i = low
-        while i < spans.count && spans[i].start <= span.end {
-            if spans[i].end <= span.end {
-                return true
-            }
-
-            i += 1
-        }
-
-        return false
+        return low < ends.count && ends[low] <= span.end
     }
 
-    mutating fn rewrite(_ node: SyntaxNode) -> GreenNode? {
-        let target = nodes[node] != none
-        if !target && !reaches(node.fullSpan) {
-            return node.green
-        }
+    fn reaches(_ node: SyntaxNode) -> Bool {
+        return reaches(node.fullSpan)
+    }
 
-        let made = rewriteChildren(node)
-        if target {
+    mutating fn rebuilt(_ node: SyntaxNode, as made: GreenNode) -> GreenNode? {
+        if nodes[node] != none {
+            found += 1
             if let replace = onNode {
                 return replace(node, made)
             }
@@ -471,6 +614,7 @@ struct SyntaxEditor: SyntaxRewriter {
         }
 
         if tokens[token] != none {
+            found += 1
             if let replace = onToken {
                 return replace(token, made)
             }
@@ -482,6 +626,7 @@ struct SyntaxEditor: SyntaxRewriter {
     mutating fn rewrite(trivia piece: SyntaxTrivia) -> GreenNode? {
         if let targets = trivia[piece.position] {
             if targets.contains(where: { $0 === piece.green }) {
+                found += 1
                 if let replace = onTrivia {
                     return replace(piece)
                 }

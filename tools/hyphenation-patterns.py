@@ -46,7 +46,8 @@ The tables of a language <L> (its tag without '-', 'EnUs'):
   more for the end: four digits each, '0' (0) to 'O' (31), the most
   significant first. Every pattern has two letters or more.
 - hyphenation<L>Exceptions: each exception, a word with '-' where it may
-  be broken, ' ' or a line's end after each.
+  be broken, ' ' or a line's end after each, in the order of their letters'
+  scalars.
 """
 
 import hashlib
@@ -133,6 +134,7 @@ def language_tables(directory, tag, name, stem, before, after, digests):
     alphabet = "." + "".join(sorted(set("".join(letters(p) for p in patterns)) - {"."}))
     for word in exceptions:
         assert all(c in alphabet or c == "-" for c in word), word
+    exceptions.sort(key=lambda word: word.replace("-", ""))
     rank = {c: i for i, c in enumerate(alphabet)}
     for p in patterns:
         assert len(letters(p)) >= 2, p

@@ -86,7 +86,7 @@ public final class OpenTelemetry {
             exportProtocol: signal.exportProtocol ?? options.exportProtocol, resource: options.resource, temporality: options.temporality,
             views: options.views, timeout: signal.timeout ?? options.timeout, maxLogBatchSize: options.maxLogBatchSize, tracesEndpoint: options.tracesEndpoint,
             metricsEndpoint: options.metricsEndpoint, logsEndpoint: options.logsEndpoint, logLimits: options.logLimits,
-            pipeline: OpenTelemetry.connections(signal.tls ?? options.tls),
+            onProblem: options.onProblem, pipeline: OpenTelemetry.connections(signal.tls ?? options.tls),
         )
     }
 
@@ -124,16 +124,43 @@ public final class OpenTelemetry {
             return
         }
 
-        // One exporter for the signals not set apart, one for each that is.
+        for problem in options.problems {
+            options.onProblem(problem)
+        }
+
+        // One exporter for the signals not set apart, one for each that is; an
+        // endpoint they share that is no address told once.
+        let told = Mutex<OpenTelemetryProblem[]>([])
+        let onProblem = options.onProblem
+        var once = options
+        once.onProblem = { problem in
+            if case .Setting(_, _, _) = problem {
+                let isNew = told.withLock { told in
+                    if told.contains(problem) {
+                        return false
+                    }
+
+                    told.append(problem)
+                    return true
+                }
+
+                if !isNew {
+                    return
+                }
+            }
+
+            onProblem(problem)
+        }
+
         var shared = options.exporter
         let signals = [options.tracesOtlp, options.metricsOtlp, options.logsOtlp]
         var made: OtlpExporter[] = []
         for signal in signals {
             if shared == none && (options.exporter != none || signal.isEmpty) {
-                shared = OpenTelemetry.exporter(options, OtlpSignalOptions())
+                shared = OpenTelemetry.exporter(once, OtlpSignalOptions())
             }
 
-            made.append(options.exporter != none || signal.isEmpty ? shared! : OpenTelemetry.exporter(options, signal))
+            made.append(options.exporter != none || signal.isEmpty ? shared! : OpenTelemetry.exporter(once, signal))
         }
 
         let exporter = made[0]

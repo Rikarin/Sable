@@ -15,7 +15,7 @@ sable build [--release] [--target] compile
 sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
-sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
+sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --harness-out
 sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
@@ -95,6 +95,32 @@ it and where its options are, "see 'sable build --help'", on standard error,
 and exit status 2; not with the help itself, which is longer than a screen
 (#2895). So are options that do not go together, rather than one of them being
 dropped (#2892).
+
+**Exit codes** (#4270). Every command ends with one of three:
+
+- **0**: it is done, also where there was nothing to do: a package without
+  tests, benchmarks or fuzz targets, a query nothing answers.
+- **1**: it was understood and failed: errors in the program, a file, folder,
+  member, binary, feature, baseline or version that is not there, a folder
+  named that holds no `.sb` file, a finding of `--check`, `--deny-warnings`.
+- **2**: the command line cannot be read, whatever is on the disk: an unknown
+  option, command or word of a fixed list (a refactoring, a module of the
+  library), a value that is none (a number, a target triple, a version, a
+  package's name), an argument missing, options that do not go together. So is
+  an environment variable of `sable`'s own that cannot be read.
+
+`sable run`, `sable tool run`, `sable debug` and a package's command end with
+the program's own code; `sable run` ends with 1 too for a program that does not
+compile, which `sable build` before it tells apart.
+
+**An option that takes one value is given once** (#4264). A second value is
+refused, whichever the command, with both named: `'--bin' takes one value, and
+was given 'a' and 'b'`. Neither the first nor the last of them is taken in
+silence. Those a later value is meant to override are few, so that an alias or
+a script can be added to: `--color`, `--message-format`, `-j` and `-O`. An
+option that adds up (`-p` where a command goes over members, `--features`,
+`--filter`, `--allow`) is given as often as wanted, as each command's help
+says.
 
 **A program run for an editor** (#1175). With `--message-format json`,
 `sable run` writes the object `{"type":"run","executable":<path>,
@@ -229,14 +255,21 @@ The snippet for a project's `AGENTS.md`:
   under `fixes`, the edits that answer it.
 ```
 
+**`--json` and files** (#4266). `--json` is a flag: the command's answer, on
+standard output, as JSON. It never takes the word after it: `sable test --json
+alpha` runs the test `alpha`. A report written to a file besides what is
+printed names it after `=`, `--json=<path>`, of `sable test`, `bench` and
+`doc`, the three that write one. `-` is no file: `--json=-`, `--csv -`,
+`--markdown -`, `--junit -` and the like are refused, as only `--json` alone
+writes to standard output.
+
 **JSON messages** (#1176). With `--message-format json`, every line a
-command writes on standard output is one JSON object (or, for a command
-given `--json` whose answer is one document, that document on one line:
-`tree`, `search`, which `--message-format json` gives as if `--json` were
-given), and every line it would write to standard error is one too, on
+command writes on standard output is one JSON object (an answer that is one
+document, `tree`'s, `doc --json`'s and `test --affected --list`'s, is on one
+line, which `--json` alone writes over several), and every line it would write to standard error is one too, on
 standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
-events, as `--json -` does (below); `dump`, `interpret`, `lsp` and
+events, as `--json` does (below), and so do `sable bench` (#4267) and `fuzz`; `dump`, `interpret`, `lsp` and
 `debug` write what is theirs, as their help says, and `repl` as "A session for
 an editor" below. Each line is there for its reader as it is written, on a pipe
 too. The tool of a package run by its name (`sable <name>`) is built as any
@@ -270,7 +303,25 @@ given another meaning is, and is said in the release's notes. The types:
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
 | `unformatted` | `fmt --check` | `file` |
-| `fuzzTarget` | `fuzz --status` | above, "For a program to read" |
+| `benchmarkRun` | `bench` | `count` (of benchmarks), `baseline` (its name, or null): the run starts |
+| `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio` and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
+| `benchmarkRunEnded` | `bench` | `measured`, `failed`, `regressed` (slower than what they are compared with), `tooFewSamples` (to tell) |
+| `benchmark` | `bench --list` | `name`, `file`, `line`, `tags` |
+| `benchmarkList` | `bench --list` | the last line: `benchmarks`, `filteredOut` |
+| `testRun` | `test` | `count` (of tests): the run starts |
+| `testStarted` | `test` | `name` |
+| `testFinished` | `test` | `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
+| `testRunEnded` | `test` | `passed`, `failed`, `skipped`, `filteredOut`, `milliseconds`, and where there is any, `notBuilt`, `unfinished`, `notRun`, `stopped` |
+| `test` | `test --list` | §5.1, "Only what a filter can select is built" and after: `name`, `file`, `line`, `suite`, `tags`… |
+| `testList` | `test --list` | the last line: `tests`, `filteredOut`, `seed`, `casesScale`, `notBuilt` |
+| `affectedTests` | `test --affected --list` | §5.2.17 |
+| `fuzzRun`, `fuzzStarted`, `fuzzProgress`, `fuzzFailure`, `fuzzRan`, `fuzzFinished`, `fuzzRunEnded` | `fuzz` | "For a program to read" below |
+| `fuzzFunction` | `fuzz --list` | `name`, `file`, `line` |
+| `fuzzTarget` | `fuzz --status` | "For a program to read" below |
+| `packageTree` | `tree` | below |
+| `searchResult` | `search` | `name`, `version`, `description` (or null) |
+| `packageVersion` | `search --versions` | `name`, `version`, `yanked` |
+| `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
 | `dependency` | `outdated` | §5.2.7 |
 | `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |
 | `counters` | `diag counters`, `diag analyze` | `pid`, `counters` (an object of each counter's value by name; with `--uncounted`, only of those that need no counting, without `memory.bytes_allocated`, `memory.retains`, `memory.releases`, `memory.native_allocations`, `memory.native_bytes`, `tasks.most_alive`, `tasks.stolen` and `reactor.wakes`); a line each `--refresh` |
@@ -507,7 +558,7 @@ Sable.CommandLine's `ProgressBar` (#711). What is written meanwhile goes
 above it, a failed test's report as soon as it fails, and a test run's
 summary is followed by its five slowest tests. It is erased before the
 `Finished` line. With `-q`, `--color never`, `NO_COLOR`, `TERM=dumb`, `CI`
-set, `--message-format json` or `--json -`, or standard error not a
+set, `--message-format json` or `--json`, or standard error not a
 terminal, none is drawn and the output is what it is without it.
 
 `sable check`, `sable build` and `sable test` also take `--deny-warnings`
@@ -607,8 +658,8 @@ expressions select must still have one of the names given, if any.
 test files checks the bodies of, and compiles, only what those tests reach: a
 helper, a fixture or an extension comes along from whichever file it is in.
 The result says so: `test result: ok. 164 passed; 0 failed; 52636 filtered
-out, 52636 of them not built` (`notBuilt` in the JSON `ended` event and the
-last line of `--list --json -`). What a filter selects is what it would of the
+out, 52636 of them not built` (`notBuilt` in the JSON `testRunEnded` and the
+last line of `--list --json`). What a filter selects is what it would of the
 whole harness:
 
 - A test whose name, tags or file rule it out is left. One that a filter may
@@ -627,14 +678,12 @@ whole harness:
   the whole harness is up to date already, it is run, and nothing is built.
 
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
-Visual Studio's TRX, for a CI to show; `--json <path>` as JSON, an object a line
-(`event` is `run`, `started`, `finished` or `ended`; a `finished` has `name`,
-`location`, `outcome` (`passed`, `failed`, `skipped` or `unfinished`), `duration`
-in seconds, and `message`, `output`, `errors`, `reason`, `attempts` and
-`attachments` where there is any). `--json -` prints
+Visual Studio's TRX, for a CI to show; `--json=<path>` as JSON, an object a line
+(`testRun`, `testStarted`, `testFinished` and `testRunEnded` in the table of
+"JSON messages" above). `--json` alone prints
 that as the run goes, in place of its text, and with `--list` the tests there
-are, a JSON object each: `name`, `file`, `line`, `suite` and `tags`, and
-`collection`, `traps`, `timeout` (nanoseconds), `retries`, `explicit`, `skip`,
+are, a JSON object each: `type` (`test`), `name`, `file`, `line`, `suite` and `tags`, and
+`collection`, `traps`, `timeoutMilliseconds`, `retries`, `explicit`, `skip`,
 `group` (what it shares a process with) and `serial` (what it is not run at
 the same time as) where it has them. That is what an editor runs tests by; a
 reader passes over what it does not know. What a test attaches
@@ -781,7 +830,8 @@ programs beside it (`<harness>.apart/<name>`, with `--harness-out` too), and a
 job or a commit compared with is built the same way. `--emit`, which prints
 what is in one program, is not given with it.
 
-`--markdown`, `--csv` and `--json` write the results; `--history <path>` adds
+`--markdown <path>`, `--csv <path>` and `--json=<path>` write the results, and
+`--json` alone the run as it goes ("JSON messages" in §5.1); `--history <path>` adds
 a row for each to a tab-separated file: the date and time of the run (UTC,
 ISO 8601: `2026-12-18T09:05:03Z`), the commit (with `+` for uncommitted
 changes), the benchmark, its median in nanoseconds an operation with every
@@ -946,22 +996,22 @@ the command there. A `sable fuzz` that is killed takes its fuzzer with it.
 *For a program to read.* `--status --json` is all of it, an object a line for
 each target: `type` (`fuzzTarget`), `name`, `function` (whether the program has
 it still), `directory`, `running` (the members of `running.json`: `began`,
-`duration` in seconds or null, `process`, `seconds`, `inputs`, `edges`,
+`durationMilliseconds` or null, `process`, `milliseconds`, `inputs`, `edges`,
 `inputsPerSecond`, `failures`; null where none is under way), `runs` (`[{began,
-seconds, inputs, edges, ended}]`, the last one last), `corpus` (how many
+milliseconds, inputs, edges, ended}]`, the last one last), `corpus` (how many
 inputs), `failures`, `passing` (the inputs that failed once and pass now),
 `slow` (the slow ones) and `bytes`. A failure is `message` and `report` (both
 null for one not run since it was kept), `file`, `line` and `column` where the
 report names a place, `inputs` (their paths), `smallest`, `bytes` (its size)
 and `replay` (the words of the command that runs it again). `--list --json` is
-`name`, `file` and `line` of each target. `--json -` on a run prints its events
+`type` (`fuzzFunction`), `name`, `file` and `line` of each target. `--json` on a run prints its events
 in place of its text, as `sable test`'s does (libFuzzer's own lines go to
-standard error still): `run` (`count` targets); then for each, `started` (the
-members of `running` and `directory`), `progress` every two seconds,
-`failure` as each new failing input is found (`input`, `kind`: `crash`,
-`timeout`, `oom`, `leak`; `bytes`), `ran` as the fuzzer ends (a run's
-members) and `finished` once the failures are replayed and minimized
-(`failures`, `passing`, `slow`); and `ended` (`failed`, how many targets have a
+standard error still): `fuzzRun` (`count` targets); then for each, `fuzzStarted`
+(the members of `running` and `directory`), `fuzzProgress` every two seconds,
+`fuzzFailure` as each new failing input is found (`input`, `kind`: `crash`,
+`timeout`, `oom`, `leak`; `bytes`), `fuzzRan` as the fuzzer ends (a run's
+members) and `fuzzFinished` once the failures are replayed and minimized
+(`failures`, `passing`, `slow`); and `fuzzRunEnded` (`failed`, how many targets have a
 failure, and `stopped`, whether a signal ended it). `--message-format json`
 asks for the same of each.
 
@@ -1041,7 +1091,8 @@ fuzzing found reach.
 interface file format of §5.4): a module of `@extern("c")` functions,
 structs and integer constants, read from the header by clang itself. C's types
 are `Sable.Interop`'s (`CInt`, `CLong`, `CSize`), so the module is the same on
-every platform; a pointer is a `RawPtr` — of an empty enum, where C only names
+every platform (but for what a system's own header has its own way, a bit-field
+or `struct timespec`); a pointer is a `RawPtr` — of an empty enum, where C only names
 the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
 array in a struct is an inline array (`CFloat[4]`), a union its storage with a
@@ -1049,7 +1100,9 @@ property for each member, and bit-fields the units C packs them in, each by
 value: where the target clang reads the header for has them (`-- --target=`, or
 the host's), so a module with bit-fields is one for Windows, or one for the
 other systems. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
-long`, `NS_ENUM`) or C's `int`, and one of a header only included is that
+long`, `NS_ENUM`) or as wide as clang says it is: C's `int`, or a `long` where
+its constants do not fit in one (`{ A = -1, B = 0xFFFFFFFFu }`, but on Windows,
+#2879). One of a header only included is that
 integer. A struct under `#pragma pack`, or aligned its own way, is laid out as
 clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
 Windows), `@packed` or `@align(n)`, or left out where it is none of those. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
@@ -1100,10 +1153,23 @@ a constant of its type. A constant at a limit of a type whose width each
 platform gives is that limit, not the value it has where bindgen runs
 (`ULONG_MAX` as an `unsigned long` is `CUnsignedLong.max`, `LONG_MAX` as one
 `CUnsignedLong.max >> 1`), so the binding holds for every target. A struct or union declared in a field
-(`union { ... } data`) is a type of its own, `<Struct>_<field>`.
-`--bind-from <dir>` binds too what the headers include from a directory, so
-that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
-`--import <Module>=<dir>` says that what they include from a directory is
+(`union { ... } data`) is a type of its own, `<Struct>_<field>`; one that C
+gives no field for (`union { int x; };`) is in a field `anonymous`, and its
+members are properties of the outer struct as they are C's, `s.x` (#3246). Each
+of those is where a probe says C has it, or the struct is left out. An enum
+declared in a field is bound as one outside is, its constants with it.
+`--bind-from <dir or header>` binds too what the headers include from a
+directory, so that an umbrella of nothing but includes (SDL's `SDL.h`) binds
+its library, or one header, where it lies among other libraries'
+(`/usr/include/wayland-util.h`); one that nothing included is in, a
+misspelled folder, is an error (#6505). A struct or union of a header that is
+bound by neither option is bound where the binding cannot do without it: where a
+bound struct holds one, a function takes or returns one, or takes a `const`
+pointer to one, which its caller has to make (`struct timespec` of `<time.h>`),
+and so are the structs it holds in turn. It has the layout it has where bindgen
+runs, or in the target clang is given. Any other is pointed at as an empty enum
+of its name.
+`--import <Module>=<dir or header>` says that what they include from there is
 another module's, which binds it: a type of it is that module's, by the name
 its binding gives it, and the binding imports the module and declares none
 of it again (`openxr_platform.h`, with `--import Vulkan=<include>/vulkan`,
@@ -1116,7 +1182,10 @@ declare no C function (an Objective-C header's messages are sent through
 `ObjCRuntime` already); `--internal` makes the declarations the
 module's own. A header two modules both include (`khrplatform.h`) is
 bound by the one that binds from its directory, the other mapping its
-typedefs to what they name. What cannot cross (`va_list`, a block, a macro of a type Sable
+typedefs to what they name. A function C gives a symbol of its own
+(`__asm__("open64")`) is linked, or looked up, by that. A function of a calling convention that is
+not the target's for C (`vectorcall`, `ms_abi` but on Windows) is not bound,
+and a pointer to one is a `RawPtr`. What cannot cross (`va_list`, a block, a macro of a type Sable
 has no constant of, or whose text is not UTF-8) is listed in a comment.
 
 A class AppKit or Foundation calls back — an `NSView` that is an
@@ -1417,7 +1486,11 @@ let manifest = Package {
   functions. As it is loaded, a constructor starts the runtime, takes the
   process's arguments (where the C library passes them to constructors:
   Apple's and glibc) and gives its globals their initial values; the runtime
-  destroys them as the process exits, before its leak check. On Windows it
+  destroys them as the process exits, before its leak check. A dynamic
+  library cannot be unloaded: it stays loaded once opened, and `dlclose` or
+  `FreeLibrary` of it does nothing, as its handler of faults and the threads
+  that run its tasks are the process's until that ends (#4269). Opened again,
+  it is the same one, its globals as they were. On Windows it
   is compiled for the DLL C runtime, as `/MD` is, and a static library also
   holds compiler-rt's builtins, which Microsoft's toolchain lacks. A single file
   is built so by `sable build file.sb --emit staticlib` (or `dylib`). A
@@ -1573,7 +1646,7 @@ instead:
   tests failed. `--doc` runs each member's own doc examples, not its
   dependencies'; `--coverage` counts each member's own files, says each member's share as it goes, and
   writes one LCOV (and Cobertura) file of the whole, as `--junit`, `--trx`
-  and `--json <path>` write one file of every member's tests.
+  and `--json=<path>` write one file of every member's tests.
 - `sable bench` and `sable fuzz` are of one package: at the root of several
   they say which there are. `sable bench -p <member>` names one; `sable fuzz`
   is run in the member's directory.
@@ -1583,8 +1656,15 @@ instead:
 take each member named, in the order named, as they take every member at
 the root (`sable test -p core -p cli` tests both, in turn). The commands of
 one member (`run`, `debug`, `repl`, `bench`, `doc`, `add`, `remove`,
-`publish`, `tool`) take `-p` once: a second is an error that says so, never
-the last one alone.
+`publish`, `tool`) take `-p` once, as any option of one value (§5.1).
+
+`--locked` goes with every command that resolves a package's dependencies
+(#4265): one whose `sable.lock` would change fails and leaves the file as it
+is. So `sable test --locked`, `bench`, `fuzz`, `doc`, `lint`, `publish`,
+`vendor`, `outdated`, `tool run`, `tool list` and `install --path` as `build`,
+in a CI or where the lock file is under review. `add`, `remove` and `update`,
+which are there to change it, take none, and neither do files named by
+themselves, which have no lock file.
 
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
@@ -2793,7 +2873,8 @@ literals alone, of whatever package, is set up by no unit (#1774,
 written where it is read, as a `const` is, and one with an inline array in it,
 or that is referred to, is constant data in each unit that names it. A
 library's symbols carry its value. The rest of a package's
-are all reached as the program starts, by the unit holding the entry point,
+are all reached as the program starts, those of the modules it is made of
+(below), by the unit holding the entry point,
 a package's after those of the packages whose modules it imports and before
 the program's own, in the order each package declares them, as the whole
 program sets them up (#1143). A library C links has no entry point: the
@@ -2868,6 +2949,31 @@ program's compile (2.4 s) gone, then to 0.15 s with the front key, parsing
 their key (14 ms, one file parsed) left; the build from 42 s to 32 s, then
 to 26–28 s.
 
+**What a program is made of** (#6518). Of its own package a program has every
+module. Of the packages it depends on it has those its files reach: a module
+they import, one such a module imports, and so on (`ModuleReach`). An import
+under `#if` counts where the file is compiled for it, and so does a module
+written in full with no import (`Shapes.Round.area(2)`), or by an alias of one
+above it. The other modules of a dependency are not checked, lowered, compiled
+or linked for the program, and none of their globals is set up as it starts: a
+module that registers something of itself does so only in a program that
+imports it, and a conformance or an `@export` in one no file imports is not in
+the program. So it is for an executable, a library C links, a program of
+tests, whose own files are its tests and documentation examples too, of
+benchmarks or of fuzz targets, and a source generator's. A session of the REPL
+has every module, as its next entry may import any. A single file built with
+no package is all its program's own.
+
+A package is cut into units over all its modules, and a unit is then compiled
+of its files the program reaches, whose text its key has: an import added
+brings the module in, one removed leaves it out, and two programs that reach
+the same modules of a dependency share its unit. Two that reach different ones
+have a unit each. `sable check` and `sable lint` read a package's every module,
+so what is wrong in a module of a dependency that a program does not reach is
+said where that package is checked, not by the program's build. A build that
+finds an error looks at the modules left out for what to say of it: that one of
+them has the member asked for, and which import brings it.
+
 **What a program keeps of its types** (#4323). The linker leaves out what
 nothing names, but what a unit makes for a type — witness tables,
 describers, boxers, error erasers, reconveners, casters — is found by the
@@ -2879,10 +2985,15 @@ it, and what names the metadata keeps the type:
 - In a unit the metadata's last field points at the type's **entry**
   (`sable.entry.T`): the metadata, what is registered of it, and a generic
   class's shape. The entries are in a section of their own (`sable_types`;
-  `__DATA,__sable_types` in Mach-O, `.sabtyp$m` in COFF), each in a COMDAT or
-  an atom of its own, so the linker keeps an entry with its metadata and
-  joins those left into one array. Metadata and entry point at one another,
-  which needs neither ELF's link order nor Mach-O's `live_support`.
+  `__DATA,__sable_types` in Mach-O, `.sabtyp$m` in COFF), each in one COMDAT
+  with its metadata, or an atom of its own, so the linker keeps an entry with
+  its metadata and joins those left into one array. Metadata and entry point at
+  one another, which needs neither ELF's link order nor Mach-O's
+  `live_support`. The COMDAT is of the two, not of the entry alone: ThinLTO
+  makes a name no other unit uses its unit's own, and takes it out of a COMDAT
+  that has nothing else in it; the entries of such names were then one section
+  of the unit's object, which the linker keeps or leaves out whole, and with it
+  every type of the unit (#6518).
 - What is registered is another unit's to know, and every unit's copy of the
   metadata must be the same, so the entry only names it
   (`sable.registered.<hash>`). Each unit says in its `.abi` what it made for
@@ -2893,8 +3004,8 @@ it, and what names the metadata keeps the type:
   is an empty list: weak, or on Windows `/alternatename`.
 - What is made once for every instance of a generic type, its template
   tables and what runs a deinit, is found by the generic type's name. It is
-  an entry too, of no type (`sable.generic.<hash>`), which each instance's
-  entry points at.
+  an entry too, of no type (`sable.generic.<hash>`), in one COMDAT with the
+  list it points at, which each instance's entry points at.
 - As the program starts that object gives the runtime the array
   (`sable_register_types`), which fills the same registries as before.
 - A type may also be asked about by an equal one, made as the program runs
@@ -2920,6 +3031,13 @@ keeps more, and nothing is lost. Still registered by a constructor, and so
 always kept: the templates of every array, slice, optional and union, the
 conformances no template serves, what a program lists (`@reflectable(callable)` types),
 and the eraser of errors whose type is made as the program runs.
+
+A unit's globals are the same (#6518). What they hold is shared as the program
+starts its second thread (docs/02 §2.7), by a function each unit registers. It
+names the globals set up as the program starts. One set up on first use is not
+named there: its initializer hands the runtime what shares it
+(`sable_global_shared`), so a global nothing reaches keeps neither itself nor
+its type.
 
 As packages on Windows, in KB, before and after:
 
@@ -4925,6 +5043,31 @@ at once (docs/selfhost.md, "A module at a time", has the numbers).
 `--timings` says, beside each phase's times, the most memory the process
 had held when the phase ended.
 
+**A dependency checked once** (#4299). `sable check` and `sable lint` of a
+workspace's members check each after those it depends on, and a member goes
+by what its dependency's library was found to be (`MemberChecks`,
+Driver/CheckedProgram.sb), as a package's binary goes by its library's: of
+the dependency's files no body is bound, lowered or checked again, but where
+what the member adds may change what is said of it, and where the standard
+library's modules it uses are first checked, with it. `sable build` does so
+for its members that are a library alone. `--timings` counts the bodies
+checked and those checked before. What a member's check found is held only
+while a later one needs it, and is not kept from one command to the next: a
+dependency whose answer is read from `target/check/` is bound again by a
+member that is not.
+
+**The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
+each linted file, what the lints that look at one file by itself said
+(`LintsRecord`), under the hash of its text and of what every file of the
+program declares (their text without the bodies nothing outside them depends
+on, as a source generator's key has it). After a change of a body, those
+lints run over its file alone; the ones that ask what other files write
+(`Lint.readsOtherFiles`: `unused_private`, `unused_internal`, `unused_import`
+and `union_without_payload`) run over all. A change of a declaration, of a
+lint's level or of the compiler runs every lint over every file.
+`--timings` counts the files linted and those whose lints were kept. The
+bodies are bound and lowered as before.
+
 ---
 
 ### When the SIL is verified
@@ -5131,6 +5274,10 @@ The split is the point of §5.2: what a package *is* stays evaluable data,
 and what it *does* before compiling is a sandboxed program with its powers
 written down.
 
+A command runs the scripts of the members it is asked for and of what they
+depend on, for `sable build` without their dev-dependencies: another member's
+script that does not compile does not stop `sable build -p` of this one.
+
 A build script that wants more than it declared fails rather than being
 silently permitted. `cargo` not having this is a known supply-chain weakness and
 there is no reason to repeat it.
@@ -5256,6 +5403,15 @@ the declarations but cannot read, write or run anything.
   alone; a name it writes counts as a use of whatever the others declare by
   that name. The language server lints the same files by the same rule
   (`PackageLints`), so an editor and CI report the same.
+- `sable check` checks the library by itself too, where something is built of
+  it by itself: it has a root file, the package has no executable, or another
+  package depends on it. The files beside an executable's entry that are none
+  of that are only ever built with the executable, and what they say without
+  it is not said (#3186).
+- A source file, a manifest or a lock file that is there and cannot be read
+  is an error in every command, `cannot read '<file>': <reason>`, and never
+  taken as empty (#3181). `sable fmt` says so of a folder too, and formats
+  the rest.
 - `sable check`, `sable lint` and `sable fix` take the same options that say
   which code is meant (#2855). `--target <triple>`: the code is checked as it
   is compiled for that target, its `#if os(...)` and `#if arch(...)` branches

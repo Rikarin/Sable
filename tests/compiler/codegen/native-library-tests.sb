@@ -377,6 +377,141 @@ $ ./host ./libquiet.dylib
 //@ steps: faults-macos.steps
 //@ source: a-library-leaves-a-c-programs-fault-handlers-on-linux
 //@ requires: os:macos clang
+//=== a-library-stays-loaded-once-opened-on-linux
+//@ steps: closed-linux.steps
+//@ requires: os:linux clang
+// (#4269) Closed by its program, a Sable library stays where it is, with the
+// threads that run its tasks and its globals: a fault after that is heard by
+// the program's handler, through the runtime's, or ends the program where it
+// has none.
+//--- counting.sb
+module Counting
+
+import Sable.Concurrency
+
+unsafe var total: Int = 40
+
+@export("counting_add")
+public fn add(_ n: Int) -> Int {
+    // Its scheduler's threads are started.
+    let given = Thread.blockOn { await Task.spawn { n }.value }
+    unsafe { total += given }
+    unsafe { return total }
+}
+//--- host.c
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include <dlfcn.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static sigjmp_buf back;
+
+static void heard(int number) {
+    siglongjmp(back, number);
+}
+
+static void open_and_close(const char *path) {
+    void *library = dlopen(path, RTLD_NOW);
+    if (library == NULL) {
+        printf("%s\n", dlerror());
+        exit(1);
+    }
+
+    int64_t (*add)(int64_t) = (int64_t (*)(int64_t))dlsym(library, "counting_add");
+    printf("the library counts: %lld\n", (long long)add(1));
+    printf("closed: %d\n", dlclose(library));
+    fflush(stdout);
+}
+
+static int is_fault(int number) {
+    return number == SIGSEGV || number == SIGBUS;
+}
+
+int main(int count, char **arguments) {
+    (void)count;
+    pid_t child = fork();
+    if (child == 0) {
+        open_and_close(arguments[1]);
+        *(volatile int *)(uintptr_t)16 = 1;
+        _exit(0);
+    }
+
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("without a handler, ended by the fault: %d\n", WIFSIGNALED(status) && is_fault(WTERMSIG(status)));
+    signal(SIGSEGV, heard);
+    signal(SIGBUS, heard);
+    open_and_close(arguments[1]);
+    int number = sigsetjmp(back, 1);
+    if (number == 0) {
+        *(volatile int *)(uintptr_t)16 = 1;
+    }
+
+    printf("heard once it is closed: %d\n", is_fault(number));
+    open_and_close(arguments[1]);
+    return 0;
+}
+//--- closed-linux.steps
+sable build counting.sb --emit dylib -O2 | -
+$ clang host.c -ldl -o host | -
+$ ./host ./libcounting.so
+//--- closed-macos.steps
+sable build counting.sb --emit dylib -O2 | -
+$ clang host.c -o host | -
+$ ./host ./libcounting.dylib
+//--- windows.c
+#include <stdint.h>
+#include <stdio.h>
+#include <windows.h>
+
+static LONG CALLBACK heard(EXCEPTION_POINTERS *exception) {
+    if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    printf("heard once it is closed: 1\n");
+    fflush(stdout);
+    ExitProcess(0);
+}
+
+static void open_and_close(void) {
+    HMODULE library = LoadLibraryA("counting.dll");
+    if (library == NULL) {
+        printf("not loaded: %lu\n", GetLastError());
+        ExitProcess(1);
+    }
+
+    int64_t (*add)(int64_t) = (int64_t (*)(int64_t))(void *)GetProcAddress(library, "counting_add");
+    printf("the library counts: %lld\n", (long long)add(1));
+    printf("closed: %d\n", FreeLibrary(library) != 0);
+    fflush(stdout);
+}
+
+int main(void) {
+    open_and_close();
+    open_and_close();
+    SetUnhandledExceptionFilter(heard);
+    *(volatile int *)(uintptr_t)16 = 1;
+    return 0;
+}
+//--- closed-windows.steps
+sable build counting.sb --emit dylib -O2 | -
+$ clang windows.c -o host | -
+$ ./host
+//=== a-library-stays-loaded-once-opened-on-macos
+//@ steps: closed-macos.steps
+//@ source: a-library-stays-loaded-once-opened-on-linux
+//@ requires: os:macos clang
+//=== a-library-stays-loaded-once-opened-on-windows
+//@ steps: closed-windows.steps
+//@ source: a-library-stays-loaded-once-opened-on-linux
+//@ requires: os:windows clang
 //=== a-dynamic-library-gives-c-its-variables-on-windows
 //@ steps: variables-windows.steps
 //@ requires: os:windows clang

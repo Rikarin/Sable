@@ -51,6 +51,53 @@ fn text(_ value: OtlpProto.AnyValue?) -> String? {
     return none
 }
 
+// An array of each kind is a collector's arrayValue, an empty one too (#3380).
+@test
+fn anArrayAttributeIsAnArrayValue() {
+    let nothing: Int[] = []
+    let context = SpanContext(traceId: .random(), spanId: .random())
+    let span = SpanRecord {
+        name: "a", context: context, parentSpanId: none, kind: .Internal, tracer: "t", tracerVersion: "", startTime: 1, endTime: 2,
+        attributes: [
+            KeyValue("t", ["a", "b"]), KeyValue("i", [1, -2]), KeyValue("n", [0.5]), KeyValue("b", [true, false]), KeyValue("e", nothing),
+            KeyValue("m", value: .Structure([KeyValue("x", 1), KeyValue("y", value: .Empty)])),
+        ],
+        events: [], status: .Unset, duration: 1,
+    }
+    let bytes = Otlp.traces([span], resource: resource)
+    let read = (try! OtlpProto.ExportTraceServiceRequest.parse(bytes)).resourceSpans[0].scopeSpans[0].spans[0]
+    fn values(_ at: Int) -> OtlpProto.AnyValue.Value?[] {
+        guard case .Some(.ArrayValue(let list)) = read.attributes[at].value!.value else {
+            return []
+        }
+
+        return list.values.map { $0.value }
+    }
+
+    expect(values(0) == [.StringValue("a"), .StringValue("b")] && values(1) == [.IntValue(1), .IntValue(-2)])
+    expect(values(2) == [.DoubleValue(0.5)] && values(3) == [.BoolValue(true), .BoolValue(false)])
+    expect(read.attributes[4].value!.value == .ArrayValue(OtlpProto.ArrayValue()))
+    guard case .Some(.KvlistValue(let list)) = read.attributes[5].value!.value else {
+        expect(read.attributes[5].value == none, "not a list of keys and values")
+        return
+    }
+
+    expect(list.values.map { $0.key } == ["x", "y"] && list.values[0].value!.value == .IntValue(1) && list.values[1].value!.value == none)
+}
+
+@test
+fn aCollectorIsToldHowMuchOfASpanWasDropped() {
+    let context = SpanContext(traceId: .random(), spanId: .random())
+    let span = SpanRecord {
+        name: "a", context: context, parentSpanId: none, kind: .Internal, tracer: "t", tracerVersion: "", startTime: 1, endTime: 2, attributes: [],
+        events: [SpanEvent(name: "e", time: 1, droppedAttributes: 4)], status: .Unset, links: [SpanLink(context, droppedAttributes: 5)], duration: 1,
+        droppedAttributes: 1, droppedEvents: 2, droppedLinks: 3,
+    }
+    let read = (try! OtlpProto.ExportTraceServiceRequest.parse(Otlp.traces([span], resource: resource))).resourceSpans[0].scopeSpans[0].spans[0]
+    expect(read.droppedAttributesCount == 1 && read.droppedEventsCount == 2 && read.droppedLinksCount == 3)
+    expect(read.events[0].droppedAttributesCount == 4 && read.links[0].droppedAttributesCount == 5)
+}
+
 @test
 fn aRecordKeepsAsManyAttributesAsTheLimitsSay() {
     let record = LogRecord(level: .Info, name: "l", message: "m", fields: [field("a", "long value"), field("event.name", "order.placed"), field("b", "x"), field("c", "y")])
@@ -66,32 +113,24 @@ fn aRecordKeepsAsManyAttributesAsTheLimitsSay() {
     expect(all.attributes.count == 3 && all.droppedAttributesCount == 0 && text(all.attributes[0].value) == "long value")
 }
 
-// Those given with their types count with the fields, and each text in one is
-// cut (#4144).
+// A field goes with its type, and each text in one is cut (#4144, #3379).
 @test
-fn theLimitsHoldForAttributesWithTypes() {
-    fn made(_ key: String, _ value: OtlpProto.AnyValue.Value) -> OtlpProto.KeyValue {
-        var attribute = OtlpProto.KeyValue()
-        attribute.key = key
-        attribute.value = OtlpProto.AnyValue()
-        attribute.value!.value = value
-        return attribute
+fn aFieldIsAnAttributeOfItsTypeWithinTheLimits() {
+    let pairs = AttributeValue.Structure([KeyValue("inner", value: .Sequence([.Text("long value"), .Integer(123_456)]))])
+    let record = LogRecord(level: .Info, name: "l", message: "m", fields: [
+        field("a", 5), field("n", 0.5), field("b", true), field("t", "long value"), field("event.name", 3), field("c", value: pairs), field("d", "x"),
+    ])
+    let request = Otlp.logs([record], resource: resource, observed: 5, limits: LogRecordLimits(attributeCount: 6, attributeValueLength: 4))
+    let sent = (try! OtlpProto.ExportLogsServiceRequest.parse(request)).resourceLogs[0].scopeLogs[0].logRecords[0]
+    expect(sent.attributes.map { $0.key } == ["a", "n", "b", "t", "event.name", "c"] && sent.droppedAttributesCount == 1 && sent.eventName == "")
+    expect(sent.attributes[0].value!.value == .IntValue(5) && sent.attributes[1].value!.value == .DoubleValue(0.5))
+    expect(sent.attributes[2].value!.value == .BoolValue(true) && text(sent.attributes[3].value) == "long")
+    guard case .Some(.KvlistValue(let list)) = sent.attributes[5].value!.value, case .Some(.ArrayValue(let inner)) = list.values[0].value!.value else {
+        expect(sent.attributes[5].value == none, "not a list of keys and values")
+        return
     }
 
-    var list = OtlpProto.ArrayValue()
-    list.values = [made("", .StringValue("long value")).value!, made("", .IntValue(123_456)).value!]
-    var pairs = OtlpProto.KeyValueList()
-    pairs.values = [made("inner", .ArrayValue(list))]
-    let record = LogRecord(level: .Info, name: "l", message: "m", fields: [field("a", "x")])
-    let request = Otlp.logs(
-        [record], resource: resource, observed: 5, limits: LogRecordLimits(attributeCount: 3, attributeValueLength: 4),
-        attributes: [[made("b", .StringValue("long value")), made("c", .KvlistValue(pairs)), made("d", .BoolValue(true))]])
-    let sent = (try! OtlpProto.ExportLogsServiceRequest.parse(request)).resourceLogs[0].scopeLogs[0].logRecords[0]
-    expect(sent.attributes.map { $0.key } == ["a", "b", "c"] && sent.droppedAttributesCount == 1)
-    var short = OtlpProto.ArrayValue()
-    short.values = [made("", .StringValue("long")).value!, made("", .IntValue(123_456)).value!]
-    pairs.values = [made("inner", .ArrayValue(short))]
-    expect(sent.attributes[1] == made("b", .StringValue("long")) && sent.attributes[2] == made("c", .KvlistValue(pairs)))
+    expect(inner.values.map { $0.value } == [.StringValue("long"), .IntValue(123_456)])
 }
 
 @test
@@ -187,10 +226,10 @@ fn exemplars() -> MetricData[] {
 @test
 fn openMetricsCarriesTheExemplars() {
     let text = PrometheusText.format(exemplars(), openMetrics: true)
-    expect(text.contains("latency_seconds_bucket{otel_scope_name=\"web\",le=\"0.1\"} 1 # {trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\",span_id=\"00f067aa0ba902b7\"} 0.05 1700000000\n"), text)
+    expect(text.contains("latency_seconds_bucket{otel_scope_name=\"web\",le=\"0.1\"} 1 # {span_id=\"00f067aa0ba902b7\",trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\"} 0.05 1700000000\n"), text)
     expect(text.contains("latency_seconds_bucket{otel_scope_name=\"web\",le=\"1\"} 1\n"), text)
     expect(text.contains("latency_seconds_bucket{otel_scope_name=\"web\",le=\"+Inf\"} 2 # {user=\"7\"} 3 1700000001.5\n"), text)
-    expect(text.contains("hits_total{otel_scope_name=\"web\"} 2 # {trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\",span_id=\"00f067aa0ba902b7\"} 0.05 1700000000\n"), text)
+    expect(text.contains("hits_total{otel_scope_name=\"web\"} 2 # {span_id=\"00f067aa0ba902b7\",trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\"} 0.05 1700000000\n"), text)
     // Prometheus' own text format has none.
     expect(!PrometheusText.format(exemplars()).contains("#  {"))
     expect(!PrometheusText.format(exemplars()).contains("trace_id"))
@@ -200,7 +239,7 @@ fn openMetricsCarriesTheExemplars() {
 @test
 fn theResourceIsTargetInfo() {
     let text = PrometheusText.format(exemplars(), resource: Resource([KeyValue("service.name", "orders"), KeyValue("host.name", "a\"b")]))
-    expect(text.hasPrefix("# HELP target_info Target metadata\n# TYPE target_info gauge\ntarget_info{service_name=\"orders\",host_name=\"a\\\"b\"} 1\n"), text)
+    expect(text.hasPrefix("# HELP target_info Target metadata\n# TYPE target_info gauge\ntarget_info{host_name=\"a\\\"b\",service_name=\"orders\"} 1\n"), text)
     expect(!PrometheusText.format([], resource: Resource([])).contains("target_info"))
 }
 
@@ -330,9 +369,14 @@ fn theTlsFilesMakeTheConnectionsOptions() {
     expect(tls.certificateChain.count == 1 && tls.privateKey != none)
     let trustOnly = OpenTelemetryOptions.tls(certificate: ca, clientCertificate: none, clientKey: none)!
     expect(trustOnly.certificateChain.isEmpty && trustOnly.privateKey == none)
-    expect(OpenTelemetryOptions.tls(certificate: none, clientCertificate: certificate, clientKey: none) == none)
-    expect(OpenTelemetryOptions.tls(certificate: garbage, clientCertificate: none, clientKey: none) == none)
-    expect(OpenTelemetryOptions.tls(certificate: none, clientCertificate: garbage, clientKey: key) == none)
+    for refusing in [
+        OpenTelemetryOptions.tls(certificate: none, clientCertificate: certificate, clientKey: none),
+        OpenTelemetryOptions.tls(certificate: garbage, clientCertificate: none, clientKey: none),
+        OpenTelemetryOptions.tls(certificate: none, clientCertificate: garbage, clientKey: key),
+    ] {
+        expect(refusing!.trust.verifier!.roots.certificates.isEmpty && refusing!.certificateChain.isEmpty)
+    }
+
     expect(OpenTelemetryOptions.fromEnvironment([:]).tls == none)
     for path in [ca, certificate, key, garbage] {
         try? File.remove(path)

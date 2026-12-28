@@ -4,6 +4,7 @@ module Compiler.Symbols
 // §5.7) and the entry point that runs it.
 
 import Compiler.Syntax
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Syntax
 import Sable.Text
@@ -117,14 +118,17 @@ public struct Lints {
     /// 'stop': asked before each file is linted; once it says so, nothing
     /// more is, and what was found is no answer (lints worked out beside a
     /// check that finds an error, Pipeline.checkAndLint).
-    public static fn runByFile(_ compilation: Compilation, _ configuration: LintConfiguration, _ trees: SourceFile[]? = none, elsewhere: SourceFile[] = [], stop: (() -> Bool)? = none) -> (diagnostic: SableDiagnostic, tree: SourceFile)[] {
+    ///
+    /// 'kept': what an earlier run found, taken where it is known, and
+    /// where what this one finds goes.
+    public static fn runByFile(_ compilation: Compilation, _ configuration: LintConfiguration, _ trees: SourceFile[]? = none, elsewhere: SourceFile[] = [], stop: (() -> Bool)? = none, kept: KeptLints? = none) -> (diagnostic: SableDiagnostic, tree: SourceFile)[] {
         let linted = trees ?? Lints.programTrees(compilation)
-        let found = Lints.found(compilation, configuration, linted, NameUses(linted: linted, elsewhere: elsewhere), stop: stop)
+        let found = Lints.found(compilation, configuration, linted, NameUses(linted: linted, elsewhere: elsewhere), stop: stop, kept: kept)
         return Lints.inOrder(found.map { $0.diagnostic.span.start }).map { found[$0] }
     }
 
     /// What every lint reports over 'linted', file after file.
-    static fn found(_ compilation: Compilation, _ configuration: LintConfiguration, _ linted: SourceFile[], _ names: NameUses, stop: (() -> Bool)?) -> (diagnostic: SableDiagnostic, tree: SourceFile)[] {
+    static fn found(_ compilation: Compilation, _ configuration: LintConfiguration, _ linted: SourceFile[], _ names: NameUses, stop: (() -> Bool)?, kept: KeptLints? = none) -> (diagnostic: SableDiagnostic, tree: SourceFile)[] {
         let lints = configuration.all
         var found: (diagnostic: SableDiagnostic, tree: SourceFile)[] = []
         let importNames = ImportNames()
@@ -142,7 +146,14 @@ public struct Lints {
             }
 
             let context = LintContext(compilation, tree, importNames: importNames, names: names)
+            let known = kept?.known[tree.path]
+            var fresh: Dictionary<String, SableDiagnostic[]> = [:]
             for lint in lints {
+                if let earlier = known, !lint.readsOtherFiles {
+                    found.append(contentsOf: (earlier[lint.name] ?? []).map { (diagnostic: $0, tree: tree) })
+                    continue
+                }
+
                 let started = compilation.phaseStart()
                 lint.check(context)
                 if started != none {
@@ -162,7 +173,14 @@ public struct Lints {
                     }
 
                     found.append((diagnostic: diagnostic, tree: tree))
+                    if kept != none && !lint.readsOtherFiles {
+                        fresh[lint.name, default: []].append(diagnostic)
+                    }
                 }
+            }
+
+            if known == none {
+                kept?.add(tree.path, fresh)
             }
         }
 
@@ -441,4 +459,25 @@ struct LintDirective {
         verb = verb.trimmed()
         return LintDirective(verb: verb, level: level, wholeFile: wholeFile, names: names)
     }
+}
+
+/// What the lints that look at one file by itself (Lint.readsOtherFiles)
+/// found of files, by path and then by the lint's name: of an earlier run,
+/// over the same text and the same declarations around it, and of this one
+/// (#4300). The modules of a program are linted on threads of their own.
+@immutable
+public final class KeptLints {
+    public let known: Dictionary<String, Dictionary<String, SableDiagnostic[]>>
+    let made: Mutex<Dictionary<String, Dictionary<String, SableDiagnostic[]>>> = Mutex([:])
+
+    public init(_ known: Dictionary<String, Dictionary<String, SableDiagnostic[]>>) {
+        self.known = known
+    }
+
+    fn add(_ path: String, _ found: Dictionary<String, SableDiagnostic[]>) {
+        made.withLock({ $0[path] = found })
+    }
+
+    /// What the run found of the files that were not known.
+    public var fresh: Dictionary<String, Dictionary<String, SableDiagnostic[]>> => made.withLock({ $0 })
 }

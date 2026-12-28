@@ -1,0 +1,136 @@
+module Main
+
+// The structs and unions of headers that are only included ('struct timespec'
+// of <time.h>) which what is bound needs whole: a field, a parameter or a
+// result that is one, or a 'const' pointer to one, which its caller makes
+// (#6505). They are bound with it, and so are those they hold.
+
+import Sable.Collections
+
+/// The structs and unions no bound header declares that the binding needs.
+final class OutsideTypes {
+    let all: ClangNode[]
+    let context: BindgenContext
+
+    /// Where in the dump each struct and union with a body is, by id and by C's spelling.
+    var places: [String: Int] = [:]
+    var spelled: [String: Int] = [:]
+
+    /// Those needed, by their places in the dump.
+    var found: SortedSet<Int> = SortedSet()
+
+    /// The typedefs the headers name them by, but the headers' own: another name of each.
+    var typedefs: ClangNode[] = []
+    var named: Set<String> = Set()
+
+    init(_ all: ClangNode[], _ context: BindgenContext) {
+        self.all = all
+        self.context = context
+        for i in 0..<all.count {
+            let tag = ClangJson.string(all[i], "tagUsed")
+            if ClangJson.kind(all[i]) == "RecordDecl" && ClangJson.has(all[i], "completeDefinition") && (tag == "struct" || tag == "union") {
+                places[ClangJson.id(all[i])] = i
+                if !Bindgen.nameOf(all[i]).isEmpty {
+                    spelled[Bindgen.tagSpelling(all[i])] = i
+                }
+            }
+        }
+    }
+
+    /// Those needed, in the order C declares them.
+    fn records() -> ClangNode[] => found.map { all[$0] }
+
+    /// What the headers' own structs and functions need.
+    fn need(of own: ClangNode[]) {
+        for node in own where ClangJson.kind(node) == "TypedefDecl" {
+            named.insert(Bindgen.nameOf(node))
+        }
+
+        for node in own {
+            let kind = ClangJson.kind(node)
+            if kind == "RecordDecl" {
+                needFields(node)
+            } else if kind == "FunctionDecl" && ClangJson.string(node, "storageClass") != "static" {
+                if let returned = Bindgen.returnType(Bindgen.functionType(node)) {
+                    need(returned, 0)
+                }
+
+                for parameter in ClangJson.objects(node, "inner") {
+                    if ClangJson.kind(parameter) == "ParmVarDecl" {
+                        need(OutsideTypes.given(Bindgen.qualType(parameter)), 0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a parameter is given: of a pointer to what the function does not
+    /// change, what is there.
+    static fn given(_ type: String) -> String {
+        if !type.hasSuffix("*") {
+            return type
+        }
+
+        let pointee = Bindgen.strip(type).dropLast(1).trimmed()
+        return type.hasPrefix("const ") && !pointee.hasSuffix("*") ? pointee : type
+    }
+
+    fn needFields(_ record: ClangNode) {
+        for part in ClangJson.objects(record, "inner") {
+            if ClangJson.kind(part) == "FieldDecl" {
+                need(Bindgen.qualType(part), 0)
+            } else if ClangJson.kind(part) == "RecordDecl" {
+                needFields(part)
+            }
+        }
+    }
+
+    /// The struct or union a type is, or is an array of, through its typedefs.
+    fn need(_ type: String, _ depth: Int) {
+        var spelling = Bindgen.strip(type)
+        if let (element, _) = Bindgen.arrayType(spelling) {
+            spelling = Bindgen.strip(element)
+        }
+
+        // A pointer; a function; one declared in the field, whose own fields are looked at; and
+        // C's variable arguments, which are a struct on some systems.
+        if depth > 32 || spelling.hasSuffix("*") || spelling.contains(character: '(') || spelling.contains("va_list") || context.importedTags[spelling] != none {
+            return
+        }
+
+        if let at = spelled[spelling] {
+            bind(at)
+            return
+        }
+
+        guard let typedef = context.typedefs[spelling] else {
+            return
+        }
+
+        let underlying = Bindgen.strip(Bindgen.qualType(typedef))
+        if !underlying.hasSuffix("*") && Bindgen.arrayType(underlying) == none, let id = Bindgen.taggedId(typedef), let at = places[id] {
+            if context.importedTypedefs[spelling] == none {
+                bind(at)
+                if found.contains(at) && named.insert(spelling) {
+                    typedefs.append(typedef)
+                }
+            }
+        } else if underlying != spelling {
+            need(underlying, depth + 1)
+        }
+    }
+
+    /// The struct or union at a place of the dump, named as the headers' own
+    /// are, and what it holds; nothing for one of theirs.
+    fn bind(_ at: Int) {
+        let record = all[at]
+        let id = ClangJson.id(record)
+        if context.structs[id] != none || Bindgen.ownName(record, all, at) == none {
+            return
+        }
+
+        found.insert(at)
+        Bindgen.nameRecord(record, all, at, context)
+        needFields(record)
+    }
+}

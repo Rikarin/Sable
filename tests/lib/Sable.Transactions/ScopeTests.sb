@@ -367,3 +367,208 @@ fn transactionsAreNumberedApart() {
     let second = Transaction()
     expect(first.id != second.id)
 }
+
+// A resource that does what it is given as it prepares, commits and commits
+// alone, and notes what it is told.
+@immutable
+final class Doing: TransactionResource {
+    let name: String
+    let journal: Journal
+    let preparing: @Sendable async () throws -> PrepareVote
+    let committing: @Sendable async () -> Void
+
+    init(_ name: String, _ journal: Journal, committing: @escaping @Sendable async () -> Void = { }, prepare: @escaping @Sendable async () throws -> PrepareVote) {
+        self.name = name
+        self.journal = journal
+        self.committing = committing
+        preparing = prepare
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        journal.add("\(name):prepare")
+        return try await preparing()
+    }
+
+    fn commit() async {
+        journal.add("\(name):commit")
+        await committing()
+    }
+
+    fn rollback() async {
+        journal.add("\(name):rollback")
+    }
+}
+
+/// The time runs until the last resource has voted (#4180): one that does
+/// not answer is canceled and not waited for, no other is asked, and those
+/// there are are told at once. It is told so once it answers, but for a
+/// ReadOnly vote.
+@test(arguments: [("votes", " slow:rollback"), ("reads", ""), ("throws", " slow:rollback")])
+fn aTimeoutWhileAResourcePreparesRollsBackWithoutIt(_ how: String, _ late: String) async {
+    let clock = TestClock()
+    let journal = Journal()
+    let answer = Promise<Bool, Never>()
+    let canceled = Promise<Bool, Never>()
+    let error = await transactionError {
+        try await Transaction.scope(timeout: .seconds(30), clock: clock) {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Recorder("first", journal), durability: .Durable)
+            try transaction.enlist(Doing("slow", journal) {
+                await clock.advance(by: .seconds(30))
+                try? await clock.sleep(for: .hours(1))
+                canceled.succeed(Task.isCanceled)
+                _ = await answer.value()
+                if how == "throws" {
+                    throw Failure("late")
+                }
+
+                return how == "reads" ? .ReadOnly : .Prepared
+            }, durability: .Durable)
+
+            try transaction.enlist(Recorder("last", journal), durability: .Durable)
+        }
+    }
+
+    // The scope has given up, and the resource has not answered.
+    assertEqual(require(error?.cause as? TimeoutError).duration, Duration.seconds(30))
+    let told = "first:prepare slow:prepare last:rollback first:rollback"
+    assertEqual(journal.text, told)
+    expect(await canceled.value())
+    answer.succeed(true)
+    await Task.settle()
+    assertEqual(journal.text, told + late)
+}
+
+/// A vote that comes as the time is up comes too late, also the last one,
+/// and that of a resource there is alone.
+@test(arguments: [(ResourceDurability.Volatile, false), (.Durable, false), (.Volatile, true), (.Durable, true)])
+fn aVoteThatComesTooLateDoesNotCommit(_ durability: ResourceDurability, _ isAlone: Bool) async {
+    let clock = TestClock()
+    let journal = Journal()
+    let error = await transactionError {
+        try await Transaction.scope(timeout: .seconds(1), clock: clock) {
+            let transaction = require(Transaction.current)
+            if !isAlone {
+                try transaction.enlist(Recorder("other", journal), durability: durability)
+            }
+
+            try transaction.enlist(Doing("p", journal) {
+                await clock.advance(by: .hours(1))
+                return .Prepared
+            }, durability: durability)
+        }
+    }
+
+    expect(error?.cause is TimeoutError)
+    await Task.settle()
+    expect(!journal.text.contains("commit"), journal.text)
+    expect(journal.text.contains("p:rollback") && (isAlone || journal.text.contains("other:rollback")), journal.text)
+}
+
+/// After the decision to commit the time has no effect: while the resources
+/// are told, or one commits in a single phase of its own.
+@test
+fn aTimeoutAfterTheDecisionToCommitHasNoEffect() async throws {
+    for isAlone in [true, false] {
+        let clock = TestClock()
+        let journal = Journal()
+        try await Transaction.scope(timeout: .seconds(1), clock: clock) {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Doing("a", journal, committing: { await clock.advance(by: .hours(1)) }) { .Prepared }, durability: .Durable)
+            if !isAlone {
+                try transaction.enlist(Recorder("b", journal), durability: .Durable)
+            }
+        }
+
+        assertEqual(journal.text, isAlone ? "a:prepare a:commit" : "a:prepare b:prepare a:commit b:commit")
+    }
+
+    let clock = TestClock()
+    try await Transaction.scope(timeout: .seconds(1), clock: clock) {
+        try require(Transaction.current).enlist(Alone(clock), durability: .Durable)
+    }
+
+    expect(clock.sleeperCount == 0)
+}
+
+// Commits in a single phase of its own, for an hour.
+@immutable
+final class Alone: TransactionResource {
+    let clock: TestClock<Instant>
+
+    init(_ clock: TestClock<Instant>) {
+        self.clock = clock
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        throw Failure("asked to prepare")
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
+
+    fn commitSinglePhase() async throws {
+        await clock.advance(by: .hours(1))
+        await Task.yield()
+        try Task.checkCancellation()
+    }
+}
+
+/// A rollback asked for while a resource prepares, by another task or by
+/// the resource itself, is what the commit throws.
+@test
+fn aRollbackWhileAResourcePreparesIsTheOutcome() async {
+    let journal = Journal()
+    let transaction = Transaction()
+    try! transaction.enlist(Recorder("a", journal), durability: .Durable)
+    try! transaction.enlist(Doing("b", journal) {
+        await transaction.rollback(cause: Failure("stop"))
+        assertEqual(transaction.status, .Aborted)
+        try Task.checkCancellation()
+        return .Prepared
+    }, durability: .Durable)
+
+    let error = await transactionError { try await transaction.commit() }
+    assertEqual(failure(error), Failure("stop"))
+    await Task.settle()
+    assertEqual(journal.text.split(' ').sorted(), ["a:prepare", "a:rollback", "b:prepare", "b:rollback"])
+}
+
+/// The one durable resource, which prepares and commits as
+/// `commitSinglePhase` does by default, is under the time until it has voted:
+/// it is told to roll back unless it voted ReadOnly, late or not.
+@test(arguments: [("waits", " p:rollback"), ("reads", ""), ("throws", " p:rollback")])
+fn aLoneResourceThatVotesTooLateDoesNotCommit(_ how: String, _ told: String) async {
+    let clock = TestClock()
+    let journal = Journal()
+    let error = await transactionError {
+        try await Transaction.scope(timeout: .seconds(1), clock: clock) {
+            try require(Transaction.current).enlist(Doing("p", journal) {
+                await clock.advance(by: .seconds(1))
+                if how == "waits" {
+                    try await clock.sleep(for: .hours(1))
+                } else if how == "throws" {
+                    throw Failure("late")
+                }
+
+                return .ReadOnly
+            }, durability: .Durable)
+        }
+    }
+
+    expect(error?.cause is TimeoutError)
+    await Task.settle()
+    assertEqual(journal.text, "p:prepare" + told)
+}
+
+/// Asked outside of a transaction, the default prepares and commits, or
+/// rolls back what it could not prepare.
+@test
+fn theDefaultSinglePhaseWorksByItself() async {
+    let journal = Journal()
+    try! await Recorder("a", journal).commitSinglePhase()
+    try! await Recorder("b", journal, vote: .ReadOnly).commitSinglePhase()
+    await expectThrows(Failure.self) { try await Recorder("c", journal, vote: .Throws).commitSinglePhase() }
+    assertEqual(journal.text, "a:prepare a:commit b:prepare c:prepare c:rollback")
+}

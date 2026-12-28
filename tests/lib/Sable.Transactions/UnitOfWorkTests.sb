@@ -141,9 +141,10 @@ fn aRollbackStillGoingOnStopsTheChanges() async {
     let reached = Promise<Bool, Never>()
     let gate = Promise<Bool, Never>()
     let transaction = Transaction()
-    try! transaction.enlist(Held(reached, gate))
     let rolling = Atomic(false)
     let unit = threeChanges(journal, meanwhile: {
+        // Enlisted after the unit, it is told first.
+        try! transaction.enlist(Held(reached, gate))
         Task.detached { await transaction.rollback() }
         _ = await reached.value()
         rolling.store(true)
@@ -228,4 +229,25 @@ fn aChangeUndoneAsItComesBackIsUndoneUncanceled() async {
     gate.succeed(true)
     await task.value
     assertEqual(journal.text, "+1 -1")
+}
+
+/// Of two units in one transaction the second is undone first, as what it
+/// did may stand on the first's (#4181): in a rollback, and in a commit that
+/// another resource refuses, in one phase or in two.
+@test(arguments: ["throws", "refuses", "aborts"])
+fn theUnitsOfATransactionAreUndoneTheLastFirst(_ how: String) async {
+    let journal = Journal()
+    _ = try? await Transaction.scope {
+        try await work(["directory"], journal).commit()
+        try await work(["file", "text"], journal).commit()
+        if how == "refuses" {
+            try Transaction.current!.enlist(Recorder("other", Journal(), vote: .Throws))
+        } else if how == "aborts" {
+            try Transaction.current!.enlist(OnePhase("db", Journal(), ending: .Aborts), durability: .Durable)
+        } else {
+            throw Failure("later")
+        }
+    }
+
+    assertEqual(journal.text, "+directory +file +text -text -file -directory")
 }

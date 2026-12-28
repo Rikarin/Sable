@@ -7,7 +7,9 @@ module Compiler.Symbols
 // 'PlainData' is met by what a type is made of, as Sendable is: the
 // integers and the floats, and a struct of them laid out with no padding
 // (every byte of it a byte of a field) with no deinit, that is not
-// '@noncopy' or '@inline_layout'; and an inline array, 'T[k]', of one.
+// '@noncopy' or '@inline_layout'; an inline array, 'T[k]', of one; and a
+// 'SIMD<T, N>', whose lanes it is, where they fill it: not of three, which
+// has the room of four (#3617), nor a 'SIMDMask', whose lanes are bits.
 // Every pattern of bits is a value of each, and a value holds nothing but
 // its bits, so a run of one type's values may be read and written as a run
 // of another's.
@@ -221,6 +223,10 @@ public struct PlainData {
             seen.remove(definition)
         }
 
+        if let vector = PlainData.vector(type, &seen) {
+            return vector
+        }
+
         let substitution = type.isConstructed ? .forType(type) : TypeSubstitution.empty
         var fields: FieldSymbol[] = []
         for member in definition.members {
@@ -294,6 +300,32 @@ public struct PlainData {
         }
 
         return PlainDataShape(offset, align, none)
+    }
+
+    /// A 'SIMD<T, N>': N lanes with nothing between them, aligned as its size
+    /// is; none for any other type. It declares no field, as the compiler
+    /// knows it by name (CoreTypes.simd).
+    static fn vector(_ type: NamedTypeSymbol, _ seen: inout Set<Symbol>) -> PlainDataShape? {
+        guard type.name == "SIMD" && type.isConstructed && type.typeArguments.count == 2, let home = type.originalDefinition.containingSymbol as? ModuleSymbol,
+            home.name == "Sable.Core" else {
+            return none
+        }
+
+        let lane = PlainData.layout(type.typeArguments[0], &seen)
+        if let why = lane.why {
+            return .refused("its lanes are '\(type.typeArguments[0].toDisplayString())': \(why)")
+        }
+
+        guard let lanes = type.typeArguments[1] as? ValueTypeArgumentSymbol else {
+            return .refused("how many lanes '\(type.toDisplayString())' has is known only where it is used, so whether it has padding is not known")
+        }
+
+        let count = Int(lanes.value)
+        if (count & (count - 1)) != 0 {
+            return .refused("'\(type.toDisplayString())' has the room of \(count.nextPowerOfTwo()) lanes, and the bytes past its \(count) are no lane's")
+        }
+
+        return PlainDataShape(lane.size * count, lane.size * count, none)
     }
 
     /// For a message that a type does not meet a constraint: why, where the

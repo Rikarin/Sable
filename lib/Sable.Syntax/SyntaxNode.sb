@@ -78,14 +78,59 @@ public struct SyntaxNode: Sendable, Equatable, Hashable, Debug {
         }
     }
 
+    /// Whether the two are the same green node in the same place. Nodes of no
+    /// width may be several at one position, made of one green node: they are
+    /// told apart by their slots.
+    ///
+    /// ```sable
+    /// let empty = GreenNode.node(22, [GreenNode.missing(1)])
+    /// let list = SyntaxNode(GreenNode.list([empty, empty]))
+    /// assert(list.childNode(0)! == list.childNode(0)! && list.childNode(0)! != list.childNode(1)!)
+    /// ```
     public operator == (lhs: SyntaxNode, rhs: SyntaxNode) -> Bool {
-        return lhs.green === rhs.green && lhs.position == rhs.position
+        if !(lhs.green === rhs.green) || lhs.position != rhs.position {
+            return false
+        }
+
+        return lhs.green.width > 0 || SyntaxNode.sameSlot(lhs, rhs)
+    }
+
+    // Whether two nodes of no width, of one green node at one position, are in
+    // the same slot of the same node, each node of no width they are in too.
+    static fn sameSlot(_ a: SyntaxNode, _ b: SyntaxNode) -> Bool {
+        var one = a
+        var other = b
+        while one.indexInParent == other.indexInParent {
+            guard let up = one.parent else {
+                return other.parent == none
+            }
+
+            guard let otherUp = other.parent else {
+                return false
+            }
+
+            if !(up.green === otherUp.green) || up.position != otherUp.position {
+                return false
+            }
+
+            if up.green.width > 0 {
+                return true
+            }
+
+            one = up
+            other = otherUp
+        }
+
+        return false
     }
 
     public fn hash(into hasher: inout Hasher) {
         hasher.combine(position)
         hasher.combine(green.kind)
         hasher.combine(green.width)
+        if green.width == 0 {
+            hasher.combine(indexInParent)
+        }
     }
 
     /// Its kind and its full span: `SyntaxNode(20, 0..<5)`.
@@ -241,51 +286,76 @@ public struct SyntaxNode: Sendable, Equatable, Hashable, Debug {
     // ---- Its tokens -------------------------------------------------------
 
     /// Its first token, or none for a node of none.
-    public var firstToken: SyntaxToken? {
-        get {
-            var at = position
-            for i in 0..<green.slotCount {
-                if let child = green.slot(i) {
-                    if child.isToken {
-                        return SyntaxToken(child, position: at, parent: self, index: i)
-                    }
-
-                    if let token = nodeIn(i, at: at).firstToken {
-                        return token
-                    }
-
-                    at += child.width
-                }
-            }
-
-            return none
-        }
-    }
+    public var firstToken: SyntaxToken? => firstToken(depth: GreenNode.callDepth)
 
     /// Its last token.
-    public var lastToken: SyntaxToken? {
-        get {
-            var i = green.slotCount - 1
-            var end = position + green.width
-            while i >= 0 {
-                if let child = green.slot(i) {
-                    let at = end - child.width
-                    if child.isToken {
-                        return SyntaxToken(child, position: at, parent: self, index: i)
-                    }
+    public var lastToken: SyntaxToken? => lastToken(depth: GreenNode.callDepth)
 
-                    if let token = nodeIn(i, at: at).lastToken {
-                        return token
-                    }
+    fn firstToken(depth: Int) -> SyntaxToken? {
+        if depth == 0 {
+            return edgeToken(last: false)
+        }
 
-                    end = at
+        var at = position
+        for i in 0..<green.slotCount {
+            if let child = green.slot(i) {
+                if child.isToken {
+                    return SyntaxToken(child, position: at, parent: self, index: i)
                 }
 
-                i -= 1
+                if let token = nodeIn(i, at: at).firstToken(depth: depth - 1) {
+                    return token
+                }
+
+                at += child.width
+            }
+        }
+
+        return none
+    }
+
+    fn lastToken(depth: Int) -> SyntaxToken? {
+        if depth == 0 {
+            return edgeToken(last: true)
+        }
+
+        var i = green.slotCount - 1
+        var end = position + green.width
+        while i >= 0 {
+            if let child = green.slot(i) {
+                let at = end - child.width
+                if child.isToken {
+                    return SyntaxToken(child, position: at, parent: self, index: i)
+                }
+
+                if let token = nodeIn(i, at: at).lastToken(depth: depth - 1) {
+                    return token
+                }
+
+                end = at
             }
 
-            return none
+            i -= 1
         }
+
+        return none
+    }
+
+    // The first token or the last one of what is deeper, by an array of the
+    // nodes still to visit.
+    fn edgeToken(last: Bool) -> SyntaxToken? {
+        var left: SyntaxElement[] = [.Node(self)]
+        while let element = left.popLast() {
+            guard let node = element.node else {
+                return element.token
+            }
+
+            // The one to look at next goes on last.
+            let children = node.children
+            left.append(contentsOf: last ? children : children.reversed().toArray())
+        }
+
+        return none
     }
 
     /// The token whose full span, its trivia counted, has the offset; at the
@@ -424,48 +494,89 @@ public struct SyntaxNode: Sendable, Equatable, Hashable, Debug {
         }
     }
 
-    static fn collect(_ green: GreenNode, at position: Int, into all: inout SyntaxDiagnostic[]) {
-        if !green.containsDiagnostics {
-            return
-        }
-
-        for diagnostic in green.ownDiagnostics {
-            all.append(diagnostic.moved(by: position))
-        }
-
-        var at = position
-        for piece in green.leadingTrivia {
-            SyntaxNode.collect(piece, at: at, into: &all)
-            at += piece.width
-        }
-
-        // Of a node, or the tree of structured trivia.
-        for i in 0..<green.slotCount {
-            if let child = green.slot(i) {
-                SyntaxNode.collect(child, at: at, into: &all)
-                at += child.width
+    static fn collect(_ root: GreenNode, at start: Int, into all: inout SyntaxDiagnostic[]) {
+        var left = [(root, start)]
+        while let (green, position) = left.popLast() {
+            for diagnostic in green.ownDiagnostics {
+                all.append(diagnostic.moved(by: position))
             }
-        }
 
-        if green.isToken {
-            at += green.text.utf8Count
-        }
+            // What is in it that has any, the first to go on last.
+            let first = left.count
+            var at = position
+            fn add(_ piece: GreenNode) {
+                if piece.containsDiagnostics {
+                    left.append((piece, at))
+                }
 
-        for piece in green.trailingTrivia {
-            SyntaxNode.collect(piece, at: at, into: &all)
-            at += piece.width
+                at += piece.width
+            }
+
+            for piece in green.leadingTrivia {
+                add(piece)
+            }
+
+            // Of a node, or the tree of structured trivia.
+            for i in 0..<green.slotCount {
+                if let child = green.slot(i) {
+                    add(child)
+                }
+            }
+
+            if green.isToken {
+                at += green.text.utf8Count
+            }
+
+            for piece in green.trailingTrivia {
+                add(piece)
+            }
+
+            left[first...].reverse()
         }
     }
 
     /// The same tree with another green node in this one's place, and that
     /// node, in it: the nodes it is in are made again, the rest shared.
     public fn replacing(with replacement: GreenNode) -> SyntaxNode {
+        return replacing(with: replacement, TreeEdits())
+    }
+
+    // The same, with what is known to have become of its text: nothing, if
+    // that was not recorded.
+    fn replacing(with replacement: GreenNode, _ known: TreeEdits) -> SyntaxNode {
         precondition(replacement.isNode, "a node is replaced by a node")
-        guard let up = parent else {
-            return SyntaxNode(replacement)
+        // A root where it was: that of structured trivia is where its trivia
+        // is.
+        if parent == none {
+            return position == 0 ? SyntaxNode(replacement) : SyntaxNode(replacement, position: position, parent: none, index: 0)
         }
 
-        let newParent = up.replacing(with: up.green.replacing(slot: indexInParent, with: replacement))
-        return SyntaxNode(replacement, position: position, parent: newParent, index: indexInParent)
+        var made = replacement
+        var edits = known
+        var path: Int[] = []
+        var node = self
+        while let up = node.parent {
+            let green = up.green
+            if green.hasOwnDiagnostics {
+                if !edits.isOn {
+                    edits.isOn = true
+                    edits.change(self.green, at: position, to: replacement)
+                }
+
+                made = green.replacing(slot: node.indexInParent, with: made, diagnostics: edits.moved(green.ownDiagnostics, at: up.position, width: green.width))
+            } else {
+                made = green.replacing(slot: node.indexInParent, with: made, diagnostics: [])
+            }
+
+            path.append(node.indexInParent)
+            node = up
+        }
+
+        var again = SyntaxNode(made, position: node.position, parent: none, index: 0)
+        while let index = path.popLast() {
+            again = again.childNode(index)!
+        }
+
+        return again
     }
 }

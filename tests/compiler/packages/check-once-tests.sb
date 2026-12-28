@@ -642,3 +642,180 @@ fn theBytesAreTheTexts() {
     let bytes: U8[] = #embed("../a.txt", bytes: true)
     expect(bytes.count == text.utf8.count)
 }
+//=== a-workspaces-members-are-checked-once-each
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// #4299: a member's check goes by what its dependency's found, and binds no
+// body of it again, whichever the workspace lists first: the seven bodies of
+// the four are checked once each. So does a build of members that are a
+// library alone, and where one uses more of the standard library. What is said
+// is what a check of each by itself says. (The first check with a set of the
+// library's modules checks those too, and goes by nothing.)
+sable check -q | grep nothing
+$ {python} -I -c "import shutil; shutil.rmtree('target')"
+sable check --timings | grep bodies checked|^warning|Checking [a-z]
+sable build --timings | grep bodies checked|^warning
+$ {python} -I -c "import shutil; shutil.rmtree('target')"
+sable check -p top --timings | grep bodies checked|^warning
+sable check -p second -p first -q
+//--- workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["top", "third", "second", "first"] }
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "first",
+    version: "0.1.0",
+}
+//--- first/src/first.sb
+module First
+
+public struct Name {
+    public let text: String
+
+    public init(_ text: String) {
+        self.text = text
+    }
+
+    public fn twice() -> String => text + text
+}
+
+@deprecated("use 'twice'")
+public fn doubled(_ name: Name) -> String => name.twice()
+
+public fn both(_ name: Name) -> String {
+    return doubled(name)
+}
+//--- second/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "second",
+    version: "0.1.0",
+    dependencies: [.path("first", "../first")],
+}
+//--- second/src/second.sb
+module Second
+
+import First
+
+public fn named(_ text: String) -> Name {
+    let unused = 1
+    return Name(text)
+}
+//--- third/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "third",
+    version: "0.1.0",
+    dependencies: [.path("second", "../second"), .path("first", "../first")],
+}
+//--- third/src/third.sb
+module Third
+
+import First
+import Second
+
+public fn shown(_ text: String) -> String => both(named(text))
+//--- top/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "top",
+    version: "0.1.0",
+    dependencies: [.path("third", "../third")],
+}
+//--- top/src/top.sb
+module Top
+
+import Sable.IO
+import Third
+
+public fn all() -> String => shown("a") + shown("b") + Path.join("c", "d")
+//=== what-a-member-adds-may-change-its-dependency
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// The member that uses a library wrongly is told so, with the library's own
+// check gone by.
+sable check -q
+//--- workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["views", "app"] }
+//--- views/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "views",
+    version: "0.1.0",
+}
+//--- views/src/views.sb
+module Views
+
+public struct Note {
+    public var title: String
+
+    public init(_ title: String) {
+        self.title = title
+    }
+}
+
+public fn titleOf(_ note: Note&) -> String& {
+    return &note.title
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("views", "../views")],
+}
+//--- app/src/main.sb
+module App
+
+import Views
+
+fn dangling() -> String& {
+    let note = Note("a")
+    return titleOf(note)
+}
+
+fn main() {
+    print(titleOf(Note("b")))
+}
+//=== a-constant-that-asks-a-protocols-value-is-checked-as-it-is-built
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_TEST_STABLE=1
+// #6503: computing 'name' lowers the library's functions compiled once for
+// every type, and 'sable check' said S7000 in the library's files of what
+// 'sable run' builds.
+sable check -q main.sb
+sable run -q main.sb
+//--- main.sb
+module Main
+
+import Sable.Serialize
+
+protocol Entity: Serializable {
+    static const fn table() -> String
+}
+
+@derive(Serializable)
+struct Order: Entity {
+    var id: Int
+    var note: String?
+
+    static const fn table() -> String => "orders"
+}
+
+const fn table(_ type: any Entity.Type) -> String => type.table()
+
+const name: String = table(Order.self)
+
+fn main() {
+    print(name)
+}

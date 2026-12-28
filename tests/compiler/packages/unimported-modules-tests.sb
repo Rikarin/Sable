@@ -1,0 +1,503 @@
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// Of a dependency, a program is made of the modules it reaches by its
+// imports, and theirs, and of nothing else: the rest is neither compiled nor
+// linked for it, and none of its globals is set up (#6518). 'names.py' says
+// which of the names it is given a file has in it.
+//=== a-module-nothing-imports-is-not-in-the-program
+// 'Kit.Far' has a global whose initial value prints, and a class. 'Kit'
+// imports 'Kit.Via'. The import is added, and taken away again.
+sable build --timings | grep Built app|whole
+$ target/dev/app
+$ {python} -I names.py target/dev/app farClassText viaClassText
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+$ {python} -I names.py target/release/app Kit.Far farClassText viaClassText
+write src/more.sb "module App\n\nimport Kit.Far\n"
+sable build --timings | grep Built app|whole
+$ target/dev/app
+$ {python} -I names.py target/dev/app farClassText viaClassText
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+$ {python} -I names.py target/release/app Kit.Far farClassText viaClassText
+delete src/more.sb
+sable build --timings | grep Built app|whole
+$ target/dev/app
+$ {python} -I names.py target/dev/app farClassText viaClassText
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+$ {python} -I names.py target/release/app Kit.Far farClassText viaClassText
+//--- names.py
+import os
+import sys
+
+path = sys.argv[1]
+data = open(path if os.path.exists(path) else path + ".exe", "rb").read()
+for name in sys.argv[2:]:
+    print(name, "is there" if name.encode() in data else "is not there")
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kit", "kit")],
+}
+//--- src/main.sb
+module App
+
+import Kit
+
+fn main() {
+    print("main: \(area(3))")
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0" }
+//--- kit/src/kit.sb
+module Kit
+
+import Kit.Via
+
+public protocol Shape {
+    fn area() -> Int
+}
+
+public fn area(_ side: Int) -> Int => side * Via.shared.area()
+//--- kit/src/via.sb
+module Kit.Via
+
+import Kit
+
+@MainActor let started: Int = say("Kit.Via is set up")
+
+@MainActor
+fn say(_ text: String) -> Int {
+    print(text)
+    return 0
+}
+
+@immutable
+public final class Via: Shape {
+    public static let shared: Via = Via()
+    let names: String[] = ["viaClassText"]
+    init() { }
+    public fn area() -> Int => names[0].count
+}
+//--- kit/src/far.sb
+module Kit.Far
+
+import Kit
+
+@MainActor let far: Far = announced()
+
+@MainActor
+fn announced() -> Far {
+    print("Kit.Far is set up")
+    return Far()
+}
+
+public final class Far: Shape {
+    var names: Dictionary<String, Int> = ["farClassText": 1]
+    public init() { }
+    public fn area() -> Int => names.count
+}
+//=== what-reaches-a-module
+// An import of an import's, one handed on, one under '#if', a name written
+// in full with no import, and one by an alias of the module above it. An
+// import the program is not compiled with reaches nothing.
+sable build -q
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kit", "kit")],
+}
+//--- src/main.sb
+module App
+
+import Kit
+import Kit.Under as Short
+#if os(Windows) || os(Linux) || os(macOS)
+import Kit.Here
+#else
+import Kit.Elsewhere
+#endif
+#if !os(Windows) && !os(Linux) && !os(macOS)
+import Kit.Elsewhere
+#endif
+
+fn main() {
+    print("\(handed()) \(Kit.Full.full()) \(Short.Most.most()) \(here())")
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0" }
+//--- kit/src/kit.sb
+module Kit
+
+public import Kit.Handed
+
+@MainActor
+public fn say(_ text: String) -> Int {
+    print(text)
+    return 0
+}
+//--- kit/src/handed.sb
+module Kit.Handed
+
+import Kit
+
+@MainActor let started: Int = say("Kit.Handed")
+
+public fn handed() -> Int => 1
+//--- kit/src/full.sb
+module Kit.Full
+
+import Kit
+
+@MainActor let started: Int = say("Kit.Full")
+
+public fn full() -> Int => 2
+//--- kit/src/under.sb
+module Kit.Under
+
+import Kit
+
+@MainActor let started: Int = say("Kit.Under")
+//--- kit/src/most.sb
+module Kit.Under.Most
+
+import Kit
+
+@MainActor let started: Int = say("Kit.Under.Most")
+
+public fn most() -> Int => 3
+//--- kit/src/here.sb
+module Kit.Here
+
+import Kit
+
+@MainActor let started: Int = say("Kit.Here")
+
+public fn here() -> Int => 4
+//--- kit/src/elsewhere.sb
+module Kit.Elsewhere
+
+import Kit
+
+@MainActor let started: Int = say("Kit.Elsewhere")
+//=== what-is-wrong-is-said-with-the-modules-left-out
+// The program lacks an import: the message names the module that has the
+// member, though nothing imports it, and a mistake in a module that is no part
+// of the program is the package's own check's to say.
+sable build
+write src/main.sb "module App\n\nimport Kit\n\nfn main() {\n    print(\"\\(Square(side: 2).side)\")\n}\n"
+sable build -q
+$ target/dev/app
+sable check -q
+cd kit
+sable check -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kit", "kit")],
+}
+//--- src/main.sb
+module App
+
+import Kit
+
+fn main() {
+    print("\(Square(side: 2).doubled())")
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0" }
+//--- kit/src/kit.sb
+module Kit
+
+public struct Square {
+    public let side: Int
+    public init(side: Int) {
+        self.side = side
+    }
+}
+//--- kit/src/far.sb
+module Kit.Far
+
+import Kit
+
+extension Square {
+    public fn doubled() -> Int => side * 2
+}
+//--- kit/src/wrong.sb
+module Kit.Wrong
+
+public fn wrong() -> Int => "not a number"
+//=== a-test-has-the-modules-its-package-reaches
+//@ env: SABLE_TEST_STABLE=1
+// A module only a test imports is in the test's program, and one nothing does
+// is not: what it sets up as a program starts is not printed.
+sable test -- --in-process
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    targets: [.library(path: "src/lib.sb")],
+    dependencies: [.path("kit", "kit")],
+}
+//--- src/lib.sb
+module App
+
+import Kit
+
+public fn twice(_ n: Int) -> Int => half(n) * 4
+//--- tests/app.sb
+module AppTests
+
+import App
+import Kit.Tested
+import Sable.Testing
+
+@test
+fn itIsTwice() {
+    expect(twice(tested()) == 16)
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0" }
+//--- kit/src/kit.sb
+module Kit
+
+public fn half(_ n: Int) -> Int => n / 2
+//--- kit/src/tested.sb
+module Kit.Tested
+
+public fn tested() -> Int => 8
+//--- kit/src/far.sb
+module Kit.Far
+
+@MainActor let started: Int = say("Kit.Far")
+
+@MainActor
+fn say(_ text: String) -> Int {
+    print(text)
+    return 0
+}
+//=== a-library-c-links-has-the-modules-it-reaches
+sable build -q --release
+$ {python} -I names.py - nearText farText
+//--- names.py
+import glob
+import sys
+
+files = glob.glob("target/release/*app*.lib") + glob.glob("target/release/*app*.a")
+data = b"".join(open(path, "rb").read() for path in files)
+for name in sys.argv[2:]:
+    print(name, "is there" if name.encode() in data else "is not there")
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    targets: [.library(path: "src/lib.sb", native: .staticLibrary)],
+    dependencies: [.path("kit", "kit")],
+}
+//--- src/lib.sb
+module App
+
+import Kit
+
+@export("app_count")
+public fn count() -> Int => near().count
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0" }
+//--- kit/src/kit.sb
+module Kit
+
+public let nears: String[] = ["the first nearText", "the second nearText"]
+public fn near() -> String[] => nears
+//--- kit/src/far.sb
+module Kit.Far
+
+public let fars: String[] = ["the first farText", "the second farText"]
+//=== what-optimizing-leaves-unused-is-not-in-the-program
+// A type goes with its last use, though the unit it is of has types that stay:
+// what calls 'traced' goes as the link inlines 'traces', and with it all that
+// names 'Traced', while its unit's object has both types' entries. So does a
+// global set up on first use that nothing sets up. A type the program has is
+// found by a cast.
+sable build -q --release
+$ target/release/app
+$ {python} -I names.py target/release/app Kit.Used Kit.Traced tracedText Kit.Idle idleText
+//--- names.py
+import os
+import sys
+
+path = sys.argv[1]
+data = open(path if os.path.exists(path) else path + ".exe", "rb").read()
+for name in sys.argv[2:]:
+    print(name, "is there" if name.encode() in data else "is not there")
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kit", "kit")],
+}
+//--- src/main.sb
+module App
+
+import Kit
+
+fn main() {
+    let shape = used()
+    print("\(shape.area()) \((shape as? any Named)?.name() ?? "") \(traces() ? traced() : 0)")
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0" }
+//--- kit/src/kit.sb
+module Kit
+
+public protocol Shape {
+    fn area() -> Int
+}
+
+public protocol Named {
+    fn name() -> String
+}
+
+public final class Used: Shape {
+    var side: Int = 5
+    public init() { }
+    public fn area() -> Int => side
+}
+
+extension Used: Named {
+    public fn name() -> String => "used"
+}
+
+public final class Traced: Shape {
+    var names: String[] = ["the first tracedText"]
+    public init() { }
+    public fn area() -> Int => names.count
+}
+
+public final class Idle: Shape {
+    var names: String[] = ["the first idleText"]
+    public init() { }
+    public fn area() -> Int => names.count
+}
+
+@immutable
+public final class Idles {
+    public static let shared: Idles = Idles()
+    let names: String[] = ["the second idleText"]
+    init() { }
+}
+
+@inline(never)
+public fn used() -> any Shape => Used()
+
+@inline(never)
+public fn traced() -> Int {
+    let shape: any Shape = Traced()
+    return shape.area()
+}
+
+public fn traces() -> Bool => false
+//=== a-global-set-up-on-first-use-is-shared-with-the-tasks
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_SHARED=1
+// 'Names.shared' is set up on the one thread there is, and what it holds is
+// then reached by tasks on others: its initializer hands the runtime what
+// shares it.
+// SABLE_CHECK_SHARED stops a program where it is not shared.
+// 'Late.shared' is set up once there are others.
+sable build -q
+$ target/dev/app
+sable build -q --release
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kit", "kit")],
+}
+//--- src/main.sb
+module App
+
+import Kit
+import Sable.Concurrency
+
+async fn main() {
+    print(Names.shared.all.joined(separator: " "))
+    let count = await withTaskGroup(of: Int.self) { group in
+        for i in 0..<64 {
+            group.spawn { Names.shared.held(i).count + Late.shared.held(i).count }
+        }
+
+        var sum = 0
+        for await each in group {
+            sum += each
+        }
+
+        return sum
+    }
+    print("\(count)")
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0" }
+//--- kit/src/kit.sb
+module Kit
+
+@immutable
+public final class Name {
+    public let text: String
+    init(_ text: String) { self.text = text }
+}
+
+@immutable
+public final class Names {
+    public static let shared: Names = Names(["the first of them", "the second of them"])
+    public let all: String[]
+    let names: Name[]
+    init(_ all: String[]) {
+        self.all = all
+        names = all.map({ Name($0) })
+    }
+
+    @inline(never)
+    public fn held(_ i: Int) -> String {
+        let kept = names
+        let name = kept[i % kept.count]
+        return name.text + "\(i % 2)"
+    }
+}
+
+public enum Late {
+    public static let shared: Names = Names(["the late one of them"])
+}

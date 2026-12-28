@@ -98,7 +98,9 @@ public struct Gen<T>: Sendable {
 
     /// The values the test holds of. One it holds of too few of is better
     /// made to hold: after a hundred that it does not, the case is given up
-    /// on, and a property that gives up on too many fails.
+    /// on, and a property that gives up on too many fails. What is made of the
+    /// value then, by a `map` say, is of the last one refused: a trap in it
+    /// fails the test, and is no counterexample.
     public fn filter(_ test: @escaping @Sendable (T) -> Bool) -> Gen<T> {
         return Gen((choices) => {
             var value = choices.span { make(choices) }
@@ -109,6 +111,7 @@ public struct Gen<T>: Sendable {
                     break
                 }
 
+                choices.refuse()
                 value = choices.span { make(choices) }
                 tried += 1
             }
@@ -187,8 +190,10 @@ extension Gen where T: Arbitrary {
 }
 
 extension Gen where T: FixedWidthInteger & Sendable {
-    /// The numbers of the range: the nearest to 0 is the simplest, or the
-    /// lower end when none is near it.
+    /// The numbers of the range, its ends among them, and 0 where it is in
+    /// it. The nearest to 0 is the simplest, and those near that are as usual
+    /// as a type's own small numbers are: most that a property's first cases
+    /// have.
     ///
     /// ```sable
     /// forAll(Gen.number(in: -5...5)) { n in expect(n * n <= 25) }
@@ -209,28 +214,67 @@ fn numbers<T: FixedWidthInteger & Sendable>(_ range: ClosedRange<T>) -> Gen<T> {
     let above = U128.truncating(greatest.wrappingSub(simplest)) & bits
     let below = U128.truncating(simplest.wrappingSub(least)) & bits
     return Gen((choices) => {
-        // Over it, and then under: as likely as there are more of them.
+        // Over it, and then under: each side as likely, however many of the
+        // numbers it has.
         let under = below > 0 && (above == 0 || choices.draw(upTo: 1) == 1)
         let offset = T.truncating(arbitraryDistance(choices, upTo: under ? below : above))
         return under ? simplest.wrappingSub(offset) : simplest.wrappingAdd(offset)
     })
 }
 
-// Any of the numbers to the limit, the limit itself now and then: past 64
-// bits, those above them first.
+// How far from the simplest, up to the limit: past 64 bits, those above them
+// first.
 fn arbitraryDistance(_ choices: Choices, upTo limit: U128) -> U128 {
     let most = U64.truncating(limit >> 64)
     if most == 0 {
-        return U128(arbitraryBits(choices, upTo: .truncating(limit)))
+        return U128(choices.choose(.truncating(limit)) { .truncating(randomDistance(choices, upTo: limit)) })
     }
 
-    let high = arbitraryBits(choices, upTo: most)
-    return U128(high) << 64 | U128(arbitraryBits(choices, upTo: high == most ? .truncating(limit) : .max))
+    var chosen: U128? = none
+    let high = choices.choose(most) {
+        let distance = randomDistance(choices, upTo: limit)
+        chosen = distance
+        return .truncating(distance >> 64)
+    }
+
+    // The low ones of the same number, unless the high were said again.
+    let low = choices.choose(high == most ? .truncating(limit) : .max) {
+        chosen.map { U64.truncating($0) } ?? choices.generator.next()
+    }
+    return U128(high) << 64 | U128(low)
+}
+
+// As `arbitraryMagnitude` has a type's own numbers: of any length in bits, a
+// short one as likely as a long one, no longer than the case's size says, 0
+// among them. Now and then it is the limit, or any up to it whatever the size,
+// so that a filter has something to let through.
+fn randomDistance(_ choices: Choices, upTo limit: U128) -> U128 {
+    let bits = 128 - limit.leadingZeroCount
+    let kind = choices.generator.next(upperBound: 16)
+    if kind == 0 {
+        return limit
+    }
+
+    let length = kind <= 2 ? bits : choices.generator.next(upperBound: bits * choices.size / 100 + 1)
+    if length == 0 {
+        return 0
+    }
+
+    // So many bits, set: more than half of what they let through is no more
+    // than the limit.
+    let mask = U128.max >> U128(128 - length)
+    while true {
+        let distance = (U128(choices.generator.next()) << 64 | U128(choices.generator.next())) & mask
+        if distance <= limit {
+            return distance
+        }
+    }
 }
 
 extension Gen where T: FloatingPoint & Sendable {
-    /// Numbers of the range, its lower end the simplest, and its ends among
-    /// them; between infinite ends, the finite numbers.
+    /// Numbers of the range, its ends among them, and 0 where it is in it:
+    /// the nearest to 0 is the simplest, then those a whole number from it.
+    /// Between infinite ends, the finite numbers and the ends.
     ///
     /// ```sable
     /// forAll(Gen.float(in: 0.0...1.0)) { x in expect(x * x <= x) }
@@ -244,22 +288,56 @@ extension Gen where T: FloatingPoint & Sendable {
 fn floats<T: FloatingPoint & Sendable>(_ range: ClosedRange<T>) -> Gen<T> {
     let least = range.lowerBound
     let greatest = range.upperBound
-    // The ends of what is between them, which are finite.
-    let low = least > -T.greatestFiniteMagnitude ? least : -T.greatestFiniteMagnitude
-    let high = greatest < T.greatestFiniteMagnitude ? greatest : T.greatestFiniteMagnitude
-    let length = high - low
-    let steps: U64 = 1 << 53
+    let simplest = least > T.zero ? least : greatest < T.zero ? greatest : T.zero
     return Gen((choices) => {
-        let step = arbitraryBits(choices, upTo: steps)
-        if step == 0 || step == steps {
-            return step == 0 ? least : greatest
+        let under = least < simplest && (greatest == simplest || choices.draw(upTo: 1) == 1)
+        let end = under ? least : greatest
+        // How far it is to the end, which is finite: 0 is not between them.
+        let finite = end.isFinite ? end : T.greatestFiniteMagnitude.copySign(end)
+        let length = (finite - simplest).abs()
+        guard let offset = arbitraryOffset(choices, upTo: length.wideValue) else {
+            return end
         }
 
-        let part = T.rounding(wideValue: F64(step) / F64(steps))
-        // A length past the greatest number is none: a part of each end.
-        let value = length.isFinite ? low + length * part : low * T.rounding(wideValue: F64(steps - step) / F64(steps)) + high * part
-        return value < low ? low : value < high ? value : high
+        let distance = T.rounding(wideValue: offset)
+        let value = under ? simplest - distance : simplest + distance
+        return value < least ? least : value > greatest ? greatest : value
     })
+}
+
+// How far from the simplest, up to the length, as `arbitraryFloat` has a
+// type's own numbers: a whole number, then one with a few bits after the
+// point, then any part of the length, up to what the case's size says; none is
+// the end.
+fn arbitraryOffset(_ choices: Choices, upTo length: F64) -> F64? {
+    let kind = choices.choose(2) {
+        let of = choices.generator.next(upperBound: 4 as U64)
+        return of < 2 ? of : 2
+    }
+
+    if kind == 2 {
+        let steps: U64 = 1 << 53
+        let step = choices.choose(steps) {
+            let of = choices.generator.next(upperBound: 8)
+            if of == 0 {
+                return steps
+            }
+
+            return choices.generator.next(upperBound: steps / 100 * U64(of == 1 ? 100 : choices.size) + 1)
+        }
+
+        return step == steps ? none : length * (F64(step) / F64(steps))
+    }
+
+    let most = length < 2147483647.0 ? U128(length) : 2147483647
+    let whole = F64(arbitraryDistance(choices, upTo: most))
+    if kind == 0 {
+        return whole
+    }
+
+    // Of what is left past the whole number, where that is less than 1.
+    let left = length - whole
+    return whole + (left < 1.0 ? left : 1.0) * F64(choices.draw(upTo: 255)) / 256.0
 }
 
 extension Gen where T == F64 {

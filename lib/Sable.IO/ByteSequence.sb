@@ -14,10 +14,11 @@ module Sable.IO
 /// assert(middle.count == 3 && middle[0] == 2 && middle[2] == 4)
 /// ```
 public struct ByteSequence {
-    // The segments; the first is read from 'start' on, and 'count' bytes
-    // are in it, the last segment cut where they end.
+    // The segments, each with a byte of it at least; the first is read from
+    // 'start' on, and the last as far as 'end'.
     let segments: U8[][]
     let start: Int
+    let end: Int
 
     /// How many bytes it holds.
     public let count: Int
@@ -33,14 +34,13 @@ public struct ByteSequence {
             }
         }
 
-        self.segments = kept
-        self.start = 0
-        self.count = total
+        self.init(segments: kept, start: 0, end: kept.isEmpty ? 0 : kept[kept.count - 1].count, count: total)
     }
 
-    init(segments: U8[][], start: Int, count: Int) {
+    init(segments: U8[][], start: Int, end: Int, count: Int) {
         self.segments = segments
         self.start = start
+        self.end = end
         self.count = count
     }
 
@@ -52,38 +52,32 @@ public struct ByteSequence {
     }
 
     /// How many segments the bytes lie in.
-    public var segmentCount: Int {
-        get {
-            var n = 0
-            var left = count
-            var offset = start
-            while left > 0 {
-                left -= segments[n].count - offset < left ? segments[n].count - offset : left
-                offset = 0
-                n += 1
-            }
-
-            return n
-        }
-    }
+    public var segmentCount: Int => segments.count
 
     /// The bytes the segment at the index holds of the sequence's, where
-    /// they lie.
+    /// they lie: found at once, however many are before it.
+    ///
+    /// ```sable
+    /// let bytes = ByteSequence(segments: [[1, 2], [3, 4, 5]]).slice(from: 1, count: 3)
+    /// var total = 0
+    /// for i in 0..<bytes.segmentCount {
+    ///     total += bytes.segment(i).count
+    /// }
+    /// assert(total == 3 && bytes.segment(1).count == 2)
+    /// ```
+    // Out of line: in a loop of its caller's it would cost the list a retain.
+    @inline(never)
     public fn segment(_ index: Int) -> U8[:] {
-        precondition(index >= 0 && index < segmentCount, "segment \(index) of \(segmentCount)")
-        var left = count
-        var offset = start
-        var n = 0
-        while true {
-            let take = segments[n].count - offset < left ? segments[n].count - offset : left
-            if n == index {
-                return segments[n][offset..<(offset + take)]
-            }
+        precondition(index >= 0 && index < segments.count, "segment \(index) of \(segments.count)")
+        let from = index == 0 ? start : 0
+        let segment = segments[index]
+        return segment[from..<(index == segments.count - 1 ? end : segment.count)]
+    }
 
-            left -= take
-            offset = 0
-            n += 1
-        }
+    // Where the sequence's bytes in the segment end.
+    @inline(always)
+    fn limit(_ index: Int) -> Int {
+        return index == segments.count - 1 ? end : segments[index].count
     }
 
     /// The byte at the offset.
@@ -104,17 +98,21 @@ public struct ByteSequence {
     /// The offset of the first byte equal to the one given, searched a
     /// segment at a time (vectorized natively); none if there is none.
     public fn firstIndex(of byte: U8) -> Int? {
+        return firstIndex(of: byte, segment: 0, at: start)
+    }
+
+    // The same from the place in the segment on, counted from there.
+    fn firstIndex(of byte: U8, segment index: Int, at offset: Int) -> Int? {
         var before = 0
-        var i = 0
-        let n = segmentCount
-        while i < n {
-            let part = segment(i)
+        var from = offset
+        for i in index..<segments.count {
+            let part = segments[i][from..<limit(i)]
             if let found = part.firstIndex(of: byte) {
                 return before + (found - part.startIndex)
             }
 
             before += part.count
-            i += 1
+            from = 0
         }
 
         return none
@@ -124,7 +122,7 @@ public struct ByteSequence {
     public fn slice(from offset: Int, count: Int) -> ByteSequence {
         precondition(offset >= 0 && count >= 0 && offset <= self.count - count, "bytes \(offset)..<\(offset + count) of \(self.count)")
         if count == 0 {
-            return ByteSequence(segments: [], start: 0, count: 0)
+            return run(segment: 0, at: 0, count: 0)
         }
 
         var at = start + offset
@@ -134,26 +132,37 @@ public struct ByteSequence {
             n += 1
         }
 
+        return run(segment: n, at: at, count: count)
+    }
+
+    // The 'count' bytes from the place in the segment on, which are there.
+    fn run(segment index: Int, at offset: Int, count: Int) -> ByteSequence {
         var kept: U8[][] = []
-        var left = count + at
-        while left > 0 {
-            kept.append(segments[n])
-            left -= segments[n].count
-            n += 1
+        if count == 0 {
+            return ByteSequence(segments: kept, start: 0, end: 0, count: 0)
         }
 
-        return ByteSequence(segments: kept, start: at, count: count)
+        var last = index
+        var left = offset + count
+        while left > segments[last].count {
+            left -= segments[last].count
+            last += 1
+        }
+
+        kept.reserveCapacity(last - index + 1)
+        for n in index...last {
+            kept.append(segments[n])
+        }
+
+        return ByteSequence(segments: kept, start: offset, end: left, count: count)
     }
 
     /// Every byte, copied into one array.
     public fn toArray() -> U8[] {
         var bytes: U8[] = []
         bytes.reserveCapacity(count)
-        var i = 0
-        let n = segmentCount
-        while i < n {
+        for i in 0..<segments.count {
             bytes.append(contentsOf: segment(i))
-            i += 1
         }
 
         return bytes

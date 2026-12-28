@@ -194,6 +194,13 @@ struct SvgTextFonts {
     }
 }
 
+/// A run of a chunk's bytes of one direction.
+struct SvgDirectionRun {
+    var start: Int
+    var end: Int
+    var direction: TextDirection
+}
+
 /// A run of a chunk's spans shaped alike: its bytes, and its first span.
 struct SvgFontRun {
     var start: Int
@@ -268,13 +275,12 @@ fn nearZero(_ v: F32) -> Bool => v.abs() <= F32.leastNonzeroMagnitude * 4 || v =
 extension SvgRender {
     /// The chunk's glyphs, from the left: of each bidirectional run, those
     /// of each run of one font in it. A span without a font has none.
-    fn chunkGlyphs(_ chunk: SvgTextChunk, _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
+    fn chunkGlyphs(_ chunk: SvgTextChunk, _ items: SvgTextItem[], _ styles: SvgStyle[], _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
         let runs = fontRuns(chunk)
-        let paragraph = BidiParagraph(.fromUtf8Lossy(chunk.bytes), direction: .LeftToRight)
         var glyphs: SvgShapedGlyph[] = []
-        for run in paragraph.line(paragraph.range).runs {
-            let start = run.range.lowerBound.utf8Offset
-            let end = run.range.upperBound.utf8Offset
+        for run in directionRuns(chunk, items, styles) {
+            let start = run.start
+            let end = run.end
             // The runs of fonts from the one `start` is in to the one before
             // `end`.
             let first = runs.partitionPoint { $0.end <= start }
@@ -289,6 +295,115 @@ extension SvgRender {
         }
 
         return glyphs
+    }
+
+    /// The chunk's runs of one direction from the left, as a paragraph of the
+    /// `<text>`'s `direction`. An element's `unicode-bidi` stands in it as
+    /// the control characters CSS Writing Modes 3 2.2 gives for it.
+    fn directionRuns(_ chunk: SvgTextChunk, _ items: SvgTextItem[], _ styles: SvgStyle[]) -> SvgDirectionRun[] {
+        var bytes: U8[] = []
+        // How many of the chunk's bytes come before each of `bytes`; empty
+        // where there is no other byte.
+        var before: Int[] = []
+        var controls: (String, String)[] = []
+        var any = false
+        for item in items {
+            let found = bidiControls(item, styles)
+            any = any || found.0 != ""
+            controls.append(found)
+        }
+
+        if any {
+            // The elements the text is in, outermost first.
+            var open: Int[] = []
+            fn put(_ text: String, _ at: Int) {
+                for b in text.utf8 {
+                    bytes.append(b)
+                    before.append(at)
+                }
+            }
+
+            for span in chunk.spans {
+                var within: Int[] = []
+                var at = items[span.item].parent
+                while at >= 0 {
+                    within.append(at)
+                    at = items[at].parent
+                }
+
+                within.reverse()
+                var same = 0
+                while same < open.count && same < within.count && open[same] == within[same] {
+                    same += 1
+                }
+
+                while open.count > same {
+                    put(controls[open.removeLast()].1, span.start)
+                }
+
+                for k in same..<within.count {
+                    put(controls[within[k]].0, span.start)
+                    open.append(within[k])
+                }
+
+                for k in span.start..<span.end {
+                    bytes.append(chunk.bytes[k])
+                    before.append(k)
+                }
+            }
+
+            while !open.isEmpty {
+                put(controls[open.removeLast()].1, chunk.bytes.count)
+            }
+
+            before.append(chunk.bytes.count)
+        } else {
+            bytes = chunk.bytes
+        }
+
+        let own = styles[items[0].style].text.isRightToLeft ? TextDirection.RightToLeft : .LeftToRight
+        let plain = prop(items[0].element, "unicode-bidi")?.trimmed() == "plaintext"
+        let paragraph = BidiParagraph(.fromUtf8Lossy(bytes), direction: plain ? none : own)
+        var runs: SvgDirectionRun[] = []
+        for run in paragraph.line(paragraph.range).runs {
+            var start = run.range.lowerBound.utf8Offset
+            var end = run.range.upperBound.utf8Offset
+            if any {
+                start = before[start]
+                end = before[end]
+            }
+
+            if start < end {
+                runs.append(SvgDirectionRun(start: start, end: end, direction: run.direction))
+            }
+        }
+
+        return runs
+    }
+
+    /// The control characters before and after an element's text for its
+    /// `unicode-bidi`; none for a text, and for the `<text>` those of an
+    /// override alone, as it is the paragraph.
+    fn bidiControls(_ item: SvgTextItem, _ styles: SvgStyle[]) -> (String, String) {
+        if item.isText {
+            return ("", "")
+        }
+
+        guard let value = prop(item.element, "unicode-bidi")?.trimmed() else { return ("", "") }
+        let backward = styles[item.style].text.isRightToLeft
+        let override = backward ? "\u{202E}" : "\u{202D}"
+        if item.parent < 0 {
+            return value == "bidi-override" || value == "isolate-override" ? (override, "\u{202C}") : ("", "")
+        }
+
+        return match value {
+            case "embed"            => (backward ? "\u{202B}" : "\u{202A}", "\u{202C}")
+            case "bidi-override"    => (override, "\u{202C}")
+            case "isolate"          => (backward ? "\u{2067}" : "\u{2066}", "\u{2069}")
+            case "isolate-override" => ("\u{2068}\(override)", "\u{202C}\u{2069}")
+            case "plaintext"        => ("\u{2068}", "\u{2069}")
+            case _                  => ("", "")
+        }
     }
 
     /// The chunk's runs of spans of one font and one setting of its

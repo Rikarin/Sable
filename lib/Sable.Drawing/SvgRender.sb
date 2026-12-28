@@ -48,6 +48,15 @@ struct SvgRender {
     /// halves of them, as elements may be drawn.
     var curveMeter: SvgCurveMeter
 
+    /// How many characters (and elements of texts) were laid out.
+    var laidOut: Int = 0
+
+    /// The bounding boxes found, each element's last, and how many boxes
+    /// were cut short, by a limit or as an element is in itself: one that
+    /// was depends on where it was asked for.
+    var boxes: [Int: SvgFoundBox] = [:]
+    var cutBoxes: Int = 0
+
     /// The clip paths, masks, patterns and markers being applied: a
     /// reference back to one is ignored, as resvg ignores it.
     var applying: Int[] = []
@@ -1428,7 +1437,7 @@ struct SvgRender {
     // ---- Clipping and masking ---------------------------------------------
 
     /// The paths a clip path is made of, in its own coordinates, each with
-    /// its rule.
+    /// its rule: each an element drawn.
     mutating fn clipPaths(_ index: Int) -> SvgClipEntry[] {
         var found: SvgClipEntry[] = []
         for c in doc.nodes[index].children {
@@ -1443,6 +1452,11 @@ struct SvgRender {
                 }
             }
 
+            if drawn >= options.maxElementsDrawn {
+                break
+            }
+
+            drawn += 1
             var target = c
             var shift = Matrix3x2.identity
             let style = styleOf(c)
@@ -1499,7 +1513,7 @@ struct SvgRender {
     /// Pushes the clip path for an element of the bounding box; false
     /// where nothing of it is drawn.
     mutating fn pushClipPath<S: DrawingSink>(_ sink: inout S, _ index: Int, _ bbox: RectF?, _ pushed: inout U8[]) -> Bool {
-        if references >= options.maxNesting {
+        if references >= options.maxNesting || drawn >= options.maxElementsDrawn {
             return false
         }
 
@@ -1660,18 +1674,27 @@ struct SvgRender {
 
     /// The element's bounding box in its user space (its own transform
     /// not applied): of its geometry, strokes left out; none for one of no
-    /// geometry.
+    /// geometry. One asked for again in the same style and viewport is not
+    /// looked for again.
     mutating fn boundingBox(_ index: Int, _ style: SvgStyle) -> RectF? {
         if measured >= options.maxElementsDrawn || isTooDeep {
+            cutBoxes += 1
             return none
         }
 
         measured += 1
+        let (isKept, known) = keptBox(index, style)
+        if isKept {
+            return known
+        }
+
+        let cut = cutBoxes
         level += 1
         defer {
             level -= 1
         }
 
+        var result: RectF? = none
         let node = doc.nodes[index]
         match node.name {
             case "g", "a", "svg", "switch", "symbol", "clipPath", "mask", "pattern" => {
@@ -1695,11 +1718,12 @@ struct SvgRender {
                     }
                 }
 
-                return box
+                result = box
             }
             case "use" => {
                 guard let target = referenced(index) else { return none }
                 if uses.count >= options.maxNesting || uses.contains(index) {
+                    cutBoxes += 1
                     return none
                 }
 
@@ -1708,20 +1732,43 @@ struct SvgRender {
                 let inner = transformOf(target) ?? Matrix3x2.identity
                 let b = boundingBox(target, style.child(doc.nodes[target].props, diagonal))
                 uses.removeLast()
-                guard let found = b else { return none }
-                return (inner * shift).transform(found)
+                if let found = b {
+                    result = (inner * shift).transform(found)
+                }
             }
             case "image" => {
                 let w = lengthX(index, "width", 0, style.fontSize)
                 let h = lengthY(index, "height", 0, style.fontSize)
-                return RectF(x: lengthX(index, "x", 0, style.fontSize), y: lengthY(index, "y", 0, style.fontSize), width: w.maximum(0), height: h.maximum(0))
+                result = RectF(x: lengthX(index, "x", 0, style.fontSize), y: lengthY(index, "y", 0, style.fontSize), width: w.maximum(0), height: h.maximum(0))
             }
-            case "text" => return textBox(index, style)
+            case "text" => { result = textBox(index, style) }
             case _ => {
                 guard let path = shapePath(index, style) else { return none }
-                return path.bounds
+                result = path.bounds
             }
         }
+
+        if cutBoxes == cut {
+            keepBox(index, style, result)
+        }
+
+        return result
+    }
+
+    // Functions of their own, so that the styles they copy take no stack while
+    // the boxes of the elements within are found.
+
+    /// Whether the element's box is kept, found in the style and the viewport
+    /// there is, and the box.
+    @inline(never)
+    fn keptBox(_ index: Int, _ style: SvgStyle) -> (Bool, RectF?) {
+        guard let found = boxes[index] else { return (false, none) }
+        return found.viewport == viewport && found.style == style ? (true, found.box) : (false, none)
+    }
+
+    @inline(never)
+    mutating fn keepBox(_ index: Int, _ style: SvgStyle, _ box: RectF?) {
+        boxes[index] = SvgFoundBox(style: style, viewport: viewport, box: box)
     }
 }
 
@@ -1737,6 +1784,13 @@ let graphicElements = ["g", "a", "svg", "switch", "use", "image", "text", "path"
 
 /// The elements that are an outline, filled and stroked.
 let basicShapes = ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
+
+/// The bounding box of an element, as found in the style and the viewport.
+struct SvgFoundBox {
+    var style: SvgStyle
+    var viewport: SizeF
+    var box: RectF?
+}
 
 /// A shape of a clip path: its path in its own user space, what moves it
 /// to the clip path's, its rule and the clip path clipping it.

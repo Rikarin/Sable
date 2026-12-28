@@ -142,7 +142,9 @@ extension LanguageServer {
     // -----------------------------------------------------------------------
 
     /// A symbol as a call or type hierarchy item. Its data says where its
-    /// name is, so that a later request can find it again.
+    /// name is, so that a later request can find it again; of one a
+    /// dependency declares in no document, also the package it is known
+    /// through, whose analysis alone has it (#6522).
     fn itemOf(_ analysis: Analysis, _ symbol: Symbol) -> JsonValue? {
         if symbol.declarations.isEmpty {
             return none
@@ -166,6 +168,8 @@ extension LanguageServer {
         if let tree = analysis.treeOf(declaration), analysis.isLibrary(tree) {
             detail = detail.isEmpty ? "standard library" : "\(detail) (standard library)"
             data.append(Member("library", .Bool(value: true)))
+        } else if let tree = analysis.treeOf(declaration), analysis.isDependencyFile(tree) {
+            data.append(Member("package", .Text(value: analysis.key)))
         }
 
         return .Object(members: [
@@ -216,21 +220,39 @@ extension LanguageServer {
     }
 
     /// The symbol an item names, found again by its data in the snapshot,
-    /// with the analysis that has it; none for one that is no longer
-    /// there, or is not in a document of the workspace.
+    /// with the analysis that has it, and the document it is in, or a
+    /// dependency's file as one; none for one that is no longer there, and
+    /// for the standard library's.
     fn resolveItem(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> (analysis: Analysis, document: LspDocument, symbol: Symbol)? {
         let data = Lsp.get(Lsp.get(parameters, "item"), "data")
-        guard let uri = Lsp.string(data, "uri"), let offset = Lsp.int(data, "offset"), let document = snapshot.find(uri) else {
+        guard let uri = Lsp.string(data, "uri"), let offset = Lsp.int(data, "offset"), let (analysis, document) = try holderOf(snapshot, uri, Lsp.string(data, "package")) else {
             return none
         }
 
         // The offset is in UTF-16 code units, as the C# writes it.
-        let analysis = try analysisOf(snapshot, document)
         guard let symbol = LanguageServer.declaredOrCalled(analysis, document, document.lines.offsetOfUnits(offset)) else {
             return none
         }
 
         return (analysis: analysis, document: document, symbol: symbol)
+    }
+
+    /// The analysis and the document of an item's file: for one a dependency
+    /// declares, those of the package it is known through, whether the file
+    /// is open too or not; otherwise the document's own.
+    fn holderOf(_ snapshot: LspSnapshot, _ uri: String, _ package: String?) throws(LspError) -> (analysis: Analysis, document: LspDocument)? {
+        if let key = package, snapshot.layout.project(key) != none, let path = LspWorkspace.pathOf(uri).map({ LspWorkspace.fullPath($0) }) {
+            let analysis = try analysisOf(snapshot, key)
+            if let tree = analysis.dependencies.first(where: { LspWorkspace.fullPath($0.path) == path }) {
+                return (analysis: analysis, document: LspDocument(uri, tree, none, false))
+            }
+        }
+
+        guard let document = snapshot.find(uri) else {
+            return none
+        }
+
+        return (analysis: try analysisOf(snapshot, document), document: document)
     }
 
     // Type hierarchy
@@ -453,8 +475,8 @@ extension LanguageServer {
     /// property's accessors do: functions, initializers, operators,
     /// subscripts and computed properties, each with where it does.
     fn outgoingCalls(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
-        guard let (analysis, _, symbol) = try resolveItem(snapshot, parameters), LanguageServer.isCallable(symbol), let declared = symbol.declarations.first,
-            let owner = analysis.documentOf(declared) else {
+        guard let (analysis, document, symbol) = try resolveItem(snapshot, parameters), LanguageServer.isCallable(symbol), let declared = symbol.declarations.first,
+            let owner = declared.root == document.file.root ? document : analysis.documentOf(declared) else {
             return .Array(items: [])
         }
 

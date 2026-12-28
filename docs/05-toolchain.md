@@ -5366,6 +5366,9 @@ the declarations but cannot read, write or run anything.
   written with: those inside a multi-line string, a raw string and a block
   comment too. No string changes its value by it, as each line break in one
   is an LF however the file writes it (spec/lexical.md §1).
+  Nothing in a string's interpolation is broken over lines, not a `match` or
+  a closure of several statements either: it is one line, in a multi-line
+  string too (spec/lexical.md §6).
   A file that is not UTF-8 is refused and left as it is, as by every command
   that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
   the bytes that are not text would not come back. So is one that would not

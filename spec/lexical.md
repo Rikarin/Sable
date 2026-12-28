@@ -91,7 +91,8 @@ Three consequences are deliberate and worth stating:
 A `;` may be written explicitly to put several statements on one line. The
 formatter puts each on a line of its own and removes redundant ones. It keeps
 one that a newline could not stand for: `a; -b` is two statements, and `-b` on
-the next line would go on with the first. A `;` with no statement before it
+the next line would go on with the first, and one between two statements in a
+string's interpolation, which is one line (§6). A `;` with no statement before it
 (after a block's `}`, or a second `;`) is an empty statement, in a body and at
 the top level of a file that holds statements alike. It is as if it were not
 written: `{ f(); ; }` is a closure of one expression, which it returns. Among declarations, a type's
@@ -285,7 +286,8 @@ but the raw string of one `"`.
 Escapes: `\0 \\ \t \n \r \" \' \u{...}` and `\(expr)` for interpolation.
 Interpolation nests: a hole ends at the `)` that closes it, past the strings
 in it and their own holes, so `"\("x\("a)b")")"` is one string, and past its
-`/* */` comments, which end on their line: `"\(a /* ) */)"`. A `//` comment in
+`/* */` comments, which end on their line: `"\(a /* ) */)"`. It is on one line,
+in a multi-line string too: only a multi-line string in it has more. A `//` comment in
 a hole would run over the `)`, and is an error (S0021). Each hole is a
 level of the 256 that a file's text may nest (S1009). The lexer
 keeps the whole string as one token. The parser then takes that token apart so

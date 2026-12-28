@@ -4432,8 +4432,9 @@ place.
 stream may be a terminal, whose size is not told and whose mode cannot be
 set) whether a stream is one, its size, and to put standard input in raw
 mode; the rest — styles, the cursor, the alternate screen, `cursorPosition` —
-is escape sequences, written only where standard output shows them
-(`ColorSupport`: NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM). Windows' console
+is escape sequences, written only where standard output shows them: styles
+as `ColorSupport` says (NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM), the rest
+where it is a terminal, whatever CLICOLOR_FORCE says. Windows' console
 is asked to read them (virtual terminal processing) and to send keys as a
 terminal does (virtual terminal input); its keys are read as events, UTF-16
 made UTF-8. `KeyEvent.decode` reads what terminals send, xterm's, the Linux

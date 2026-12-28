@@ -10,7 +10,8 @@ import Sable.Time
 ///
 /// What only a terminal does — moving the cursor, clearing, the alternate
 /// screen — writes nothing where standard output is a file or a pipe, and
-/// styles are written only as far as it shows them (`colorSupport`). On
+/// styles are written only as far as it shows them (`colorSupport`), which
+/// CLICOLOR_FORCE says of a file or a pipe too, and of styles alone. On
 /// Windows a console is asked to read escape sequences (virtual terminal
 /// processing) the first time it is written to so.
 ///
@@ -250,9 +251,28 @@ public struct Console {
 
     // ---- The cursor and the screen ---------------------------------------------
 
+    // Whether standard output is a terminal that reads escape sequences, found
+    // the first time it is asked: 0 for not yet, 1 for no, 2 for yes. Not the
+    // same as whether it shows styles, which CLICOLOR_FORCE has a file take
+    // too (#3331).
+    static let controls: Atomic<Int> = Atomic(0)
+
+    static var isControlled: Bool {
+        get {
+            let known = Console.controls.load(ordering: .Relaxed)
+            if known != 0 {
+                return known == 2
+            }
+
+            let found = Runtime.terminalStyles(1) && Runtime.environment("TERM") != "dumb"
+            Console.controls.store(found ? 2 : 1, ordering: .Relaxed)
+            return found
+        }
+    }
+
     // A control sequence, where standard output is a terminal.
     static fn control(_ sequence: String) {
-        if Console.colorSupport != .None {
+        if Console.isControlled {
             Runtime.write("\u{1B}" + sequence)
         }
     }
@@ -279,7 +299,7 @@ public struct Console {
     /// both a terminal, and TimedOut where it does not answer within a second.
     /// What is typed meanwhile is kept for `readKey`.
     public static fn cursorPosition() throws(IoError) -> (column: Int, row: Int) {
-        if Console.colorSupport == .None || !Console.isInputTerminal {
+        if !Console.isControlled || !Console.isInputTerminal {
             throw .Unsupported(what: "the cursor's position, standard input and output not a terminal")
         }
 
@@ -389,7 +409,7 @@ public struct Console {
             return (Console.shown.load() & 2) == 0
         }
         set {
-            if Console.colorSupport == .None {
+            if !Console.isControlled {
                 return
             }
 
@@ -499,7 +519,7 @@ public struct Console {
     // Whether it was entered now: not when it was already, or there is no
     // terminal.
     static fn enterAlternateScreen() -> Bool {
-        if Console.colorSupport == .None || Console.isAlternateScreen {
+        if !Console.isControlled || Console.isAlternateScreen {
             return false
         }
 

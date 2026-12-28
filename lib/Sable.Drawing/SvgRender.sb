@@ -51,11 +51,12 @@ struct SvgRender {
     /// How many characters (and elements of texts) were laid out.
     var laidOut: Int = 0
 
-    /// The bounding boxes found, each element's last, and how many boxes
-    /// were cut short, by a limit or as an element is in itself: one that
-    /// was depends on where it was asked for.
-    var boxes: [Int: SvgFoundBox] = [:]
+    /// How many bounding boxes were cut short, by a limit or as an element
+    /// is in itself: one that was depends on where it was asked for.
     var cutBoxes: Int = 0
+
+    /// What was read of the document once and is kept.
+    let kept: SvgKept
 
     /// The clip paths, masks, patterns and markers being applied: a
     /// reference back to one is ignored, as resvg ignores it.
@@ -65,10 +66,8 @@ struct SvgRender {
     /// `context-stroke`), innermost last.
     var contexts: SvgPaintContext[] = []
 
-    /// The references resvg ignores as circular (`findCycles`), and how
-    /// many `<use>` elements were being drawn as each resource being drawn
-    /// was entered.
-    var cycles: [String: Bool] = [:]
+    /// How many `<use>` elements were being drawn as each resource being
+    /// drawn was entered.
     var bases: Int[] = []
 
     /// The element whose paint is being drawn.
@@ -83,12 +82,17 @@ struct SvgRender {
     /// known, as for an element drawn alone.
     var deviceBox: RectF? = none
 
-    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int) {
+    /// A render of the document, with what another of it kept, where there
+    /// was one.
+    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int, kept: SvgKept = SvgKept()) {
         self.doc = doc
         self.options = options
         self.nesting = nesting
         curveMeter = SvgCurveMeter(limit: options.maxElementsDrawn)
-        cycles = findCycles()
+        self.kept = kept
+        if kept.cycles == none {
+            kept.cycles = findCycles()
+        }
     }
 
     var ctm: Matrix3x2 => ctms[ctms.count - 1]
@@ -1193,37 +1197,9 @@ struct SvgRender {
     /// The gradient's paint for a shape of the bounding box: none where it
     /// paints nothing (no stops, or a box of no area in its units).
     fn gradientPaint(_ index: Int, _ bbox: RectF, _ opacity: F32) -> Paint? {
-        let holder = serverChildren(index, "stop")
-        var stops: GradientStop[] = []
-        var last: F32 = 0
-        for c in doc.nodes[holder].children {
-            if doc.nodes[c].name != "stop" {
-                continue
-            }
-
-            var offset = clampUnit(parseUnit(prop(c, "offset") ?? "0") ?? 0)
-            if offset < last {
-                offset = last
-            }
-
-            last = offset
-            let style = styleOf(c)
-            var color = Color.black
-            if let v = prop(c, "stop-color") {
-                let t = v.trimmed()
-                if t == "currentColor" || t == "currentcolor" {
-                    color = style.color
-                } else if let parsed = Color.parse(t) {
-                    color = parsed
-                }
-            }
-
-            var alpha: F32 = 1
-            if let v = prop(c, "stop-opacity") {
-                alpha = clampUnit(parseUnit(v) ?? 1)
-            }
-
-            stops.append(GradientStop(offset, color.withAlpha(color.a * alpha * opacity)))
+        var stops = gradientStops(index)
+        if opacity != 1 {
+            stops = stops.map { GradientStop($0.offset, $0.color.withAlpha($0.color.a * opacity)) }
         }
 
         if stops.isEmpty {
@@ -1282,6 +1258,50 @@ struct SvgRender {
         }
 
         return .Radial(RadialGradient(center: PointF(x: cx, y: cy), radius: r, focus: PointF(x: fx, y: fy), focalRadius: fr.maximum(0), stops: stops, spread: spread, transform: transform, interpolation: .Straight))
+    }
+
+    /// The stops of the gradient, or of the one its `href` names where it has
+    /// none: read once, for whatever is painted with them.
+    fn gradientStops(_ index: Int) -> GradientStop[] {
+        let holder = kept.stopHolders[index] ?? serverChildren(index, "stop")
+        kept.stopHolders[index] = holder
+        if let found = kept.stops[holder] {
+            return found
+        }
+
+        var stops: GradientStop[] = []
+        var last: F32 = 0
+        for c in doc.nodes[holder].children {
+            if doc.nodes[c].name != "stop" {
+                continue
+            }
+
+            var offset = clampUnit(parseUnit(prop(c, "offset") ?? "0") ?? 0)
+            if offset < last {
+                offset = last
+            }
+
+            last = offset
+            var color = Color.black
+            if let v = prop(c, "stop-color") {
+                let t = v.trimmed()
+                if t == "currentColor" || t == "currentcolor" {
+                    color = styleOf(c).color
+                } else if let parsed = Color.parse(t) {
+                    color = parsed
+                }
+            }
+
+            var alpha: F32 = 1
+            if let v = prop(c, "stop-opacity") {
+                alpha = clampUnit(parseUnit(v) ?? 1)
+            }
+
+            stops.append(GradientStop(offset, color.withAlpha(color.a * alpha)))
+        }
+
+        kept.stops[holder] = stops
+        return stops
     }
 
     /// Whether a paint naming the pattern takes its fallback color, as
@@ -1785,13 +1805,13 @@ struct SvgRender {
     /// there is, and the box.
     @inline(never)
     fn keptBox(_ index: Int, _ style: SvgStyle) -> (Bool, RectF?) {
-        guard let found = boxes[index] else { return (false, none) }
+        guard let found = kept.boxes[index] else { return (false, none) }
         return found.viewport == viewport && found.style == style ? (true, found.box) : (false, none)
     }
 
     @inline(never)
-    mutating fn keepBox(_ index: Int, _ style: SvgStyle, _ box: RectF?) {
-        boxes[index] = SvgFoundBox(style: style, viewport: viewport, box: box)
+    fn keepBox(_ index: Int, _ style: SvgStyle, _ box: RectF?) {
+        kept.boxes[index] = SvgFoundBox(style: style, viewport: viewport, box: box)
     }
 }
 
@@ -1807,6 +1827,24 @@ let graphicElements = ["g", "a", "svg", "switch", "use", "image", "text", "path"
 
 /// The elements that are an outline, filled and stroked.
 let basicShapes = ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
+
+/// What a render reads of a document once and keeps, as it does not change
+/// from one use to the next. A class, as without the optimizer each element
+/// within another takes the stack of some copies of a `SvgRender`.
+class SvgKept {
+    /// The references resvg ignores as circular (`findCycles`).
+    var cycles: [String: Bool]? = none
+
+    /// The bounding boxes found, each element's last.
+    var boxes: [Int: SvgFoundBox] = [:]
+
+    /// The element whose `stop`s each gradient has, and the stops of each,
+    /// without the opacity of what is painted.
+    var stopHolders: [Int: Int] = [:]
+    var stops: [Int: GradientStop[]] = [:]
+
+    init() { }
+}
 
 /// The bounding box of an element, as found in the style and the viewport.
 struct SvgFoundBox {

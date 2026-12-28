@@ -54,6 +54,7 @@ struct GlobalReferences {
     /// Whether it names a global of the program's or a package's that has no
     /// place in the order here (ReadAtEnd.others).
     var readsOthers: Bool = false
+    var others: FieldSymbol[] = []
 
     init() { }
 }
@@ -180,7 +181,107 @@ extension SilGen {
         }
 
         cyclicGlobals = maybeCyclic(ordering)
+        if cyclicGlobals.isEmpty || !orderedTypes.hasDeinits {
+            return ordering.ordered
+        }
+
+        // Of a class's 'deinit', which a value that may hold such an object
+        // was taken to run: once more, with those alone whose objects there
+        // may be by then. The order too, as what does not need another may
+        // be needed by it.
+        guard let made = classesMade() else {
+            return ordering.ordered
+        }
+
+        classesMadeAtStart = made
+        reachedCodes.clear()
+        ordering.needs = [:]
+        ordering.callingUnknown = Set()
+        ordering.state = [:]
+        ordering.ordered = []
+        for each in keyed where ordering.state[globalFields[each.at].field] == none {
+            visitGlobal(each.at, ordering)
+        }
+
+        cyclicGlobals = maybeCyclic(ordering)
+
+        // The end of the program runs every one.
+        classesMadeAtStart = none
+        reachedCodes.clear()
         return ordering.ordered
+    }
+
+    /// The classes an object of which may have been made as the globals are
+    /// given their initial values: those whose initializer something they
+    /// reach may call, as an object is made by nothing else. None where a
+    /// global is read whose own initial value is not seen here, and may have
+    /// made any. After every global's needs were found ('Held').
+    private fn classesMade() -> Set<NamedTypeSymbol>? {
+        var others: FieldSymbol[] = []
+        for global in globalFields {
+            if let initial = getInitial(global) {
+                others.append(contentsOf: referencesOf([initial]).others)
+            }
+        }
+
+        // One with no place in the order here, as another package's is, is
+        // set up as it is first read, and what that reaches is run too.
+        var followed = Set<FieldSymbol>()
+        while true {
+            for codes in [reachedCodes.functions.values.toArray(), reachedCodes.closures.values.toArray(), reachedCodes.looks.values.toArray()] {
+                for code in codes {
+                    others.append(contentsOf: code.references.others)
+                }
+            }
+
+            let new = others.filter { followed.insert($0) }
+            if new.isEmpty {
+                break
+            }
+
+            others = []
+            for field in new {
+                guard !field.declarations.isEmpty, let model = modelOf(field.declarations[0]), let initial = asWritten(field.declarations[0], model).model.getFieldInitializer(field) else {
+                    return none
+                }
+
+                let references = referencesOf([initial])
+                others.append(contentsOf: references.others)
+                _ = reached(by: references, .Held)
+            }
+        }
+
+        var made = Set<NamedTypeSymbol>()
+        for function in reachedCodes.functions.keys where function.functionKind == .Initializer {
+            if let owner = SilGen.owner(function)?.originalDefinition {
+                made.insert(owner)
+            }
+        }
+
+        return made
+    }
+
+    private fn getInitial(_ global: (field: FieldSymbol, name: String, model: SemanticModel)) -> BoundExpression? =>
+        isGivenConstant(global.field) ? none : global.model.getFieldInitializer(global.field)
+
+    /// Whether the 'deinit' of a type may run: always, but for a class's as
+    /// the globals are ordered, of which no object is made by then
+    /// ('classesMade'). An initializer may be one a class inherits.
+    fn mayGo(_ type: NamedTypeSymbol) -> Bool {
+        guard let made = classesMadeAtStart, type.typeKind == .Class else {
+            return true
+        }
+
+        var at: NamedTypeSymbol? = type
+        while let each = at {
+            if made.contains(each) {
+                return true
+            }
+
+            at = each.superclassDefinition
+        }
+
+        return false
     }
 
     /// The globals that may need each other, where only running the program
@@ -834,6 +935,7 @@ extension SilGen {
             if let access = node as? BoundFieldAccess {
                 if SilGen.isGlobal(access.field) && !access.field.isConstant && !SilGen.isStandardLibraryMember(access.field) && !isOrdered(access.field) && literalLet(access.field) == none {
                     found.readsOthers = true
+                    found.others.append(access.field)
                 }
 
                 if isGlobal(access.field) {
@@ -909,11 +1011,22 @@ extension SilGen {
         return found
     }
 
+    /// Whether a type is a type parameter's, or made of one, as 'T?' is.
+    static fn isOfTypeParameter(_ type: TypeSymbol) -> Bool =>
+        type is TypeParameterSymbol || type is DependentMemberTypeSymbol || type.componentTypes.contains(where: { SilGen.isOfTypeParameter($0) })
+
     /// Adds what a call of a function runs: itself, or what may stand for it,
     /// or what a function of the standard library runs of the program's.
     fn calls(_ function: FunctionSymbol, _ substitution: TypeSubstitution, _ receiver: BoundExpression?, _ arguments: BoundExpression[], _ result: TypeSymbol, _ found: inout GlobalReferences) {
         if SilGen.isStandardLibraryMember(function) && !(SilGen.requirementProtocol(function) != none && !function.hasBody) {
             calls(library: function, substitution, receiver, arguments, result, &found)
+        }
+
+        // A value whose type only who calls the generic code knows, as 'T()'
+        // is one, goes with a 'deinit' that nothing else tells of: one given
+        // to the code is told of where it is made.
+        if orderedTypes.hasDeinits, let made = SilGen.requirementProtocol(function), SilGen.isOfTypeParameter(result) {
+            found.looks.append(TypeLook(.GoesAny, [made]))
         }
 
         // An operator's operand says which type's it is.

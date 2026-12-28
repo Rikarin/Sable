@@ -357,7 +357,7 @@ extension SilGen {
         match look.kind {
             case .Goes => {
                 let type = look.of[0] as! NamedTypeSymbol
-                if let written = SilGen.deinitOf(type) {
+                if let written = SilGen.deinitOf(type), mayGo(type) {
                     found.maybe.append(written)
                 }
 
@@ -688,23 +688,44 @@ extension SilGen {
             }
         }
 
+        // What a closure given to be run before the call returns runs is told
+        // by the call, as it is written there, its caller's or not known
+        // (referencesOf); an autoclosure's body, by the code around it.
+        var told: TypeSymbol[] = []
         for (i, argument) in arguments.enumerated() {
             let given = SilGen.asMade(argument).type
-            subjects.append(given)
+            if i < function.parameters.count && function.parameters[i].type is FunctionTypeSymbol && !function.parameters[i].isEscaping && !function.parameters[i].isSynthesized {
+                told.append(given)
+            } else {
+                subjects.append(given)
+            }
+
             if i < function.parameters.count, let parameter = function.parameters[i].type as? TypeParameterSymbol, parameter.constraints.isEmpty, function.typeParameters.contains(parameter) {
                 writes(given, &found)
             }
         }
 
+        let compares = function.functionKind == .Operator && (function.name == "==" || function.name == "!=")
         for subject in subjects {
             asks(subject, protocols, &found)
             drops(subject, &found)
             overrides(subject, &found)
 
-            // A closure it was given, now or before, and kept.
-            found.callsUnknown = found.callsUnknown || mayHoldClosure(subject)
+            // A closure it was given, now or before, and kept. One that is
+            // compared is with 'none', and is not called.
+            found.callsUnknown = found.callsUnknown || !(compares && SilGen.isClosureOrNone(subject)) && mayHoldClosure(subject)
+        }
+
+        for subject in told {
+            asks(subject, protocols, &found)
+            drops(subject, &found)
+            overrides(subject, &found)
         }
     }
+
+    /// A closure's type, or that of one or none.
+    static fn isClosureOrNone(_ type: TypeSymbol) -> Bool =>
+        type is FunctionTypeSymbol || !type.componentTypes.isEmpty && type.componentTypes.allSatisfy({ $0 is FunctionTypeSymbol })
 
     /// Whether the standard library may have a closure in a value of the
     /// type to call. One the program's own types hold is called by their

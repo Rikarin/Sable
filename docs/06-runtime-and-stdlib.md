@@ -3716,8 +3716,8 @@ as good as `zstd --train`'s.
   own header says another name or method, entries that overlap (the bombs
   that are a thousand times their size are made so), and bytes that are more,
   fewer or others than said. Names are UTF-8 where they say so, or are so on
-  Unix, else code page 437. A time is the extended field's, in UTC, or
-  MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
+  Unix, else code page 437. A time is the extended field's or NTFS's, in
+  UTC, or MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
   or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
   `Zip.update` keeps the fields of the entries it leaves alone, whichever
   program's they are, but for Zip64's, which it makes anew.

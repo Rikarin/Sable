@@ -652,14 +652,34 @@ already let be move-only (S3203). Of two members alike, one in an extension
 that says `~Copyable` and one in an extension that says nothing of it
 (`extension<Element> Element[]` beside the first, or `extension Box`
 beside `extension Box where T: ~Copyable`), a call on a copyable element
-takes the second, which asks more of it, and a call on a move-only one the
-first, written for it.
+takes the second, and a call on a move-only one the first, written for it.
 
-An extension that asks something of the parameter and does not say `~Copyable` is
-for copyable types alone, so its members use the parameter as one: in
-`extension Box where T: Hashable`, a `T` may be copied, put in a `Set<T>` and
-given to any generic function, and a `Box<File>` has none of them, whatever `File`
-conforms to. `extension Box where T: Hashable, T: ~Copyable` is for both.
+An extension that asks nothing of the parameter, a plain `extension Box`, is
+for every instance the type has, a `Box<File>` too: its members are held to
+what the type's own are, and may move a `T` and not copy it. `where T:
+Copyable` makes it one for copyable types alone:
+
+```sable
+extension Box where T: Copyable {
+    fn copy() -> T => self.value    // a Box<Int> has it, a Box<File> has not
+}
+```
+
+A `copy()` on a `Box<File>` is S3023 at the call. A method of the type's own may
+ask it too, `fn copy() -> T where T: Copyable`, which is S3007 there, and so may a
+conformance, `extension Box: Shows where T: Copyable`, and a protocol's extension
+of its `Self`. Of any other parameter, and of an associated type, which is
+always copyable, `Copyable` says what is so. A parameter that says both
+`Copyable` and `~Copyable` is S3203. Neither is a type: `any Copyable` is none, and
+a program's own type of that name is what `T: Copyable` then means.
+
+An extension that asks something else of the parameter and does not say
+`~Copyable` is for copyable types alone as well: in `extension Box where T:
+Hashable`, a `T` may be copied, put in a `Set<T>` and given to any generic
+function, and a `Box<File>` has none of its members, whatever `File` conforms
+to. `extension Box where T: Hashable, T: ~Copyable` is for both. Of two members
+alike, that of the extension that says `Copyable` is taken over a plain
+extension's.
 
 ### Types as values
 

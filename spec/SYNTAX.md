@@ -1848,6 +1848,10 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+- `Copyable` is what every type parameter is asked unless it says `~Copyable`.
+  Of one that says so, `extension Box where T: Copyable`, and a method's
+  `fn copy() -> T where T: Copyable`, give members to the instances whose
+  argument is not `@noncopy`; a use on another is an error (S3023, S3007).
 - A `where` item is a constraint where a type is followed by `:`, or by `==`
   and a type that ends the item; anything else is a predicate over value
   parameters: `where N == 4`, `where N == M * 2`, `where (N == 0) || N > 8`.

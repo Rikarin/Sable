@@ -36,6 +36,13 @@ struct DeferredWork {
     }
 }
 
+/// What a type parameter's constraint says of its being copied:
+/// '~Copyable', which lifts what every parameter is asked, and 'Copyable'.
+struct AskedCopying {
+    var lifts: Bool = false
+    var copyable: Bool = false
+}
+
 /// Resolves type syntax to type symbols, and binds the signatures of
 /// declarations.
 ///
@@ -1461,8 +1468,13 @@ public final class TypeBinder {
             // of it is for such ones too: '~Copyable' says so, and no more.
             let wrapped = self.compilation.core.optional.typeParameters[0]
             let before = wrapped.allowsNoncopyable
-            let parts = TypeBinder.constraints(constraint, wrapped)
+            var asks = AskedCopying()
+            let parts = self.constraints(constraint, wrapped, &asks, ext, scope)
             wrapped.allowsNoncopyable = before
+            if asks.copyable {
+                ext.copyingParameters.append(wrapped)
+            }
+
             for asked in parts {
                 for part in CompositionTypeSymbol.partsOf(self.bindRequired(asked, of: wrapped, ext, scope)) where !part.isError {
                     ext.conformanceRequirements.append(ConformanceRequirement(wrapped, part))
@@ -1567,7 +1579,9 @@ public final class TypeBinder {
 
             // 'T: P & Q' is kept as two constraints, as 'where T: P, T: Q' is,
             // so everything that walks a parameter's protocols sees both.
-            let constraints = TypeBinder.constraints(constraint, parameter)
+            var asks = AskedCopying()
+            let constraints = self.constraints(constraint, parameter, &asks, context, scope)
+            reportBoth(asks, parameter, constraint.node)
             var bound: TypeSymbol[] = []
             for written in constraints {
                 for part in CompositionTypeSymbol.partsOf(bindRequired(written, of: parameter, context, scope)) {
@@ -1703,31 +1717,56 @@ public final class TypeBinder {
 
     /// A constraint's parts, where it 'asksInParts', without the '~Copyable'
     /// among them, which instead lets the parameter stand for a move-only
-    /// type (docs/03 §3.3).
-    static fn constraints(_ constraint: TypeSyntax, _ parameter: TypeParameterSymbol) -> TypeSyntax[] {
+    /// type (docs/03 §3.3), and the 'Copyable', which 'asks' notes.
+    fn constraints(_ constraint: TypeSyntax, _ parameter: TypeParameterSymbol, _ asks: inout AskedCopying, _ context: Symbol, _ scope: FileScope?) -> TypeSyntax[] {
         if let suppressed = SuppressedTypeSyntax.cast(constraint.node), let simple = SimpleNameTypeSyntax.cast(suppressed.constraintType.node) {
             if simple.identifier.name == "Copyable" && simple.typeArgumentList == none {
                 parameter.allowsNoncopyable = true
+                asks.lifts = true
                 return []
             }
         }
 
-        if let composition = CompositionTypeSyntax.cast(constraint.node), TypeBinder.asksInParts(constraint) {
-            var all = TypeBinder.constraints(composition.left, parameter)
-            for part in TypeBinder.constraints(composition.right, parameter) {
-                all.append(part)
-            }
+        if isCopyable(constraint, context, scope) {
+            asks.copyable = true
+            return []
+        }
 
+        if let composition = CompositionTypeSyntax.cast(constraint.node), asksInParts(constraint, context, scope) {
+            var all = constraints(composition.left, parameter, &asks, context, scope)
+            all.append(contentsOf: constraints(composition.right, parameter, &asks, context, scope))
             return all
         }
 
         return [constraint]
     }
 
-    /// Whether a composition's parts are bound one by one: with '~Copyable'
-    /// among them, or a protocol given its associated types (#4293).
-    static fn asksInParts(_ type: TypeSyntax) -> Bool {
-        if SuppressedTypeSyntax.cast(type.node) != none || SimpleNameTypeSyntax.cast(type.node)?.typeArgumentList != none {
+    /// Whether a constraint is the language's 'Copyable', what a parameter is
+    /// asked unless it says '~Copyable': the name, where no type has it.
+    fn isCopyable(_ type: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> Bool {
+        guard let simple = SimpleNameTypeSyntax.cast(type.node), simple.identifier.name == "Copyable" && simple.typeArgumentList == none else {
+            return false
+        }
+
+        return lookup("Copyable", context, scope, simple.identifier.span, report: false) == none
+    }
+
+    /// Reports a parameter said to be both 'Copyable' and '~Copyable'.
+    fn reportBoth(_ asks: AskedCopying, _ parameter: TypeParameterSymbol, _ at: SyntaxNode) {
+        if asks.copyable && (asks.lifts || parameter.allowsNoncopyable) {
+            diagnosticBag.error(
+                .ERR_MisplacedSuppression,
+                at.span,
+                "'\(parameter.name)' is said to be '~Copyable', which takes copyable and move-only types, and 'Copyable', which takes no move-only one: leave one out"
+            )
+        }
+    }
+
+    /// Whether a composition's parts are bound one by one: with 'Copyable' or
+    /// '~Copyable' among them, or a protocol given its associated types
+    /// (#4293).
+    fn asksInParts(_ type: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> Bool {
+        if SuppressedTypeSyntax.cast(type.node) != none || SimpleNameTypeSyntax.cast(type.node)?.typeArgumentList != none || isCopyable(type, context, scope) {
             return true
         }
 
@@ -1735,20 +1774,7 @@ public final class TypeBinder {
             return false
         }
 
-        return TypeBinder.asksInParts(composition.left) || TypeBinder.asksInParts(composition.right)
-    }
-
-    /// Whether a constraint says '~Copyable' among its parts.
-    static fn liftsCopyable(_ type: TypeSyntax) -> Bool {
-        if let suppressed = SuppressedTypeSyntax.cast(type.node), let simple = SimpleNameTypeSyntax.cast(suppressed.constraintType.node) {
-            return simple.identifier.name == "Copyable" && simple.typeArgumentList == none
-        }
-
-        guard let composition = CompositionTypeSyntax.cast(type.node) else {
-            return false
-        }
-
-        return TypeBinder.liftsCopyable(composition.left) || TypeBinder.liftsCopyable(composition.right)
+        return asksInParts(composition.left, context, scope) || asksInParts(composition.right, context, scope)
     }
 
     /// Applies a 'where' clause to the parameters it names.
@@ -1816,18 +1842,19 @@ public final class TypeBinder {
 
             // 'where T: ~Copyable' says what 'T: ~Copyable' does.
             if let lifted = left as? TypeParameterSymbol, constraint.operatorToken.kind != SableKind.EqualsEqualsToken.raw
-                && (SuppressedTypeSyntax.cast(constraint.right.node) != none || CompositionTypeSyntax.cast(constraint.right.node) != none) {
+                && (SuppressedTypeSyntax.cast(constraint.right.node) != none || CompositionTypeSyntax.cast(constraint.right.node) != none || isCopyable(constraint.right, context, scope)) {
                 // An extension's is the type's parameter, which only the
                 // type can let be move-only: the extension says it is for
                 // such instances too (ExtensionSymbol.liftedParameters). So
                 // is a method's, about a parameter that is not its own.
                 let before = lifted.allowsNoncopyable
-                let parts = TypeBinder.constraints(constraint.right, lifted)
+                var asks = AskedCopying()
+                let parts = constraints(constraint.right, lifted, &asks, context, scope)
                 let method = (context as? FunctionSymbol).flatMap { function in
                     function.typeParameters.contains(where: { $0 === lifted }) || !(lifted.containingSymbol is NamedTypeSymbol) ? none : function
                 }
 
-                if let within = method, TypeBinder.liftsCopyable(constraint.right) {
+                if let within = method, asks.lifts {
                     lifted.allowsNoncopyable = before
                     if !before {
                         diagnosticBag.error(
@@ -1838,7 +1865,7 @@ public final class TypeBinder {
                     }
                 }
 
-                if let ext = context as? ExtensionSymbol, TypeBinder.liftsCopyable(constraint.right) {
+                if let ext = context as? ExtensionSymbol, asks.lifts {
                     lifted.allowsNoncopyable = before
                     if before {
                         ext.liftedParameters.append(lifted)
@@ -1848,6 +1875,22 @@ public final class TypeBinder {
                             constraint.right.node.span,
                             "'\(lifted.name)' of '\(ext.extendedType.name)' is Copyable, and an extension cannot lift what its type asks: declare it '\(lifted.name): ~Copyable' where the type is"
                         )
+                    }
+                }
+
+                // 'where T: Copyable' is an extension's, or a method's about
+                // its type's parameter, where that may be move-only. Of any
+                // other it says what is so.
+                let extended = context as? ExtensionSymbol
+                let copying = extended?.copyingParameters ?? method?.copyingParameters ?? []
+                if asks.lifts && copying.contains(where: { $0 === lifted }) {
+                    reportBoth(AskedCopying(lifts: true, copyable: true), lifted, constraint.right.node)
+                } else if asks.copyable {
+                    if asks.lifts || extended == none && method == none || (extended?.liftedParameters.contains(where: { $0 === lifted }) ?? false) {
+                        reportBoth(asks, lifted, constraint.right.node)
+                    } else if lifted.allowsNoncopyable || extended?.extendedType === compilation.core.optional || (lifted.containingSymbol as? NamedTypeSymbol)?.selfTypeParameter === lifted {
+                        extended?.copyingParameters.append(lifted)
+                        method?.copyingParameters.append(lifted)
                     }
                 }
 
@@ -1884,7 +1927,17 @@ public final class TypeBinder {
 
             // What 'S.Element' is the same as is the type of a value.
             let isSame = constraint.operatorToken.kind == SableKind.EqualsEqualsToken.raw
-            let right = isSame ? bindValueType(constraint.right, context, scope) : bindRequired(constraint.right, of: left, context, scope)
+
+            // An associated type is always copyable: asked of one, 'Copyable'
+            // says what is so, and what is beside it is asked.
+            var asked: TypeSyntax[] = []
+            TypeBinder.partsWritten(constraint.right, &asked)
+            let besides = isSame ? asked : asked.filter({ !isCopyable($0, context, scope) })
+            let right = isSame
+                ? bindValueType(constraint.right, context, scope)
+                : besides.count == asked.count
+                ? bindRequired(constraint.right, of: left, context, scope)
+                : CompositionTypeSymbol(besides.map({ bindRequired($0, of: left, context, scope) }))
 
             if left.isError || right.isError {
                 continue
@@ -1895,6 +1948,10 @@ public final class TypeBinder {
 
             if let why = TypeBinder.whyAsksNothing(left, isSame ? right : none, context) {
                 diagnosticBag.error(.ERR_ClauseAboutNoParameter, constraint.left.node.span, why)
+                continue
+            }
+
+            if besides.isEmpty {
                 continue
             }
 

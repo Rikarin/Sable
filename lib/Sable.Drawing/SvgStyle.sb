@@ -496,15 +496,27 @@ extension SvgStyle {
     }
 }
 
+/// What the lengths of a transform set by CSS are resolved by: a percentage
+/// of the viewport, which is the box SVG's transforms are of, and an `em`.
+struct SvgTransformUnits {
+    var viewport: SizeF
+    var fontSize: F32
+}
+
 /// The transform an attribute lists: `matrix`, `translate`, `scale`,
 /// `rotate` (about a center), `skewX` and `skewY`, applied to a point last
-/// first. Identity for what is not a transform list.
+/// first. None for what is not a transform list.
+///
+/// One that CSS sets (`css` given) has lengths in `translate` and angles in
+/// `rotate` and the skews, in their units, or numbers as in an attribute, and
+/// the functions CSS alone has: `translateX`, `translateY`, `scaleX`,
+/// `scaleY` and `skew`, their names in any case.
 ///
 /// ```sable
 /// let svg = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='1' height='1' transform='translate(3 0) rotate(90, 0.5, 0.5)'/></svg>")
 /// assert(svg.rasterize()[3, 0].a == 255 && svg.rasterize()[0, 0].a == 0)
 /// ```
-fn parseTransform(_ text: String) -> Matrix3x2? {
+fn parseTransform(_ text: String, css: SvgTransformUnits? = none) -> Matrix3x2? {
     let bytes = text.utf8Bytes()
     var result = Matrix3x2.identity
     var i = 0
@@ -522,7 +534,12 @@ fn parseTransform(_ text: String) -> Matrix3x2? {
             i += 1
         }
 
-        let name = String.fromUtf8Lossy(bytes[start..<i])
+        var name = String.fromUtf8Lossy(bytes[start..<i])
+        if css != none {
+            name = name.lowercased()
+            name = name == "skewx" ? "skewX" : (name == "skewy" ? "skewY" : name)
+        }
+
         while i < bytes.count && isCssSpace(bytes[i]) {
             i += 1
         }
@@ -542,7 +559,7 @@ fn parseTransform(_ text: String) -> Matrix3x2? {
 
         var reader = PathDataReader(bytes: bytes[i + 1..<close].toArray())
         var n: F32[] = []
-        while let v = reader.number() {
+        while let v = reader.transformArgument(name, n.count, css) {
             n.append(v)
         }
 
@@ -603,6 +620,25 @@ fn parseTransform(_ text: String) -> Matrix3x2? {
 
                 m = Matrix3x2(1, .tan(n[0] * F32.pi / 180), 0, 1, 0, 0)
             }
+            case "translatex", "translatey", "scalex", "scaley" => {
+                if css == none || n.count != 1 {
+                    return none
+                }
+
+                match name {
+                    case "translatex" => { m = Matrix3x2(translation: Vector2(n[0], 0)) }
+                    case "translatey" => { m = Matrix3x2(translation: Vector2(0, n[0])) }
+                    case "scalex"     => { m = Matrix3x2(scale: Vector2(n[0], 1)) }
+                    case _            => { m = Matrix3x2(scale: Vector2(1, n[0])) }
+                }
+            }
+            case "skew" => {
+                if css == none || n.isEmpty || n.count > 2 {
+                    return none
+                }
+
+                m = Matrix3x2(1, n.count == 2 ? .tan(n[1] * F32.pi / 180) : 0, .tan(n[0] * F32.pi / 180), 1, 0, 0)
+            }
             case _ => return none
         }
 
@@ -611,4 +647,35 @@ fn parseTransform(_ text: String) -> Matrix3x2? {
     }
 
     return result
+}
+
+extension PathDataReader {
+    /// The argument of the index of a transform's function: a number, or
+    /// where CSS sets the transform, the length or the angle the function
+    /// takes there, in user units and in degrees. None where there is none.
+    mutating fn transformArgument(_ function: String, _ index: Int, _ css: SvgTransformUnits?) -> F32? {
+        guard let units = css else { return number() }
+        match function {
+            case "translate", "translatex", "translatey" => {
+                let across = function == "translatex" || (function == "translate" && index == 0)
+                return length()?.resolved(relativeTo: across ? units.viewport.width : units.viewport.height, fontSize: units.fontSize)
+            }
+            case "rotate", "skew", "skewX", "skewY" => {
+                guard let value = number() else { return none }
+                // About a center, as the attribute's has it.
+                if function == "rotate" && index > 0 {
+                    return value
+                }
+
+                return match asciiIdent().lowercased() {
+                    case "", "deg" => value
+                    case "grad"    => value * 0.9
+                    case "rad"     => value * 180 / F32.pi
+                    case "turn"    => value * 360
+                    case _         => none
+                }
+            }
+            case _ => return number()
+        }
+    }
 }

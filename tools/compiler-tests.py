@@ -1183,7 +1183,8 @@ def missing(requirements):
     release of the library may not have yet, #1233), or `ipv6` (this
     machine has IPv6's loopback address, ::1), or `pseudoterminal` (it has
     those: Windows from 10 1809 on), or `unprivileged` (the user is not root,
-    who may write a read-only file). Two
+    who may write a read-only file), or `unelevated` (nor an administrator
+    on Windows, who lists a folder it is denied). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1233,6 +1234,12 @@ def missing(requirements):
             ok = has_pseudoterminal()
         elif need == "unprivileged":
             ok = os.name == "nt" or os.geteuid() != 0
+        elif need == "unelevated":
+            if os.name == "nt":
+                import ctypes
+                ok = not ctypes.windll.shell32.IsUserAnAdmin()
+            else:
+                ok = os.geteuid() != 0
         elif need == "clang++":
             problem = cxx_problem()
             if problem:

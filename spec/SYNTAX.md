@@ -2923,6 +2923,11 @@ name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 
+A same-type clause gives the function's type parameters what the type's own
+arguments make them, and an overload whose clause cannot hold is left out: on a
+`Chain<(Int, String, Bool)>`, of `fn add<A>() where R == (Int, A)` and `fn add<A,
+B>() where R == (Int, A, B)` the second is called, of String and Bool.
+
 Written as an operator's operand, a leading dot names a member of the type the
 operator takes there beside the other operand: `deadline + .seconds(2)` and
 `deadline += .seconds(2)` add a Duration to an Instant, and `color == .Red`

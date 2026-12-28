@@ -1167,10 +1167,10 @@ extension Binder {
             inferFromContext(outer.apply(function.returnType), expected, outer, inferrable, &map)
         }
 
-        Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+        inferFromSameTypeRequirements(function, outer, inferrable, &map)
         Binder.inferFromConformances(function, outer, inferrable, &map)
         if !elementLiterals.isEmpty && settleElementLiterals(elementLiterals, outer, inferrable, &map, last: false) {
-            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+            inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
         if !literals {
@@ -1191,7 +1191,7 @@ extension Binder {
         }
 
         if literals && !elementLiterals.isEmpty && settleElementLiterals(elementLiterals, outer, inferrable, &map, last: true) {
-            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+            inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
         if literals && voids && Binder.anyUnsettled(inferrable, map) {
@@ -1203,7 +1203,7 @@ extension Binder {
         // What only a literal settled says the rest: 'init(each a: A) where
         // B == A[]' of 'Two(each: 8)'.
         if !(literalWanted.isEmpty && unsaidResults.isEmpty) && Binder.anyUnsettled(inferrable, map) {
-            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+            inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
         inferFromGenericNames(generics, inferrable, &map)
@@ -1543,7 +1543,7 @@ extension Binder {
     /// What a 'where A == B' says of a parameter the arguments left open,
     /// once the other side is known: 'init<E>(grouping: E[:]) where Value
     /// == E[]' makes Value from E.
-    static fn inferFromSameTypeRequirements(
+    fn inferFromSameTypeRequirements(
         _ function: FunctionSymbol,
         _ outer: TypeSubstitution,
         _ inferrable: TypeParameterSymbol[],
@@ -1572,9 +1572,9 @@ extension Binder {
                 } else if Binder.mentionsUnsettled(r, inferrable, map) && !Binder.mentionsUnsettled(l, inferrable, map) {
                     // 'where S.Element == (Key, Value)': the known side's
                     // parts are the open side's.
-                    _ = TypeSubstitution.unify(r, l, inferrable, &map)
+                    unifyParts(r, l, inferrable, &map)
                 } else if Binder.mentionsUnsettled(l, inferrable, map) && !Binder.mentionsUnsettled(r, inferrable, map) {
-                    _ = TypeSubstitution.unify(l, r, inferrable, &map)
+                    unifyParts(l, r, inferrable, &map)
                 }
             }
 
@@ -1582,6 +1582,72 @@ extension Binder {
                 return
             }
         }
+    }
+
+    /// What the parts of a type that is known say of an open one's: as it
+    /// is, then as the requirements in force here have it, which make an R
+    /// the '(Int, String)' it is in 'extension Chain where R == (Int, String)'.
+    fn unifyParts(_ open: TypeSymbol, _ known: TypeSymbol, _ inferrable: TypeParameterSymbol[], _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>) {
+        _ = TypeSubstitution.unify(open, known, inferrable, &map)
+        if Binder.mentionsUnsettled(open, inferrable, map) {
+            _ = TypeSubstitution.unify(open, conversions.equivalence.canonical(known), inferrable, &map)
+        }
+    }
+
+    /// Whether two types may be the same one once what 'isOpen' finds open in
+    /// them is settled: a '(Int, String, Bool)' is no '(Int, A)', whatever A
+    /// is. True where their shapes do not tell.
+    fn mayBeSame(_ left: TypeSymbol, _ right: TypeSymbol, _ isOpen: (TypeSymbol) -> Bool) -> Bool {
+        if TypeSubstitution.containsError(left) || TypeSubstitution.containsError(right) {
+            return true
+        }
+
+        let leftOpen = isOpen(left)
+        let rightOpen = isOpen(right)
+        if !leftOpen && !rightOpen {
+            return conversions.equivalence.areSame(left, right)
+        }
+
+        // A parameter, or what is read through one, may be anything, and a
+        // union of one, 'A | Int', any type that is in it.
+        for (type, open) in [(left, leftOpen), (right, rightOpen)] where open {
+            if AssociatedTypes.isAbstract(type) || type is StructuralUnionTypeSymbol {
+                return true
+            }
+        }
+
+        let l = leftOpen ? left : conversions.equivalence.canonical(left)
+        let r = rightOpen ? right : conversions.equivalence.canonical(right)
+        if l.kind != r.kind {
+            return false
+        }
+
+        if let one = l as? NamedTypeSymbol, let other = r as? NamedTypeSymbol, one.originalDefinition !== other.originalDefinition {
+            return false
+        }
+
+        if let one = l as? ArrayTypeSymbol, let other = r as? ArrayTypeSymbol {
+            if one.arrayKind != other.arrayKind {
+                return false
+            }
+
+            if let count = one.capacity, let otherCount = other.capacity, count != otherCount {
+                return false
+            }
+        }
+
+        if let one = l as? FunctionTypeSymbol, let other = r as? FunctionTypeSymbol {
+            return one.parameterTypes.count == other.parameterTypes.count && mayBeSame(one.returnType, other.returnType, isOpen)
+                && zip(one.parameterTypes, other.parameterTypes).allSatisfy({ self.mayBeSame($0.0, $0.1, isOpen) })
+        }
+
+        if l is NamedTypeSymbol || l is ArrayTypeSymbol || l is OptionalTypeSymbol || l is TupleTypeSymbol || l is MetatypeTypeSymbol || l is ReferenceTypeSymbol {
+            let parts = l.componentTypes
+            let others = r.componentTypes
+            return parts.count == others.count && zip(parts, others).allSatisfy({ self.mayBeSame($0.0, $0.1, isOpen) })
+        }
+
+        return true
     }
 
     /// Whether a type still mentions a parameter nothing has settled.
@@ -1622,7 +1688,7 @@ extension Binder {
         }
 
         var here = map
-        Binder.inferFromSameTypeRequirements(function, outer, inferrable, &here)
+        inferFromSameTypeRequirements(function, outer, inferrable, &here)
         for parameter in ownerTypeParameters where here[parameter] == none {
             for i in 0..<arguments.count {
                 if i < slots.count && slots[i] < function.parameters.count && TypeSubstitution.mentions(outer.apply(function.parameters[slots[i]].type), parameter) {
@@ -2896,7 +2962,21 @@ extension Binder {
         for requirement in function.sameTypeRequirements {
             let leftType = substitution.apply(requirement.left)
             let rightType = substitution.apply(requirement.right)
-            if isOpen(leftType) || isOpen(rightType) || TypeSubstitution.containsError(leftType) || TypeSubstitution.containsError(rightType) {
+            if TypeSubstitution.containsError(leftType) || TypeSubstitution.containsError(rightType) {
+                continue
+            }
+
+            // What is open yet is asked once it is settled, but for what no
+            // type would make so: 'R == (Int, A)' where R has three parts.
+            let leftOpen = isOpen(leftType)
+            let rightOpen = isOpen(rightType)
+            if leftOpen || rightOpen {
+                if !mayBeSame(leftType, rightType, isOpen) {
+                    let (asked, here) = rightOpen ? (requirement.left, leftType) : (requirement.right, rightType)
+                    return "it requires '\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())', "
+                        + "and here '\(asked.toDisplayString())' is '\(here.toDisplayString())'"
+                }
+
                 continue
             }
 

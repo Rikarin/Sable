@@ -641,3 +641,71 @@ fn manyFramesDoNotEachMoveTheOutput() throws {
     expect(output.count == 300_000)
     expect(moves < 30)
 }
+
+/// Of every size up to several blocks, some of the dictionary's own bytes.
+fn messages(_ known: U8[]) -> U8[][] {
+    var made: U8[][] = []
+    for (i, length) in [600, 0, 3, 130, 8, 9, 2000, 90, 5, 30_000, 129, 300_000, 700, 17].enumerated() {
+        made.append(sample(i, length, seed: U64(40 + i)))
+        let from = i * 1000
+        made.append(join(known[from..<from + 40 * i].toArray(), sample(4, length % 1000, seed: U64(i))))
+    }
+
+    return made
+}
+
+/// Encoded as it comes, a flush in its midst.
+fn streamed(_ bytes: U8[], _ level: Int, _ dictionary: ZstdDictionary) -> U8[] {
+    let encoder = ZstdEncoder(level: level, dictionary: dictionary)
+    var packed = ByteBuffer()
+    encoder.compress(bytes[..<bytes.count / 2], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[(bytes.count / 2)...], into: &packed)
+    encoder.finish(into: &packed)
+    return packed.takeBytes()
+}
+
+// What an encoder leaves in the tables a dictionary keeps is no part of what
+// the next one writes.
+@test(arguments: [-3, 1, 3, 4, 5, 7, 9, 13, 14, 17, 19], tags: ["slow"], timeout: .minutes(1))
+fn aDictionaryUsedBeforeMakesTheSameBytes(_ level: Int) throws {
+    let content = sample(4, 20_000, seed: 3)
+    for known in [content, Zstd.trainDictionary((0..<100).map { sample(4, 300, seed: U64($0)) }, size: 4000)] {
+        let dictionary = try ZstdDictionary(known)
+        for (i, message) in messages(content).enumerated() {
+            let fresh = try ZstdDictionary(known)
+            let packed = Zstd.compress(message, level: level, dictionary: dictionary)
+            require(packed == Zstd.compress(message, level: level, dictionary: fresh), "message \(i)")
+            require((try Zstd.decompress(packed, dictionary: dictionary)) == message, "message \(i)")
+            // The tables of a stream of any length are large at these.
+            if level > 13 && i != 2 {
+                continue
+            }
+
+            let pieces = streamed(message, level, dictionary)
+            require(pieces == streamed(message, level, try ZstdDictionary(known)), "message \(i), streamed")
+            // One that is let go before its end.
+            var packing = ByteBuffer()
+            let left = ZstdEncoder(level: level, dictionary: dictionary)
+            left.compress(message, into: &packing)
+            left.flush(into: &packing)
+        }
+    }
+}
+
+@test
+fn tasksShareADictionary() async throws {
+    let content = sample(4, 20_000, seed: 3)
+    let dictionary = try ZstdDictionary(content)
+    let texts = messages(content)
+    await withTaskGroup(of: Void.self) { group in
+        for task in 0..<8 {
+            group.spawn {
+                for (i, message) in texts.enumerated() {
+                    let packed = Zstd.compress(message, level: (task + i) % 19 + 1, dictionary: dictionary)
+                    assert((try! Zstd.decompress(packed, dictionary: dictionary)) == message, "message \(i)")
+                }
+            }
+        }
+    }
+}

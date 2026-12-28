@@ -34,6 +34,10 @@ public final class ZstdEncoder: Compressor {
     var end: Int
     var base: Int
     let parser: ZstdParser
+
+    /// What the dictionary keeps for it, given back with it; none once the
+    /// window has moved on from the dictionary.
+    var prepared: ZstdPrepared?
     let writer: ZstdBlockWriter
     let sequenceRoom: Block
     let target: Block
@@ -83,14 +87,19 @@ public final class ZstdEncoder: Compressor {
         blockSize = made.reach < ZstdBlocks.maxBlock ? made.reach : ZstdBlocks.maxBlock
         let reach = 1 << made.windowLog
         mostInBlock = contentSize >= 0 && contentSize < blockSize ? contentSize : blockSize
-        // What all of is in reach is never moved on: it has room for itself.
+        // What all of is in reach is never moved on: it has room for itself. A
+        // dictionary's window has room for all that its level is used for.
         let isInReach = contentSize >= 0 && contentSize + known <= reach
-        window = Block(count: 64 + (isInReach ? known + contentSize : (known > reach ? known : reach) + (reach > 524288 ? reach : 524288) + mostInBlock))
+        let spare = (reach > 524288 ? reach : 524288) + (known > 0 ? blockSize : mostInBlock)
+        let size = 64 + (isInReach ? (known > 0 ? reach : contentSize) : (known > reach ? known : reach) + spare)
+        let kept = dictionary?.stock.take(made, window: size, content: dictionary!.content)
+        prepared = kept
+        window = kept?.window ?? Block(count: size)
         low = window.address
         next = low
         end = low
         base = low - reach - 1
-        parser = ZstdParser(level: made, block: mostInBlock)
+        parser = ZstdParser(level: made, block: mostInBlock, tables: kept?.tables, restoredAfter: kept == none ? 0 : (contentSize < 0 ? .max : contentSize + 8))
         parser.inserted = low - base
         writer = ZstdBlockWriter(maxSequences: mostInBlock / 3 + 1)
         sequenceRoom = Block(count: 16 * (mostInBlock / 3 + 2) + mostInBlock + 64)
@@ -102,23 +111,38 @@ public final class ZstdEncoder: Compressor {
         hasBegun = false
         isFinished = false
         length = 0
-        unsafe {
-            clearAfter(end)
-        }
-
         if let given = dictionary {
             unsafe {
-                NativeMemory.copy(from: given.content, to: RawPtr(address: end))
                 end = end + known
                 next = end
-                clearAfter(end)
-                parser.insert(from: low, to: end, base: base)
+                if let found = kept {
+                    parser.inserted = found.master.inserted
+                } else {
+                    NativeMemory.copy(from: given.content, to: RawPtr(address: low))
+                    clearAfter(end)
+                    parser.insert(from: low, to: end, base: base)
+                }
+
                 writer.use(given)
             }
 
             offset1 = given.offsets.0
             offset2 = given.offsets.1
             offset3 = given.offsets.2
+        }
+
+        unsafe {
+            clearAfter(end)
+        }
+    }
+
+    deinit {
+        if let found = prepared {
+            unsafe {
+                parser.restore(found.master, from: low + dictionary!.content.count, to: end, base: base)
+            }
+
+            dictionary!.stock.give(found)
         }
     }
 
@@ -227,6 +251,7 @@ public final class ZstdEncoder: Compressor {
                 copyBytes(from: from, to: window.address, end - from + 32)
             }
 
+            prepared = none
             low = window.address
             next -= moved
             end -= moved

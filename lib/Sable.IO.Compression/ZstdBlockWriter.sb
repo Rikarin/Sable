@@ -63,12 +63,37 @@ final class ZstdBlockWriter {
         }
     }
 
-    /// A dictionary's codes, as if a block before had had them.
+    /// A dictionary's codes, as if a block before had had them: made for the
+    /// first encoder that asks.
     unsafe fn use(_ dictionary: ZstdDictionary) {
         guard let tables = dictionary.tables, let distributions = dictionary.distributions else {
             return
         }
 
+        let made = dictionary.codes.getOrInit {
+            unsafe {
+                let made = Block(count: 1024 + 3 * fseTableBytes)
+                self.makeAll(dictionary, tables, distributions)
+                copyBytes(from: lastHuffman, to: made.address, 1024)
+                for code in [ZstdCode.LiteralLength, ZstdCode.Offset, ZstdCode.MatchLength] {
+                    copyBytes(from: self.lastTable(code), to: made.address + 1024 + code.index * fseTableBytes, fseTableBytes)
+                }
+
+                return made
+            }
+        }
+
+        copyBytes(from: made.address, to: lastHuffman, 1024)
+        for code in [ZstdCode.LiteralLength, ZstdCode.Offset, ZstdCode.MatchLength] {
+            copyBytes(from: made.address + 1024 + code.index * fseTableBytes, to: lastTable(code), fseTableBytes)
+        }
+
+        hasHuffman = true
+        hasTable = (true, true, true)
+    }
+
+    /// A dictionary's codes made, where the last block's are.
+    unsafe fn makeAll(_ dictionary: ZstdDictionary, _ tables: Block, _ distributions: Block) {
         // The Huffman codes' lengths, as the table they are decoded by has
         // them, whose entries each has as many of as its code is short.
         let lengths = work &+ 3072
@@ -84,14 +109,11 @@ final class ZstdBlockWriter {
 
         self.makeCodes(lengths, last: last)
         copyBytes(from: huffman, to: lastHuffman, 1024)
-        hasHuffman = true
         for code in [ZstdCode.LiteralLength, ZstdCode.Offset, ZstdCode.MatchLength] {
             let symbols = code == .LiteralLength ? dictionary.symbols.0 : (code == .Offset ? dictionary.symbols.1 : dictionary.symbols.2)
             let log = code == .LiteralLength ? dictionary.logs.0 : (code == .Offset ? dictionary.logs.1 : dictionary.logs.2)
             buildFseTable(lastTable(code), distribution: distributions.address &+ 128 &* code.index, symbols: symbols, log: log, work: work)
         }
-
-        hasTable = (true, true, true)
     }
 
     /// What this block has kept for the next: it was written.

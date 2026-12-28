@@ -80,23 +80,39 @@ final class ZstdParser {
     let rowLog: Int
     let hashes3: Block
 
-    /// The log of the entries of the table by three bytes, in a level that has
-    /// one: as many as the window has places, four times over, up to 2^16.
-    let hash3Log: Int
-
     /// The next place that is in no chain, or tree.
     var inserted: Int
     let best: ZstdBestParse?
 
-    /// For blocks of at most so many bytes.
-    init(level: ZstdLevel, block: Int) {
+    /// Which entries of the tables the parse of least bits has changed, to be
+    /// put back: where in the first, or with bit 40 the second, or with bit 41
+    /// the one by three bytes. There is no room where they need not be; what
+    /// there is none for is only counted.
+    let changes: Block?
+    let changeAddress: Int
+    let changeRoom: Int
+    var changeCount: Int
+
+    /// For blocks of at most so many bytes, with tables of its own, or those
+    /// given, which `restore` puts back after about so many places.
+    init(level: ZstdLevel, block: Int, tables: ZstdTables? = none, restoredAfter places: Int = 0) {
         self.level = level
-        hashes = Block(count: 4 << level.hashLog, zeroed: true)
-        rowLog = level.searchLog < 4 ? 4 : (level.searchLog > 6 ? 6 : level.searchLog)
-        let hasRows = level.strategy == .Greedy || level.strategy == .Lazy || level.strategy == .Lazy2
-        chains = Block(count: level.strategy == .Fast ? 0 : (hasRows ? 2 << level.hashLog : 4 << level.chainLog), zeroed: true)
-        hash3Log = level.windowLog < 14 ? level.windowLog + 2 : 16
-        hashes3 = Block(count: level.strategy == .Best && level.minMatch == 3 ? 4 << hash3Log : 0, zeroed: true)
+        rowLog = level.rowLog
+        if let given = tables {
+            hashes = given.hashes
+            chains = given.chains
+            hashes3 = given.hashes3
+        } else {
+            hashes = Block(count: level.hashBytes, zeroed: true)
+            chains = Block(count: level.chainBytes, zeroed: true)
+            hashes3 = Block(count: level.hash3Bytes, zeroed: true)
+        }
+
+        let most = places < 2048 ? 32 * (places + 8) : 65536
+        changeRoom = places > 0 && level.strategy == .Best ? most : 0
+        changes = changeRoom > 0 ? Block(count: 8 * changeRoom) : none
+        changeAddress = changes?.address ?? 0
+        changeCount = 0
         inserted = 0
         best = level.strategy == .Best ? ZstdBestParse(block: block) : none
     }
@@ -112,6 +128,85 @@ final class ZstdParser {
                 fillBytes(table.address, with: 0, table.count)
             }
         }
+    }
+
+    /// An entry of a table noted as changed: 'table' is 0, or 1 << 40 or
+    /// 1 << 41, 'address' where the entry is, and 'entries' where the table is.
+    @inline(always)
+    unsafe fn note(_ table: Int, _ address: Int, of entries: Int) {
+        if changeCount < changeRoom {
+            store64((table | address &- entries) unchecked as U64, changeAddress &+ 8 &* changeCount)
+        }
+
+        changeCount = changeCount &+ 1
+    }
+
+    /// The tables as the master's again, which they were before the places
+    /// from 'start' up to 'end' were parsed.
+    unsafe fn restore(_ master: ZstdMaster, from start: Int, to end: Int, base: Int) {
+        let tables = master.tables
+        // The rows get those of the dictionary that had too few bytes after
+        // them, too.
+        let hasRows = level.strategy == .Greedy || level.strategy == .Lazy || level.strategy == .Lazy2
+        let first = hasRows && base &+ master.inserted < start ? base &+ master.inserted : start
+        let last = end &- 8
+        let places = last < first ? 0 : last &- first &+ 1
+        match level.strategy {
+            // An entry by itself takes several times as long as among others.
+            case .Fast where places <= hashes.count >> 5 => {
+                var at = first
+                while at <= last {
+                    self.restoreEntry(4 &* hashOf(load64(at), level.minMatch, level.hashLog), hashes, tables.hashes)
+                    at = at &+ 1
+                }
+            }
+            case .Double where places <= hashes.count >> 5 => {
+                var at = first
+                while at <= last {
+                    let word = load64(at)
+                    self.restoreEntry(4 &* hashOf(word, 8, level.hashLog), hashes, tables.hashes)
+                    self.restoreEntry(4 &* hashOf(word, level.minMatch, level.chainLog), chains, tables.chains)
+                    at = at &+ 1
+                }
+            }
+            case .Best where changeCount <= changeRoom => {
+                var i = 0
+                while i < changeCount {
+                    let entry = load64(changeAddress &+ 8 &* i) unchecked as Int
+                    let at = entry & 0xFF_FFFF_FFFF
+                    if entry >> 40 == 0 {
+                        self.restoreEntry(at, hashes, tables.hashes)
+                    } else if entry >> 40 == 1 {
+                        self.restoreEntry(at, chains, tables.chains)
+                    } else {
+                        self.restoreEntry(at, hashes3, tables.hashes3)
+                    }
+
+                    i = i &+ 1
+                }
+            }
+            case .Greedy, .Lazy, .Lazy2 where places <= hashes.count >> (rowLog &+ 3) => {
+                var at = first
+                while at <= last {
+                    let row = hashOf(load64(at), level.minMatch, level.hashLog &- rowLog &+ 8) >> 8
+                    copyBytes(from: tables.hashes.address &+ (row << (rowLog &+ 2)), to: hashes.address &+ (row << (rowLog &+ 2)), 4 << rowLog)
+                    copyBytes(from: tables.chains.address &+ (row << rowLog), to: rowTags &+ (row << rowLog), 1 << rowLog)
+                    let head = (1 << level.hashLog) &+ row
+                    store8(load8(tables.chains.address &+ head), chains.address &+ head)
+                    at = at &+ 1
+                }
+            }
+            case _ => {
+                copyBytes(from: tables.hashes.address, to: hashes.address, hashes.count)
+                copyBytes(from: tables.chains.address, to: chains.address, chains.count)
+                copyBytes(from: tables.hashes3.address, to: hashes3.address, hashes3.count)
+            }
+        }
+    }
+
+    @inline(always)
+    unsafe fn restoreEntry(_ at: Int, _ entries: Block, _ master: Block) {
+        store32(load32(master.address &+ at), entries.address &+ at)
     }
 
     /// The sequences of the bytes from 'start' up to 'end', after which eight

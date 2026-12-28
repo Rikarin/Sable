@@ -5,6 +5,7 @@ module KeyFormatTests
 
 import CryptoSupport
 import Sable.Crypto
+import Sable.IO
 import Sable.Testing
 import Sable.Text
 
@@ -419,4 +420,41 @@ fn pemIsReadWhateverItsLinesEndWith(_ lineEnd: String) throws {
     expect(try PemBlock.parse(text) == [long, PemBlock(label: "Y", bytes: [1])])
     let key = Ed25519PrivateKey.generate().anyKey
     expect(try PrivateKey.parse(pem: key.pem().replacing("\n", with: lineEnd)).publicKey == key.publicKey)
+}
+
+// What is under [0] of a SEC 1 key is the name of its curve, and of the one
+// the key's algorithm names: no other key is read of a damaged one (#6523).
+@test
+fn theParametersOfAnEcKeyNameItsCurve() throws {
+    let whole = try! File.readBytes("tests/lib/Sable.Crypto/pkcs8/ec.der")
+    expect((try? PrivateKey.parse(pkcs8: whole)) != none)
+    // The number changed, and then the public key's tag, [1], made [0] too.
+    var damaged = whole
+    damaged[40] ^= 1
+    expectThrows(CryptoError.InvalidKey(reason: "a private key with another's public key")) { _ = try PrivateKey.parse(pkcs8: damaged) }
+    damaged[68] = 0xA0
+    let error = expectThrows { _ = try PrivateKey.parse(pkcs8: damaged) }
+    expect("\(error:?)".contains("an EC private key"))
+
+    // A version, a number of 1 and what is under [0].
+    fn key(_ parameters: U8[]) -> U8[] {
+        var bytes = [U8(0x30), U8(8 + parameters.count), 2, 1, 1, 4, 1, 1, 0xA0, U8(parameters.count)]
+        bytes.append(contentsOf: parameters)
+        return bytes
+    }
+
+    let p256: U8[] = [6, 8, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]
+    let p384: U8[] = [6, 5, 0x2B, 0x81, 4, 0, 0x22]
+    let named = try PrivateKey.parse(sec1: key(p256))
+    expect(try PrivateKey.parse(sec1: key(p256), curve: .P256) == named)
+    expectThrows(CryptoError.InvalidKey(reason: "a key of P384 that is said to be of P256")) { _ = try PrivateKey.parse(sec1: key(p384), curve: .P256) }
+    // Parameters written out, which no key of the library's has.
+    expectThrows(CryptoError.InvalidKey(reason: "a key of a curve without a name")) { _ = try PrivateKey.parse(sec1: key([0x30, 3, 2, 1, 1]), curve: .P256) }
+    // A NULL, a number, two names and none at all.
+    var twice = p256
+    twice.append(contentsOf: p256)
+    let others: U8[][] = [[5, 0], [2, 1, 1], twice, []]
+    for other in others {
+        expectThrows { _ = try PrivateKey.parse(sec1: key(other), curve: .P256) }
+    }
 }

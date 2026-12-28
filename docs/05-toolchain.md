@@ -3027,6 +3027,13 @@ always kept: the templates of every array, slice, optional and union, the
 conformances no template serves, what a program lists (`@reflectable(callable)` types),
 and the eraser of errors whose type is made as the program runs.
 
+A unit's globals are the same (#6518). What they hold is shared as the program
+starts its second thread (docs/02 §2.7), by a function each unit registers. It
+names the globals set up as the program starts. One set up on first use is not
+named there: its initializer hands the runtime what shares it
+(`sable_global_shared`), so a global nothing reaches keeps neither itself nor
+its type.
+
 As packages on Windows, in KB, before and after:
 
 | program | dev | release |

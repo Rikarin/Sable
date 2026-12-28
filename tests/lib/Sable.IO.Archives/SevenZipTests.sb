@@ -663,3 +663,139 @@ fn aFolderHasAtMost64Streams() {
     let header = hex("0104" + "06000109" + "05" + "00" + "070b0100" + folder)
     expectThrows(saying: "the 7z archive is damaged: a folder of 66 streams in and 66 out") { _ = try SevenZipArchive(archive("hello".utf8Bytes(), header)) }
 }
+
+// ---- Folders decoded no more than once -------------------------------------------
+
+/// An archive in memory that counts how often its first folder is begun:
+/// its packed bytes are right after the 32 of the signature header.
+struct Begun: Reader, Seekable {
+    var inner: MemoryStream
+    let times: Counter
+
+    init(_ bytes: U8[]) {
+        inner = MemoryStream(bytes)
+        times = Counter()
+    }
+
+    mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int => try inner.read(into: &bytes)
+
+    mutating fn readToEnd() throws(IoError) -> U8[] => try inner.readToEnd()
+
+    @discardable
+    mutating fn seek(_ offset: Int, from origin: SeekOrigin) throws(IoError) -> Int {
+        if origin == .Start && offset == 32 {
+            times.count += 1
+        }
+
+        return try inner.seek(offset, from: origin)
+    }
+}
+
+/// What `solid` has in each file.
+fn solidFile(_ i: Int) -> U8[] => bytes(300, seed: i)
+
+/// 40 files of 300 bytes, stored in one folder.
+fn solid() -> U8[] {
+    var packed: U8[] = []
+    var names = ""
+    for i in 0..<40 {
+        packed.append(contentsOf: solidFile(i))
+        names += Hex.encode([U8(0x30 + i), 0, 0, 0])
+    }
+
+    return archive(packed, hex("010406000109" + "aee0" + "00070b01000101000c" + "aee0" + "00080d28" + "09" + "812c".repeated(39) + "0000" + "0528" + "1180a100" + names + "0000"))
+}
+
+/// A part of each entry read does not begin the folder again, however long
+/// the part is (#3762).
+@test(arguments: [0, 1, 16, 299, 300, 1000])
+fn aReaderDroppedEarlyGivesItsFolderBack(_ count: Int) throws {
+    let stream = Begun(solid())
+    let archive = try SevenZipArchive(stream)
+    expect(archive.entries.count == 40 && stream.times.count == 0)
+    for i in 0..<40 {
+        var reader = try archive.reader(for: archive.entries[i])
+        expect((try reader.read(upTo: count)) == solidFile(i)[..<count.min(other: 300)].toArray(), "\(i)")
+    }
+
+    expect(stream.times.count == 1)
+    // One that is behind what was read is read from the folder's start.
+    expect((try archive.read(archive.entries[3])) == solidFile(3))
+    expect(stream.times.count == 2)
+}
+
+@test
+fn aCompressedFolderIsGivenBackToo() throws {
+    for golden in [goldenLzma, goldenPpmd, goldenBcj2] {
+        let stream = Begun(hex(golden))
+        let archive = try SevenZipArchive(stream)
+        for entry in archive.entries.filter({ $0.size > 0 }) {
+            var reader = try archive.reader(for: entry)
+            expect((try reader.read(upTo: 16)) == goldenFiles()[entry.name]![..<16].toArray())
+        }
+
+        expect(stream.times.count == 1)
+    }
+}
+
+@test
+fn readersInUseAtOnceEachReadTheirOwn() throws {
+    let stream = Begun(solid())
+    let archive = try SevenZipArchive(stream)
+    var first = try archive.reader(for: archive.entries[1])
+    expect((try first.read(upTo: 100)) == solidFile(1)[..<100].toArray())
+    var second = try archive.reader(for: archive.entries[2])
+    expect((try second.read(upTo: 100)) == solidFile(2)[..<100].toArray())
+    // One that has ended gives nothing back again that another has by now.
+    var third: SevenZipEntryReader? = none
+    do {
+        var ended = try archive.reader(for: archive.entries[4])
+        expect((try ended.readToEnd()) == solidFile(4))
+        third = try archive.reader(for: archive.entries[5])
+    }
+
+    var fourth = try archive.reader(for: archive.entries[6])
+    expect((try first.readToEnd()) == solidFile(1)[100...].toArray())
+    expect((try third!.readToEnd()) == solidFile(5))
+    expect((try second.readToEnd()) == solidFile(2)[100...].toArray())
+    expect((try fourth.readToEnd()) == solidFile(6))
+    expect(stream.times.count == 4)
+}
+
+/// A stream that fails once, in the middle of the folder.
+struct FailingOnce: Reader, Seekable {
+    var inner: MemoryStream
+    let reads: Counter
+
+    mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        reads.count += 1
+        if reads.count == 5 {
+            throw .UnexpectedEof
+        }
+
+        return try inner.read(into: &bytes[0..<bytes.count.min(other: 500)])
+    }
+
+    mutating fn readToEnd() throws(IoError) -> U8[] => try inner.readToEnd()
+
+    @discardable
+    mutating fn seek(_ offset: Int, from origin: SeekOrigin) throws(IoError) -> Int => try inner.seek(offset, from: origin)
+}
+
+/// After an error nobody knows how far the folder was read: it is begun again.
+@test
+fn aFolderWhoseReadFailedIsBegunAgain() throws {
+    let reads = Counter()
+    let archive = try SevenZipArchive(FailingOnce(inner: MemoryStream(solid()), reads: reads))
+    var failed = 0
+    reads.count = 0
+    for i in 0..<40 {
+        do {
+            expect((try archive.read(archive.entries[i])) == solidFile(i), "\(i)")
+        } catch {
+            failed += 1
+        }
+    }
+
+    expect(failed == 1)
+}

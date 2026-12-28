@@ -13,7 +13,8 @@ import Sable.Text
 ///
 /// The entries of a folder are one stream of bytes ("solid"): each is read
 /// after those before it in the folder, which reading them in their order,
-/// as `extract` does, does not decode again.
+/// as `extract` does, does not decode again, whether each is read to its end
+/// or its reader is dropped before that.
 ///
 /// ```sable
 /// let temp = try! Temp.directory()
@@ -232,6 +233,9 @@ public final class SevenZipArchive {
         }
 
         let found = use!
+        // Until its reader gives it back: for good, where passing over what
+        // is before the entry fails.
+        found.isBusy = true
         // What comes before it in its folder, passed over, read into one
         // buffer.
         var passed: U8[] = []
@@ -290,7 +294,9 @@ public final class SevenZipArchive {
     }
 }
 
-/// A folder's bytes as far as they were read.
+/// A folder's bytes as far as they were read. Whoever reads them has it
+/// alone, and it is busy meanwhile; after an error it stays so, as nobody
+/// knows how far they were read.
 final class SevenZipCursor {
     let folder: Int
     let input: ArchiveInput
@@ -314,7 +320,12 @@ public final class SevenZipEntryReader: Reader {
     let cursor: SevenZipCursor?
     var crc: Crc32
     var count: Int
+
+    /// Whether the cursor was given back.
     var ended: Bool
+
+    /// Whether the folder is read, which stays so where that fails.
+    var isReading: Bool
 
     init(_ entry: SevenZipEntry, _ cursor: SevenZipCursor?) {
         self.entry = entry
@@ -322,7 +333,15 @@ public final class SevenZipEntryReader: Reader {
         crc = Crc32()
         count = 0
         ended = false
+        isReading = false
         cursor?.isBusy = true
+    }
+
+    /// One dropped before its end gives the folder back as far as it is read.
+    deinit {
+        if !ended && !isReading {
+            cursor?.isBusy = false
+        }
     }
 
     public fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
@@ -333,7 +352,9 @@ public final class SevenZipEntryReader: Reader {
         var got = 0
         if let folder = cursor, count < entry.size {
             let most = entry.size - count < bytes.count ? entry.size - count : bytes.count
+            isReading = true
             got = try folder.input.read(into: &bytes[0..<most])
+            isReading = false
             folder.position += got
             if got == 0 {
                 throw .InvalidData(what: "'\(entry.name)' is shorter than the archive says")

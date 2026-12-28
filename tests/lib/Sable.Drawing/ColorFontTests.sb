@@ -452,6 +452,90 @@ fn anSvgGlyphNotDrawnIsItsOutline(_ from: String, _ to: String) {
     expect(drawGlyph(try! Font(bytes), 1, foreground: Color.blue)[24, 20] == Rgba8(r: 0, g: 0, b: 255))
 }
 
+fn add16(_ bytes: inout U8[], _ values: Int[]) {
+    for v in values {
+        bytes.append(U8(v >> 8 & 0xFF))
+        bytes.append(U8(v & 0xFF))
+    }
+}
+
+/// A font of so many glyphs from 1, each a square in color of its own in the
+/// one document (`shared`) or in one of its own, whose records may all name
+/// the first one's place (`alike`).
+fn svgFont(_ count: Int, shared: Bool, text: String? = none) -> Font {
+    var documents: U8[][] = []
+    var all = "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+    for g in 1...count {
+        let element = "<g id=\"glyph\(g)\"><path fill=\"rgb(16, \(37 * g >> 8), \(37 * g & 0xFF))\" d=\"M0 0h400v-400h-400z\"/></g>"
+        all += element
+        if !shared {
+            documents.append("<svg xmlns=\"http://www.w3.org/2000/svg\">\(element)</svg>".utf8Bytes())
+        }
+    }
+
+    if shared {
+        documents = [(text ?? all + "</svg>").utf8Bytes()]
+    }
+
+    var svg: U8[] = []
+    add16(&svg, [0, 0, 10, 0, 0, documents.count])
+    var at = 2 + 12 * documents.count
+    for (k, d) in documents.enumerated() {
+        add16(&svg, shared ? [1, count] : [k + 1, k + 1])
+        add16(&svg, [at >> 16, at & 0xFFFF, d.count >> 16, d.count & 0xFFFF])
+        at += d.count
+    }
+
+    for d in documents {
+        svg.append(contentsOf: d)
+    }
+
+    return try! Font(withTables(fontBytesOf((0..<count).map { 0x4E00 + $0 }.toArray()), [(0x5356_4720, svg)]))
+}
+
+/// The line of the glyphs, each 6 pixels from the one before.
+fn drawnLine(_ font: Font, _ glyphs: Int[], width: Int = 200) -> Image<Rgba8> {
+    var canvas = Canvas(width: width, height: 12, background: .white)
+    let line = glyphs.map { ShapedGlyph(glyph: GlyphID(U16($0)), cluster: 0, xAdvance: 600) }.toArray()
+    canvas.drawGlyphs(line, at: PointF(x: 1, y: 9), font: font, size: 10, color: .blue)
+    return canvas.image
+}
+
+@test
+fn aLineReadsAnSvgDocumentOnce() {
+    // A glyph more of a document takes what drawing it does, however large
+    // the document is.
+    let few = svgFont(20, shared: true)
+    let many = svgFont(400, shared: true)
+    let one = allocations { _ = drawnLine(few, [7]) }
+    let line = allocations { _ = drawnLine(few, Int[](repeating: 7, count: 30)) }
+    let oneOfMany = allocations { _ = drawnLine(many, [7]) }
+    let lineOfMany = allocations { _ = drawnLine(many, Int[](repeating: 7, count: 30)) }
+    expect(oneOfMany > 4 * one, "\(one) of 20 glyphs, \(oneOfMany) of 400")
+    expect(lineOfMany - oneOfMany < 2 * (line - one) + 100, "\(line - one) for 29 glyphs more of 20, \(lineOfMany - oneOfMany) of 400")
+}
+
+@test
+fn aLineOfSvgGlyphsIsDrawnByEachsDocument() {
+    let glyphs = [3, 1, 2, 2, 1, 5, 3]
+    let shared = drawnLine(svgFont(5, shared: true), glyphs)
+    let apart = drawnLine(svgFont(5, shared: false), glyphs)
+    expect(shared.pixels == apart.pixels)
+    for (k, g) in glyphs.enumerated() {
+        let color = 0x100000 + 37 * g
+        expect(shared[3 + 6 * k, 7] == Rgba8(r: U8(color >> 16), g: U8((color >> 8) & 0xFF), b: U8(color & 0xFF)), "\(k)")
+    }
+}
+
+@test
+fn aDocumentThatIsNoSvgIsReadOnce() {
+    // Its glyphs are filled as outlines, each time.
+    let font = svgFont(5, shared: true, text: "<svh>" + "<a/>".repeated(2000))
+    let one = allocations { _ = drawnLine(font, [1]) }
+    let line = allocations { _ = drawnLine(font, [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]) }
+    expect(line < one + 100, "\(one) for a glyph, \(line) for ten")
+}
+
 // Malformed tables.
 
 /// Reads all a color font gives of its first glyphs, and draws them.

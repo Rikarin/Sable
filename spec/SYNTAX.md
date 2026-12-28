@@ -4165,8 +4165,11 @@ written into the program as a constant is. A parameter may be an
 - **A chain is computed whole** where each step is a `const fn` or `const var`
   that does not read a captured value, and it starts from something the
   compiler knows: `orders.filter { … }.orderBy { … }.take(20)` is then one
-  constant with the captured values put in. Otherwise the same functions run
-  as the program does, on closures that are constants already.
+  constant with the captured values put in. A closure that a step makes and the
+  chain's value keeps is part of it, made where the chain is written of the
+  values it captured, unless it captures a variable or calls a function
+  declared in that step. Otherwise the same functions run as the program does,
+  on closures that are constants already.
 - **Only a closure's own text says what it does**, so a function's name or a
   variable that holds a closure is not taken. An overload that takes a function
   beside one that takes a type made from one is ambiguous for a closure

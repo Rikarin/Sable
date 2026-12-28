@@ -4173,7 +4173,8 @@ written into the program as a constant is. A parameter may be an
   (S3008); give them two names.
 - `expression.function` is the closure itself, to call when the program runs.
 - **A member for such closures alone** is a function or a computed property
-  marked `@expressionOnly("why")`: a relationship of a query's row, a function
+  marked `@expressionOnly("why")`, or by a source generator's attribute that
+  says so of it (docs/08 §8.1): a relationship of a query's row, a function
   that SQL has and the program has not. Its use anywhere else is S3217, which
   says why; so is one in a part of the closure that is captured, which the
   program works out. It has a body all the same, which runs where the use is
@@ -4205,7 +4206,7 @@ written into the program as a constant is. A parameter may be an
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
-| `@expressionOnly("why")` | fn, computed property | Has a meaning only in a closure read while compiling (§21.2): a use anywhere else is S3217, with the message |
+| `@expressionOnly("why")` | fn, computed property | Has a meaning only in a closure read while compiling (§21.2): a use anywhere else is S3217, with the message. A generator's attribute may say it of the member it is on (docs/08 §8.1) |
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |
 | `@export("name")` | fn, var | Foreign export |

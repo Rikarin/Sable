@@ -100,6 +100,24 @@ generator may then write `@json` where a generator is given declarations
 and parameters.
 Written anywhere else, they are S3093.
 
+An attribute that says a member is one for a query alone, as a relationship
+is, can mark it `@expressionOnly` (SYNTAX.md §21.2), so that the member's
+author need not write that too:
+
+```sable
+@generator("entity", members: ["key", "belongsTo"],
+    expressionOnly: ["belongsTo": "load it beside the row"])
+```
+
+Then `@belongsTo("customerId") var customer: Customer? => inQuery()` is what
+`@expressionOnly("load it beside the row")` on it as well would be: its use
+outside a closure read while compiling is S3217 with that message (`""` for
+none), in every package that sees the member. Each name is one of `members:`,
+said once (S3230). The attribute then goes on a function or a computed
+property alone, and is S3093 on anything else. An `@expressionOnly` written on
+the member itself comes first. Of two generators that read one attribute, the
+package's own is taken, then its dependencies' in the order of the manifest.
+
 ## 8.2 Which declarations a generator sees
 
 A generator runs over two kinds of package:

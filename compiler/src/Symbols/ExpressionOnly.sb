@@ -12,9 +12,11 @@ import Sable.Syntax
 extension Compilation {
     /// The message of a member's '@expressionOnly', "" for one without; none
     /// for a member that code may use anywhere.
-    static fn expressionOnly(_ symbol: Symbol) -> String? {
+    /// It is written on the member, or said by a generator's attribute there
+    /// (docs/08 §8.1): what is written on it comes first.
+    fn expressionOnly(_ symbol: Symbol) -> String? {
         guard symbol.hasAttribute("expressionOnly"), let declaration = symbol.declaringSyntax.first else {
-            return none
+            return impliedExpressionOnly(symbol)
         }
 
         for attribute in Compilation.attributesOf(declaration) where Compilation.attributeName(attribute) == "expressionOnly" {
@@ -23,6 +25,27 @@ extension Compilation {
 
         return ""
     }
+
+    /// Whether a symbol may be such a member, told without its file.
+    fn mayBeExpressionOnly(_ symbol: Symbol) -> Bool {
+        return symbol.hasAttribute("expressionOnly") || !expressionOnlyAttributes.isEmpty && symbol.attributes.contains(where: { expressionOnlyAttributes.contains($0.name) })
+    }
+
+    /// The message of a generator's attribute that marks the member it is
+    /// on, as the generators its file sees say it.
+    fn impliedExpressionOnly(_ symbol: Symbol) -> String? {
+        guard mayBeExpressionOnly(symbol), symbol is FunctionSymbol || symbol is FieldSymbol, let file = fileOf(symbol) else {
+            return none
+        }
+
+        for attribute in symbol.attributes where !attribute.fromExtension {
+            if let message = file.options.generatorExpressionOnly[attribute.name] {
+                return message
+            }
+        }
+
+        return none
+    }
 }
 
 extension Binder {
@@ -30,7 +53,7 @@ extension Binder {
     /// is looked through for it once it is bound, when it is known which
     /// closures are read.
     fn noteExpressionOnly(_ used: Symbol) {
-        namesExpressionOnly = namesExpressionOnly || used.hasAttribute("expressionOnly")
+        namesExpressionOnly = namesExpressionOnly || compilation.mayBeExpressionOnly(used)
     }
 
     /// Reports each use of an '@expressionOnly' member in a body, but in a
@@ -42,7 +65,7 @@ extension Binder {
 
         var around: Symbol? = owner
         while let symbol = around {
-            if symbol.hasAttribute("expressionOnly") {
+            if compilation.expressionOnly(symbol) != none {
                 return
             }
 
@@ -70,7 +93,7 @@ extension Binder {
             used = reference.function
         }
 
-        if let member = used, let message = Compilation.expressionOnly(member) {
+        if let member = used, let message = compilation.expressionOnly(member) {
             var at = InvocationExpressionSyntax.cast(node.syntax)?.expression.node ?? node.syntax
             at = MemberAccessExpressionSyntax.cast(at)?.name.node ?? at
             if said.insert(at) {

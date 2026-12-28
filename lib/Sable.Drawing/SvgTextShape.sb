@@ -102,6 +102,10 @@ struct SvgTextFonts {
     var byQuery: [String: Int] = [:]
     var byValues: [String: Int] = [:]
 
+    /// The host's fallbacks (-1 for none), by the character and the faces
+    /// that lack it.
+    var fallbacks: [String: Int] = [:]
+
     /// The face of the query's font at the values, among `faces`; -1 where
     /// the host has none.
     mutating fn face(_ query: SvgFontQuery, _ options: SvgRenderOptions, _ variations: (String, F32)[:]) -> Int {
@@ -119,8 +123,39 @@ struct SvgTextFonts {
         return index < 0 ? -1 : face(index, variations)
     }
 
-    /// The font, among `fonts`.
+    /// The face, at the values, of the host's font for a character the
+    /// faces lack; -1 where it has none.
+    mutating fn fallback(_ character: Char, _ lacking: Int[], _ options: SvgRenderOptions, _ variations: (String, F32)[:]) -> Int {
+        let key = "\(character.codePoint) \(lacking)"
+        var index = fallbacks[key] ?? -2
+        if index == -2 {
+            index = -1
+            if let font = options.fallbackFont(character, lacking.map { faces[$0].font }) {
+                index = add(font)
+            }
+
+            fallbacks[key] = index
+        }
+
+        let found = index < 0 ? -1 : face(index, variations)
+        return lacking.contains(found) ? -1 : found
+    }
+
+    /// The font, among `fonts`: a font of the same bytes there already is
+    /// it.
     mutating fn add(_ font: Font) -> Int {
+        let values = font.axisValues
+        // Among the last of them, for a host that makes a new one each time.
+        for k in (fonts.count - 64).max(0)..<fonts.count {
+            let known = fonts[k]
+            if known.collectionIndex == font.collectionIndex && known.bytes.sharesElements(with: font.bytes) {
+                let own = known.axisValues
+                if (0..<own.count).allSatisfy({ own[$0].1 == values[$0].1 }) {
+                    return k
+                }
+            }
+        }
+
         fonts.append(font)
         axes.append(font.axes)
         return fonts.count - 1
@@ -284,63 +319,119 @@ extension SvgRender {
         return runs
     }
 
-    /// The text shaped in the span's font and, where it lacks characters,
-    /// in fallback fonts the host finds.
+    /// The bytes of the chunk, of one font, shaped in it and, where it
+    /// lacks characters, in the fonts the host has for them. What none has
+    /// is the font's missing glyph.
     fn shapeText(_ chunk: SvgTextChunk, _ range: Range<Int>, _ direction: TextDirection, _ span: SvgTextSpanStyle, _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
         var glyphs = shapeWith(chunk, range, direction, span.font, span, fonts)
-        var used = [fonts.faces[span.font].font]
-        var rounds = 0
-        while rounds < 64 {
-            rounds += 1
-            var missing = -1
-            for g in glyphs {
-                if g.isMissing {
-                    missing = g.byteIndex
-                    break
-                }
-            }
+        if !glyphs.contains(where: { $0.isMissing }) {
+            return glyphs
+        }
 
-            if missing < 0 {
-                break
+        glyphs = withFallbacks(chunk, range, glyphs, direction, [span.font], &fonts)
+        let missing = fonts.faces[span.font].font.advance(of: .notdef)
+        for i in 0..<glyphs.count {
+            if glyphs[i].isMissing && glyphs[i].font != span.font {
+                glyphs[i].font = span.font
+                glyphs[i].width = missing
+                glyphs[i].dx = 0
+                glyphs[i].dy = 0
             }
-
-            let (code, _) = decodeUtf8(chunk.bytes, missing)
-            guard let c = Char.fromCodePoint(value: code) else { break }
-            guard let fallback = options.fallbackFont(c, used) else { break }
-            let index = fonts.add(fallback)
-            let face = fonts.face(index, span.variations)
-            if face < 0 {
-                break
-            }
-
-            let other = shapeWith(chunk, range, direction, face, span, fonts)
-            var allMatched = true
-            for g in other {
-                if g.isMissing {
-                    allMatched = false
-                    break
-                }
-            }
-
-            if allMatched {
-                glyphs = other
-                break
-            }
-
-            if other.count != glyphs.count {
-                break
-            }
-
-            for i in 0..<glyphs.count {
-                if glyphs[i].isMissing && !other[i].isMissing {
-                    glyphs[i] = other[i]
-                }
-            }
-
-            used.append(fallback)
         }
 
         return glyphs
+    }
+
+    /// The glyphs, shaped of the range in the last of the faces, with those
+    /// of each run of clusters that have a missing one shaped again in the
+    /// host's fallback for its first character, and so on in that one's.
+    fn withFallbacks(_ chunk: SvgTextChunk, _ range: Range<Int>, _ glyphs: SvgShapedGlyph[], _ direction: TextDirection, _ lacking: Int[], _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
+        // The clusters in the text's order: each its first byte, the glyphs
+        // from which to which, and whether one is missing.
+        var clusters: (byte: Int, first: Int, end: Int, missing: Bool)[] = []
+        for (i, g) in glyphs.enumerated() {
+            if let last = clusters.last {
+                if last.byte == g.byteIndex {
+                    clusters[clusters.count - 1].end = i + 1
+                    clusters[clusters.count - 1].missing = last.missing || g.isMissing
+                    continue
+                }
+            }
+
+            clusters.append((g.byteIndex, i, i + 1, g.isMissing))
+        }
+
+        if direction == .RightToLeft {
+            clusters.reverse()
+        }
+
+        // The glyphs of the text's order, run by run.
+        var parts: SvgShapedGlyph[][] = []
+        var k = 0
+        while k < clusters.count {
+            let c = clusters[k]
+            let end = k + 1 < clusters.count ? clusters[k + 1].byte : range.upperBound
+            // No text needs more fonts than 64.
+            if c.missing && lacking.count < 64 {
+                var span = spanAt(chunk, c.byte)
+                let character = lackedCharacter(chunk, c.byte..<end, fonts.faces[lacking[lacking.count - 1]].font)
+                let face = fonts.fallback(character, lacking, options, chunk.spans[span].variations)
+                if face >= 0 {
+                    // With the clusters after it that lack a glyph too, up to
+                    // a span at other values of the fallback's axes.
+                    var next = k + 1
+                    while next < clusters.count && clusters[next].missing {
+                        let other = spanAt(chunk, clusters[next].byte)
+                        if other != span && fonts.fallback(character, lacking, options, chunk.spans[other].variations) != face {
+                            break
+                        }
+
+                        span = other
+
+                        next += 1
+                    }
+
+                    let piece = c.byte..<(next < clusters.count ? clusters[next].byte : range.upperBound)
+                    var used = lacking
+                    used.append(face)
+                    parts.append(withFallbacks(chunk, piece, shapeWith(chunk, piece, direction, face, chunk.spans[span], fonts), direction, used, &fonts))
+                    k = next
+                    continue
+                }
+            }
+
+            parts.append(glyphs[c.first..<c.end].toArray())
+            k += 1
+        }
+
+        if direction == .RightToLeft {
+            parts.reverse()
+        }
+
+        var found: SvgShapedGlyph[] = []
+        for part in parts {
+            found.append(contentsOf: part)
+        }
+
+        return found
+    }
+
+    /// The first character of a cluster that the font has no glyph for (a
+    /// mark, or its base); the cluster's first where it has each alone.
+    fn lackedCharacter(_ chunk: SvgTextChunk, _ range: Range<Int>, _ font: Font) -> Char {
+        var at = range.lowerBound
+        while at < range.upperBound {
+            let (code, length) = decodeUtf8(chunk.bytes, at)
+            if let c = Char.fromCodePoint(value: code) {
+                if font.glyph(for: c) == none && !OpenTypeShaper.hides(c) {
+                    return c
+                }
+            }
+
+            at += length
+        }
+
+        return Char.fromCodePoint(value: decodeUtf8(chunk.bytes, range.lowerBound).0) ?? '\u{FFFD}'
     }
 
     /// The bytes of the chunk shaped in one font and one direction. Letters

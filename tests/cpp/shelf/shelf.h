@@ -1,4 +1,4 @@
-// A small C++ library for `sable bindgen --cpp`'s tests (CppBindgenTests):
+// A small C++ library for `sable bindgen --cpp`'s tests (cpp-bindgen-tests.sb):
 // classes, constructors and destructors, methods and overloads, enums,
 // namespaces, std::string and std::vector, an exception, and a class
 // counted as Jolt's are.

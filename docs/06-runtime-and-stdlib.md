@@ -7733,7 +7733,8 @@ module with why: templates (`Ref<T>`, `std::function`), operators, pointers
 and references to numbers, function pointers, `void *`, unbound types, and
 subclassing a C++ class from Sable (a virtual method of Sable's). The shim and
 the headers must be compiled with the flags the library was built with.
-`CppBindgenTests` binds tests/cpp/shelf; examples/jolt-falling-boxes drops
+`tests/compiler/cli/cpp-bindgen-tests.sb` binds tests/cpp/shelf, compiles the
+module and its shim and runs a program on them; examples/jolt-falling-boxes drops
 boxes in Jolt Physics with nothing but its headers bound.
 
 ### Source layout

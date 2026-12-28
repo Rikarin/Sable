@@ -1746,7 +1746,8 @@ Sable.IO.Hashing    the non-cryptographic hashes, System.IO.Hashing's: Crc32
 Sable.IO.Archives   ZipArchive (random access by the central directory,
                     Zip64) ZipWriter (to anything, with descriptors) Zip
                     (create, extract, update), TarReader TarWriter (old,
-                    ustar, pax and GNU headers) Tar; async writers and a
+                    ustar, pax and GNU headers) Tar, SevenZipArchive, and
+                    Archive for any of the three; async writers and a
                     reader; extraction that stays in its directory, with
                     limits (below)
 Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
@@ -3703,6 +3704,15 @@ as good as `zstd --train`'s.
 
 `Sable.IO.Archives` reads and writes zip and tar, and reads 7z.
 
+- **`Archive`** is an archive of any of the three, known by how it begins and
+  not by its name (but tar compressed by brotli or as zlib does, which only a
+  file's name says). It is opened from a file, from memory or from any
+  `Reader & Seekable`, and read from there as long as it is; `entry(named:)`,
+  `reader(for:)`, `read` and `extract` are as those of `ZipArchive` and
+  `SevenZipArchive`, a zip's password among them. Opening one stops at
+  `ArchiveLimits`: the entries, and the bytes that list them. Entries of a
+  compressed tar or a solid 7z folder are decompressed once where they are
+  read in their order, in part or whole.
 - **Extraction stays in its directory.** A name with "..", a root, a drive or
   a zero in it fails, with "/" between its parts or a backslash; on Windows,
   and where `portableNames` asks, so do devices' names and those Windows

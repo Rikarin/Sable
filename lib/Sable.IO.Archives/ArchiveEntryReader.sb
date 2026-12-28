@@ -1,0 +1,132 @@
+module Sable.IO.Archives
+
+import Sable.IO
+import Sable.IO.Compression
+
+/// An entry's bytes, of an archive of any format, decompressed as they are
+/// read: `Archive.reader(for:password:)` makes one. Where the format has a
+/// checksum of them, as zip and 7z do, it is checked at their end.
+///
+/// ```sable
+/// import Sable.Text
+///
+/// let writer = TarWriter(MemoryStream())
+/// try! writer.add(TarEntry("a.txt"), "hello".utf8Bytes())
+/// try! writer.finish()
+/// let archive = try! Archive(writer.inner.bytes)
+/// var reader = try! archive.reader(for: archive.entry(named: "a.txt")!)
+/// assert(reader.entry.name == "a.txt")
+/// assert(try! reader.read(upTo: 2) == "he".utf8Bytes())
+/// assert(try! reader.readToEnd() == "llo".utf8Bytes())
+/// ```
+public final class ArchiveEntryReader: Reader {
+    /// What is read.
+    public let entry: ArchiveEntry
+    var bytes: any Reader
+
+    /// How many bytes there should be yet.
+    var left: Int
+
+    init(_ entry: ArchiveEntry, _ bytes: any Reader, count: Int) {
+        self.entry = entry
+        self.bytes = bytes
+        left = count
+    }
+
+    public fn read(into into: inout U8[:]) throws(IoError) -> Int {
+        let got = try bytes.read(into: &into)
+        left -= got
+        return got
+    }
+
+    /// The rest of the entry's bytes, in room made at once for as many as
+    /// the archive says it has.
+    public fn readToEnd() throws(IoError) -> U8[] {
+        var reader = self
+        return try reader.readAll(expecting: left)
+    }
+}
+
+/// What a tar archive is read through: its source, or what decompresses it.
+/// Only the first can be sought.
+final class TarInput: Reader, Seekable {
+    let plain: ArchiveSourceReader?
+    var bytes: any Reader
+
+    init(_ source: ArchiveSource, _ compression: CompressionFormat?) {
+        let reader = ArchiveSourceReader(source)
+        if let format = compression {
+            plain = none
+            bytes = Compression.reader(reader, format: format)
+        } else {
+            plain = reader
+            bytes = reader
+        }
+    }
+
+    fn read(into into: inout U8[:]) throws(IoError) -> Int => try bytes.read(into: &into)
+
+    @discardable
+    fn seek(_ offset: Int, from origin: SeekOrigin) throws(IoError) -> Int {
+        guard var reader = plain else {
+            throw .Unsupported(what: "seeking in what is decompressed")
+        }
+
+        return try reader.seek(offset, from: origin)
+    }
+}
+
+/// A tar archive as far as it was read, as `SevenZipCursor` is a folder:
+/// whoever reads it has it alone, and it is busy meanwhile; after an error it
+/// stays so.
+final class TarCursor {
+    var reader: TarReader<TarInput>
+
+    /// The entry the reader is at: none before the first.
+    var index: Int
+    var isBusy: Bool
+
+    init(_ input: TarInput) {
+        reader = TarReader(input)
+        index = -1
+        isBusy = false
+    }
+}
+
+/// The bytes, one at least, of the entry a cursor is at. At their end, or dropped before
+/// it, it gives the cursor back.
+final class TarEntryReader: Reader {
+    let cursor: TarCursor
+    var left: Int
+
+    /// Whether the archive is read, which stays so where that fails.
+    var isReading: Bool
+
+    init(_ cursor: TarCursor, count: Int) {
+        self.cursor = cursor
+        left = count
+        isReading = false
+    }
+
+    deinit {
+        if left > 0 && !isReading {
+            cursor.isBusy = false
+        }
+    }
+
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if left == 0 || bytes.isEmpty {
+            return 0
+        }
+
+        isReading = true
+        let got = try cursor.reader.read(into: &bytes)
+        isReading = false
+        left -= got
+        if left == 0 {
+            cursor.isBusy = false
+        }
+
+        return got
+    }
+}

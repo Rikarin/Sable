@@ -157,3 +157,94 @@ fn aRenameOnDiskIsAChangeOfBothNames(temp: TemporaryFiles) async throws {
 fn aDirectoryThatIsNotThereIsNotWatched(temp: TemporaryFiles) {
     expectThrows(IoError.self) { _ = try DiskFileSystem().watch(written(temp.path) + "/missing/*.txt") }
 }
+
+// ---- Watchers let go of (#3327) ----------------------------------------------------
+
+#if os(windows)
+@extern("c", "GetCurrentProcess")
+unsafe fn currentProcess() -> Int
+
+@extern("c", "GetProcessHandleCount")
+unsafe fn handleCount(_ process: Int, _ count: RawPtr<U32>) -> I32
+
+#endif
+
+// What the system has open for this program's watchers, with whatever else it
+// has on Windows; none where a watcher takes nothing that can be counted.
+fn watchersOpen() -> Int? {
+    #if os(windows)
+    unsafe {
+        let count = RawPtr<U32>.allocate(count: 1)
+        count.initialize(to: 0)
+        _ = handleCount(currentProcess(), count)
+        let open = Int(count.load())
+        count.deallocate()
+        return open
+    }
+    #elseif os(linux)
+    let open = (try? Directory.list("/proc/self/fd")) ?? []
+    return open.count(where: { (try? File.readLink("/proc/self/fd/\($0)"))?.string == "anon_inode:inotify" })
+    #else
+    return none
+    #endif
+}
+
+// Whether no more than so many are open, looked at a bounded number of times:
+// the task that watched closes them, once it has heard.
+fn comesDownTo(_ most: Int) async -> Bool {
+    for _ in 0..<2000 {
+        if watchersOpen()! <= most {
+            return true
+        }
+
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+
+    return false
+}
+
+@test
+fn aWatcherIsClosedOnceNobodyHasItsToken(temp: TemporaryFiles) async throws {
+    let before = watchersOpen()
+    try skip(if: before == none, "what a watcher has open is not counted here")
+    let disk = DiskFileSystem()
+    let filter = written(temp.path) + "/*.css"
+    var tokens: CancellationToken[] = []
+    for _ in 0..<60 {
+        tokens.append(try disk.watch(filter))
+    }
+
+    expect(watchersOpen()! >= before! + 60)
+    tokens.removeAll()
+    expect(await comesDownTo(before! + 20))
+}
+
+@test
+fn aCompositeWatchedAgainHoldsOneWatcherForItsDisk(temp: TemporaryFiles) async throws {
+    let before = watchersOpen()
+    try skip(if: before == none, "what a watcher has open is not counted here")
+    let site = InMemoryFileSystem(["a.css": ""])
+    let files = CompositeFileSystem([site, DiskFileSystem()])
+    let filter = written(temp.path) + "/*.css"
+    try site.createDirectory(written(temp.path), recursive: true)
+    var changed = try files.watch(filter)
+    for i in 0..<100 {
+        try site.write(written(temp.path) + "/a.css", "\(i)")
+        expect(changed.isCancellationRequested)
+        changed = try files.watch(filter)
+        // Linux gives a user no more than 128 of them.
+        require(await comesDownTo(before! + 20))
+    }
+
+    // The last still watches the disk.
+    try DiskFileSystem().write(temp.path.appending("b.css"), "b")
+    expect(await canceled(changed))
+}
+
+@test
+fn aHandlerLeftOnATokenHearsOfTheChange(temp: TemporaryFiles) async throws {
+    let heard = Promise<Bool, Never>()
+    _ = (try DiskFileSystem().watch(written(temp.path) + "/*.css")).register { heard.succeed(true) }
+    try DiskFileSystem().write(temp.path.appending("a.css"), "a")
+    expect((try? await withTimeout(.seconds(10)) { await heard.value() }) == true)
+}

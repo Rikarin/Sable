@@ -33,10 +33,13 @@ public final class CancellationTokenSource {
 
     // A linked one lets go of its parents. Where a handler is left on it,
     // which nothing can undo anymore, it goes on waiting for them without
-    // the source, as one registered on a token of theirs would. Its own time
-    // limit goes with it.
+    // the source, as one registered on a token of theirs would, and so does
+    // one of 'cancel(when:)'. Its own time limit goes with it.
     deinit {
-        let ((links, isDone), timer) = handlers.withLock { (list: inout CancellationHandlers) in (list.unlink(), list.takeTimer()) }
+        let ((links, isDone), timer) = handlers.withLock { (list: inout CancellationHandlers) in
+            (list.unlink(), list.isAwaited ? none : list.takeTimer())
+        }
+
         timer?.cancel()
         if let undo = links {
             if isDone {
@@ -105,13 +108,7 @@ public final class CancellationTokenSource {
             return
         }
 
-        let (number, before) = handlers.withLock { (list: inout CancellationHandlers) in
-            let before = list.takeTimer()
-            return (list.closed ? 0 : list.timers, before)
-        }
-
-        before?.cancel()
-        if number == 0 {
+        guard let number = startTimer(isEvent: false) else {
             return
         }
 
@@ -124,21 +121,60 @@ public final class CancellationTokenSource {
                 return
             }
 
-            // Its own task let go of first: the handlers do not run canceled.
-            let isCurrent = handlers.withLock { (list: inout CancellationHandlers) in
-                if list.timers != number {
-                    return false
-                }
+            CancellationTokenSource.cancel(canceled, handlers, timer: number)
+        }
 
-                _ = list.takeTimer()
-                return true
-            }
+        keep(timer, number)
+    }
 
-            if isCurrent {
-                CancellationTokenSource.cancel(canceled, handlers)
+    /// Cancels its tokens once the operation has given true, from a task of
+    /// its own that runs it: for something that is waited for, as a change of
+    /// a file is, and is to be heard of as a token. Nothing is canceled where
+    /// it gives false. In place of a limit or an operation given before.
+    ///
+    /// The task is canceled, and cancels nothing, as the source is canceled,
+    /// or nobody has it or a token of it: what the operation holds goes with
+    /// them. A handler registered and never undone keeps it going, though the
+    /// source itself be let go of.
+    ///
+    /// ```sable
+    /// let events = Channel<Int>()
+    /// let source = CancellationTokenSource()
+    /// source.cancel(when: { await events.receive() == 7 })
+    /// await events.send(7)
+    /// assert(await source.token.cancellationRequested())
+    /// ```
+    public fn cancel(when operation: @escaping @Sendable async () -> Bool) {
+        guard let number = startTimer(isEvent: true) else {
+            return
+        }
+
+        let canceled = self.canceled
+        let handlers = self.handlers
+        let timer = Task.detached {
+            if await operation() {
+                CancellationTokenSource.cancel(canceled, handlers, timer: number)
             }
         }
 
+        keep(timer, number)
+    }
+
+    // The task before called off, and the number of the one to be started:
+    // none where the source is canceled already.
+    fn startTimer(isEvent: Bool) -> Int? {
+        let (number, before) = handlers.withLock { (list: inout CancellationHandlers) in
+            let before = list.takeTimer()
+            list.isEvent = isEvent
+            return (list.closed ? none : list.timers, before)
+        }
+
+        before?.cancel()
+        return number
+    }
+
+    // The task of the number kept, to be canceled with the source.
+    fn keep(_ timer: Task<Void>, _ number: Int) {
         let isKept = handlers.withLock { (list: inout CancellationHandlers) in
             if list.timers != number {
                 return false
@@ -151,6 +187,24 @@ public final class CancellationTokenSource {
         if !isKept {
             // Canceled, limited anew, or over meanwhile.
             timer.cancel()
+        }
+    }
+
+    // Cancels the source these are of, by the task of the number, unless it
+    // was called off. The task is let go of first: the handlers do not run
+    // canceled.
+    static fn cancel(_ canceled: Atomic<Bool>, _ handlers: Mutex<CancellationHandlers>, timer number: Int) {
+        let isCurrent = handlers.withLock { (list: inout CancellationHandlers) in
+            if list.timers != number {
+                return false
+            }
+
+            _ = list.takeTimer()
+            return true
+        }
+
+        if isCurrent {
+            cancel(canceled, handlers)
         }
     }
 
@@ -240,10 +294,16 @@ struct CancellationHandlers {
     var next: Int = 0
     var closed: Bool = false
 
-    // The task of the source's time limit, and the limit's number: another
-    // once it is replaced, over or called off, from 1 on.
+    // The task of the source's time limit, or that waits for an event
+    // ('cancel(when:)'), and its number: another once it is replaced, over or
+    // called off, from 1 on.
     var timer: Task<Void>? = none
     var timers: Int = 0
+    var isEvent: Bool = false
+
+    // Whether a handler nothing can undo any more, the source being gone,
+    // waits for an event.
+    var isAwaited: Bool => isEvent && timer != none && entries.contains(where: { $0.id != 0 && $0.action != none })
 
     // The limit's task taken out, to be canceled outside the lock: it cancels
     // nothing any more, whether or not it was kept yet.

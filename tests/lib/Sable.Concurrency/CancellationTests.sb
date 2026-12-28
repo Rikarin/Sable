@@ -886,6 +886,81 @@ fn theHandlersOfALimitDoNotRunInACanceledTask() async {
     assertEqual(seen.load(), 2)
 }
 
+// ---- A source canceled by what is waited for (#3327) -------------------------------
+
+// A source canceled once 'true' is received; 'gone' counts the operations let
+// go of.
+fn awaiting(_ events: Channel<Bool>, _ gone: Atomic<Int>) -> CancellationTokenSource {
+    let source = CancellationTokenSource()
+    let held = Farewell { gone.add(1) }
+    source.cancel(when: {
+        _ = held
+        return await events.receive() ?? false
+    })
+
+    return source
+}
+
+@test(arguments: [true, false])
+fn whatIsWaitedForCancelsWhereItSaysSo(_ happened: Bool) async {
+    let events = Channel<Bool>()
+    let gone = Atomic(0)
+    let source = awaiting(events, gone)
+    let seen = Atomic(0)
+    source.token.register { seen.store(Task.isCanceled ? 1 : 2) }
+    await Task.settle()
+    expect(!source.isCancellationRequested && gone.load() == 0)
+    await events.send(happened)
+    await Task.settle()
+    assertEqual(source.isCancellationRequested, happened)
+    assertEqual(seen.load(), happened ? 2 : 0)
+    assertEqual(gone.load(), 1)
+}
+
+@test
+fn whatIsWaitedForGoesWithTheTokenAndTheCancellation() async {
+    let events = Channel<Bool>()
+    let gone = Atomic(0)
+    var token: CancellationToken? = awaiting(events, gone).token
+    await Task.settle()
+    assertEqual(gone.load(), 0)
+    expect(!token!.isCancellationRequested)
+    token = none
+    await Task.settle()
+    assertEqual(gone.load(), 1)
+    let source = awaiting(events, gone)
+    source.cancel()
+    await Task.settle()
+    assertEqual(gone.load(), 2)
+    // One canceled already waits for nothing.
+    source.cancel(when: { true })
+    let linked = CancellationTokenSource.linked([awaiting(events, gone).token, awaiting(events, gone).token])
+    await Task.settle()
+    assertEqual(gone.load(), 2)
+    linked.cancel()
+    await Task.settle()
+    assertEqual(gone.load(), 4)
+}
+
+@test(arguments: [true, false])
+fn aHandlerLeftOnATokenKeepsWhatIsWaitedFor(_ isLinked: Bool) async {
+    let events = Channel<Bool>()
+    let gone = Atomic(0)
+    let ran = Atomic(0)
+    if isLinked {
+        CancellationTokenSource.linked([awaiting(events, gone).token, .never]).token.register { ran.add(1) }
+    } else {
+        awaiting(events, gone).token.register { ran.add(1) }
+    }
+
+    await Task.settle()
+    assertEqual(gone.load(), 0)
+    await events.send(true)
+    await Task.settle()
+    assertEqual(ran.load(), 1)
+    assertEqual(gone.load(), 1)
+}
+
 @test
 fn whatAPromiseWasCompletedWithIsThereAtOnce() {
     let promise = Promise<Int, Broken>()

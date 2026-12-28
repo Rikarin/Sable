@@ -2129,7 +2129,8 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     ConcurrentQueue (lock-free) ConcurrentStack
                     ConcurrentBag (striped by thread),
                     CancellationTokenSource/CancellationToken (handlers,
-                    linked, cancel(after:), withCancellation), Promise,
+                    linked, cancel(after:), cancel(when:),
+                    withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
                     withTimeout, race, whenAll/whenAny/whenEach,
                     withDiscardingTaskGroup (children let go of as they

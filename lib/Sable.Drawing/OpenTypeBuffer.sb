@@ -728,90 +728,42 @@ struct LayoutEngine {
         return true
     }
 
-    /// The glyphs of the Coverage table at the offset added to the digest.
-    /// `entries` counts them, and the digest is of every glyph where they
-    /// are more than `maximumDigestEntries`.
-    fn addCoverage(_ digest: inout LayoutDigest, _ at: Int, _ entries: inout Int) {
-        let format = data.u16(at)
-        let count = data.u16(at + 2)
-        entries += count
-        if entries > maximumDigestEntries {
-            digest = .all
-        } else if format == 1 {
-            for k in 0..<count {
-                let g = data.u16(at + 4 + 2 * k)
-                digest.add(g, g)
-            }
-        } else if format == 2 {
-            for k in 0..<count {
-                let r = at + 4 + 6 * k
-                if data.u16(r) <= data.u16(r + 2) {
-                    digest.add(data.u16(r), data.u16(r + 2))
-                }
-            }
-        } else {
-            digest = .all
-        }
-    }
-
-    /// The digest of the glyphs the lookup's subtables may apply at: those
-    /// of the coverage of each one's first glyph.
-    mutating fn digestOf(_ lookup: LayoutLookup) -> LayoutDigest {
-        var digest = LayoutDigest.empty
-        var entries = 0
-        for s in lookup.subtables {
-            let type = lookup.type
-            let format = data.u16(s)
-            let context = substituting ? (type == 5 || type == 6) : (type == 7 || type == 8)
-            if context && format == 3 {
-                if (substituting && type == 5) || (!substituting && type == 7) {
-                    addCoverage(&digest, s + data.u16(s + 6), &entries)
-                } else {
-                    let inputAt = s + 4 + 2 * data.u16(s + 2)
-                    addCoverage(&digest, s + data.u16(inputAt + 2), &entries)
-                }
-            } else {
-                addCoverage(&digest, s + data.u16(s + 2), &entries)
-            }
-
-            if digest.low == ~0 && digest.middle == ~0 && digest.high == ~0 {
-                break
-            }
-        }
-
-        // Read some 64 times as fast as a rule is tried.
-        work -= entries / 64
-        return digest
-    }
-
-    /// Applies every lookup of the indices in turn to the whole run: each
+    /// Applies every lookup of the stage in turn to the whole run: each
     /// to the glyphs that have its mask in `masks` (where it is given and
     /// not 0), passing over joiners as `featureManualJoiners` there says, and
     /// with the values its features have in `asked` (1 where it is not
     /// given).
-    mutating fn applyLookups(_ lookups: Int[:], masks: U16[:] = [], asked given: FeatureSetting[][:] = []) {
-        for (n, index) in lookups.enumerated() {
+    mutating fn applyLookups(_ stage: PlannedStage) {
+        for n in 0..<stage.lookups.count {
             if work <= 0 {
                 break
             }
 
-            let flags = n < masks.count ? masks[n] : 0
+            // Most lookups of a font apply at none of a short text's glyphs:
+            // they are passed over here, before any more is read of them.
+            work -= stage.costs[n]
+            let digest = stage.digests[n]
+            var first = 0
+            while first < glyphs.count && !digest.mayHave(glyphs[first].glyph) {
+                first += 1
+            }
+
+            if first == glyphs.count {
+                continue
+            }
+
+            let flags = n < stage.masks.count ? stage.masks[n] : 0
             lookupMask = flags & ~(featureManualJoiners | featurePerSyllable | featureManualNonJoiners | featureRandom)
             random = (flags & featureRandom) != 0
             manualJoiners = (flags & featureManualJoiners) != 0
             manualNonJoiners = (flags & featureManualNonJoiners) != 0
             perSyllable = (flags & featurePerSyllable) != 0
-            if n < given.count {
-                ask(given[n])
+            if n < stage.asked.count {
+                ask(stage.asked[n])
             }
 
             lookupSyllable = 0
-            let lookup = table.lookup(index)
-            work -= 1 + lookup.subtables.count
-            if lookup.subtables.isEmpty {
-                continue
-            }
-
+            let lookup = stage.lookups[n]
             if substituting && lookup.type == 8 {
                 var i = glyphs.count - 1
                 while i >= 0 && work > 0 {
@@ -838,10 +790,9 @@ struct LayoutEngine {
                 continue
             }
 
-            let digest = digestOf(lookup)
             let mask = lookupMask
             let limited = mask != 0 || partial
-            var i = 0
+            var i = first
             // The glyphs up to the gap, and then those after it, once the
             // lookup has made one; and how many the run then had.
             var stop = glyphs.count

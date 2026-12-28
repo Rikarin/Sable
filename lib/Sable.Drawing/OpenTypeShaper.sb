@@ -59,6 +59,11 @@ import Sable.Text
 /// is one run of the bidirectional algorithm (`BidiParagraph.runs`): its
 /// direction is given, or that of its first strong character.
 ///
+/// What a script, language, direction and features ask of a font's tables
+/// is found once and kept with the font (HarfBuzz's shape plans), for the
+/// copies of it too: a text of one word costs what its glyphs do. With
+/// `ranges` it is found at each call.
+///
 /// Clusters are HarfBuzz's default (monotone graphemes): a mark is in its
 /// base's cluster, as are a zero width joiner, a skin tone and a halfwidth
 /// voiced mark, the two letters of a flag are one, and so is an emoji
@@ -182,7 +187,6 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
         let layout = try? OpenTypeLayout(font)
         let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
-        let languageTags = language == none ? [] : openTypeLanguages(language!)
         // The glyphs of the whole text, and where each script's run starts.
         var glyphs: LayoutGlyph[] = []
         glyphs.reserveCapacity(text.utf8Count)
@@ -253,7 +257,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         result.reserveCapacity(glyphs.count)
         var work = shapingWork(glyphs.count)
         if starts.count == 1 {
-            shapeRun(&glyphs, scripts[0] == 0 ? 0x44464C54 : scripts[0], rightToLeft, needs, languageTags, layout, gdef, font, &work, &result)
+            shapeRun(&glyphs, scripts[0] == 0 ? 0x44464C54 : scripts[0], rightToLeft, needs, layout, gdef, font, &work, &result)
             return result
         }
 
@@ -267,7 +271,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
 
             bounds.append(result.count)
-            shapeRun(&run, scripts[k], rightToLeft, needs, languageTags, work > 0 ? layout : none, gdef, font, &work, &result)
+            shapeRun(&run, scripts[k], rightToLeft, needs, work > 0 ? layout : none, gdef, font, &work, &result)
         }
 
         if !rightToLeft {
@@ -840,36 +844,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// (`rightToLeft`) or left to right. `needs` is what the text has, as
     /// `runNeeds` says, and `work` what is left to the text of
     /// `shapingWork`.
-    fn shapeRun(_ glyphs: inout LayoutGlyph[], _ scriptTag: U32, _ rightToLeft: Bool, _ needs: Int, _ languageTags: U32[:], _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ work: inout Int, _ result: inout ShapedGlyph[]) {
-        var shaper = shaperOf(scriptTag)
-        if (shaper == myanmarShaper || shaper == universalShaper), let l = layout, l.hasSubstitutions {
-            // Myanmar's and the Universal Shaping Engine's are for a font
-            // made for the script; one made for no script (or `mymr`,
-            // before `mym2`) is shaped as any.
-            let g = l.gsub
-            if !g.hasScript(scriptTag) && ((shaper == myanmarShaper && g.hasScript(0x6D796D72)) || g.hasScript(0x44464C54) || (!g.hasScript(0x64666C74) && g.hasScript(0x6C61746E))) {
-                shaper = defaultShaper
-            }
-        }
-
-        // The Indic shaper follows the second specification of the script
-        // (`dev2`) or the first (`deva`, or where the font has neither);
-        // the third (`dev3`) is the Universal Shaping Engine's.
-        var oldSpec = true
-        if shaper == indicShaper, let l = layout, l.hasSubstitutions {
-            let g = l.gsub
-            let chosen = layoutScript(g, scriptTag)
-            if g.hasScript(chosen) {
-                oldSpec = (chosen & 0xFF) != 0x32
-                if (chosen & 0xFF) == 0x33 {
-                    shaper = universalShaper
-                }
-            } else if g.hasScript(0x44464C54) || (!g.hasScript(0x64666C74) && g.hasScript(0x6C61746E)) {
-                shaper = defaultShaper
-            }
-        }
-
-        var indic = shaper == indicShaper ? IndicPlan(scriptTag, oldSpec: oldSpec, font) : none
+    fn shapeRun(_ glyphs: inout LayoutGlyph[], _ scriptTag: U32, _ rightToLeft: Bool, _ needs: Int, _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ work: inout Int, _ result: inout ShapedGlyph[]) {
+        var plan = self.plan(scriptTag, rightToLeft, layout, font, staged: false)
+        let shaper = plan.shaper
         let native = nativeDirection(scriptTag)
         // The run is shaped as its script is written, from its end where
         // that is right to left.
@@ -895,15 +872,15 @@ public struct OpenTypeShaper: Shaper, Sendable {
             mirror(&glyphs, gdef, font)
         }
 
-        if vertical && !hasVertical(layout) {
+        if plan.verticalForms {
             verticalForms(&glyphs, gdef, font)
         }
 
-        var engine = LayoutEngine(glyphs, gdef: gdef, table: layout?.gsub ?? LayoutTable(LayoutBytes(font.bytes, none), extensionType: 7))
+        var engine = LayoutEngine(glyphs, gdef: gdef, table: layout?.gsub ?? .empty)
         // The engine's are then the only reference to them, and are changed
         // where they are.
         glyphs = []
-        engine.work = work
+        engine.work = work - plan.cost
         engine.rightToLeft = backward
         engine.vertical = vertical
         engine.scale = LayoutScale(size: size ?? 0, units: font.metrics.unitsPerEm)
@@ -911,116 +888,39 @@ public struct OpenTypeShaper: Shaper, Sendable {
             engine.variation = LayoutVariation(font: font, scalars: font.instance?.gdef ?? [], store: gdef.data.start + gdef.variationStore, end: gdef.data.start + gdef.data.length)
         }
 
-        // What the lookups' features ask, where one is given a number or a
-        // part of the text.
-        let numbered = !(features.isEmpty && ranges.isEmpty) && isNumbered()
-        var asked: FeatureSetting[][] = []
-        let kernOn = isOn(layoutTag("kern"))
-        var gposKern = false
-        var positioning = false
+        let masked = prepare(&engine.glyphs, shaper, plan.gposMarks, needs, backward, plan.thaiFallback, gdef, font)
+        if masked && !plan.staged {
+            plan = self.plan(scriptTag, rightToLeft, layout, font, staged: true)
+        }
+
+        let positioning = plan.positioning
+        if let l = layout, l.hasSubstitutions {
+            var indic = plan.indic
+            indic?.table = l.gsub
+            var broken = false
+            for k in 0..<plan.substituting.count {
+                let stage = plan.substituting[k]
+                engine.applyLookups(stage)
+                for name in stage.pauses {
+                    syllabicPause(&engine.glyphs, name, shaper, &broken, plan.forms, indic, font, &engine.work)
+                }
+
+                if stage.recordsStretch {
+                    engine.recordStretch()
+                }
+
+                if stage.thenFallback, let t = plan.arabic, let a = plan.arabicStage {
+                    applyFallback(&engine, t, a)
+                }
+            }
+        } else if let t = plan.arabic, let a = plan.arabicStage {
+            applyFallback(&engine, t, a)
+        } else if isSyllabic(shaper) {
+            syllabicPauses(&engine.glyphs, shaper, plan.indic, font, &engine.work)
+        }
+
+        engine.positions = vertical ? verticalAdvances(engine.glyphs, font, engine.scale) : advances(engine.glyphs, font, engine.scale)
         if let l = layout {
-            // The Hebrew shaper positions with GPOS only a font that has
-            // Hebrew's script in it.
-            positioning = l.hasPositioning && (shaper != hebrewShaper || l.gpos.hasScript(scriptTag))
-            var gposMarks = false
-            if positioning && shaper == hebrewShaper {
-                // Whether marks are GPOS's, which decides the compositions.
-                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTags)
-                gposMarks = l.gpos.hasFeature(layoutTag("mark"), in: system)
-            }
-
-            // Thai is drawn by the private-use glyphs of older fonts where
-            // the font's GSUB has no Thai.
-            let thaiFallback = shaper == thaiShaper && scriptTag == 0x74686169 && !(l.hasSubstitutions && l.gsub.hasScript(scriptTag))
-            let masked = prepare(&engine.glyphs, shaper, gposMarks, needs, backward, thaiFallback, gdef, font)
-            let staged = numbered || rightToLeft || shaper == arabicShaper || masked || isSyllabic(shaper)
-            if l.hasSubstitutions {
-                let system = l.gsub.languageSystem(l.gsub.script(layoutScript(l.gsub, scriptTag)), languageTags)
-                engine.applyLookups(l.gsub.lookups(system, wanted(["rvrn"], others: false), &engine.work))
-                if shaper == indicShaper {
-                    indic = indicPlan(scriptTag, oldSpec, l.gsub, system, font, &engine.work)
-                }
-
-                if staged {
-                    var stages = substitutionStages(shaper, rightToLeft, scriptTag, l.gsub, system)
-                    if vertical {
-                        stages = verticalStages(stages, shaper, scriptTag)
-                    }
-
-                    var defaults: U32[] = []
-                    for stage in stages {
-                        for name in stage {
-                            if !name.hasPrefix("@") {
-                                defaults.append(stageTag(name))
-                            }
-                        }
-                    }
-
-                    var lookups: Int[] = []
-                    var masks: U16[] = []
-                    // What `stch` makes is recorded after the first stage,
-                    // where the font has it; Arabic's forms fall back on
-                    // the presentation forms after `rlig`, where it has
-                    // none of their features.
-                    var stretching = shaper == arabicShaper && !joinsAsUniversal(scriptTag) && l.gsub.hasFeature(0x73746368, in: system) && isOn(layoutTag("stch"))
-                    let fallback = shaper == arabicShaper && scriptTag == 0x61726162 && !hasJoiningForms(l.gsub, system) ? arabicFallback(l, scriptTag, languageTags, font) : none
-                    var broken = false
-                    // Whether the font has the engine's topographical forms.
-                    var forms = false
-                    if shaper == universalShaper {
-                        for tag in ["isol", "init", "medi", "fina"] {
-                            forms = forms || l.gsub.hasFeature(layoutTag(tag), in: system)
-                        }
-                    }
-
-                    for stage in stages {
-                        stageLookups(l.gsub, system, stage, defaults, shaper, &lookups, &masks, &asked, numbered, &engine.work)
-                        engine.applyLookups(lookups, masks: masks, asked: asked)
-                        for name in stage {
-                            if name.hasPrefix("@") {
-                                syllabicPause(&engine.glyphs, name, shaper, &broken, forms, indic, font, &engine.work)
-                            }
-                        }
-
-                        if stretching {
-                            engine.recordStretch()
-                            stretching = false
-                        }
-
-                        if let f = fallback, stage[0] == "!rlig" {
-                            applyFallback(&engine, f)
-                        }
-                    }
-                } else {
-                    // Hangul has no `calt`.
-                    let across = shaper == hangulShaper ? ["ccmp", "locl", "rlig", "clig", "liga", "rclt", "ltra", "ltrm", "rand"] : ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]
-                    var lookups = l.gsub.lookups(system, wanted(vertical ? ["ccmp", "locl", "rlig", "rand", "vert"] : across), includingRequired: false, &engine.work)
-                    if vertical {
-                        searchVertical(l.gsub, system, &lookups)
-                    }
-
-                    var masks: U16[] = []
-                    if features[Feature("rand")] == none {
-                        // `rand` as the shaper turns it on picks at random.
-                        let randoms = l.gsub.lookups(system, [layoutTag("rand")], includingRequired: false, &engine.work)
-                        if !randoms.isEmpty {
-                            for index in lookups {
-                                masks.append(randoms.contains(element: index) ? featureRandom : 0)
-                            }
-                        }
-                    }
-
-                    engine.applyLookups(lookups, masks: masks)
-                }
-            } else if shaper == arabicShaper && scriptTag == 0x61726162 {
-                if let f = arabicFallback(l, scriptTag, languageTags, font) {
-                    applyFallback(&engine, f)
-                }
-            } else if isSyllabic(shaper) {
-                syllabicPauses(&engine.glyphs, shaper, indic, font, &engine.work)
-            }
-
-            engine.positions = vertical ? verticalAdvances(engine.glyphs, font, engine.scale) : advances(engine.glyphs, font, engine.scale)
             if shaper == myanmarShaper || shaper == universalShaper {
                 // Myanmar's and the engine's marks are zeroed before GPOS,
                 // which may give them advances.
@@ -1028,45 +928,17 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
 
             if positioning {
-                gposKern = l.gpos.hasFeature(layoutTag("kern"))
                 engine.use(l.gpos)
-                let system = l.gpos.languageSystem(l.gpos.script(layoutScript(l.gpos, scriptTag)), languageTags)
-                if staged {
-                    var stage = vertical ? [] : (rightToLeft ? ["rtla", "rtlm"] : ["ltra", "ltrm"])
-                    stage.append(contentsOf: vertical ? ["abvm", "blwm", "mark", "mkmk", "vert"] : ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern"])
-                    let defaults = stage.map { layoutTag($0) }
-                    stage.append("*")
-                    var lookups: Int[] = []
-                    var masks: U16[] = []
-                    stageLookups(l.gpos, system, stage, defaults, shaper, &lookups, &masks, &asked, numbered, &engine.work)
-                    // The required feature's first, as HarfBuzz's stage 0.
-                    engine.applyLookups(l.gpos.lookups(system, [], &engine.work))
-                    engine.applyLookups(lookups, masks: masks, asked: asked)
-                } else if vertical {
-                    var lookups = l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "vert"]), &engine.work)
-                    searchVertical(l.gpos, system, &lookups)
-                    engine.applyLookups(lookups)
-                } else {
-                    engine.applyLookups(l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern", "ltra", "ltrm"]), &engine.work))
+                for k in 0..<plan.placing.count {
+                    engine.applyLookups(plan.placing[k])
                 }
             }
-        } else {
-            _ = prepare(&engine.glyphs, shaper, false, needs, backward, shaper == thaiShaper && scriptTag == 0x74686169, gdef, font)
-            if shaper == arabicShaper && scriptTag == 0x61726162 {
-                if let f = arabicFallbackTable(font) {
-                    applyFallback(&engine, f)
-                }
-            } else if isSyllabic(shaper) {
-                syllabicPauses(&engine.glyphs, shaper, indic, font, &engine.work)
-            }
-
-            engine.positions = vertical ? verticalAdvances(engine.glyphs, font, engine.scale) : advances(engine.glyphs, font, engine.scale)
         }
 
         work = engine.work
         // The `kern` table's pairs are across the page.
-        if kernOn && !gposKern && !vertical && font.hasKerning {
-            engine.kernPairs(font, numbered ? setting(layoutTag("kern")) : none)
+        if plan.kernOn && !plan.gposKern && !vertical && font.hasKerning {
+            engine.kernPairs(font, plan.numbered ? setting(layoutTag("kern")) : none)
         }
 
         if !isSyllabic(shaper) && shaper != hangulShaper {
@@ -1125,37 +997,15 @@ public struct OpenTypeShaper: Shaper, Sendable {
             return none
         }
 
-        return arabicFallbackTable(font)
+        return font.arabicForms()
     }
 
-    /// The fallback's lookups applied, as HarfBuzz applies them after
-    /// `rlig`: the forms to the glyphs joining gave them, those turned off
-    /// left out, then the ligatures where `rlig` is on.
-    fn applyFallback(_ engine: inout LayoutEngine, _ table: LayoutTable) {
+    /// The lookups made for Arabic (`planArabic`) applied.
+    fn applyFallback(_ engine: inout LayoutEngine, _ table: LayoutTable, _ stage: PlannedStage) {
         let kept = engine.table
         engine.table = table
         engine.data = table.data
-        var lookups: Int[] = []
-        var masks: U16[] = []
-        var asked: FeatureSetting[][] = []
-        let forms = [("init", featureInitial), ("medi", featureMedial), ("fina", featureFinal), ("isol", featureIsolated)]
-        for (k, form) in forms.enumerated() {
-            if isOn(layoutTag(form.0)) {
-                lookups.append(k)
-                masks.append(mask(of: layoutTag(form.0), arabicShaper))
-                asked.append([setting(layoutTag(form.0), mask: form.1)])
-            }
-        }
-
-        if isOn(layoutTag("rlig")) {
-            lookups.append(contentsOf: [4, 5, 6])
-            masks.append(contentsOf: [0, 0, 0])
-            for _ in 0..<3 {
-                asked.append([setting(layoutTag("rlig"))])
-            }
-        }
-
-        engine.applyLookups(lookups, masks: masks, asked: asked)
+        engine.applyLookups(stage)
         engine.table = kept
         engine.data = kept.data
     }
@@ -1274,7 +1124,6 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// the language system's lookups of the features it asks of the font.
     fn indicPlan(_ script: U32, _ oldSpec: Bool, _ table: LayoutTable, _ system: Int, _ font: Font, _ work: inout Int) -> IndicPlan {
         var plan = IndicPlan(script, oldSpec: oldSpec, font)
-        plan.table = table
         plan.rphf = indicLookups(table, system, "rphf", &work)
         plan.pref = indicLookups(table, system, "pref", &work)
         plan.blwf = indicLookups(table, system, "blwf", &work)
@@ -1285,15 +1134,15 @@ public struct OpenTypeShaper: Shaper, Sendable {
         return plan
     }
 
-    fn indicLookups(_ table: LayoutTable, _ system: Int, _ name: String, _ work: inout Int) -> LayoutLookup[] {
+    /// The subtables of the feature's lookups, one after another.
+    fn indicLookups(_ table: LayoutTable, _ system: Int, _ name: String, _ work: inout Int) -> IndicSubtable[] {
         let tag = layoutTag(name)
         if !isOn(tag) {
             return []
         }
 
         let indices = table.lookups(system, [tag], includingRequired: false, &work)
-        var result: LayoutLookup[] = []
-        result.reserveCapacity(indices.count)
+        var result: IndicSubtable[] = []
         for index in indices {
             if work <= 0 {
                 break
@@ -1301,7 +1150,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
             let lookup = table.lookup(index)
             work -= 1 + lookup.subtables.count
-            result.append(lookup)
+            for s in lookup.subtables {
+                result.append(IndicSubtable(type: lookup.type, at: s))
+            }
         }
 
         return result

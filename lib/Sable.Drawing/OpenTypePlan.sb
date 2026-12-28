@@ -1,0 +1,547 @@
+module Sable.Drawing
+
+import Sable.Concurrency
+
+// What the shaping of a run needs that depends on the font and on the run's
+// script, language, direction and features alone (HarfBuzz's shape plan): the
+// lookups of each stage, in the order they are applied, with their masks and
+// which glyphs each may apply at. It is found once and kept with the font,
+// so that a text of one word costs what its glyphs do. What is charged to
+// the text's `work` is the same whether a plan was kept or is found anew:
+// how a text is shaped does not depend on what was shaped before it.
+
+/// What a font keeps of its shaping: where its layout tables' parts are,
+/// the lookups made for Arabic where it has none (`arabicFallbackTable`),
+/// and the plans of the runs shaped last. A font and its copies have one;
+/// an instance of it, whose features may be others, its own.
+struct ShapingState {
+    var layout: LayoutPlaces? = none
+    var arabic: ArabicForms? = none
+    var plans: ShapingPlan[] = []
+
+    /// How many lookups the plans have.
+    var held: Int = 0
+}
+
+/// The most plans a font keeps, and the most lookups they may have in all:
+/// past either, those before are forgotten.
+let maximumPlans = 32
+let maximumPlannedLookups: Int = 1 << 16
+
+/// Where a font's layout tables' parts are: all of an `OpenTypeLayout` but
+/// the font's bytes, which are not to be shared by way of it. `error` is
+/// what is wrong with their headers, none of the rest then found.
+@immutable
+final class LayoutPlaces {
+    let error: FontError?
+    let substitutions: Int
+    let positioning: Int
+    let gsub: KeptLookups
+    let gpos: KeptLookups
+
+    init(error: FontError?, substitutions: Int, positioning: Int, gsub: KeptLookups, gpos: KeptLookups) {
+        self.error = error
+        self.substitutions = substitutions
+        self.positioning = positioning
+        self.gsub = gsub
+        self.gpos = gpos
+    }
+}
+
+/// The lookups made for Arabic in a font without its forms; none where the
+/// font has no glyphs for them.
+@immutable
+final class ArabicForms {
+    let table: LayoutTable?
+
+    init(_ table: LayoutTable?) {
+        self.table = table
+    }
+}
+
+/// A table's lookups as they are first read: how many it has
+/// (`readableLookups`), those read so far, and the one that each without
+/// subtables is.
+@immutable
+final class KeptLookups {
+    let count: Int
+    let read: Mutex<LayoutLookup?[]>
+    let empty: LayoutLookup = LayoutLookup()
+
+    init(_ data: LayoutBytes) {
+        count = readableLookups(data)
+        read = Mutex(LayoutLookup?[](repeating: none, count: count))
+    }
+}
+
+/// A lookup of a plan: which glyphs it may apply at, and what applying it
+/// takes of the text's work before the first of them.
+struct PlannedLookup {
+    let lookup: LayoutLookup
+    let digest: LayoutDigest
+    let cost: Int
+}
+
+/// Lookups applied together: each with its digest and cost (as
+/// `PlannedLookup` says), its mask (as `stageLookups` says; 0 where there is
+/// none), and what its features ask where one is given a
+/// number or a part of the text (`asked`); and what the shaper does after
+/// them, in the stage's names from "@".
+@immutable
+final class PlannedStage {
+    let lookups: LayoutLookup[]
+    let digests: LayoutDigest[]
+    let costs: Int[]
+    let masks: U16[]
+    let asked: FeatureSetting[][]
+    let pauses: String[]
+
+    /// Whether what `stch` made is recorded after it, and whether the
+    /// lookups made for Arabic follow it.
+    let recordsStretch: Bool
+    let thenFallback: Bool
+
+    init(_ lookups: PlannedLookup[], masks: U16[] = [], asked: FeatureSetting[][] = [], pauses: String[] = [], recordsStretch: Bool = false, thenFallback: Bool = false) {
+        self.lookups = lookups.map { $0.lookup }.toArray()
+        digests = lookups.map { $0.digest }.toArray()
+        costs = lookups.map { $0.cost }.toArray()
+        self.masks = masks
+        self.asked = asked
+        self.pauses = pauses
+        self.recordsStretch = recordsStretch
+        self.thenFallback = thenFallback
+    }
+}
+
+/// What a plan is kept by.
+struct PlanKey {
+    let script: U32
+    let language: String?
+    let features: [Feature: Int]
+    let rightToLeft: Bool
+    let vertical: Bool
+
+    /// Whether it is of a font without layout tables, or taken for one; and
+    /// whether the run has glyphs that some features only apply to, so that
+    /// it is shaped in stages though its script asks for none.
+    let bare: Bool
+    let staged: Bool
+
+    /// Whether it is the shaper's for such a run.
+    fn matches(_ shaper: OpenTypeShaper, _ script: U32, _ rightToLeft: Bool, bare: Bool, staged: Bool) -> Bool {
+        return self.script == script && self.rightToLeft == rightToLeft && vertical == shaper.vertical && self.bare == bare && self.staged == staged
+            && language == shaper.language && features == shaper.features
+    }
+}
+
+/// How the runs of the key are shaped.
+@immutable
+final class ShapingPlan {
+    let key: PlanKey
+
+    /// The shaper of the script in this font (`shaperOf`).
+    let shaper: Int
+
+    /// Whether brackets are drawn by their vertical forms.
+    let verticalForms: Bool
+
+    /// Whether a feature is given a number or a part of the text.
+    let numbered: Bool
+    let kernOn: Bool
+
+    /// Whether GPOS positions the run, whether it has the marks of Hebrew,
+    /// and whether it kerns.
+    let positioning: Bool
+    let gposMarks: Bool
+    let gposKern: Bool
+
+    /// Whether Thai's marks are drawn by the private-use glyphs.
+    let thaiFallback: Bool
+
+    /// Whether GSUB is applied in stages.
+    let staged: Bool
+
+    /// Whether the font has the Universal Shaping Engine's topographical
+    /// forms.
+    let forms: Bool
+    let indic: IndicPlan?
+
+    /// GSUB's stages, then GPOS's.
+    let substituting: PlannedStage[]
+    let placing: PlannedStage[]
+
+    /// The lookups made for Arabic and their table.
+    let arabic: LayoutTable?
+    let arabicStage: PlannedStage?
+
+    /// What finding it took of the text's work, taken for each run of it,
+    /// and how many lookups it has.
+    let cost: Int
+    let count: Int
+
+    init(_ key: PlanKey, _ parts: PlanParts) {
+        self.key = key
+        shaper = parts.shaper
+        verticalForms = parts.verticalForms
+        numbered = parts.numbered
+        kernOn = parts.kernOn
+        positioning = parts.positioning
+        gposMarks = parts.gposMarks
+        gposKern = parts.gposKern
+        thaiFallback = parts.thaiFallback
+        staged = parts.staged
+        forms = parts.forms
+        indic = parts.indic
+        substituting = parts.substituting
+        placing = parts.placing
+        arabic = parts.arabic
+        arabicStage = parts.arabicStage
+        cost = parts.cost
+        count = parts.count
+    }
+}
+
+/// A plan as it is found: what `ShapingPlan` says of each.
+struct PlanParts {
+    var shaper: Int = 0
+    var verticalForms: Bool = false
+    var numbered: Bool = false
+    var kernOn: Bool = false
+    var positioning: Bool = false
+    var gposMarks: Bool = false
+    var gposKern: Bool = false
+    var thaiFallback: Bool = false
+    var staged: Bool = false
+    var forms: Bool = false
+    var indic: IndicPlan? = none
+    var substituting: PlannedStage[] = []
+    var placing: PlannedStage[] = []
+    var arabic: LayoutTable? = none
+    var arabicStage: PlannedStage? = none
+    var cost: Int = 0
+
+    /// What is left of what it may take: at none, it has no more lookups.
+    var left: Int = shapingWork(0)
+
+    /// How many lookups it has.
+    var count: Int {
+        get {
+            var count = arabicStage?.lookups.count ?? 0
+            for stage in substituting {
+                count += stage.lookups.count
+            }
+
+            for stage in placing {
+                count += stage.lookups.count
+            }
+
+            return count
+        }
+    }
+
+    /// The table's lookups of the indices, as far as there is work left to
+    /// read their coverages.
+    mutating fn planned(_ table: LayoutTable, _ indices: Int[:]) -> PlannedLookup[] {
+        var result: PlannedLookup[] = []
+        result.reserveCapacity(indices.count)
+        for index in indices {
+            let one = table.planned(index)
+            left -= one.cost
+            if left <= 0 {
+                break
+            }
+
+            result.append(one)
+        }
+
+        return result
+    }
+}
+
+extension Font {
+    /// Where its layout tables' parts are, found the first time they are
+    /// asked for.
+    fn layoutPlaces() -> LayoutPlaces {
+        if let kept = shaping.withLock({ $0.layout }) {
+            return kept
+        }
+
+        let found = findLayoutPlaces()
+        return shaping.withLock {
+            if let first = $0.layout {
+                return first
+            }
+
+            $0.layout = found
+            return found
+        }
+    }
+
+    /// The lookups made for Arabic, once for the font.
+    fn arabicForms() -> LayoutTable? {
+        if let kept = shaping.withLock({ $0.arabic }) {
+            return kept.table
+        }
+
+        let made = ArabicForms(arabicFallbackTable(self))
+        shaping.withLock { $0.arabic = made }
+        return made.table
+    }
+}
+
+extension OpenTypeShaper {
+    /// The plan for a run of the script in the font: the one it keeps, or
+    /// one found now, and kept unless it is for parts of a text (`ranges`).
+    fn plan(_ script: U32, _ rightToLeft: Bool, _ layout: OpenTypeLayout?, _ font: Font, staged: Bool) -> ShapingPlan {
+        let bare = layout == none
+        if ranges.isEmpty, let kept = keptPlan(script, rightToLeft, font, bare: bare, staged: staged) {
+            return kept
+        }
+
+        let key = PlanKey(script: script, language: language, features: features, rightToLeft: rightToLeft, vertical: vertical, bare: bare, staged: staged)
+        let made = ShapingPlan(key, planParts(script, rightToLeft, layout, font, staged: staged))
+        if !ranges.isEmpty {
+            return made
+        }
+
+        let count = made.count
+        font.shaping.withLock {
+            if $0.plans.count >= maximumPlans || $0.held + count > maximumPlannedLookups {
+                $0.plans.removeAll()
+                $0.held = 0
+            }
+
+            $0.plans.append(made)
+            $0.held += count
+        }
+
+        return made
+    }
+
+    /// The plan the font keeps for such a run.
+    fn keptPlan(_ script: U32, _ rightToLeft: Bool, _ font: Font, bare: Bool, staged: Bool) -> ShapingPlan? {
+        return font.shaping.withLock {
+            for k in 0..<$0.plans.count {
+                if $0.plans[k].key.matches(self, script, rightToLeft, bare: bare, staged: staged) {
+                    return $0.plans[k]
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// How a run of the script is shaped in the font: its shaper, the
+    /// lookups it asks of GSUB and GPOS and what it does between them.
+    fn planParts(_ scriptTag: U32, _ rightToLeft: Bool, _ layout: OpenTypeLayout?, _ font: Font, staged: Bool) -> PlanParts {
+        var plan = PlanParts()
+        var shaper = shaperOf(scriptTag)
+        if (shaper == myanmarShaper || shaper == universalShaper), let l = layout, l.hasSubstitutions {
+            // Myanmar's and the Universal Shaping Engine's are for a font
+            // made for the script; one made for no script (or `mymr`,
+            // before `mym2`) is shaped as any.
+            let g = l.gsub
+            if !g.hasScript(scriptTag) && ((shaper == myanmarShaper && g.hasScript(0x6D796D72)) || g.hasScript(0x44464C54) || (!g.hasScript(0x64666C74) && g.hasScript(0x6C61746E))) {
+                shaper = defaultShaper
+            }
+        }
+
+        // The Indic shaper follows the second specification of the script
+        // (`dev2`) or the first (`deva`, or where the font has neither);
+        // the third (`dev3`) is the Universal Shaping Engine's.
+        var oldSpec = true
+        if shaper == indicShaper, let l = layout, l.hasSubstitutions {
+            let g = l.gsub
+            let chosen = layoutScript(g, scriptTag)
+            if g.hasScript(chosen) {
+                oldSpec = (chosen & 0xFF) != 0x32
+                if (chosen & 0xFF) == 0x33 {
+                    shaper = universalShaper
+                }
+            } else if g.hasScript(0x44464C54) || (!g.hasScript(0x64666C74) && g.hasScript(0x6C61746E)) {
+                shaper = defaultShaper
+            }
+        }
+
+        plan.shaper = shaper
+        plan.indic = shaper == indicShaper ? IndicPlan(scriptTag, oldSpec: oldSpec, font) : none
+        plan.verticalForms = vertical && !hasVertical(layout)
+        plan.numbered = !(features.isEmpty && ranges.isEmpty) && isNumbered()
+        plan.kernOn = isOn(layoutTag("kern"))
+        // Thai is drawn by the private-use glyphs of older fonts where the
+        // font's GSUB has no Thai.
+        plan.thaiFallback = shaper == thaiShaper && scriptTag == 0x74686169
+        plan.staged = staged || plan.numbered || rightToLeft || shaper == arabicShaper || isSyllabic(shaper)
+        let arabic = shaper == arabicShaper && scriptTag == 0x61726162
+        guard let l = layout else {
+            if arabic {
+                planArabic(&plan, font.arabicForms())
+            }
+
+            return plan
+        }
+
+        let languageTags = language == none ? [] : openTypeLanguages(language!)
+        if l.hasSubstitutions && l.gsub.hasScript(scriptTag) {
+            plan.thaiFallback = false
+        }
+
+        // The Hebrew shaper positions with GPOS only a font that has
+        // Hebrew's script in it.
+        plan.positioning = l.hasPositioning && (shaper != hebrewShaper || l.gpos.hasScript(scriptTag))
+        if plan.positioning && shaper == hebrewShaper {
+            // Whether marks are GPOS's, which decides the compositions.
+            let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTags)
+            plan.gposMarks = l.gpos.hasFeature(layoutTag("mark"), in: system)
+        }
+
+        if l.hasSubstitutions {
+            let system = l.gsub.languageSystem(l.gsub.script(layoutScript(l.gsub, scriptTag)), languageTags)
+            planSubstitutions(&plan, l.gsub, system, scriptTag, rightToLeft, oldSpec, font)
+            if arabic && !hasJoiningForms(l.gsub, system) {
+                planArabic(&plan, arabicFallback(l, scriptTag, languageTags, font))
+            }
+        } else if arabic {
+            planArabic(&plan, arabicFallback(l, scriptTag, languageTags, font))
+        }
+
+        if plan.positioning {
+            planPositioning(&plan, l.gpos, l.gpos.languageSystem(l.gpos.script(layoutScript(l.gpos, scriptTag)), languageTags), rightToLeft)
+        }
+
+        return plan
+    }
+
+    /// GSUB's lookups for the run: those of `rvrn` and the required feature,
+    /// then its stages', or all of the defaults' together.
+    fn planSubstitutions(_ plan: inout PlanParts, _ table: LayoutTable, _ system: Int, _ scriptTag: U32, _ rightToLeft: Bool, _ oldSpec: Bool, _ font: Font) {
+        let shaper = plan.shaper
+        let budget = shapingWork(0)
+        var work = budget
+        plan.substituting.append(PlannedStage(plan.planned(table, table.lookups(system, wanted(["rvrn"], others: false), &work))))
+        if shaper == indicShaper {
+            plan.indic = indicPlan(scriptTag, oldSpec, table, system, font, &work)
+        }
+
+        if plan.staged {
+            var stages = substitutionStages(shaper, rightToLeft, scriptTag, table, system)
+            if vertical {
+                stages = verticalStages(stages, shaper, scriptTag)
+            }
+
+            var defaults: U32[] = []
+            for stage in stages {
+                for name in stage {
+                    if !name.hasPrefix("@") {
+                        defaults.append(stageTag(name))
+                    }
+                }
+            }
+
+            // What `stch` makes is recorded after the first stage, where
+            // the font has it.
+            var stretching = shaper == arabicShaper && !joinsAsUniversal(scriptTag) && table.hasFeature(0x73746368, in: system) && isOn(layoutTag("stch"))
+            if shaper == universalShaper {
+                for tag in ["isol", "init", "medi", "fina"] {
+                    plan.forms = plan.forms || table.hasFeature(layoutTag(tag), in: system)
+                }
+            }
+
+            for names in stages {
+                // Arabic's forms fall back on the presentation forms after
+                // `rlig`.
+                plan.substituting.append(planStage(&plan, table, system, names, defaults, recordsStretch: stretching, thenFallback: names[0] == "!rlig", &work))
+                stretching = false
+            }
+        } else {
+            // Hangul has no `calt`.
+            let across = shaper == hangulShaper ? ["ccmp", "locl", "rlig", "clig", "liga", "rclt", "ltra", "ltrm", "rand"] : ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]
+            var lookups = table.lookups(system, wanted(vertical ? ["ccmp", "locl", "rlig", "rand", "vert"] : across), includingRequired: false, &work)
+            if vertical {
+                searchVertical(table, system, &lookups)
+            }
+
+            var masks: U16[] = []
+            if features[Feature("rand")] == none {
+                // `rand` as the shaper turns it on picks at random.
+                let randoms = table.lookups(system, [layoutTag("rand")], includingRequired: false, &work)
+                if !randoms.isEmpty {
+                    for index in lookups {
+                        masks.append(randoms.contains(element: index) ? featureRandom : 0)
+                    }
+                }
+            }
+
+            plan.substituting.append(PlannedStage(plan.planned(table, lookups), masks: masks))
+        }
+
+        plan.cost += budget - work
+    }
+
+    /// GPOS's lookups for the run, those of the required feature first, as
+    /// HarfBuzz's stage 0, where it is shaped in stages.
+    fn planPositioning(_ plan: inout PlanParts, _ table: LayoutTable, _ system: Int, _ rightToLeft: Bool) {
+        let budget = shapingWork(0)
+        var work = budget
+        plan.gposKern = table.hasFeature(layoutTag("kern"))
+        if plan.staged {
+            var names = vertical ? [] : (rightToLeft ? ["rtla", "rtlm"] : ["ltra", "ltrm"])
+            names.append(contentsOf: vertical ? ["abvm", "blwm", "mark", "mkmk", "vert"] : ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern"])
+            let defaults = names.map { layoutTag($0) }.toArray()
+            names.append("*")
+            let stage = planStage(&plan, table, system, names, defaults, &work)
+            plan.placing.append(PlannedStage(plan.planned(table, table.lookups(system, [], &work))))
+            plan.placing.append(stage)
+        } else {
+            let tags = wanted(vertical ? ["abvm", "blwm", "mark", "mkmk", "vert"] : ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern", "ltra", "ltrm"])
+            var lookups = table.lookups(system, tags, &work)
+            if vertical {
+                searchVertical(table, system, &lookups)
+            }
+
+            plan.placing.append(PlannedStage(plan.planned(table, lookups)))
+        }
+
+        plan.cost += budget - work
+    }
+
+    /// The lookups, masks and settings of a stage of the features named
+    /// (`stageLookups`), and what the shaper does after it.
+    fn planStage(_ plan: inout PlanParts, _ table: LayoutTable, _ system: Int, _ names: String[:], _ defaults: U32[:], recordsStretch: Bool = false, thenFallback: Bool = false, _ work: inout Int) -> PlannedStage {
+        var lookups: Int[] = []
+        var masks: U16[] = []
+        var asked: FeatureSetting[][] = []
+        stageLookups(table, system, names, defaults, plan.shaper, &lookups, &masks, &asked, plan.numbered, &work)
+        let pauses = names.filter { $0.hasPrefix("@") }.toArray()
+        return PlannedStage(plan.planned(table, lookups), masks: masks, asked: asked, pauses: pauses, recordsStretch: recordsStretch, thenFallback: thenFallback)
+    }
+
+    /// The lookups made for Arabic, as HarfBuzz applies them after `rlig`:
+    /// the forms to the glyphs joining gave them, those turned off left out,
+    /// then the ligatures where `rlig` is on.
+    fn planArabic(_ plan: inout PlanParts, _ table: LayoutTable?) {
+        guard let t = table else { return }
+        var lookups: Int[] = []
+        var masks: U16[] = []
+        var asked: FeatureSetting[][] = []
+        let forms = [("init", featureInitial), ("medi", featureMedial), ("fina", featureFinal), ("isol", featureIsolated)]
+        for (k, form) in forms.enumerated() {
+            if isOn(layoutTag(form.0)) {
+                lookups.append(k)
+                masks.append(mask(of: layoutTag(form.0), arabicShaper))
+                asked.append([setting(layoutTag(form.0), mask: form.1)])
+            }
+        }
+
+        if isOn(layoutTag("rlig")) {
+            lookups.append(contentsOf: [4, 5, 6])
+            masks.append(contentsOf: [0, 0, 0])
+            for _ in 0..<3 {
+                asked.append([setting(layoutTag("rlig"))])
+            }
+        }
+
+        plan.arabic = t
+        plan.arabicStage = PlannedStage(plan.planned(t, lookups), masks: masks, asked: asked)
+    }
+}

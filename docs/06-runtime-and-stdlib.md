@@ -7479,6 +7479,17 @@ What holds it together:
   `RawPtr`. Making a pointer is safe and using it is `unsafe`, and giving one
   to C is using it (S3225). A `CStr` safe code may read, so the closure lent
   one lets it go nowhere else (S3227, docs/02 §2.7).
+- **A field has an address and an offset**, both of a `FieldPath`, which a key
+  path written to a stored field is (#6504): `output.pointer(to:
+  \.events.frame)` is C's `&output->events.frame`, and
+  `MemoryLayout<wlr_output>.offset(of: \.events.frame)` its `offsetof`. The
+  offset is a constant of the layout the type has on the target, a struct of
+  `sable bindgen`'s as C has it, and nothing is read or made to find it. The
+  path goes through fields of structs and elements of tuples; what has no
+  address of its own — a computed or lazy property, a bit-field of a bound
+  struct, a weak reference, a field of a class or of a `@packed` struct — is an
+  error (S3682). A bound union's members are computed, all of them at its
+  start: `p.pointer(to: \.value).cast(to: F64.self)`.
 - **A function value is C's function and back.** `cFunction(f)` is the address
   of an entry of C's convention over `f`, which captures nothing (S3226): one
   in a program, whichever units and parts of units ask for it, as the linker

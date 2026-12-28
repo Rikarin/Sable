@@ -2578,6 +2578,15 @@ it leads to is optional, `KeyPath<T, V>` and `KeyPath<T, V?>`, it is passed to
 the one it fits. There are no key paths through subscripts, nor to the value
 itself.
 
+Where a `FieldPath<Output, Signal>` is wanted, `\.events.frame` is where that
+field is in the struct, a constant known as the program is compiled:
+`pointer.pointer(to: \.events.frame)` is the field's address and
+`MemoryLayout<Output>.offset(of: \.events.frame)` its offset in bytes. It goes
+by `.` alone, through stored fields of structs and elements of tuples. What has
+no address of its own is an error (S3682): a computed or lazy property, a weak
+or unowned reference, a field of a class or of a `@packed` struct, what an
+optional holds.
+
 ### Metatypes
 
 `T.self` is the type `T` as a value. Any type may be written this way, not

@@ -167,6 +167,9 @@ fn anEntryNotSaidToBeLargeIsNot() throws {
     }
 
     expectThrows(saying: "a zip entry of 4 GiB or more, which was not said to be large") { _ = try small.write(zeros) }
+    // Its bytes are in what compresses it: it is not ended as if they were not.
+    expectThrows(saying: brokenOff) { try small.end() }
+    expectThrows(saying: brokenOff) { try small.finish() }
 }
 
 /// Two entries, for a test to damage.
@@ -662,5 +665,134 @@ fn aMemoryStreamOrAFileIsReadAsAnyStream(temp: TemporaryFiles) throws {
     }
     expectThrows(saying: "the zip archive is corrupt: it has no end record") {
         _ = try ZipArchive(MemoryStream())
+    }
+}
+
+/// Bytes kept, but where the write it is told of fails, of which it takes the
+/// half; the writes are counted from 1.
+final class FlakyWriter: Writer {
+    var bytes: U8[] = []
+    var writes: Int = 0
+    var failing: Int = 0
+    var failsToFlush: Bool = false
+
+    fn take(_ given: U8[:]) throws(IoError) {
+        writes += 1
+        if writes == failing {
+            bytes.append(contentsOf: given[..<(given.count / 2)])
+            throw .UnexpectedEof
+        }
+
+        bytes.append(contentsOf: given)
+    }
+
+    fn write(_ given: U8[:]) throws(IoError) {
+        try self.take(given)
+    }
+
+    fn flush() throws(IoError) {
+        if failsToFlush {
+            failsToFlush = false
+            throw .UnexpectedEof
+        }
+    }
+}
+
+/// The same, written to by a task.
+final class AsyncFlakyWriter: AsyncWriter {
+    let sink: FlakyWriter = FlakyWriter()
+
+    fn write(_ given: U8[:]) async throws(IoError) {
+        try sink.take(given)
+    }
+}
+
+let brokenOff: String = "the zip archive is broken off: what was written of it before failed"
+
+// The write that fails, of add, begin, write, end and finish (#3745).
+@test(arguments: [1, 2, 3, 4, 5])
+fn anArchiveWhoseWriteFailedIsBrokenOff(_ failing: Int) throws {
+    let sink = FlakyWriter()
+    sink.failing = failing
+    let writer = ZipWriter(sink)
+    let steps = [
+        { () throws(IoError) in try writer.add("a", "hello".utf8Bytes()) },
+        { () throws(IoError) in try writer.begin("b") },
+        { () throws(IoError) in try writer.write([1, 2, 3]) },
+        { () throws(IoError) in try writer.end() },
+        { () throws(IoError) in try writer.finish() }
+    ]
+    for step in steps[..<(failing - 1)] {
+        try step()
+    }
+
+    expect(problem { try steps[failing - 1]() } == "the stream ended before what was needed")
+    var reader = MemoryStream([1])
+    let count = sink.bytes.count
+    for step in steps {
+        expectThrows(saying: brokenOff) { try step() }
+    }
+
+    expectThrows(saying: brokenOff) { try writer.addDirectory("d") }
+    expectThrows(saying: brokenOff) { try writer.addSymlink("s", to: "a") }
+    expectThrows(saying: brokenOff) { try writer.add("r", reading: &reader) }
+    expect(sink.bytes.count == count)
+}
+
+@test
+fn anArchiveWhoseFlushFailedIsNotFinished() throws {
+    let sink = FlakyWriter()
+    sink.failsToFlush = true
+    let writer = ZipWriter(sink)
+    try writer.add("a", [1])
+    expectThrows(saying: "the stream ended before what was needed") { try writer.finish() }
+    expectThrows(saying: brokenOff) { try writer.finish() }
+}
+
+@test(arguments: [1, 2, 3, 4, 5])
+fn anArchiveWhoseAsyncWriteFailedIsBrokenOff(_ failing: Int) async throws {
+    let sink = AsyncFlakyWriter()
+    sink.sink.failing = failing
+    let writer = AsyncZipWriter(sink)
+    var said: String[] = []
+    var step = 0
+    while step < 10 {
+        do {
+            match step % 5 {
+                case 0 => { try await writer.add("a", "hello".utf8Bytes()) }
+                case 1 => { try await writer.begin("b") }
+                case 2 => { try await writer.write([1, 2, 3]) }
+                case 3 => { try await writer.end() }
+                case _ => { try await writer.finish() }
+            }
+
+            said.append("")
+        } catch {
+            said.append(error.description())
+        }
+
+        step += 1
+        if step == failing {
+            step = 5
+        }
+    }
+
+    var expected = String[](repeating: "", count: failing - 1)
+    expected.append("the stream ended before what was needed")
+    expected.append(contentsOf: String[](repeating: brokenOff, count: 5))
+    expect(said == expected)
+    let source = Pipe()
+    await source.writer.complete()
+    expect(await problemAsync { try await writer.add("r", reading: source.reader) } == brokenOff)
+    expect(await problemAsync { try await writer.addDirectory("d") } == brokenOff)
+}
+
+/// What is wrong with what an async closure does, as its error says it.
+fn problemAsync(_ body: async () throws(IoError) -> ()) async -> String {
+    do {
+        try await body()
+        return "nothing"
+    } catch {
+        return error.description()
     }
 }

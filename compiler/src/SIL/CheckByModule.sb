@@ -37,6 +37,11 @@ extension SilGen {
     /// done with them.
     public static fn checkByModule(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, program given: SilProgram? = none)
         -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?)? {
+        let started = compilation.phaseStart()
+        defer {
+            compilation.phaseEnd("sil: modules", started, apart: true)
+        }
+
         let (modules, cyclic) = SilGen.modulesInOrder(compilation, onDemand)
         if modules.count < 2 {
             return none
@@ -47,18 +52,17 @@ extension SilGen {
         // What an earlier check found of its files', and what a module
         // before found of the library's functions it reached: neither is
         // lowered again, the latter in each module that reaches it.
-        var kept = before?.files ?? Set()
+        // Added to by each module, and not the caller's, who may check the
+        // whole against it yet.
+        let found = CheckedFunctions(adding: before)
         if let picked = onDemand {
             for tree in compilation.syntaxTrees {
                 if picked(tree) {
-                    kept.insert(tree)
+                    found.files.insert(tree)
                 }
             }
         }
 
-        // Added to by each module, and not the caller's, who may check the
-        // whole against it yet.
-        let found = CheckedFunctions(adding: before)
         var order: Int[] = []
         for i in 0..<modules.count {
             order.append(i)
@@ -76,7 +80,7 @@ extension SilGen {
             // The last orders the globals, as the whole does.
             unit.setsUpGlobals = at == order.count
             // Its own files' functions are lowered anew, a second time too.
-            found.files = kept.subtracting(owned)
+            let known = modules[index].filter { found.files.remove($0) }
             let (said, lowered) = SilGen.check(compilation, onDemand: onDemand, before: found, jobs: jobs, unit: unit, program: program)
             if lowered != none {
                 // An instance of one of its generic functions that a module
@@ -86,7 +90,9 @@ extension SilGen {
                 // call here or where it keeps it (RootChecker.reportKept),
                 // an error, after which what this module lowered is lowered
                 // again where reached ('refuse'), to be said at each call.
-                kept.formUnion(owned)
+                found.files.formUnion(owned)
+            } else {
+                found.files.formUnion(Set(known))
             }
 
             // What is not an error, a check does not say.

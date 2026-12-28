@@ -41,6 +41,11 @@ struct GlobalReferences {
     var called: BoundClosure[] = []
     var closures: BoundClosure[] = []
     var named: FunctionSymbol[] = []
+
+    /// What the types of its values may run, as 'maybe', and those of what
+    /// it names, as 'named'.
+    var looks: TypeLook[] = []
+    var namedLooks: TypeLook[] = []
     var callsUnknown: Bool = false
 
     /// The functions it makes a value of, which something may call.
@@ -429,24 +434,37 @@ extension SilGen {
             return known
         }
 
-        guard let candidates = types.members[key] else {
+        types.standingFor[member] = (key: key, parameters: parameters)
+
+        guard types.members[key] != none else {
             return []
         }
 
-        var found: FunctionSymbol[] = []
-        for candidate in candidates {
-            guard candidate !== member, candidate.parameters.count == parameters || candidate.functionKind == .Initializer, let owner = SilGen.owner(candidate)?.originalDefinition else {
-                continue
+        // Of the types that may have one, not of every type that has a
+        // member of the name; and what protocols' extensions give.
+        let byOwner = types.owned[key] ?? [:]
+        var candidates: FunctionSymbol[] = []
+        if let wanted = requirement {
+            for each in typesConforming(to: wanted.originalDefinition) {
+                candidates.append(contentsOf: byOwner[each] ?? [])
             }
-
-            if let wanted = requirement {
-                if SilGen.isA(owner, wanted) {
-                    found.append(candidate)
-                }
-            } else if let base = overridden, owner !== base, SilGen.supertypeOf(owner, base) != none {
-                found.append(candidate)
+        } else if let base = overridden {
+            for each in typesBelow(base) {
+                candidates.append(contentsOf: byOwner[each] ?? [])
             }
         }
+
+        for others in [types.given[key], types.ofLibrary[key]] {
+            for each in others ?? [] {
+                let owner = SilGen.owner(each)!.originalDefinition
+                if requirement.map({ SilGen.isA(owner, $0) }) ?? (owner !== overridden! && SilGen.supertypeOf(owner, overridden!) != none) {
+                    candidates.append(each)
+                }
+            }
+        }
+
+        silModule.lookedForOrder += candidates.count
+        let found = candidates.filter { $0 !== member && ($0.parameters.count == parameters || $0.functionKind == .Initializer) }
 
         types.standingIn[member] = found
         return found
@@ -680,7 +698,8 @@ extension SilGen {
         if isRequirement && candidates.count == 1 {
             found.functions.append(candidates[0])
         } else {
-            found.maybe.append(contentsOf: candidates)
+            // Each may have many, and be called in many places.
+            found.looks.append(TypeLook(.Replaces, [member]))
         }
     }
 
@@ -859,6 +878,7 @@ extension SilGen {
                 runs(.Function(reference), &called)
                 found.named.append(contentsOf: called.functions)
                 found.named.append(contentsOf: called.maybe)
+                found.namedLooks.append(contentsOf: called.looks)
             } else if let binary = node as? BoundBinaryOperator {
                 if let method = binary.method {
                     calls(method, binary.owners, none, [binary.left, binary.right], binary.type, &found)
@@ -884,6 +904,8 @@ extension SilGen {
         // One may be found many times over.
         var seen = Set<FunctionSymbol>()
         found.maybe = found.maybe.filter({ seen.insert($0) })
+        var looked = Set<TypeLook>()
+        found.looks = found.looks.filter({ looked.insert($0) })
         return found
     }
 

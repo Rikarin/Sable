@@ -2606,6 +2606,57 @@ links. A build checks and lowers a unit at a time already (#1228).
   so that is not done. It would take two modules made of it, the lowering
   and the passes.
 
+### A check that grew faster than its program (#6544)
+
+A check of a package of 1,261 modules and 825,000 lines, its generated ones
+among them, took 902 s with `-j 2`, 733 of them in `sil checks` and 695 of
+those in no line of `--timings`. `sil checks` is now the sum of its lines:
+`sil: declarations` (what a module takes of the program's, or gathers),
+`sil: lowering`, `sil: moves`, `sil: globals` (their order, set up and
+ended), `sil: tables` (the classes' and what lowering puts right after),
+`sil: root summaries`, `sil: roots`, `sil: constants`, `sil: bodies bound`
+(those bound on the way) and `sil: modules` (the rest: sorting the modules
+and letting go of each one's SIL). Each is without what is timed inside it
+(`Compilation.phaseEnd`, `apart`).
+
+A profile then found, the largest first:
+
+- **The order of the globals' ends looked at every type of the program for
+  each expression of it.** The last module follows all that a value may run
+  as it goes, is written out or is asked by the library, and for a value of
+  an `any P`, or of a class with subclasses, searched the whole program for
+  the types it may be: 86% of the phase. What a type may run is a code of its
+  own now, as a function's body is (`TypeLook`, SilGenGlobalOrderRuns.sb),
+  worked out once and led to by every value of the type, so the walk of what
+  is reached is as long as the program (`SilModule.lookedForOrder`).
+- **Every module asked of every global of the program whether it is a
+  constant as it is written.** It is asked once for all of them.
+- **Every module gathered the program's types and their members** to end its
+  own globals, for one table that has nothing of them.
+- **A cast, a box or an opened call had the tables and describers of every
+  type that conforms made in each module** (`SilGenServed.sb`, docs/05 §5.4,
+  "A check's SIL, a module at a time").
+
+Measured on Windows (24 cores, 32 GB, the machine shared), release builds,
+`sable -j 2 check --timings` with nothing kept; the diagnostics were the same
+bytes before and after. The package of `n` modules is generated: in each a
+protocol, a class with a `deinit` that calls a closure, one that derives from
+it, two globals and eight functions with values of these. Seconds:
+
+| | `sil checks` before | after | the check before | after |
+|---|---:|---:|---:|---:|
+| 1,261 modules, 130,882 bodies | 733.0 | 141.5 | 901.6 | 273.3 |
+| `compiler/`, 58,125 bodies | 136.8 | 61.4 | 215.1 | 138.5 |
+| generated, 200 modules | 5.5 | 1.1 | | |
+| generated, 400 modules | 20.0 | 2.3 | | |
+| generated, 800 modules | 74.4 | 5.6 | | |
+
+That is 1.08 ms of `sil checks` a body for the package and 1.06 for
+`compiler/`, and 0.33 and 0.31 ms of the check a line. The peak memory is as
+it was (6,776 MB and 4,264 MB). `compiler/tests/SIL/GlobalOrderTests.sb` and
+`CheckWorkTests.sb` hold what is looked at and made for a generated program
+of 10, 20 and 40 modules to so much a module.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

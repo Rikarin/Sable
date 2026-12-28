@@ -1126,7 +1126,12 @@ and why), there is no template, and the unit registers that instead
 (`sable_register_untemplated`): the instance's record of the conformance,
 which the generic type declares, is then not answered for, by `isSubtype`, by
 a cast or by a constraint, rather than found to have no table once called
-through (#1759).
+through (#1759). Of an array, a slice or an optional, each unit makes the
+tables of those it names that a box may hold: what it boxes, or gives the
+metadata of, and what such a value is made of. One that is only the type of a
+local, a field or a result has none, as no cast ever meets it. The unit the
+program starts in makes those of what the units not told so box; a cast of one
+that has none, made as the program runs, is a trap that says so (#6537).
 
 Inside such code, a type made of a type parameter as a value — `T[].self`,
 `T?.self`, `(T, Int).self`, `Box<T>.self` — is its metadata made at run

@@ -643,7 +643,9 @@ void sable_register_template(const char *name, const SableWitnessTable *table, c
 // The conformances of generic types that no template serves, by the generic
 // type's name: code compiled once cannot run their witnesses, so an instance
 // made at run time, which has a record of what its declaration says, does
-// not conform (#1759). Few, and asked only where a record names no table.
+// not conform (#1759). An array, a slice or an optional is named by its kind,
+// as a template's is (is_instance_of), and one that no unit made a table of
+// is a trap (#6537). Few, and asked only where a record names no table.
 typedef struct SableUntemplatedRecord {
     int64_t image;
     const char *name;
@@ -852,6 +854,36 @@ static bool is_cast_name(const SableProtocol *protocol) {
     return protocol_name(protocol) != NULL && strstr(protocol_name(protocol), "$cast$") != NULL;
 }
 
+// Whether the generic type the type is an instance of is registered as one
+// whose conformance to the protocol no template serves.
+static bool is_untemplated(const SableTypeMetadata *type, const SableProtocol *protocol) {
+    bool found = false;
+    registry_enter();
+    int64_t count;
+    const SableUntemplatedRecord *all = registry_read(&untemplated, &count);
+    for (int64_t i = 0; i < count && !found; i++) {
+        found = same_protocol(all[i].protocol, protocol) && is_instance_of(type, all[i].name, all[i].length);
+    }
+
+    registry_leave();
+    return found;
+}
+
+// An array, a slice or an optional made as the program runs, which conforms by
+// code that is not compiled once: no table can be found, and to answer that it
+// does not conform would be wrong (#6537).
+SABLE_SLOW static void refuse_untemplated(const SableTypeMetadata *type, const SableProtocol *protocol) {
+    if (!is_untemplated(type, protocol)) {
+        return;
+    }
+
+    char message[512];
+    snprintf(message, sizeof message, "'%s' conforms to '%s' by code that cannot be compiled once for every type, and the program names no '%s' to compile it for",
+             type_name_of(type) == NULL ? "?" : type_name_of(type), protocol_name(protocol) == NULL ? "?" : protocol_name(protocol),
+             type_name_of(type) == NULL ? "?" : type_name_of(type));
+    sable_trap(message);
+}
+
 // The witness table of the type's conformance to the protocol — its own,
 // or for a class a superclass's — or null: what 'e as? any Q' builds the
 // existential from.
@@ -869,7 +901,8 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
         }
 
         registry_enter();
-        conforms = conforms || structural_conformance(type, protocol) != NULL;
+        bool by_kind = !conforms && structural_conformance(type, protocol) != NULL;
+        conforms = conforms || by_kind;
         const SableWitnessTable *table = registered_table(type, protocol);
         if (table == NULL && type->argument_count > 0 && type_name_of(type) != NULL) {
             table = conforms ? template_table(type, protocol) : NULL;
@@ -884,24 +917,13 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
         if (table != NULL) {
             return table;
         }
+
+        if (by_kind) {
+            refuse_untemplated(type, protocol);
+        }
     }
 
     return NULL;
-}
-
-// Whether the generic type the type is an instance of is registered as one
-// whose conformance to the protocol no template serves.
-static bool is_untemplated(const SableTypeMetadata *type, const SableProtocol *protocol) {
-    bool found = false;
-    registry_enter();
-    int64_t count;
-    const SableUntemplatedRecord *all = registry_read(&untemplated, &count);
-    for (int64_t i = 0; i < count && !found; i++) {
-        found = same_protocol(all[i].protocol, protocol) && is_instance_of(type, all[i].name, all[i].length);
-    }
-
-    registry_leave();
-    return found;
 }
 
 // Whether the type conforms to the protocol, so that its requirements can be

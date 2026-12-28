@@ -134,6 +134,7 @@ extension SilGen {
         while changed {
             changed = silModule.unit != none && lowerProgramInstances()
             changed = instanceTables() || changed
+            changed = heldTables() || changed
             changed = tabledForOthers() || changed
             changed = arrayTables() || changed
             changed = castTables() || changed
@@ -379,6 +380,47 @@ extension SilGen {
         return taken
     }
 
+    /// The types a cast made anywhere may find in an existential, of those
+    /// this code names: what it has a box of, or gives the metadata of to
+    /// code that may box a value, and what such a value holds — an array's
+    /// elements and its slices, an optional's value, a tuple's elements, a
+    /// type's arguments. A type that is only a local's, a field's or a
+    /// result's is in no box (#6537).
+    fn typesHeld() -> Set<SilType> {
+        var held = Set<SilType>()
+        var left: SilType[] = []
+        for type in silModule.types {
+            if let box = type as? ClassType, let superclass = box.superclass, superclass.name == "any$box", let described = box.typeArguments.first {
+                left.append(described)
+            }
+        }
+
+        for type in metadataTaken() {
+            left.append(type)
+        }
+
+        while let type = left.popLast() {
+            if SilType.mentionsOpaque(type) || !held.insert(type) {
+                continue
+            }
+
+            if let element = ArrayType.elementOf(type) {
+                left.append(element)
+                if !(type is SliceType) {
+                    left.append(SliceType(element))
+                }
+            } else if let optional = FunctionLowering.optionalOf(type) {
+                left.append(optional.payload)
+            } else if let tuple = type as? TupleType {
+                left.append(contentsOf: tuple.componentTypes)
+            } else if let nominal = type as? NominalType {
+                left.append(contentsOf: nominal.typeArguments)
+            }
+        }
+
+        return held
+    }
+
     /// Whether a requirement says what an argument is, not what it conforms
     /// to.
     static fn pins(_ requirement: ArgumentRequirement<SilType>) -> Bool {
@@ -499,6 +541,25 @@ extension SilGen {
         if SilGen.isTabledProtocol(protocolType) && !SilGen.isMarker(protocolType) && protocolType.typeParameters.isEmpty
             && definition.extendedOptional == none && definition.extendedArray == none {
             silModule.untemplated.append((type: typeName, protocolName: protocolName))
+        }
+    }
+
+    /// Records that no template serves the conformance of an array, a slice
+    /// or an optional, where they conform: the units make the tables of those
+    /// they name that a box may hold (heldTables, #6537). Of all three as
+    /// one, as what a unit names of them is said. The runtime is told of each
+    /// kind: a cast of one with no table, made as the program runs, is a trap
+    /// that says so.
+    fn noteUntemplatedStructural(_ type: TypeSymbol, _ protocolType: NamedTypeSymbol) {
+        if type is OptionalTypeSymbol && !optionalsConform(protocolType) {
+            return
+        }
+
+        let protocolName = SilGen.qualifiedName(protocolType)
+        untemplated.insert(SilGen.templateKey(SilUnitInfo.structural, protocolName))
+        if !SilGen.isMarker(protocolType), let family = SilGen.familyOf(type) {
+            let kind = family == "slice" ? "[:]" : family == "array" ? "[]" : "?"
+            silModule.untemplated.append((type: kind, protocolName: protocolName))
         }
     }
 
@@ -659,6 +720,10 @@ extension SilGen {
         structuralAsked[key] = true
         let has = makeStructuralTemplate(type, kind, protocolType)
         structuralAsked[key] = has
+        if !has {
+            noteUntemplatedStructural(type, protocolType)
+        }
+
         return has
     }
 
@@ -958,6 +1023,44 @@ extension SilGen {
         return made
     }
 
+    /// The tables of the arrays, slices and optionals that a cast may find in
+    /// an existential (typesHeld), for the protocols they conform to with no
+    /// template (#6537): whoever casts has nothing else to find. Not of each
+    /// one the code names: a table's witnesses box what they are given, and
+    /// have that written out, for a type that no cast ever meets. True when
+    /// it made one.
+    fn heldTables() -> Bool {
+        let refused = untemplatedStructural()
+        if refused.isEmpty {
+            return false
+        }
+
+        let held = typesHeld()
+        var made = false
+        for entry in loweredTypesInOrder() where entry.type is ArrayTypeSymbol || entry.type is OptionalTypeSymbol {
+            guard let value = entry.silType, held.contains(metadataType(entry.type, value)) else {
+                continue
+            }
+
+            for protocolType in refused {
+                if let at = protocolType.declarations.first, Conversions.satisfies(entry.type, protocolType),
+                    templated.insert(SilGen.templateKey("instance \(value.description)", SilGen.qualifiedName(protocolType))) {
+                    made = true
+                    _ = witnessTable(entry.type, value, protocolType, at)
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// The protocols no template of an array, a slice or an optional serves
+    /// here, or where another unit asked.
+    fn untemplatedStructural() -> NamedTypeSymbol[] {
+        let start = SilGen.templateKey(SilUnitInfo.structural, "")
+        return untemplated.filter({ $0.hasPrefix(start) }).sorted().compactMap({ self.typeNamed(String($0.dropFirst(start.count))) }).filter({ SilGen.isTabledProtocol($0) }).toArray()
+    }
+
     /// In a unit, an array in place whose metadata another unit may be given:
     /// boxed, or a type argument of code compiled once ('arrayTables').
     fn givesArray(_ type: TypeSymbol, _ value: SilType) {
@@ -1186,6 +1289,7 @@ extension SilGen {
             let dropped = templatesWaiting.remove(at: i)
             if let family = SilGen.familyOf(dropped.concrete) {
                 structuralAsked[FamilyKey(family, dropped.protocolType)] = false
+                noteUntemplatedStructural(dropped.concrete, dropped.protocolType)
             } else {
                 templatesAsked[TypePairKey(dropped.definition, dropped.protocolType)] = false
                 noteUntemplated(dropped.definition, dropped.protocolType)

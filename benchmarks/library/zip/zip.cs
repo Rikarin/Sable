@@ -1,9 +1,14 @@
 using System.IO.Compression;
 
 // Two thousand small entries written to a zip archive in memory and read again, five times.
-[Benchmark("library/zip")]
+[Benchmark("library/zip", "plain")]
+[Benchmark("library/zip", "password")]
 static class LibraryZip {
-    public static string Run() {
+    public static Func<string> Setup(string which) => which == "plain"
+        ? Run
+        : throw new PlatformNotSupportedException("System.IO.Compression: no password of a zip entry");
+
+    static string Run() {
         checked {
             var text = new byte[2000];
             long state = 1;

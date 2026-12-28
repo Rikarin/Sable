@@ -46,38 +46,58 @@ final class ZipAesCipher {
 
     /// Bytes enciphered or deciphered in place, by the next of the key stream.
     fn apply(_ bytes: inout U8[:]) {
-        var i = 0
-        while i < bytes.count {
+        var done = 0
+        while done < bytes.count {
             if used == pad.count {
-                // The next 256 counters, enciphered.
-                var blocks = U8[](repeating: 0, count: 4096)
-                var b = 0
-                while b < 256 {
-                    counter += 1
-                    let low = counter.littleEndianBytes()
-                    var k = 0
-                    while k < 8 {
-                        blocks[16 * b + k] = low[k]
-                        k += 1
-                    }
-
-                    b += 1
-                }
-
-                try! ecb.encrypt(inPlace: &blocks)
-                pad = blocks
-                used = 0
+                self.fillPad()
             }
 
-            bytes[i] = bytes[i] ^ pad[used]
-            used += 1
+            // As far as both the pad and the bytes go.
+            let run = (bytes.count - done).min(other: pad.count - used)
+            ZipAesCipher.xor(&bytes[done..<(done + run)], pad[used..<(used + run)])
+            used += run
+            done += run
+        }
+    }
+
+    /// The next 256 counters, enciphered, in the pad, which is one buffer for
+    /// all of them.
+    fn fillPad() {
+        if pad.isEmpty {
+            pad = U8[](repeating: 0, count: 4096)
+        }
+
+        var at = 0
+        while at < pad.count {
+            counter += 1
+            pad.writeU64(counter, at: at, endian: .Little)
+            pad.writeU64(0, at: at + 8, endian: .Little)
+            at += 16
+        }
+
+        try! ecb.encrypt(inPlace: &pad)
+        used = 0
+    }
+
+    /// Each byte with the one of the key stream at its place, which has as
+    /// many: 64 at a time, and then one.
+    static fn xor(_ bytes: inout U8[:], _ stream: U8[:]) {
+        let count = bytes.count
+        var i = 0
+        while i + 64 <= count {
+            bytes.store(SIMD<U8, 64>.load(from: bytes, at: i) ^ SIMD.load(from: stream, at: i), at: i)
+            i += 64
+        }
+
+        while i < count {
+            bytes[i] = bytes[i] ^ stream[i]
             i += 1
         }
     }
 
     /// Bytes encrypted, and authenticated as they are written.
-    fn encrypt(_ bytes: inout U8[]) {
-        self.apply(&bytes[0...])
+    fn encrypt(_ bytes: inout U8[:]) {
+        self.apply(&bytes)
         mac.update(bytes)
     }
 

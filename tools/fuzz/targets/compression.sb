@@ -12,8 +12,9 @@ fn limits() -> DecompressionLimits {
     return DecompressionLimits(maximumLength: 1 << 20)
 }
 
-// What the decoder makes of the bytes given a few at a time: none when they
-// are refused, or are not the whole of a stream.
+// What the decoder makes of the bytes given a few at a time, of every stream
+// where others may follow the first: none when they are refused, or end within
+// a stream.
 fn inParts<D: Decompressor>(_ given: D, _ data: U8[:]) -> U8[]? {
     var decoder = given
     let length = data.count % 13 + 1
@@ -22,11 +23,17 @@ fn inParts<D: Decompressor>(_ given: D, _ data: U8[:]) -> U8[]? {
     var end = 0
     var stuck = 0
     do {
-        while !decoder.isFinished {
+        while !decoder.isFinished || D.isConcatenable && at < data.count {
             let step = try decoder.decompress(data[at..<end], into: &made, limit: 512)
             at += step.consumed
-            if step.consumed == 0 && step.produced == 0 && !decoder.isFinished {
+            if step.consumed == 0 && step.produced == 0 {
                 if end == data.count {
+                    if decoder.isFinished {
+                        // What is left is no stream: gzip's padding, or what
+                        // the whole is refused for.
+                        break
+                    }
+
                     stuck += 1
                     if stuck > 2 {
                         return none
@@ -52,7 +59,7 @@ fn atOnce<D: Decompressor>(_ given: D, _ data: U8[:]) -> U8[]? {
         return none
     }
 
-    return step.status == .Finished && (D.isConcatenable || step.consumed == data.count) ? made.bytes.toArray() : none
+    return step.status == .Finished && step.consumed == data.count ? made.bytes.toArray() : none
 }
 
 fn check<D: Decompressor>(_ whole: U8[]?, _ decoder: D, _ data: U8[:], _ name: String) {
@@ -61,8 +68,7 @@ fn check<D: Decompressor>(_ whole: U8[]?, _ decoder: D, _ data: U8[:], _ name: S
             fatalError("\(name): refused in parts, and not whole")
         }
 
-        // What follows the first stream, where others may, is not in parts.
-        assert(D.isConcatenable ? parts.count <= whole.count : parts == whole, "\(name): other bytes in parts")
+        assert(parts == whole, "\(name): other bytes in parts")
     }
 }
 
@@ -83,7 +89,7 @@ fn gzip(_ data: U8[:]) {
 
 @fuzz
 fn zlib(_ data: U8[:]) {
-    _ = try? Zlib.decompress(data, limits: limits())
+    check(try? Zlib.decompress(data, limits: limits()), ZlibDecoder(limits: limits()), data, "zlib")
 }
 
 @fuzz

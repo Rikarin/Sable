@@ -1107,3 +1107,51 @@ fn aDirectoryWithABackslashIsNotMadeOutside(_ name: String) throws {
     expect(said.contains("leads out of the directory"), said)
     expect((try Directory.list(temp.path)) == ["out"] && (try Directory.list(temp.path.appending("out"))).isEmpty)
 }
+
+/// The versions needed that the first entry's header and its record in the
+/// central directory say, and that record's internal attributes.
+fn firstVersions(_ archive: U8[]) -> Int[] {
+    let start = Int(archive.readU32(at: archive.count - 6, endian: .Little))
+    return [
+        Int(archive.readU16(at: 4, endian: .Little)),
+        Int(archive.readU16(at: start + 6, endian: .Little)),
+        Int(archive.readU16(at: start + 36, endian: .Little))
+    ]
+}
+
+/// What `Zip.update` leaves alone keeps its internal attributes, and the
+/// version it needs, whether that is less than ours would be or more, and
+/// whatever is in the byte above it (#6558).
+@test(arguments: [(10, 10, 1), (20, 63, 0), (0x0314, 0x0B0A, 0x8003)])
+fn untouchedEntriesKeepTheirVersionAndAttributes(_ local: Int, _ central: Int, _ attributes: Int) throws {
+    var bytes = foreign([0x61], time: noon, central: owner)
+    let start = Int(bytes.readU32(at: bytes.count - 6, endian: .Little))
+    bytes.writeU16(U16(local), at: 4, endian: .Little)
+    bytes.writeU16(U16(central), at: start + 6, endian: .Little)
+    bytes.writeU16(U16(attributes), at: start + 36, endian: .Little)
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, bytes)
+    for _ in 0..<2 {
+        try Zip.update(path) { $0.set("new.txt", [1]) }
+        let made = try File.readBytes(path)
+        expect(firstVersions(made) == [local, central, attributes])
+        expect(firstFields(made).1 == owner)
+        expect((try ZipArchive(made).read(ZipArchive(made).entries[0])) == "hello".utf8Bytes())
+    }
+}
+
+/// One whose record needs Zip64's field needs its version, 4.5, though it did
+/// not say so: only the size is large here, as a copy is not decompressed.
+@test
+fn anUntouchedEntryOfZip64SaysItNeedsIt(temp: TemporaryFiles) throws {
+    var bytes = foreign([0x61], time: noon, central: field(1, little(1 << 32, 8)))
+    let start = Int(bytes.readU32(at: bytes.count - 6, endian: .Little))
+    bytes.writeU32(0xFFFF_FFFF, at: start + 24, endian: .Little)
+    bytes.writeU16(0x0314, at: start + 6, endian: .Little)
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, bytes)
+    try Zip.update(path) { $0.set("new.txt", [1]) }
+    expect(firstVersions(try File.readBytes(path)) == [45, 0x032D, 0])
+    expect((try ZipArchive.open(path)).entries[0].size == 1 << 32)
+}

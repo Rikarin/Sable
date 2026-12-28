@@ -367,3 +367,88 @@ fn aHardLinkIsAsLongAsTheLastFileOfItsNameBeforeIt() throws {
     try File.writeBytes(path, writer.inner.bytes)
     expect((try Archive.open(path)).entries.map({ $0.size }) == [0, 2, 2, 4, 4, 0, 7])
 }
+
+/// A tar archive in a file of the directory: files, whose bytes are given, and
+/// what else has none.
+fn tarOf(_ directory: FilePath, _ entries: (String, TarEntryKind, String)[]) throws -> FilePath {
+    let writer = TarWriter(MemoryStream())
+    for (name, kind, text) in entries {
+        var entry = TarEntry(name, kind: kind)
+        if kind == .File {
+            try writer.add(entry, text.utf8Bytes())
+        } else {
+            entry.linkTarget = text
+            try writer.add(entry)
+        }
+    }
+
+    try writer.finish()
+    let path = directory.appending("a.tar")
+    try File.writeBytes(path, writer.inner.bytes)
+    return path
+}
+
+/// A hard link's bytes are those its extraction makes: of a link to a link,
+/// and by the target's parts, however it is written (#3764).
+@test
+fn hardLinksAreReadAsTheyAreExtracted(temp: TemporaryFiles) throws {
+    let path = try tarOf(temp.path, [
+        ("a", .File, "hello"),
+        ("b", .HardLink, "a"),
+        ("c", .HardLink, "b"),
+        ("d", .HardLink, "./a"),
+        ("./e", .HardLink, "c"),
+        ("f", .HardLink, "e"),
+        ("sub/", .Directory, ""),
+        ("sub//./g", .File, "within"),
+        ("h", .HardLink, "sub/g"),
+        ("sub/i", .HardLink, "./sub//g")
+    ])
+    let archive = try Archive.open(path)
+    try archive.extract(to: temp.path.appending("made"))
+    var links = 0
+    for entry in archive.entries.filter({ !$0.isDirectory }) {
+        let made = try File.readBytes(temp.path.appending("made").appending(entry.name))
+        expect(entry.size == made.count && (try archive.read(entry)) == made, entry.name)
+        links += 1
+    }
+
+    expect(links == 9)
+    expect(problem { try archive.read(archive.entries[2], limit: 4) }.contains("'c' has more than 4 bytes"))
+}
+
+/// What is no file of the archive has no bytes, here as in the extraction,
+/// which makes nothing outside the directory.
+@test(arguments: [
+    ("missing", "'link' is another name for 'missing', which is no file"),
+    ("link", "'link' is another name for 'link', which is no file"),
+    ("sub", "'link' is another name for 'sub', which is no file"),
+    ("../secret", "leads out of the directory"),
+    ("sub/../../secret", "leads out of the directory"),
+    ("/a", "leads out of the directory"),
+    ("..\\secret", "leads out of the directory")
+])
+fn aHardLinkToNoFileIsNotRead(_ target: String, _ said: String) throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("secret"), "secret")
+    let path = try tarOf(temp.path, [("a", .File, "hello"), ("sub", .Directory, ""), ("link", .HardLink, target), ("again", .HardLink, "link")])
+    let archive = try Archive.open(path)
+    for i in [2, 3] {
+        expect(archive.entries[i].size == 0)
+        expect(problem { try archive.read(archive.entries[i]) }.contains("is a link to no file before it"))
+    }
+
+    let made = temp.path.appending("made")
+    let problems = problem { try archive.extract(to: made) }
+    expect(problems.contains(said), problems)
+    expect(try Directory.list(made).sorted() == ["a", "sub"])
+}
+
+/// A name that is a link by now, or a directory, is no file's.
+@test
+fn aHardLinkIsNotOfAFileReplaced(temp: TemporaryFiles) throws {
+    let path = try tarOf(temp.path, [("a", .File, "one"), ("a", .Symlink, "b"), ("x", .HardLink, "a"), ("a", .File, "three"), ("a", .Fifo, ""), ("y", .HardLink, "a")])
+    let archive = try Archive.open(path)
+    expect(archive.entries.map({ $0.size }) == [3, 0, 0, 5, 0, 5])
+    expect((try archive.read(archive.entries[5])) == "three".utf8Bytes())
+}

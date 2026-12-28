@@ -87,6 +87,9 @@ public final class Archive {
     /// A tar archive's entries, as its headers have them.
     let tar: TarEntry[]
 
+    /// Which of them has each one's bytes, where it has hard links.
+    let holders: Int?[]
+
     /// The archive in a file: `IoError.Unsupported` where it is in no format
     /// known here. One that lists more entries than the limits allow, or
     /// takes more memory to list or read, is an error.
@@ -109,6 +112,7 @@ public final class Archive {
             entries = Archive.list(sevenZip!)
             zip = none
             tar = []
+            holders = []
             compression = none
         } else if !isTar && (start.count >= 2 && start[0] == 0x50 && start[1] == 0x4B || ending == "zip") {
             format = .Zip
@@ -117,6 +121,7 @@ public final class Archive {
             entries = Archive.list(zip!)
             sevenZip = none
             tar = []
+            holders = []
             compression = none
         } else {
             format = .Tar
@@ -126,7 +131,8 @@ public final class Archive {
             }
 
             tar = try Archive.headers(file, compression, limits)
-            entries = Archive.list(tar)
+            holders = Archive.holders(tar)
+            entries = Archive.list(tar, holders)
             zip = none
             sevenZip = none
         }
@@ -163,23 +169,49 @@ public final class Archive {
         return ArchiveInput(BufferedReader(file))
     }
 
+    /// Which entry of a tar archive each one's bytes are in: a file's in its
+    /// own, a hard link's in that of the file its target is a name of before
+    /// it, whether that is a link itself or not; none where there is no such
+    /// file, or the entry is neither. Empty where there is no hard link.
+    static fn holders(_ tar: TarEntry[]) -> Int?[] {
+        if !tar.contains(where: { $0.kind == .HardLink }) {
+            return []
+        }
+
+        // What each name is so far: the last of it.
+        var files: [String: Int] = [:]
+        var all: Int?[] = []
+        var i = 0
+        for entry in tar {
+            var holder: Int? = none
+            match entry.kind {
+                case .File     => { holder = i }
+                case .HardLink => { holder = files[ArchiveNames.key(entry.linkTarget)] }
+                case _         => { }
+            }
+
+            all.append(holder)
+            match entry.kind {
+                case .File, .HardLink, .Symlink, .Directory => { files[ArchiveNames.key(entry.name)] = holder }
+                // What is not extracted leaves the name to what had it.
+                case _ => { }
+            }
+
+            i += 1
+        }
+
+        return all
+    }
+
     /// A hard link is listed as the file it names before it.
-    static fn list(_ tar: TarEntry[]) -> ArchiveEntry[] {
+    static fn list(_ tar: TarEntry[], _ holders: Int?[]) -> ArchiveEntry[] {
         var entries: ArchiveEntry[] = []
-        // The files so far by their names, where there are links to look one
-        // up for: the last of a name.
-        let hasLinks = tar.contains(where: { $0.kind == .HardLink })
-        var sizes: [String: Int] = [:]
         var i = 0
         for entry in tar {
             let isSymlink = entry.kind == .Symlink
             var size = isSymlink ? 0 : entry.size
-            if hasLinks {
-                if entry.kind == .HardLink, let named = sizes[entry.linkTarget] {
-                    size = named
-                } else if entry.kind == .File {
-                    sizes[entry.name] = entry.size
-                }
+            if entry.kind == .HardLink, let holder = holders[i] {
+                size = tar[holder].size
             }
 
             entries.append(ArchiveEntry(name: Archive.name(entry.name), size: size, isDirectory: entry.kind == .Directory, isSymlink: isSymlink, modified: entry.modified, mode: entry.mode, index: i))
@@ -204,20 +236,6 @@ public final class Archive {
         }
 
         return .fromUtf8Lossy(bytes[..<end])
-    }
-
-    /// The last of a tar archive's entries before one with a name.
-    static fn named(_ tar: TarEntry[], _ name: String, before end: Int) -> Int? {
-        var i = end - 1
-        while i >= 0 {
-            if tar[i].name == name && tar[i].kind == .File {
-                return i
-            }
-
-            i -= 1
-        }
-
-        return none
     }
 
     static fn list(_ zip: ZipArchive) -> ArchiveEntry[] {
@@ -267,11 +285,11 @@ public final class Archive {
         }
 
         if header.kind == .HardLink {
-            guard let named = Archive.named(tar, header.linkTarget, before: index) else {
+            guard let holder = holders[index] else {
                 throw .InvalidData(what: "'\(entry.name)' is a link to no file before it")
             }
 
-            index = named
+            index = holder
         }
 
         if tar[index].size > limit {

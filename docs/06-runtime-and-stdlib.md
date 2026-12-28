@@ -1710,9 +1710,9 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     copy-on-write mappings as a U8 array, flush, advise,
                     resize), Pipe with PipeReader PipeWriter (pooled
                     segments, ByteSequence views, consumed/examined,
-                    backpressure, copied to and from streams), the
-                    standard streams as handles and redirected to files
-                    (ConsoleRedirection),
+                    backpressure, ended by an error, copied to and from
+                    streams), the standard streams as handles and
+                    redirected to files (ConsoleRedirection),
                     OsString and OsStr (the system's own text, whether or
                     not it is UTF-8), Environment (variables and arguments
                     as text and as OsString, set and removed under

@@ -261,3 +261,86 @@ fn aReadCanceledThroughThePipeIsNoEnd() async throws {
     assertEqual(try await pipe.reader.read(upTo: 10), [3, 4])
     expect((try await pipe.reader.read(upTo: 10)).isEmpty)
 }
+
+// ---- An end that failed (#3372) ------------------------------------------------------
+
+// What was written before a writer failed is read, and then its error, each
+// time and by every way there is to read.
+@test(arguments: [0, 1, 2, 3])
+fn aReaderHearsThatTheWriterFailedAfterItsBytes(_ way: Int) async throws {
+    let pipe = Pipe(segmentSize: 2)
+    try await pipe.writer.write([1, 2, 3])
+    await pipe.writer.buffer([4])
+    await pipe.writer.complete(throwing: .TimedOut)
+    // The first counts.
+    await pipe.writer.complete(throwing: .Disconnected)
+    await pipe.writer.complete()
+    if way < 2 {
+        assertEqual(try await pipe.reader.read(upTo: 3), [1, 2, 3])
+        assertEqual(try await pipe.reader.read(upTo: 3), [4])
+    } else {
+        let memory = Pipe()
+        var stream = MemoryStream()
+        let error = await thrown {
+            if way == 2 {
+                try await pipe.reader.copy(to: memory.writer)
+            } else {
+                try await pipe.reader.copy(to: &stream)
+            }
+        }
+
+        assertEqual(error, "IoError.TimedOut")
+        let copied = way == 2 ? try await memory.reader.read(upTo: 10) : stream.bytes
+        assertEqual(copied, [1, 2, 3, 4])
+    }
+
+    for _ in 0..<2 {
+        assertEqual(await thrown { try await readSomehow(pipe.reader, way) }, "IoError.TimedOut")
+    }
+
+    let result = await pipe.reader.read()
+    expect(result.isCompleted && !result.isCanceled && result.buffer.isEmpty)
+    assertEqual("\(result.error!:?)", "IoError.TimedOut")
+}
+
+@test
+fn aReaderThatWaitsIsWokenByTheWritersError() async {
+    let pipe = Pipe()
+    let waiting = Task.spawn { await thrown { _ = try await pipe.reader.read(upTo: 8) } }
+    await Task.settle()
+    expect(!waiting.isFinished)
+    await pipe.writer.complete(throwing: .Disconnected)
+    assertEqual(await waiting.value, "IoError.Disconnected")
+}
+
+// An end that said it was whole is told of what failed after all: only what
+// was read before took it for that.
+@test
+fn anErrorAfterTheEndCounts() async throws {
+    let pipe = Pipe()
+    await pipe.writer.complete()
+    expect((try await pipe.reader.read(upTo: 1)).isEmpty)
+    await pipe.writer.complete(throwing: .Canceled)
+    assertEqual(await thrown { _ = try await pipe.reader.read(upTo: 1) }, "IoError.Canceled")
+}
+
+@test
+fn aWriterHearsThatTheReaderFailed() async throws {
+    let pipe = Pipe(pauseWriterThreshold: 4, resumeWriterThreshold: 2)
+    let waiting = Task.spawn { await thrown { try await pipe.writer.write([1, 2, 3, 4]) } }
+    await Task.settle()
+    expect(!waiting.isFinished)
+    await pipe.reader.complete(throwing: .InvalidData(what: "a frame"))
+    await pipe.reader.complete(throwing: .TimedOut)
+    assertEqual(await waiting.value, "IoError.InvalidData(what: \"a frame\")")
+    assertEqual(await thrown { try await pipe.writer.write([5]) }, "IoError.InvalidData(what: \"a frame\")")
+    var stream = MemoryStream([1])
+    assertEqual(await thrown { try await pipe.writer.copy(from: &stream) }, "IoError.InvalidData(what: \"a frame\")")
+    let flushed = await pipe.writer.flush()
+    expect(flushed.isCompleted && flushed.error != none)
+    // One that only stopped reading failed with nothing.
+    let other = Pipe()
+    await other.reader.complete()
+    assertEqual(await thrown { try await other.writer.write([5]) }, "IoError.Disconnected")
+    expect((await other.writer.flush()).error == none)
+}

@@ -23,6 +23,9 @@ import Sable.Concurrency
 /// `cancelPendingFlush` have them do, and what throws throws `.Canceled`.
 /// What was written stays written, and the pipe may be used after.
 ///
+/// An end whose work went wrong completes with the error, and the other end
+/// is thrown it: a message cut short is not taken for a whole one.
+///
 /// `reader` and `writer` are its two ends.
 ///
 /// ```sable
@@ -141,17 +144,18 @@ public final class Pipe {
             }
 
             if Task.isCanceled {
-                return FlushResult { isCompleted: false, isCanceled: true }
+                return FlushResult { isCompleted: false, isCanceled: true, error: none }
             }
 
             await writers.parkCancellably(since: ticket)
         }
     }
 
-    fn completeWriting() {
+    fn completeWriting(_ error: IoError? = none) {
         state.withLock { (state: inout PipeState) in
             _ = state.publish()
             state.writerCompleted = true
+            state.writerError = state.writerError ?? error
             state.readerWaits = false
         }
 
@@ -205,8 +209,12 @@ public final class Pipe {
         }
     }
 
-    fn completeReading() {
-        state.withLock { $0.completeReading() }
+    fn completeReading(_ error: IoError? = none) {
+        state.withLock { (state: inout PipeState) in
+            state.completeReading()
+            state.readerError = state.readerError ?? error
+        }
+
         writers.wakeAll()
     }
 
@@ -257,6 +265,10 @@ struct PipeState {
     var tail: U8[]
     var writerCompleted: Bool
     var readerCompleted: Bool
+
+    // What an end that completed failed with, for the other.
+    var writerError: IoError?
+    var readerError: IoError?
     var readCanceled: Bool
     var flushCanceled: Bool
 
@@ -285,6 +297,8 @@ struct PipeState {
         tail = []
         writerCompleted = false
         readerCompleted = false
+        writerError = none
+        readerError = none
         readCanceled = false
         flushCanceled = false
         readerWaits = false
@@ -303,7 +317,7 @@ struct PipeState {
 
         let canceled = flushCanceled
         flushCanceled = false
-        return FlushResult { isCompleted: readerCompleted, isCanceled: canceled }
+        return FlushResult { isCompleted: readerCompleted, isCanceled: canceled, error: readerError }
     }
 
     // As many of the bytes as the last segment flushed has room for, if the
@@ -485,7 +499,7 @@ struct PipeState {
 
     mutating fn result(_ canceled: Bool) -> ReadResult {
         held = segments.count
-        return ReadResult { buffer: current(), isCompleted: writerCompleted, isCanceled: canceled }
+        return ReadResult { buffer: current(), isCompleted: writerCompleted, isCanceled: canceled, error: writerError }
     }
 
     mutating fn advance(_ consumed: Int, _ seen: Int) {

@@ -1452,8 +1452,11 @@ let manifest = Package {
   With `--offline` nothing is fetched, submodules neither: what the cache has
   is used, and what it has not is an error that names the repository. A
   submodule's relative URL (`../data.git`) is taken from the dependency's.
-  A package from git is, like a registry package, a workspace of its own,
-  and a published package cannot depend on git alone.
+  Packages from one commit of a repository that a `workspace.sb` there has as
+  members are of that workspace, and see each other's `package` declarations,
+  as they do where it is built itself; any other package from git is, like a
+  registry package, a workspace of its own. A published package cannot depend
+  on git alone.
 - `tools:` are packages whose executables the build runs, as .NET's local
   tools and SwiftPM's build-tool plugins are: `.package(dependency,
   executables: [...])`, where the dependency is written as any other

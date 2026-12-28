@@ -102,7 +102,7 @@ fn anchorOffset(_ anchor: Int, _ width: F32) -> F32 {
 extension SvgRender {
     /// The `<text>` laid out in its user space; none where it has nothing
     /// to draw (no font, no characters).
-    fn layoutText(_ index: Int, _ style: SvgStyle) -> SvgTextLayout? {
+    mutating fn layoutText(_ index: Int, _ style: SvgStyle) -> SvgTextLayout? {
         var styles: SvgStyle[] = []
         let items = textItems(index, style, &styles)
         let total = charCount(items, 0)
@@ -430,7 +430,7 @@ extension SvgRender {
     /// Puts the chunk's clusters along its path: each turned to the path's
     /// normal at its middle, those past the path's ends hidden. The last
     /// place.
-    fn placeOnPath(_ chunk: SvgTextChunk, _ flow: SvgTextFlow, _ offset: Int, _ scalarAt: Int[], _ positions: SvgCharPosition[], _ rotations: F32[], _ vertical: Bool, _ fonts: SvgTextFonts, _ clusters: inout SvgCluster[]) -> (F32, F32) {
+    mutating fn placeOnPath(_ chunk: SvgTextChunk, _ flow: SvgTextFlow, _ offset: Int, _ scalarAt: Int[], _ positions: SvgCharPosition[], _ rotations: F32[], _ vertical: Bool, _ fonts: SvgTextFonts, _ clusters: inout SvgCluster[]) -> (F32, F32) {
         let (shifts, _) = relativeShifts(chunk, offset, scalarAt, positions, clusters)
         let chunkOffset = vertical ? (chunk.y ?? 0) : (chunk.x ?? 0)
         var length: F32 = 0
@@ -674,7 +674,7 @@ extension SvgRender {
     /// Where along the path each cluster's middle is, and the path's
     /// normal there; none for one before or past the path. `dx` may put the
     /// clusters at offsets in any order.
-    fn pathNormals(_ clusters: SvgCluster[], _ shifts: Vector2[], _ path: Path2D, _ start: F32) -> SvgPathNormal?[] {
+    mutating fn pathNormals(_ clusters: SvgCluster[], _ shifts: Vector2[], _ path: Path2D, _ start: F32) -> SvgPathNormal?[] {
         var normals = SvgPathNormal?[](repeating: none, count: clusters.count)
         // The offsets from the path's start on, and their clusters' indexes.
         var offsets: (F64, Int)[] = []
@@ -704,10 +704,10 @@ extension SvgRender {
                 break
             }
 
-            let curveLength = cubicLength(curve, accuracy)
+            let curveLength = curveMeter.length(curve, accuracy)
             while k < offsets.count && offsets[k].0 <= length + curveLength {
                 let (o, i) = offsets[k]
-                let t = cubicAtLength(curve, o - length, accuracy).clamped(to: 0...1)
+                let t = curveMeter.position(curve, o - length, accuracy).clamped(to: 0...1)
                 let p = cubicPoint(curve, t)
                 let d = cubicDerivative(curve, t)
                 let angle = F64.atan2(y: d.0, x: -d.1) * 180 / F64.pi - 90
@@ -724,7 +724,7 @@ extension SvgRender {
     // ---- Drawing ----------------------------------------------------------
 
     /// The outlines of a text's glyphs and lines, for a clip.
-    fn textOutline(_ index: Int, _ style: SvgStyle) -> Path2D {
+    mutating fn textOutline(_ index: Int, _ style: SvgStyle) -> Path2D {
         var path = Path2D()
         guard let layout = layoutText(index, style) else { return path }
         for span in layout.spans {
@@ -748,7 +748,7 @@ extension SvgRender {
     }
 
     /// The text's bounding box: its clusters', not its outlines'.
-    fn textBox(_ index: Int, _ style: SvgStyle) -> RectF? => layoutText(index, style)?.box
+    mutating fn textBox(_ index: Int, _ style: SvgStyle) -> RectF? => layoutText(index, style)?.box
 
     /// Draws a `<text>`: each span's overline and underline, its glyphs
     /// (filled through the sink as glyph runs, which keep their text, and
@@ -965,154 +965,188 @@ fn arclenCore(_ coeffs: F64[], _ mx: F64, _ my: F64, _ m1x: F64, _ m1y: F64, _ m
     return sum
 }
 
-/// The curve's length within the accuracy, as kurbo finds it: a
-/// quadrature of eight, sixteen or twenty-four points as its error
-/// estimate allows, else the halves'. An accuracy finer than an F64 has of
-/// the length, or of the coordinates it is the difference of, is taken as
-/// that: halving would never reach it.
-fn cubicLength(_ c: SvgCubic, _ wanted: F64, _ depth: Int = 0) -> F64 {
-    let d03 = F64.hypot(c.x[3] - c.x[0], c.y[3] - c.y[0])
-    let d01x = c.x[1] - c.x[0]
-    let d01y = c.y[1] - c.y[0]
-    let d12x = c.x[2] - c.x[1]
-    let d12y = c.y[2] - c.y[1]
-    let d23x = c.x[3] - c.x[2]
-    let d23y = c.y[3] - c.y[2]
-    let polygon = F64.hypot(d01x, d01y) + F64.hypot(d12x, d12y) + F64.hypot(d23x, d23y)
-    let lpLc = polygon - d03
-    var furthest: F64 = 0
-    for k in 0..<4 {
-        furthest = furthest.maximum(c.x[k].abs()).maximum(c.y[k].abs())
+/// What measures the curves text is put along, and how many curves and
+/// halves of them it may measure and has measured. Once it is spent no curve
+/// is halved, so that each is measured in one step.
+///
+/// ```sable
+/// // A line of no length, as the end of a closed path often is, is a step.
+/// let closed = Path2D.parse("M0 40H200V20H0V40Z")!
+/// var meter = SvgCurveMeter(limit: 1000)
+/// assert((meter.length(closed) - 440).abs() < 0.001 && meter.steps == 5)
+/// let still = Path2D.parse("M0 40H200" + "l0 0".repeated(500) + "c0 0 0 0 0 0".repeated(500))!
+/// meter = SvgCurveMeter(limit: 10000)
+/// assert((meter.length(still) - 200).abs() < 0.001 && meter.steps == 1001)
+/// // A curve with a cusp is halved again and again, up to the limit.
+/// let cusp = pathCubics(Path2D.parse("M0 0C100 100 0 100 100 0")!)[0]
+/// meter = SvgCurveMeter(limit: 1000000)
+/// let exact = meter.length(cusp, 1e-9)
+/// assert(meter.steps > 30)
+/// meter = SvgCurveMeter(limit: 10)
+/// let near = meter.length(cusp, 1e-9)
+/// assert(meter.steps < 30 && (near - exact).abs() < 1)
+/// ```
+struct SvgCurveMeter {
+    var limit: Int
+    var steps: Int = 0
+
+    init(limit: Int) {
+        self.limit = limit
     }
 
-    let accuracy = wanted.maximum(polygon * 5e-14).maximum(furthest * 1e-14)
-    let dd1x = d12x - d01x
-    let dd1y = d12y - d01y
-    let dd2x = d23x - d12x
-    let dd2y = d23y - d12y
-    let mx = 0.25 * (d01x + d23x) + 0.5 * d12x
-    let my = 0.25 * (d01y + d23y) + 0.5 * d12y
-    let m1x = 0.5 * (dd2x + dd1x)
-    let m1y = 0.5 * (dd2y + dd1y)
-    let m2x = 0.25 * (dd2x - dd1x)
-    let m2y = 0.25 * (dd2y - dd1y)
-    var est: F64 = 0
-    var k = 0
-    while k < gauss8.count {
-        let w = gauss8[k]
-        let xi = gauss8[k + 1]
-        let dx = mx + m1x * xi + m2x * (xi * xi)
-        let dy = my + m1y * xi + m2y * (xi * xi)
-        let ddx = m1x + m2x * (2 * xi)
-        let ddy = m1y + m2y * (2 * xi)
-        est += w * ((ddx * ddx + ddy * ddy) / (dx * dx + dy * dy))
-        k += 2
-    }
+    var isSpent: Bool => steps >= limit
 
-    if est.isNaN {
-        // A curve that stands still, all its points one: nothing to halve.
-        est = .infinity
-    }
-
-    let est3 = est * est * est
-    if (est3 * 2.5e-6).minimum(3e-2) * lpLc < accuracy {
-        return arclenCore(gauss8Half, mx, my, m1x, m1y, m2x, m2y)
-    }
-
-    if (est3 * est3 * 1.5e-11).minimum(9e-3) * lpLc < accuracy {
-        return arclenCore(gauss16Half, mx, my, m1x, m1y, m2x, m2y)
-    }
-
-    if (est3 * est3 * est3 * 3.5e-16).minimum(3.5e-3) * lpLc < accuracy || depth >= 20 {
-        return arclenCore(gauss24Half, mx, my, m1x, m1y, m2x, m2y)
-    }
-
-    let pm = cubicPoint(c, 0.5)
-    let left = SvgCubic(x: [c.x[0], 0.5 * (c.x[0] + c.x[1]), (c.x[0] + c.x[1] * 2 + c.x[2]) * 0.25, pm.0], y: [c.y[0], 0.5 * (c.y[0] + c.y[1]), (c.y[0] + c.y[1] * 2 + c.y[2]) * 0.25, pm.1])
-    let right = SvgCubic(x: [pm.0, (c.x[1] + c.x[2] * 2 + c.x[3]) * 0.25, 0.5 * (c.x[2] + c.x[3]), c.x[3]], y: [pm.1, (c.y[1] + c.y[2] * 2 + c.y[3]) * 0.25, 0.5 * (c.y[2] + c.y[3]), c.y[3]])
-    return cubicLength(left, accuracy * 0.5, depth + 1) + cubicLength(right, accuracy * 0.5, depth + 1)
-}
-
-/// The t at which the curve is the length long, as kurbo's `inv_arclen`
-/// finds it: an ITP search, each step measuring the part since the last.
-fn cubicAtLength(_ c: SvgCubic, _ length: F64, _ accuracy: F64) -> F64 {
-    if length <= 0 {
-        return 0
-    }
-
-    let total = cubicLength(c, accuracy)
-    if length >= total {
-        return 1
-    }
-
-    var tLast: F64 = 0
-    var lengthLast: F64 = 0
-
-    // The longest `lengthLast` was since it was measured from the start.
-    var longest: F64 = 0
-    let epsilon = accuracy / total
-    let n = 1 - F64.log2(epsilon).ceiling().minimum(0)
-    let inner = accuracy / n
-    var a: F64 = 0
-    var b: F64 = 1
-    var ya = -length
-    var yb = total - length
-    let n12 = (F64.log2((b - a) / epsilon).ceiling() - 1).maximum(0)
-    var scaled = epsilon * F64.pow(2, 1 + n12)
-    var rounds = 0
-    while b - a > 2 * epsilon && rounds < 200 {
-        rounds += 1
-        let half = 0.5 * (a + b)
-        if half == a || half == b {
-            // No number is between them, and epsilon is finer than that.
-            break
+    /// The curve's length within the accuracy, as kurbo finds it: a
+    /// quadrature of eight, sixteen or twenty-four points as its error
+    /// estimate allows, else the halves'. An accuracy finer than an F64 has of
+    /// the length, or of the coordinates it is the difference of, is taken as
+    /// that: halving would never reach it.
+    mutating fn length(_ c: SvgCubic, _ wanted: F64, _ depth: Int = 0) -> F64 {
+        steps += 1
+        let d03 = F64.hypot(c.x[3] - c.x[0], c.y[3] - c.y[0])
+        let d01x = c.x[1] - c.x[0]
+        let d01y = c.y[1] - c.y[0]
+        let d12x = c.x[2] - c.x[1]
+        let d12y = c.y[2] - c.y[1]
+        let d23x = c.x[3] - c.x[2]
+        let d23y = c.y[3] - c.y[2]
+        let polygon = F64.hypot(d01x, d01y) + F64.hypot(d12x, d12y) + F64.hypot(d23x, d23y)
+        let lpLc = polygon - d03
+        var furthest: F64 = 0
+        for k in 0..<4 {
+            furthest = furthest.maximum(c.x[k].abs()).maximum(c.y[k].abs())
         }
 
-        let r = scaled - 0.5 * (b - a)
-        let xf = (yb * a - ya * b) / (yb - ya)
-        let sigma = half - xf
-        let delta = 0.2 * (b - a) * (b - a)
-        let xt = delta <= (half - xf).abs() ? xf + (sigma < 0 ? -delta : delta) : half
-        let x = (xt - half).abs() <= r ? xt : half - (sigma < 0 ? -r : r)
-        // f(x): the length to x, measured from the last t.
-        if x > tLast {
-            lengthLast += cubicLength(cubicPart(c, tLast, x), inner)
-            longest = longest.maximum(lengthLast)
-        } else {
-            lengthLast -= cubicLength(cubicPart(c, x, tLast), inner)
-            if !(lengthLast > longest * 1e-6) {
-                // What is left of a far greater length has lost its digits.
-                lengthLast = cubicLength(cubicPart(c, 0, x), inner)
-                longest = lengthLast
+        let accuracy = wanted.maximum(polygon * 5e-14).maximum(furthest * 1e-14)
+        let dd1x = d12x - d01x
+        let dd1y = d12y - d01y
+        let dd2x = d23x - d12x
+        let dd2y = d23y - d12y
+        let mx = 0.25 * (d01x + d23x) + 0.5 * d12x
+        let my = 0.25 * (d01y + d23y) + 0.5 * d12y
+        let m1x = 0.5 * (dd2x + dd1x)
+        let m1y = 0.5 * (dd2y + dd1y)
+        let m2x = 0.25 * (dd2x - dd1x)
+        let m2y = 0.25 * (dd2y - dd1y)
+        var est: F64 = 0
+        var k = 0
+        while k < gauss8.count {
+            let w = gauss8[k]
+            let xi = gauss8[k + 1]
+            let dx = mx + m1x * xi + m2x * (xi * xi)
+            let dy = my + m1y * xi + m2y * (xi * xi)
+            let ddx = m1x + m2x * (2 * xi)
+            let ddy = m1y + m2y * (2 * xi)
+            est += w * ((ddx * ddx + ddy * ddy) / (dx * dx + dy * dy))
+            k += 2
+        }
+
+        if est.isNaN {
+            // A curve that stands still, all its points one: nothing to halve.
+            est = .infinity
+        }
+
+        let est3 = est * est * est
+        if (est3 * 2.5e-6).minimum(3e-2) * lpLc < accuracy {
+            return arclenCore(gauss8Half, mx, my, m1x, m1y, m2x, m2y)
+        }
+
+        if (est3 * est3 * 1.5e-11).minimum(9e-3) * lpLc < accuracy {
+            return arclenCore(gauss16Half, mx, my, m1x, m1y, m2x, m2y)
+        }
+
+        if (est3 * est3 * est3 * 3.5e-16).minimum(3.5e-3) * lpLc < accuracy || depth >= 20 || isSpent {
+            return arclenCore(gauss24Half, mx, my, m1x, m1y, m2x, m2y)
+        }
+
+        let pm = cubicPoint(c, 0.5)
+        let left = SvgCubic(x: [c.x[0], 0.5 * (c.x[0] + c.x[1]), (c.x[0] + c.x[1] * 2 + c.x[2]) * 0.25, pm.0], y: [c.y[0], 0.5 * (c.y[0] + c.y[1]), (c.y[0] + c.y[1] * 2 + c.y[2]) * 0.25, pm.1])
+        let right = SvgCubic(x: [pm.0, (c.x[1] + c.x[2] * 2 + c.x[3]) * 0.25, 0.5 * (c.x[2] + c.x[3]), c.x[3]], y: [pm.1, (c.y[1] + c.y[2] * 2 + c.y[3]) * 0.25, 0.5 * (c.y[2] + c.y[3]), c.y[3]])
+        let first = length(left, accuracy * 0.5, depth + 1)
+        return first + length(right, accuracy * 0.5, depth + 1)
+    }
+
+    /// The t at which the curve is the length long, as kurbo's `inv_arclen`
+    /// finds it: an ITP search, each step measuring the part since the last.
+    mutating fn position(_ c: SvgCubic, _ along: F64, _ accuracy: F64) -> F64 {
+        if along <= 0 {
+            return 0
+        }
+
+        let total = length(c, accuracy)
+        if along >= total {
+            return 1
+        }
+
+        var tLast: F64 = 0
+        var lengthLast: F64 = 0
+
+        // The longest `lengthLast` was since it was measured from the start.
+        var longest: F64 = 0
+        let epsilon = accuracy / total
+        let n = 1 - F64.log2(epsilon).ceiling().minimum(0)
+        let inner = accuracy / n
+        var a: F64 = 0
+        var b: F64 = 1
+        var ya = -along
+        var yb = total - along
+        let n12 = (F64.log2((b - a) / epsilon).ceiling() - 1).maximum(0)
+        var scaled = epsilon * F64.pow(2, 1 + n12)
+        var rounds = 0
+        while b - a > 2 * epsilon && rounds < 200 {
+            rounds += 1
+            let half = 0.5 * (a + b)
+            if half == a || half == b {
+                // No number is between them, and epsilon is finer than that.
+                break
             }
+
+            let r = scaled - 0.5 * (b - a)
+            let xf = (yb * a - ya * b) / (yb - ya)
+            let sigma = half - xf
+            let delta = 0.2 * (b - a) * (b - a)
+            let xt = delta <= (half - xf).abs() ? xf + (sigma < 0 ? -delta : delta) : half
+            let x = (xt - half).abs() <= r ? xt : half - (sigma < 0 ? -r : r)
+            // f(x): the length to x, measured from the last t.
+            if x > tLast {
+                lengthLast += length(cubicPart(c, tLast, x), inner)
+                longest = longest.maximum(lengthLast)
+            } else {
+                lengthLast -= length(cubicPart(c, x, tLast), inner)
+                if !(lengthLast > longest * 1e-6) {
+                    // What is left of a far greater length has lost its digits.
+                    lengthLast = length(cubicPart(c, 0, x), inner)
+                    longest = lengthLast
+                }
+            }
+
+            tLast = x
+            let y = lengthLast - along
+            if y > 0 {
+                b = x
+                yb = y
+            } else if y < 0 {
+                a = x
+                ya = y
+            } else {
+                return x
+            }
+
+            scaled *= 0.5
         }
 
-        tLast = x
-        let y = lengthLast - length
-        if y > 0 {
-            b = x
-            yb = y
-        } else if y < 0 {
-            a = x
-            ya = y
-        } else {
-            return x
+        return 0.5 * (a + b)
+    }
+
+    /// The path's length, as usvg measures it.
+    mutating fn length(_ path: Path2D) -> F64 {
+        var sum: F64 = 0
+        for c in pathCubics(path) {
+            sum += length(c, 0.5)
         }
 
-        scaled *= 0.5
+        return sum
     }
-
-    return 0.5 * (a + b)
-}
-
-/// The path's length, as usvg measures it.
-fn pathLength(_ path: Path2D) -> F64 {
-    var sum: F64 = 0
-    for c in pathCubics(path) {
-        sum += cubicLength(c, 0.5)
-    }
-
-    return sum
 }
 
 /// Appends the code point's UTF-8.

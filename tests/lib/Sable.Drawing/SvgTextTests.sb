@@ -1,0 +1,122 @@
+module SvgTextTests
+
+// Text of an SVG (Sable.Drawing's SvgDocument), as a sink is given it: which
+// glyphs of which font, where each is and what it is painted with, and how
+// much work a text of many parts takes.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Text
+
+fn svg(_ body: String) -> SvgDocument => try! .parse("<svg xmlns='http://www.w3.org/2000/svg' width='300' height='100'>\(body)</svg>")
+
+/// A glyph drawn: how many glyphs its font has, its number, and its corners at the baseline.
+struct Drawn {
+    var font: Int
+    var glyph: Int
+    var size: F32
+    var start: PointF
+    var end: PointF
+    var color: Color?
+}
+
+/// What keeps each glyph drawn, in the sink's space, and the boxes filled.
+struct GlyphSink: DrawingSink {
+    var glyphs: Drawn[] = []
+    var texts: String[] = []
+    var fills: (RectF, Color?)[] = []
+    var transforms: Matrix3x2[] = [.identity]
+
+    mutating fn pushTransform(_ transform: Matrix3x2) {
+        transforms.append(transform * transforms[transforms.count - 1])
+    }
+
+    mutating fn popTransform() {
+        transforms.removeLast()
+    }
+
+    mutating fn pushClip(_ path: Path2D, rule: FillRule) { }
+
+    mutating fn popClip() { }
+
+    mutating fn pushLayer(opacity: F32, blend: BlendMode) { }
+
+    mutating fn popLayer() { }
+
+    mutating fn pushMask(_ kind: MaskKind) { }
+
+    mutating fn beginMaskedContent() { }
+
+    mutating fn popMask() { }
+
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule) {
+        fills.append((path.bounds, solid(paint)))
+    }
+
+    mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) { }
+
+    mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter) { }
+
+    mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) {
+        texts.append(run.text)
+        let scale = run.font.metrics.scale(forSize: run.size)
+        let m = transforms[transforms.count - 1]
+        var pen = run.origin.x
+        for g in run.glyphs {
+            let next = pen + F32(g.xAdvance) * scale
+            glyphs.append(Drawn(font: run.font.glyphCount, glyph: Int(g.glyph.value), size: run.size, start: m.transform(PointF(x: pen, y: run.origin.y)),
+                end: m.transform(PointF(x: next, y: run.origin.y)), color: solid(paint)))
+            pen = next
+        }
+    }
+}
+
+fn solid(_ paint: Paint) -> Color? {
+    return match paint {
+        case .Solid(let c) => c
+        case _             => none
+    }
+}
+
+fn drawn(_ body: String, _ options: SvgRenderOptions) -> GlyphSink {
+    var sink = GlyphSink()
+    svg(body).render(into: &sink, options: options)
+    return sink
+}
+
+fn withFont(_ font: Font) -> SvgRenderOptions {
+    var options = SvgRenderOptions()
+    options.fonts = { _ in font }
+    return options
+}
+
+/// A font of `a` to `z` and more, each glyph half an em wide: 8 at a size of
+/// 16, `a` glyph 1.
+let letters: Font = fontOf("abcdefghijklmnopqrstuvwxyz !\u{5D0}\u{5D1}\u{5D2}".scalars.map { $0.codePoint })
+
+/// Each glyph's place across, from its start to its end, to a hundredth.
+fn across(_ glyphs: Drawn[]) -> String => glyphs.map { "\(rounded($0.start.x)) to \(rounded($0.end.x))" }.joined(separator: ", ")
+
+fn rounded(_ v: F32) -> F32 => (v * 100).rounded() / 100 + 0
+
+// ---- Along a path ----------------------------------------------------------
+
+@test
+fn aPathIsMeasuredInSoManySteps() {
+    // Text at the start of a path of a line and 80 of no length, then of a
+    // closed one that ends where it starts, each measured whole for its
+    // `startOffset`: 81 curves and then 5. The first letter's place takes a
+    // few steps more, of the first curve alone.
+    let still = "M0 40H200" + "l0 0".repeated(80)
+    let body = "<text><textPath path='\(still)' startOffset='10%'>a</textPath></text><text><textPath path='M0 60H200V20H0V60Z' startOffset='10%'>b</textPath></text><text><textPath path='M0 80H200' startOffset='10%'>c</textPath></text>"
+    var options = withFont(letters)
+    options.maxElementsDrawn = 400
+    let all = drawn(body, options)
+    expect(all.glyphs.map { $0.glyph } == [1, 2, 3])
+    expect((all.glyphs[0].start.x - 20).abs() < 0.5 && (all.glyphs[1].start.x - 48).abs() < 0.5)
+    // Where no more may be measured, the text after is left out.
+    options.maxElementsDrawn = 81
+    expect(drawn(body, options).glyphs.map { $0.glyph } == [1])
+}

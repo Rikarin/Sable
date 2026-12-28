@@ -1156,7 +1156,8 @@ platform gives is that limit, not the value it has where bindgen runs
 (`union { ... } data`) is a type of its own, `<Struct>_<field>`; one that C
 gives no field for (`union { int x; };`) is in a field `anonymous`, and its
 members are properties of the outer struct as they are C's, `s.x` (#3246). Each
-of those is where a probe says C has it, or the struct is left out.
+of those is where a probe says C has it, or the struct is left out. An enum
+declared in a field is bound as one outside is, its constants with it.
 `--bind-from <dir or header>` binds too what the headers include from a
 directory, so that an umbrella of nothing but includes (SDL's `SDL.h`) binds
 its library, or one header, where it lies among other libraries'

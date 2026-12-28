@@ -3924,7 +3924,11 @@ in every run (S3220): not a random number of the system's, though one from a
 each run's own. An `override` of a `const` member is `const` itself. What only running
 the code shows, a method called through a protocol, a `deinit` or an `==`
 of the program's, may be any, and is an error (S3220) where it prints, reads, writes or asks
-the system for anything. Its type may not be `@noncopy`, nor hold a `@noncopy` value
+the system for anything. The body of a closure may do anything where the closure
+is only kept, to be called as the program runs; one called while compiling is
+held to what a `const fn` is, and is an error (S3220) at what is being computed. One
+passed for a parameter that is not `@escaping` is never kept, so it is held to it where
+it is written. A constant's type may not be `@noncopy`, nor hold a `@noncopy` value
 (S3058): each read would make another one, with a `deinit` of its own. Declare
 that with `let`. A constant that holds a dictionary with entries is computed
 again as the program starts, since where they lie depends on that seed. A trap while

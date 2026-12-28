@@ -21,6 +21,13 @@ import Sable.Syntax
 /// Sable.Core that neither reads, writes nor waits. It may not use
 /// 'unsafe', nor read a global that is set at run time.
 ///
+/// The body of a closure that may be kept runs when it is called, which for
+/// one a constant holds is as the program runs: it may do anything there,
+/// and is held to this only where it is called while compiling
+/// (whyNotCalled). One passed for a parameter that does not escape is
+/// called in the call or not at all, so its body is held to it as the code
+/// around it is.
+///
 /// A 'comptime' block in a function body runs before the function ever
 /// does, so it cannot see the function's parameters, locals or 'self'; only
 /// what it declares itself.
@@ -86,8 +93,33 @@ public struct CompileTimeRules {
         }
 
         var walker = CompileTimeWalker("", none)
+        walker.keepsClosures = false
         walker.visit(value)
         return walker.diagnostics.isEmpty
+    }
+
+    /// Why a closure that code run in the compiler made cannot be called
+    /// there: what its body does that such code may not, and where; none for
+    /// one that can be.
+    public static fn whyNotCalled(_ closure: BoundClosure) -> (site: SyntaxNode, message: String)? {
+        var walker = CompileTimeWalker("a closure it calls", none)
+        walker.visit(closure.body)
+        return walker.first
+    }
+
+    /// Whether the function is written in code run in the compiler: a 'const
+    /// fn', or a closure in one.
+    public static fn isInConst(_ function: FunctionSymbol) -> Bool {
+        var current: FunctionSymbol? = function
+        while let here = current {
+            if here.isConst {
+                return true
+            }
+
+            current = here.containingSymbol as? FunctionSymbol
+        }
+
+        return false
     }
 
     static fn namesRunning(_ node: BoundNode) -> Bool =>
@@ -285,18 +317,34 @@ struct CompileTimeWalker {
     var diagnostics: SableDiagnostic[] = []
     var reported: Int[] = []
 
+    /// The first thing reported, and where.
+    var first: (site: SyntaxNode, message: String)? = none
+
+    /// Whether the body of a closure that may be kept is left for when it is
+    /// called.
+    var keepsClosures: Bool = true
+
+    /// The closures passed for a parameter that does not escape, or called
+    /// where they are written.
+    var contained: BoundClosure[] = []
+
+    /// Whether this is in the body of a closure that may be kept.
+    var isKept: Bool = false
+
     init(_ what: String, _ block: TextSpan?) {
         self.what = what
         self.block = block
     }
 
-    mutating fn report(_ at: SyntaxNode, _ message: String) {
+    /// 'always': also of what is in a closure that may be kept.
+    mutating fn report(_ at: SyntaxNode, _ message: String, always: Bool = false) {
         let start = at.span.start
-        if reported.contains(start) {
+        if isKept && !always || reported.contains(start) {
             return
         }
 
         reported.append(start)
+        first = first ?? (site: at, message: message)
         diagnostics.append(.error(.ERR_NotConstant, at.span, message))
     }
 
@@ -331,9 +379,9 @@ struct CompileTimeWalker {
             report(node.syntax, "\(what) runs at compile time, so it cannot use '\(name)', \(why)")
         } else if let call = node as? BoundCall, isOutside(call.function) {
             let called = InvocationExpressionSyntax.cast(call.syntax)?.expression.node ?? call.syntax
-            report(called, "\(what) runs before the function does, so it cannot see '\(call.function.name)'")
+            report(called, "\(what) runs before the function does, so it cannot see '\(call.function.name)'", always: true)
         } else if let reference = node as? BoundFunctionReference, isOutside(reference.function) {
-            report(reference.syntax, "\(what) runs before the function does, so it cannot see '\(reference.function.name)'")
+            report(reference.syntax, "\(what) runs before the function does, so it cannot see '\(reference.function.name)'", always: true)
         } else if let call = node as? BoundCall, !CompileTimeRules.mayCall(call.function) {
             if let effectName = CompileTimeRules.effectOf(call.function) {
                 report(call.syntax, "\(what) runs at compile time, so it cannot use '\(effectName)', which reads, writes or waits")
@@ -341,7 +389,7 @@ struct CompileTimeWalker {
                 report(call.syntax, "\(what) runs at compile time, so it can call only a 'const fn'; '\(call.function.name)' is not one")
             }
         } else if let call = node as? BoundCall, call.function.name == "compileError", call.arguments.count == 1, CompileTimeRules.inCore(call.function), !CompileTimeWalker.isStringLiteral(call.arguments[0]) {
-            report(call.arguments[0].syntax, "'compileError' takes its message as a string literal")
+            report(call.arguments[0].syntax, "'compileError' takes its message as a string literal", always: true)
         } else if let reference = node as? BoundFunctionReference, !CompileTimeRules.mayCall(reference.function) {
             report(reference.syntax, "\(what) runs at compile time, so it can use only a 'const fn'; '\(reference.function.name)' is not one")
         } else if let binary = node as? BoundBinaryOperator, let method = binary.method, !CompileTimeRules.mayCall(method) {
@@ -352,7 +400,9 @@ struct CompileTimeWalker {
             report(unary.syntax, "\(what) runs at compile time, so it can use only a 'const' operator; this '\(method.name)' is not one")
         } else if let unsafeBlock = node as? BoundScopedBlock, unsafeBlock.scopeKind == .Unsafe {
             report(unsafeBlock.syntax, "\(what) runs at compile time, so it cannot use 'unsafe'")
-            return
+            if !isKept {
+                return
+            }
         } else if let access = node as? BoundFieldAccess, CompileTimeWalker.setAtRunTime(access.field) {
             // A global set at run time: 'static let', a module-level 'var'.
             report(access.syntax, "\(what) runs at compile time, so it can read only constants; '\(access.field.name)' is set when the program runs")
@@ -362,13 +412,13 @@ struct CompileTimeWalker {
         } else if let access = node as? BoundIndexAccess, let used = access.subscriptFunction, !CompileTimeRules.mayCall(used) {
             report(access.syntax, "\(what) runs at compile time, so it can use only a 'const subscript'; the one of '\(used.containingSymbol?.name ?? "")' is not one")
         } else if let local = node as? BoundLocalAccess, outside(local.local.declaringSyntax) {
-            report(local.syntax, "\(what) runs before the function does, so it cannot see '\(local.local.name)'")
+            report(local.syntax, "\(what) runs before the function does, so it cannot see '\(local.local.name)'", always: true)
             return
         } else if let parameter = node as? BoundParameterAccess, outside(parameter.parameter.declaringSyntax) {
-            report(parameter.syntax, "\(what) runs before the function does, so it cannot see '\(parameter.parameter.name)'")
+            report(parameter.syntax, "\(what) runs before the function does, so it cannot see '\(parameter.parameter.name)'", always: true)
             return
         } else if let access = node as? BoundSelfAccess, block != none {
-            report(access.syntax, "\(what) runs before the function does, so it cannot see 'self'")
+            report(access.syntax, "\(what) runs before the function does, so it cannot see 'self'", always: true)
             return
         }
 
@@ -382,10 +432,53 @@ struct CompileTimeWalker {
             return
         }
 
+        if let call = node as? BoundCall {
+            for (argument, parameter) in zip(call.arguments, call.function.parameters) where parameter.type is FunctionTypeSymbol && parameter.isDeclared && !parameter.isVariadic && !parameter.isEscaping {
+                contain(argument)
+            }
+        } else if let call = node as? BoundIndirectCall {
+            contain(call.callee)
+            if let called = call.callee.type as? FunctionTypeSymbol {
+                for i in 0..<call.arguments.count where i < called.parameterTypes.count && called.parameterTypes[i] is FunctionTypeSymbol && !called.isEscaping(i) {
+                    contain(call.arguments[i])
+                }
+            }
+        } else if let closure = node as? BoundClosure, keepsClosures, !isKept, !contained.contains(where: { $0 === closure }), !CompileTimeWalker.yields(closure.body) {
+            // What it captures is worked out where it is written.
+            for capture in closure.captures {
+                if let initializer = capture.initializer {
+                    visit(initializer)
+                }
+            }
+
+            isKept = true
+            visit(closure.body)
+            isKept = false
+            return
+        }
+
         for child in node.children {
             visit(child)
         }
     }
+
+    /// Notes a closure written straight for a parameter that takes a function
+    /// and does not keep it.
+    mutating fn contain(_ argument: BoundExpression) {
+        guard argument.type is FunctionTypeSymbol, let closure = EscapeChecker.unwrapped(argument) as? BoundClosure else {
+            return
+        }
+
+        contained.append(closure)
+        // A thunk that converts another passes it on, to call.
+        if let wrapped = closure.wrapped {
+            contain(wrapped)
+        }
+    }
+
+    /// Whether a closure's body is a generator's, which runs as its values
+    /// are asked for.
+    static fn yields(_ node: BoundNode) -> Bool => node is BoundYield || !(node is BoundClosure || node is BoundLocalFunction) && node.children.contains(where: { CompileTimeWalker.yields($0) })
 
     /// The function or computed property a node uses.
     static fn usedBy(_ node: BoundNode) -> Symbol? {

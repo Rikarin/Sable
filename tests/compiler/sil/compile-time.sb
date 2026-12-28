@@ -592,3 +592,112 @@ const A: Int = first({ all in
 fn main() {
     print("\(A)")
 }
+
+//=== a-closure-a-constant-holds-runs-with-the-program
+//@ run: interpret
+//@ check: clean
+// Its body may call what is no 'const fn': only what is called while
+// compiling may not (#6521).
+module M
+fn atRunTime(_ n: Int) -> Int {
+    print("at run time")
+    return n + 1
+}
+struct Later {
+    let name: String
+    let make: (Int) -> Int
+    let more: ((Int) -> Int)?
+}
+const fn later(_ by: Int) -> Later {
+    let twice = by * 2
+    return Later(name: "by \(by)", make: { atRunTime($0) + twice }, more: { n in
+        let inner = { (m: Int) -> Int in atRunTime(n) + m }
+        return inner(twice)
+    })
+}
+const Two: Later = later(2)
+const Held: Later[] = [later(3), Later(name: "none", make: { atRunTime($0) }, more: none)]
+// What of it is no closure is a constant like any other.
+const Name: String = Two.name
+fn main() {
+    print("\(Name) \(Two.make(1)) \(Two.more!(10))")
+    print("\(Held[0].make(1)) \(Held[1].make(1)) \(later(5).make(1))")
+}
+
+//=== a-closure-called-while-compiling-is-held-to-it
+//@ run: check
+//@ view: claims
+// Where it is called, not where it is made (#6521).
+module M
+fn atRunTime(_ n: Int) -> Int => n + 1
+struct Later {
+    let make: (Int) -> Int
+    const fn made(_ n: Int) -> Int => make(n)
+}
+const fn later(_ by: Int) -> Later => Later(make: { atRunTime($0) + by })
+const fn printing() -> Later => Later(make: { n in print(n); return n })
+const fn alright() -> Later => Later(make: { $0 + 1 })
+const fn nested() -> () -> (Int) -> Int {
+    return {
+        let inner = { (n: Int) -> Int in atRunTime(n) }
+        return inner
+    }
+}
+const fn local() -> Int {
+    let f = { (n: Int) -> Int in atRunTime(n) }
+    return f(1)
+}
+
+const Kept: Later = later(1)
+const Called: Int = later(1).make(1)   //! S3220 the constant 'Called' cannot be computed while compiling: a closure it calls runs at compile time, so it can call only a 'const fn'; 'atRunTime' is not one
+const Through: Int = Kept.made(1)   //! S3220 the constant 'Through' cannot be computed while compiling: a closure it calls
+const Printed: Int = printing().make(1)   //! S3220 a closure it calls runs at compile time, so it cannot use 'print'
+const Fine: Int = alright().make(1)
+const Made: (Int) -> Int = nested()()
+const Inner: Int = nested()()(1)   //! S3220 'atRunTime' is not one
+const Local: Int = local()   //! S3220 'atRunTime' is not one
+comptime {   //! S3220 the 'comptime' block cannot be computed while compiling: a closure it calls
+    let made = later(3)
+    if made.make(1) != 5 {
+        compileError("no")
+    }
+}
+fn main() {
+    print(Kept.make(3))
+}
+
+//=== a-closure-that-is-not-kept-is-held-to-it-where-it-is-written
+//@ run: check
+//@ view: claims
+// It is called in the call it is passed to, or not at all; and what a
+// closure captures is worked out as it is made (#6521).
+module M
+fn atRunTime(_ n: Int) -> Int => n + 1
+struct Later { let make: (Int) -> Int }
+const fn applied(_ f: (Int) -> Int) -> Int => f(1)
+const fn here() -> Int => applied({ atRunTime($0) })   //! S3220 the const fn 'here' runs at compile time, so it can call only a 'const fn'; 'atRunTime' is not one
+const fn mapped() -> Int[] => [1].map({ atRunTime($0) })   //! S3220 'atRunTime' is not one
+const fn atOnce() -> Int => { () -> Int in atRunTime(1) }()   //! S3220 'atRunTime' is not one
+const fn listed() -> Later => Later(make: [by = atRunTime(1)] { n in n + by })   //! S3220 'atRunTime' is not one
+const fn named() -> Later => Later(make: atRunTime)   //! S3220 it can use only a 'const fn'; 'atRunTime' is not one
+fn main() {
+    let n = 3
+    comptime {
+        let kept: Later = Later(make: { (m: Int) -> Int in atRunTime(m) + n })   //! S3220 cannot see 'n'
+    }
+    print(n)
+}
+
+//=== what-a-closure-does-that-is-called-while-compiling-is-shown
+//@ steps
+sable check called.sb
+sable build called.sb -o called
+//--- called.sb
+module M
+fn atRunTime(_ n: Int) -> Int => n + 1
+struct Later { let make: (Int) -> Int }
+const fn later(_ by: Int) -> Later => Later(make: { atRunTime($0) + by })
+const Called: Int = later(1).make(1)
+fn main() {
+    print(Called)
+}

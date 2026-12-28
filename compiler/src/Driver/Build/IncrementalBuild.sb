@@ -59,6 +59,15 @@ struct PlannedFile {
         self.packageName = packageName
     }
 
+    /// The file under another name.
+    fn named(_ name: String) -> PlannedFile {
+        var made = PlannedFile(path, name, features, workspace: workspace, packageName: packageName, embedsWithin: embedsWithin)
+        made.generatorTypes = generatorTypes
+        made.generatorMembers = generatorMembers
+        made.generatorExpressionOnly = generatorExpressionOnly
+        return made
+    }
+
     /// The directory the file is in: where its '#embed's are found.
     var directory: String => Path.directory(NativeBuild.fullPath(path))
 
@@ -100,6 +109,16 @@ struct PackageUnit {
     let name: String
     let version: String
     let dependencies: String[]
+
+    /// What a link of the library as a shared one is given, for the C
+    /// libraries it and what it depends on call, and what those are.
+    var linkArguments: String[] = []
+    var linkInputs: String = ""
+
+    /// Where its source is as a diagnostic says it, where its files are
+    /// named as the package's wherever it is built (PackageUnits.sharedName):
+    /// one on disk, whose source is the user's own.
+    var directory: String? = none
 }
 
 /// How a program is built: the profile's settings that change what comes
@@ -158,9 +177,19 @@ struct BuildSettings {
     var fieldDescriptors: Bool = false
 
     /// How the units take part in a program of several images (SilModule.images),
-    /// and the library it links (SharedLibraries); none for a static one.
+    /// and the libraries it links (SharedLibraries), the standard library's
+    /// first and each package's after those it depends on; none for a static one.
     var images: SharedEdge? = none
-    var shared: SharedLibrary? = none
+    var shared: SharedLibrary[] = []
+
+    /// Whether a file is of one of those (SilUnit.isElsewhere).
+    var isElsewhere: ((SourceFile) -> Bool)? = none
+
+    /// The first unit alone is built, as a shared library.
+    var makesShared: Bool = false
+
+    /// The shared library that has the unit of that name.
+    fn sharing(_ unit: String) -> SharedLibrary? => shared.first(where: { $0.unit == unit })
 
     var debugAssertionsGiven: Bool? = none
     var optimizedProgramGiven: Bool? = none
@@ -311,6 +340,10 @@ struct BuildSettings {
     var forLibrary: BuildSettings {
         get {
             var made = self
+            if let edge = images {
+                made.images = SharedEdge(exports: true, imports: edge.imports, modules: edge.modules)
+            }
+
             if !optimize {
                 made.optimize = true
                 made.optimizedProgramGiven = false
@@ -338,6 +371,21 @@ struct BuildSettings {
     }
 }
 
+extension BuildSettings {
+    /// 'forLibrary', as a library's entry is keyed by it: a shared one's says
+    /// which it is linked against by their entries.
+    var keyingLibraries: BuildSettings {
+        get {
+            var made = forLibrary
+            if native.sharedLibraries {
+                made.images = SharedEdge(exports: true, imports: none)
+            }
+
+            return made
+        }
+    }
+}
+
 /// What a build did: 'kind' is 'fresh' (nothing to do), 'incremental',
 /// 'whole' or 'failed'; or, of one pass of a build, 'libraries': it made
 /// some of the libraries, and the next goes on (LibrariesMade).
@@ -356,6 +404,9 @@ struct BuildOutcome {
     /// The IR of the program's own first unit, where BuildSettings.printsIr
     /// asked for it; nothing was compiled or linked.
     var ir: String? = none
+
+    /// The modules of the shared library made (BuildSettings.makesShared).
+    var modules: String[] = []
 
     /// Whether 'errors' are of the program as it is written, which a module
     /// left out of it may say more of (IncrementalBuild.saidWithAll).
@@ -1062,7 +1113,8 @@ struct IncrementalBuild {
         // What of the other packages nothing of the program's reaches is no
         // part of it.
         let written = ProgramSources(units, texts, optionsOf)
-        let kept = everything || settings.session != none ? none : IncrementalBuild.reached(written)
+        // A shared library has all of a package, whichever program links it.
+        let kept = everything || settings.session != none || settings.native.sharedLibraries ? none : IncrementalBuild.reached(written)
         if let reached = kept {
             IncrementalBuild.leave(&units, &texts, reached)
         }
@@ -1106,7 +1158,7 @@ struct IncrementalBuild {
         // The libraries it is linked against are beside it still.
         let libraries = (try? File.readLines(record + ".libraries")) ?? []
         let found = !settings.native.sharedLibraries || !libraries.isEmpty && libraries.allSatisfy { File.exists(Path.join(Path.directory(executable), $0)) }
-        if settings.session == none, found, let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
+        if settings.session == none, !settings.makesShared, found, let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
             if steps.isShown {
                 steps.looked(CacheLookup(packageName: programName, unit: "", described: described, hit: true, key: buildKey))
             }
@@ -1173,14 +1225,19 @@ struct IncrementalBuild {
                 let whole = SharedLibraries.everything(options)
                 library = whole.trees
                 BuildTimings.end(timings, "library source", started)
-                let (made, errors) = SharedLibraries.standard(whole, options, settings, cache, timings)
-                guard let shared = made else {
-                    return .failed(errors)
+                if !settings.makesShared {
+                    let (made, errors) = SharedLibraries.all(units, fileHashes, whole, options, settings, cache, cacheDirectory, timings)
+                    if !errors.isEmpty {
+                        return .failed(errors)
+                    }
+
+                    settings.shared = made
                 }
 
-                settings.shared = shared
-                settings.images = SharedEdge(exports: false, imports: shared.names)
-                settingsKey += "|images=\(shared.names.key)"
+                let names = SharedNames.joined(settings.shared.map { $0.names })
+                let modules = settings.makesShared ? SharedLibraries.modules(sources.trees[0]) : []
+                settings.images = SharedEdge(exports: false, imports: names, modules: modules)
+                settingsKey += "|images=\(names.key)"
             } else {
                 return .failed(["error: the program has files of the standard library's own modules, which the shared library has already: it is built without shared libraries"])
             }
@@ -1205,7 +1262,7 @@ struct IncrementalBuild {
             return .failed(errors, warnings: outcome.warnings, isWrong: true)
         }
 
-        if outcome.succeeded {
+        if outcome.succeeded && !settings.makesShared {
             // Its local symbols stripped (#300), a frame is named by the
             // debug information, which on macOS a backtrace reads from the
             // .dSYM; on Linux the link keeps the symbols it made local
@@ -1223,8 +1280,8 @@ struct IncrementalBuild {
 
             started = BuildTimings.start(timings)
             IncrementalBuild.record(record, buildKey, executable, outcome.warnings)
-            if let shared = settings.shared {
-                _ = try? File.write(record + ".libraries", shared.fileName + "\n")
+            if !settings.shared.isEmpty {
+                _ = try? File.write(record + ".libraries", settings.shared.map({ $0.fileName + "\n" }).joined())
             }
 
             IncrementalBuild.writeFields(programPath, buildKey, programFields())
@@ -1311,7 +1368,7 @@ struct IncrementalBuild {
     /// Why an executable of the units, its own first, cannot be linked: it
     /// starts nowhere (#2101). None for what need not start.
     static fn startless(_ own: BuildUnit[], _ settings: BuildSettings) -> String? {
-        if settings.library != none || settings.plugin || settings.hotPatch || settings.session != none {
+        if settings.library != none || settings.makesShared || settings.plugin || settings.hotPatch || settings.session != none {
             return none
         }
 
@@ -1537,7 +1594,7 @@ struct IncrementalBuild {
             let unit = BuildUnit(plans[i].name, sources.trees[i], IncrementalBuild.unitContent(fileHashes[i]), library: plans[i].packageUnit != none)
             unit.packageName = IncrementalBuild.packageOf(plans[i])
             if let owner = plans[i].packageUnit {
-                unit.libraryName = IncrementalBuild.sanitize(owner.name).replacing("-", with: "_")
+                unit.libraryName = IncrementalBuild.libraryName(owner)
             }
 
             own.append(unit)
@@ -1552,6 +1609,9 @@ struct IncrementalBuild {
         standard.packageName = "sable-std"
         var units = own
         units.append(standard)
+        if !settings.shared.isEmpty {
+            settings.isElsewhere = IncrementalBuild.filesOf(units.filter({ settings.sharing($0.name) != none }).map { $0.trees })
+        }
 
         // ---- Each unit's interface ---------------------------------------------
         // Read from the unit's .sbi when the unit is as it was, and so is
@@ -1568,7 +1628,7 @@ struct IncrementalBuild {
         // every unit's metadata carry them, as it would compiled whole: the
         // libraries', kept for every program, in an entry of their own
         // (#1145).
-        settings.fieldDescriptors = settings.shared != none || IncrementalBuild.readsFields(faces)
+        settings.fieldDescriptors = !settings.shared.isEmpty || IncrementalBuild.readsFields(faces)
 
         // ---- Each unit's key ---------------------------------------------------
         // Its files, and the interfaces of the units it depends on — not the
@@ -1583,20 +1643,18 @@ struct IncrementalBuild {
         var prints = IncrementalBuild.printsOf(own, standard, declared, dependencies)
         // A shared library is the same for every program: what one has its
         // types conform to, that program registers.
-        if settings.shared != none {
+        if !settings.shared.isEmpty {
             prints.library = "none"
+            for i in 0..<own.count where own[i].isLibrary {
+                prints.conformances[i] = "none"
+            }
         }
 
         // Whether the metadata a unit writes carries field descriptors: in
         // the libraries' entries by their options (codeOptions).
         let fields = settings.fieldDescriptors ? "\nfields" : ""
         standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(prints.library)\(fields)")
-        var forStandard = settings.forLibrary
-        if settings.shared != none {
-            forStandard.images = SharedEdge(exports: true, imports: none)
-        }
-
-        let standardEntry = IncrementalBuild.standardLibraryKey(cache, forStandard, standard.trees, prints.library)
+        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.keyingLibraries, standard.trees, prints.library)
         standard.entry = standardEntry
 
         let dependencyEntries = IncrementalBuild.keyDependencies(own, plans, prints.conformances, standardEntry, settings, cache)
@@ -2237,6 +2295,14 @@ struct IncrementalBuild {
             return .failed([problem], warnings: warnings)
         }
 
+        // A shared library's unit: linked by SharedLibraries, which made it.
+        if settings.makesShared {
+            var outcome = BuildOutcome(true, [], "library", stale.count + made.records.count, 0)
+            outcome.warnings = warnings
+            outcome.modules = settings.images?.modules ?? []
+            return outcome
+        }
+
         // The runtime, as an archive of its own.
         steps.of(own[0].packageName)
         let finding = steps.begin(.Runtime, of: "sable-runtime")
@@ -2545,7 +2611,7 @@ struct IncrementalBuild {
                     }
                 }
 
-                var options = settings.forLibrary.codeOptions
+                var options = settings.keyingLibraries.codeOptions
                 options.append("conformances=\(conformances[i])")
                 var entries = [standardEntry.hash]
                 for dependency in owner.dependencies {
@@ -2681,7 +2747,14 @@ struct IncrementalBuild {
     /// Where each unit's object and records are, and whether it is kept.
     static fn findKept(_ units: BuildUnit[], _ made: LibrariesMade, _ settings: BuildSettings, _ objects: String, _ partsContext: UnitPartsContext?, _ cache: BuildCache) {
         for unit in units {
-            if unit.isLibrary {
+            if let shared = settings.sharing(unit.name) {
+                // Only its records are read, which are beside the library.
+                let kept = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, settings.native.targetOrHost, records: shared.directory)
+                unit.library = kept
+                unit.objectPath = kept.objectPath
+                unit.abiPath = kept.abi
+                unit.cached = true
+            } else if unit.isLibrary {
                 let kept = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, settings.native.targetOrHost, records: made.records[unit.name])
                 unit.library = kept
                 unit.objectPath = kept.objectPath
@@ -2765,7 +2838,7 @@ struct IncrementalBuild {
             asksKnown = asksKnown && (unit.isLibrary || unit === entryUnit || unit.cached)
         }
 
-        if asksKnown && entryUnit.cached && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
+        if asksKnown && entryUnit.cached && !entryUnit.isLibrary && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
             entryUnit.cached = false
             entryUnit.missed = "other units ask something else of each other's types"
         }
@@ -2929,11 +3002,14 @@ struct IncrementalBuild {
         // A library C links: a static one carries the units' objects and the
         // runtime's, a dynamic one links them as an executable does.
         var link = NativeBuildResult(false, "")
-        if let shared = settings.shared {
-            linked.append(shared.path)
-            if let problem = SharedLibraries.put(shared, beside: executable) {
-                linking.end(timings, "link")
-                return .failed([problem], warnings: warnings)
+        if !settings.shared.isEmpty {
+            // Each after those that use it.
+            for shared in settings.shared.reversed() {
+                linked.append(shared.path)
+                if let problem = SharedLibraries.put(shared, beside: executable) {
+                    linking.end(timings, "link")
+                    return .failed([problem], warnings: warnings)
+                }
             }
 
             link = NativeObjects.link(linked, executable, options: settings.linking, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
@@ -3095,8 +3171,8 @@ struct IncrementalBuild {
             return .failed([detail])
         }
 
-        if settings.shared != none {
-            return .failed(["error: the program cannot be linked against shared libraries, as it has to be compiled whole: \(detail)"])
+        if !settings.shared.isEmpty {
+            return .failed([settings.makesShared ? detail : "error: the program cannot be linked against shared libraries, as it has to be compiled whole: \(detail)"])
         }
 
         if settings.printsIr {
@@ -3465,6 +3541,9 @@ struct IncrementalBuild {
         return IncrementalBuild.filesOf(seen)
     }
 
+    /// What the files of a package's library are named.
+    static fn libraryName(_ owner: PackageUnit) -> String => IncrementalBuild.sanitize(owner.name).replacing("-", with: "_")
+
     /// The units a library depends on, directly or not.
     static fn needsOf(_ unit: BuildUnit, _ own: BuildUnit[], _ plans: UnitPlan[]) -> Set<String> {
         guard let at = own.firstIndex(where: { $0 === unit }), let owner = plans[at].packageUnit else {
@@ -3720,6 +3799,7 @@ struct IncrementalBuild {
         unit.debugged = settings.debug
         unit.servesOthers = settings.images?.exports ?? false
         unit.sees = sees
+        unit.isElsewhere = settings.isElsewhere
         unit.asked = asked
         unit.named = named
         unit.promised = promised
@@ -4266,9 +4346,9 @@ struct IncrementalBuild {
         return inputs
     }
 
-    /// The units that are in the program itself: all but the standard
-    /// library, last of them, where a shared library has it.
-    static fn linkedIn(_ units: BuildUnit[], _ settings: BuildSettings) -> BuildUnit[] => settings.shared == none ? units : units[..<(units.count - 1)].toArray()
+    /// The units that are in the program itself: all but those a shared
+    /// library has.
+    static fn linkedIn(_ units: BuildUnit[], _ settings: BuildSettings) -> BuildUnit[] => units.filter { settings.sharing($0.name) == none }
 
     /// What a unit's '.abi' says it registers, and whether it describes values.
     static fn registrationsIn(_ path: String) -> (lines: String[], describes: Bool) {
@@ -4295,7 +4375,7 @@ struct IncrementalBuild {
         var registrations: String[] = []
         let everything = settings.native.pluginHostManifest != none || settings.hotManifest != none || settings.session != none
         // A shared library describes the values it has the types of, whoever asks.
-        var describes = everything || settings.shared != none
+        var describes = everything || !settings.shared.isEmpty
         for unit in IncrementalBuild.linkedIn(units, settings) {
             let said = IncrementalBuild.registrationsIn(unit.abiPath)
             describes = describes || said.describes

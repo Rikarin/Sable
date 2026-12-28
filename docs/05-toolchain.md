@@ -4738,7 +4738,10 @@ which in a static program the unit it starts in makes once some code casts
 to the protocol. Of a type, a protocol and what says that the one conforms to
 the other, each may be another image's: the one that has any of the three
 makes them (`SilGen.isServedElsewhere`), and one that has none of them leaves
-them to those that do. What an
+them to those that do. Nor is made again what a library linked against
+exports already, an instance's tables, boxer or describer
+(`SilUnit.isMade`): a library of one class would otherwise have the tables of
+every instance the standard library has. What an
 image registers of its types with the runtime (docs/06 §6.3) stays its own.
 
 **What may be inlined over the edge** is what already crosses units: the

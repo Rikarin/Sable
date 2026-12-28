@@ -72,6 +72,41 @@ fn looksLikeXml(_ bytes: U8[]) -> Bool {
     return i < bytes.count && bytes[i] == 0x3C
 }
 
+/// What an `href` gave: an image, a document, or neither.
+struct SvgImage {
+    /// The image, premultiplied where the render makes pixels.
+    var image: Image<Rgba8>? = none
+    var document: SvgDocument? = none
+
+    /// What the renders of the document kept, where it is kept itself.
+    var kept: SvgKept = SvgKept()
+
+    /// How many bytes it takes, and whether it is kept: where there was no
+    /// room it is read again each time, from the URL, or from the bytes
+    /// `resources` gave, where those are kept.
+    var size: Int = 0
+    var isKept: Bool = true
+    var url: String = ""
+    var data: U8[]? = none
+}
+
+extension SvgDocument {
+    /// About how many bytes the document takes.
+    var keptSize: Int {
+        get {
+            var size = 0
+            for node in nodes {
+                size += 256 + node.text.utf8Count
+                for (name, value) in node.props {
+                    size += 64 + name.utf8Count + value.utf8Count
+                }
+            }
+
+            return size
+        }
+    }
+}
+
 extension SvgRender {
     /// An `<image>`: a raster image (PNG, JPEG, or any format `Image`
     /// decodes, within `imageLimits`) or an SVG document, from a `data:` URL
@@ -101,35 +136,23 @@ extension SvgRender {
             }
         }
 
-        drawHref(&sink, href, x, y, w, h, parseAspect(prop(index, "preserveAspectRatio")), style)
+        drawHref(&sink, index, href, x, y, w, h, parseAspect(prop(index, "preserveAspectRatio")), style)
     }
 
-    /// The image of the `href` fitted to the rectangle (a side missing the
-    /// image's own, or found from the other) as the aspect says.
-    mutating fn drawHref<S: DrawingSink>(_ sink: inout S, _ href: String, _ rect: RectF, _ aspect: SvgAspect, _ style: SvgStyle) {
-        drawHref(&sink, href, rect.x, rect.y, rect.width, rect.height, aspect, style)
+    /// The image of the element's `href` fitted to the rectangle (a side
+    /// missing the image's own, or found from the other) as the aspect says.
+    mutating fn drawHref<S: DrawingSink>(_ sink: inout S, _ index: Int, _ href: String, _ rect: RectF, _ aspect: SvgAspect, _ style: SvgStyle) {
+        drawHref(&sink, index, href, rect.x, rect.y, rect.width, rect.height, aspect, style)
     }
 
-    mutating fn drawHref<S: DrawingSink>(_ sink: inout S, _ href: String, _ x: F32, _ y: F32, _ w: F32?, _ h: F32?, _ aspect: SvgAspect, _ style: SvgStyle) {
-        var bytes: U8[] = []
-        var svg = false
-        if let (data, isSvg) = decodeDataUrl(href) {
-            bytes = data
-            svg = isSvg
-        } else if href.hasPrefix("#") {
-            return
-        } else if let found = options.resources(href) {
-            bytes = found
-        } else {
-            return
-        }
-
-        if svg || looksLikeXml(bytes) || isGzip(bytes) {
+    mutating fn drawHref<S: DrawingSink>(_ sink: inout S, _ index: Int, _ href: String, _ x: F32, _ y: F32, _ w: F32?, _ h: F32?, _ aspect: SvgAspect, _ style: SvgStyle) {
+        guard let k = imageIndex(index, href) else { return }
+        guard let found = image(at: k) else { return }
+        if let inner = found.document {
             if nesting >= options.maxNesting {
                 return
             }
 
-            guard let inner = try? SvgDocument.parse(bytes: bytes) else { return }
             let own = inner.size.pixels
             let rect = fitted(x, y, w, h, own.width, own.height)
             if !(rect.width > 0) || !(rect.height > 0) || !(own.width > 0) || !(own.height > 0) {
@@ -144,7 +167,9 @@ extension SvgRender {
             // looked for, as resvg does not: only `data:` URLs are read.
             var nested = options
             nested.resources = { _ in none }
-            var r = SvgRender(inner, nested, nesting: nesting + 1)
+            var r = SvgRender(inner, nested, nesting: nesting + 1, kept: found.kept)
+            r.makesPixels = makesPixels
+            r.keptBytes = keptBytes
             r.ctms = [ctm]
             r.drawn = drawn
             r.filterPixels = filterPixels
@@ -158,12 +183,16 @@ extension SvgRender {
             measured = r.measured
             curveMeter = r.curveMeter
             laidOut = r.laidOut
+            if found.isKept {
+                keptBytes = r.keptBytes
+            }
+
             popTransform(&sink)
             sink.popClip()
             return
         }
 
-        guard let decoded = try? Image<Rgba8>.decode(bytes, limits: options.imageLimits) else { return }
+        guard let decoded = found.image else { return }
         let iw = F32(decoded.width)
         let ih = F32(decoded.height)
         let rect = fitted(x, y, w, h, iw, ih)
@@ -183,6 +212,100 @@ extension SvgRender {
         if clips {
             sink.popClip()
         }
+    }
+
+    /// Which of the images kept the element's `href` gives, looked for where
+    /// it was not before; none where there is none.
+    mutating fn imageIndex(_ index: Int, _ href: String) -> Int? {
+        if let k = kept.imageOf[index] {
+            return k
+        }
+
+        if let k = kept.hrefs[href] {
+            kept.imageOf[index] = k
+            return k
+        }
+
+        var found = SvgImage()
+        if let (data, isSvg) = decodeDataUrl(href) {
+            found = read(data, isSvg)
+            found.url = href
+        } else if href.hasPrefix("#") {
+            return none
+        } else if let data = options.resources(href) {
+            found = read(data, false)
+            if !found.isKept && keep(data.count) {
+                found.data = data
+            }
+
+            found.url = href
+        }
+
+        let k = kept.images.count
+        kept.images.append(found)
+        kept.hrefs[href] = k
+        kept.imageOf[index] = k
+        return k
+    }
+
+    /// The image kept, or read again where it was too large to keep: each
+    /// time that is done counts as some elements drawn, by its size, and
+    /// past the limit there is none.
+    mutating fn image(at k: Int) -> SvgImage? {
+        let found = kept.images[k]
+        if found.isKept {
+            return found
+        }
+
+        // The first time, it is there, just read.
+        if found.image != none || found.document != none {
+            kept.images[k].image = none
+            kept.images[k].document = none
+            return found
+        }
+
+        if drawn >= options.maxElementsDrawn {
+            return none
+        }
+
+        drawn += 1 + found.size / 4096
+        if let data = found.data {
+            return read(data, false)
+        }
+
+        if let (data, isSvg) = decodeDataUrl(found.url) {
+            return read(data, isSvg)
+        }
+
+        return options.resources(found.url).map { read($0, false) }
+    }
+
+    /// The image or the document of the bytes, and whether there is room to
+    /// keep it.
+    mutating fn read(_ bytes: U8[], _ isSvg: Bool) -> SvgImage {
+        var found = SvgImage()
+        if isSvg || looksLikeXml(bytes) || isGzip(bytes) {
+            guard let document = try? SvgDocument.parse(bytes: bytes) else { return found }
+            found.size = document.keptSize
+            found.document = document
+        } else {
+            guard let image = try? Image<Rgba8>.decode(bytes, limits: options.imageLimits) else { return found }
+            found.size = image.width * image.height * 4
+            found.image = makesPixels ? image.premultiplied() : image
+        }
+
+        found.isKept = keep(found.size)
+        return found
+    }
+
+    /// Whether there is room to keep so many bytes more, which are then kept.
+    mutating fn keep(_ size: Int) -> Bool {
+        if size > options.imageLimits.maximumBytes - keptBytes {
+            return false
+        }
+
+        keptBytes += size
+        return true
     }
 
     /// An image's rectangle: its width and height those given, or found

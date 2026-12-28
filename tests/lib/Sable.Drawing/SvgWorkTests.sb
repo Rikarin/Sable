@@ -135,3 +135,98 @@ fn theStopsKeptHaveTheOpacityOfNoShape() {
         expect(image[x, y].g == 255 && image[x, y].r == 0 && (Int(image[x, y].a) - alpha).abs() <= 2, "\(x), \(y): \(image[x, y])")
     }
 }
+
+/// How often each `href` was asked for, and what was drawn.
+fn drawnAsking(_ body: String, _ given: SvgRenderOptions = SvgRenderOptions(), _ found: @escaping (String) -> U8[]?) -> (Image<Rgba8>, String[]) {
+    var asked: String[] = []
+    var options = given
+    options.resources = { href in
+        asked.append(href)
+        return found(href)
+    }
+
+    let image = svg(body).rasterize(options: options)
+    return (image, asked)
+}
+
+fn png(_ side: Int, _ color: Rgba8) -> U8[] => Image(width: side, height: side, fill: color).encoded(as: .Png)
+
+@test
+fn anImageIsAskedForOnceHoweverOftenItIsDrawn() {
+    let uses = "<defs><image id='a' href='a' width='5' height='5'/></defs><use href='#a'/><use href='#a' x='5'/><use href='#a' x='10'/>"
+    let others = "<image href='a' x='15' width='5' height='5'/><image href='b' width='5' height='5'/><image href='b' width='5' height='5'/><filter id='f'><feImage href='a'/></filter><rect y='10' width='10' height='10' filter='url(#f)'/>"
+    let half = Rgba8(r: 0, g: 100, b: 255, a: 128)
+    let (image, asked) = drawnAsking(uses + others) { $0 == "a" ? png(3, half) : none }
+    expect(asked == ["a", "b"])
+    for (x, y) in [(2, 2), (7, 2), (12, 2), (17, 2), (5, 15)] {
+        let pixel = image[x, y]
+        expect((Int(pixel.a) - 128).abs() <= 1 && (Int(pixel.g) - 100).abs() <= 2 && pixel.b >= 253, "\(x), \(y): \(pixel)")
+    }
+
+    // A document, and what is in it, as well.
+    let inner = "<svg xmlns='http://www.w3.org/2000/svg' width='5' height='5'><linearGradient id='g'><stop stop-color='lime'/></linearGradient><rect id='r' width='5' height='5' fill='url(#g)'/></svg>"
+    let (drawn, once) = drawnAsking(uses) { _ in inner.utf8Bytes() }
+    expect(once == ["a"] && drawn[2, 2].g == 255 && drawn[7, 2].g == 255 && drawn[12, 2] == Rgba8(r: 0, g: 255, b: 0) && drawn[17, 2].a == 0)
+}
+
+@test
+fn anImageOfADataUrlIsReadOnceHoweverOftenItIsDrawn() {
+    // Each reading of the document makes some objects for each element.
+    let inner = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\("<desc>a</desc>".repeated(1000))<rect width='20' height='20' fill='lime'/></svg>"
+    let url = "data:image/svg+xml;base64," + Base64.encode(inner.utf8Bytes())
+    let document = svg("<defs><image id='a' href='\(url)' width='20' height='20'/></defs>" + "<use href='#a'/>".repeated(100))
+    let before = MemoryStatistics.current().allocations
+    expect(document.rasterize()[10, 10] == Rgba8(r: 0, g: 255, b: 0))
+    let made = MemoryStatistics.current().allocations - before
+    expect(made < 100000, "\(made) objects")
+}
+
+@test
+fn whatIsKeptOfImagesHasALimitAndTheRestCountsAsDrawn() {
+    let color = Rgba8(r: 0, g: 255, b: 0)
+    var options = SvgRenderOptions()
+    let uses = "<defs><image id='a' href='a' width='20' height='20'/><image id='b' href='b' width='20' height='20'/></defs>" + "<use href='#a'/><use href='#b'/>".repeated(20)
+    // Of two images of 40,000 bytes there is room for one, and for the few
+    // bytes the other is read from.
+    options.imageLimits = ImageLimits(maximumBytes: 45000)
+    let (image, asked) = drawnAsking(uses, options) { _ in png(100, color) }
+    expect(image[5, 5] == color && asked == ["a", "b"])
+    // With room for the one alone, the other is asked for each time, of ten
+    // elements and one each, until there are as many as may be drawn.
+    options.imageLimits = ImageLimits(maximumBytes: 40000)
+    options.maxElementsDrawn = 60
+    let (second, more) = drawnAsking(uses, options) { _ in png(100, color) }
+    expect(second[5, 5] == color && more.count >= 4 && more.count <= 6, "\(more)")
+}
+
+/// A sink that keeps the images it is given.
+struct ImageSink: DrawingSink {
+    var images: Image<Rgba8>[] = []
+
+    mutating fn pushTransform(_ transform: Matrix3x2) { }
+    mutating fn popTransform() { }
+    mutating fn pushClip(_ path: Path2D, rule: FillRule) { }
+    mutating fn popClip() { }
+    mutating fn pushLayer(opacity: F32, blend: BlendMode) { }
+    mutating fn popLayer() { }
+    mutating fn pushMask(_ kind: MaskKind) { }
+    mutating fn beginMaskedContent() { }
+    mutating fn popMask() { }
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule) { }
+    mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) { }
+
+    mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter) {
+        images.append(image)
+    }
+
+    mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) { }
+}
+
+@test
+fn aSinkOfVectorsIsGivenAnImageAsItIs() {
+    let half = Rgba8(r: 3, g: 100, b: 255, a: 7)
+    let url = "data:image/png;base64," + Base64.encode(png(2, half))
+    var sink = ImageSink()
+    svg("<image id='a' href='\(url)' width='5' height='5'/><use href='#a'/>").render(into: &sink)
+    expect(sink.images.count == 2 && sink.images.allSatisfy { $0[1, 1] == half })
+}

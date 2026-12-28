@@ -226,17 +226,33 @@ public final class Archive {
         var entries: ArchiveEntry[] = []
         var i = 0
         for entry in tar {
-            let isSymlink = entry.kind == .Symlink
-            var size = isSymlink ? 0 : entry.size
+            var size = entry.size
             if entry.kind == .HardLink, let holder = holders[i] {
                 size = tar[holder].size
             }
 
-            entries.append(ArchiveEntry(name: Archive.name(entry.name), size: size, isDirectory: entry.kind == .Directory, isSymlink: isSymlink, modified: entry.modified, mode: entry.mode, index: i))
+            entries.append(Archive.entry(entry, size: size, index: i))
             i += 1
         }
 
         return entries
+    }
+
+    /// A tar archive's entry, of so many bytes: a hard link has those of its
+    /// file.
+    static fn entry(_ entry: TarEntry, size: Int, index: Int) -> ArchiveEntry {
+        let isSymlink = entry.kind == .Symlink
+        return ArchiveEntry(name: Archive.name(entry.name), size: isSymlink ? 0 : size, isDirectory: entry.kind == .Directory, isSymlink: isSymlink, modified: entry.modified, mode: entry.mode, index: index)
+    }
+
+    static fn entry(_ entry: ZipEntry, index: Int) -> ArchiveEntry {
+        // One that ends with "\\" and is a directory was made on Windows.
+        let separator: U8 = entry.isDirectory && entry.name.hasSuffix("\\") ? 0x5C : 0x2F
+        return ArchiveEntry(name: Archive.name(entry.name, separator: separator), size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: index)
+    }
+
+    static fn entry(_ entry: SevenZipEntry, index: Int) -> ArchiveEntry {
+        return ArchiveEntry(name: entry.name, size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: index)
     }
 
     /// A name with no "/" at its end, or none of another separator, but where
@@ -260,9 +276,7 @@ public final class Archive {
         var entries: ArchiveEntry[] = []
         var i = 0
         for entry in zip.entries {
-            // One that ends with "\\" and is a directory was made on Windows.
-            let separator: U8 = entry.isDirectory && entry.name.hasSuffix("\\") ? 0x5C : 0x2F
-            entries.append(ArchiveEntry(name: Archive.name(entry.name, separator: separator), size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: i))
+            entries.append(Archive.entry(entry, index: i))
             i += 1
         }
 
@@ -274,7 +288,7 @@ public final class Archive {
         var i = 0
         for entry in sevenZip.entries {
             if !entry.isAnti {
-                entries.append(ArchiveEntry(name: entry.name, size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: i))
+                entries.append(Archive.entry(entry, index: i))
             }
 
             i += 1
@@ -392,6 +406,41 @@ public final class Archive {
             try archive.extract(to: directory, options: options)
         } else {
             try Tar.extract(reading: TarInput(source, compression), to: directory, options: options)
+        }
+    }
+
+    /// The same, of some of the entries, or by other names.
+    ///
+    /// The closure says where each goes, by a name in the directory: the
+    /// entry's own (`ArchiveEntry.name`) or another, or none to pass it over.
+    /// It is held to what an archive's own name is, after the closure and
+    /// `ExtractOptions.strippedComponents`, which is of the name it gives.
+    /// A tar archive's hard link is made to where the file it names was
+    /// extracted, and fails where that was passed over.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// try! Directory.create(temp.path.appending("in/docs/img"), recursive: true)
+    /// try! File.write(temp.path.appending("in/docs/a.md"), "about")
+    /// try! File.write(temp.path.appending("in/b.txt"), "other")
+    /// try! Zip.create(temp.path.appending("a.zip"), from: temp.path.appending("in"))
+    /// // The directory "docs" alone, and what is in it with no "docs/" before.
+    /// var options = ExtractOptions()
+    /// options.strippedComponents = 1
+    /// let archive = try! Archive.open(temp.path.appending("a.zip"))
+    /// try! archive.extract(to: temp.path.appending("made"), options: options) { entry in
+    ///     entry.name.hasPrefix("docs/") ? entry.name : none
+    /// }
+    /// assert(try! File.read(temp.path.appending("made/a.md")) == "about")
+    /// assert(try! Directory.list(temp.path.appending("made")).sorted() == ["a.md", "img"])
+    /// ```
+    public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions(), password: String? = none, _ place: (ArchiveEntry) throws(IoError) -> String?) throws(IoError) {
+        if let archive = zip {
+            try archive.extract(to: directory, options: options, password: password, place)
+        } else if let archive = sevenZip {
+            try archive.extract(to: directory, options: options, place)
+        } else {
+            try Tar.extract(reading: TarInput(source, compression), to: directory, options: options, place)
         }
     }
 }

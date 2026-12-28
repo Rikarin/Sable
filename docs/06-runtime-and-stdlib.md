@@ -3723,6 +3723,17 @@ as good as `zstd --train`'s.
   a file that is. Set-id bits are dropped. Limits bound the entries, each
   one's bytes and all of them; a program that swaps directories meanwhile is
   not defended against.
+- **Some of the entries, by other names.** `extract(to:options:_:)`, of
+  `Archive`, `ZipArchive`, `SevenZipArchive`, `Zip` and `Tar` alike, asks a
+  closure where each `ArchiveEntry` goes: a name in the directory, or none to
+  pass it over. `ExtractOptions.strippedComponents` leaves out so many of the
+  first parts of that name, or of the entry's own where there is no closure
+  (`tar --strip-components`), and passes over what has no more. Everything
+  above is asked of the name that comes of it, and nothing of the archive's
+  own: a symbolic link's target is looked at from where the link is made. The
+  whole of a name is refused where it leads out, the parts left out too. A
+  tar's hard link is made to where the file it names went, and fails where
+  that was passed over, as its bytes are gone by then.
 - **Zip** takes what the central directory says, and refuses an entry whose
   own header says another name or method, entries that overlap (the bombs
   that are a thousand times their size are made so), and bytes that are more,

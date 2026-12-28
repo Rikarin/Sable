@@ -519,17 +519,48 @@ public final class ZipArchive {
     /// assert(try! File.read(temp.path.appending("notes/a.txt")) == "hello")
     /// ```
     public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions(), password: String? = none) throws(IoError) {
-        let extraction = try Extraction(directory.filePath, options)
+        try self.extract(directory.filePath, options, password) { entry, _ in entry.name }
+    }
+
+    /// The same, of some of the entries, or by other names.
+    ///
+    /// The closure says where each goes, by a name in the directory: the
+    /// entry's own (`ArchiveEntry.name`) or another, or none to pass it over.
+    /// It is held to what an archive's own name is, after the closure and
+    /// `ExtractOptions.strippedComponents`, which is of the name it gives.
+    ///
+    /// ```sable
+    /// let writer = ZipWriter(MemoryStream())
+    /// try! writer.add("docs/a.md", "about".utf8Bytes())
+    /// try! writer.add("src/a.sb", "code".utf8Bytes())
+    /// try! writer.finish()
+    /// let temp = try! Temp.directory()
+    /// try! ZipArchive(writer.inner.bytes).extract(to: temp.path) { $0.name.hasSuffix(".md") ? $0.name : none }
+    /// assert(try! File.read(temp.path.appending("docs/a.md")) == "about")
+    /// assert(!File.exists(temp.path.appending("src")))
+    /// ```
+    public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions(), password: String? = none, _ place: (ArchiveEntry) throws(IoError) -> String?) throws(IoError) {
+        try self.extract(directory.filePath, options, password) { entry, i throws(IoError) in try place(Archive.entry(entry, index: i)) }
+    }
+
+    fn extract(_ directory: FilePath, _ options: ExtractOptions, _ password: String?, _ place: (ZipEntry, Int) throws(IoError) -> String?) throws(IoError) {
+        let extraction = try Extraction(directory, options)
+        var i = -1
         for entry in entries {
+            i += 1
             try extraction.count()
+            guard let name = try place(entry, i), let parts = try extraction.parts(name, isLink: entry.isSymlink) else {
+                continue
+            }
+
             if entry.isSymlink {
                 let target = try self.read(entry, limit: 65536, password: password)
-                try extraction.link(entry.name, to: .fromUtf8Lossy(target))
+                try extraction.link(name, parts, to: .fromUtf8Lossy(target))
             } else if entry.isDirectory {
-                try extraction.directory(entry.name, mode: entry.mode, modified: entry.modified)
+                try extraction.directory(name, parts, mode: entry.mode, modified: entry.modified)
             } else {
                 var reader = try self.reader(for: entry, password: password)
-                try extraction.file(entry.name, mode: entry.mode, modified: entry.modified, reading: &reader)
+                try extraction.file(name, parts, mode: entry.mode, modified: entry.modified, reading: &reader)
             }
         }
 

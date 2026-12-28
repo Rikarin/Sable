@@ -149,6 +149,49 @@ extension SilGen {
         return made
     }
 
+    /// In a program compiled whole, the tables of the instances of generic
+    /// classes for the protocols cast to (#6539): an object is held as a class
+    /// it derives from, or as an 'AnyObject', in no box that says its type
+    /// ('boxed'), and no declaration names it ('castTarget'). Of those the code
+    /// makes an object of alone, as one named as a type is never cast. In
+    /// units, the one that names the instance makes them (instanceTables).
+    /// True when it made one.
+    fn objectTables() -> Bool {
+        if silModule.unit != none || castTargets.isEmpty || objectsTabled == [silModule.functions.count, castTargets.count] {
+            return false
+        }
+
+        objectsTabled = [silModule.functions.count, castTargets.count]
+        var objects = Set<SilType>()
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let allocation = instruction as? AllocRefInst {
+                        objects.insert(allocation.classType)
+                    }
+                }
+            }
+        }
+
+        var made = false
+        for entry in loweredTypesInOrder() {
+            guard let instance = entry.type as? NamedTypeSymbol, instance.isConstructed, instance.typeKind == .Class || instance.typeKind == .Actor,
+                let value = entry.silType, objects.contains(value), !SilType.mentionsOpaque(value), let at = instance.originalDefinition.declarations.first else {
+                continue
+            }
+
+            for protocolType in castTargets where SilGen.isTabledProtocol(protocolType) && !SilGen.isMarker(protocolType) && Conversions.satisfies(instance, protocolType) {
+                if templated.insert(SilGen.templateKey("instance \(value.description)", SilGen.qualifiedName(protocolType))),
+                    !endsNever(instance, protocolType, templated: compilesOnce && hasTemplate(instance, protocolType)) {
+                    made = true
+                    _ = witnessTable(instance, value, protocolType, at)
+                }
+            }
+        }
+
+        return made
+    }
+
     /// A type made of others, which no declaration is the only one of.
     static fn isInstance(_ type: TypeSymbol) -> Bool {
         if let named = type as? NamedTypeSymbol {

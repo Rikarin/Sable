@@ -969,3 +969,69 @@ fn anEntrySaidToBeOfAnySizeIsCutShort() async throws {
 
     expect(said == "the stream ended before what was needed")
 }
+
+/// A tar archive of a file, "a", and of what the closure adds.
+fn withLinks(_ links: (String, String)[]) -> U8[] {
+    return archive { writer throws(IoError) in
+        try writer.add(TarEntry("a"), "hello".utf8Bytes())
+        for (name, target) in links {
+            var link = TarEntry(name, kind: .HardLink)
+            link.linkTarget = target
+            try writer.add(link)
+        }
+    }
+}
+
+/// A hard link to its own place is that file, which stays (#5438).
+@test(arguments: [("a", "a"), ("./a", "a"), ("a", "./a"), ("a", ".//a")])
+fn aHardLinkToItselfLeavesTheFile(_ name: String, _ target: String) throws {
+    let temp = try Temp.directory()
+    var options = ExtractOptions()
+    for overwrite in [false, true, true] {
+        options.overwrite = overwrite
+        try Tar.extract(reading: MemoryStream(withLinks([(name, target)])), to: temp.path, options: options)
+        expect(try File.read(temp.path.appending("a")) == "hello", "\(overwrite)")
+        expect(try Directory.list(temp.path) == ["a"])
+    }
+}
+
+/// As `tar cf x.tar a b a b` has it, of one file with two names.
+@test
+fn aHardLinkMadeTwiceIsMadeOnce(temp: TemporaryFiles) throws {
+    let bytes = withLinks([("b", "a"), ("a", "a"), ("b", "a"), ("a", "b")])
+    try Tar.extract(reading: MemoryStream(bytes), to: temp.path)
+    expect(try Directory.list(temp.path).sorted() == ["a", "b"])
+    expect(try File.read(temp.path.appending("b")) == "hello")
+}
+
+@test
+fn aHardLinkTakesTheOldFilesPlace(temp: TemporaryFiles) throws {
+    let old = temp.path.appending("b")
+    let bytes = withLinks([("b", "a")])
+    try File.write(old, "old")
+    // One of the name that the link is made by first is left alone.
+    try File.write(temp.path.appending(".link-0"), "mine")
+    expect(problem { try Tar.extract(reading: MemoryStream(bytes), to: temp.path) } != "nothing")
+    expect(try File.read(old) == "old")
+    var options = ExtractOptions()
+    options.overwrite = true
+    try Tar.extract(reading: MemoryStream(bytes), to: temp.path, options: options)
+    expect(try File.read(old) == "hello")
+    expect(try File.read(temp.path.appending(".link-0")) == "mine")
+    expect(try Directory.list(temp.path).sorted() == [".link-0", "a", "b"])
+}
+
+/// What cannot be made leaves the old file: a link to nothing, or one where a
+/// directory is.
+@test
+fn aHardLinkThatIsNotMadeLeavesWhatWasThere(temp: TemporaryFiles) throws {
+    var options = ExtractOptions()
+    options.overwrite = true
+    try File.write(temp.path.appending("b"), "old")
+    try Directory.create(temp.path.appending("d"))
+    for (name, target) in [("b", "missing"), ("d", "a")] {
+        expect(problem { try Tar.extract(reading: MemoryStream(withLinks([(name, target)])), to: temp.path, options: options) } != "nothing", name)
+        expect(try File.read(temp.path.appending("b")) == "old" && Directory.exists(temp.path.appending("d")), name)
+        expect(try Directory.list(temp.path).sorted() == ["a", "b", "d"], name)
+    }
+}

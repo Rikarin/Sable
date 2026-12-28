@@ -4660,10 +4660,12 @@ any other is refused (S2012, #2666), whatever its package is.
 ### Shared libraries (#6554)
 
 A machine whose programs are all written in Sable, by one compiler, holds
-the standard library, and each package they share, once per program. With `shared-libraries = true` in the
-profile (`Profile`'s `sharedLibraries: true`), or `--shared-libraries` on
-the command line of `sable build` and `run`, a package's or a file's, a
-program is linked against its libraries as shared ones instead. Static is
+the standard library, and each package they share, once per program. With
+`shared-libraries = true` in the profile (`Profile`'s `sharedLibraries:
+true`), or `--shared-libraries` on the command line of `sable build` and
+`run`, a package's or a file's, a program is linked against its libraries as
+shared ones instead. Any package can be one: its author has nothing to
+declare or to list. Static is
 the default, and a build that does not ask is what it was: the same IR, the
 same objects, the same keys. Linux alone has them now; another target is
 refused, and so is a program that loads plugins, is one, is built with
@@ -4682,9 +4684,18 @@ files and of those it depends on, never of a program's. So nothing of a
 program is in it, or in its key, which is what lets every program use one
 file. Every package a program depends on, directly or through another, is one,
 each `lib<package>-<key>.so`, wherever its source is from: a path, git or a
-registry. No manifest lists them, and only the program's own package is in the
-executable, its library with its program. A package that cannot be built so
-stops the build, which names it and says why.
+registry. No manifest lists them, and only the program itself is in the
+executable: where its own package has a library too (`src/lib.sb`, or a
+`.library` target), that is one more shared library, which the package's
+programs have in common. A package that cannot be built so stops the build,
+which names it and says why.
+
+A package that is a library alone is built by itself: `sable build
+--shared-libraries` in its folder makes its library, and those of the packages
+it depends on, in `target/<profile>/`. It is the very one, under the same
+name, that the build of a program makes of the package, in whichever folder
+either is. With `--message-format json`, an artifact of the kind `library`
+says where it is.
 
 The first is the standard library: every module of it and the C
 runtime, `libsable-std-<key>.so`, since the two call one another and a
@@ -4784,13 +4795,49 @@ belongs to the process alone while one runs, then while two do
 | edge, static | 1,157,840 | 8.2 MB | 7.3–9.3 MB | 1.8 ms |
 | edge, shared | 149,152 | 27.8 MB | 14.5 MB | 6.3 ms |
 
-The library is 110.7 MB, 95.6 MB stripped: every module, as no one program
+The library is 112.0 MB, 96.7 MB stripped: every module, as no one program
 decides which are left out. So sharing the standard library alone saves room
 only where many programs, or large ones, are installed: about a hundred like
-*edge*. The start and the 6 MB or so each further process pays are the
-library's 123,000 relocations, addresses in its metadata and tables that the
-loader writes when it is loaded. Making the library took about four minutes
-and 9.8 GB of memory optimized (`-j 6`), two and a half minutes for `dev`.
+*edge*. Making it took about three to four minutes and 9.8 GB of memory
+optimized (`-j 6`), two and a half minutes for `dev`.
+
+It is with packages that it pays. *window* lays out, draws and encodes an
+Anbu document of a text and a button. *Den* is an IDE on Anbu, its own
+library, and thirteen packages of Platform, without a line of any of them
+changed; *its tests* are a second program, which drives it with no window.
+
+| stripped | static | shared |
+|---|---|---|
+| window | 30.7 MB | 0.4 MB |
+| Den | 135.6 MB | 0.9 MB |
+| its tests | 142.0 MB | 1.5 MB |
+| the standard library | | 96.7 MB |
+| Anbu | | 84.9 MB |
+| Den's own library | | 50.1 MB |
+| thirteen packages of Platform | | 53.9 MB |
+| all | 308.2 MB | 288.3 MB |
+
+| | static | shared |
+|---|---|---|
+| window, whole run | 6.1 ms | 16.6 ms |
+| window, private memory of each of two | 6.9 MB | 20.9 MB |
+| its tests, started to list their names | 10.6 ms | 22.7 ms |
+| its tests, two of them at once, private memory | 320 MB | 345 MB |
+
+What is private though the file is shared, and most of the start, is
+relocations: addresses in metadata and tables, 124,000 in the standard library
+and 158,000 in Anbu, which the loader writes into 16 MB of pages as it loads
+them. They are the same for every program, however little of a library it uses.
+
+A library is one unit, so a change to a package makes all of it again, where a
+static build cuts a workspace's package into several; the program itself is
+built again faster. In `dev`, of *window* (`-j` of 8 cores):
+
+| | static | shared |
+|---|---|---|
+| Anbu and the program | 122 s | 192 s |
+| after a line of the program | 24.3 s | 5.6 s |
+| after a line of Anbu | 98 s | 229 s |
 
 ### Dependencies by name (#182, stage 9)
 

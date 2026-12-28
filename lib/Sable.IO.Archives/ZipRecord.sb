@@ -56,7 +56,17 @@ struct ZipRecord {
         }
     }
 
-    fn writeTime<W: BufferWriter>(_ output: inout W, central: Bool) {
+    /// Its fields but for Zip64's: those a copy keeps, or its own.
+    fn writeFields<W: BufferWriter>(_ output: inout W, _ kept: U8[]?) {
+        if let fields = kept {
+            output.write(bytes: fields)
+        } else {
+            self.writeTime(&output)
+            self.writeAes(&output)
+        }
+    }
+
+    fn writeTime<W: BufferWriter>(_ output: inout W) {
         if let time = seconds {
             output.writeU16(0x5455, endian: .Little)
             output.writeU16(5, endian: .Little)
@@ -65,9 +75,28 @@ struct ZipRecord {
         }
     }
 
+    /// How many bytes its own fields are, of the time and of its AES.
+    var fieldCount: Int => (seconds == none ? 0 : 9) + aesCount
+
+    /// The most bytes a header's fields may be, all of them.
+    static var mostFields: Int => 65535
+
+    /// How many bytes its header's Zip64 field is, if it has one.
+    var localLargeCount: Int => isLarge ? 20 : 0
+
+    /// The same, of its Zip64 field in the central directory.
+    var centralLargeCount: Int {
+        get {
+            let wide = ZipRecord.wide
+            let numbers = (size >= wide || isLarge ? 1 : 0) + (compressedSize >= wide || isLarge ? 1 : 0) + (offset >= wide ? 1 : 0)
+            return numbers == 0 ? 0 : 4 + 8 * numbers
+        }
+    }
+
     /// The header before its bytes. Where those are yet to come, its sizes are
-    /// none, and after them.
-    fn writeLocal<W: BufferWriter>(_ output: inout W) {
+    /// none, and after them. A copy's has the fields it had, 'kept', in place
+    /// of its own.
+    fn writeLocal<W: BufferWriter>(_ output: inout W, kept: U8[]? = none) {
         let isLate = (flags & 8) != 0
         output.writeU32(ZipFormat.local, endian: .Little)
         output.writeU16(U16(version), endian: .Little)
@@ -78,7 +107,7 @@ struct ZipRecord {
         output.writeU32(isLarge ? 0xFFFF_FFFF : (isLate ? 0 : U32(compressedSize)), endian: .Little)
         output.writeU32(isLarge ? 0xFFFF_FFFF : (isLate ? 0 : U32(size)), endian: .Little)
         output.writeU16(U16(name.count), endian: .Little)
-        output.writeU16(U16((isLarge ? 20 : 0) + (seconds == none ? 0 : 9) + aesCount), endian: .Little)
+        output.writeU16(U16(localLargeCount + (kept?.count ?? fieldCount)), endian: .Little)
         output.write(bytes: name)
         if isLarge {
             output.writeU16(1, endian: .Little)
@@ -87,8 +116,7 @@ struct ZipRecord {
             output.writeU64(isLate ? 0 : U64(compressedSize), endian: .Little)
         }
 
-        self.writeTime(&output, central: false)
-        self.writeAes(&output)
+        self.writeFields(&output, kept)
     }
 
     /// What comes after bytes whose sizes were not known before them.
@@ -104,12 +132,13 @@ struct ZipRecord {
         }
     }
 
-    fn writeCentral<W: BufferWriter>(_ output: inout W) {
+    /// Its record in the central directory; 'kept' as in its header.
+    fn writeCentral<W: BufferWriter>(_ output: inout W, kept: U8[]? = none) {
         let wide = ZipRecord.wide
         let wideSize = size >= wide || isLarge
         let widePacked = compressedSize >= wide || isLarge
         let wideOffset = offset >= wide
-        let large = (wideSize ? 8 : 0) + (widePacked ? 8 : 0) + (wideOffset ? 8 : 0)
+        let large = centralLargeCount
         output.writeU32(ZipFormat.central, endian: .Little)
         output.writeU16(U16(madeBy), endian: .Little)
         output.writeU16(U16(version), endian: .Little)
@@ -120,7 +149,7 @@ struct ZipRecord {
         output.writeU32(widePacked ? 0xFFFF_FFFF : U32(compressedSize), endian: .Little)
         output.writeU32(wideSize ? 0xFFFF_FFFF : U32(size), endian: .Little)
         output.writeU16(U16(name.count), endian: .Little)
-        output.writeU16(U16((large > 0 ? 4 + large : 0) + (seconds == none ? 0 : 9) + aesCount), endian: .Little)
+        output.writeU16(U16(large + (kept?.count ?? fieldCount)), endian: .Little)
         output.writeU16(U16(comment.count), endian: .Little)
         output.writeU16(0, endian: .Little)
         output.writeU16(0, endian: .Little)
@@ -129,7 +158,7 @@ struct ZipRecord {
         output.write(bytes: name)
         if large > 0 {
             output.writeU16(1, endian: .Little)
-            output.writeU16(U16(large), endian: .Little)
+            output.writeU16(U16(large - 4), endian: .Little)
             if wideSize {
                 output.writeU64(U64(size), endian: .Little)
             }
@@ -143,8 +172,7 @@ struct ZipRecord {
             }
         }
 
-        self.writeTime(&output, central: true)
-        self.writeAes(&output)
+        self.writeFields(&output, kept)
         output.write(bytes: comment)
     }
 }

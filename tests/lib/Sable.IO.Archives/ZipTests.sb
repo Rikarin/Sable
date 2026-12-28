@@ -904,3 +904,116 @@ fn anEntryLeftOutWhoseEndIsNotWrittenBreaksTheArchiveOff() {
     expectThrows(saying: "the reader broke") { try writer.add("b", reading: &reader) }
     expectThrows(saying: brokenOff) { try writer.finish() }
 }
+
+fn joined(_ parts: U8[][]) -> U8[] {
+    var all: U8[] = []
+    for part in parts {
+        all.append(contentsOf: part)
+    }
+
+    return all
+}
+
+fn little(_ value: Int, _ count: Int) -> U8[] {
+    return (0..<count).map { $0 < 8 ? U8(value >> (8 * $0) & 0xFF) : 0 }
+}
+
+/// An archive of one stored entry of "hello", as another program may write
+/// it: the system it was made on, its name, its MS-DOS time and the fields of
+/// its header and of its record in the central directory.
+fn foreign(_ name: U8[], host: Int = 0, time: Int, local: U8[] = [], central: U8[]) -> U8[] {
+    let common = joined([little(0, 4), little(time, 4), little(0x3610_A686, 4), little(5, 4), little(5, 4), little(name.count, 2)])
+    let header = joined([little(0x0403_4B50, 4), little(20, 2), common, little(local.count, 2), name, local, "hello".utf8Bytes()])
+    let record = joined([little(0x0201_4B50, 4), little(host << 8 | 20, 2), little(20, 2), common, little(central.count, 2), little(0, 14), name, central])
+    let end = joined([little(0x0605_4B50, 4), little(0, 4), little(1, 2), little(1, 2), little(record.count, 4), little(header.count, 4), little(0, 2)])
+    return joined([header, record, end])
+}
+
+/// The fields of the first entry's header, and of its record in the central
+/// directory.
+fn firstFields(_ archive: U8[]) -> (U8[], U8[]) {
+    let local = 30 + Int(archive.readU16(at: 26, endian: .Little))
+    let start = Int(archive.readU32(at: archive.count - 6, endian: .Little))
+    let central = start + 46 + Int(archive.readU16(at: start + 28, endian: .Little))
+    return (
+        archive[local..<(local + Int(archive.readU16(at: 28, endian: .Little)))].toArray(),
+        archive[central..<(central + Int(archive.readU16(at: start + 30, endian: .Little)))].toArray()
+    )
+}
+
+fn field(_ id: Int, _ data: U8[]) -> U8[] => joined([little(id, 2), little(data.count, 2), data])
+
+/// NTFS's field, of times in hundreds of nanoseconds since 1601.
+fn ntfs(_ modified: Int) -> U8[] {
+    return field(0x000A, joined([little(0, 4), little(1, 2), little(24, 2), little(modified, 8), little(modified + 1, 8), little(modified + 2, 8)]))
+}
+
+// The 1st of January 2026, 12:00, as MS-DOS has it; and 10:00 as NTFS has it.
+let noon: Int = 0x5C21_6000
+let ten: Int = (1_767_261_600 + 11_644_473_600) * 10_000_000
+
+// Its name in code page 437, and in Info-ZIP's Unicode path, with the CRC-32
+// of the other.
+let czech: String = "\u{17E}lu\u{165}ou\u{10D}k\u{FD}.txt"
+let czechRaw: U8[] = [0x7A, 0x6C, 0x75, 0xEC, 0x6F, 0x75, 0x63, 0x6B, 0xEC, 0x2E, 0x74, 0x78, 0x74]
+let czechPath: U8[] = field(0x7075, joined([[1], little(0xF194_6203, 4), czech.utf8Bytes()]))
+
+// Another program's owner, a time with the last read, and that alone.
+let owner: U8[] = field(0x7875, [1, 1, 7, 1, 9])
+let twoTimes: U8[] = field(0x5455, joined([[3], little(1, 4), little(2, 4)]))
+let oneTime: U8[] = field(0x5455, joined([[3], little(1, 4)]))
+
+/// An entry as it was, and the fields its copy has.
+struct Untouched: Sendable {
+    let name: U8[]
+    let local: U8[]
+    let central: U8[]
+    let keptLocal: U8[]
+    let keptCentral: U8[]
+}
+
+/// One that keeps all it has.
+fn untouched(_ name: U8[], _ local: U8[], _ central: U8[]) -> Untouched {
+    return Untouched(name: name, local: local, central: central, keptLocal: local, keptCentral: central)
+}
+
+let untouchedEntries: Untouched[] = [
+    untouched(czechRaw, [], czechPath),
+    untouched([0x61], [], ntfs(ten)),
+    // MS-DOS's time alone.
+    untouched([0x61], [], []),
+    // Its header has other fields than the directory, which has three bytes
+    // at their end that are none.
+    untouched([0x61], joined([twoTimes, owner]), joined([oneTime, owner, [0, 0, 0]])),
+    // Zip64's, which a copy has of its own where it needs it.
+    Untouched(
+        name: [0x61],
+        local: joined([field(1, little(0, 16)), owner]),
+        central: joined([owner, field(1, []), oneTime]),
+        keptLocal: owner,
+        keptCentral: joined([owner, oneTime]),
+    )
+]
+
+/// What `Zip.update` leaves alone keeps what its fields say, and gets no
+/// other (#3769).
+@test(arguments: [0, 1, 2, 3, 4])
+fn untouchedEntriesKeepTheirFields(_ which: Int) throws {
+    let entry = untouchedEntries[which]
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, foreign(entry.name, time: noon, local: entry.local, central: entry.central))
+    let before = (try ZipArchive.open(path)).entries[0]
+    expect(before.name == (which == 0 ? czech : "a"))
+    // A copy of the copy is no other.
+    for _ in 0..<2 {
+        try Zip.update(path) { $0.set("new.txt", [1]) }
+        let archive = try ZipArchive.open(path)
+        let after = archive.entries[0]
+        expect(archive.entries.map({ $0.name }) == [before.name, "new.txt"])
+        expect(after.modified == before.modified && after.mode == before.mode)
+        expect((try archive.read(after)) == "hello".utf8Bytes())
+        let (local, central) = firstFields(try File.readBytes(path))
+        expect(local == entry.keptLocal && central == entry.keptCentral)
+    }
+}

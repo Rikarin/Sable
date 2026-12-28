@@ -358,6 +358,61 @@ public final class ZipArchive {
         return ZipData(source: source, offset: start, left: entry.compressedSize)
     }
 
+    /// What a copy of an entry keeps of its header's fields.
+    fn localFields(of entry: ZipEntry) throws(IoError) -> U8[] {
+        let header = try source.readExactly(at: shift + entry.offset, 30)
+        let start = shift + entry.offset + 30 + Int(header.readU16(at: 26, endian: .Little))
+        return ZipArchive.fields(try source.readExactly(at: start, Int(header.readU16(at: 28, endian: .Little))))
+    }
+
+    /// What copies of the entries keep of their fields in the central
+    /// directory, which is read again for them: an entry has not its own, as
+    /// only a copy asks for them.
+    fn centralFields() throws(IoError) -> U8[][] {
+        let bytes = try source.readExactly(at: directory, source.size - directory)
+        var all: U8[][] = []
+        var at = 0
+        while all.count < entries.count {
+            // What was read once may be another by now.
+            if at + 46 > bytes.count || bytes.readU32(at: at, endian: .Little) != ZipFormat.central {
+                throw ZipArchive.corrupt("its central directory ends early")
+            }
+
+            let start = at + 46 + Int(bytes.readU16(at: at + 28, endian: .Little))
+            let end = start + Int(bytes.readU16(at: at + 30, endian: .Little))
+            at = end + Int(bytes.readU16(at: at + 32, endian: .Little))
+            if at > bytes.count {
+                throw ZipArchive.corrupt("its central directory ends early")
+            }
+
+            all.append(ZipArchive.fields(bytes[start..<end].toArray()))
+        }
+
+        return all
+    }
+
+    /// Fields without Zip64's, whose numbers are a copy's own.
+    static fn fields(_ bytes: U8[]) -> U8[] {
+        var kept: U8[] = []
+        var at = 0
+        while at + 4 <= bytes.count {
+            let end = at + 4 + Int(bytes.readU16(at: at + 2, endian: .Little))
+            if end > bytes.count {
+                break
+            }
+
+            if bytes.readU16(at: at, endian: .Little) != 1 {
+                kept.append(contentsOf: bytes[at..<end])
+            }
+
+            at = end
+        }
+
+        // What is at their end and is no field, as some programs' padding.
+        kept.append(contentsOf: bytes[at...])
+        return kept
+    }
+
     /// An entry's bytes, to read in order; with its password, where it is
     /// encrypted. Without one, or with another, `.PermissionDenied` of its
     /// name.

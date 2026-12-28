@@ -3719,6 +3719,8 @@ as good as `zstd --train`'s.
   Unix, else code page 437. A time is the extended field's, in UTC, or
   MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
   or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
+  `Zip.update` keeps the fields of the entries it leaves alone, whichever
+  program's they are, but for Zip64's, which it makes anew.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte, as it does all that its global headers say. Those give each entry
   after them the fields it has none of its own for (a time, a user); the rest

@@ -11,10 +11,23 @@ module Sable.IO.Compression
 /// ```
 public final class BrotliEncoder: Compressor {
     let quality: Int
-    let windowLog: Int
-    let parameters: ZstdLevel
-    let parser: ZstdParser
-    let writer: BrotliBlockWriter
+
+    /// The window's, which the stream's first bits say; and how far back a
+    /// match may be of it.
+    var windowLog: Int
+    var reach: Int
+
+    /// How many bytes there are to be, as far as is known, and whether there are
+    /// no more and no fewer.
+    let expected: Int?
+    let isWhole: Bool
+
+    /// What finds the matches, and how many bytes a stream may have until larger
+    /// tables are made: none until there is something to look for.
+    var parser: ZstdParser?
+    var parserRoom: Int
+
+    /// The window, which grows with what comes up to `largestWindow`.
     var window: Block
 
     /// The first byte that may be matched, the first not compressed, the end.
@@ -26,13 +39,17 @@ public final class BrotliEncoder: Compressor {
     /// How many bytes were compressed before 'next'.
     var before: Int
 
-    /// The sequences and the literals of a part, and the commands.
-    let room: Block
+    /// How many bytes a meta-block may have by what follows, which grows with
+    /// them.
+    var blockRoom: Int
+    let writer: BrotliBlockWriter
 
-    /// Where its literals are: after as many sequences as a part has.
-    let literals: Int
-    let commands: Block
-    let target: Block
+    /// The sequences of a part, and from `literals` on its literals; and the
+    /// commands.
+    var room: Block
+    var literals: Int
+    var commands: Block
+    var target: Block
     var bits: BitWriter
     var lastDistances: (Int, Int, Int, Int)
     var offset1: Int
@@ -48,48 +65,58 @@ public final class BrotliEncoder: Compressor {
 
     /// At quality 4, with a window of 4 MiB.
     public convenience init() {
-        self.init(quality: 4, windowLog: 22, expecting: .max)
+        self.init(quality: 4)
     }
 
     /// At a quality from 0 to 11, the smallest, with a window of 2 to a power
-    /// from 10 to 24 bytes.
-    public convenience init(quality: Int, windowLog: Int = 22) {
-        self.init(quality: quality, windowLog: windowLog, expecting: .max)
+    /// from 10 to 24 bytes. Its memory grows with what it is given, up to what
+    /// the quality and the window take; where it is known about how many bytes
+    /// come, 'expecting' them has it made for so many at once. More may
+    /// come, or fewer.
+    ///
+    /// ```sable
+    /// let message = U8[](repeating: 7, count: 5000)
+    /// let encoder = BrotliEncoder(quality: 9, expecting: message.count)
+    /// var packed = ByteBuffer()
+    /// encoder.compress(message, into: &packed)
+    /// encoder.finish(into: &packed)
+    /// assert(try! Brotli.decompress(packed.bytes) == message)
+    /// ```
+    public convenience init(quality: Int, windowLog: Int = 22, expecting count: Int? = none) {
+        precondition((count ?? 0) >= 0, "a length of \(count ?? 0) bytes")
+        self.init(quality: quality, windowLog: windowLog, expecting: count, isWhole: false)
     }
 
-    init(quality: Int, windowLog: Int, expecting count: Int) {
+    /// For so many bytes and no others.
+    convenience init(quality: Int, windowLog: Int, whole count: Int) {
+        self.init(quality: quality, windowLog: windowLog, expecting: count, isWhole: true)
+    }
+
+    init(quality: Int, windowLog: Int, expecting count: Int?, isWhole: Bool) {
         precondition(quality >= 0 && quality <= 11, "a brotli quality of \(quality)")
         precondition(windowLog >= 10 && windowLog <= 24, "a brotli window of 2 to the \(windowLog) bytes")
         self.quality = quality
-        var log = windowLog
-        while log > 16 && count <= (1 << (log - 1)) - 16 {
-            log -= 1
-        }
-
+        self.isWhole = isWhole
+        expected = count
+        let log = isWhole ? BrotliEncoder.leastLog(windowLog, for: count!) : windowLog
         self.windowLog = log
-        let levels = [-1, 1, 2, 3, 5, 7, 8, 9, 11, 12, 16, 19]
-        // Of few bytes, the parse of least bits knows too little of their codes.
-        var made = ZstdLevel(level: count < 8192 && quality > 9 ? 12 : levels[quality], expecting: count)
-        made.windowLog = log
-        // A match is of a distance that the window reaches.
-        made.reach = (1 << log) - 16
-        parameters = made
-        let most = count < BrotliEncoder.most ? count + 16 : BrotliEncoder.most
-        let spare = count <= made.reach ? count : (made.reach > 1048576 ? made.reach : 1048576)
-        window = Block(count: made.reach + spare + most + 128)
+        reach = (1 << log) - 16
+        let largest = BrotliEncoder.largestWindow(reach)
+        window = Block(count: count == none ? 4096 : (count! < largest - 128 ? count! + 128 : largest))
         low = window.address
         next = low
         end = low
-        base = low - made.reach - 1
+        base = low - reach - 1
         before = 0
-        let part = most < BrotliEncoder.part ? most : BrotliEncoder.part
-        parser = ZstdParser(level: made, block: part)
-        parser.inserted = low - base
-        writer = BrotliBlockWriter(maxCommands: most / 3 + 16)
+        parser = none
+        parserRoom = 0
+        blockRoom = count == none || count! < 1024 ? 1024 : (count! < BrotliEncoder.most ? count! : BrotliEncoder.most)
+        writer = BrotliBlockWriter(maxCommands: blockRoom / 3 + 16)
+        let part = blockRoom < BrotliEncoder.part ? blockRoom : BrotliEncoder.part
         room = Block(count: 16 * (part / 3 + 2) + part + 128)
         literals = room.address + 16 * (part / 3 + 2)
-        commands = Block(count: 16 * (most / 3 + 16))
-        target = Block(count: 2 * most + 65536)
+        commands = Block(count: 16 * (blockRoom / 3 + 16))
+        target = Block(count: 2 * blockRoom + 65536)
         bits = BitWriter(bits: 0, count: 0, position: target.address)
         lastDistances = (4, 11, 15, 16)
         offset1 = 4
@@ -102,15 +129,34 @@ public final class BrotliEncoder: Compressor {
         }
     }
 
+    /// The least window that all of so many bytes are in reach in, no larger
+    /// than is asked for.
+    static fn leastLog(_ asked: Int, for count: Int) -> Int {
+        var log = asked
+        while log > 16 && count <= (1 << (log - 1)) - 16 {
+            log -= 1
+        }
+
+        return log
+    }
+
+    /// How many bytes the window's memory has at most.
+    static fn largestWindow(_ reach: Int) -> Int => reach + (reach > 1048576 ? reach : 1048576) + most + 128
+
     var limit: Int => window.address + window.count - 64
 
     public fn compress<W: BufferWriter>(_ source: U8[:], into output: inout W) {
         precondition(!isFinished, "compressing after the end of the stream")
         var at = 0
         while at < source.count {
-            if end - next == BrotliEncoder.most || end == limit {
-                self.writeBlock(into: &output)
+            let isFull = end == limit && window.count >= BrotliEncoder.largestWindow(reach)
+            if end - next == BrotliEncoder.most || isFull {
+                self.writeBlock(isLast: false, into: &output)
                 self.slide()
+            }
+
+            if end == limit {
+                self.widen(for: source.count - at)
             }
 
             let space = limit - end < BrotliEncoder.most - (end - next) ? limit - end : BrotliEncoder.most - (end - next)
@@ -125,9 +171,105 @@ public final class BrotliEncoder: Compressor {
         }
     }
 
+    /// A window of more memory, for so many bytes more or as many as it may
+    /// have.
+    fn widen(for count: Int) {
+        let largest = BrotliEncoder.largestWindow(reach)
+        let used = end - window.address
+        let wanted = count < largest - used - 128 ? used + count + 128 : largest
+        let size = 2 * window.count < wanted ? wanted : (2 * window.count < largest ? 2 * window.count : largest)
+        let wider = Block(count: size)
+        unsafe {
+            copyBytes(from: window.address, to: wider.address, used + 32)
+        }
+
+        let moved = wider.address - window.address
+        low += moved
+        next += moved
+        end += moved
+        base += moved
+        window = wider
+    }
+
+    /// Room for a meta-block of so many bytes.
+    fn makeRoom(for count: Int) {
+        if count <= blockRoom {
+            return
+        }
+
+        let doubled = 2 * blockRoom < BrotliEncoder.most ? 2 * blockRoom : BrotliEncoder.most
+        blockRoom = count > doubled ? count : doubled
+        writer.makeRoom(maxCommands: blockRoom / 3 + 16)
+        let part = blockRoom < BrotliEncoder.part ? blockRoom : BrotliEncoder.part
+        room = Block(count: 16 * (part / 3 + 2) + part + 128)
+        literals = room.address + 16 * (part / 3 + 2)
+        commands = Block(count: 16 * (blockRoom / 3 + 16))
+        // What was written has been drained: what is left is a few bits, which
+        // the writer holds.
+        target = Block(count: 2 * blockRoom + 65536)
+        bits.position = target.address
+    }
+
+    /// The parser made for a stream that has so many bytes with what is not
+    /// compressed yet: larger tables once there are more than those there are
+    /// were made for, with the places before in them.
+    @inline(never)
+    unsafe fn makeParser(for total: Int, isLast: Bool) {
+        // Eight times as many, where nothing says how many: what is looked
+        // through again is a small part of all.
+        var most = total < 512 ? 4096 : 8 * total
+        if isLast {
+            most = total
+        } else if let count = expected {
+            most = total <= count ? count : most
+        }
+
+        // The tables of a window need no more than its places.
+        if most >= 1 << windowLog {
+            most = 1 << windowLog
+            parserRoom = .max
+        } else {
+            parserRoom = most
+        }
+
+        let levels = [-1, 1, 2, 3, 5, 7, 8, 9, 11, 12, 16, 19]
+        // Of few bytes, the parse of least bits knows too little of their codes.
+        let number = isWhole && most < 8192 && quality > 9 ? 12 : levels[quality]
+        var level = ZstdLevel(level: number, expecting: most)
+        if !isWhole {
+            // Only the tables are for few bytes: the least match stays that of
+            // many, which may still come.
+            level.minMatch = ZstdLevel(level: number, expecting: .max).minMatch
+        }
+
+        level.windowLog = windowLog
+        // A match is of a distance that the window reaches.
+        level.reach = reach
+        let block = parserRoom < BrotliEncoder.part ? parserRoom : BrotliEncoder.part
+        if let last = parser {
+            if last.level == level && last.block >= block {
+                // They were as large as they may be.
+                return
+            }
+        }
+
+        let made = ZstdParser(level: level, block: block)
+        made.inserted = low - base
+        if let last = parser {
+            let from = next - low < reach ? low : next - reach
+            made.inserted = from - base
+            made.insert(from: from, to: next, base: base)
+            if let prices = last.best, let best = made.best {
+                best.take(prices)
+            }
+        }
+
+        parser = made
+    }
+
     public fn flush<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "flushing after the end of the stream")
-        self.writeBlock(into: &output)
+        self.writeBlock(isLast: false, into: &output)
         // Metadata of no bytes, which ends on one.
         self.begin()
         unsafe {
@@ -141,7 +283,7 @@ public final class BrotliEncoder: Compressor {
     public fn finish<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "the stream is finished already")
         isFinished = true
-        self.writeBlock(into: &output)
+        self.writeBlock(isLast: true, into: &output)
         self.begin()
         unsafe {
             bits.write(3, 2)
@@ -186,7 +328,7 @@ public final class BrotliEncoder: Compressor {
             return
         }
 
-        let keep = next - low < parameters.reach ? next - low : parameters.reach
+        let keep = next - low < reach ? next - low : reach
         let from = next - keep
         let moved = from - window.address
         if moved > 0 {
@@ -203,17 +345,28 @@ public final class BrotliEncoder: Compressor {
         // The parser's tables have places in 32 bits, 0 for none: before they
         // run out, every 4 GiB, they are counted from the window again.
         if window.address + window.count - base > 0xFFFF_FFFF {
-            base = low - parameters.reach - 1
-            parser.forget()
-            parser.inserted = next - base
+            base = low - reach - 1
+            if let tables = parser {
+                tables.forget()
+                tables.inserted = next - base
+            }
         }
     }
 
-    /// What is not compressed written, as a meta-block.
-    fn writeBlock<W: BufferWriter>(into output: inout W) {
+    /// What is not compressed written, as a meta-block: all there will be, or
+    /// not.
+    fn writeBlock<W: BufferWriter>(isLast: Bool, into output: inout W) {
         let count = end - next
         if count == 0 {
             return
+        }
+
+        self.makeRoom(for: count)
+        if isLast && !hasBegun {
+            // All of the stream is known: no larger a window than it needs.
+            windowLog = BrotliEncoder.leastLog(windowLog, for: count)
+            reach = (1 << windowLog) - 16
+            base = low - reach - 1
         }
 
         self.begin()
@@ -226,7 +379,7 @@ public final class BrotliEncoder: Compressor {
                 store32(0, commands.address)
                 self.endCommand(0, copy: count, made: count, distance: 1)
             } else {
-                made = self.findCommands()
+                made = self.findCommands(isLast: isLast)
             }
 
             let saved = bits
@@ -275,7 +428,13 @@ public final class BrotliEncoder: Compressor {
     }
 
     /// The commands of what is not compressed: how many.
-    unsafe fn findCommands() -> Int {
+    unsafe fn findCommands(isLast: Bool) -> Int {
+        if before + (end - next) > parserRoom {
+            self.makeParser(for: before + (end - next), isLast: isLast)
+        }
+
+        // Its own while it is used, so that it is not counted for each part.
+        let parser = self.parser.take()!
         var made = 0
         // Literals since the last command's copy.
         var pending = 0
@@ -326,6 +485,7 @@ public final class BrotliEncoder: Compressor {
             }
         }
 
+        self.parser = move parser
         return made
     }
 
@@ -353,7 +513,7 @@ public final class BrotliEncoder: Compressor {
                 }
 
                 let length = word >> 16
-                let reach = before &+ (at &- next) < parameters.reach ? before &+ (at &- next) : parameters.reach
+                let reach = before &+ (at &- next) < self.reach ? before &+ (at &- next) : self.reach
                 // With a space after it, where there is one.
                 let spaced = at &+ length < last && load8(at &+ length) == 0x20
                 let id = (word & 0xFFFF) | (spaced ? 1 << (load32(brotliWords &+ 8 &* length) unchecked as Int) : 0)

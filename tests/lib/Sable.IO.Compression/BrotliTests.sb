@@ -239,6 +239,9 @@ fn brotliReadsAndWritesOurs(_ quality: Int) async throws {
         let bytes = sample(kind, 200_000, seed: U64(quality))
         let read = await run("brotli", ["-dc"], input: Brotli.compress(bytes, quality: quality))
         expect(read == bytes, "brotli reads quality \(quality), kind \(kind)")
+        var encoder = BrotliEncoder(quality: quality)
+        let flushed = compressInPieces(&encoder, bytes, seed: 2, flushing: true)
+        expect(await run("brotli", ["-dc"], input: flushed) == bytes, "brotli reads quality \(quality), kind \(kind), in pieces")
         if let packed = await run("brotli", ["-c", "-q", "\(quality)"], input: bytes) {
             expect((try Brotli.decompress(packed)) == bytes, "brotli's quality \(quality), kind \(kind)")
             var decoder = BrotliDecoder()
@@ -480,4 +483,46 @@ fn textWithContextMapsInPiecesIsRead() throws {
 
         expect(decoder.isFinished && output.bytes == bytes)
     }
+}
+
+// The tables and the room grow with what comes: a stream is read back
+// whatever was said of its length, across each length they grow at.
+@test(arguments: [0, 1, 2, 3, 4, 5, 7, 9, 10, 11])
+fn anEncoderGrowsWithWhatComes(_ quality: Int) throws {
+    let bytes = sample(7, 150_000, seed: U64(quality + 9))
+    for log in [10, 16, 22] {
+        for expected in [none, 0, 100, 5000, 150_000, Int.max] {
+            let encoder = BrotliEncoder(quality: quality, windowLog: log, expecting: expected)
+            var packed = ByteBuffer()
+            var at = 0
+            for end in [1, 511, 512, 513, 4096, 4097, 5001, 32_800, 100_000, 150_000] {
+                encoder.compress(bytes[at..<end], into: &packed)
+                encoder.flush(into: &packed)
+                at = end
+            }
+
+            encoder.finish(into: &packed)
+            require((try Brotli.decompress(packed.bytes)) == bytes, "2 to the \(log), \(expected ?? -1) expected")
+        }
+    }
+}
+
+@test(arguments: [0, 1, 4, 5, 9, 10, 11])
+fn whatCameBeforeTheTablesGrewIsFound(_ quality: Int) throws {
+    let first = sample(0, 400, seed: 3)
+    // More than the first tables are for, and as many bytes of one kind.
+    let bytes = [first, U8[](repeating: 1, count: 20_000), first]
+    let encoder = BrotliEncoder(quality: quality)
+    var packed = ByteBuffer()
+    var sizes: Int[] = []
+    for piece in bytes {
+        let before = packed.count
+        encoder.compress(piece, into: &packed)
+        encoder.flush(into: &packed)
+        sizes.append(packed.count - before)
+    }
+
+    encoder.finish(into: &packed)
+    expect(sizes[0] > 400 && sizes[2] < 60, "\(sizes) bytes")
+    expect((try Brotli.decompress(packed.bytes)) == [first, bytes[1], first].flatMap { $0 })
 }

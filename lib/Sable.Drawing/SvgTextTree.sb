@@ -8,6 +8,85 @@ import Sable.Text
 // characters' positions and rotations, and the chunks and spans the text is
 // laid out by.
 
+/// The inherited properties that text alone reads, as `SvgStyle` hands them
+/// down: through a `<use>` too, whose text takes them from it.
+struct SvgTextStyle {
+    var isVertical: Bool = false
+    var optimizesSpeed: Bool = false
+    var smallCaps: Bool = false
+
+    /// Whether `kerning` and `font-kerning` leave pairs kerned.
+    var kerning: Bool = true
+    var fontKerning: Bool = true
+    var dominantBaseline: String = "auto"
+    var opticalSizing: Bool = true
+    var variationSettings: String = "normal"
+    var fontStyle: String = "normal"
+
+    /// Whether the element or one it is in asks for an underline, an
+    /// overline and a line-through.
+    var decorated: Bool[3] = [false, false, false]
+
+    /// Takes an element's own properties, `inherit` leaving what it has.
+    mutating fn apply(_ props: [String: String]) {
+        fn own(_ name: String) -> String? {
+            guard let v = props[name]?.trimmed() else { return none }
+            return v == "inherit" ? none : v
+        }
+
+        if let v = own("writing-mode") {
+            isVertical = v == "tb" || v == "tb-rl" || v == "vertical-rl" || v == "vertical-lr"
+        }
+
+        if let v = own("text-rendering") {
+            optimizesSpeed = v == "optimizeSpeed"
+        }
+
+        if let v = own("font-variant") {
+            smallCaps = v == "small-caps"
+        }
+
+        if let v = own("kerning") {
+            kerning = SvgLength.parse(v)?.value != 0
+        }
+
+        if let v = own("font-kerning") {
+            fontKerning = v != "none"
+        }
+
+        if let v = own("dominant-baseline") {
+            if v != "no-change" {
+                dominantBaseline = v
+            }
+        }
+
+        if let v = own("font-optical-sizing") {
+            opticalSizing = v != "none"
+        }
+
+        if let v = own("font-variation-settings") {
+            variationSettings = v
+        }
+
+        if let v = own("font-style") {
+            fontStyle = v
+        }
+
+        if let v = props["text-decoration"] {
+            for d in 0..<3 {
+                decorated[d] = decorated[d] || namesDecoration(v, d)
+            }
+        }
+    }
+}
+
+/// Whether a `text-decoration` names the line: 0 the underline, 1 the
+/// overline, 2 the line-through.
+fn namesDecoration(_ text: String, _ line: Int) -> Bool {
+    let name = line == 0 ? "underline" : (line == 1 ? "overline" : "line-through")
+    return text.split(" ").contains { String($0) == name }
+}
+
 /// An element of a text (`text`, `tspan` (`a` and `tref` read as one) or
 /// `textPath`) or a text in one, in document order: an element's own items
 /// follow it, up to `end`.
@@ -26,6 +105,9 @@ struct SvgTextItem {
 
     /// The element's style.
     var style: Int = 0
+
+    /// The item of the element it is in, -1 for the `<text>`.
+    var parent: Int = -1
 }
 
 /// A character's position: absolute, relative, either none.
@@ -115,23 +197,6 @@ let svgElementNames = ["a", "circle", "clipPath", "defs", "desc", "ellipse", "fe
     "svg", "switch", "symbol", "text", "textPath", "title", "tref", "tspan", "use"]
 
 extension SvgRender {
-    /// The property of the element or of the nearest ancestor that has
-    /// one other than `inherit`.
-    fn findInherited(_ index: Int, _ name: String) -> String? {
-        var at = index
-        while at >= 0 {
-            if let v = doc.nodes[at].props[name] {
-                if v.trimmed() != "inherit" {
-                    return v.trimmed()
-                }
-            }
-
-            at = doc.nodes[at].parent
-        }
-
-        return none
-    }
-
     /// The attribute of the element, or of its parent where it has none:
     /// where a property that is not inherited is taken from.
     fn ownOrParent(_ index: Int, _ name: String) -> String? {
@@ -206,7 +271,7 @@ extension SvgRender {
             if node.name == "" {
                 let scalars = collapsed(node.text, preserve)
                 budget -= scalars.count
-                items.append(SvgTextItem(element: index, isText: true, scalars: scalars, depth: depth - 1, end: items.count + 1, style: items[own].style))
+                items.append(SvgTextItem(element: index, isText: true, scalars: scalars, depth: depth - 1, end: items.count + 1, style: items[own].style, parent: own))
                 continue
             }
 
@@ -223,12 +288,12 @@ extension SvgRender {
             let space = xmlSpace(c, preserve)
             styles.append(parentStyle.child(node.props, diagonal))
             let at = items.count
-            items.append(SvgTextItem(element: c, depth: depth, style: styles.count - 1))
+            items.append(SvgTextItem(element: c, depth: depth, style: styles.count - 1, parent: own))
             if name == "tref" {
                 if let text = trefText(c) {
                     let scalars = collapsed(text, space)
                     budget -= scalars.count
-                    items.append(SvgTextItem(element: c, isText: true, scalars: scalars, depth: depth, end: items.count + 1, style: styles.count - 1))
+                    items.append(SvgTextItem(element: c, isText: true, scalars: scalars, depth: depth, end: items.count + 1, style: styles.count - 1, parent: at))
                 }
             } else {
                 addTextItems(c, false, space, depth + 1, &items, &styles, &budget)
@@ -558,7 +623,7 @@ extension SvgRender {
                 continue
             }
 
-            let span = textSpan(items, k, style, &fonts)
+            let span = textSpan(items, k, styles, &fonts)
             var isNewSpan = true
             for c in item.scalars {
                 var bytes: U8[] = []
@@ -655,18 +720,16 @@ extension SvgRender {
     /// is `none`), then `font-variation-settings`, then those of the font's
     /// properties it does not set: `wght` the weight, `wdth` the stretch
     /// (where not 100%), `ital` 1 for italic and `slnt` -12 for oblique.
-    fn fontVariations(_ element: Int, _ style: SvgStyle) -> (String, F32)[] {
+    fn fontVariations(_ style: SvgStyle) -> (String, F32)[] {
         var list: (String, F32)[] = []
-        if findInherited(element, "font-optical-sizing")?.trimmed() != "none" {
+        if style.text.opticalSizing {
             list.append(("opsz", style.fontSize))
         }
 
         var set: String[] = []
-        if let text = findInherited(element, "font-variation-settings") {
-            for (tag, value) in fontVariationSettings(text) {
-                list.append((tag, value))
-                set.append(tag)
-            }
+        for (tag, value) in fontVariationSettings(style.text.variationSettings) {
+            list.append((tag, value))
+            set.append(tag)
         }
 
         if !set.contains("wght") {
@@ -677,7 +740,7 @@ extension SvgRender {
             list.append(("wdth", style.fontStretch))
         }
 
-        let slant = findInherited(element, "font-style")?.trimmed()
+        let slant = style.text.fontStyle
         if !set.contains("ital") && slant == "italic" {
             list.append(("ital", 1))
         }
@@ -691,97 +754,51 @@ extension SvgRender {
 
     /// The span of a text item: its style and what the layout
     /// takes from its attributes.
-    fn textSpan(_ items: SvgTextItem[], _ item: Int, _ style: SvgStyle, _ fonts: inout SvgTextFonts) -> SvgTextSpanStyle {
+    fn textSpan(_ items: SvgTextItem[], _ item: Int, _ styles: SvgStyle[], _ fonts: inout SvgTextFonts) -> SvgTextSpanStyle {
         let element = items[item].element
+        let style = styles[items[item].style]
         var span = SvgTextSpanStyle(start: 0, end: 0, item: item, style: style)
-        span.smallCaps = findInherited(element, "font-variant") == "small-caps"
-        if let k = findInherited(element, "kerning") {
-            if let l = SvgLength.parse(k) {
-                if l.value == 0 {
-                    span.kerning = false
-                }
-            }
-        }
-
-        if findInherited(element, "font-kerning") == "none" {
-            span.kerning = false
-        }
-
+        span.smallCaps = style.text.smallCaps
+        span.kerning = style.text.kerning && style.text.fontKerning
         let query = SvgFontQuery(families: style.fontFamilies, weight: style.fontWeight, italic: style.italic, stretch: style.fontStretch)
-        span.variations = fontVariations(element, style)
+        span.variations = fontVariations(style)
         span.font = fonts.face(query, options, span.variations)
         span.visible = style.visible
-        var baseline = findInherited(element, "dominant-baseline") ?? "auto"
-        if baseline == "no-change" {
-            let parent = doc.nodes[element].parent
-            baseline = parent >= 0 ? (findInherited(parent, "dominant-baseline") ?? "auto") : "auto"
-        }
-
-        span.dominantBaseline = baseline
+        span.dominantBaseline = style.text.dominantBaseline
         span.alignmentBaseline = ownOrParent(element, "alignment-baseline") ?? "auto"
-        span.baselineShift = baselineShifts(element)
+        span.baselineShift = baselineShifts(items, item, styles)
         span.letterSpacing = style.letterSpacing
         span.wordSpacing = style.wordSpacing
-        // Each decoration's fill and stroke: those of the nearest element
-        // that asks for it, or of the `<text>`.
-        let names = ["underline", "overline", "line-through"]
+        // Each decoration's fill and stroke: those of the nearest element of
+        // the text that asks for it, or of the `<text>`.
         for d in 0..<3 {
-            var asked = false
-            var at = element
-            while at >= 0 {
-                if hasDecoration(at, names[d]) {
-                    asked = true
-                    break
-                }
-
-                at = doc.nodes[at].parent
-            }
-
-            if !asked {
+            if !style.text.decorated[d] {
                 continue
             }
 
-            at = element
-            while at >= 0 {
-                if hasDecoration(at, names[d]) || doc.nodes[at].name == "text" {
-                    break
-                }
-
-                at = doc.nodes[at].parent
+            var at = items[item].parent
+            while items[at].parent >= 0 && !namesDecoration(prop(items[at].element, "text-decoration") ?? "", d) {
+                at = items[at].parent
             }
 
-            if at >= 0 {
-                span.decorations[d] = span.decorationStyles.count
-                span.decorationStyles.append(styleOf(at))
-            }
+            span.decorations[d] = span.decorationStyles.count
+            span.decorationStyles.append(styles[items[at].style])
         }
 
         return span
     }
 
-    /// Whether the element's own `text-decoration` names the line.
-    fn hasDecoration(_ index: Int, _ line: String) -> Bool {
-        guard let v = prop(index, "text-decoration") else { return false }
-        for word in v.split(" ") {
-            if String(word) == line {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    /// The `baseline-shift` of the element and of each element it is in,
-    /// up to the `<text>`; none where all of them are the baseline.
-    fn baselineShifts(_ element: Int) -> SvgBaselineShift[] {
+    /// The `baseline-shift` of each element the text item is in, up to the
+    /// `<text>`; none where all of them are the baseline.
+    fn baselineShifts(_ items: SvgTextItem[], _ item: Int, _ styles: SvgStyle[]) -> SvgBaselineShift[] {
         var shifts: SvgBaselineShift[] = []
-        var at = element
+        var at = items[item].parent
         var shifted = false
-        while at >= 0 && doc.nodes[at].name != "text" {
-            if let v = prop(at, "baseline-shift") {
+        while items[at].parent >= 0 {
+            if let v = prop(items[at].element, "baseline-shift") {
                 let t = v.trimmed()
                 if let l = SvgLength.parse(t) {
-                    let size = styleOf(at).fontSize
+                    let size = styles[items[at].style].fontSize
                     if l.unit == .Percent {
                         shifts.append(.Number(size * l.value / 100))
                     } else {
@@ -800,7 +817,7 @@ extension SvgRender {
                 }
             }
 
-            at = doc.nodes[at].parent
+            at = items[at].parent
         }
 
         return shifted ? shifts : []

@@ -1073,7 +1073,9 @@ runs, has no records: a module that asks the registry gives it the list
 one argument), which a lookup of such a type consults after its records.
 Their tables are templates as a generic type's are, known by the kind (`[]`,
 `[:]`, `?`), and the one a program makes for a type it names is registered
-for it, in a whole program as in units. Tuples, functions and enums conform
+for it, in a whole program as in units. A unit that casts to a protocol they
+conform to makes the templates, though nothing in it opens a type: another
+unit may box the array. Tuples, functions and enums conform
 to nothing but what an enum declares.
 
 A **static member of an `any P.Type`** is one of the type the value holds,

@@ -1552,7 +1552,9 @@ Sable.Core          ── always linked, no dependencies
   pointers, Iterator/Sequence and the Collection family (Bidirectional,
   RandomAccess, Mutable, RangeReplaceable), FromSequence, and the
   sequence algorithms, eager and behind '.lazy',
-  Formattable/FormatSpec (what "\(x:spec)" writes through), FormatTemplate
+  Formattable/FormatSpec (what "\(x:spec)" writes through; '#' gives an
+  integer its radix's prefix, and has a float's 'g' keep the zeros at the
+  end and the point, as C and Python do: SYNTAX.md, "Interpolation and format specs"), FormatTemplate
   (a template given at run time, .NET's composite formatting) and
   NumberPattern (.NET's custom numeric format strings and the CLDR's decimal
   patterns, one parser, which Sable.Globalization reads its locales' with),

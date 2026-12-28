@@ -603,12 +603,12 @@ final class UnusedImportLint: Lint {
 
         // And those of the files a generator wrote beside it, which are
         // given its imports (#1170): each for the imports it has.
-        var generated: (header: SourceHeader, names: Set<String>)[] = []
+        var generated: (tree: SourceFile, names: Set<String>)[] = []
         for tree in context.importNames.besideOf(context.compilation, context.tree) {
             if let other = CompilationUnitSyntax.cast(tree.root) {
                 var names = Set<String>()
                 UnusedImportLint.addNames(other, &names)
-                generated.append((header: tree.header, names: names))
+                generated.append((tree: tree, names: names))
             }
         }
 
@@ -639,12 +639,21 @@ final class UnusedImportLint: Lint {
             }
 
             let importedName = declaration.name.node.text.trimmed()
-            let besides = generated.filter { $0.header.imports.contains(importedName) }
+            let besides = generated.filter { $0.tree.header.imports.contains(importedName) }
             for name in names {
-                if written.contains(name) || besides.contains(where: { $0.names.contains(name) }) {
+                if written.contains(name) {
                     used = true
                     break
                 }
+            }
+
+            // What a generator wrote is no one's to rename, so a name there
+            // that is another module's too is asked what it names.
+            if !used {
+                used = besides.contains(where: { beside in
+                    let shared = names.filter { beside.names.contains($0) }
+                    return !shared.isEmpty && UnusedImportLint.uses(context.compilation, beside.tree, Set(shared), imported)
+                })
             }
 
             // An attribute is seen by a library module's generators only in
@@ -700,6 +709,34 @@ final class UnusedImportLint: Lint {
 
             written.insert(token.text)
         }
+    }
+
+    /// Whether one of those names in a generated file is of the module, or of
+    /// one it hands on. One that is a type may be so by an alias, and one that
+    /// names nothing known is taken for a use; but an operator's sign that
+    /// calls no declared one is a built-in's.
+    static fn uses(_ compilation: Compilation, _ tree: SourceFile, _ names: Set<String>, _ imported: ModuleSymbol) -> Bool {
+        let model = compilation.getSemanticModel(tree)
+        let handed = compilation.scopeGiven(by: imported).importedModules
+        for token in tree.root.descendantTokens() where names.contains(token.text) {
+            guard let named = model.getSymbolOrOperatorOfToken(token) else {
+                if let parent = token.parent, BinaryExpressionSyntax.cast(parent) != none || PrefixUnaryExpressionSyntax.cast(parent) != none || AssignmentExpressionSyntax.cast(parent) != none {
+                    continue
+                }
+
+                return true
+            }
+
+            guard !(named is TypeSymbol), let home = named.containingModule else {
+                return true
+            }
+
+            if home === imported || handed.contains(where: { $0 === home }) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// The names of the attributes a file writes.

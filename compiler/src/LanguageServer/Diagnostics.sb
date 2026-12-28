@@ -94,7 +94,7 @@ extension LanguageServer {
                 continue
             }
 
-            guard let found = analysis.diagnosticsOf(document.file, givingWayTo: { self.interrupted }) else {
+            guard let found = analysis.diagnosticsOf(document, givingWayTo: { self.interrupted }) else {
                 return
             }
 
@@ -123,7 +123,7 @@ extension LanguageServer {
             }
 
             if pull && rootSummariesIfDone(analysis) != none {
-                for other in diagnosed where other.analysis === analysis && !analysis.lintsKnown(other.document.file) {
+                for other in diagnosed where other.analysis === analysis && !other.document.isInput && !analysis.lintsKnown(other.document.file) {
                     if interrupted {
                         return
                     }
@@ -241,6 +241,10 @@ extension LanguageServer {
             }
         }
 
+        for (_, input) in snapshot.inputs {
+            documents.append((document: input, key: snapshot.keyOf(input)))
+        }
+
         documents.sort(by: { a, b in
             if a.document.isOpen != b.document.isOpen {
                 return a.document.isOpen
@@ -259,8 +263,8 @@ extension LanguageServer {
     /// package. Those last are lowered for, or taken only if they are
     /// done.
     fn allDiagnostics(_ analysis: Analysis, _ document: LspDocument, waitForChecks: Bool) -> SableDiagnostic[] {
-        var found = analysis.diagnosticsOf(document.file)
-        if lints {
+        var found = analysis.diagnosticsOf(document)!
+        if lints && !document.isInput {
             found.append(contentsOf: analysis.lintsOf(document.file))
         }
 
@@ -269,7 +273,13 @@ extension LanguageServer {
         let checks = rootSummariesIfDone(analysis)
         precondition(!waitForChecks || checks != none, "the checks waited for are lowered")
         if let done = checks {
-            found.append(contentsOf: done.checksOf(document.file))
+            if document.isInput {
+                for written in analysis.written(from: document) {
+                    found.append(contentsOf: Analysis.inInput(done.checksOf(written.tree), written, document))
+                }
+            } else {
+                found.append(contentsOf: done.checksOf(document.file))
+            }
         }
 
         return byStart(distinctDiagnostics(found))
@@ -326,10 +336,7 @@ extension LanguageServer {
     fn forgetRemoved(_ snapshot: LspSnapshot) {
         var gone: (key: String, uri: String)[] = []
         for (key, made) in reports {
-            var document = workspace.current.documents[key]
-            if document == none {
-                document = snapshot.documents[key]
-            }
+            let document = workspace.current.documents[key] ?? workspace.current.inputs[key] ?? snapshot.documents[key]
 
             if let still = document, still.isOpen || diagnoseClosed {
                 continue
@@ -398,9 +405,9 @@ extension LanguageServer {
     /// request. The SIL checks are included once its package is lowered;
     /// a client that takes a refresh is not kept waiting for them: the
     /// round lowering it refreshes the client when done.
-    fn documentDiagnostics(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+    fn documentDiagnostics(_ snapshot: LspSnapshot, _ parameters: JsonValue?, _ input: LspDocument? = none) throws(LspError) -> JsonValue {
         let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") ?? ""
-        guard let document = snapshot.find(uri) else {
+        guard let document = input ?? snapshot.find(uri) else {
             throw LspError(LspError.invalidParams, "'\(uri)' is not open")
         }
 

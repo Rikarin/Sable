@@ -570,6 +570,23 @@ public final class SilGen {
     /// written (SilGenLiteralLets.sb).
     var literalLets: Dictionary<FieldSymbol, LiteralLet> = [:]
 
+    /// What the checks of the program's modules, one at a time, share of its
+    /// declarations; none in any other lowering ('sharedDeclarations').
+    var declaredProgram: DeclaredProgram? = none
+
+    /// The types the program declares, where they are not shared so
+    /// ('declaredTypes').
+    var ownDeclaredTypes: DeclaredTypes? = none
+
+    /// What was asked for of every type that conforms, and what of it a
+    /// module before made ('serve').
+    var served: ServedKey[] = []
+    var servedBefore: ServedBefore[] = []
+
+    /// Whether a value of each type of the standard library's may hold a
+    /// closure ('mayHoldClosure').
+    var holdingClosures: Dictionary<NamedTypeSymbol, Bool> = [:]
+
     /// In compile-time evaluation's own generator: its state.
     var evaluation: Evaluation? = none
 
@@ -699,6 +716,10 @@ public final class SilGen {
     /// The classes a box of which this program writes out, each instance of
     /// a generic one its own.
     var describedClasses: NamedTypeSymbol[] = []
+
+    /// The casts of an object to an existential, by its static class and
+    /// what they ask for (describableCast).
+    var objectCasts: (type: NamedTypeSymbol, constraint: TypeSymbol, at: SyntaxNode)[] = []
 
     /// The classes whose objects go on as an 'AnyObject', and whether one
     /// of those is boxed.
@@ -1279,6 +1300,12 @@ public final class SilGen {
     /// and not lowered again (ModuleTurns).
     public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none, turn: (turns: ModuleTurns, at: Int)? = none)
         -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
+        // What is none of the steps timed: letting go of the SIL, above all.
+        let started = compilation.phaseStart()
+        defer {
+            compilation.phaseEnd("sil: modules", started, apart: true)
+        }
+
         let generator = SilGen(compilation)
         // A module checked is lowered as the whole is, of its own files: it
         // keeps no record for other units and makes nothing only another
@@ -1309,6 +1336,10 @@ public final class SilGen {
 
         if let all = before, all.isAddedTo {
             all.add(generator.silModule, summaries)
+            if !kept.contains(where: { $0.diagnostic.severity == .Error }) {
+                generator.noteServed()
+            }
+
             return (found: kept, functions: all)
         }
 
@@ -2254,6 +2285,9 @@ public final class SilGen {
             foundInConstants = diagnosticBag.items.count
         }
 
+        // The steps are timed one by one, each without what is timed inside
+        // it, as the parts of 'sil checks' ('sable check --timings').
+        let declaring = evaluation == none ? compilation.phaseStart() : none
         var functions: FunctionSource[] = []
         var globals: (field: FieldSymbol, model: SemanticModel)[] = []
         var entry: FunctionSymbol? = none
@@ -2308,10 +2342,14 @@ public final class SilGen {
             orderOwnGlobals()
         }
 
+        compilation.phaseEnd("sil: declarations", declaring, apart: true)
+
         // Compile-time evaluation lowers what it runs, as it needs it.
         if evaluation != none {
             return
         }
+
+        let lowering = compilation.phaseStart()
 
         // What is not generic is lowered as it is; what is, once for each
         // set of type arguments something calls it with.
@@ -2473,7 +2511,9 @@ public final class SilGen {
         // Separately, the globals are set up by the unit the program starts
         // in. Their initial values may ask for instances nothing else did.
         if unit == none || silModule.entryPoint != none || library || unit!.setsUpGlobals {
+            let ordering = compilation.phaseStart()
             lowerGlobalLifetimes()
+            compilation.phaseEnd("sil: globals", ordering, apart: true)
             lowerReached()
         }
 
@@ -2505,6 +2545,9 @@ public final class SilGen {
             lowerStandIns(functions)
         }
 
+        compilation.phaseEnd("sil: lowering", lowering, apart: true)
+        var started = compilation.phaseStart()
+
         // Before the classes' tables: a signature may lay a class out.
         for name in unit?.elsewhere ?? [] {
             _ = external(name)
@@ -2514,6 +2557,8 @@ public final class SilGen {
         noteSubclasses()
         SharedStorage.insertChecks(silModule)
         LentValues.insert(silModule)
+        compilation.phaseEnd("sil: tables", started, apart: true)
+
         // What the units lowered before this one said of their functions,
         // for those it calls (#1057).
         var promised: RootSummaries? = none
@@ -2525,7 +2570,7 @@ public final class SilGen {
             promised = tellLowered(mine.turns, mine.at)
         }
 
-        var started = compilation.phaseStart()
+        started = compilation.phaseStart()
         let adding = checkedBefore.flatMap { $0.isAddedTo ? $0 : none }
         let summaries = RootChecker.summarize(silModule, before: turn == none && adding == none ? checkedBefore?.summaries ?? promised : promised, adding: adding)
         self.summaries = summaries

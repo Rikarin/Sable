@@ -223,7 +223,8 @@ extension LanguageServer {
     /// error they had not, each renamed use naming a renamed declaration,
     /// each use of 'newName' naming what it named.
     fn renameCollision(
-        _ snapshot: LspSnapshot, _ keys: String[], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)[]
+        _ snapshot: LspSnapshot, _ keys: String[], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)[],
+        inputs: Dictionary<String, RenameEdits> = [:]
     ) throws(LspError) -> String? {
         let grown = newName.utf8Count - symbol.name.utf8Count
         var documents = snapshot.documents
@@ -235,7 +236,14 @@ extension LanguageServer {
             renamedFiles[LspWorkspace.fullPath(old.file.path)] = RenameMoves(edit, grown)
         }
 
-        let trial = LspSnapshot(documents: documents, generation: snapshot.generation, layout: snapshot.layout)
+        // What the generators write is of their inputs with the edits made.
+        var renamedInputs = snapshot.inputs
+        for (key, edit) in inputs {
+            let old = edit.document
+            renamedInputs[key] = LspDocument(input: old.uri, old.file.path, edit.renamed(newName), old.version, isOpen: old.isOpen)
+        }
+
+        let trial = LspSnapshot(documents: documents, inputs: renamedInputs, generation: snapshot.generation, layout: snapshot.layout)
 
         // Where a symbol of either compilation is declared, as a place in
         // the renamed texts.
@@ -244,7 +252,13 @@ extension LanguageServer {
                 return none
             }
 
+            // What was written from an input moves with the edits made there,
+            // so its names are told apart by what they are.
             let path = LspWorkspace.fullPath(tree.path)
+            if !tree.mappings.isEmpty {
+                return "\(path)\n\(known.containingSymbol?.name ?? "").\(SymbolDisplay.signature(known))"
+            }
+
             var start = Symbol.nameTokenOf(known, declaration)?.span.start ?? declaration.span.start
             if !renamed, let edit = renamedFiles[path] {
                 start = edit.toNew(start)
@@ -263,6 +277,26 @@ extension LanguageServer {
             let before = try analysisOf(snapshot, key)
             let input = analysisInput(trial, key)
             let after = Analysis.build(trial, key, input.dependencies, input.generate, input.lints, input.machine)
+            for (_, input) in renamedInputs where inputs[LspWorkspace.keyOf(input.uri)] != none {
+                guard let was = snapshot.input(input.uri), snapshot.keyOf(was) == key else {
+                    continue
+                }
+
+                var had: Dictionary<String, Int> = [:]
+                for diagnostic in before.diagnosticsOf(was)! where diagnostic.severity == .Error {
+                    had[diagnostic.id, default: 0] += 1
+                }
+
+                for diagnostic in after.diagnosticsOf(input)! where diagnostic.severity == .Error {
+                    let left = had[diagnostic.id] ?? 0
+                    had[diagnostic.id] = left - 1
+                    if left <= 0 {
+                        let place = input.lines.positionOf(diagnostic.span.start)
+                        return "\(LanguageServer.clashOf(before, declared, newName)): \(Path.fileName(input.file.path)):\(place.line + 1):\(place.character + 1): error \(diagnostic.id): \(diagnostic.message)"
+                    }
+                }
+            }
+
             for document in after.documents {
                 let edit = edits[LspWorkspace.keyOf(document.uri)]
                 if edit == none && !Analysis.containsWord(document.text, newName) {
@@ -301,7 +335,7 @@ extension LanguageServer {
                             continue
                         }
 
-                        if !targets.contains(placeOf(after, now, true) ?? "") {
+                        if !targets.contains(placeOf(after, now, true) ?? "") && (inputs.isEmpty || !after.isFromInput(now)) {
                             return "the use at \(Path.fileName(document.file.path)):\(after.positionText(document.file, at)) would name \(LanguageServer.described(after, now))"
                         }
                     }
@@ -571,8 +605,8 @@ extension LanguageServer {
     /// in a span a generator copied from one of its inputs (SourceMapping,
     /// docs/08 §8.4): each as the place in the input, in the input as it is
     /// open, or else on disk.
-    static fn mappedUses(_ analysis: Analysis, _ family: SymbolFamily) -> (document: LspDocument, span: TextSpan, around: RenameAround?)[] {
-        var found: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []
+    static fn mappedUses(_ analysis: Analysis, _ family: SymbolFamily) -> MappedUse[] {
+        var found: MappedUse[] = []
         var inputs: Dictionary<String, LspDocument> = [:]
         for tree in analysis.generatedTrees where !tree.mappings.isEmpty && tree.text.contains(family.name) {
             let spans = analysis.model(tree).findReferences(family)
@@ -580,31 +614,36 @@ extension LanguageServer {
                 continue
             }
 
-            var mappings = tree.mappings
-            mappings.sort(by: { $0.start < $1.start })
-            let text = SourceText(tree.text, mappings: mappings)
+            let written = analysis.mapped(tree)
+            let declared = family.symbols.flatMap { symbol in
+                symbol.declarations.filter { $0.root == tree.root }.compactMap { Symbol.nameTokenOf(symbol, $0)?.span.start }
+            }
+
             for span in spans {
-                guard let mapping = text.mapping(of: span), mapping.copied, span.end <= mapping.end, let place = text.mappedLineSpan(of: span) else {
+                guard let (path, range) = written.origin(of: span) else {
                     continue
                 }
 
-                let uri = LspWorkspace.uriOf(place.path)
-                var document = analysis.snapshot.find(uri) ?? inputs[place.path]
+                var document = inputs[path]
                 if document == none {
-                    guard let read = try? File.read(place.path) else {
+                    let uri = LspWorkspace.uriOf(path)
+                    if let open = analysis.snapshot.inputs[LspWorkspace.keyOf(uri)] {
+                        document = open
+                    } else if let read = try? File.read(path) {
+                        document = LspDocument(input: uri, path, read, none, isOpen: false)
+                    } else {
                         continue
                     }
 
-                    document = LspDocument(uri, SourceFile(deferred: place.path, read, tree.options), none, false)
-                    inputs[place.path] = document
+                    inputs[path] = document
                 }
 
                 let input = document!
-                let start = input.lines.offsetOf(LspPosition(place.span.start.line, place.span.start.character))
-                let end = input.lines.offsetOf(LspPosition(place.span.end.line, place.span.end.character))
-                let at = TextSpan(start: start, length: end - start)
+                let start = input.lines.offsetOf(range.start)
+                let at = TextSpan(start: start, length: input.lines.offsetOf(range.end) - start)
                 if at.of(input.text) == family.name {
-                    found.append((document: input, span: at, around: RenameAround.at(tree.root, span.start, family.symbols[0])))
+                    let isDeclaration = declared.contains(span.start)
+                    found.append(MappedUse(document: input, span: at, around: RenameAround.at(tree.root, span.start, family.symbols[0], declared: isDeclaration), isDeclaration: isDeclaration))
                 }
             }
         }
@@ -617,7 +656,7 @@ extension LanguageServer {
     /// generator copied ('mapped', mappedUses), where what the generators
     /// wrote names the symbol: a rename cannot edit those, as nothing says
     /// which of them is a use.
-    static fn generatorInputUses(_ analysis: Analysis, _ family: SymbolFamily, _ project: LanguageProject?, _ mapped: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []) -> String[] {
+    static fn generatorInputUses(_ analysis: Analysis, _ family: SymbolFamily, _ project: LanguageProject?, _ mapped: MappedUse[] = []) -> String[] {
         guard let known = project, !known.generatorInputs.isEmpty else {
             return []
         }
@@ -657,13 +696,11 @@ extension LanguageServer {
 
             let path = LspWorkspace.fullPath(file)
             var covered = Set<Int>()
-            for (document, span, _) in mapped {
-                if let at = LspWorkspace.pathOf(document.uri), LspWorkspace.fullPath(at) == path {
-                    covered.insert(span.start)
-                }
+            for use in mapped where use.document.file.path == path {
+                covered.insert(use.span.start)
             }
 
-            let open = analysis.snapshot.find(LspWorkspace.uriOf(path))?.text ?? text
+            let open = analysis.snapshot.inputs[path]?.text ?? text
             if LanguageServer.wordStarts(open, family.name).contains(where: { !covered.contains($0) }) {
                 found.append(LanguageServer.relativeTo(known.directory, file))
             }

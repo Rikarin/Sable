@@ -2,7 +2,9 @@
 
 Complete syntax, construct by construct, with an example for each. The formal
 grammar is in [grammar.ebnf](grammar.ebnf); lexical rules are in
-[lexical.md](lexical.md).
+[lexical.md](lexical.md). An example that is a program or a file of its own is
+marked `whole` in its fence, and `tests/compiler/cli/spec-examples.sb` checks
+that it compiles; any other is an excerpt, of names it does not declare.
 
 File extension: `.sb`. Interface files: `.sbi`. Encoding: UTF-8, no BOM.
 
@@ -43,7 +45,7 @@ File extension: `.sb`. Interface files: `.sbi`. Encoding: UTF-8, no BOM.
 One module declaration per file, first non-trivia item. Module names are
 dotted; the root segment is the package name.
 
-```sable
+```sable whole
 module App.Rendering
 
 import Sable.Collections
@@ -111,7 +113,7 @@ leave out its module declaration, which is then `module Main` (docs/01 §1.7).
 Its top-level `let` and `var` bindings are locals of that `main`; one with a
 modifier (`private let`) is a global of the module.
 
-```sable
+```sable whole
 let names = ["world", "Sable"]
 for name in names {
     print("hello, \(name)")
@@ -122,7 +124,7 @@ for name in names {
 
 ## 2. Declarations and visibility
 
-```sable
+```sable whole
 public    // visible to every consumer of the package
 package   // visible within the workspace (all packages in workspace.sb members)
 internal  // visible within the module  — DEFAULT
@@ -133,7 +135,7 @@ One before `extension` is what each member that has none of its own is (§11).
 
 Inheritance/override control, Swift-style:
 
-```sable
+```sable whole
 public open class Widget { }        // may be subclassed outside the module
 public final class Button: Widget { }    // may not be subclassed further
 public abstract class Shape { }     // cannot be instantiated
@@ -171,6 +173,35 @@ any`. A soft keyword is a keyword only where it means something (`open class`,
 `lazy var`, `any P`, `get { }`); the list and the rule are spec/lexical.md §5. A reserved
 keyword is not a name, except after `.` and as a function's name or a
 parameter's label.
+
+A global, a static and a stored property say their type, unless the value is a
+literal, an array of literals or a call to a type's initializer, with its type
+arguments written (S2001). So `let d = 1 + 2`, `let g = (1, 2)`,
+`let c = [1: 2]` and `let a = f()` are errors at module level, and
+`var w = 1 + 1` in a struct, though a local may be any of them. It may be left
+out, too, where the value is an `#embed` (§21.1), and of a `const` in a few
+more cases (§21).
+
+An optional does not start as `none` by itself, as it does in Swift: a stored
+property `var o: Int?` that an initializer leaves unset is an error (S3028), as
+one of any other type is. Write `var o: Int? = none`.
+
+```sable whole
+let limit = 10
+let names = ["a", "b"]
+let started = Atomic<Bool>(false)
+let sum: Int = 1 + 2                       // without ': Int', S2001
+let sizes: [String: Int] = ["small": 1]    // and so without its type
+
+final class Session {
+    var user: String? = none               // without '= none', S3028
+    let id: Int
+
+    init(id: Int) {
+        self.id = id
+    }
+}
+```
 
 Definite-assignment analysis is enforced: reading `total` before assignment is
 an error, not a zero. The analysis goes by what may run. A call that throws has
@@ -289,7 +320,7 @@ Void                   // the unit type; written () in type position
 Never                  // the empty type; a function returning Never does not return
 ```
 
-The literal `none` is sugar for `Optional.None` and is only valid where an
+The literal `none` is the optional's case `.None` and is only valid where an
 optional is expected. `Optional<T>` is a `@frozen union { Some(T), None }`, so
 `.Some(x)` and `.None` are also spellable; `none` is the idiomatic form.
 
@@ -374,8 +405,10 @@ DecompressingReader<GzipDecoder, R>` and a `file: FileHandle`.
 
 ### Structural unions
 
-```sable
-alias Json = Null | Bool | F64 | String | Json[] | [String: Json]
+```sable whole
+alias Json = Bool | F64 | String | Json[] | [String: Json]    // a null is the none of a 'Json?'
+
+struct Vec3 { x: F32, y: F32, z: F32 }
 
 fn render(v: Int | String | Vec3) -> String {
     if v is Int    { return v.toString() }    // v narrowed to Int here
@@ -401,7 +434,7 @@ each.
 
 ## 5. Functions
 
-```sable
+```sable whole
 fn add(a: Int, b: Int) -> Int { return a + b }
 
 fn greet(name: String) { print("hello, \(name)") }     // -> Void implied
@@ -436,7 +469,7 @@ An external label may be a keyword, so `fn first(where p: ...)` and
 With a single name, the label is the parameter name and is **optional** at the
 call site (the C# rule):
 
-```sable
+```sable whole
 fn resize(width: Int, height: Int) { }
 resize(800, 600)
 resize(width: 800, height: 600)    // both legal
@@ -513,8 +546,9 @@ takes apart what it refers to (`match s { case .Circle(let r) => … }` of a
 `Shape&`, `let (a, b) = pair`), `for` goes over it, `as?` and `is` ask of it,
 a call calls it, and it is given where what it refers to could be, an `Int[]&`
 for an `Int[:]` and a `P&` for an `any Q`. `.A` where a `U&` is wanted is a
-case of `U`. `&value!` is refused (S3060), as `&x!` of an optional is: what the
-optional holds is read out as a copy.
+case of `U`. `&value!`, of a `T&?` or of any other optional, is no
+reference (S3060): what the optional holds is read out as a copy. As an
+`inout` argument `&x!` is a place, and the call writes what `x` holds.
 
 What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter
@@ -626,13 +660,13 @@ too, and the value must have the range's count — except a store straight to
 a range of a growable array, `xs[1..<3] = [7]`, which replaces it with as
 many elements as are stored (§ Ranges, "Indexing from the end").
 
-```sable
+```sable whole
 fn sortAll(_ s: inout Int[:]) { s.sort() }
 
 var xs: Int[] = [5, 4, 3, 2, 1]
 sortAll(&xs[1..<4])                 // [5, 2, 3, 4, 1]
 xs[^2...].reverse()                 // [5, 2, 3, 1, 4]
-var fixed: Int[] = [1, 2, 3, 4]
+var fixed: Int[4] = [1, 2, 3, 4]
 fixed[1..<3] = [8, 9]               // [1, 8, 9, 4]; [8] would trap
 xs[1..<3] = [7]                     // [5, 7, 1, 4]: a growable array's range replaced
 ```
@@ -640,7 +674,7 @@ xs[1..<3] = [7]                     // [5, 7, 1, 4]: a growable array's range re
 A function type's parameter may be `inout` too, and so may a closure's; the
 call passes `&x`, as to a declared function:
 
-```sable
+```sable whole
 fn apply(_ change: (inout Int) -> ()) -> Int { var n = 1; change(&n); return n }
 apply { (v: inout Int) in v += 1 }   // 2
 apply { $0 *= 7 }                     // 7: '$0' is inout as the type says
@@ -734,7 +768,7 @@ result is `some Sequence<T>` or `some Iterator<T>` and whose body contains `yiel
 **generator**: each `yield` gives the next element, and `return` (with no
 value), or the end of the body, ends it.
 
-```sable
+```sable whole
 fn evens(upTo n: Int) -> some Sequence<Int> {
     var i = 0
     while i <= n {
@@ -810,12 +844,15 @@ constraints, are one declared twice (S2000), and a type has one `deinit`.
 Functions of one name of several modules a file imports overload one another as
 if one module had them, in whatever order they are imported; those of the
 file's own module are found before any (§1). Resolution order: exact match →
-label match → implicit widening → protocol conformance → generic. A label left
+label match → conversion → protocol conformance → generic. A label left
 out of a call is a worse match than no label: `find(x)` is `find(_ x: Int)`
 rather than `find(x: Int)`.
 
 An argument of the parameter's own type is an exact match, and any implicit
 conversion a worse one: `g(1)` is `g(_ x: Int)` rather than `g(_ x: Int?)`.
+Such a conversion is to an optional of the type, a superclass, an existential, a
+structural union that has it, a slice of the array. No number converts to a
+wider one: an `I32` for an `I64` parameter is S3007, and is given as `x as I64`.
 Of two overloads whose arguments match alike, the one that asks more is
 called. That is the one whose parameters the other could take too, whatever
 they are given: `f(_ xs: T[])` before `f(_ x: T)`, and of two generic ones,
@@ -880,7 +917,7 @@ ambiguous (S3008): a closure's body is not read to choose.
 
 ## 6. Structs
 
-```sable
+```sable whole
 struct Vec3 {
     var x: F32
     var y: F32
@@ -895,7 +932,7 @@ struct Vec3 {
     // memberwise init is generated automatically unless one is declared
     // init(x: F32, y: F32, z: F32)
 
-    var length: F32 { get => (x*x + y*y + z*z).sqrt() }
+    var length: F32 { get => (x*x + y*y + z*z).squareRoot() }
 
     fn normalized() -> Vec3 {
         let l = length
@@ -910,7 +947,7 @@ struct Vec3 {
 
 Inside a type body a field may be written without `let` or `var`:
 
-```sable
+```sable whole
 struct Vec3 { x: F32, y: F32, z: F32 }      // three immutable stored fields
 ```
 
@@ -958,16 +995,21 @@ enum cases.
   struct may be Sendable, and what is read from it may be captured by a task
   or passed on as `@Sendable`. A class's `let` may be one too.
 
-```sable
+```sable whole
 struct Work: Sendable {
     let run: @Sendable (Int) -> Int
 }
 ```
 
-```sable
-@noncopy struct Lock {
-    private let handle: RawPtr
-    deinit { sys.unlock(handle) }
+```sable whole
+@noncopy struct Buffer {
+    private let bytes: RawPtr<U8>
+
+    init(count: Int) {
+        bytes = unsafe { RawPtr<U8>.allocate(count: count) }
+    }
+
+    deinit { unsafe { bytes.deallocate() } }
 }
 ```
 
@@ -975,26 +1017,41 @@ struct Work: Sendable {
 
 ## 7. Classes
 
-```sable
-public open class Document: Serializable, Equatable {
+```sable whole
+public open class Node {
+    public init() { }
+
+    public open fn description() -> String => "a node"
+}
+
+public final class Store {
+    var count: Int = 0
+
+    public init() { }
+}
+
+public open class Document: Node, Equatable {
     public var title: String
-    private var revisions: Revision[] = []
-    public weak var owner: Workspace?
-    public unowned let store: Store        // never nil, not retained
+    private var revisions: String[] = []
+    public weak var owner: Node? = none
+    public unowned let store: Store        // never none, not retained
 
     public init(title: String, store: Store) {
         self.title = title
         self.store = store     // its own fields first
+        store.count += 1
         super.init()           // required when the base has a non-trivial init
     }
 
-    deinit { store.unregister(self) }
+    deinit { store.count -= 1 }
 
     public open fn render() -> String { return title }
 
-    public override fn description() -> String => "Document(\(title))"
+    public override fn description() -> String => "Document(\(title), \(revisions.count))"
 
-    public static fn empty() -> Document => Document(title: "", store: .shared)
+    public static fn untitled(in store: Store) -> Document => Document(title: "", store: store)
+
+    public operator == (a: Document, b: Document) -> Bool => a.title == b.title
 }
 ```
 
@@ -1181,7 +1238,7 @@ holds of every conformer, and wherever the protocol constrains a type. Here
 an `S.Iter.Element` is an `S.Element` for every `S: Sequence`, and a
 conformer that names only its iterator has that iterator's elements:
 
-```sable
+```sable whole
 public protocol Sequence {
     associatedtype Element
     associatedtype Iter: Iterator where Iter.Element == Element
@@ -1241,7 +1298,7 @@ Sequence<Int>` are `S: Sequence` with `S.Element == Int`, and with what the
 protocol gives as the default of each it leaves out, `S.Failure == Never` (§18).
 Not after `any`: what is in the box may be a sequence of anything.
 
-```sable
+```sable whole
 fn total(_ values: some Sequence<Int>) -> Int {
     var sum = 0
     for v in values { sum += v }
@@ -1256,7 +1313,7 @@ parameter, an existential or a protocol may ask several of one value. A member
 of theirs is the one that fits the call, by its arguments and what the context
 wants, as an overload is (§5):
 
-```sable
+```sable whole
 protocol Sink<T> {
     fn put(_ value: T)
     fn flush() -> Int
@@ -1323,7 +1380,7 @@ into a payload, but the case of an existing value cannot be changed. See
 
 ### Generic and recursive unions
 
-```sable
+```sable whole
 public union Outcome<T, E> {
     Ok(T)
     Err(E)
@@ -1350,7 +1407,7 @@ keep a field. So it is with an enum, whose value is a case.
 A case that holds its union by value is recursive, and boxed, however it gets
 there: through structs, tuples, optionals, inline arrays and other unions.
 
-```sable
+```sable whole
 union Node {
     Leaf(Int)
     Negate(Typed)       // boxed: a Typed holds a Node
@@ -1372,7 +1429,7 @@ the closure given is checked where the union is made, as one passed to such
 a parameter is, so the union may be Sendable, and a `let` the case's pattern
 binds it to may be captured by a task or passed on as `@Sendable`.
 
-```sable
+```sable whole
 public union Trust: Sendable {
     Any
     Validated(check: @Sendable (String) -> Bool)
@@ -1385,7 +1442,7 @@ public union Trust: Sendable {
 
 Simple, payload-free, with an underlying integer representation.
 
-```sable
+```sable whole
 public enum Direction { North, South, East, West }
 
 public enum Status: U8 {
@@ -1736,7 +1793,7 @@ not aligned for a `T`, as an inline array's or a string's may not be, are
 copied to be seen; those of C's memory (`withForeignArray`,
 `init(adopting:)`) trap.
 
-```sable
+```sable whole
 struct Vector3 { var x: F32; var y: F32; var z: F32 }   // 12 bytes, no padding
 
 let points: Vector3[] = [Vector3(x: 1, y: 2, z: 3), Vector3(x: 4, y: 5, z: 6)]
@@ -1881,7 +1938,7 @@ or `set`, and belongs to a struct, class or actor (S3140).
 A property with a getter alone may write it without the braces or the
 keyword: `=>` and the value, as a function written `=> e` does.
 
-```sable
+```sable whole
 struct Rect {
     var width: F64, var height: F64
     var area: F64 => width * height             // { get => width * height }
@@ -1904,7 +1961,7 @@ property's name. An extension cannot add one, since `field` is storage, and a
 protocol, an enum and a union have none (S3144): neither a protocol's property
 nor one of an enum's or a union's value says `field`.
 
-```sable
+```sable whole
 struct Account {
     var owner: String = "" {
         get => field
@@ -1924,7 +1981,7 @@ belongs to a struct, class or actor value (S3113). Since the first read of a
 struct's lazy property writes it, it is read only where the struct can change:
 from a `var`, or in a `mutating` method.
 
-```sable
+```sable whole
 struct Document {
     var text: String
     lazy var words: String[] = text.split(separator: ' ')   // split on the first read
@@ -2102,9 +2159,12 @@ struct Money {
 }
 ```
 
-Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
-`- ! ~`. Not overloadable: `&& || ?? ?. = . as is` and compound assignment
-(derived from the binary operator automatically).
+A type may declare the infix operators `+ - * / % &+ &- &* & | ^ << >> == !=
+< <= > >= [] ()`, the prefix ones `- + ! ~` and the postfix `!`. Any other is
+an error where it is declared (S3683): a compound assignment, `+=`, is made
+from the binary operator; `&&`, `||` and `??` do not always work out their
+right side, as a declared operator would; and `=`, `?.`, `.`, `as`, `is`,
+`===`, `!==`, `..<` and `...` mean the same of every type.
 
 An operator takes an access level, `static`, which it is without it too, and
 `nonisolated`. A subscript takes those, `private(set)`, `open`, `final`,
@@ -2599,8 +2659,9 @@ type's `init()`, an empty one.
 
 A static member is reached on a compound type as on a name, as Swift has
 it: `Int?.zero()`, `Int[].make()`, `Int[:].describe()`, `Int[4].make()`,
-`[String: Int].empty`, `(Int, String).arity`, and so through the type
-written out, `Optional<Int>.zero()`. Where the type could be read as a
+`[String: Int].empty`, and so through the type
+written out, `Optional<Int>.zero()`. A tuple has none: an extension is of a
+named type, an array type or an optional (S3031). Where the type could be read as a
 value, what its parts name decides: `Int?.zero()` is the optional's static
 member because `Int` is a type, and `p?.x` an optional chain because `p`
 is a value; `Int[4]` is an array of four because `Int` is a type and `4` a
@@ -2618,10 +2679,15 @@ same type, which in generic code is decided for each instance. A `T.Type`
 parameter infers `T`, and a metatype value reaches the type's static
 members:
 
-```sable
+```sable whole
+protocol Zero { static fn zero() -> Self }
+struct Meters: Zero { value: Int; static fn zero() -> Meters => Meters(value: 0) }
+@reflectable struct Point { x: Int, y: Int }
+
 fn make<T: Zero>(_ type: T.Type) -> T { return type.zero() }
 let m = make(Meters.self)              // T is Meters
 let info = TypeInfo.of(Point.self)     // of<T: Reflectable>(_ type: T.Type)
+print("\(m.value) \(info.name)")
 ```
 
 `Type` is the existential metatype: any type, known only at run time, as a
@@ -2634,13 +2700,17 @@ the runtime's metadata does (docs/06 §6.2): `name`, `kind`, `size`,
 `alignment`, `stride`, its fields and its type arguments. A name a type has
 no static member of reaches the `Type`'s, so `Int?.self.name` is `"Int?"`.
 
-```sable
+```sable whole
+protocol Named { }
+open class Animal { }
+final class Dog: Animal, Named { }
+
 let animal: Animal = Dog()
 let t: Type = type(of: animal)         // Dog's, not Animal's
 var made: [Type: String] = [:]
 made[t] = "dog"
 made[Int.self] = "int"
-print(t)                               // Zoo.Dog
+print(t)                               // Zoo.Dog, in a module Zoo
 ```
 
 A `Type` reaches no static member of the type it holds, and does not
@@ -2670,14 +2740,18 @@ Swift opens an existential metatype (SE-0352): `T` is the type the value
 holds when the program runs. Nothing is written at the call — the opening
 is implicit, and happens only when no other argument says what `T` is.
 
-```sable
+```sable whole
 protocol Zero { static fn zero() -> Self }
+struct Meters: Zero { value: Int; static fn zero() -> Meters => Meters(value: 0) }
+struct Label { text: String }
+
 fn make<T: Zero>(_ type: T.Type) -> T { return T.zero() }
 fn name<T>(_ type: T.Type) -> String { return "\(T.self)" }
 
 let types: [String: Type] = ["meters": Meters.self, "label": Label.self]
 let made = make(types["meters"]!)    // an 'any Zero', holding a Meters
-let n = name(type(of: animal))       // "Zoo.Dog"
+let n = name(types["label"]!)        // "Zoo.Label", in a module Zoo
+print("\(made is Meters) \(n)")
 ```
 
 The callee runs compiled once for every type (docs/06 §6.2), given the
@@ -2765,11 +2839,15 @@ is made of can be compiled once for every type argument, as a function
 opened on a `Type` is (above); where one cannot, `isSubtype(of:)` is false
 and `as?` gives none.
 
-```sable
+```sable whole
+struct Pair<A, B> { let a: A; let b: B }
+protocol Source<Element> { associatedtype Element }
+
 let pair = Pair.self
 let made = pair.instantiate([Int.self, String.self])!  // Pair<Int, String>
 let parts = pair.arguments(of: made)!                  // Int and String
 let items = Source.self.arguments(of: (any Source<Int>).self)!
+print("\(made) \(parts) \(items)")
 ```
 
 ### Opening an existential
@@ -2783,18 +2861,29 @@ as the existential of the protocols that associated type is constrained to
 (`any Any` when there are none), and an optional of one or an array of them
 as an optional or an array of that.
 
-```sable
+```sable whole
+protocol Named { }
+struct Metric: Named { }
 protocol Shape {
     associatedtype Unit: Named
     fn doubled() -> Self
     fn unit() -> Unit
     fn measure() async -> F64
 }
+struct Square: Shape {
+    let side: F64
+    fn doubled() -> Square => Square(side: side * 2)
+    fn unit() -> Metric => Metric()
+    fn measure() async -> F64 => side
+}
 
-let s: any Shape = Square(side: 2)
-let d = s.doubled()                  // an 'any Shape', holding a Square
-let u = s.unit()                     // an 'any Named'
-let m = await s.measure()
+async fn main() {
+    let s: any Shape = Square(side: 2)
+    let d = s.doubled()              // an 'any Shape', holding a Square
+    let u = s.unit()                 // an 'any Named'
+    let m = await s.measure()
+    print("\(d is Square) \(u is Metric) \(m)")
+}
 ```
 
 So are a get-only property of `Self` and a member of an extension of `P`
@@ -3074,7 +3163,7 @@ A spec is text, not tokens, in this form, each part optional:
 |---|---|
 | `align` | `<` left, `^` center, `>` right (default: a number right, text left); a `fill` scalar before it pads (default a space) |
 | `sign` | `+` every number signed, `-` only negative ones (default), a space where `+` would be |
-| `#` | an integer's radix prefix (`0x`, `0o`, `0b`); a float's trailing zeros kept by `g` |
+| `#` | an integer's radix prefix (`0x`, `0o`, `0b`); for a float, what `g` leaves out: the zeros at the end, and the point though no digit follows it (`"\(1329.875:#.4g)"` is `1330.`, `"\(2.5:#.4g)"` is `2.500`); the other kinds are the same with it as without |
 | `0` | a number padded with zeros after its sign, to the width |
 | `width` | the least number of scalars written |
 | `,` `_` | a separator between each three digits of a number's whole part (each four in another radix, for `_`) |
@@ -3373,10 +3462,17 @@ refused, and `inner.with { count += 1 }`, another field, is not. An `@autoclosur
 
 Typed, checked, and compiled to a discriminated return value — not to unwinding.
 
-```sable
+```sable whole
 union IoError { NotFound(path: String), Denied, Interrupted }
+union AppError: From<IoError> {
+    Io(IoError)
 
-fn read(_ path: String) throws(IoError) -> String { }
+    static fn from(_ error: IoError) -> AppError => .Io(error)
+}
+
+fn read(_ path: String) throws(IoError) -> String {
+    throw .NotFound(path: path)
+}
 
 fn caller() throws(AppError) {
     let text = try read("a.txt")                       // propagates, converted
@@ -3387,9 +3483,9 @@ fn caller() throws(AppError) {
     do {
         let t = try read("d.txt")
     } catch .NotFound(let p) {
-        log.warn("missing \(p)")
+        print("missing \(p)")
     } catch {
-        throw .io(error)                               // 'error' is bound implicitly
+        throw .Io(error)                               // 'error' is bound implicitly
     }
 }
 ```
@@ -3406,13 +3502,20 @@ matches takes the error. `catch let e as Base`, and `catch is Base`, take an
 object of `Base` and of any class derived from it, the object itself, as
 `error as? Base` does: a clause for a subclass goes before its base's.
 
-```sable
+```sable whole
+@immutable open class NetworkError: Error { }
+@immutable final class Timeout: NetworkError { let delay: Int = 5 }
+
+fn load() throws { throw Timeout() }
+
 do {
     try load()
 } catch let e as Timeout {         // a subclass of NetworkError
-    retry(after: e.delay)
+    print("again in \(e.delay) s")
 } catch let e as NetworkError {    // any other
-    report(e)
+    print("gave up: \(e)")
+} catch {
+    print("not the network's: \(error)")
 }
 ```
 
@@ -3470,6 +3573,15 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an
   array with closures that cannot throw it needs no `try`.
+- Error conversion between types requires a `From` conformance, applied
+  implicitly at the `try` site. Its one requirement makes the error:
+
+  ```sable
+  extension AppError: From<IoError> {
+      static fn from(_ error: IoError) -> AppError => .Io(error)
+  }
+  ```
+- `defer` blocks run on the throwing path.
 
 ### Throwing iteration
 
@@ -3481,14 +3593,25 @@ the error as a `try` would; a missing `try` is an error (S3032), as on a
 call. Arrays, ranges, collections and generators that do not throw cost
 nothing and need none.
 
-```sable
+```sable whole
+union IoError { Denied, Malformed(String) }
+struct Record {
+    let name: String
+
+    init(_ line: String) throws(IoError) {
+        name = line.isEmpty ? throw .Malformed(line) : line
+    }
+}
+
+fn read(_ path: String) throws(IoError) -> String => "a\nb"
+
 fn parse(_ path: String) throws(IoError) -> some Sequence<Record> {
-    for line in try read(path).split(separator: "\n") {
+    for line in try read(path).split(separator: '\n') {
         yield try Record(line)
     }
 }
 
-for try record in parse("a.csv") { use(record) }
+for try record in parse("a.csv") { print(record.name) }
 let names = try parse("a.csv").map { $0.name }     // rethrows(Failure)
 
 fn total<S: Sequence>(_ s: S) throws(S.Failure) -> Int where S.Element == Int {
@@ -3507,26 +3630,18 @@ fn quiet<S: Sequence>(_ s: S) -> Int where S.Element == Int, S.Failure == Never 
 that a `some P<…>` leaves out is that default — and `some Sequence<T, E>`
 says it is E; in a generator's result, a Failure left out is what the
 generator throws. A `Collection` cannot fail.
-- Error conversion between types requires a `From` conformance, applied
-  implicitly at the `try` site. Its one requirement makes the error:
-
-  ```sable
-  extension AppError: From<IoError> {
-      static fn from(_ error: IoError) -> AppError => .Io(error)
-  }
-  ```
-- `defer` blocks run on the throwing path.
 
 ### Panics
 
 ```sable
-abort("invariant violated: \(state)")
 assert(index < count, "out of range")      // debug only
 precondition(index < count)                // all builds
-fatalError("cannot go on")                 // -> Never
+fatalError("cannot go on: \(state)")        // -> Never
 todo()                                     // -> Never: not written yet
 unreachable()                              // -> Never
 ```
+
+`Process.abort()` ends the program at once and says nothing: it is no panic.
 
 Each reports the place it was called from: a parameter whose default is
 `#file`, `#line`, `#column` or `#function` takes the call's place, not its
@@ -3549,11 +3664,17 @@ its closure and gives what it returns, or throws the panic's `PanicInfo` — its
 message, place and backtrace — if the closure panicked, and the program goes
 on.
 
-```sable
-do {
-    results.append(try Task.catchingPanic { compile(file) })
-} catch {
-    report("\(error.message) at \(error.site)")    // and the next file
+```sable whole
+import Sable.Diagnostics
+
+fn third(of xs: Int[]) -> Int => xs[2]
+
+for xs in [[1, 2, 3], [1]] {
+    do {
+        print(try Task.catchingPanic { third(of: xs) })
+    } catch {
+        print("\(error.message) at \(error.site)")    // and the next one
+    }
 }
 ```
 
@@ -3590,24 +3711,35 @@ unwind tables), so a caught panic leaves this behind:
 
 ## 19. Concurrency
 
-```sable
-async fn fetch(_ url: Url) throws(HttpError) -> Response { }
+```sable whole
+struct Response: Sendable { let status: Int }
+union HttpError { NotFound }
+
+async fn fetch(_ url: String) throws(HttpError) -> Response {
+    return Response(status: url.isEmpty ? throw .NotFound : 200)
+}
 
 async fn main() throws {
-    let r = await fetch(url)
+    let r = try await fetch("/")
 
-    async let a = fetch(url1)         // starts immediately, alongside
-    async let b = fetch(url2)
+    async let a = fetch("/a")         // starts immediately, alongside
+    async let b = fetch("/b")
     let both = try await (a, b)       // structured, both awaited here
+    print("\(r.status) \(both.0.status) \(both.1.status)")
 
     await withTaskGroup(of: Response?.self) { group in
-        for u in urls { group.spawn { try? await fetch(u) } }
-        for await r in group { handle(r) }   // in the order they finish
+        for url in ["/c", "/d"] { group.spawn { try? await fetch(url) } }
+        for await r in group { print(r?.status ?? 404) }   // in the order they finish
     }
 
     let worker = Task.spawn { await work() }    // a child of this task
     worker.cancel()                             // and of its children
-    let free = Task.detached { await poll() }   // no parent: the one way out
+    let free = Task.detached { await work() }   // no parent: the one way out
+    free.cancel()
+
+    let c = Counter(id: 1)
+    await c.increment()
+    print(c.id)
 }
 
 async fn work() {
@@ -3617,13 +3749,13 @@ async fn work() {
 }
 
 actor Counter {
-    private var value = 0
-    fn increment() { value += 1 }          // isolated: callers must await
-    nonisolated let id: UUID               // immutable, freely readable
-}
+    private var value: Int = 0
+    nonisolated let id: Int                // immutable, freely readable
 
-let c = Counter()
-await c.increment()
+    init(id: Int) { self.id = id }
+
+    fn increment() { value += 1 }          // isolated: callers must await
+}
 ```
 
 `async let` is a statement, not an expression: it starts a child task bound to
@@ -3880,9 +4012,9 @@ See [../docs/02-memory-model.md](../docs/02-memory-model.md) for the semantics.
 
 ## 21. Compile-time evaluation
 
-```sable
+```sable whole
 const fn factorial(_ n: Int) -> Int => n <= 1 ? 1 : n * factorial(n - 1)
-const Table = buildTable()                     // evaluated at compile time
+const Factorials: Int[] = [factorial(1), factorial(2), factorial(3)]    // evaluated at compile time
 
 comptime {
     if Platform.pointerWidth != 64 {
@@ -3890,16 +4022,16 @@ comptime {
     }
 }
 
-@comptime
-fn sizeTable<T>() -> Int => MemoryLayout<T>.size
-
 #if DEBUG
-    log.verbose = true
-#elseif RELEASE
-    log.verbose = false
+let isVerbose = true
+#else
+let isVerbose = false
 #endif
 
 #if os(macos) && arch(arm64)
+let system = "Apple silicon"
+#else
+let system = "another"
 #endif
 ```
 
@@ -4079,11 +4211,14 @@ written into the program as a constant is. A parameter may be an
 | `@export("name")` | fn, var | Foreign export |
 | `@packed` / `@align(16)` | struct | Layout control |
 | `@test` / `@bench` | fn | Collected by `sable test` / `sable bench`; `@test` may say `arguments: [...]`, `tags: [...]`, `timeout: .seconds(5)` and `traps` (docs/05 §5.1) |
+| `@suite(tags: [...], serialized)` | struct, class | A value of it is made for each of its instance `@test`s, by its initializer of fixtures (S3114); what it says of tags, the timeout and the like is of all of them (docs/05 §5.1) |
 | `@fuzz` | fn taking `U8[:]`, or one to four `Arbitrary` values | A fuzz target, run by `sable fuzz` under libFuzzer: it fails by trapping or throwing. `@fuzz(mutator: f)`: `f`, a function of the module taking an input and a `U64` seed, makes other inputs of one |
 | `@main` | fn | Program entry point: a module-level fn taking nothing and returning nothing or an `Int` exit status, one per module (S3514). A program starts at one of its own package, before a `main` there; one in a dependency is an ordinary function to it |
 | `@generator("name", members: [...], always: true)` | fn in `generators/` | A source generator, run for declarations marked `@name`; `members` are the attributes it reads on fields, cases and parameters; `always` runs a package generator for every package (docs/08) |
 | `@discardable` | fn | Result may be ignored without `_ =` |
 | `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
+| `@serialize(rename: "id")` | type, property, case | How a type that derives `Serializable` or `Deserializable` is written: another name, `skip`, `defaulted`, `renameAll: .SnakeCase` for all of a type's names, and others (docs/06 §6.5) |
+| `@bits(.Ranged(0...100))` | property of a struct that derives `BitPackable` | The precision it is packed with (docs/06 §6.5) |
 | `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it; on a field of a struct that derives `Validatable`, it is in no failure either |
 | `@MainActor` | a type, an extension, a function, a property, a subscript, an operator | Main-executor isolation |
 | `@frozen` | union | Never gains a case: another module may match it without `default` |
@@ -4102,7 +4237,7 @@ that holds it, and rounds its fixed part up to one.
 User-defined attributes are declared as structs conforming to `Attribute` and
 are readable through reflection on `@reflectable` types:
 
-```sable
+```sable whole
 struct Route: Attribute {
     var path: String
     var method: String = "GET"
@@ -4112,7 +4247,7 @@ struct Route: Attribute {
 @Route("/users", method: "POST")
 struct Users { }
 
-for route in TypeInfo.of(Users.self).attributes(of: Route.self) { }
+for route in TypeInfo.of(Users.self).attributes(of: Route.self) { print(route.path) }
 ```
 
 The attribute's arguments are checked as a call to one of the struct's
@@ -4131,7 +4266,7 @@ matched from another module needs `default` unless it is `@frozen` (docs/03
 
 ### 22.1 Availability
 
-```sable
+```sable whole
 @available(macos: "14", *)          // macOS from 14, every other platform
 fn newer() -> Int { return 14 }
 
@@ -4148,12 +4283,12 @@ fn f() -> Int {
 ```
 
 `@available` names platforms, as `#if os(...)` does (`macos`, `ios`,
-`linux`, `android`, `windows`, `wasi`); each of macOS, iOS, Windows and
+`linux`, `android`, `windows`, `wasi`, `browser`); each of macOS, iOS, Windows and
 Android may say the oldest version that has the declaration, as a string
 of one to three numbers (`macos: "14.1"`; Android's is its API level,
 `android: "30"`). `*` stands for every platform not named, from any
-version; without it, the platforms named are the only ones. Linux and WASI
-have no versions; a version of them, an unknown platform, one named twice,
+version; without it, the platforms named are the only ones. Linux, WASI and
+browsers have no versions; a version of them, an unknown platform, one named twice,
 or a version that is not one is S3094.
 
 An extension's `@available`, or `@deprecated`, speaks of every member it
@@ -4187,13 +4322,14 @@ negated or combined with `||`, says anything of the code it guards.
 
 ## 23. Unsafe
 
-```sable
+```sable whole
 unsafe {
     let p = RawPtr<U8>.allocate(count: 1024)
     defer { p.deallocate() }
-    p.initialize(to: 0xFF, at: 0)
+    p.initialize(repeating: 0xFF, count: 1024)
     let v = p.load(as: U32.self, byteOffset: 4)
-    let buf = UnsafeBuffer<F32>.viewing(ptr, count: n)
+    let bytes = UnsafeBuffer<U8>.viewing(p, count: 1024)
+    print("\(v) \(bytes[1023])")
 }
 ```
 
@@ -4215,24 +4351,36 @@ memory is kept until it is moved out or deinitialized. There is no
 `Uninitialized<T>` (Rust's `MaybeUninit`): memory from `allocate` holds no
 value until one is put there, which serves the same end.
 
-`unsafe` blocks are required for raw pointers, unchecked casts between
-incompatible layouts, and FFI with non-`@safe`-annotated signatures. Inside an
-`unsafe` block, root inference still runs but may be overridden with
-`unsafe.assumeRoot(p, as: x)`.
+An `unsafe` block is required to call an `unsafe fn`, the members of `RawPtr`
+that read, write and free among them, and to use an `unsafe` global or static
+property. Calling a function of C's is not `unsafe` by itself (§24): one that is
+safe only when its caller keeps a promise is declared `unsafe fn` as any is.
+
+In it the program also vouches for what the compiler refuses elsewhere because
+it cannot see that it is right, of what tasks share and what a call lends: that
+a value that is not `Sendable` may cross to another task (S3207, S3236), and
+that a `CStr` or the like may outlive the call that lent it (S3227).
+
+Of references an `unsafe` block switches nothing off. What a `T&` is rooted in is
+inferred and held to as anywhere: one rooted in a local is not returned
+(S3061), what it refers into is not changed while it is in use (S3062), only a
+place that may be written is written through one (S3010), and there is no way to
+say another root. What has to outlive those rules is a `RawPtr`, whose use is
+the program's to vouch for.
 
 A function that is safe only when its caller keeps a promise the compiler
 cannot check is declared `unsafe fn` — `unsafe static fn`, `unsafe init`, `unsafe mutating
 fn` and so on; `unsafe` before a brace starts a block, before `fn` or another
 modifier it modifies a function. Its documentation states the promise:
 
-```sable
-extension String {
-    /// The bytes as a string, not checked: they must be well-formed UTF-8.
-    public unsafe static fn fromUtf8Unchecked(_ bytes: U8[:]) -> String
+```sable whole
+extension Int[] {
+    /// The first element, not checked: the array must not be empty.
+    public unsafe fn firstUnchecked() -> Int => self[0]
 }
 
 unsafe {
-    let s = String.fromUtf8Unchecked(bytes)   // the caller vouches
+    print([1, 2].firstUnchecked())   // the caller vouches
 }
 ```
 
@@ -4261,7 +4409,7 @@ packages that may is not built yet.
 
 ### C
 
-```sable
+```sable whole
 import Sable.Interop
 
 @extern("c", "printf")

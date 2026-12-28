@@ -172,7 +172,12 @@ extension LanguageServer {
             return none
         }
 
+        // Copied from a generator's input, it is declared there.
         let span = LanguageServer.nameOrSignOf(symbol, declaration)?.span ?? declaration.span
+        if let tree = analysis.treeOf(declaration), let place = analysis.location(span, in: tree) {
+            return place
+        }
+
         return .Object(members: [Member("uri", .Text(value: uri)), Member("range", Lsp.range(lines.rangeOf(span)))])
     }
 
@@ -405,14 +410,14 @@ extension LanguageServer {
         let searches = try self.searches(snapshot, analysis, symbol, edits, related: implementations)
         var locations: JsonValue[] = []
         var places = Set<String>()
-        for found in references(of: searches, document) where declaration || !found.isDeclaration {
+        for found in references(of: searches, document) where (declaration || !found.isDeclaration) && found.document.compiledIn == none {
             places.insert(LanguageServer.placeKey(found.document, found.span))
             locations.append(LanguageServer.location(found.document, found.span))
         }
 
         for search in searches {
-            for (input, span, _) in LanguageServer.mappedUses(search.analysis, search.family) where places.insert(LanguageServer.placeKey(input, span)) {
-                locations.append(LanguageServer.location(input, span))
+            for use in LanguageServer.mappedUses(search.analysis, search.family) where (declaration || !use.isDeclaration) && places.insert(LanguageServer.placeKey(use.document, use.span)) {
+                locations.append(LanguageServer.location(use.document, use.span))
             }
         }
 
@@ -540,6 +545,11 @@ extension LanguageServer {
             }
 
             return (token: token, symbol: analysis.model(edit.old.file).getSymbolOfToken(old))
+        }
+
+        // A file a generator wrote is the analysis's own.
+        if document.compiledIn != none {
+            return (token: token, symbol: analysis.model(document.file).getSymbolAt(offset))
         }
 
         guard let same = analysis.snapshot.find(document.uri), same.file === document.file else {
@@ -729,7 +739,7 @@ extension LanguageServer {
             throw LspError(LspError.requestFailed, "'\(symbol.name)' is built into the compiler and cannot be renamed")
         }
 
-        if !inEdit && (analysis.isLibrary(analysis.treeOf(symbol.declarations[0])!) || analysis.documentOf(symbol.declarations[0]) == none) {
+        if !inEdit && (analysis.isLibrary(analysis.treeOf(symbol.declarations[0])!) || analysis.documentOf(symbol.declarations[0]) == none && !analysis.isFromInput(symbol)) {
             throw LspError(LspError.requestFailed, "'\(symbol.name)' is declared in the standard library and cannot be renamed")
         }
 
@@ -785,6 +795,18 @@ extension LanguageServer {
             references = CopyCapture.side(references, of: symbol!.name, document, offset)
         }
 
+        // Asked at a place copied from an input, of a variable that a closure
+        // has a copy of: its places on this side of the '[' alone. Any other's
+        // in what was written are the mapped uses.
+        var kept: Set<String>? = none
+        if document.compiledIn != none && CopyCapture.copies(symbol!) {
+            kept = Set(references.compactMap { found in
+                analysis.location(found.span, in: found.document.file).map { "\($0)" }
+            })
+        }
+
+        references.removeAll(where: { $0.document.compiledIn != none })
+
         // The examples of doc comments with the code; their prose's names
         // apart (#1181), and those in what an '#if' leaves out (#3144). Each
         // place once, in the document as it is.
@@ -839,6 +861,10 @@ extension LanguageServer {
             // A use a generator copied from its input is renamed there (#1211).
             let mapped = LanguageServer.mappedUses(each, search.family)
             for place in mapped {
+                if let own = kept, !own.contains("\(LanguageServer.location(place.document, place.span))") {
+                    continue
+                }
+
                 if places.insert(LanguageServer.placeKey(place.document, place.span)) {
                     inputs.append((document: place.document, span: place.span))
                     around[LanguageServer.placeKey(place.document, place.span)] = place.around
@@ -870,7 +896,25 @@ extension LanguageServer {
             }
         }
 
-        if let problem = try renameCollision(snapshot, keys, symbol!, newName, edited, declared) {
+        // The inputs too, where all of the name in them is edited: with some
+        // left to rename by hand it is wrong until then.
+        var editedInputs: Dictionary<String, RenameEdits> = [:]
+        if unwritable.isEmpty {
+            for (owner, span) in inputs {
+                let key = LspWorkspace.keyOf(owner.uri)
+                editedInputs[key, default: RenameEdits(document: owner, spans: [])].spans.append(span)
+                if let written = around[LanguageServer.placeKey(owner, span)] {
+                    editedInputs[key]!.around[span.start] = written
+                }
+
+                let package = snapshot.keyOf(owner)
+                if !keys.contains(package) {
+                    keys.append(package)
+                }
+            }
+        }
+
+        if let problem = try renameCollision(snapshot, keys, symbol!, newName, edited, declared, inputs: editedInputs) {
             throw LspError(LspError.requestFailed, "'\(symbol!.name)' cannot be renamed to '\(newName)': \(problem)")
         }
 

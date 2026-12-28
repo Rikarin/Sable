@@ -1,0 +1,225 @@
+module Compiler.SIL
+
+// The types of a program that conform to a protocol or derive from a class,
+// found among those declared to; and, where its modules are checked one at a
+// time, what each such type needs once for all of them (#6544). Each module
+// that cast to a protocol looked at every type of the program for those that
+// conform, and made every one's witness table again.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// The types a program declares outside any body, in the order of their
+/// declarations, and those that inherit from or conform to each type as they
+/// are declared, by their places.
+final class DeclaredTypes {
+    var types: NamedTypeSymbol[] = []
+    var below: Dictionary<NamedTypeSymbol, Int[]> = [:]
+
+    /// How many types were looked at for one that conforms.
+    var looked: Int = 0
+
+    init(_ compilation: Compilation) {
+        for declared in compilation.modules {
+            DeclaredTypes.add(declared.members, &types)
+        }
+
+        for (place, type) in types.enumerated() {
+            var seen = Set<NamedTypeSymbol>()
+            seen.insert(type)
+            below[type, default: []].append(place)
+            for supertype in Conversions.supertypes(type) {
+                if let above = (supertype as? NamedTypeSymbol)?.originalDefinition, seen.insert(above) {
+                    below[above, default: []].append(place)
+                }
+            }
+        }
+    }
+
+    /// The types among the members, and in them.
+    static fn within(_ members: Symbol[]) -> NamedTypeSymbol[] {
+        var types: NamedTypeSymbol[] = []
+        DeclaredTypes.add(members, &types)
+        return types
+    }
+
+    private static fn add(_ members: Symbol[], _ types: inout NamedTypeSymbol[]) {
+        for member in members {
+            guard let type = member as? NamedTypeSymbol else {
+                continue
+            }
+
+            let kind = type.typeKind
+            if kind == .Struct || kind == .Class || kind == .Actor || kind == .Enum || kind == .Union || kind == .Builtin {
+                types.append(type)
+            }
+
+            // Whatever it is: a generic type may be nested in one that is
+            // not, and in one that is.
+            DeclaredTypes.add(type.members, &types)
+        }
+    }
+
+    /// Those that may meet the constraint. One meets a protocol of the
+    /// program's, or a class, by declaring it, and a protocol of the
+    /// library's by what it is made of too, as Sendable.
+    fn candidates(_ constraint: TypeSymbol) -> NamedTypeSymbol[] {
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            if let named = (part as? NamedTypeSymbol)?.originalDefinition, named.typeKind == .Class || named.typeKind == .Protocol, !SilGen.isStandardLibraryMember(named) {
+                let found = below[named] ?? []
+                looked += found.count
+                return found.map { types[$0] }
+            }
+        }
+
+        looked += types.count
+        return types
+    }
+}
+
+/// What a lowering makes of every type that conforms to a protocol, or
+/// derives from a class, once something asks for it.
+@derive(Hashable)
+enum ServedFor {
+    /// A call that opens a Type as one that conforms ('openedProtocol').
+    Opened
+
+    /// A cast to the protocol ('castTarget').
+    Cast
+
+    /// The erasers of the error types, for a cast to 'any Error'.
+    Erased
+
+    /// The describers of the classes of a box's objects ('describeBoxed').
+    Described
+}
+
+/// That, asked for: of which protocol or class.
+struct ServedKey: Hashable {
+    let what: ServedFor
+    let type: NamedTypeSymbol
+    let boxes: Bool
+    let describes: Bool
+
+    init(_ what: ServedFor, _ type: NamedTypeSymbol, boxes: Bool = false, describes: Bool = false) {
+        self.what = what
+        self.type = type
+        self.boxes = boxes
+        self.describes = describes
+    }
+
+    operator == (lhs: ServedKey, rhs: ServedKey) -> Bool => lhs.what == rhs.what && lhs.type === rhs.type && lhs.boxes == rhs.boxes && lhs.describes == rhs.describes
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(what)
+        hasher.combine(type.serial)
+        hasher.combine(boxes)
+        hasher.combine(describes)
+    }
+}
+
+/// One a module before had made already: what is of this module's own types
+/// was made alone.
+struct ServedBefore {
+    let key: ServedKey
+    let at: SyntaxNode
+}
+
+extension SilGen {
+    /// The types the program declares outside any body: worked out once for
+    /// all its modules' checks.
+    var declaredTypes: DeclaredTypes {
+        get {
+            if let known = declaredProgram?.types ?? ownDeclaredTypes {
+                return known
+            }
+
+            let made = DeclaredTypes(compilation)
+            if let shared = declaredProgram {
+                shared.types = made
+            } else {
+                ownDeclaredTypes = made
+            }
+
+            return made
+        }
+    }
+
+    /// Makes what is asked for of each type that conforms. Where the
+    /// program's modules are checked one at a time, one that found no error
+    /// making it has done so for the rest, which make it of the types in
+    /// their own bodies: the tables and the functions are the same, and what
+    /// is made once is checked once, as an instance is.
+    fn serve(_ key: ServedKey, _ at: SyntaxNode) {
+        guard let shared = declaredProgram, key.type === key.type.originalDefinition else {
+            serve(key, conformingTypes(key.type), at)
+            return
+        }
+
+        served.append(key)
+        // Whether it was made where values held are written out, which has
+        // more made (describeHeld).
+        let known = shared.served[key]
+        if known == none || known == false && describesHeld {
+            serve(key, conformingTypes(key.type), at)
+            return
+        }
+
+        if known == false {
+            servedBefore.append(ServedBefore(key: key, at: at))
+        }
+
+        serve(key, conformingTypes(key.type, among: []), at)
+    }
+
+    /// Values held are written out from now on: what was left to a module
+    /// before that writes none is made here.
+    fn serveDescribed() {
+        let before = servedBefore
+        servedBefore = []
+        for each in before {
+            serve(each.key, conformingTypes(each.key.type), each.at)
+        }
+    }
+
+    /// For the modules after this one, which found no error.
+    fn noteServed() {
+        guard let shared = declaredProgram else {
+            return
+        }
+
+        for key in served {
+            shared.served[key] = (shared.served[key] ?? false) || describesHeld
+        }
+    }
+
+    private fn serve(_ key: ServedKey, _ types: NamedTypeSymbol[], _ at: SyntaxNode) {
+        declaredProgram?.made += types.count
+        for type in types {
+            match key.what {
+                case .Opened => open(type, key.type, key.boxes, key.describes, at)
+                case .Cast => {
+                    if let value = lower(type) {
+                        _ = witnessTable(type, value, key.type, at)
+                    }
+                }
+                case .Erased => {
+                    if let value = lower(type) {
+                        errorEraser(metadataType(type, value))
+                    }
+                }
+                case .Described => {
+                    if unit != none && SilGen.derivesAcrossModules(type) {
+                        continue
+                    }
+
+                    if let value = lower(type), !SilType.mentionsOpaque(value) {
+                        describer(type, metadataType(type, value), at, debug: true)
+                    }
+                }
+            }
+        }
+    }
+}

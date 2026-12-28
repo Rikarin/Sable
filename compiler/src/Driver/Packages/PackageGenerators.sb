@@ -241,7 +241,7 @@ struct PackageGenerators {
         }
 
         let full = BuildScripts.systemSeparators(NativeBuild.fullPath(path))
-        let tree = SourceFile(deferred: full, file.text, file.origin.options, directory: Path.directory(path), embedsWithin: embedsWithin, mappings: mappings)
+        let tree = SourceFile(deferred: full, file.text, file.origin.options, directory: Path.directory(path), embedsWithin: embedsWithin, mappings: mappings, writtenFor: file.origin.path)
         PackageGenerators.mapped.withLock({ all in
             if mappings.isEmpty {
                 all.remove(full)
@@ -271,8 +271,8 @@ struct PackageGenerators {
     /// A package's file of that text, parsed once something reads its nodes:
     /// what it is to the program apart from how it is parsed is said here
     /// alone, as PackageUnits.sourceOf says it to a build.
-    static fn deferred(_ name: String, _ text: String, _ options: ParseOptions, _ pkg: ResolvedPackage, _ path: String, embedsWithin: PathBounds?) -> SourceFile =>
-        SourceFile(deferred: name, text, options, packageName: pkg.name, workspace: pkg.ownWorkspace, directory: Path.directory(path), embedsWithin: embedsWithin)
+    static fn deferred(_ name: String, _ text: String, _ options: ParseOptions, _ pkg: ResolvedPackage, _ path: String, embedsWithin: PathBounds?, writtenFor: String? = none) -> SourceFile =>
+        SourceFile(deferred: name, text, options, packageName: pkg.name, workspace: pkg.ownWorkspace, directory: Path.directory(path), embedsWithin: embedsWithin, writtenFor: writtenFor)
 
     /// How a package's files are parsed: for what the graph builds, whose
     /// generators are given the code it compiles (#3075), or, 'forScript',
@@ -375,8 +375,9 @@ struct PackageGenerators {
     /// the manifest's reader says; with 'held', of a package from a registry
     /// or git, each file is so with its links followed too, or is a problem
     /// and not read (#3073). A member's or a path dependency's links are the
-    /// user's own.
-    static fn inputs(_ member: LocalPackage, held: Bool, _ problems: inout String[]) -> GeneratorInputFile[] {
+    /// user's own. 'open' are the texts an editor has of some, by their full
+    /// paths.
+    static fn inputs(_ member: LocalPackage, held: Bool, _ problems: inout String[], open: Dictionary<String, String> = [:]) -> GeneratorInputFile[] {
         var inputs: GeneratorInputFile[] = []
         let own = PathBounds([member.directory], followsLinks: held)
         for entry in member.manifest.generatorInputs {
@@ -408,7 +409,8 @@ struct PackageGenerators {
                     continue
                 }
 
-                inputs.append(GeneratorInputFile(path: relative, reading: file))
+                let text = open.isEmpty ? none : open[LspWorkspace.fullPath(file)]
+                inputs.append(text.map { GeneratorInputFile(path: relative, text: $0) } ?? GeneratorInputFile(path: relative, reading: file))
             }
         }
 
@@ -497,7 +499,7 @@ struct PackageGenerators {
             errors.append(contentsOf: LibraryGenerators.formatted(result.diagnostics, .Error))
             warnings.append(contentsOf: LibraryGenerators.formatted(result.diagnostics, .Warning))
             for file in result.files {
-                trees.append(SourceFile(LibraryGenerators.nameOf(file), .parse(file.text, file.origin.options)))
+                trees.append(SourceFile(LibraryGenerators.nameOf(file), .parse(file.text, file.origin.options), writtenFor: file.origin.path))
             }
         }
 
@@ -636,6 +638,9 @@ final class GeneratorEngine {
     /// a debug build whatever the build is.
     var place: String = PackageGenerators.generatedName
 
+    /// The inputs an editor has open, by their full paths, with their texts.
+    var openInputs: Dictionary<String, String> = [:]
+
     /// Whether any package the member compiles with has generators: if
     /// none does, there is nothing to run.
     var hasGenerators: Bool = false
@@ -728,7 +733,7 @@ final class GeneratorEngine {
             problems.append(contentsOf: generatorSet.unread.map({ $0.reported.trimmedEnd() }))
         }
 
-        let inputs = PackageGenerators.inputs(pkg.pkg, held: !pkg.isOnDisk, &problems)
+        let inputs = PackageGenerators.inputs(pkg.pkg, held: !pkg.isOnDisk, &problems, open: openInputs)
 
         // What the run is kept by, its front key (GeneratorFrontKey): all
         // it is given, each file without the bodies its description does
@@ -888,9 +893,9 @@ extension PackageGenerators {
     /// What the language server compiles with a member's documents (docs/08
     /// §8.7): its generators' output for the documents as they are now, and
     /// its dependencies' generators' output for their files as the editor
-    /// has them. Written to disk too, so that going to a generated member
-    /// opens a file.
-    static fn forEditor(_ graph: PackageGraph, _ member: String, _ documents: SourceFile[], _ dependencies: SourceFile[]) -> GeneratedTrees {
+    /// has them, and for its inputs as it has those open. Written to disk
+    /// too, so that going to a generated member opens a file.
+    static fn forEditor(_ graph: PackageGraph, _ member: String, _ documents: SourceFile[], _ dependencies: SourceFile[], _ inputs: Dictionary<String, String> = [:]) -> GeneratedTrees {
         // A dependency's tree is the file of the package whose directory holds it.
         var directories: (root: String, name: String)[] = []
         for pkg in graph.closure(member, dev: true) {
@@ -922,6 +927,7 @@ extension PackageGenerators {
             return .nothing
         }
 
+        engine.openInputs = inputs
         var generated: SourceFile[] = []
         var diagnostics: PlacedDiagnostic[] = []
         for pkg in graph.closure(member, dev: true) {

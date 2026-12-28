@@ -43,6 +43,14 @@ public open class ComputedConstants {
     public init() { }
 }
 
+/// When a phase of a compilation's work started (Compilation.phaseStart), and
+/// what had been said of others by then.
+public struct PhaseBegun {
+    let wall: Int
+    let processor: Int
+    let told: (wall: Int, processor: Int)
+}
+
 /// A set of source files analyzed together, and the symbols they declare.
 ///
 /// The unit of semantic analysis, as docs/04 §1.1 describes. Declarations
@@ -374,23 +382,32 @@ public final class Compilation {
 
     public var modules: ModuleSymbol[] => moduleOrder
 
+    /// The time of the phases said so far, each counted once: what one that
+    /// has others inside it is timed apart from ('phaseEnd').
+    var phasesTold: (wall: Int, processor: Int) = (wall: 0, processor: 0)
+
     /// Now, in wall and processor nanoseconds, to time a phase from with
     /// 'phaseEnd'; none when nothing is timed ('phaseSink').
-    public fn phaseStart() -> (wall: Int, processor: Int)? {
+    public fn phaseStart() -> PhaseBegun? {
         guard phaseSink != none else {
             return none
         }
 
-        return (wall: Runtime.monotonicNanoseconds(), processor: Runtime.measurement(0))
+        return PhaseBegun(wall: Runtime.monotonicNanoseconds(), processor: Runtime.measurement(0), told: phasesTold)
     }
 
-    /// Says to 'phaseSink' the time since 'started' as 'phase'.
-    public fn phaseEnd(_ phase: String, _ started: (wall: Int, processor: Int)?) {
+    /// Says to 'phaseSink' the time since 'started' as 'phase'. 'apart':
+    /// without the time of the phases said since then, which are inside it.
+    public fn phaseEnd(_ phase: String, _ started: PhaseBegun?, apart: Bool = false) {
         guard let from = started, let sink = phaseSink else {
             return
         }
 
-        sink(phase, Runtime.monotonicNanoseconds() - from.wall, Runtime.measurement(0) - from.processor)
+        let wall = Runtime.monotonicNanoseconds() - from.wall
+        let processor = Runtime.measurement(0) - from.processor
+        let inside = apart ? (wall: phasesTold.wall - from.told.wall, processor: phasesTold.processor - from.told.processor) : (wall: 0, processor: 0)
+        phasesTold = (wall: from.told.wall + wall, processor: from.told.processor + processor)
+        sink(phase, wall - inside.wall, processor - inside.processor)
     }
 
     /// The modules a 'public import' of which hands a module on, directly or
@@ -2646,6 +2663,36 @@ public final class Compilation {
         typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.initKeyword, container, tree) })
     }
 
+    /// Reports an operator that no use would call: one the language has no
+    /// such use of, or one whose use is something else.
+    fn checkDeclarable(_ declaration: OperatorDeclarationSyntax, _ name: String, _ fixity: OperatorFixity) {
+        let (declarable, kind) = match fixity {
+            case .Prefix  => (SyntaxFacts.prefixOperators, "prefix")
+            case .Postfix => (SyntaxFacts.postfixOperators, "postfix")
+            case .Infix   => (SyntaxFacts.infixOperators, "infix")
+        }
+
+        let token = declaration.operatorToken
+        if token.isMissing || declaration.secondOperatorToken?.isMissing == true || declarable.contains(name) {
+            return
+        }
+
+        let binary = name.hasSuffix("=") ? String(name.dropLast(1)) : ""
+        let why = if SyntaxFacts.infixOperators.contains(binary) && !binary.hasSuffix("=") {
+            "'a \(name) b' is made from the type's 'operator \(binary)', which is what to declare"
+        } else if name == "&&" || name == "||" || name == "??" {
+            "it does not always work out its right side, as a declared operator would"
+        } else if SyntaxFacts.prefixOperators.contains(name) && fixity == .Infix {
+            "it has one operand, 'prefix operator \(name)'"
+        } else if SyntaxFacts.infixOperators.contains(name) {
+            "it has two operands, 'operator \(name)'"
+        } else {
+            "the \(kind) operators to declare are \(declarable.map { "'\($0)'" }.joined(separator: ", "))"
+        }
+
+        reportDeclaration(.ERR_UndeclarableOperator, token.span, "'\(name)' cannot be declared as \(kind == "infix" ? "an" : "a") \(kind) operator: \(why)")
+    }
+
     fn declareOperator(_ declaration: OperatorDeclarationSyntax, _ container: Symbol) {
         // The symbol's name is the operator's spelling, so '+' is looked up
         // by the same text the source wrote.
@@ -2668,6 +2715,7 @@ public final class Compilation {
             function.fixity = .Infix
         }
 
+        checkDeclarable(declaration, name, function.fixity)
         function.builtin = builtinFamilyChecked(declaration.attributes, builtinOf(declaration.node), container)
 
         if let list = declaration.typeParameters {
@@ -3136,6 +3184,9 @@ public final class Compilation {
         var found: Symbol? = none
         if let simple = SimpleNameTypeSyntax.cast(syntax.node) {
             found = typeBinder.lookup(simple.identifier.name, container, scope, simple.node.span)
+            if let extended = found {
+                typeBinder.named(simple.node, extended)
+            }
         } else if let qualified = QualifiedNameSyntax.cast(syntax.node) {
             if Compilation.writesArguments(qualified.left) {
                 reportDeclaration(

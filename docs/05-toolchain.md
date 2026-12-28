@@ -4949,7 +4949,11 @@ module works out of the declarations alike is worked out once too (#4301,
 `DeclaredProgram`): the functions' names, accessors, the classes inherited
 from, the entry point, and which functions wait to be reached. A module reads
 it, and adds what the bodies of its own files declare; what it lowered is
-added to what those before it did, not copied. With no entry
+added to what those before it did, not copied. What a cast, a call that
+opens a Type or a box needs of every type that conforms to a protocol or
+derives from a class (their witness tables, boxers and describers) is made by
+the first module that asks and finds no error, and by those after it of the
+types in their own bodies alone (#6544, `SilGenServed.sb`). With no entry
 point, the module checked last orders every global of the program
 (`SilUnit.setsUpGlobals`), as the whole does (S3411).
 
@@ -5366,6 +5370,9 @@ the declarations but cannot read, write or run anything.
   written with: those inside a multi-line string, a raw string and a block
   comment too. No string changes its value by it, as each line break in one
   is an LF however the file writes it (spec/lexical.md §1).
+  Nothing in a string's interpolation is broken over lines, not a `match` or
+  a closure of several statements either: it is one line, in a multi-line
+  string too (spec/lexical.md §6).
   A file that is not UTF-8 is refused and left as it is, as by every command
   that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
   the bytes that are not text would not come back. So is one that would not

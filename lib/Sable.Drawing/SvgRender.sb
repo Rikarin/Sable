@@ -361,7 +361,7 @@ struct SvgRender {
             return
         }
 
-        let style = parent.child(node.props, diagonal)
+        var style = parent.child(node.props, diagonal)
         // The root's transform is the root's (`root`); a symbol has none.
         let own = index == 0 || node.name == "symbol" ? .identity : transformOf(index)
         guard let transform = own else { return }
@@ -371,7 +371,7 @@ struct SvgRender {
             pushed.append(1)
         }
 
-        if !effects(&sink, index, style, &pushed) {
+        if !effects(&sink, index, node.name, &style, &pushed) {
             popAll(&sink, pushed)
             return
         }
@@ -417,9 +417,11 @@ struct SvgRender {
         }
     }
 
-    /// Pushes the element's filter, clip, mask, opacity and blend mode, or
-    /// draws it filtered; false where it is not to be drawn (any more).
-    mutating fn effects<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle, _ pushed: inout U8[]) -> Bool {
+    /// Pushes the filter, clip, mask, opacity and blend mode of the element,
+    /// which has the name, or draws it filtered; false where it is not to be
+    /// drawn (any more). The opacity of a shape that is one fill or one stroke needs no layer: it
+    /// is put into the style, on that paint's own.
+    mutating fn effects<S: DrawingSink>(_ sink: inout S, _ index: Int, _ name: String, _ style: inout SvgStyle, _ pushed: inout U8[]) -> Bool {
         let props = doc.nodes[index].props
         var opacity: F32 = 1
         if let v = props["opacity"] {
@@ -458,7 +460,11 @@ struct SvgRender {
             }
         }
 
-        if opacity < 1 || blend != .SourceOver || isolate {
+        // A filter works on what it is given before the opacity applies.
+        if blend == .SourceOver && filter == none && isOnePaint(name, style) {
+            style.fillOpacity *= opacity
+            style.strokeOpacity *= opacity
+        } else if opacity < 1 || blend != .SourceOver || isolate {
             sink.pushLayer(opacity: opacity, blend: blend)
             pushed.append(3)
         }
@@ -478,6 +484,19 @@ struct SvgRender {
         }
 
         return true
+    }
+
+    /// Whether an element of the name is a shape painted once at most, by its
+    /// fill or by its stroke, with no markers: nothing in it is over anything
+    /// else.
+    fn isOnePaint(_ name: String, _ style: SvgStyle) -> Bool {
+        if !basicShapes.contains(name) || style.markerStart != none || style.markerMid != none || style.markerEnd != none {
+            return false
+        }
+
+        // A line has no inside.
+        let fills = name != "line" && style.fill != .Nothing && style.fillOpacity > 0
+        return !fills || style.stroke == .Nothing || style.strokeOpacity <= 0 || strokeOf(style) == none
     }
 
     // ---- Structure -------------------------------------------------------
@@ -587,7 +606,7 @@ struct SvgRender {
                 }
             }
 
-            let symbolStyle = style.child(doc.nodes[target].props, diagonal)
+            var symbolStyle = style.child(doc.nodes[target].props, diagonal)
             var w = optionalLength(index, "width", viewport.width, style.fontSize) ?? optionalLength(target, "width", viewport.width, style.fontSize) ?? viewport.width
             var h = optionalLength(index, "height", viewport.height, style.fontSize) ?? optionalLength(target, "height", viewport.height, style.fontSize) ?? viewport.height
             var ox: F32 = 0
@@ -604,7 +623,7 @@ struct SvgRender {
             pushed.append(1)
             // A symbol's transform is SVG 2's, which resvg's suite (SVG
             // 1.1's) ignores; its opacity, clip, mask and filter are drawn.
-            if name == "symbol" && !effects(&sink, target, symbolStyle, &pushed) {
+            if name == "symbol" && !effects(&sink, target, name, &symbolStyle, &pushed) {
                 popAll(&sink, pushed)
                 uses.removeLast()
                 return
@@ -1710,6 +1729,9 @@ let maximumSvgLevels: Int = 512
 fn isGraphic(_ name: String) -> Bool => graphicElements.contains(name)
 
 let graphicElements = ["g", "a", "svg", "switch", "use", "image", "text", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "foreignObject"]
+
+/// The elements that are an outline, filled and stroked.
+let basicShapes = ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
 
 /// A shape of a clip path: its path in its own user space, what moves it
 /// to the clip path's, its rule and the clip path clipping it.
